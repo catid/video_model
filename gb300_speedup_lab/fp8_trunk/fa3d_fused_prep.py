@@ -20,6 +20,12 @@ Blackwell (`sm_103`) guardrails enforced:
 
 from __future__ import annotations
 
+import contextlib
+import copy as _py_copy
+import itertools
+import sys
+import types
+import weakref
 from typing import Any
 
 import torch
@@ -36,7 +42,182 @@ from second_opt.vos.fp8_linear import (
     quantize_mxfp8_swizzled,
 )
 
-from .fused_relu2_mxfp8 import _has_module_hooks, _resolve_cuda_compute_dtype
+from .fused_relu2_mxfp8 import _has_module_hooks
+
+_LOWER_PRECISION_FP_DTYPES: tuple[torch.dtype, ...] = (
+    torch.float16,
+    torch.bfloat16,
+    torch.float32,
+)
+
+
+def _is_fake_tensor(t: Any) -> bool:
+    return isinstance(t, torch._subclasses.FakeTensor)
+
+
+def _cuda_dev_ctx(t: torch.Tensor) -> Any:
+    return torch.cuda.device(t.device) if (t.is_cuda and not _is_fake_tensor(t)) else contextlib.nullcontext()
+
+
+def _prep_save_for_bwd(t: torch.Tensor) -> torch.Tensor:
+    if (not torch.compiler.is_compiling()) and t.is_inference():
+        with torch.inference_mode(False):
+            return t.clone()
+    return t
+
+
+def _fa3d_resolve_cuda_compute_dtype(x: torch.Tensor) -> torch.dtype:
+    """Resolve CUDA compute dtype under autocast over `LowerPrecisionFp` only (preserving `float64`)."""
+    if x.is_cuda and torch.is_autocast_enabled("cuda") and x.dtype in _LOWER_PRECISION_FP_DTYPES:
+        return torch.get_autocast_dtype("cuda")
+    return x.dtype
+
+
+def _resolve_neg(t: torch.Tensor) -> torch.Tensor:
+    """Materialize lazy PyTorch `_neg_view` / conjugate bits before raw-pointer Triton loads (`fullgraph=True`-safe)."""
+    return t.resolve_neg().resolve_conj()
+
+
+_LAB_GEN9_ORIG_SLOTS: dict[str, str] = {
+    "_gen9_fp8_linear_forward": "_orig_gen9_fp8_linear_forward",
+    "_w13_fp8_linear_forward": "_orig_w13_fp8_linear_forward",
+}
+
+
+def _has_custom_instance_or_cls_fwd(mod: nn.Module, expected_cls: type[nn.Module] | None = None) -> bool:
+    """Return True iff `mod` has a non-lab instance or subclass `forward` override (#1883-2)."""
+    exp_fwd = expected_cls.forward if expected_cls is not None else None
+    if exp_fwd is not None and type(mod).forward is not exp_fwd:
+        if not type(mod).__module__.startswith("gb300_speedup_lab."):
+            return True
+    d = mod.__dict__
+    if "forward" not in d:
+        return False
+    cur: Any = d["forward"]
+    seen: set[int] = set()
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        cname = type(cur).__name__
+        if cname == "_W13BoundMethod":
+            if bool(getattr(cur, "_had_instance_attr", False)):
+                cur = getattr(cur, "_orig_fn", None)
+                continue
+            return False
+        if cname == "_Gen9BoundMethod" and hasattr(cur, "orig_callable"):
+            cur = cur.orig_callable
+            continue
+        if cname == "_Gen9OrigMethodRef" and getattr(cur, "name", "") == "forward":
+            return False
+        if getattr(cur, "_is_bound_patch_method", False) and hasattr(cur, "prev_ref"):
+            pref = cur.prev_ref
+            if bool(getattr(pref, "had_dict_entry", False)) and hasattr(pref, "restore_raw"):
+                cur = pref.restore_raw()
+                continue
+            return False
+        fn_obj = getattr(cur, "__func__", cur)
+        if getattr(fn_obj, "__module__", "").startswith("gb300_speedup_lab."):
+            if hasattr(cur, "orig_fn"):
+                cur = cur.orig_fn
+                continue
+            fname = getattr(fn_obj, "__name__", "")
+            orig_slot = _LAB_GEN9_ORIG_SLOTS.get(fname)
+            if orig_slot is not None:
+                if orig_slot in d:
+                    cur = d[orig_slot]
+                    continue
+                return False
+        break
+    if cur is None:
+        return False
+    if exp_fwd is not None and getattr(cur, "__self__", None) is mod and getattr(cur, "__func__", None) is exp_fwd:
+        return False
+    return True
+
+
+def _has_hooks_or_custom_fwd(mod: nn.Module, expected_cls: type[nn.Module] | None = None) -> bool:
+    """Return True if `mod` has local/global hooks or an instance/subclass `forward` override."""
+    if (
+        _has_module_hooks(mod)
+        or getattr(mod, "_full_backward_pre_hooks", None)
+        or getattr(mod, "_full_backward_hooks", None)
+    ):
+        return True
+    gmod = nn.modules.module
+    if (
+        getattr(gmod, "_global_forward_pre_hooks", None)
+        or getattr(gmod, "_global_forward_hooks", None)
+        or getattr(gmod, "_global_backward_pre_hooks", None)
+        or getattr(gmod, "_global_backward_hooks", None)
+    ):
+        return True
+    return _has_custom_instance_or_cls_fwd(mod, expected_cls)
+
+
+def _is_known_module_wrapper(mod: Any) -> bool:
+    if isinstance(mod, (nn.DataParallel, nn.parallel.DistributedDataParallel)):
+        return True
+    fsdp_mod = sys.modules.get("torch.distributed.fsdp")
+    fsdp_cls = getattr(fsdp_mod, "FullyShardedDataParallel", None) if fsdp_mod is not None else None
+    if fsdp_cls is not None and isinstance(mod, fsdp_cls):
+        return True
+    return (
+        isinstance(mod, nn.Module)
+        and type(mod).__name__ == "FullyShardedDataParallel"
+        and type(mod).__module__.startswith("torch.distributed.fsdp")
+        and isinstance(getattr(mod, "module", None), nn.Module)
+    )
+
+
+def _is_optimized_module_wrapper(mod: Any) -> bool:
+    opt_cls = getattr(getattr(torch, "_dynamo", None), "OptimizedModule", None)
+    if opt_cls is not None and isinstance(mod, opt_cls):
+        return True
+    return (
+        isinstance(mod, nn.Module)
+        and type(mod).__name__ == "OptimizedModule"
+        and type(mod).__module__.startswith("torch._dynamo")
+        and isinstance(getattr(mod, "_orig_mod", None), nn.Module)
+    )
+
+
+def _unwrap_known_wrappers(mod: Any) -> nn.Module | None:
+    seen: set[int] = set()
+    cur = mod
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if _is_optimized_module_wrapper(cur):
+            cur = cur._orig_mod
+        elif _is_known_module_wrapper(cur) and isinstance(getattr(cur, "module", None), nn.Module):
+            cur = cur.module
+        else:
+            break
+    return cur if isinstance(cur, nn.Module) else None
+
+
+def _iter_unique_raw_modules(model: nn.Module):
+    """Yield each distinct underlying `nn.Module` once, unwrapping only known wrappers (`DDP`/`DP`/`FSDP`/`OptimizedModule`)."""
+    visited_walk: set[int] = set()
+    yielded: set[int] = set()
+    queue: list[Any] = [model]
+    idx = 0
+    while idx < len(queue):
+        cur = queue[idx]
+        idx += 1
+        if cur is None or id(cur) in visited_walk:
+            continue
+        visited_walk.add(id(cur))
+        raw = _unwrap_known_wrappers(cur)
+        if raw is None:
+            continue
+        if id(raw) not in yielded:
+            yielded.add(id(raw))
+            yield raw
+        visited_walk.add(id(raw))
+        mods = raw.__dict__.get("_modules")
+        if isinstance(mods, dict):
+            for child in mods.values():
+                if child is not None:
+                    queue.append(child)
 
 try:
     import triton
@@ -133,8 +314,8 @@ if _HAS_TRITON:
                 u1 = x1
                 u2 = x2
             if USE_ROPE:
-                y1 = u1 * cos - u2 * sin
-                y2 = u1 * sin + u2 * cos
+                y1 = tl.where(is_patch[:, None], u1 * cos - u2 * sin, u1)
+                y2 = tl.where(is_patch[:, None], u1 * sin + u2 * cos, u2)
             else:
                 y1 = u1
                 y2 = u2
@@ -172,8 +353,8 @@ if _HAS_TRITON:
                 u1 = x1
                 u2 = x2
             if USE_ROPE:
-                y1 = u1 * cos - u2 * sin
-                y2 = u1 * sin + u2 * cos
+                y1 = tl.where(is_patch[:, None], u1 * cos - u2 * sin, u1)
+                y2 = tl.where(is_patch[:, None], u1 * sin + u2 * cos, u2)
             else:
                 y1 = u1
                 y2 = u2
@@ -288,8 +469,8 @@ if _HAS_TRITON:
                 dy1 = tl.load(dq_out_ptr + dq_o_base + d_offs[None, :], mask=m, other=0.0).to(tl.float32)
                 dy2 = tl.load(dq_out_ptr + dq_o_base + HD64 + d_offs[None, :], mask=m, other=0.0).to(tl.float32)
                 if USE_ROPE:
-                    du1 = dy1 * cos + dy2 * sin
-                    du2 = -dy1 * sin + dy2 * cos
+                    du1 = tl.where(is_patch[:, None], dy1 * cos + dy2 * sin, dy1)
+                    du2 = tl.where(is_patch[:, None], -dy1 * sin + dy2 * cos, dy2)
                 else:
                     du1 = dy1
                     du2 = dy2
@@ -321,8 +502,8 @@ if _HAS_TRITON:
                 dy1 = tl.load(dk_out_ptr + dk_o_base + d_offs[None, :], mask=m, other=0.0).to(tl.float32)
                 dy2 = tl.load(dk_out_ptr + dk_o_base + HD64 + d_offs[None, :], mask=m, other=0.0).to(tl.float32)
                 if USE_ROPE:
-                    du1 = dy1 * cos + dy2 * sin
-                    du2 = -dy1 * sin + dy2 * cos
+                    du1 = tl.where(is_patch[:, None], dy1 * cos + dy2 * sin, dy1)
+                    du2 = tl.where(is_patch[:, None], -dy1 * sin + dy2 * cos, dy2)
                 else:
                     du1 = dy1
                     du2 = dy2
@@ -478,6 +659,181 @@ if _HAS_TRITON:
 # =============================================================================
 
 
+def _validate_and_expand_v0(
+    v0: torch.Tensor,
+    kv_shape: tuple[Any, ...],
+    device: torch.device,
+) -> torch.Tensor:
+    """Validate 4D `v0_resid` device + one-way broadcast compatibility into `kv_shape`, returning an expanded view."""
+    if v0.ndim != 4:
+        raise ValueError(
+            f"Expected 4D v0_resid matching or broadcastable to {kv_shape}, got rank {v0.ndim} shape {tuple(v0.shape)}"
+        )
+    if v0.device != device:
+        raise ValueError(f"v0_resid device {v0.device} does not match Q/K/V device {device}")
+    need_expand = False
+    for sv, skv in zip(v0.shape, kv_shape):
+        if sv == 1:
+            if skv != 1:
+                need_expand = True
+        elif sv != skv:
+            raise ValueError(f"v0_resid shape {tuple(v0.shape)} cannot broadcast to V shape {kv_shape}")
+    if need_expand:
+        return v0.expand(kv_shape)
+    return v0
+
+
+def _check_fa3d_prep_fwd_operands(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    v0: torch.Tensor,
+    q_norm_w: torch.Tensor,
+    k_norm_w: torch.Tensor,
+    v_logit: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    n_prefix: int,
+    use_q_norm: bool,
+    use_k_norm: bool,
+    use_rope: bool,
+    process_v: bool,
+    has_v0: bool,
+    has_v_lam: bool,
+) -> tuple[Any, Any, int, int, int, torch.Tensor | None]:
+    if q.ndim != 4 or k.ndim != 4:
+        raise ValueError(f"Expected 4D [B, L, H, D] Q and K tensors, got Q={tuple(q.shape)}, K={tuple(k.shape)}")
+    if q.device != k.device:
+        raise ValueError(f"Q and K must share one device; got {q.device} vs {k.device}")
+    B, L = q.shape[0], q.shape[1]
+    H_Q, D = int(q.shape[2]), int(q.shape[3])
+    H_KV = int(k.shape[2])
+    if H_Q <= 0 or H_KV <= 0 or D <= 0:
+        raise ValueError(f"Expected positive H_Q, H_KV, D for FA3D QKV prep; got H_Q={H_Q}, H_KV={H_KV}, D={D}")
+    if k.shape[0] != B or k.shape[1] != L or int(k.shape[3]) != D:
+        raise ValueError(f"Expected K shape {(B, L, H_KV, D)}, got {tuple(k.shape)}")
+    if int(n_prefix) < 0:
+        raise ValueError(f"n_prefix must be >= 0, got {n_prefix}")
+    if use_q_norm:
+        if q_norm_w.device != q.device or q_norm_w.ndim != 1 or int(q_norm_w.shape[0]) != D:
+            raise ValueError(f"q_norm_w must be shape ({D},) on {q.device}, got {tuple(q_norm_w.shape)} on {q_norm_w.device}")
+    if use_k_norm:
+        if k_norm_w.device != q.device or k_norm_w.ndim != 1 or int(k_norm_w.shape[0]) != D:
+            raise ValueError(f"k_norm_w must be shape ({D},) on {q.device}, got {tuple(k_norm_w.shape)} on {k_norm_w.device}")
+    if use_rope:
+        if D % 2 != 0:
+            raise ValueError(f"RoPE requires even head_dim D, got D={D}")
+        if cos.device != q.device or sin.device != q.device:
+            raise ValueError(f"RoPE cos/sin must be on {q.device}, got {cos.device} and {sin.device}")
+        if cos.ndim != 2 or sin.ndim != 2 or tuple(cos.shape) != tuple(sin.shape):
+            raise ValueError(f"RoPE cos/sin must be matching 2D tensors, got {tuple(cos.shape)} and {tuple(sin.shape)}")
+        if int(cos.shape[1]) != D // 2:
+            raise ValueError(f"RoPE cos/sin dim-1 {cos.shape[1]} != D//2={D // 2}")
+        if isinstance(L, int) and isinstance(cos.shape[0], int):
+            l_patch = max(0, L - int(n_prefix))
+            if cos.shape[0] < l_patch:
+                raise ValueError(
+                    f"RoPE cos/sin shape {tuple(cos.shape)} too small for (L - n_prefix={l_patch}, D//2={D // 2})"
+                )
+    v0_exp: torch.Tensor | None = None
+    if process_v:
+        if v.ndim != 4 or v.device != q.device or tuple(v.shape) != (B, L, H_KV, D):
+            raise ValueError(f"Expected V shape {(B, L, H_KV, D)} on {q.device}, got {tuple(v.shape)} on {v.device}")
+        if has_v0:
+            v0_exp = _validate_and_expand_v0(v0, (B, L, H_KV, D), q.device)
+            if has_v_lam:
+                if v_logit.device != q.device or v_logit.ndim != 1 or int(v_logit.shape[0]) != H_KV:
+                    raise ValueError(
+                        f"v_logit must be shape ({H_KV},) on {q.device}, got {tuple(v_logit.shape)} on {v_logit.device}"
+                    )
+    return B, L, H_Q, H_KV, D, v0_exp
+
+
+def _check_fa3d_prep_bwd_operands(
+    q_in: torch.Tensor,
+    k_in: torch.Tensor,
+    v_in: torch.Tensor,
+    v0: torch.Tensor,
+    q_norm_w: torch.Tensor,
+    k_norm_w: torch.Tensor,
+    v_logit: torch.Tensor,
+    rstd_q: torch.Tensor,
+    rstd_k: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    dq_out: torch.Tensor,
+    dk_out: torch.Tensor,
+    dv_out: torch.Tensor,
+    n_prefix: int,
+    use_q_norm: bool,
+    use_k_norm: bool,
+    use_rope: bool,
+    process_v: bool,
+    has_v0: bool,
+    has_v_lam: bool,
+    out_bhld: bool,
+) -> tuple[Any, Any, int, int, int, torch.Tensor | None]:
+    B, L, H_Q, H_KV, D, v0_exp = _check_fa3d_prep_fwd_operands(
+        q_in, k_in, v_in, v0, q_norm_w, k_norm_w, v_logit, cos, sin,
+        n_prefix, use_q_norm, use_k_norm, use_rope, process_v, has_v0, has_v_lam,
+    )
+    dev = q_in.device
+    if use_q_norm:
+        if rstd_q.device != dev or rstd_q.ndim != 2 or tuple(rstd_q.shape) != (B * L, H_Q):
+            raise ValueError(f"rstd_q must be shape {(B * L, H_Q)} on {dev}, got {tuple(rstd_q.shape)} on {rstd_q.device}")
+    if use_k_norm:
+        if rstd_k.device != dev or rstd_k.ndim != 2 or tuple(rstd_k.shape) != (B * L, H_KV):
+            raise ValueError(f"rstd_k must be shape {(B * L, H_KV)} on {dev}, got {tuple(rstd_k.shape)} on {rstd_k.device}")
+    q_sh = (B, H_Q, L, D) if out_bhld else (B, L, H_Q, D)
+    kv_sh = (B, H_KV, L, D) if out_bhld else (B, L, H_KV, D)
+    if dq_out.device != dev or dq_out.ndim != 4 or tuple(dq_out.shape) != q_sh:
+        raise ValueError(f"dq_out must be shape {q_sh} on {dev}, got {tuple(dq_out.shape)} on {dq_out.device}")
+    if dk_out.device != dev or dk_out.ndim != 4 or tuple(dk_out.shape) != kv_sh:
+        raise ValueError(f"dk_out must be shape {kv_sh} on {dev}, got {tuple(dk_out.shape)} on {dk_out.device}")
+    if process_v:
+        if dv_out.device != dev or dv_out.ndim != 4 or tuple(dv_out.shape) != kv_sh:
+            raise ValueError(f"dv_out must be shape {kv_sh} on {dev}, got {tuple(dv_out.shape)} on {dv_out.device}")
+    return B, L, H_Q, H_KV, D, v0_exp
+
+
+def _fresh_contig(t: torch.Tensor, forbidden: set[Any]) -> torch.Tensor:
+    """Return a contiguous tensor whose storage aliases neither any input nor any earlier output."""
+    out = t if t.is_contiguous() else t.contiguous()
+    if out.untyped_storage() in forbidden:
+        out = out.clone(memory_format=torch.contiguous_format)
+    forbidden.add(out.untyped_storage())
+    return out
+
+
+def _fa3d_norm_and_rstd(x: torch.Tensor, eps: float) -> tuple[torch.Tensor, torch.Tensor]:
+    """Overflow-safe RMSNorm returning `(x_hat, rstd)` in `x.dtype` (`float32` or `float64`, #1882-3a)."""
+    if x.dtype == torch.float64:
+        amax = x.abs().amax(dim=-1, keepdim=True)
+        use_scale = (amax > 1e100) & torch.isfinite(amax)
+        scale = torch.where(use_scale, amax, torch.ones_like(amax))
+        xs = x / scale
+        eps_scaled = (float(eps) / scale) / scale
+        inv_rms_s = torch.rsqrt(xs.square().mean(dim=-1, keepdim=True) + eps_scaled)
+        x_hat = xs * inv_rms_s
+        rstd = (inv_rms_s / scale).squeeze(-1)
+        return x_hat, rstd
+    rstd = torch.rsqrt(x.square().mean(dim=-1) + float(eps))
+    return x * rstd.unsqueeze(-1), rstd
+
+
+def _fa3d_xhat_from_rstd(x: torch.Tensor, rstd_view: torch.Tensor, eps: float) -> torch.Tensor:
+    if x.dtype == torch.float64:
+        amax = x.abs().amax(dim=-1, keepdim=True)
+        use_scale = (amax > 1e100) & torch.isfinite(amax)
+        scale = torch.where(use_scale, amax, torch.ones_like(amax))
+        xs = x / scale
+        eps_scaled = (float(eps) / scale) / scale
+        ms_safe = torch.where(use_scale, xs.square().mean(dim=-1, keepdim=True) + eps_scaled, torch.ones_like(amax))
+        x_hat_big = xs * torch.rsqrt(ms_safe)
+        return torch.where(use_scale, x_hat_big, x * rstd_view)
+    return x * rstd_view
+
+
 @torch.library.custom_op("gb300_lab::vos_fa3d_qkv_prep_v1_fwd", mutates_args=())
 def _vos_fa3d_qkv_prep_v1_fwd(
     q: torch.Tensor,
@@ -499,63 +855,112 @@ def _vos_fa3d_qkv_prep_v1_fwd(
     has_v_lam: bool,
     out_bhld: bool,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    target_dtype = _resolve_cuda_compute_dtype(q)
-    qc = (q.to(dtype=target_dtype) if q.dtype != target_dtype else q).contiguous()
-    kc = (k.to(dtype=target_dtype) if k.dtype != target_dtype else k).contiguous()
-    vc = (v.to(dtype=target_dtype) if (process_v and v.dtype != target_dtype) else v).contiguous() if process_v else qc
-    v0c = (v0.to(dtype=target_dtype) if (process_v and has_v0 and v0.dtype != target_dtype) else v0).contiguous() if (process_v and has_v0) else vc
+    B, L, H_Q, H_KV, D, v0_exp = _check_fa3d_prep_fwd_operands(
+        q, k, v, v0, q_norm_w, k_norm_w, v_logit, cos, sin,
+        n_prefix, use_q_norm, use_k_norm, use_rope, process_v, has_v0, has_v_lam,
+    )
+    target_dtype = _fa3d_resolve_cuda_compute_dtype(q)
+    rstd_dt = torch.float64 if target_dtype == torch.float64 else torch.float32
+    qc = _resolve_neg(q.to(dtype=target_dtype) if q.dtype != target_dtype else q).contiguous()
+    kc = _resolve_neg(k.to(dtype=target_dtype) if k.dtype != target_dtype else k).contiguous()
+    # #1882-3b: do NOT pre-narrow `v` or `v0` to `target_dtype` (e.g. fp32 `v0=80000` -> fp16 `inf` before `0.5 * v0`).
+    if process_v:
+        v_dt_eff = _fa3d_resolve_cuda_compute_dtype(v)
+        vc = _resolve_neg(v.to(dtype=v_dt_eff) if v.dtype != v_dt_eff else v).contiguous()
+    else:
+        vc = qc
+    if process_v and has_v0:
+        assert v0_exp is not None
+        v0_dt_eff = _fa3d_resolve_cuda_compute_dtype(v0_exp)
+        v0c = _resolve_neg(v0_exp.to(dtype=v0_dt_eff) if v0_exp.dtype != v0_dt_eff else v0_exp).contiguous()
+    else:
+        v0c = vc
 
-    B, L, H_Q, D = qc.shape
-    H_KV = kc.shape[2]
     HALF_D = D // 2
 
     q_out_shape = (B, H_Q, L, D) if out_bhld else (B, L, H_Q, D)
     kv_out_shape = (B, H_KV, L, D) if out_bhld else (B, L, H_KV, D)
 
-    if _HAS_TRITON and qc.is_cuda and D % 2 == 0 and D <= 512:
+    can_triton_fwd = (
+        _HAS_TRITON
+        and qc.is_cuda
+        and qc.dtype in _LOWER_PRECISION_FP_DTYPES
+        and (not process_v or vc.dtype in _LOWER_PRECISION_FP_DTYPES)
+        and (not (process_v and has_v0) or v0c.dtype in _LOWER_PRECISION_FP_DTYPES)
+        and D % 2 == 0
+        and D <= 512
+    )
+    if can_triton_fwd:
         q_out = torch.empty(q_out_shape, device=qc.device, dtype=target_dtype)
         k_out = torch.empty(kv_out_shape, device=qc.device, dtype=target_dtype)
         v_out = torch.empty(kv_out_shape, device=qc.device, dtype=target_dtype) if process_v else torch.empty((0,), device=qc.device, dtype=target_dtype)
-        rstd_q = torch.empty((B * L, H_Q), device=qc.device, dtype=torch.float32) if use_q_norm else torch.empty((0,), device=qc.device, dtype=torch.float32)
-        rstd_k = torch.empty((B * L, H_KV), device=qc.device, dtype=torch.float32) if use_k_norm else torch.empty((0,), device=qc.device, dtype=torch.float32)
+        rstd_q = torch.empty((B * L, H_Q), device=qc.device, dtype=rstd_dt) if use_q_norm else torch.empty((0,), device=qc.device, dtype=rstd_dt)
+        rstd_k = torch.empty((B * L, H_KV), device=qc.device, dtype=rstd_dt) if use_k_norm else torch.empty((0,), device=qc.device, dtype=rstd_dt)
 
-        BLOCK_L = 16
-        BLOCK_HD = triton.next_power_of_2(HALF_D)
-        grid = (triton.cdiv(L, BLOCK_L), B)
-        _fa3d_qkv_prep_fwd_kernel[grid](
-            qc, kc, vc, v0c,
-            q_norm_w.contiguous(), k_norm_w.contiguous(),
-            v_logit.contiguous() if (process_v and has_v0 and has_v_lam) else q_norm_w.contiguous(),
-            cos.contiguous(), sin.contiguous(),
-            q_out, k_out, v_out if process_v else k_out,
-            rstd_q if use_q_norm else q_norm_w.contiguous(),
-            rstd_k if use_k_norm else k_norm_w.contiguous(),
-            L, n_prefix,
-            H_Q=H_Q, H_KV=H_KV, HALF_D=HALF_D, eps=float(eps),
-            USE_Q_NORM=use_q_norm, USE_K_NORM=use_k_norm, USE_ROPE=use_rope,
-            PROCESS_V=process_v, HAS_V0=has_v0, HAS_V_LAM=has_v_lam,
-            OUT_BHLD=out_bhld,
-            BLOCK_L=BLOCK_L, BLOCK_HD=BLOCK_HD,
-            num_warps=4,
-        )
+        if B > 0 and L > 0 and H_Q > 0 and H_KV > 0 and D > 0:
+            BLOCK_L = 16
+            BLOCK_HD = triton.next_power_of_2(HALF_D)
+            n_tiles_l = triton.cdiv(L, BLOCK_L)
+            qw_c = _resolve_neg(q_norm_w).contiguous()
+            kw_c = _resolve_neg(k_norm_w).contiguous()
+            vlam_c = _resolve_neg(v_logit).contiguous() if (process_v and has_v0 and has_v_lam) else qw_c
+            cos_c = _resolve_neg(cos).contiguous()
+            sin_c = _resolve_neg(sin).contiguous()
+            # #1882-3f: chunk `B` <= 32768 so CUDA `gridDim.y <= 65535` never overflows on large batches.
+            max_grid_b = 32768
+            with _cuda_dev_ctx(qc):
+                for b0 in range(0, B, max_grid_b):
+                    b1 = min(B, b0 + max_grid_b)
+                    b_cur = b1 - b0
+                    full_slice = b0 == 0 and b1 == B
+                    qc_s = qc if full_slice else qc[b0:b1]
+                    kc_s = kc if full_slice else kc[b0:b1]
+                    vc_s = (vc if full_slice else vc[b0:b1]) if process_v else qc_s
+                    v0c_s = (v0c if full_slice else v0c[b0:b1]) if (process_v and has_v0) else vc_s
+                    qo_s = q_out if full_slice else q_out[b0:b1]
+                    ko_s = k_out if full_slice else k_out[b0:b1]
+                    vo_s = (v_out if full_slice else v_out[b0:b1]) if process_v else ko_s
+                    rq_s = (rstd_q if full_slice else rstd_q[b0 * L : b1 * L]) if use_q_norm else qw_c
+                    rk_s = (rstd_k if full_slice else rstd_k[b0 * L : b1 * L]) if use_k_norm else kw_c
+                    _fa3d_qkv_prep_fwd_kernel[(n_tiles_l, b_cur)](
+                        qc_s, kc_s, vc_s, v0c_s,
+                        qw_c, kw_c,
+                        vlam_c,
+                        cos_c, sin_c,
+                        qo_s, ko_s, vo_s,
+                        rq_s,
+                        rk_s,
+                        L, n_prefix,
+                        H_Q=H_Q, H_KV=H_KV, HALF_D=HALF_D, eps=float(eps),
+                        USE_Q_NORM=use_q_norm, USE_K_NORM=use_k_norm, USE_ROPE=use_rope,
+                        PROCESS_V=process_v, HAS_V0=has_v0, HAS_V_LAM=has_v_lam,
+                        OUT_BHLD=out_bhld,
+                        BLOCK_L=BLOCK_L, BLOCK_HD=BLOCK_HD,
+                        num_warps=4,
+                    )
         return q_out, k_out, v_out, rstd_q, rstd_k
 
-    # Pure PyTorch fallback
-    qf, kf = qc.float(), kc.float()
+    # Pure PyTorch fallback (strictly non-aliasing custom_op contract; preserves float64 precision)
+    forbidden = {t.untyped_storage() for t in (q, k, v, v0, q_norm_w, k_norm_w, v_logit, cos, sin)}
+    acc_dt = torch.float64 if target_dtype == torch.float64 else torch.float32
+    qf, kf = qc.to(dtype=acc_dt), kc.to(dtype=acc_dt)
     if use_q_norm:
-        rstd_q = torch.rsqrt(qf.square().mean(dim=-1) + float(eps)).reshape(B * L, H_Q)
-        qf = qf * rstd_q.view(B, L, H_Q, 1) * q_norm_w.float()
+        xhat_q, rstd_q_acc = _fa3d_norm_and_rstd(qf, float(eps))
+        rstd_q = rstd_q_acc.to(dtype=rstd_dt).reshape(B * L, H_Q)
+        qf = xhat_q * q_norm_w.to(dtype=acc_dt)
     else:
-        rstd_q = torch.empty((0,), device=qc.device, dtype=torch.float32)
+        rstd_q = torch.empty((0,), device=qc.device, dtype=rstd_dt)
     if use_k_norm:
-        rstd_k = torch.rsqrt(kf.square().mean(dim=-1) + float(eps)).reshape(B * L, H_KV)
-        kf = kf * rstd_k.view(B, L, H_KV, 1) * k_norm_w.float()
+        xhat_k, rstd_k_acc = _fa3d_norm_and_rstd(kf, float(eps))
+        rstd_k = rstd_k_acc.to(dtype=rstd_dt).reshape(B * L, H_KV)
+        kf = xhat_k * k_norm_w.to(dtype=acc_dt)
     else:
-        rstd_k = torch.empty((0,), device=qc.device, dtype=torch.float32)
+        rstd_k = torch.empty((0,), device=qc.device, dtype=rstd_dt)
 
-    if use_rope:
-        c_t = cos.float()[None, :, None, :]
-        s_t = sin.float()[None, :, None, :]
+    if use_rope and n_prefix < L:
+        l_pat = L - int(n_prefix)
+        c_t = cos[:l_pat].to(dtype=acc_dt)[None, :, None, :]
+        s_t = sin[:l_pat].to(dtype=acc_dt)[None, :, None, :]
         def _rot(t: torch.Tensor) -> torch.Tensor:
             if n_prefix > 0:
                 pre, pat = t[:, :n_prefix], t[:, n_prefix:]
@@ -569,10 +974,19 @@ def _vos_fa3d_qkv_prep_v1_fwd(
     q_out = qf.to(dtype=target_dtype)
     k_out = kf.to(dtype=target_dtype)
     if process_v:
-        vf = vc.float()
+        v_acc_dt = (
+            torch.float64
+            if (
+                target_dtype == torch.float64
+                or vc.dtype == torch.float64
+                or (has_v0 and v0c.dtype == torch.float64)
+            )
+            else torch.float32
+        )
+        vf = vc.to(dtype=v_acc_dt)
         if has_v0:
-            lam = torch.sigmoid(v_logit.float()).view(1, 1, H_KV, 1) if has_v_lam else 0.5
-            vf = (1.0 - lam) * vf + lam * v0c.float()
+            lam = torch.sigmoid(v_logit.to(dtype=v_acc_dt)).view(1, 1, H_KV, 1) if has_v_lam else 0.5
+            vf = (1.0 - lam) * vf + lam * v0c.to(dtype=v_acc_dt)
         v_out = vf.to(dtype=target_dtype)
     else:
         v_out = torch.empty((0,), device=qc.device, dtype=target_dtype)
@@ -582,6 +996,12 @@ def _vos_fa3d_qkv_prep_v1_fwd(
         k_out = k_out.transpose(1, 2).contiguous()
         if process_v:
             v_out = v_out.transpose(1, 2).contiguous()
+
+    q_out = _fresh_contig(q_out, forbidden)
+    k_out = _fresh_contig(k_out, forbidden)
+    v_out = _fresh_contig(v_out, forbidden)
+    rstd_q = _fresh_contig(rstd_q, forbidden)
+    rstd_k = _fresh_contig(rstd_k, forbidden)
     return q_out, k_out, v_out, rstd_q, rstd_k
 
 
@@ -590,16 +1010,20 @@ def _(
     q, k, v, v0, q_norm_w, k_norm_w, v_logit, cos, sin,
     eps, n_prefix, use_q_norm, use_k_norm, use_rope, process_v, has_v0, has_v_lam, out_bhld,
 ):
-    B, L, H_Q, D = q.shape
-    H_KV = k.shape[2]
+    B, L, H_Q, H_KV, D, _ = _check_fa3d_prep_fwd_operands(
+        q, k, v, v0, q_norm_w, k_norm_w, v_logit, cos, sin,
+        n_prefix, use_q_norm, use_k_norm, use_rope, process_v, has_v0, has_v_lam,
+    )
+    target_dtype = _fa3d_resolve_cuda_compute_dtype(q)
+    rstd_dt = torch.float64 if target_dtype == torch.float64 else torch.float32
     q_sh = (B, H_Q, L, D) if out_bhld else (B, L, H_Q, D)
     kv_sh = (B, H_KV, L, D) if out_bhld else (B, L, H_KV, D)
     return (
-        torch.empty(q_sh, device=q.device, dtype=q.dtype),
-        torch.empty(kv_sh, device=q.device, dtype=q.dtype),
-        torch.empty(kv_sh, device=q.device, dtype=q.dtype) if process_v else torch.empty((0,), device=q.device, dtype=q.dtype),
-        torch.empty((B * L, H_Q), device=q.device, dtype=torch.float32) if use_q_norm else torch.empty((0,), device=q.device, dtype=torch.float32),
-        torch.empty((B * L, H_KV), device=q.device, dtype=torch.float32) if use_k_norm else torch.empty((0,), device=q.device, dtype=torch.float32),
+        torch.empty(q_sh, device=q.device, dtype=target_dtype),
+        torch.empty(kv_sh, device=q.device, dtype=target_dtype),
+        torch.empty(kv_sh, device=q.device, dtype=target_dtype) if process_v else torch.empty((0,), device=q.device, dtype=target_dtype),
+        torch.empty((B * L, H_Q), device=q.device, dtype=rstd_dt) if use_q_norm else torch.empty((0,), device=q.device, dtype=rstd_dt),
+        torch.empty((B * L, H_KV), device=q.device, dtype=rstd_dt) if use_k_norm else torch.empty((0,), device=q.device, dtype=rstd_dt),
     )
 
 
@@ -608,11 +1032,13 @@ def _vos_fa3d_qkv_prep_v1_fwd_autocast_cuda(
     eps, n_prefix, use_q_norm, use_k_norm, use_rope, process_v, has_v0, has_v_lam, out_bhld,
 ):
     dt = torch.get_autocast_dtype("cuda")
-    with torch._C._ExcludeDispatchKeyGuard(torch._C.DispatchKeySet(torch._C.DispatchKey.AutocastCUDA)):
-        q_c = q.to(dtype=dt) if (q.is_cuda and q.dtype == torch.float32) else q
-        k_c = k.to(dtype=dt) if (k.is_cuda and k.dtype == torch.float32) else k
-        v_c = v.to(dtype=dt) if (process_v and v.is_cuda and v.dtype == torch.float32) else v
-        v0_c = v0.to(dtype=dt) if (process_v and has_v0 and v0.is_cuda and v0.dtype == torch.float32) else v0
+    with torch.amp.autocast("cuda", enabled=False), torch._C._ExcludeDispatchKeyGuard(
+        torch._C.DispatchKeySet(torch._C.DispatchKey.AutocastCUDA)
+    ):
+        q_c = q.to(dtype=dt) if (q.is_cuda and q.dtype in _LOWER_PRECISION_FP_DTYPES and q.dtype != dt) else q
+        k_c = k.to(dtype=dt) if (k.is_cuda and k.dtype in _LOWER_PRECISION_FP_DTYPES and k.dtype != dt) else k
+        v_c = v.to(dtype=dt) if (process_v and v.is_cuda and v.dtype in _LOWER_PRECISION_FP_DTYPES and v.dtype != dt) else v
+        v0_c = v0.to(dtype=dt) if (process_v and has_v0 and v0.is_cuda and v0.dtype in _LOWER_PRECISION_FP_DTYPES and v0.dtype != dt) else v0
         return _vos_fa3d_qkv_prep_v1_fwd._opoverload(
             q_c, k_c, v_c, v0_c, q_norm_w, k_norm_w, v_logit, cos, sin,
             eps, n_prefix, use_q_norm, use_k_norm, use_rope, process_v, has_v0, has_v_lam, out_bhld,
@@ -653,20 +1079,44 @@ def _vos_fa3d_qkv_prep_v1_bwd(
     out_bhld: bool,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Returns `(dq_in, dk_in, dv_in, dv0, dq_norm_w, dk_norm_w, dv_logit)`."""
-    target_dtype = _resolve_cuda_compute_dtype(q_in)
-    qc = (q_in.to(dtype=target_dtype) if q_in.dtype != target_dtype else q_in).contiguous()
-    kc = (k_in.to(dtype=target_dtype) if k_in.dtype != target_dtype else k_in).contiguous()
-    vc = (v_in.to(dtype=target_dtype) if (process_v and v_in.dtype != target_dtype) else v_in).contiguous() if process_v else qc
-    v0c = (v0.to(dtype=target_dtype) if (process_v and has_v0 and v0.dtype != target_dtype) else v0).contiguous() if (process_v and has_v0) else vc
+    B, L, H_Q, H_KV, D, v0_exp = _check_fa3d_prep_bwd_operands(
+        q_in, k_in, v_in, v0, q_norm_w, k_norm_w, v_logit, rstd_q, rstd_k, cos, sin,
+        dq_out, dk_out, dv_out, n_prefix, use_q_norm, use_k_norm, use_rope, process_v, has_v0, has_v_lam, out_bhld,
+    )
+    # #1704-2, #1882-3b, & #1992-P1-7: preserve output grad dtypes (`q_dt`, `k_dt`, `v_dt`, `v0_dt`) while matching
+    # forward's compute-dtype casts (`fwd_qk_dt`, `fwd_v_dt`, `fwd_v0_dt`) used to form `rstd_q`, `rstd_k`, and `v_logit`.
+    q_dt = q_in.dtype
+    k_dt = k_in.dtype
+    v_dt = v_in.dtype if process_v else q_dt
+    v0_dt = v0.dtype if (process_v and has_v0) else q_dt
+    fwd_qk_dt = _fa3d_resolve_cuda_compute_dtype(q_in)
+    qc = _resolve_neg(q_in.to(dtype=fwd_qk_dt) if q_in.dtype != fwd_qk_dt else q_in).contiguous()
+    kc = _resolve_neg(k_in.to(dtype=fwd_qk_dt) if k_in.dtype != fwd_qk_dt else k_in).contiguous()
+    if process_v:
+        fwd_v_dt = _fa3d_resolve_cuda_compute_dtype(v_in)
+        vc = _resolve_neg(v_in.to(dtype=fwd_v_dt) if v_in.dtype != fwd_v_dt else v_in).contiguous()
+    else:
+        vc = qc
+    v0_orig_shape = tuple(int(s) for s in v0.shape) if (process_v and has_v0) else ()
+    if process_v and has_v0:
+        assert v0_exp is not None
+        fwd_v0_dt = _fa3d_resolve_cuda_compute_dtype(v0_exp)
+        v0c = _resolve_neg(v0_exp.to(dtype=fwd_v0_dt) if v0_exp.dtype != fwd_v0_dt else v0_exp).contiguous()
+    else:
+        v0c = vc
 
-    B, L, H_Q, D = qc.shape
-    H_KV = kc.shape[2]
     HALF_D = D // 2
 
-    # Ensure last-dim unit stride for zero-copy strided reads of (dq_out, dk_out, dv_out)
-    dqo = dq_out if dq_out.stride(-1) == 1 else dq_out.contiguous()
-    dko = dk_out if dk_out.stride(-1) == 1 else dk_out.contiguous()
-    dvo = (dv_out if dv_out.stride(-1) == 1 else dv_out.contiguous()) if process_v else dko
+    # Ensure last-dim unit stride, resolved sign/conj, and non-negative strides for zero-copy strided reads
+    dq_rn = _resolve_neg(dq_out)
+    dk_rn = _resolve_neg(dk_out)
+    dqo = dq_rn if (dq_rn.stride(-1) == 1 and all(s >= 0 for s in dq_rn.stride())) else dq_rn.contiguous()
+    dko = dk_rn if (dk_rn.stride(-1) == 1 and all(s >= 0 for s in dk_rn.stride())) else dk_rn.contiguous()
+    if process_v:
+        dv_rn = _resolve_neg(dv_out)
+        dvo = dv_rn if (dv_rn.stride(-1) == 1 and all(s >= 0 for s in dv_rn.stride())) else dv_rn.contiguous()
+    else:
+        dvo = dko
 
     if out_bhld:
         sq_b, sq_h, sq_l, _ = dqo.stride()
@@ -677,56 +1127,109 @@ def _vos_fa3d_qkv_prep_v1_bwd(
         sk_b, sk_l, sk_h, _ = dko.stride()
         sv_b, sv_l, sv_h, _ = dvo.stride()
 
-    if _HAS_TRITON and qc.is_cuda and D % 2 == 0 and D <= 512:
-        dq_in = torch.empty((B, L, H_Q, D), device=qc.device, dtype=target_dtype)
-        dk_in = torch.empty((B, L, H_KV, D), device=qc.device, dtype=target_dtype)
-        dv_in = torch.empty((B, L, H_KV, D), device=qc.device, dtype=target_dtype) if process_v else torch.empty((0,), device=qc.device, dtype=target_dtype)
-        dv0 = torch.empty((B, L, H_KV, D), device=qc.device, dtype=target_dtype) if (process_v and has_v0) else torch.empty((0,), device=qc.device, dtype=target_dtype)
+    can_triton_bwd = (
+        _HAS_TRITON
+        and qc.is_cuda
+        and qc.dtype in _LOWER_PRECISION_FP_DTYPES
+        and kc.dtype in _LOWER_PRECISION_FP_DTYPES
+        and (not process_v or vc.dtype in _LOWER_PRECISION_FP_DTYPES)
+        and (not (process_v and has_v0) or v0c.dtype in _LOWER_PRECISION_FP_DTYPES)
+        and dqo.dtype in _LOWER_PRECISION_FP_DTYPES
+        and dko.dtype in _LOWER_PRECISION_FP_DTYPES
+        and (not process_v or dvo.dtype in _LOWER_PRECISION_FP_DTYPES)
+        and D % 2 == 0
+        and D <= 512
+    )
+    if can_triton_bwd:
+        dq_in = torch.empty((B, L, H_Q, D), device=qc.device, dtype=q_dt)
+        dk_in = torch.empty((B, L, H_KV, D), device=qc.device, dtype=k_dt)
+        dv_in = torch.empty((B, L, H_KV, D), device=qc.device, dtype=v_dt) if process_v else torch.empty((0,), device=qc.device, dtype=v_dt)
+        dv0 = torch.empty((B, L, H_KV, D), device=qc.device, dtype=v0_dt) if (process_v and has_v0) else torch.empty((0,), device=qc.device, dtype=v0_dt)
 
-        BLOCK_L = 16
-        BLOCK_HD = triton.next_power_of_2(HALF_D)
-        n_tiles_l = triton.cdiv(L, BLOCK_L)
-        total_tiles = B * n_tiles_l
-        target_progs = 592
-        tiles_per_prog = max(1, triton.cdiv(total_tiles, target_progs))
-        n_progs = triton.cdiv(total_tiles, tiles_per_prog)
+        if B > 0 and L > 0 and H_Q > 0 and H_KV > 0 and D > 0:
+            BLOCK_L = 16
+            BLOCK_HD = triton.next_power_of_2(HALF_D)
+            n_tiles_l = triton.cdiv(L, BLOCK_L)
+            total_tiles = B * n_tiles_l
+            target_progs = 592
+            tiles_per_prog = max(1, triton.cdiv(total_tiles, target_progs))
+            n_progs = triton.cdiv(total_tiles, tiles_per_prog)
 
-        dqw_part = torch.empty((n_progs, D), device=qc.device, dtype=torch.float32) if use_q_norm else torch.empty((1,), device=qc.device, dtype=torch.float32)
-        dkw_part = torch.empty((n_progs, D), device=qc.device, dtype=torch.float32) if use_k_norm else torch.empty((1,), device=qc.device, dtype=torch.float32)
-        dvlam_part = torch.empty((n_progs, H_KV), device=qc.device, dtype=torch.float32) if (process_v and has_v0 and has_v_lam) else torch.empty((1,), device=qc.device, dtype=torch.float32)
+            dqw_part = torch.empty((n_progs, D), device=qc.device, dtype=torch.float32) if use_q_norm else torch.empty((1,), device=qc.device, dtype=torch.float32)
+            dkw_part = torch.empty((n_progs, D), device=qc.device, dtype=torch.float32) if use_k_norm else torch.empty((1,), device=qc.device, dtype=torch.float32)
+            dvlam_part = torch.empty((n_progs, H_KV), device=qc.device, dtype=torch.float32) if (process_v and has_v0 and has_v_lam) else torch.empty((1,), device=qc.device, dtype=torch.float32)
 
-        _fa3d_qkv_prep_bwd_kernel[(n_progs,)](
-            qc, kc, vc, v0c,
-            q_norm_w.contiguous(), k_norm_w.contiguous(),
-            v_logit.contiguous() if (process_v and has_v0 and has_v_lam) else q_norm_w.contiguous(),
-            rstd_q.contiguous() if use_q_norm else q_norm_w.contiguous(),
-            rstd_k.contiguous() if use_k_norm else k_norm_w.contiguous(),
-            cos.contiguous(), sin.contiguous(),
-            dqo, dko, dvo,
-            dq_in, dk_in, dv_in if process_v else dk_in, dv0 if (process_v and has_v0) else dk_in,
-            dqw_part, dkw_part, dvlam_part,
-            sq_b, sq_l, sq_h,
-            sk_b, sk_l, sk_h,
-            sv_b, sv_l, sv_h,
-            B, L, n_prefix,
-            n_tiles_l, total_tiles, tiles_per_prog,
-            H_Q=H_Q, H_KV=H_KV, HALF_D=HALF_D,
-            USE_Q_NORM=use_q_norm, USE_K_NORM=use_k_norm, USE_ROPE=use_rope,
-            PROCESS_V=process_v, HAS_V0=has_v0, HAS_V_LAM=has_v_lam,
-            BLOCK_L=BLOCK_L, BLOCK_HD=BLOCK_HD,
-            num_warps=4,
-        )
-        dqw = dqw_part.sum(dim=0).to(dtype=q_norm_w.dtype) if use_q_norm else torch.empty((0,), device=qc.device, dtype=q_norm_w.dtype)
-        dkw = dkw_part.sum(dim=0).to(dtype=k_norm_w.dtype) if use_k_norm else torch.empty((0,), device=qc.device, dtype=k_norm_w.dtype)
-        dvlam = dvlam_part.sum(dim=0).to(dtype=v_logit.dtype) if (process_v and has_v0 and has_v_lam) else torch.empty((0,), device=qc.device, dtype=v_logit.dtype)
+            qw_c = _resolve_neg(q_norm_w).contiguous()
+            kw_c = _resolve_neg(k_norm_w).contiguous()
+            vlam_c = _resolve_neg(v_logit).contiguous() if (process_v and has_v0 and has_v_lam) else qw_c
+            rq_c = _resolve_neg(rstd_q).contiguous() if use_q_norm else qw_c
+            rk_c = _resolve_neg(rstd_k).contiguous() if use_k_norm else kw_c
+            cos_c = _resolve_neg(cos).contiguous()
+            sin_c = _resolve_neg(sin).contiguous()
+            bwd_warps = 8 if (
+                qc.dtype == torch.float32
+                or kc.dtype == torch.float32
+                or dqo.dtype == torch.float32
+                or dko.dtype == torch.float32
+                or (process_v and (vc.dtype == torch.float32 or dvo.dtype == torch.float32))
+                or (process_v and has_v0 and v0c.dtype == torch.float32)
+            ) else 4
+            with _cuda_dev_ctx(qc):
+                _fa3d_qkv_prep_bwd_kernel[(n_progs,)](
+                    qc, kc, vc, v0c,
+                    qw_c, kw_c,
+                    vlam_c,
+                    rq_c,
+                    rk_c,
+                    cos_c, sin_c,
+                    dqo, dko, dvo,
+                    dq_in, dk_in, dv_in if process_v else dk_in, dv0 if (process_v and has_v0) else dk_in,
+                    dqw_part, dkw_part, dvlam_part,
+                    sq_b, sq_l, sq_h,
+                    sk_b, sk_l, sk_h,
+                    sv_b, sv_l, sv_h,
+                    B, L, n_prefix,
+                    n_tiles_l, total_tiles, tiles_per_prog,
+                    H_Q=H_Q, H_KV=H_KV, HALF_D=HALF_D,
+                    USE_Q_NORM=use_q_norm, USE_K_NORM=use_k_norm, USE_ROPE=use_rope,
+                    PROCESS_V=process_v, HAS_V0=has_v0, HAS_V_LAM=has_v_lam,
+                    BLOCK_L=BLOCK_L, BLOCK_HD=BLOCK_HD,
+                    num_warps=bwd_warps,
+                )
+            dqw = dqw_part.sum(dim=0).to(dtype=q_norm_w.dtype) if use_q_norm else torch.empty((0,), device=qc.device, dtype=q_norm_w.dtype)
+            dkw = dkw_part.sum(dim=0).to(dtype=k_norm_w.dtype) if use_k_norm else torch.empty((0,), device=qc.device, dtype=k_norm_w.dtype)
+            dvlam = dvlam_part.sum(dim=0).to(dtype=v_logit.dtype) if (process_v and has_v0 and has_v_lam) else torch.empty((0,), device=qc.device, dtype=v_logit.dtype)
+        else:
+            dqw = torch.zeros((D,), device=qc.device, dtype=q_norm_w.dtype) if use_q_norm else torch.empty((0,), device=qc.device, dtype=q_norm_w.dtype)
+            dkw = torch.zeros((D,), device=qc.device, dtype=k_norm_w.dtype) if use_k_norm else torch.empty((0,), device=qc.device, dtype=k_norm_w.dtype)
+            dvlam = torch.zeros((H_KV,), device=qc.device, dtype=v_logit.dtype) if (process_v and has_v0 and has_v_lam) else torch.empty((0,), device=qc.device, dtype=v_logit.dtype)
+
+        if process_v and has_v0 and v0_orig_shape != (B, L, H_KV, D):
+            red_dims = tuple(i for i in range(4) if v0_orig_shape[i] == 1 and (B, L, H_KV, D)[i] != 1)
+            dv0 = dv0.float().sum(dim=red_dims, keepdim=True).to(dtype=v0_dt).contiguous()
         return dq_in, dk_in, dv_in, dv0, dqw, dkw, dvlam
 
-    # Pure PyTorch reference fallback
-    dq_blhd = dqo.transpose(1, 2).float() if out_bhld else dqo.float()
-    dk_blhd = dko.transpose(1, 2).float() if out_bhld else dko.float()
-    if use_rope:
-        c_t = cos.float()[None, :, None, :]
-        s_t = sin.float()[None, :, None, :]
+    # Pure PyTorch reference fallback (strictly non-aliasing custom_op contract; preserves float64 precision)
+    forbidden = {
+        t.untyped_storage()
+        for t in (q_in, k_in, v_in, v0, q_norm_w, k_norm_w, v_logit, rstd_q, rstd_k, cos, sin, dq_out, dk_out, dv_out)
+    }
+    qk_acc_dt = (
+        torch.float64
+        if (
+            q_dt == torch.float64
+            or k_dt == torch.float64
+            or dqo.dtype == torch.float64
+            or dko.dtype == torch.float64
+        )
+        else torch.float32
+    )
+    dq_blhd = dqo.transpose(1, 2).to(dtype=qk_acc_dt) if out_bhld else dqo.to(dtype=qk_acc_dt)
+    dk_blhd = dko.transpose(1, 2).to(dtype=qk_acc_dt) if out_bhld else dko.to(dtype=qk_acc_dt)
+    if use_rope and n_prefix < L:
+        l_pat = L - int(n_prefix)
+        c_t = cos[:l_pat].to(dtype=qk_acc_dt)[None, :, None, :]
+        s_t = sin[:l_pat].to(dtype=qk_acc_dt)[None, :, None, :]
         def _inv_rot(t: torch.Tensor) -> torch.Tensor:
             if n_prefix > 0:
                 pre, pat = t[:, :n_prefix], t[:, n_prefix:]
@@ -740,48 +1243,71 @@ def _vos_fa3d_qkv_prep_v1_bwd(
         duq, duk = dq_blhd, dk_blhd
 
     if use_q_norm:
-        rq = rstd_q.view(B, L, H_Q, 1).float()
-        xhq = qc.float() * rq
+        qf_acc = qc.to(dtype=qk_acc_dt)
+        rq = rstd_q.view(B, L, H_Q, 1).to(dtype=qk_acc_dt)
+        xhq = _fa3d_xhat_from_rstd(qf_acc, rq, 0.0)
         dqw = (duq * xhq).sum(dim=(0, 1, 2)).to(dtype=q_norm_w.dtype)
-        wduq = duq * q_norm_w.float()
+        wduq = duq * q_norm_w.to(dtype=qk_acc_dt)
         cq = (wduq * xhq).mean(dim=-1, keepdim=True)
-        dq_in = ((wduq - xhq * cq) * rq).to(dtype=target_dtype)
+        dq_in = ((wduq - xhq * cq) * rq).to(dtype=q_dt)
     else:
-        dq_in = duq.to(dtype=target_dtype)
+        dq_in = duq.to(dtype=q_dt)
         dqw = torch.empty((0,), device=qc.device, dtype=q_norm_w.dtype)
 
     if use_k_norm:
-        rk = rstd_k.view(B, L, H_KV, 1).float()
-        xhk = kc.float() * rk
+        kf_acc = kc.to(dtype=qk_acc_dt)
+        rk = rstd_k.view(B, L, H_KV, 1).to(dtype=qk_acc_dt)
+        xhk = _fa3d_xhat_from_rstd(kf_acc, rk, 0.0)
         dkw = (duk * xhk).sum(dim=(0, 1, 2)).to(dtype=k_norm_w.dtype)
-        wduk = duk * k_norm_w.float()
+        wduk = duk * k_norm_w.to(dtype=qk_acc_dt)
         ck = (wduk * xhk).mean(dim=-1, keepdim=True)
-        dk_in = ((wduk - xhk * ck) * rk).to(dtype=target_dtype)
+        dk_in = ((wduk - xhk * ck) * rk).to(dtype=k_dt)
     else:
-        dk_in = duk.to(dtype=target_dtype)
+        dk_in = duk.to(dtype=k_dt)
         dkw = torch.empty((0,), device=qc.device, dtype=k_norm_w.dtype)
 
     if process_v:
-        dv_blhd = dvo.transpose(1, 2).float() if out_bhld else dvo.float()
+        v_acc_dt = (
+            torch.float64
+            if (
+                v_dt == torch.float64
+                or v0_dt == torch.float64
+                or dvo.dtype == torch.float64
+                or (has_v0 and has_v_lam and v_logit.dtype == torch.float64)
+            )
+            else torch.float32
+        )
+        dv_blhd = dvo.transpose(1, 2).to(dtype=v_acc_dt) if out_bhld else dvo.to(dtype=v_acc_dt)
         if has_v0:
-            lam = torch.sigmoid(v_logit.float()).view(1, 1, H_KV, 1) if has_v_lam else 0.5
-            dv_in = ((1.0 - lam) * dv_blhd).to(dtype=target_dtype)
-            dv0 = (lam * dv_blhd).to(dtype=target_dtype)
+            lam = torch.sigmoid(v_logit.to(dtype=v_acc_dt)).view(1, 1, H_KV, 1) if has_v_lam else 0.5
+            dv_in = ((1.0 - lam) * dv_blhd).to(dtype=v_dt)
+            dv0_f = lam * dv_blhd
+            if v0_orig_shape != (B, L, H_KV, D):
+                red_dims = tuple(i for i in range(4) if v0_orig_shape[i] == 1 and (B, L, H_KV, D)[i] != 1)
+                dv0_f = dv0_f.sum(dim=red_dims, keepdim=True)
+            dv0 = dv0_f.to(dtype=v0_dt)
             if has_v_lam:
-                dlam = (dv_blhd * (v0c.float() - vc.float())).sum(dim=(0, 1, 3))
-                lam_1d = torch.sigmoid(v_logit.float())
+                dlam = (dv_blhd * (v0c.to(dtype=v_acc_dt) - vc.to(dtype=v_acc_dt))).sum(dim=(0, 1, 3))
+                lam_1d = torch.sigmoid(v_logit.to(dtype=v_acc_dt))
                 dvlam = (dlam * lam_1d * (1.0 - lam_1d)).to(dtype=v_logit.dtype)
             else:
                 dvlam = torch.empty((0,), device=qc.device, dtype=v_logit.dtype)
         else:
-            dv_in = dv_blhd.to(dtype=target_dtype)
-            dv0 = torch.empty((0,), device=qc.device, dtype=target_dtype)
+            dv_in = dv_blhd.to(dtype=v_dt)
+            dv0 = torch.empty((0,), device=qc.device, dtype=v0_dt)
             dvlam = torch.empty((0,), device=qc.device, dtype=v_logit.dtype)
     else:
-        dv_in = torch.empty((0,), device=qc.device, dtype=target_dtype)
-        dv0 = torch.empty((0,), device=qc.device, dtype=target_dtype)
+        dv_in = torch.empty((0,), device=qc.device, dtype=v_dt)
+        dv0 = torch.empty((0,), device=qc.device, dtype=v0_dt)
         dvlam = torch.empty((0,), device=qc.device, dtype=v_logit.dtype)
 
+    dq_in = _fresh_contig(dq_in, forbidden)
+    dk_in = _fresh_contig(dk_in, forbidden)
+    dv_in = _fresh_contig(dv_in, forbidden)
+    dv0 = _fresh_contig(dv0, forbidden)
+    dqw = _fresh_contig(dqw, forbidden)
+    dkw = _fresh_contig(dkw, forbidden)
+    dvlam = _fresh_contig(dvlam, forbidden)
     return dq_in, dk_in, dv_in, dv0, dqw, dkw, dvlam
 
 
@@ -790,14 +1316,20 @@ def _(
     q_in, k_in, v_in, v0, q_norm_w, k_norm_w, v_logit, rstd_q, rstd_k, cos, sin,
     dq_out, dk_out, dv_out, n_prefix, use_q_norm, use_k_norm, use_rope, process_v, has_v0, has_v_lam, out_bhld,
 ):
-    B, L, H_Q, D = q_in.shape
-    H_KV = k_in.shape[2]
-    dt = q_in.dtype
+    B, L, H_Q, H_KV, D, _ = _check_fa3d_prep_bwd_operands(
+        q_in, k_in, v_in, v0, q_norm_w, k_norm_w, v_logit, rstd_q, rstd_k, cos, sin,
+        dq_out, dk_out, dv_out, n_prefix, use_q_norm, use_k_norm, use_rope, process_v, has_v0, has_v_lam, out_bhld,
+    )
+    q_dt = q_in.dtype
+    k_dt = k_in.dtype
+    v_dt = v_in.dtype if process_v else q_dt
+    v0_dt = v0.dtype if (process_v and has_v0) else q_dt
+    v0_sh = tuple(v0.shape) if (process_v and has_v0) else (0,)
     return (
-        torch.empty((B, L, H_Q, D), device=q_in.device, dtype=dt),
-        torch.empty((B, L, H_KV, D), device=q_in.device, dtype=dt),
-        torch.empty((B, L, H_KV, D), device=q_in.device, dtype=dt) if process_v else torch.empty((0,), device=q_in.device, dtype=dt),
-        torch.empty((B, L, H_KV, D), device=q_in.device, dtype=dt) if (process_v and has_v0) else torch.empty((0,), device=q_in.device, dtype=dt),
+        torch.empty((B, L, H_Q, D), device=q_in.device, dtype=q_dt),
+        torch.empty((B, L, H_KV, D), device=q_in.device, dtype=k_dt),
+        torch.empty((B, L, H_KV, D), device=q_in.device, dtype=v_dt) if process_v else torch.empty((0,), device=q_in.device, dtype=v_dt),
+        torch.empty(v0_sh, device=q_in.device, dtype=v0_dt) if (process_v and has_v0) else torch.empty((0,), device=q_in.device, dtype=v0_dt),
         torch.empty((D,), device=q_in.device, dtype=q_norm_w.dtype) if use_q_norm else torch.empty((0,), device=q_in.device, dtype=q_norm_w.dtype),
         torch.empty((D,), device=q_in.device, dtype=k_norm_w.dtype) if use_k_norm else torch.empty((0,), device=q_in.device, dtype=k_norm_w.dtype),
         torch.empty((H_KV,), device=q_in.device, dtype=v_logit.dtype) if (process_v and has_v0 and has_v_lam) else torch.empty((0,), device=q_in.device, dtype=v_logit.dtype),
@@ -808,12 +1340,11 @@ def _vos_fa3d_qkv_prep_v1_bwd_autocast_cuda(
     _keyset, q_in, k_in, v_in, v0, q_norm_w, k_norm_w, v_logit, rstd_q, rstd_k, cos, sin,
     dq_out, dk_out, dv_out, n_prefix, use_q_norm, use_k_norm, use_rope, process_v, has_v0, has_v_lam, out_bhld,
 ):
-    dt = torch.get_autocast_dtype("cuda")
-    with torch._C._ExcludeDispatchKeyGuard(torch._C.DispatchKeySet(torch._C.DispatchKey.AutocastCUDA)):
-        q_c = q_in.to(dtype=dt) if (q_in.is_cuda and q_in.dtype == torch.float32) else q_in
-        k_c = k_in.to(dtype=dt) if (k_in.is_cuda and k_in.dtype == torch.float32) else k_in
+    with torch.amp.autocast("cuda", enabled=False), torch._C._ExcludeDispatchKeyGuard(
+        torch._C.DispatchKeySet(torch._C.DispatchKey.AutocastCUDA)
+    ):
         return _vos_fa3d_qkv_prep_v1_bwd._opoverload(
-            q_c, k_c, v_in, v0, q_norm_w, k_norm_w, v_logit, rstd_q, rstd_k, cos, sin,
+            q_in, k_in, v_in, v0, q_norm_w, k_norm_w, v_logit, rstd_q, rstd_k, cos, sin,
             dq_out, dk_out, dv_out, n_prefix, use_q_norm, use_k_norm, use_rope, process_v, has_v0, has_v_lam, out_bhld,
         )
 
@@ -826,6 +1357,255 @@ _vos_fa3d_qkv_prep_v1_bwd._lib.impl(
 )
 
 
+@torch.library.custom_op("gb300_lab::vos_fa3d_rope_cs_bwd_v1", mutates_args=())
+def _vos_fa3d_rope_cs_bwd_v1(
+    q_in: torch.Tensor,
+    k_in: torch.Tensor,
+    q_norm_w: torch.Tensor,
+    k_norm_w: torch.Tensor,
+    rstd_q: torch.Tensor,
+    rstd_k: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    dq_out: torch.Tensor,
+    dk_out: torch.Tensor,
+    eps: float,
+    n_prefix: int,
+    use_q_norm: bool,
+    use_k_norm: bool,
+    out_bhld: bool,
+    has_dq: bool = True,
+    has_dk: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Exact FP32/FP64 `(dcos, dsin)` backward for learnable RoPE tables (autocast- & unused-branch `NaN`-safe, #1882-3c)."""
+    forbidden = {
+        t.untyped_storage() for t in (q_in, k_in, q_norm_w, k_norm_w, rstd_q, rstd_k, cos, sin, dq_out, dk_out)
+    }
+    B, L, H_Q, _D = q_in.shape
+    H_KV = k_in.shape[2]
+    np_i = int(n_prefix)
+    if int(B) == 0 or int(L) <= np_i or (not has_dq and not has_dk):
+        dcos = _fresh_contig(torch.zeros_like(cos), forbidden)
+        dsin = _fresh_contig(torch.zeros_like(sin), forbidden)
+        return dcos, dsin
+
+    acc_dt = (
+        torch.float64
+        if (
+            q_in.dtype == torch.float64
+            or k_in.dtype == torch.float64
+            or cos.dtype == torch.float64
+            or sin.dtype == torch.float64
+            or (has_dq and dq_out.dtype == torch.float64)
+            or (has_dk and dk_out.dtype == torch.float64)
+        )
+        else torch.float32
+    )
+    l_pat = int(L) - np_i
+    dcos_pat: torch.Tensor | None = None
+    dsin_pat: torch.Tensor | None = None
+
+    fwd_qk_dt = _fa3d_resolve_cuda_compute_dtype(q_in)
+    if has_dq:
+        dq_blhd = (dq_out.transpose(1, 2) if out_bhld else dq_out)[:, np_i:].to(dtype=acc_dt)
+        q_cast = q_in.to(dtype=fwd_qk_dt) if q_in.dtype != fwd_qk_dt else q_in
+        q_pat = q_cast[:, np_i:].to(dtype=acc_dt)
+        if use_q_norm:
+            if q_cast.dtype == torch.float64 and rstd_q.dtype != torch.float64:
+                xhq, _ = _fa3d_norm_and_rstd(q_pat, float(eps))
+            else:
+                rq = rstd_q.view(B, L, H_Q, 1)[:, np_i:].to(dtype=acc_dt)
+                xhq = _fa3d_xhat_from_rstd(q_pat, rq, float(eps))
+            uq = xhq * q_norm_w.to(dtype=acc_dt)
+        else:
+            uq = q_pat
+        uq1, uq2 = uq.chunk(2, dim=-1)
+        dyq1, dyq2 = dq_blhd.chunk(2, dim=-1)
+        dcos_pat = (dyq1 * uq1 + dyq2 * uq2).sum(dim=(0, 2))
+        dsin_pat = (-dyq1 * uq2 + dyq2 * uq1).sum(dim=(0, 2))
+
+    if has_dk:
+        dk_blhd = (dk_out.transpose(1, 2) if out_bhld else dk_out)[:, np_i:].to(dtype=acc_dt)
+        k_cast = k_in.to(dtype=fwd_qk_dt) if k_in.dtype != fwd_qk_dt else k_in
+        k_pat = k_cast[:, np_i:].to(dtype=acc_dt)
+        if use_k_norm:
+            if k_cast.dtype == torch.float64 and rstd_k.dtype != torch.float64:
+                xhk, _ = _fa3d_norm_and_rstd(k_pat, float(eps))
+            else:
+                rk = rstd_k.view(B, L, H_KV, 1)[:, np_i:].to(dtype=acc_dt)
+                xhk = _fa3d_xhat_from_rstd(k_pat, rk, float(eps))
+            uk = xhk * k_norm_w.to(dtype=acc_dt)
+        else:
+            uk = k_pat
+        uk1, uk2 = uk.chunk(2, dim=-1)
+        dyk1, dyk2 = dk_blhd.chunk(2, dim=-1)
+        dcos_k = (dyk1 * uk1 + dyk2 * uk2).sum(dim=(0, 2))
+        dsin_k = (-dyk1 * uk2 + dyk2 * uk1).sum(dim=(0, 2))
+        dcos_pat = dcos_k if dcos_pat is None else (dcos_pat + dcos_k)
+        dsin_pat = dsin_k if dsin_pat is None else (dsin_pat + dsin_k)
+
+    assert dcos_pat is not None and dsin_pat is not None
+    if int(cos.shape[0]) > l_pat:
+        pad_rows = int(cos.shape[0]) - l_pat
+        dcos_pat = F.pad(dcos_pat, (0, 0, 0, pad_rows))
+        dsin_pat = F.pad(dsin_pat, (0, 0, 0, pad_rows))
+
+    dcos = _fresh_contig(dcos_pat.to(dtype=cos.dtype), forbidden)
+    dsin = _fresh_contig(dsin_pat.to(dtype=sin.dtype), forbidden)
+    return dcos, dsin
+
+
+@_vos_fa3d_rope_cs_bwd_v1.register_fake
+def _(
+    q_in, k_in, q_norm_w, k_norm_w, rstd_q, rstd_k, cos, sin,
+    dq_out, dk_out, eps, n_prefix, use_q_norm, use_k_norm, out_bhld,
+    has_dq=True, has_dk=True,
+):
+    return (
+        torch.empty_like(cos, memory_format=torch.contiguous_format),
+        torch.empty_like(sin, memory_format=torch.contiguous_format),
+    )
+
+
+def _vos_fa3d_rope_cs_bwd_autocast_cuda(
+    _keyset, q_in, k_in, q_norm_w, k_norm_w, rstd_q, rstd_k, cos, sin,
+    dq_out, dk_out, eps, n_prefix, use_q_norm, use_k_norm, out_bhld,
+    has_dq=True, has_dk=True,
+):
+    with torch.amp.autocast("cuda", enabled=False), torch._C._ExcludeDispatchKeyGuard(
+        torch._C.DispatchKeySet(torch._C.DispatchKey.AutocastCUDA)
+    ):
+        return _vos_fa3d_rope_cs_bwd_v1._opoverload(
+            q_in, k_in, q_norm_w, k_norm_w, rstd_q, rstd_k, cos, sin,
+            dq_out, dk_out, eps, n_prefix, use_q_norm, use_k_norm, out_bhld,
+            has_dq, has_dk,
+        )
+
+
+_vos_fa3d_rope_cs_bwd_v1._lib.impl(
+    _vos_fa3d_rope_cs_bwd_v1._name,
+    _vos_fa3d_rope_cs_bwd_autocast_cuda,
+    "AutocastCUDA",
+    with_keyset=True,
+)
+
+
+def _vos_fa3d_qkv_prep_v1_setup_ctx(ctx: Any, inputs: tuple[Any, ...], output: Any) -> None:
+    (
+        q, k, v, v0, q_norm_w, k_norm_w, v_logit, cos, sin,
+        eps, n_prefix, use_q_norm, use_k_norm, use_rope, process_v, has_v0, has_v_lam, out_bhld,
+    ) = inputs
+    q_out, _k_out, _v_out, rstd_q, rstd_k = output
+    ctx.set_materialize_grads(False)
+    ctx.save_for_backward(
+        _prep_save_for_bwd(q),
+        _prep_save_for_bwd(k),
+        _prep_save_for_bwd(v),
+        _prep_save_for_bwd(v0),
+        _prep_save_for_bwd(q_norm_w),
+        _prep_save_for_bwd(k_norm_w),
+        _prep_save_for_bwd(v_logit),
+        _prep_save_for_bwd(rstd_q),
+        _prep_save_for_bwd(rstd_k),
+        _prep_save_for_bwd(cos),
+        _prep_save_for_bwd(sin),
+    )
+    ctx.meta = (
+        float(eps),
+        int(n_prefix),
+        bool(use_q_norm),
+        bool(use_k_norm),
+        bool(use_rope),
+        bool(process_v),
+        bool(has_v0),
+        bool(has_v_lam),
+        bool(out_bhld),
+        q_out.dtype,
+    )
+
+
+def _vos_fa3d_qkv_prep_v1_autograd_bwd(
+    ctx: Any,
+    dq_out: torch.Tensor | None,
+    dk_out: torch.Tensor | None,
+    dv_out: torch.Tensor | None,
+    _drstd_q: torch.Tensor | None,
+    _drstd_k: torch.Tensor | None,
+):
+    if dq_out is None and dk_out is None and dv_out is None:
+        return (None,) * 18
+    if not any(bool(ctx.needs_input_grad[i]) for i in range(9)):
+        return (None,) * 18
+
+    q, k, v, v0_arg, qw_arg, kw_arg, vlam_arg, rstd_q, rstd_k, cos_arg, sin_arg = ctx.saved_tensors
+    (
+        eps, n_prefix, use_q_norm, use_k_norm, use_rope,
+        process_v, has_v0, has_v_lam, out_bhld, out_dtype,
+    ) = ctx.meta
+    B, L, H_Q, D = q.shape
+    H_KV = k.shape[2]
+    q_sh = (B, H_Q, L, D) if out_bhld else (B, L, H_Q, D)
+    kv_sh = (B, H_KV, L, D) if out_bhld else (B, L, H_KV, D)
+    has_dq = dq_out is not None
+    has_dk = dk_out is not None
+    has_dv = bool(process_v and dv_out is not None)
+    dqo = dq_out if has_dq else torch.zeros(q_sh, device=q.device, dtype=out_dtype)
+    dko = dk_out if has_dk else torch.zeros(kv_sh, device=k.device, dtype=out_dtype)
+    use_qn_bwd = bool(use_q_norm and has_dq)
+    use_kn_bwd = bool(use_k_norm and has_dk)
+    proc_v_bwd = bool(process_v and has_dv)
+    has_v0_bwd = bool(proc_v_bwd and has_v0)
+    has_vlam_bwd = bool(has_v0_bwd and has_v_lam)
+    dvo = dv_out if proc_v_bwd else dko
+
+    need_dcos = bool(use_rope and ctx.needs_input_grad[7])
+    need_dsin = bool(use_rope and ctx.needs_input_grad[8])
+    dcos_raw: torch.Tensor | None = None
+    dsin_raw: torch.Tensor | None = None
+    with torch.amp.autocast("cuda", enabled=False):
+        dq_in, dk_in, dv_in_raw, dv0_raw, dqw_raw, dkw_raw, dvlam_raw = _vos_fa3d_qkv_prep_v1_bwd(
+            q, k, v, v0_arg, qw_arg, kw_arg, vlam_arg, rstd_q, rstd_k, cos_arg, sin_arg,
+            dqo, dko, dvo,
+            n_prefix, use_qn_bwd, use_kn_bwd, use_rope, proc_v_bwd, has_v0_bwd, has_vlam_bwd, out_bhld,
+        )
+        if need_dcos or need_dsin:
+            dcos_raw, dsin_raw = _vos_fa3d_rope_cs_bwd_v1(
+                q, k, qw_arg, kw_arg, rstd_q, rstd_k, cos_arg, sin_arg,
+                dqo, dko, eps, n_prefix, use_q_norm, use_k_norm, out_bhld,
+                has_dq, has_dk,
+            )
+
+    dq_ret = (dq_in if has_dq else torch.zeros_like(q)) if ctx.needs_input_grad[0] else None
+    dk_ret = (dk_in if has_dk else torch.zeros_like(k)) if ctx.needs_input_grad[1] else None
+    if process_v and ctx.needs_input_grad[2]:
+        dv_ret = dv_in_raw if proc_v_bwd else torch.zeros_like(v)
+    else:
+        dv_ret = None
+    if process_v and has_v0 and ctx.needs_input_grad[3]:
+        dv0_ret = dv0_raw if has_v0_bwd else torch.zeros_like(v0_arg)
+    else:
+        dv0_ret = None
+    dqw_ret = (dqw_raw if use_qn_bwd else torch.zeros_like(qw_arg)) if (use_q_norm and ctx.needs_input_grad[4]) else None
+    dkw_ret = (dkw_raw if use_kn_bwd else torch.zeros_like(kw_arg)) if (use_k_norm and ctx.needs_input_grad[5]) else None
+    dvlam_ret = (
+        (dvlam_raw if has_vlam_bwd else torch.zeros_like(vlam_arg))
+        if (process_v and has_v0 and has_v_lam and ctx.needs_input_grad[6])
+        else None
+    )
+    return (
+        dq_ret, dk_ret, dv_ret, dv0_ret, dqw_ret, dkw_ret, dvlam_ret,
+        dcos_raw if need_dcos else None,
+        dsin_raw if need_dsin else None,
+        None, None, None, None, None, None, None, None, None,
+    )
+
+
+_vos_fa3d_qkv_prep_v1_fwd.register_autograd(
+    _vos_fa3d_qkv_prep_v1_autograd_bwd,
+    setup_context=_vos_fa3d_qkv_prep_v1_setup_ctx,
+)
+
+
 @torch.library.custom_op("gb300_lab::mxfp8_quant_bhld_to_blc_v1", mutates_args=())
 def _mxfp8_quant_bhld_to_blc_v1(
     x_bhld: torch.Tensor,
@@ -833,9 +1613,9 @@ def _mxfp8_quant_bhld_to_blc_v1(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     if x_bhld.ndim != 4:
         raise ValueError(f"Expected 4D [B, H, L, D] tensor, got shape {tuple(x_bhld.shape)}")
-    target_dtype = _resolve_cuda_compute_dtype(x_bhld)
-    xc = x_bhld.to(dtype=target_dtype) if x_bhld.dtype != target_dtype else x_bhld
-    if xc.stride(-1) != 1:
+    target_dtype = _fa3d_resolve_cuda_compute_dtype(x_bhld)
+    xc = _resolve_neg(x_bhld.to(dtype=target_dtype) if x_bhld.dtype != target_dtype else x_bhld)
+    if xc.stride(-1) != 1 or any(s < 0 for s in xc.stride()):
         xc = xc.contiguous()
     B, H, L, D = xc.shape
     C = H * D
@@ -844,10 +1624,18 @@ def _mxfp8_quant_bhld_to_blc_v1(
     R = B * L
     R_pad = _pad_up(R, 32)
     out_fp8 = torch.float8_e4m3fn
+    num_r_tiles = _ceil_div(R_pad, 128)
+    num_c_tiles = _ceil_div(C, 128)
 
-    if _HAS_TRITON and xc.is_cuda:
-        num_r_tiles = _ceil_div(R_pad, 128)
-        num_c_tiles = _ceil_div(C, 128)
+    if R == 0 or C == 0:
+        return (
+            torch.empty((R_pad, C), device=xc.device, dtype=out_fp8),
+            torch.empty((num_r_tiles * 128, num_c_tiles * 4), device=xc.device, dtype=torch.float8_e8m0fnu),
+            torch.empty((C, R_pad), device=xc.device, dtype=out_fp8) if dual_axis else torch.empty((0,), device=xc.device, dtype=out_fp8),
+            torch.empty((num_c_tiles * 128, num_r_tiles * 4), device=xc.device, dtype=torch.float8_e8m0fnu) if dual_axis else torch.empty((0,), device=xc.device, dtype=torch.float8_e8m0fnu),
+        )
+
+    if _HAS_TRITON and xc.is_cuda and xc.dtype in _LOWER_PRECISION_FP_DTYPES:
         q_row = torch.empty((R_pad, C), device=xc.device, dtype=out_fp8)
         s_row_u8 = torch.empty((num_r_tiles * 128, num_c_tiles * 4), device=xc.device, dtype=torch.uint8)
         if dual_axis:
@@ -858,21 +1646,22 @@ def _mxfp8_quant_bhld_to_blc_v1(
             s_col_u8 = torch.empty((0,), device=xc.device, dtype=torch.uint8)
 
         sb, sh, sl, _ = xc.stride()
-        _mxfp8_quant_bhld_to_blc_kernel[(num_r_tiles, num_c_tiles)](
-            xc,
-            q_row,
-            s_row_u8.view(-1),
-            q_col_t if dual_axis else q_row,
-            s_col_u8.view(-1) if dual_axis else s_row_u8.view(-1),
-            sb, sh, sl,
-            L, R, R_pad, C,
-            D=D,
-            num_r_tiles=num_r_tiles,
-            num_c_tiles=num_c_tiles,
-            FP8_MAX=FP8_E4M3_MAX,
-            DUAL_AXIS=dual_axis,
-            num_warps=4,
-        )
+        with _cuda_dev_ctx(xc):
+            _mxfp8_quant_bhld_to_blc_kernel[(num_r_tiles, num_c_tiles)](
+                xc,
+                q_row,
+                s_row_u8.view(-1),
+                q_col_t if dual_axis else q_row,
+                s_col_u8.view(-1) if dual_axis else s_row_u8.view(-1),
+                sb, sh, sl,
+                L, R, R_pad, C,
+                D=D,
+                num_r_tiles=num_r_tiles,
+                num_c_tiles=num_c_tiles,
+                FP8_MAX=FP8_E4M3_MAX,
+                DUAL_AXIS=dual_axis,
+                num_warps=8,
+            )
         return q_row, s_row_u8.view(torch.float8_e8m0fnu), q_col_t, s_col_u8.view(torch.float8_e8m0fnu)
 
     x_2d = xc.transpose(1, 2).reshape(R, C).contiguous()
@@ -908,8 +1697,14 @@ def _(x_bhld: torch.Tensor, dual_axis: bool):
 
 def _mxfp8_quant_bhld_to_blc_autocast_cuda(_keyset, x_bhld: torch.Tensor, dual_axis: bool):
     dt = torch.get_autocast_dtype("cuda")
-    with torch._C._ExcludeDispatchKeyGuard(torch._C.DispatchKeySet(torch._C.DispatchKey.AutocastCUDA)):
-        x_c = x_bhld.to(dtype=dt) if (x_bhld.is_cuda and x_bhld.dtype == torch.float32) else x_bhld
+    with torch.amp.autocast("cuda", enabled=False), torch._C._ExcludeDispatchKeyGuard(
+        torch._C.DispatchKeySet(torch._C.DispatchKey.AutocastCUDA)
+    ):
+        x_c = (
+            x_bhld.to(dtype=dt)
+            if (x_bhld.is_cuda and x_bhld.dtype in _LOWER_PRECISION_FP_DTYPES and x_bhld.dtype != dt)
+            else x_bhld
+        )
         return _mxfp8_quant_bhld_to_blc_v1._opoverload(x_c, dual_axis)
 
 
@@ -929,7 +1724,44 @@ mxfp8_quant_bhld_to_blc_v1 = _mxfp8_quant_bhld_to_blc_v1
 # =============================================================================
 
 
-class _FusedFA3DQKVPrepFn(torch.autograd.Function):
+def _is_tracing_or_compiling() -> bool:
+    if torch.compiler.is_compiling():
+        return True
+    pm = sys.modules.get("torch.fx.experimental.proxy_tensor")
+    return pm is not None and pm.get_proxy_mode() is not None
+
+
+def _has_oob_initialized_cuda_fake(*tensors: Any) -> bool:
+    if torch.compiler.is_compiling() or not torch.cuda.is_initialized():
+        return False
+    n_dev = int(torch.cuda.device_count())
+    for t in tensors:
+        if isinstance(t, torch.Tensor) and _is_fake_tensor(t) and t.device.type == "cuda":
+            idx = 0 if t.device.index is None else int(t.device.index)
+            if idx < 0 or idx >= n_dev:
+                return True
+    return False
+
+
+def _fake_mode_ctx(*tensors: Any):
+    if torch._C._get_dispatch_mode(torch._C._TorchDispatchModeKey.FAKE) is not None:
+        return contextlib.nullcontext()
+    for t in tensors:
+        if isinstance(t, torch.Tensor):
+            fmode = getattr(t, "fake_mode", None)
+            if fmode is not None:
+                return fmode
+    return contextlib.nullcontext()
+
+
+def _make_oob_fake_out(
+    ref: torch.Tensor, shape: tuple[int, ...], dtype: torch.dtype, want_grad: bool
+) -> torch.Tensor:
+    with torch.no_grad(), _fake_mode_ctx(ref):
+        return ref.new_empty(shape, dtype=dtype, requires_grad=bool(want_grad))
+
+
+class _FusedFA3DQKVPrepFnImpl(torch.autograd.Function):
     @staticmethod
     def forward(
         ctx: Any,
@@ -946,6 +1778,7 @@ class _FusedFA3DQKVPrepFn(torch.autograd.Function):
         n_prefix: int,
         out_bhld: bool,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        ctx.set_materialize_grads(False)
         use_q_norm = q_norm_w is not None
         use_k_norm = k_norm_w is not None
         use_rope = cos is not None and sin is not None
@@ -953,32 +1786,76 @@ class _FusedFA3DQKVPrepFn(torch.autograd.Function):
         has_v_lam = has_v0 and (v_logit is not None)
         process_v = bool(has_v0 or out_bhld)
 
-        B, L, H_Q, D = q.shape
-        H_KV = k.shape[2]
-        dummy_w = q.new_empty((D,), dtype=torch.float32)
-        dummy_v = q.new_empty((0,), dtype=q.dtype)
-        dummy_lam = q.new_empty((H_KV,), dtype=torch.float32)
-        dummy_cs = q.new_empty((1, D // 2), dtype=torch.float32)
+        q_orig_dt, k_orig_dt, v_orig_dt = q.dtype, k.dtype, v.dtype
+        v0_orig_dt = v0.dtype if v0 is not None else q.dtype
+        if q.is_cuda and torch.is_autocast_enabled("cuda"):
+            ac_dt = torch.get_autocast_dtype("cuda")
+            q_eff = q.to(dtype=ac_dt) if (q.dtype in _LOWER_PRECISION_FP_DTYPES and q.dtype != ac_dt) else q
+            k_eff = k.to(dtype=ac_dt) if (k.dtype in _LOWER_PRECISION_FP_DTYPES and k.dtype != ac_dt) else k
+            v_eff = v.to(dtype=ac_dt) if (v.dtype in _LOWER_PRECISION_FP_DTYPES and v.dtype != ac_dt) else v
+            v0_eff = (
+                (v0.to(dtype=ac_dt) if (v0.dtype in _LOWER_PRECISION_FP_DTYPES and v0.dtype != ac_dt) else v0)
+                if v0 is not None
+                else None
+            )
+        else:
+            q_eff, k_eff, v_eff, v0_eff = q, k, v, v0
 
-        v0_arg = v0 if has_v0 else dummy_v
+        B, L, H_Q, D = q_eff.shape
+        H_KV = k_eff.shape[2]
+        dummy_w = q_eff.new_empty((D,), dtype=torch.float32)
+        dummy_v = q_eff.new_empty((0,), dtype=q_eff.dtype)
+        dummy_lam = q_eff.new_empty((H_KV,), dtype=torch.float32)
+        dummy_cs = q_eff.new_empty((1, D // 2), dtype=torch.float32)
+
+        v0_arg = v0_eff if (has_v0 and v0_eff is not None) else dummy_v
         qw_arg = q_norm_w if use_q_norm else dummy_w
         kw_arg = k_norm_w if use_k_norm else dummy_w
         vlam_arg = v_logit if has_v_lam else dummy_lam
         cos_arg = cos if use_rope else dummy_cs
         sin_arg = sin if use_rope else dummy_cs
 
-        q_out, k_out, v_out_raw, rstd_q, rstd_k = _vos_fa3d_qkv_prep_v1_fwd(
-            q, k, v, v0_arg, qw_arg, kw_arg, vlam_arg, cos_arg, sin_arg,
-            float(eps), int(n_prefix),
-            use_q_norm, use_k_norm, use_rope, process_v, has_v0, has_v_lam, bool(out_bhld),
-        )
+        with torch.amp.autocast("cuda", enabled=False):
+            q_out, k_out, v_out_raw, rstd_q, rstd_k = _vos_fa3d_qkv_prep_v1_fwd(
+                q_eff, k_eff, v_eff, v0_arg, qw_arg, kw_arg, vlam_arg, cos_arg, sin_arg,
+                float(eps), int(n_prefix),
+                use_q_norm, use_k_norm, use_rope, process_v, has_v0, has_v_lam, bool(out_bhld),
+            )
         if process_v:
             v_out = v_out_raw
         else:
-            v_out = v.to(dtype=q_out.dtype) if v.dtype != q_out.dtype else v
+            v_out = v_eff.to(dtype=q_out.dtype) if v_eff.dtype != q_out.dtype else v_eff
 
-        ctx.save_for_backward(q, k, v, v0_arg, qw_arg, kw_arg, vlam_arg, rstd_q, rstd_k, cos_arg, sin_arg)
-        ctx.meta = (int(n_prefix), use_q_norm, use_k_norm, use_rope, process_v, has_v0, has_v_lam, bool(out_bhld), q_out.dtype)
+        # #1882-3d: clone inference-mode operands under `inference_mode(False)` so later autograd unpack succeeds.
+        ctx.save_for_backward(
+            _prep_save_for_bwd(q_eff),
+            _prep_save_for_bwd(k_eff),
+            _prep_save_for_bwd(v_eff),
+            _prep_save_for_bwd(v0_arg),
+            _prep_save_for_bwd(qw_arg),
+            _prep_save_for_bwd(kw_arg),
+            _prep_save_for_bwd(vlam_arg),
+            _prep_save_for_bwd(rstd_q),
+            _prep_save_for_bwd(rstd_k),
+            _prep_save_for_bwd(cos_arg),
+            _prep_save_for_bwd(sin_arg),
+        )
+        ctx.meta = (
+            float(eps),
+            int(n_prefix),
+            use_q_norm,
+            use_k_norm,
+            use_rope,
+            process_v,
+            has_v0,
+            has_v_lam,
+            bool(out_bhld),
+            q_out.dtype,
+            q_orig_dt,
+            k_orig_dt,
+            v_orig_dt,
+            v0_orig_dt,
+        )
         return q_out, k_out, v_out
 
     @staticmethod
@@ -988,46 +1865,141 @@ class _FusedFA3DQKVPrepFn(torch.autograd.Function):
         dk_out: torch.Tensor | None,
         dv_out: torch.Tensor | None,
     ):
+        if dq_out is None and dk_out is None and dv_out is None:
+            return (None,) * 12
+        if not any(bool(ctx.needs_input_grad[i]) for i in range(9)):
+            return (None,) * 12
+
         q, k, v, v0_arg, qw_arg, kw_arg, vlam_arg, rstd_q, rstd_k, cos_arg, sin_arg = ctx.saved_tensors
-        n_prefix, use_q_norm, use_k_norm, use_rope, process_v, has_v0, has_v_lam, out_bhld, out_dtype = ctx.meta
+        (
+            eps,
+            n_prefix,
+            use_q_norm,
+            use_k_norm,
+            use_rope,
+            process_v,
+            has_v0,
+            has_v_lam,
+            out_bhld,
+            out_dtype,
+            q_orig_dt,
+            k_orig_dt,
+            v_orig_dt,
+            v0_orig_dt,
+        ) = ctx.meta
 
         B, L, H_Q, D = q.shape
         H_KV = k.shape[2]
         q_sh = (B, H_Q, L, D) if out_bhld else (B, L, H_Q, D)
         kv_sh = (B, H_KV, L, D) if out_bhld else (B, L, H_KV, D)
 
-        dqo = dq_out if dq_out is not None else torch.zeros(q_sh, device=q.device, dtype=out_dtype)
-        dko = dk_out if dk_out is not None else torch.zeros(kv_sh, device=k.device, dtype=out_dtype)
-        if process_v:
-            dvo = dv_out if dv_out is not None else torch.zeros(kv_sh, device=v.device, dtype=out_dtype)
-        else:
-            dvo = dko
+        # #1882-3c: never evaluate norm/v0 backward on branches with `None` upstream grad (prevents `0 * NaN = NaN`).
+        has_dq = dq_out is not None
+        has_dk = dk_out is not None
+        has_dv = bool(process_v and dv_out is not None)
+        use_qn_bwd = bool(use_q_norm and has_dq)
+        use_kn_bwd = bool(use_k_norm and has_dk)
+        proc_v_bwd = bool(process_v and has_dv)
+        has_v0_bwd = bool(proc_v_bwd and has_v0)
+        has_vlam_bwd = bool(has_v0_bwd and has_v_lam)
 
-        dq_in, dk_in, dv_in_raw, dv0_raw, dqw_raw, dkw_raw, dvlam_raw = _vos_fa3d_qkv_prep_v1_bwd(
-            q, k, v, v0_arg, qw_arg, kw_arg, vlam_arg, rstd_q, rstd_k, cos_arg, sin_arg,
-            dqo, dko, dvo,
-            n_prefix, use_q_norm, use_k_norm, use_rope, process_v, has_v0, has_v_lam, out_bhld,
-        )
-        if process_v:
-            dv_in = dv_in_raw
+        dqo = dq_out if has_dq else torch.zeros(q_sh, device=q.device, dtype=out_dtype)
+        dko = dk_out if has_dk else torch.zeros(kv_sh, device=k.device, dtype=out_dtype)
+        dvo = dv_out if proc_v_bwd else dko
+
+        need_dcos = bool(use_rope and ctx.needs_input_grad[7])
+        need_dsin = bool(use_rope and ctx.needs_input_grad[8])
+        dcos_raw: torch.Tensor | None = None
+        dsin_raw: torch.Tensor | None = None
+        with torch.amp.autocast("cuda", enabled=False):
+            dq_in, dk_in, dv_in_raw, dv0_raw, dqw_raw, dkw_raw, dvlam_raw = _vos_fa3d_qkv_prep_v1_bwd(
+                q, k, v, v0_arg, qw_arg, kw_arg, vlam_arg, rstd_q, rstd_k, cos_arg, sin_arg,
+                dqo, dko, dvo,
+                n_prefix, use_qn_bwd, use_kn_bwd, use_rope, proc_v_bwd, has_v0_bwd, has_vlam_bwd, out_bhld,
+            )
+            if need_dcos or need_dsin:
+                dcos_raw, dsin_raw = _vos_fa3d_rope_cs_bwd_v1(
+                    q, k, qw_arg, kw_arg, rstd_q, rstd_k, cos_arg, sin_arg,
+                    dqo, dko, eps, n_prefix, use_q_norm, use_k_norm, out_bhld,
+                    has_dq, has_dk,
+                )
+
+        if not ctx.needs_input_grad[2]:
+            dv_in = None
+        elif process_v:
+            if proc_v_bwd:
+                dv_in = dv_in_raw.to(dtype=v_orig_dt) if dv_in_raw.dtype != v_orig_dt else dv_in_raw
+            else:
+                dv_in = torch.zeros_like(v, dtype=v_orig_dt)
         elif dv_out is None:
             dv_in = None
         else:
-            dv_in = dv_out.to(dtype=v.dtype) if dv_out.dtype != v.dtype else dv_out
+            dv_in = dv_out.to(dtype=v_orig_dt) if dv_out.dtype != v_orig_dt else dv_out
+        if ctx.needs_input_grad[0]:
+            dq_ret = (dq_in.to(dtype=q_orig_dt) if dq_in.dtype != q_orig_dt else dq_in) if has_dq else torch.zeros_like(q, dtype=q_orig_dt)
+        else:
+            dq_ret = None
+        if ctx.needs_input_grad[1]:
+            dk_ret = (dk_in.to(dtype=k_orig_dt) if dk_in.dtype != k_orig_dt else dk_in) if has_dk else torch.zeros_like(k, dtype=k_orig_dt)
+        else:
+            dk_ret = None
+        if process_v and has_v0 and ctx.needs_input_grad[3]:
+            if has_v0_bwd:
+                dv0_ret: torch.Tensor | None = dv0_raw.to(dtype=v0_orig_dt) if dv0_raw.dtype != v0_orig_dt else dv0_raw
+            else:
+                dv0_ret = torch.zeros_like(v0_arg, dtype=v0_orig_dt)
+        else:
+            dv0_ret = None
+        dqw_ret = (dqw_raw if use_qn_bwd else torch.zeros_like(qw_arg)) if (use_q_norm and ctx.needs_input_grad[4]) else None
+        dkw_ret = (dkw_raw if use_kn_bwd else torch.zeros_like(kw_arg)) if (use_k_norm and ctx.needs_input_grad[5]) else None
+        dvlam_ret = (
+            (dvlam_raw if has_vlam_bwd else torch.zeros_like(vlam_arg))
+            if (process_v and has_v0 and has_v_lam and ctx.needs_input_grad[6])
+            else None
+        )
         return (
-            dq_in,
-            dk_in,
+            dq_ret,
+            dk_ret,
             dv_in,
-            dv0_raw if (process_v and has_v0) else None,
-            dqw_raw if use_q_norm else None,
-            dkw_raw if use_k_norm else None,
-            dvlam_raw if (process_v and has_v0 and has_v_lam) else None,
-            None,
-            None,
+            dv0_ret,
+            dqw_ret,
+            dkw_ret,
+            dvlam_ret,
+            dcos_raw if need_dcos else None,
+            dsin_raw if need_dsin else None,
             None,
             None,
             None,
         )
+
+
+_FusedFA3DQKVPrepFnImpl.__name__ = "_FusedFA3DQKVPrepFn"
+
+
+class _FusedFA3DQKVPrepFn:
+    forward = staticmethod(_FusedFA3DQKVPrepFnImpl.forward)
+    backward = staticmethod(_FusedFA3DQKVPrepFnImpl.backward)
+
+    @staticmethod
+    def apply(*args: Any):
+        if (not _is_tracing_or_compiling()) and any(_is_fake_tensor(a) for a in args if isinstance(a, torch.Tensor)):
+            q, k, v, v0, q_norm_w, k_norm_w, v_logit, cos, sin, eps, n_prefix, out_bhld = args
+            return vos_fa3d_qkv_prep_v1(
+                q,
+                k,
+                v,
+                v0_resid=v0,
+                q_norm_w=q_norm_w,
+                k_norm_w=k_norm_w,
+                v_resid_lambda=v_logit,
+                cos=cos,
+                sin=sin,
+                eps=float(eps),
+                n_prefix_tokens=int(n_prefix),
+                out_bhld=bool(out_bhld),
+            )
+        with (torch.no_grad() if _has_oob_initialized_cuda_fake(*args) else contextlib.nullcontext()):
+            return _FusedFA3DQKVPrepFnImpl.apply(*args)
 
 
 def vos_fa3d_qkv_prep_v1(
@@ -1046,24 +2018,162 @@ def vos_fa3d_qkv_prep_v1(
     out_bhld: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Fused Q/K RMSNorm + 2D/3D-RoPE (1x cos/sin load!) + `v0_resid` + optional `BLHD->BHLD`."""
-    H_KV = k.shape[2]
-    v_logit_1d: torch.Tensor | None = None
-    if v0_resid is not None and v_resid_lambda is not None:
-        if isinstance(v_resid_lambda, torch.Tensor):
-            lf = v_resid_lambda.float()
-            if lf.ndim == 0:
-                v_logit_1d = lf.expand(H_KV)
-            elif lf.ndim == 1:
-                if lf.shape[0] == H_KV:
-                    v_logit_1d = lf
-                elif lf.shape[0] == 1:
+    if q.ndim != 4 or k.ndim != 4 or v.ndim != 4:
+        raise ValueError(
+            f"Expected 4D [B, L, H, D] Q/K/V tensors, got Q={tuple(q.shape)}, K={tuple(k.shape)}, V={tuple(v.shape)}"
+        )
+    if q.device != k.device or q.device != v.device:
+        raise ValueError(f"Q/K/V must share one device; got {q.device}, {k.device}, {v.device}")
+    B, L = q.shape[0], q.shape[1]
+    H_Q = int(q.shape[2])
+    D = int(q.shape[3])
+    H_KV = int(k.shape[2])
+    if H_Q <= 0 or H_KV <= 0 or D <= 0:
+        raise ValueError(f"Expected positive H_Q, H_KV, D for FA3D QKV prep; got H_Q={H_Q}, H_KV={H_KV}, D={D}")
+    if k.shape[0] != B or k.shape[1] != L or int(k.shape[3]) != D:
+        raise ValueError(f"Expected K shape {(B, L, H_KV, D)}, got {tuple(k.shape)}")
+    if tuple(v.shape) != (B, L, H_KV, D):
+        raise ValueError(f"Expected V shape {(B, L, H_KV, D)}, got {tuple(v.shape)}")
+    if (not _is_tracing_or_compiling()) and _has_oob_initialized_cuda_fake(q, k, v, v0_resid, q_norm_w, k_norm_w, v_resid_lambda, cos, sin):
+        with torch.no_grad():
+            if v0_resid is not None:
+                _validate_and_expand_v0(v0_resid.detach(), (B, L, H_KV, D), q.device)
+            if v0_resid is not None and isinstance(v_resid_lambda, torch.Tensor):
+                if v_resid_lambda.device != q.device:
+                    raise ValueError(f"v_resid_lambda device {v_resid_lambda.device} must match Q/K/V device {q.device}")
+                if v_resid_lambda.ndim > 1 or (v_resid_lambda.ndim == 1 and v_resid_lambda.shape[0] not in (1, H_KV)):
+                    raise ValueError(f"Invalid v_resid_lambda shape {tuple(v_resid_lambda.shape)}")
+        target_dt = _fa3d_resolve_cuda_compute_dtype(q)
+        process_v_oob = bool((v0_resid is not None) or out_bhld)
+        q_sh = (B, H_Q, L, D) if out_bhld else (B, L, H_Q, D)
+        kv_sh = (B, H_KV, L, D) if out_bhld else (B, L, H_KV, D)
+        v_sh = kv_sh if process_v_oob else (B, L, H_KV, D)
+        ge = torch.is_grad_enabled()
+        want_q = bool(ge and (q.requires_grad or (q_norm_w is not None and q_norm_w.requires_grad)))
+        want_k = bool(ge and (k.requires_grad or (k_norm_w is not None and k_norm_w.requires_grad)))
+        want_v = bool(
+            ge
+            and (
+                v.requires_grad
+                or (v0_resid is not None and v0_resid.requires_grad)
+                or (isinstance(v_resid_lambda, torch.Tensor) and v_resid_lambda.requires_grad)
+            )
+        )
+        return (
+            _make_oob_fake_out(q, q_sh, target_dt, want_q),
+            _make_oob_fake_out(q, kv_sh, target_dt, want_k),
+            _make_oob_fake_out(q, v_sh, target_dt if process_v_oob else v.dtype, want_v),
+        )
+    oob_make_fx_ctx = (
+        torch.no_grad()
+        if _has_oob_initialized_cuda_fake(q, k, v, v0_resid, q_norm_w, k_norm_w, v_resid_lambda, cos, sin)
+        else contextlib.nullcontext()
+    )
+    with oob_make_fx_ctx:
+        if v0_resid is not None:
+            v0_resid = _validate_and_expand_v0(v0_resid, (B, L, H_KV, D), q.device)
+
+        v_logit_1d: torch.Tensor | None = None
+        if v0_resid is not None and v_resid_lambda is not None:
+            if isinstance(v_resid_lambda, torch.Tensor):
+                if v_resid_lambda.device != q.device:
+                    raise ValueError(f"v_resid_lambda device {v_resid_lambda.device} must match Q/K/V device {q.device}")
+                lf = v_resid_lambda.double() if q.dtype == torch.float64 else v_resid_lambda.float()
+                if lf.ndim == 0:
                     v_logit_1d = lf.expand(H_KV)
+                elif lf.ndim == 1:
+                    if lf.shape[0] == H_KV:
+                        v_logit_1d = lf
+                    elif lf.shape[0] == 1:
+                        v_logit_1d = lf.expand(H_KV)
+                    else:
+                        raise ValueError(f"v_resid_lambda 1D length {lf.shape[0]} must be 1 or H_KV={H_KV}")
                 else:
-                    raise ValueError(f"v_resid_lambda 1D length {lf.shape[0]} must be 1 or H_KV={H_KV}")
+                    raise ValueError(f"Expected 0D or 1D v_resid_lambda, got shape {tuple(lf.shape)}")
             else:
-                raise ValueError(f"Expected 0D or 1D v_resid_lambda, got shape {tuple(lf.shape)}")
-        else:
-            v_logit_1d = torch.full((H_KV,), float(v_resid_lambda), device=v.device, dtype=torch.float32)
+                with _fake_mode_ctx(v):
+                    v_logit_1d = v.new_full((H_KV,), float(v_resid_lambda), dtype=torch.float32)
+
+    if _is_fake_tensor(q):
+        # #1891: under `torch.compile`, trace `_vos_fa3d_qkv_prep_v1_fwd`; standalone `FakeTensor` (`not is_compiling()`)
+        # uses pure ATen math so `register_autograd`'s `Generated.apply` -> C++ `THPFunction_apply` never queries
+        # `getCurrentCUDAStream(dev_idx)` when `dev_idx >= device_count()`.
+        use_q_norm = q_norm_w is not None
+        use_k_norm = k_norm_w is not None
+        use_rope = cos is not None and sin is not None
+        has_v0 = v0_resid is not None
+        has_v_lam = has_v0 and (v_logit_1d is not None)
+        process_v = bool(has_v0 or out_bhld)
+        dummy_w = q.new_empty((D,), dtype=torch.float32)
+        dummy_v = q.new_empty((0,), dtype=q.dtype)
+        dummy_lam = q.new_empty((H_KV,), dtype=torch.float32)
+        dummy_cs = q.new_empty((1, max(1, D // 2)), dtype=torch.float32)
+        v0_arg = v0_resid if (has_v0 and v0_resid is not None) else dummy_v
+        qw_arg = q_norm_w if use_q_norm else dummy_w
+        kw_arg = k_norm_w if use_k_norm else dummy_w
+        vlam_arg = v_logit_1d if has_v_lam else dummy_lam
+        cos_arg = cos if use_rope else dummy_cs
+        sin_arg = sin if use_rope else dummy_cs
+        if _is_tracing_or_compiling():
+            with oob_make_fx_ctx:
+                q_o, k_o, v_o_raw, _, _ = _vos_fa3d_qkv_prep_v1_fwd(
+                    q, k, v, v0_arg, qw_arg, kw_arg, vlam_arg, cos_arg, sin_arg,
+                    float(eps), int(n_prefix_tokens),
+                    use_q_norm, use_k_norm, use_rope, process_v, has_v0, has_v_lam, bool(out_bhld),
+                )
+                v_o = v_o_raw if process_v else (v.to(dtype=q_o.dtype) if v.dtype != q_o.dtype else v)
+                return q_o, k_o, v_o
+        _check_fa3d_prep_fwd_operands(
+            q, k, v, v0_arg, qw_arg, kw_arg, vlam_arg, cos_arg, sin_arg,
+            int(n_prefix_tokens), use_q_norm, use_k_norm, use_rope, process_v, has_v0, has_v_lam,
+        )
+        with torch.amp.autocast("cuda", enabled=False):
+            target_dtype = _fa3d_resolve_cuda_compute_dtype(q)
+            acc_dt = torch.float64 if target_dtype == torch.float64 else torch.float32
+            qf, kf = q.to(dtype=acc_dt), k.to(dtype=acc_dt)
+            if use_q_norm:
+                xh_q, _ = _fa3d_norm_and_rstd(qf, float(eps))
+                qf = xh_q * qw_arg.to(dtype=acc_dt)
+            if use_k_norm:
+                xh_k, _ = _fa3d_norm_and_rstd(kf, float(eps))
+                kf = xh_k * kw_arg.to(dtype=acc_dt)
+            np_i = int(n_prefix_tokens)
+            if use_rope and np_i < L:
+                l_pat = L - np_i
+                c_t = cos_arg[:l_pat].to(dtype=acc_dt)[None, :, None, :]
+                s_t = sin_arg[:l_pat].to(dtype=acc_dt)[None, :, None, :]
+
+                def _rot_fk(t: torch.Tensor) -> torch.Tensor:
+                    if np_i > 0:
+                        pre, pat = t[:, :np_i], t[:, np_i:]
+                        p1, p2 = pat.chunk(2, dim=-1)
+                        return torch.cat([pre, torch.cat([p1 * c_t - p2 * s_t, p1 * s_t + p2 * c_t], dim=-1)], dim=1)
+                    p1, p2 = t.chunk(2, dim=-1)
+                    return torch.cat([p1 * c_t - p2 * s_t, p1 * s_t + p2 * c_t], dim=-1)
+
+                qf = _rot_fk(qf)
+                kf = _rot_fk(kf)
+            q_o = qf.to(dtype=target_dtype)
+            k_o = kf.to(dtype=target_dtype)
+            if process_v:
+                v_acc_dt = (
+                    torch.float64
+                    if (target_dtype == torch.float64 or v.dtype == torch.float64 or (has_v0 and v0_arg.dtype == torch.float64))
+                    else torch.float32
+                )
+                vf = v.to(dtype=v_acc_dt)
+                if has_v0:
+                    lam = torch.sigmoid(vlam_arg.to(dtype=v_acc_dt)).view(1, 1, H_KV, 1) if has_v_lam else 0.5
+                    vf = (1.0 - lam) * vf + lam * v0_arg.to(dtype=v_acc_dt)
+                v_o = vf.to(dtype=target_dtype)
+            else:
+                v_o = v.to(dtype=target_dtype) if v.dtype != target_dtype else v
+            if out_bhld:
+                q_o = q_o.transpose(1, 2).contiguous()
+                k_o = k_o.transpose(1, 2).contiguous()
+                if process_v:
+                    v_o = v_o.transpose(1, 2).contiguous()
+            return q_o.contiguous(), k_o.contiguous(), v_o
 
     return _FusedFA3DQKVPrepFn.apply(
         q, k, v, v0_resid, q_norm_w, k_norm_w, v_logit_1d, cos, sin,
@@ -1071,7 +2181,7 @@ def vos_fa3d_qkv_prep_v1(
     )
 
 
-class _FusedBHLDOutProjMXFP8Fn(torch.autograd.Function):
+class _FusedBHLDOutProjMXFP8FnImpl(torch.autograd.Function):
     """Fused `[B, H, L, D]` strided MXFP8 quant + `wo` projection (zero `.transpose(1,2).contiguous()` copy!)."""
 
     @staticmethod
@@ -1082,13 +2192,17 @@ class _FusedBHLDOutProjMXFP8Fn(torch.autograd.Function):
         need_dx: bool,
         need_dw: bool,
     ) -> torch.Tensor:
+        ctx.set_materialize_grads(False)
         B, H, L, D = attn_bhld.shape
         M = B * L
         need_bwd = bool(need_dx or need_dw)
 
-        with torch.amp.autocast("cuda", enabled=False):
-            a_row, sa_row, a_col_t, sa_col = _mxfp8_quant_bhld_to_blc_v1(attn_bhld, bool(need_dw))
-            w_row, sw_row, w_col_t, sw_col = quantize_mxfp8_swizzled(wo, False, bool(need_dx))
+        with _cuda_dev_ctx(attn_bhld), torch.amp.autocast("cuda", enabled=False):
+            a_row, sa_row, a_col_t, sa_col = _mxfp8_quant_bhld_to_blc_v1(_resolve_neg(attn_bhld), bool(need_dw))
+            wo_r = _resolve_neg(wo)
+            w_row, sw_row, w_col_t, sw_col = quantize_mxfp8_swizzled(
+                wo_r if wo_r.is_contiguous() else wo_r.contiguous(), False, bool(need_dx)
+            )
             y = F.scaled_mm(
                 a_row, w_row.t(), sa_row, F.ScalingType.BlockWise1x32,
                 sw_row, F.ScalingType.BlockWise1x32,
@@ -1100,18 +2214,20 @@ class _FusedBHLDOutProjMXFP8Fn(torch.autograd.Function):
             y_blc = y.view(B, L, wo.shape[0])
 
         if need_bwd:
-            empty = attn_bhld.new_empty((0,))
+            empty = _prep_save_for_bwd(attn_bhld.new_empty((0,)))
             ctx.save_for_backward(
-                a_col_t if need_dw else empty,
-                sa_col if need_dw else empty,
-                w_col_t if need_dx else empty,
-                sw_col if need_dx else empty,
+                _prep_save_for_bwd(a_col_t) if need_dw else empty,
+                _prep_save_for_bwd(sa_col) if need_dw else empty,
+                _prep_save_for_bwd(w_col_t) if need_dx else empty,
+                _prep_save_for_bwd(sw_col) if need_dx else empty,
             )
             ctx.meta = (B, H, L, D, attn_bhld.dtype, wo.dtype)
         return y_blc
 
     @staticmethod
-    def backward(ctx: Any, grad_out: torch.Tensor):
+    def backward(ctx: Any, grad_out: torch.Tensor | None):
+        if grad_out is None:
+            return None, None, None, None
         need_dx = bool(ctx.needs_input_grad[0])
         need_dw = bool(ctx.needs_input_grad[1])
         if not (need_dx or need_dw):
@@ -1120,11 +2236,11 @@ class _FusedBHLDOutProjMXFP8Fn(torch.autograd.Function):
         a_col_t, sa_col, w_col_t, sw_col = ctx.saved_tensors
         B, H, L, D, x_dtype, w_dtype = ctx.meta
         M = B * L
-        dy_2d = grad_out.reshape(M, grad_out.shape[-1]).contiguous()
+        dy_2d = _resolve_neg(grad_out).reshape(M, grad_out.shape[-1]).contiguous()
 
         dx = None
         dw = None
-        with torch.amp.autocast("cuda", enabled=False):
+        with _cuda_dev_ctx(grad_out), torch.amp.autocast("cuda", enabled=False):
             dy_row, sdy_row, dy_col_t, sdy_col = quantize_mxfp8_swizzled(dy_2d, False, need_dw)
             if need_dx:
                 dx_2d = F.scaled_mm(
@@ -1154,21 +2270,160 @@ class _FusedBHLDOutProjMXFP8Fn(torch.autograd.Function):
         return dx, dw, None, None
 
 
+_FusedBHLDOutProjMXFP8FnImpl.__name__ = "_FusedBHLDOutProjMXFP8Fn"
+
+
+class _FusedBHLDOutProjMXFP8Fn:
+    forward = staticmethod(_FusedBHLDOutProjMXFP8FnImpl.forward)
+    backward = staticmethod(_FusedBHLDOutProjMXFP8FnImpl.backward)
+
+    @staticmethod
+    def apply(*args: Any):
+        if (not _is_tracing_or_compiling()) and any(_is_fake_tensor(a) for a in args if isinstance(a, torch.Tensor)):
+            attn_bhld, wo, *_rest = args
+            return fused_bhld_out_proj_mxfp8(attn_bhld, wo)
+        with (torch.no_grad() if _has_oob_initialized_cuda_fake(*args) else contextlib.nullcontext()):
+            return _FusedBHLDOutProjMXFP8FnImpl.apply(*args)
+
+
 def fused_bhld_out_proj_mxfp8(attn_bhld: torch.Tensor, wo: torch.Tensor) -> torch.Tensor:
     """Functional strided `[B, H, L, D]` -> MXFP8 `wo` projection returning `[B, L, d_model]`."""
-    woc = wo if wo.is_contiguous() else wo.contiguous()
-    grad_en = torch.is_grad_enabled()
-    return _FusedBHLDOutProjMXFP8Fn.apply(
-        attn_bhld,
-        woc,
-        bool(grad_en and attn_bhld.requires_grad),
-        bool(grad_en and woc.requires_grad),
-    )
+    if (not _is_tracing_or_compiling()) and (_is_fake_tensor(attn_bhld) or _is_fake_tensor(wo)):
+        B, H, L, D = attn_bhld.shape
+        if _has_oob_initialized_cuda_fake(attn_bhld, wo):
+            want_g = bool(torch.is_grad_enabled() and (attn_bhld.requires_grad or wo.requires_grad))
+            return _make_oob_fake_out(attn_bhld, (int(B), int(L), int(wo.shape[0])), torch.bfloat16, want_g)
+        ac = _prep_save_for_bwd(attn_bhld)
+        wc = _prep_save_for_bwd(wo)
+        x_2d = ac.transpose(1, 2).reshape(B * L, H * D).to(dtype=torch.float32)
+        return (x_2d @ wc.to(dtype=torch.float32).t()).to(dtype=torch.bfloat16).view(B, L, wc.shape[0])
+    with (torch.no_grad() if _has_oob_initialized_cuda_fake(attn_bhld, wo) else contextlib.nullcontext()):
+        wo_r = _resolve_neg(wo)
+        woc = wo_r if wo_r.is_contiguous() else wo_r.contiguous()
+        grad_en = torch.is_grad_enabled()
+        return _FusedBHLDOutProjMXFP8Fn.apply(
+            attn_bhld,
+            woc,
+            bool(grad_en and attn_bhld.requires_grad),
+            bool(grad_en and woc.requires_grad),
+        )
 
 
 # =============================================================================
 # Drop-In FlashAttention3D Subclass & Patcher (Stacks Cleanly with M1 & M2b!)
 # =============================================================================
+
+_FA3D_OWNER_SEQ = itertools.count(1)
+# Maps `tok.uid -> {id(replica): weakref.ref(replica, cleanup)}` (unhashable- & pickle-safe, #1882-6a,b,c).
+_FA3D_PREP_DP_REPLICAS: dict[int, dict[int, weakref.ref[Any]]] = {}
+
+
+def _fa3d_reconstruct_owner_token(orig_order: int) -> _FA3DPrepOwnerToken:
+    return _FA3DPrepOwnerToken(_order_hint=orig_order, _alive=False)
+
+
+class _FA3DPrepOwnerToken:
+    __slots__ = ("uid", "order", "alive")
+
+    def __init__(self, *, _order_hint: int | None = None, _alive: bool = False) -> None:
+        seq = next(_FA3D_OWNER_SEQ)
+        self.uid: int = seq
+        self.order: tuple[int, int] = (int(_order_hint) if _order_hint is not None else seq, seq)
+        self.alive: bool = bool(_alive)
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> _FA3DPrepOwnerToken:
+        dup = _FA3DPrepOwnerToken(_order_hint=self.order[0], _alive=False)
+        memo[id(self)] = dup
+        return dup
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        return (_fa3d_reconstruct_owner_token, (self.order[0],))
+
+
+class _FA3DPrepRootAnchor:
+    """Stored on `root.__dict__["_fa3d_prep_root_anchor"]`; marks `tok.alive = True` across `deepcopy` & `pickle`."""
+
+    __slots__ = ("tok", "_owner_ref", "__weakref__")
+
+    def __init__(self, tok: _FA3DPrepOwnerToken, owner: Any = None) -> None:
+        self.tok = tok
+        self._owner_ref = weakref.ref(owner) if owner is not None else None
+        tok.alive = True
+        weakref.finalize(self, setattr, tok, "alive", False)
+
+    def matches_root(self, root: Any) -> bool:
+        return self._owner_ref is None or self._owner_ref() is root
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> _FA3DPrepRootAnchor:
+        tok_cp = _py_copy.deepcopy(self.tok, memo)
+        anc = _FA3DPrepRootAnchor(tok_cp)
+        memo[id(self)] = anc
+        return anc
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        return (_FA3DPrepRootAnchor, (self.tok,))
+
+
+def _fa3d_register_dp_replica(tok_uid: int, rep: Any) -> None:
+    bucket = _FA3D_PREP_DP_REPLICAS.get(tok_uid)
+    if bucket is None:
+        bucket = {}
+        _FA3D_PREP_DP_REPLICAS[tok_uid] = bucket
+    rid = id(rep)
+
+    def _cleanup(_ref: Any, _tuid: int = tok_uid, _rid: int = rid) -> None:
+        b = _FA3D_PREP_DP_REPLICAS.get(_tuid)
+        if b is not None:
+            b.pop(_rid, None)
+            if not b:
+                _FA3D_PREP_DP_REPLICAS.pop(_tuid, None)
+
+    bucket[rid] = weakref.ref(rep, _cleanup)
+
+
+def _fa3d_prune_live_owners(owners: dict[_FA3DPrepOwnerToken, bool]) -> dict[_FA3DPrepOwnerToken, bool]:
+    dead = [t for t in owners if not t.alive]
+    for t in dead:
+        owners.pop(t, None)
+    return owners
+
+
+def _fa3d_effective_pref(owners: dict[_FA3DPrepOwnerToken, bool]) -> bool:
+    best_tok = max(owners.keys(), key=lambda t: t.order)
+    return bool(owners[best_tok])
+
+
+def _fa3d_restore_single_mod(mod: nn.Module) -> bool:
+    has_saved = (
+        ("_orig_fa3d_cls" in mod.__dict__)
+        or ("_orig_fa3d_prefer_bhld" in mod.__dict__)
+        or ("_fa3d_prep_owners" in mod.__dict__)
+    )
+    if not (has_saved or type(mod) is FusedPrepFlashAttention3D):
+        return False
+    mod.__dict__.pop("_fa3d_prep_owners", None)
+    mod.__dict__.pop("_fa3d_unpatched_self_root", None)
+    if type(mod) is not FusedPrepFlashAttention3D:
+        if not getattr(mod, "_fa3d_fused_prep_disarmed", False):
+            mod._fa3d_fused_prep_disarmed = True  # type: ignore[attr-defined]
+            if "_orig_fa3d_prefer_bhld" in mod.__dict__:
+                had_pref, old_pref = mod.__dict__["_orig_fa3d_prefer_bhld"]
+                if had_pref:
+                    mod._prefer_bhld_prep = old_pref  # type: ignore[attr-defined]
+                elif "_prefer_bhld_prep" in mod.__dict__:
+                    delattr(mod, "_prefer_bhld_prep")
+            return True
+        return False
+    orig_cls = mod.__dict__.get("_orig_fa3d_cls", FlashAttention3D)
+    mod.__class__ = orig_cls
+    had_pref, old_pref = mod.__dict__.pop("_orig_fa3d_prefer_bhld", (False, None))
+    mod.__dict__.pop("_orig_fa3d_cls", None)
+    mod.__dict__.pop("_fa3d_fused_prep_disarmed", None)
+    if had_pref:
+        mod._prefer_bhld_prep = old_pref  # type: ignore[attr-defined]
+    elif "_prefer_bhld_prep" in mod.__dict__:
+        delattr(mod, "_prefer_bhld_prep")
+    return True
 
 
 class FusedPrepFlashAttention3D(FlashAttention3D):
@@ -1180,11 +2435,39 @@ class FusedPrepFlashAttention3D(FlashAttention3D):
     - Supports pluggable `_sdpa_override` hook so M2b (`triton_fp8_fa_sm103.py`) composes seamlessly!
     """
 
+    def _replicate_for_data_parallel(self) -> Any:
+        rep = super()._replicate_for_data_parallel()
+        owners = self.__dict__.get("_fa3d_prep_owners")
+        if isinstance(owners, dict):
+            live_owners = {t: v for t, v in owners.items() if t.alive}
+            rep.__dict__["_fa3d_prep_owners"] = live_owners
+            for tok in live_owners:
+                _fa3d_register_dp_replica(tok.uid, rep)
+        rep.__dict__.pop("_fa3d_prep_root_anchor", None)
+        rep.__dict__.pop("_fa3d_unpatched_self_root", None)
+        return rep
+
+    def __copy__(self) -> Any:
+        base_copy = getattr(super(), "__copy__", None)
+        if callable(base_copy):
+            dup = base_copy()
+        else:
+            rv = super().__reduce_ex__(4)
+            dup = _py_copy._reconstruct(self, None, *rv)  # type: ignore[attr-defined]
+        dup.__dict__.pop("_fa3d_prep_root_anchor", None)
+        dup.__dict__.pop("_fa3d_unpatched_self_root", None)
+        if "_fa3d_prep_owners" in dup.__dict__:
+            # Isolate shallow copy ownership so `unpatch(dup)` never mutates `self`'s owners dict.
+            dup.__dict__["_fa3d_prep_owners"] = {}
+        return dup
+
     def _can_use_fused_wo_mxfp8(self, attn_bhld: torch.Tensor, M: int) -> bool:
+        if getattr(self, "_fa3d_fused_prep_disarmed", False):
+            return False
         wo = self.wo
         if not isinstance(wo, FP8Linear) or wo.bias is not None or wo.fp8_cfg.recipe != "mxfp8":
             return False
-        if _has_module_hooks(wo):
+        if _has_hooks_or_custom_fwd(wo, FP8Linear):
             return False
         if (self.head_dim % 32 != 0) or (self.d_attn % 32 != 0):
             return False
@@ -1205,10 +2488,15 @@ class FusedPrepFlashAttention3D(FlashAttention3D):
             return bhld_wo_fn(attn_out)
         M = B * L
         if self._can_use_fused_wo_mxfp8(attn_out, M):
-            target_dtype = _resolve_cuda_compute_dtype(attn_out)
+            target_dtype = _fa3d_resolve_cuda_compute_dtype(attn_out)
             a_in = (
                 attn_out.to(dtype=target_dtype)
-                if (attn_out.is_cuda and attn_out.dtype != target_dtype and torch.is_autocast_enabled("cuda"))
+                if (
+                    attn_out.is_cuda
+                    and attn_out.dtype in _LOWER_PRECISION_FP_DTYPES
+                    and attn_out.dtype != target_dtype
+                    and torch.is_autocast_enabled("cuda")
+                )
                 else attn_out
             )
             return fused_bhld_out_proj_mxfp8(a_in, self.wo.weight)
@@ -1232,30 +2520,95 @@ class FusedPrepFlashAttention3D(FlashAttention3D):
         v_resid_lambda: torch.Tensor | float | None = None,
         kv_cos_sin: tuple[torch.Tensor, torch.Tensor] | None = None,
         bhld_wo_fn: Any = None,
+        salience_map: torch.Tensor | None = None,
     ) -> Any:
+        # `salience_map` is consumed upstream (native AsymKV-TopK K/V selection); accepted here so the
+        # native `_forward_from_qkv(..., salience_map=...)` call contract never raises `TypeError`.
+        _ = salience_map
+        if (not isinstance(self, FusedPrepFlashAttention3D)) or getattr(self, "_fa3d_fused_prep_disarmed", False):
+            return FlashAttention3D._forward_from_qkv(
+                self,
+                q,
+                k,
+                v,
+                B=B,
+                L=L,
+                thw=thw,
+                is_5d=is_5d,
+                is_causal=is_causal,
+                attn_mask=attn_mask,
+                n_prefix_tokens=n_prefix_tokens,
+                return_kv=return_kv,
+                v0_resid=v0_resid,
+                v_resid_lambda=v_resid_lambda,
+                kv_cos_sin=kv_cos_sin,
+                bhld_wo_fn=bhld_wo_fn,
+            )
+        # Asymmetric K/V (pooled `L_kv != L`, or AsymKV `kv_cos_sin`) goes to the native path for BOTH 3D
+        # `[B, L, C]` and 4D `[B, L, H, D]` operands (the fused-prep kernel assumes `L_kv == L` + shared RoPE).
+        if k.shape[1] != L or kv_cos_sin is not None:
+            return FlashAttention3D._forward_from_qkv(
+                self,
+                q,
+                k,
+                v,
+                B=B,
+                L=L,
+                thw=thw,
+                is_5d=is_5d,
+                is_causal=is_causal,
+                attn_mask=attn_mask,
+                n_prefix_tokens=n_prefix_tokens,
+                return_kv=return_kv,
+                v0_resid=v0_resid,
+                v_resid_lambda=v_resid_lambda,
+                kv_cos_sin=kv_cos_sin,
+                bhld_wo_fn=bhld_wo_fn,
+            )
         if q.ndim == 3:
-            if k.shape[1] != L or kv_cos_sin is not None:
-                return FlashAttention3D._forward_from_qkv(
-                    self,
-                    q,
-                    k,
-                    v,
-                    B=B,
-                    L=L,
-                    thw=thw,
-                    is_5d=is_5d,
-                    is_causal=is_causal,
-                    attn_mask=attn_mask,
-                    n_prefix_tokens=n_prefix_tokens,
-                    return_kv=return_kv,
-                    v0_resid=v0_resid,
-                    v_resid_lambda=v_resid_lambda,
-                    kv_cos_sin=kv_cos_sin,
-                    bhld_wo_fn=bhld_wo_fn,
-                )
             q = q.view(B, L, self.n_heads, self.head_dim)
             k = k.view(B, L, self.n_kv_heads, self.head_dim)
             v = v.view(B, L, self.n_kv_heads, self.head_dim)
+
+        v0_exp = (
+            _validate_and_expand_v0(v0_resid, (B, L, self.n_kv_heads, self.head_dim), q.device)
+            if v0_resid is not None
+            else None
+        )
+        causal_flag = self.is_causal if is_causal is None else bool(is_causal)
+        eff_causal = causal_flag and attn_mask is None and (L == k.shape[1])
+
+        # Preserve native S15 (`FlashAttention3D(use_fp8_sdpa=True)`) when active and unoverridden.
+        if (
+            (self.backend != "pytorch")
+            and _HAS_TRITON
+            and q.is_cuda
+            and ("_run_sdpa" not in self.__dict__)
+            and hasattr(self, "_can_use_s15")
+            and self._can_use_s15(
+                q, k, v, v0_resid=v0_resid, attn_mask=attn_mask, is_causal=eff_causal
+            )
+        ):
+            return FlashAttention3D._forward_from_qkv(
+                self,
+                q,
+                k,
+                v,
+                B=B,
+                L=L,
+                thw=thw,
+                is_5d=is_5d,
+                is_causal=is_causal,
+                attn_mask=attn_mask,
+                n_prefix_tokens=n_prefix_tokens,
+                return_kv=return_kv,
+                v0_resid=v0_resid,
+                v_resid_lambda=v_resid_lambda,
+                kv_cos_sin=kv_cos_sin,
+                bhld_wo_fn=bhld_wo_fn,
+            )
+
+        v0_resid = v0_exp
         use_triton = (
             (self.backend != "pytorch")
             and _HAS_TRITON
@@ -1270,7 +2623,6 @@ class FusedPrepFlashAttention3D(FlashAttention3D):
             assert thw is not None
             cos, sin = self._get_rope(thw, q.device, t_offset=0)
 
-        sdpa_override = getattr(self, "_sdpa_override", None)
         want_bhld = bool(getattr(self, "_prefer_bhld_prep", False))
 
         if use_triton and (self.use_3d_rope or self.use_qk_norm or v0_resid is not None or want_bhld):
@@ -1314,21 +2666,31 @@ class FusedPrepFlashAttention3D(FlashAttention3D):
             q_sdpa, k_sdpa, v_sdpa = q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)
             k_ret, v_ret = (k, v) if return_kv else (None, None)
 
-        causal_flag = self.is_causal if is_causal is None else bool(is_causal)
-        if sdpa_override is not None:
-            attn_out = sdpa_override(
-                self, q_sdpa, k_sdpa, v_sdpa,
+        eff_causal_sdpa = causal_flag and attn_mask is None and (L == k_sdpa.shape[2])
+        if hasattr(self, "_run_sdpa"):
+            attn_out = self._run_sdpa(
+                q_sdpa,
+                k_sdpa,
+                v_sdpa,
                 attn_mask=attn_mask,
-                is_causal=causal_flag and attn_mask is None,
-                enable_gqa=self.enable_gqa,
+                is_causal=eff_causal_sdpa,
             )
         else:
-            attn_out = F.scaled_dot_product_attention(
-                q_sdpa, k_sdpa, v_sdpa,
-                attn_mask=attn_mask,
-                is_causal=causal_flag and attn_mask is None,
-                enable_gqa=self.enable_gqa,
-            )
+            sdpa_override = getattr(self, "_sdpa_override", None)
+            if sdpa_override is not None:
+                attn_out = sdpa_override(
+                    self, q_sdpa, k_sdpa, v_sdpa,
+                    attn_mask=attn_mask,
+                    is_causal=eff_causal_sdpa,
+                    enable_gqa=self.enable_gqa,
+                )
+            else:
+                attn_out = F.scaled_dot_product_attention(
+                    q_sdpa, k_sdpa, v_sdpa,
+                    attn_mask=attn_mask,
+                    is_causal=eff_causal_sdpa,
+                    enable_gqa=self.enable_gqa,
+                )
 
         out = self._run_out_proj(attn_out, B, L, bhld_wo_fn=bhld_wo_fn)
         if is_5d:
@@ -1352,9 +2714,27 @@ class FusedPrepFlashAttention3D(FlashAttention3D):
         return_kv: bool = False,
         v0_resid: torch.Tensor | None = None,
         v_resid_lambda: torch.Tensor | float | None = None,
+        salience_map: torch.Tensor | None = None,
     ) -> Any:
-        if external_kv is not None or not self.has_kv_proj or self.wk is None or self.wv is None:
-            return super().forward(
+        # Native-only features (#935-2): `asym_kv_pool` (pooled K/V + AsymKV RoPE) and `AsymKV-TopK`
+        # (`salience_map`) live in native `FlashAttention3D.forward`; delegate instead of silently
+        # projecting dense K/V (or raising `TypeError` on `salience_map`). Native forward re-enters our
+        # `_forward_from_qkv`, which routes pooled `L_kv != L` / `kv_cos_sin` back to the native path.
+        if (
+            (not isinstance(self, FusedPrepFlashAttention3D))
+            or bool(getattr(self, "_fa3d_fused_prep_disarmed", False))
+            or external_kv is not None
+            or not self.has_kv_proj
+            or self.wk is None
+            or self.wv is None
+            or bool(getattr(self, "asym_kv_pool", False))
+            or salience_map is not None
+        ):
+            native_kw: dict[str, Any] = {}
+            if salience_map is not None:
+                native_kw["salience_map"] = salience_map
+            return FlashAttention3D.forward(
+                self,
                 x,
                 grid_thw=grid_thw,
                 is_causal=is_causal,
@@ -1364,6 +2744,7 @@ class FusedPrepFlashAttention3D(FlashAttention3D):
                 return_kv=return_kv,
                 v0_resid=v0_resid,
                 v_resid_lambda=v_resid_lambda,
+                **native_kw,
             )
 
         is_5d = x.ndim == 5
@@ -1403,34 +2784,163 @@ class FusedPrepFlashAttention3D(FlashAttention3D):
 def patch_fa3d_fused_prep(model: nn.Module, *, prefer_bhld: bool = False) -> dict[str, int]:
     """Patch eligible `FlashAttention3D` modules in-place with `FusedPrepFlashAttention3D`.
 
-    Skips subclasses with `_skip_fused_shared_qkv=True` (e.g. `AsymKVFlashAttention3D`).
-    Preserves all `wq/wk/wv/wo` `FP8Linear` objects, `state_dict()`, and `NorOKLS(2048)` compatibility.
+    Skips subclasses with `_skip_fused_shared_qkv=True` (e.g. `AsymKVFlashAttention3D`), foreign subclasses,
+    and non-lab custom `forward` overrides. Tracks multi-root ownership + DP replicas and rolls back atomically on error.
     """
-    patched = 0
-    skipped = 0
-    for mod in model.modules():
-        if isinstance(mod, FlashAttention3D):
-            if getattr(mod, "_skip_fused_shared_qkv", False) or (type(mod) is not FlashAttention3D and not isinstance(mod, FusedPrepFlashAttention3D)):
+    root_ui = _unwrap_known_wrappers(model)
+    had_anchor = "_fa3d_prep_root_anchor" in root_ui.__dict__
+    old_anchor = root_ui.__dict__.get("_fa3d_prep_root_anchor")
+    had_unp_self = "_fa3d_unpatched_self_root" in root_ui.__dict__
+    old_unp_self = root_ui.__dict__.get("_fa3d_unpatched_self_root")
+
+    undo_ops: list[Any] = []
+    try:
+        mods = _iter_unique_raw_modules(model)
+        if isinstance(old_anchor, _FA3DPrepRootAnchor) and old_anchor.matches_root(root_ui):
+            anchor = old_anchor
+            anchor._owner_ref = weakref.ref(root_ui)
+            root_tok = anchor.tok
+            prev_order = root_tok.order
+            seq_new = next(_FA3D_OWNER_SEQ)
+            root_tok.order = (seq_new, seq_new)
+            undo_ops.append(lambda _rt=root_tok, _po=prev_order: setattr(_rt, "order", _po))
+        else:
+            root_tok = _FA3DPrepOwnerToken(_alive=True)
+            anchor = _FA3DPrepRootAnchor(root_tok, root_ui)
+            root_ui._fa3d_prep_root_anchor = anchor  # type: ignore[attr-defined]
+
+            def _undo_anchor() -> None:
+                if had_anchor:
+                    root_ui.__dict__["_fa3d_prep_root_anchor"] = old_anchor
+                else:
+                    root_ui.__dict__.pop("_fa3d_prep_root_anchor", None)
+                root_tok.alive = False
+
+            undo_ops.append(_undo_anchor)
+
+        if had_unp_self:
+            root_ui.__dict__.pop("_fa3d_unpatched_self_root", None)
+            undo_ops.append(lambda: root_ui.__dict__.__setitem__("_fa3d_unpatched_self_root", old_unp_self))
+
+        patched = 0
+        skipped = 0
+        pref_bool = bool(prefer_bhld)
+        for mod in mods:
+            if not isinstance(mod, FlashAttention3D):
+                continue
+            cls_now = type(mod)
+            is_exact_ours = cls_now is FusedPrepFlashAttention3D
+            exp_cls = FusedPrepFlashAttention3D if is_exact_ours else FlashAttention3D
+            if (
+                getattr(mod, "_skip_fused_shared_qkv", False)
+                or (cls_now is not FlashAttention3D and not is_exact_ours)
+                or _has_custom_instance_or_cls_fwd(mod, exp_cls)
+            ):
                 skipped += 1
                 continue
-            if not isinstance(mod, FusedPrepFlashAttention3D):
-                mod._orig_fa3d_cls = mod.__class__  # type: ignore[attr-defined]
+
+            d = mod.__dict__
+            snap_keys = (
+                "_orig_fa3d_prefer_bhld",
+                "_orig_fa3d_cls",
+                "_fa3d_fused_prep_disarmed",
+                "_prefer_bhld_prep",
+                "_fa3d_prep_owners",
+            )
+            snap_dict = {k: (True, ( dict(d[k]) if k == "_fa3d_prep_owners" and isinstance(d[k], dict) else d[k] )) if k in d else (False, None) for k in snap_keys}
+            snap_cls = cls_now
+
+            def _undo_mod(_m: nn.Module = mod, _sc: type = snap_cls, _sd: dict[str, Any] = snap_dict) -> None:
+                if _m.__class__ is not _sc:
+                    _m.__class__ = _sc
+                for _k, (_present, _val) in _sd.items():
+                    if _present:
+                        _m.__dict__[_k] = dict(_val) if _k == "_fa3d_prep_owners" and isinstance(_val, dict) else _val
+                    elif _k in _m.__dict__:
+                        if _k == "_prefer_bhld_prep":
+                            delattr(_m, _k)
+                        else:
+                            _m.__dict__.pop(_k, None)
+
+            undo_ops.append(_undo_mod)
+
+            if "_orig_fa3d_prefer_bhld" not in d:
+                if "_prefer_bhld_prep" in d:
+                    mod._orig_fa3d_prefer_bhld = (True, d["_prefer_bhld_prep"])  # type: ignore[attr-defined]
+                else:
+                    mod._orig_fa3d_prefer_bhld = (False, None)  # type: ignore[attr-defined]
+            if not is_exact_ours:
+                mod._orig_fa3d_cls = cls_now  # type: ignore[attr-defined]
                 mod.__class__ = FusedPrepFlashAttention3D
-            mod._prefer_bhld_prep = bool(prefer_bhld)  # type: ignore[attr-defined]
+            d.pop("_fa3d_fused_prep_disarmed", None)
+            owners_raw = d.get("_fa3d_prep_owners")
+            owners = _fa3d_prune_live_owners(dict(owners_raw)) if isinstance(owners_raw, dict) else {}
+            owners[root_tok] = pref_bool
+            d["_fa3d_prep_owners"] = owners
+            mod._prefer_bhld_prep = _fa3d_effective_pref(owners)  # type: ignore[attr-defined]
             patched += 1
-    return {"patched": patched, "skipped": skipped}
+        return {"patched": patched, "skipped": skipped}
+    except BaseException:
+        for undo_fn in reversed(undo_ops):
+            undo_fn()
+        raise
 
 
 def unpatch_fa3d_fused_prep(model: nn.Module) -> int:
-    """Restore patched `FusedPrepFlashAttention3D` modules back to `FlashAttention3D`."""
+    """Restore patched `FusedPrepFlashAttention3D` modules back to their exact prior class and `_prefer_bhld_prep` state.
+
+    Respects multi-root ownership, disarms live `nn.parallel.replicate` DP descendants, and disarms foreign outer
+    class wrappers via `_fa3d_fused_prep_disarmed = True` while preserving `_orig_fa3d_*` and the outer class intact.
+    """
+    root_ui = _unwrap_known_wrappers(model)
+    anchor = root_ui.__dict__.pop("_fa3d_prep_root_anchor", None)
+    root_tok: _FA3DPrepOwnerToken | None = (
+        anchor.tok if (isinstance(anchor, _FA3DPrepRootAnchor) and anchor.matches_root(root_ui)) else None
+    )
+    if root_tok is not None:
+        root_tok.alive = False
+        rep_bucket = _FA3D_PREP_DP_REPLICAS.pop(root_tok.uid, None)
+        if rep_bucket:
+            for rref in list(rep_bucket.values()):
+                rep = rref()
+                if rep is None or not isinstance(rep, nn.Module):
+                    continue
+                rep_owners = rep.__dict__.get("_fa3d_prep_owners")
+                if isinstance(rep_owners, dict):
+                    rep_owners.pop(root_tok, None)
+                    _fa3d_prune_live_owners(rep_owners)
+                    if rep_owners:
+                        rep._prefer_bhld_prep = _fa3d_effective_pref(rep_owners)  # type: ignore[attr-defined]
+                        continue
+                _fa3d_restore_single_mod(rep)
+
     restored = 0
-    for mod in model.modules():
-        if isinstance(mod, FusedPrepFlashAttention3D):
-            orig_cls = getattr(mod, "_orig_fa3d_cls", FlashAttention3D)
-            mod.__class__ = orig_cls
-            for attr in ("_orig_fa3d_cls", "_prefer_bhld_prep"):
-                if hasattr(mod, attr):
-                    delattr(mod, attr)
+    for mod in _iter_unique_raw_modules(model):
+        has_saved = (
+            ("_orig_fa3d_cls" in mod.__dict__)
+            or ("_orig_fa3d_prefer_bhld" in mod.__dict__)
+            or ("_fa3d_prep_owners" in mod.__dict__)
+        )
+        if not (has_saved or type(mod) is FusedPrepFlashAttention3D):
+            continue
+        owners_raw = mod.__dict__.get("_fa3d_prep_owners")
+        if isinstance(owners_raw, dict):
+            if root_tok is not None:
+                owners_raw.pop(root_tok, None)
+                _fa3d_prune_live_owners(owners_raw)
+                if owners_raw:
+                    if mod is root_ui:
+                        root_ui._fa3d_unpatched_self_root = True  # type: ignore[attr-defined]
+                    mod._prefer_bhld_prep = _fa3d_effective_pref(owners_raw)  # type: ignore[attr-defined]
+                    continue
+            else:
+                _fa3d_prune_live_owners(owners_raw)
+                if owners_raw and mod is root_ui and bool(mod.__dict__.get("_fa3d_unpatched_self_root", False)):
+                    continue
+                if owners_raw and mod is not root_ui:
+                    # `root_ui` was never patched (or already unpatched); do not strip live sibling/ancestor owners.
+                    continue
+        if _fa3d_restore_single_mod(mod):
             restored += 1
     return restored
 
