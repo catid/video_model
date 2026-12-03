@@ -6,7 +6,6 @@ Run: `python test_local_corr_w28p3_h4k4.py --mode {cpu,gpu,spills,bench,all}` (s
 from __future__ import annotations
 
 import argparse
-import importlib.util
 import json
 import math
 import os
@@ -303,13 +302,9 @@ def _ptxas_audit(ptx: str, tag: str) -> tuple[int, int, int, int, int]:
 
 
 def _barrier_scan(ptx: str) -> list:
-    chk = "/home/catid/.gemini/antigravity-cli/brain/27abc665-f3e1-4351-8d69-8d86f3447f28/scratch/ptx_divergent_barrier_check.py"
-    if os.path.exists(chk):
-        spec = importlib.util.spec_from_file_location("ptx_bar_chk", chk)
-        mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
-        return list(mod.scan(ptx))
-    return []
+    from gb300_speedup_lab.walnut_h4k4_lab.ptx_barrier_scan import scan
+
+    return list(scan(ptx))
 
 
 def test_all_w28_kernels_zero_spills_and_no_divergent_barriers_sm103a() -> None:
