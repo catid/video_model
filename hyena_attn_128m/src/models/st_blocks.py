@@ -2104,6 +2104,127 @@ class CausalAsymKVState:
     v_buf: torch.Tensor     # [B, H, cap, N_k, D]
     valid_pool: int = 0
     step_idx: int = 0
+    slot_step: Optional[torch.Tensor] = None  # [B, cap] int32 (opt-in Wave-28 asym_kv_pinned_slots > 0 only)
+    slot_qual: Optional[torch.Tensor] = None  # [B, cap] float32 (opt-in Wave-28 asym_kv_pinned_slots > 0 only)
+
+
+def _compute_asym_kv_frame_quality(x_norm: torch.Tensor) -> torch.Tensor:
+    """Deterministic causal spatial contrast/sharpness score in FP32 (`[B,H,W,C]->[B]` or `[B,T,H,W,C]->[B,T]`).
+
+    Uses population variance (`unbiased=False`) so `1x1` spatial inputs return finite `0.0` (never `NaN`),
+    detached from autograd so retention slot selection introduces zero gradient noise.
+    """
+    if x_norm.ndim == 4:
+        return x_norm.detach().float().var(dim=(1, 2), unbiased=False).mean(dim=-1)
+    if x_norm.ndim == 5:
+        return x_norm.detach().float().var(dim=(2, 3), unbiased=False).mean(dim=-1)
+    raise ValueError(f"Expected 4D or 5D x_norm tensor, got shape {tuple(x_norm.shape)}")
+
+
+def _two_timescale_asym_kv_promote_decision(
+    pin_steps: torch.Tensor,   # [B, P] int32
+    pin_quals: torch.Tensor,   # [B, P] float32
+    cand_step: torch.Tensor,   # [B] int32
+    cand_qual: torch.Tensor,   # [B] float32
+    min_gap: int,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Branchless per-batch promotion decision for Wave-28 P2 Anchor-Pinned 2-Timescale AsymKV.
+
+    Returns `(do_promote: [B] bool, target_idx: [B] long in [0, P-1])` shared identically by
+    `forward_clip` and `forward_step` for exact train/streaming causal parity.
+    """
+    eff_gap = max(int(min_gap), 1)
+    gaps = (cand_step.unsqueeze(1) - pin_steps).clamp_min(0)  # [B, P] int32
+    min_gap_found, close_idx = gaps.min(dim=1)                # [B], [B]
+    is_crowded = min_gap_found < eff_gap
+    close_qual = pin_quals.gather(1, close_idx.unsqueeze(1)).squeeze(1)
+    prom_crowded = cand_qual > close_qual + 1e-6
+
+    age_f = gaps.to(dtype=torch.float32)
+    q_scale = pin_quals.abs().amax(dim=1, keepdim=True).clamp_min(1e-3)
+    eff_pin_qual = pin_quals - (0.05 * q_scale) * (1.0 - torch.exp(-age_f / 32.0))
+    tie = (
+        torch.arange(pin_steps.shape[1], device=pin_steps.device, dtype=torch.float32).unsqueeze(0)
+        * (1e-6 * q_scale)
+    )
+    worst_idx = (eff_pin_qual + tie).argmin(dim=1)
+    worst_eff_qual = eff_pin_qual.gather(1, worst_idx.unsqueeze(1)).squeeze(1)
+    prom_spaced = cand_qual > worst_eff_qual + 1e-6
+
+    target_idx = torch.where(is_crowded, close_idx, worst_idx)
+    do_promote = torch.where(is_crowded, prom_crowded, prom_spaced)
+    return do_promote, target_idx
+
+
+def build_two_timescale_asym_kv_causal_mask(
+    q_scores: torch.Tensor,   # [B, T] float32
+    n_q_f: int,
+    n_k_0: int,
+    n_k_pool: int,
+    window_t: int,
+    pinned_slots: int,
+    pin_min_gap: int,
+    dtype: torch.dtype,
+) -> torch.Tensor:
+    """Build exact `[B, 1, T*n_q_f, n_k_0 + (T-1)*n_k_pool]` additive bias matching `forward_step` 2-timescale KV."""
+    b, t = q_scores.shape
+    dev = q_scores.device
+    cap = max(int(window_t) - 2, 0)
+    p_slots = min(max(int(pinned_slots), 0), max(cap - 1, 0))
+    t_idx = torch.arange(t, device=dev, dtype=torch.int32).unsqueeze(0).expand(b, t)  # [B, T]
+    slot_step = torch.zeros((b, cap), device=dev, dtype=torch.int32)
+    slot_qual = torch.zeros((b, cap), device=dev, dtype=torch.float32)
+    vp = 0
+
+    rows: List[torch.Tensor] = [t_idx == 0]
+    for qt in range(1, t):
+        row = (t_idx == 0) | (t_idx == qt)
+        if vp > 0:
+            row = row.scatter(1, slot_step[:, :vp].clamp(0, t - 1).to(dtype=torch.long), True)
+        rows.append(row)
+
+        if cap > 0:
+            qt_step = torch.full((b,), qt, device=dev, dtype=torch.int32)
+            qt_qual = q_scores[:, qt].float()
+            if vp < cap:
+                slot_step = slot_step.scatter(1, torch.full((b, 1), vp, device=dev, dtype=torch.long), qt_step.unsqueeze(1))
+                slot_qual = slot_qual.scatter(1, torch.full((b, 1), vp, device=dev, dtype=torch.long), qt_qual.unsqueeze(1))
+                vp += 1
+            elif p_slots > 0:
+                pin_steps = slot_step[:, :p_slots]
+                pin_quals = slot_qual[:, :p_slots]
+                cand_step = slot_step[:, p_slots]
+                cand_qual = slot_qual[:, p_slots]
+                do_promote, target_idx = _two_timescale_asym_kv_promote_decision(
+                    pin_steps, pin_quals, cand_step, cand_qual, pin_min_gap
+                )
+                p_grid = torch.arange(p_slots, device=dev, dtype=torch.long).unsqueeze(0)
+                slot_mask = (p_grid == target_idx.unsqueeze(1)) & do_promote.unsqueeze(1)
+                next_pin_step = torch.where(slot_mask, cand_step.unsqueeze(1), pin_steps)
+                next_pin_qual = torch.where(slot_mask, cand_qual.unsqueeze(1), pin_quals)
+                if cap - p_slots > 1:
+                    next_slide_step = torch.cat([slot_step[:, p_slots + 1 :], qt_step.unsqueeze(1)], dim=1)
+                    next_slide_qual = torch.cat([slot_qual[:, p_slots + 1 :], qt_qual.unsqueeze(1)], dim=1)
+                else:
+                    next_slide_step = qt_step.unsqueeze(1)
+                    next_slide_qual = qt_qual.unsqueeze(1)
+                slot_step = torch.cat([next_pin_step, next_slide_step], dim=1)
+                slot_qual = torch.cat([next_pin_qual, next_slide_qual], dim=1)
+            else:
+                if cap == 1:
+                    slot_step = qt_step.unsqueeze(1)
+                    slot_qual = qt_qual.unsqueeze(1)
+                else:
+                    slot_step = torch.cat([slot_step[:, 1:], qt_step.unsqueeze(1)], dim=1)
+                    slot_qual = torch.cat([slot_qual[:, 1:], qt_qual.unsqueeze(1)], dim=1)
+
+    frame_vis = torch.stack(rows, dim=1)  # [B, T, T] bool
+    vis_q = frame_vis[:, :, None, :].expand(b, t, n_q_f, t).reshape(b, t * n_q_f, t)
+    vis_k0 = vis_q[:, :, 0:1].expand(b, t * n_q_f, n_k_0)
+    vis_kt = vis_q[:, :, 1:, None].expand(b, t * n_q_f, t - 1, n_k_pool).reshape(b, t * n_q_f, (t - 1) * n_k_pool)
+    vis_full = torch.cat([vis_k0, vis_kt], dim=-1).unsqueeze(1)  # [B, 1, L_q, L_kv] bool
+    mask = torch.zeros((b, 1, t * n_q_f, vis_full.shape[-1]), dtype=dtype, device=dev)
+    return mask.masked_fill(~vis_full, float("-inf")).contiguous()
 
 
 class CausalSTAsymKVAttentionBlock(nn.Module):
@@ -2129,6 +2250,8 @@ class CausalSTAsymKVAttentionBlock(nn.Module):
         drop_path: float = 0.0,
         use_swiglu: bool = False,
         rope_orthogonal: bool = False,
+        asym_kv_pinned_slots: int = 0,
+        asym_kv_pin_min_gap: int = 4,
     ) -> None:
         super().__init__()
         if dim % num_heads != 0:
@@ -2137,6 +2260,10 @@ class CausalSTAsymKVAttentionBlock(nn.Module):
             raise ValueError(f"CausalSTAsymKVAttentionBlock requires kv_stride >= 2, got {kv_stride}")
         if window_t < 2:
             raise ValueError(f"window_t must be >= 2, got {window_t}")
+        if int(asym_kv_pinned_slots) < 0:
+            raise ValueError(f"asym_kv_pinned_slots must be >= 0, got {asym_kv_pinned_slots}")
+        if int(asym_kv_pin_min_gap) < 1:
+            raise ValueError(f"asym_kv_pin_min_gap must be >= 1, got {asym_kv_pin_min_gap}")
 
         self.dim = int(dim)
         self.num_heads = int(num_heads)
@@ -2150,6 +2277,8 @@ class CausalSTAsymKVAttentionBlock(nn.Module):
         self.rope_base = float(rope_base)
         self.reg_rope_base = float(reg_rope_base)
         self.rope_orthogonal = bool(rope_orthogonal)
+        self.asym_kv_pinned_slots = int(asym_kv_pinned_slots)
+        self.asym_kv_pin_min_gap = int(asym_kv_pin_min_gap)
         self.drop_path_prob = float(drop_path)
         self.use_swiglu = bool(use_swiglu)
 
@@ -2267,6 +2396,22 @@ class CausalSTAsymKVAttentionBlock(nn.Module):
         h = self.grn(h)
         return self.fc2(h)
 
+    def set_asym_kv_pinned_slots(self, num_pinned: int = 0, min_gap: int = 4) -> None:
+        """Configure Wave-28 P2 Anchor-Pinned 2-Timescale AsymKV retention (`0` = exact legacy FIFO)."""
+        np_int = int(num_pinned)
+        mg_int = int(min_gap)
+        if np_int < 0:
+            raise ValueError(f"asym_kv_pinned_slots must be >= 0, got {num_pinned!r}")
+        if mg_int < 1:
+            raise ValueError(f"asym_kv_pin_min_gap must be >= 1, got {min_gap!r}")
+        self.asym_kv_pinned_slots = np_int
+        self.asym_kv_pin_min_gap = mg_int
+
+    def _effective_pinned_slots(self, cap: int) -> int:
+        if self.asym_kv_pinned_slots <= 0 or cap <= 1:
+            return 0
+        return min(int(self.asym_kv_pinned_slots), max(int(cap) - 1, 0))
+
     def init_state(
         self,
         batch_size: int,
@@ -2280,6 +2425,17 @@ class CausalSTAsymKVAttentionBlock(nn.Module):
         wk = math.ceil(w / self.kv_stride)
         n_k = hk * wk + self.num_registers
         cap = max(self.window_t - 2, 0)
+        p_slots = self._effective_pinned_slots(cap)
+        slot_step = (
+            torch.full((batch_size, cap), -1, device=device, dtype=torch.int32)
+            if p_slots > 0
+            else None
+        )
+        slot_qual = (
+            torch.zeros((batch_size, cap), device=device, dtype=torch.float32)
+            if p_slots > 0
+            else None
+        )
         return CausalAsymKVState(
             k_anchor=torch.zeros((batch_size, self.num_heads, n_f, self.head_dim), device=device, dtype=dtype),
             v_anchor=torch.zeros((batch_size, self.num_heads, n_f, self.head_dim), device=device, dtype=dtype),
@@ -2287,6 +2443,8 @@ class CausalSTAsymKVAttentionBlock(nn.Module):
             v_buf=torch.zeros((batch_size, self.num_heads, cap, n_k, self.head_dim), device=device, dtype=dtype),
             valid_pool=0,
             step_idx=0,
+            slot_step=slot_step,
+            slot_qual=slot_qual,
         )
 
     def forward_clip(
@@ -2294,6 +2452,7 @@ class CausalSTAsymKVAttentionBlock(nn.Module):
         x: torch.Tensor,
         regs: Optional[torch.Tensor] = None,
         return_delta: bool = False,
+        frame_quality: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
         b, t, h, w, c = x.shape
         n_hw = h * w
@@ -2337,13 +2496,30 @@ class CausalSTAsymKVAttentionBlock(nn.Module):
         k = self._apply_rope(k, k_cos, k_sin).transpose(1, 2).contiguous()
         v = v.transpose(1, 2).contiguous()
 
-        mask = (
-            None
-            if t <= 1
-            else get_shared_asym_kv_causal_mask(
+        cap = max(self.window_t - 2, 0)
+        p_slots = self._effective_pinned_slots(cap)
+        if t <= 1:
+            mask = None
+        elif p_slots > 0 and t > self.window_t:
+            q_scores = (
+                frame_quality.detach().float()
+                if frame_quality is not None
+                else _compute_asym_kv_frame_quality(x_norm)
+            )
+            mask = build_two_timescale_asym_kv_causal_mask(
+                q_scores=q_scores,
+                n_q_f=n_f,
+                n_k_0=n_f,
+                n_k_pool=n_k_pool,
+                window_t=self.window_t,
+                pinned_slots=p_slots,
+                pin_min_gap=self.asym_kv_pin_min_gap,
+                dtype=q.dtype,
+            )
+        else:
+            mask = get_shared_asym_kv_causal_mask(
                 t, n_f, n_f, n_k_pool, self.window_t, x.device, dtype=q.dtype
             )
-        )
         attn_out = F.scaled_dot_product_attention(q, k, v, attn_mask=mask)
         attn_out = attn_out.transpose(1, 2).reshape(b, t, n_f, c).contiguous()
         attn_out = self.proj(attn_out).to(dtype=orig_dtype)
@@ -2375,6 +2551,7 @@ class CausalSTAsymKVAttentionBlock(nn.Module):
         state: CausalAsymKVState,
         regs_frame: Optional[torch.Tensor] = None,
         return_delta: bool = False,
+        frame_quality: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor], CausalAsymKVState]:
         b, h, w, c = x_frame.shape
         n_hw = h * w
@@ -2411,6 +2588,18 @@ class CausalSTAsymKVAttentionBlock(nn.Module):
             k_anc = self._apply_rope(k0, q_cos, q_sin).transpose(1, 2).to(dtype=st_dtype).contiguous()
             v_anc = v0.transpose(1, 2).to(dtype=st_dtype).contiguous()
             k_all, v_all = k_anc, v_anc
+            cap0 = state.k_buf.shape[2]
+            p_slots0 = self._effective_pinned_slots(cap0)
+            next_slot_step = (
+                state.slot_step
+                if state.slot_step is not None
+                else (torch.full((b, cap0), -1, device=x_frame.device, dtype=torch.int32) if p_slots0 > 0 else None)
+            )
+            next_slot_qual = (
+                state.slot_qual
+                if state.slot_qual is not None
+                else (torch.zeros((b, cap0), device=x_frame.device, dtype=torch.float32) if p_slots0 > 0 else None)
+            )
             next_state = CausalAsymKVState(
                 k_anchor=k_anc,
                 v_anchor=v_anc,
@@ -2418,6 +2607,8 @@ class CausalSTAsymKVAttentionBlock(nn.Module):
                 v_buf=state.v_buf.to(dtype=st_dtype),
                 valid_pool=0,
                 step_idx=1,
+                slot_step=next_slot_step,
+                slot_qual=next_slot_qual,
             )
         else:
             kv_sp, hk, wk = self._pool_spatial_kv(x_norm)
@@ -2441,6 +2632,7 @@ class CausalSTAsymKVAttentionBlock(nn.Module):
             v_anc = state.v_anchor.to(dtype=st_dtype)
             cap = state.k_buf.shape[2]
             vp = min(state.valid_pool, cap)
+            p_slots = self._effective_pinned_slots(cap)
 
             if vp > 0:
                 k_hist = state.k_buf[:, :, :vp].to(dtype=st_dtype).reshape(b, self.num_heads, vp * n_k, self.head_dim)
@@ -2451,7 +2643,77 @@ class CausalSTAsymKVAttentionBlock(nn.Module):
                 k_all = torch.cat([k_anc, k_cur], dim=2).contiguous()
                 v_all = torch.cat([v_anc, v_cur], dim=2).contiguous()
 
-            if cap > 0:
+            next_slot_step: Optional[torch.Tensor] = None
+            next_slot_qual: Optional[torch.Tensor] = None
+            if cap > 0 and p_slots > 0:
+                cur_step_b = torch.full((b,), int(state.step_idx), device=x_frame.device, dtype=torch.int32)
+                cur_qual_b = (
+                    frame_quality.detach().float()
+                    if frame_quality is not None
+                    else _compute_asym_kv_frame_quality(x_norm)
+                )
+                if state.slot_step is not None and state.slot_qual is not None:
+                    slot_step_cur = state.slot_step.to(device=x_frame.device, dtype=torch.int32)
+                    slot_qual_cur = state.slot_qual.to(device=x_frame.device, dtype=torch.float32)
+                else:
+                    base_st = (
+                        torch.arange(1, cap + 1, device=x_frame.device, dtype=torch.int32)
+                        .clamp_max(max(int(state.step_idx) - 1, 1))
+                        .unsqueeze(0)
+                        .expand(b, cap)
+                    )
+                    slot_step_cur = base_st.clone()
+                    slot_qual_cur = torch.zeros((b, cap), device=x_frame.device, dtype=torch.float32)
+
+                if vp < cap:
+                    next_k_buf = state.k_buf.to(dtype=st_dtype).clone()
+                    next_v_buf = state.v_buf.to(dtype=st_dtype).clone()
+                    next_k_buf[:, :, vp] = k_cur
+                    next_v_buf[:, :, vp] = v_cur
+                    next_slot_step = slot_step_cur.clone()
+                    next_slot_qual = slot_qual_cur.clone()
+                    next_slot_step[:, vp] = cur_step_b
+                    next_slot_qual[:, vp] = cur_qual_b
+                    next_vp = vp + 1
+                else:
+                    pin_k = state.k_buf[:, :, :p_slots].to(dtype=st_dtype)
+                    pin_v = state.v_buf[:, :, :p_slots].to(dtype=st_dtype)
+                    slide_k = state.k_buf[:, :, p_slots:].to(dtype=st_dtype)
+                    slide_v = state.v_buf[:, :, p_slots:].to(dtype=st_dtype)
+                    cand_k = slide_k[:, :, 0]
+                    cand_v = slide_v[:, :, 0]
+                    pin_steps = slot_step_cur[:, :p_slots]
+                    pin_quals = slot_qual_cur[:, :p_slots]
+                    cand_step = slot_step_cur[:, p_slots]
+                    cand_qual = slot_qual_cur[:, p_slots]
+
+                    do_promote, target_idx = _two_timescale_asym_kv_promote_decision(
+                        pin_steps, pin_quals, cand_step, cand_qual, self.asym_kv_pin_min_gap
+                    )
+                    p_grid = torch.arange(p_slots, device=x_frame.device, dtype=torch.long).unsqueeze(0)
+                    slot_mask = (p_grid == target_idx.unsqueeze(1)) & do_promote.unsqueeze(1)
+                    slot_mask_kv = slot_mask[:, None, :, None, None]
+                    next_pin_k = torch.where(slot_mask_kv, cand_k.unsqueeze(2), pin_k)
+                    next_pin_v = torch.where(slot_mask_kv, cand_v.unsqueeze(2), pin_v)
+                    next_pin_step = torch.where(slot_mask, cand_step.unsqueeze(1), pin_steps)
+                    next_pin_qual = torch.where(slot_mask, cand_qual.unsqueeze(1), pin_quals)
+
+                    if cap - p_slots > 1:
+                        next_slide_k = torch.cat([slide_k[:, :, 1:], k_cur.unsqueeze(2)], dim=2)
+                        next_slide_v = torch.cat([slide_v[:, :, 1:], v_cur.unsqueeze(2)], dim=2)
+                        next_slide_step = torch.cat([slot_step_cur[:, p_slots + 1 :], cur_step_b.unsqueeze(1)], dim=1)
+                        next_slide_qual = torch.cat([slot_qual_cur[:, p_slots + 1 :], cur_qual_b.unsqueeze(1)], dim=1)
+                    else:
+                        next_slide_k = k_cur.unsqueeze(2)
+                        next_slide_v = v_cur.unsqueeze(2)
+                        next_slide_step = cur_step_b.unsqueeze(1)
+                        next_slide_qual = cur_qual_b.unsqueeze(1)
+                    next_k_buf = torch.cat([next_pin_k, next_slide_k], dim=2)
+                    next_v_buf = torch.cat([next_pin_v, next_slide_v], dim=2)
+                    next_slot_step = torch.cat([next_pin_step, next_slide_step], dim=1)
+                    next_slot_qual = torch.cat([next_pin_qual, next_slide_qual], dim=1)
+                    next_vp = cap
+            elif cap > 0:
                 if vp < cap:
                     next_k_buf = state.k_buf.to(dtype=st_dtype).clone()
                     next_v_buf = state.v_buf.to(dtype=st_dtype).clone()
@@ -2478,6 +2740,8 @@ class CausalSTAsymKVAttentionBlock(nn.Module):
                 v_buf=next_v_buf,
                 valid_pool=next_vp,
                 step_idx=state.step_idx + 1,
+                slot_step=next_slot_step,
+                slot_qual=next_slot_qual,
             )
 
         attn_out = F.scaled_dot_product_attention(q, k_all, v_all, attn_mask=None)

@@ -53,6 +53,7 @@ _CODE_TO_DTYPE: dict[int, torch.dtype] = {v: k for k, v in _DTYPE_TO_CODE.items(
 _TRITON_SM120_OVERRIDE: Optional[bool] = None
 _TRITON_GN_ALLOW_NCHW_OVERRIDE: Optional[bool] = None
 _TRITON_DWCONV_OVERRIDE: Optional[bool] = None
+_TRITON_LOCAL_CORR_OVERRIDE: Optional[bool] = None
 
 
 def _parse_torch_major_minor(version_str: str) -> Tuple[int, int]:
@@ -116,15 +117,21 @@ _TRITON_GN_ALLOW_NCHW_ENV: bool = _parse_env_bool("DISTILL_VOS_TRITON_GN_ALLOW_N
 _TRITON_DWCONV_ENV_ENABLED: bool = _parse_env_auto_bool(
     "DISTILL_VOS_TRITON_DWCONV", _default_triton_dwconv_auto()
 )
+_TRITON_LOCAL_CORR_ENV_ENABLED: bool = _parse_env_auto_bool(
+    "DISTILL_VOS_TRITON_LOCAL_CORR", True
+)
 
 
 def refresh_triton_sm120_env() -> None:
     """Re-read `DISTILL_VOS_TRITON_*` environment variables outside compiled traces."""
-    global _TRITON_SM120_ENV_ENABLED, _TRITON_GN_ALLOW_NCHW_ENV, _TRITON_DWCONV_ENV_ENABLED
+    global _TRITON_SM120_ENV_ENABLED, _TRITON_GN_ALLOW_NCHW_ENV, _TRITON_DWCONV_ENV_ENABLED, _TRITON_LOCAL_CORR_ENV_ENABLED
     _TRITON_SM120_ENV_ENABLED = _parse_env_bool("DISTILL_VOS_TRITON_SM120", True)
     _TRITON_GN_ALLOW_NCHW_ENV = _parse_env_bool("DISTILL_VOS_TRITON_GN_ALLOW_NCHW", False)
     _TRITON_DWCONV_ENV_ENABLED = _parse_env_auto_bool(
         "DISTILL_VOS_TRITON_DWCONV", _default_triton_dwconv_auto()
+    )
+    _TRITON_LOCAL_CORR_ENV_ENABLED = _parse_env_auto_bool(
+        "DISTILL_VOS_TRITON_LOCAL_CORR", True
     )
 
 
@@ -146,6 +153,12 @@ def set_triton_dwconv_enabled(enabled: Optional[bool]) -> None:
     _TRITON_DWCONV_OVERRIDE = None if enabled is None else bool(enabled)
 
 
+def set_triton_local_corr_enabled(enabled: Optional[bool]) -> None:
+    """Override Wave-28 Triton 4D local correlation & mask warp dispatch (`None` restores cached env flag)."""
+    global _TRITON_LOCAL_CORR_OVERRIDE
+    _TRITON_LOCAL_CORR_OVERRIDE = None if enabled is None else bool(enabled)
+
+
 def is_triton_sm120_enabled() -> bool:
     """Return True iff Wave-26 Triton `sm_120` kernels are enabled (compile-safe pure bool read)."""
     if _TRITON_SM120_OVERRIDE is not None:
@@ -165,6 +178,19 @@ def is_triton_dwconv_enabled() -> bool:
     if _TRITON_DWCONV_OVERRIDE is not None:
         return bool(_TRITON_DWCONV_OVERRIDE)
     return bool(_TRITON_DWCONV_ENV_ENABLED)
+
+
+def is_triton_local_corr_enabled() -> bool:
+    """Return True iff Wave-28 Triton 4D local correlation & mask warp ops are enabled (compile-safe).
+
+    Respects the master `DISTILL_VOS_TRITON_SM120` kill-switch first, then the independent
+    `DISTILL_VOS_TRITON_LOCAL_CORR` (`auto|1|0`, default `auto -> ON`) toggle.
+    """
+    if not is_triton_sm120_enabled():
+        return False
+    if _TRITON_LOCAL_CORR_OVERRIDE is not None:
+        return bool(_TRITON_LOCAL_CORR_OVERRIDE)
+    return bool(_TRITON_LOCAL_CORR_ENV_ENABLED)
 
 
 def _is_triton_gn_allow_nchw() -> bool:
@@ -2005,3 +2031,1062 @@ class TritonDWConv2d(nn.Conv2d):
                     input, self.weight, self.bias, pad, _DTYPE_TO_CODE[out_dtype]
                 )
         return self._conv_forward(input, self.weight, self.bias)
+
+
+# =============================================================================
+# 5. Wave-28 `sm_120` Fused 4D Local Correlation + Mask Warp (Zero-Atomic Bwd)
+# =============================================================================
+
+_LOCAL_CORR_IN_BOUNDS_CACHE: dict[Tuple[int, int, int, int, torch.device], torch.Tensor] = {}
+_MAX_LOCAL_CORR_CACHE: int = 64
+
+
+def _build_local_corr_in_bounds(
+    h: int, w: int, radius: int, dilation: int, device: torch.device
+) -> torch.Tensor:
+    ws = 2 * int(radius) + 1
+    offs = (torch.arange(ws, device=device, dtype=torch.int32) - int(radius)) * int(dilation)
+    dy = offs.view(ws, 1).expand(ws, ws).reshape(ws * ws)  # [P]
+    dx = offs.view(1, ws).expand(ws, ws).reshape(ws * ws)  # [P]
+    ys = torch.arange(int(h), device=device, dtype=torch.int32).view(1, int(h), 1) + dy.view(ws * ws, 1, 1)
+    xs = torch.arange(int(w), device=device, dtype=torch.int32).view(1, 1, int(w)) + dx.view(ws * ws, 1, 1)
+    valid = (ys >= 0) & (ys < int(h)) & (xs >= 0) & (xs < int(w))
+    return valid.unsqueeze(0).contiguous()  # [1, P, H, W] bool
+
+
+def get_local_corr_in_bounds(
+    h: int, w: int, radius: int, dilation: int, device: torch.device
+) -> torch.Tensor:
+    """Return cached `[1, (2r+1)^2, H, W]` bool border validity mask (compile-safe, 0 F.unfold allocs)."""
+    if torch.compiler.is_compiling():
+        return _build_local_corr_in_bounds(h, w, radius, dilation, device)
+    key = (int(h), int(w), int(radius), int(dilation), device)
+    cached = _LOCAL_CORR_IN_BOUNDS_CACHE.get(key)
+    if cached is not None:
+        return cached
+    mask = _build_local_corr_in_bounds(h, w, radius, dilation, device)
+    if len(_LOCAL_CORR_IN_BOUNDS_CACHE) >= _MAX_LOCAL_CORR_CACHE:
+        _LOCAL_CORR_IN_BOUNDS_CACHE.clear()
+    _LOCAL_CORR_IN_BOUNDS_CACHE[key] = mask
+    return mask
+
+
+if _HAS_TRITON:
+
+    @triton.jit
+    def _local_corr4d_fwd_kernel(
+        cur_ptr,      # [B, H, W, C] contiguous
+        prev_ptr,     # [B, H, W, C] contiguous
+        out_ptr,      # [B, P, H, W] contiguous fp32
+        H,
+        W,
+        C,
+        RADIUS: tl.constexpr,
+        DILATION: tl.constexpr,
+        WS: tl.constexpr,
+        P: tl.constexpr,
+        BLOCK_W: tl.constexpr,
+        BLOCK_C: tl.constexpr,
+        SINGLE_C_TILE: tl.constexpr,
+    ):
+        bh = tl.program_id(0)
+        bx = tl.program_id(1)
+        b = bh // H
+        y = bh - b * H
+        x_offs = bx * BLOCK_W + tl.arange(0, BLOCK_W)
+        w_mask = x_offs < W
+
+        b64 = b.to(tl.int64)
+        h64 = tl.full((), H, tl.int64)
+        w64 = tl.full((), W, tl.int64)
+        c64 = tl.full((), C, tl.int64)
+        p64 = tl.full((), P, tl.int64)
+        y64 = y.to(tl.int64)
+        x64 = x_offs.to(tl.int64)
+
+        if SINGLE_C_TILE:
+            c_offs = tl.arange(0, BLOCK_C)
+            c_mask = c_offs < C
+            c_offs64 = c_offs.to(tl.int64)
+            cur_base = ((b64 * h64 + y64) * w64 + x64)[:, None] * c64 + c_offs64[None, :]
+            cur_tile = tl.load(cur_ptr + cur_base, mask=w_mask[:, None] & c_mask[None, :], other=0.0).to(tl.float32)
+
+            for wy in range(WS):
+                yp = y + (wy - RADIUS) * DILATION
+                in_y = (yp >= 0) & (yp < H)
+                yp64 = yp.to(tl.int64)
+                for wx in range(WS):
+                    p = wy * WS + wx
+                    xp = x_offs + (wx - RADIUS) * DILATION
+                    valid = w_mask & in_y & (xp >= 0) & (xp < W)
+                    xp64 = xp.to(tl.int64)
+                    prev_base = ((b64 * h64 + yp64) * w64 + xp64)[:, None] * c64 + c_offs64[None, :]
+                    prev_tile = tl.load(
+                        prev_ptr + prev_base,
+                        mask=valid[:, None] & c_mask[None, :],
+                        other=0.0,
+                    ).to(tl.float32)
+                    acc = tl.sum(cur_tile * prev_tile, axis=1)
+                    out_offs = ((b64 * p64 + p) * h64 + y64) * w64 + x64
+                    tl.store(out_ptr + out_offs, acc, mask=w_mask)
+        else:
+            for wy in range(WS):
+                yp = y + (wy - RADIUS) * DILATION
+                in_y = (yp >= 0) & (yp < H)
+                yp64 = yp.to(tl.int64)
+                for wx in range(WS):
+                    p = wy * WS + wx
+                    xp = x_offs + (wx - RADIUS) * DILATION
+                    valid = w_mask & in_y & (xp >= 0) & (xp < W)
+                    xp64 = xp.to(tl.int64)
+                    acc = tl.zeros((BLOCK_W,), dtype=tl.float32)
+                    for c0 in range(0, C, BLOCK_C):
+                        c_offs = c0 + tl.arange(0, BLOCK_C)
+                        c_mask = c_offs < C
+                        c_offs64 = c_offs.to(tl.int64)
+                        cur_base = ((b64 * h64 + y64) * w64 + x64)[:, None] * c64 + c_offs64[None, :]
+                        prev_base = ((b64 * h64 + yp64) * w64 + xp64)[:, None] * c64 + c_offs64[None, :]
+                        cur_t = tl.load(cur_ptr + cur_base, mask=w_mask[:, None] & c_mask[None, :], other=0.0).to(
+                            tl.float32
+                        )
+                        prev_t = tl.load(prev_ptr + prev_base, mask=valid[:, None] & c_mask[None, :], other=0.0).to(
+                            tl.float32
+                        )
+                        acc += tl.sum(cur_t * prev_t, axis=1)
+                    out_offs = ((b64 * p64 + p) * h64 + y64) * w64 + x64
+                    tl.store(out_ptr + out_offs, acc, mask=w_mask)
+
+    @triton.jit
+    def _local_corr4d_bwd_kernel(
+        dsim_ptr,     # [B, P, H, W] contiguous fp32
+        other_ptr,    # [B, H, W, C] contiguous (phi_prev for IS_PREV=False; phi_cur for IS_PREV=True)
+        out_ptr,      # [B, H, W, C] contiguous fp32
+        H,
+        W,
+        C,
+        RADIUS: tl.constexpr,
+        DILATION: tl.constexpr,
+        WS: tl.constexpr,
+        P: tl.constexpr,
+        IS_PREV: tl.constexpr,
+        BLOCK_W: tl.constexpr,
+        BLOCK_C: tl.constexpr,
+    ):
+        bh = tl.program_id(0)
+        bx = tl.program_id(1)
+        bc = tl.program_id(2)
+        b = bh // H
+        y = bh - b * H
+        x_offs = bx * BLOCK_W + tl.arange(0, BLOCK_W)
+        c_offs = bc * BLOCK_C + tl.arange(0, BLOCK_C)
+        w_mask = x_offs < W
+        c_mask = c_offs < C
+
+        b64 = b.to(tl.int64)
+        h64 = tl.full((), H, tl.int64)
+        w64 = tl.full((), W, tl.int64)
+        c64 = tl.full((), C, tl.int64)
+        p64 = tl.full((), P, tl.int64)
+        y64 = y.to(tl.int64)
+        x64 = x_offs.to(tl.int64)
+        c_offs64 = c_offs.to(tl.int64)
+
+        acc = tl.zeros((BLOCK_W, BLOCK_C), dtype=tl.float32)
+        for wy in range(WS):
+            dy = (wy - RADIUS) * DILATION
+            yp = (y - dy) if IS_PREV else (y + dy)
+            in_y = (yp >= 0) & (yp < H)
+            yp64 = yp.to(tl.int64)
+            for wx in range(WS):
+                p = wy * WS + wx
+                dx = (wx - RADIUS) * DILATION
+                xp = (x_offs - dx) if IS_PREV else (x_offs + dx)
+                valid = w_mask & in_y & (xp >= 0) & (xp < W)
+                xp64 = xp.to(tl.int64)
+                if IS_PREV:
+                    ds_offs = ((b64 * p64 + p) * h64 + yp64) * w64 + xp64
+                else:
+                    ds_offs = ((b64 * p64 + p) * h64 + y64) * w64 + x64
+                ds = tl.load(dsim_ptr + ds_offs, mask=valid, other=0.0).to(tl.float32)
+                oth_offs = ((b64 * h64 + yp64) * w64 + xp64)[:, None] * c64 + c_offs64[None, :]
+                oth = tl.load(other_ptr + oth_offs, mask=valid[:, None] & c_mask[None, :], other=0.0).to(tl.float32)
+                acc += ds[:, None] * oth
+
+        out_offs = ((b64 * h64 + y64) * w64 + x64)[:, None] * c64 + c_offs64[None, :]
+        tl.store(out_ptr + out_offs, acc, mask=w_mask[:, None] & c_mask[None, :])
+
+    @triton.jit
+    def _local_mask_warp_fwd_kernel(
+        attn_ptr,     # [B, P, H, W] contiguous fp32
+        asim_ptr,     # [B, P, H, W] contiguous fp32
+        mo_ptr,       # [B, H, W, 2K] contiguous fp32
+        out_mo_ptr,   # [B, H, W, 2K] contiguous fp32
+        out_fg_ptr,   # [B, H, W, K] contiguous fp32
+        H,
+        W,
+        K,
+        TWO_K,
+        RADIUS: tl.constexpr,
+        DILATION: tl.constexpr,
+        WS: tl.constexpr,
+        P: tl.constexpr,
+        BLOCK_W: tl.constexpr,
+        BLOCK_CH: tl.constexpr,
+    ):
+        bh = tl.program_id(0)
+        bx = tl.program_id(1)
+        bc = tl.program_id(2)
+        b = bh // H
+        y = bh - b * H
+        x_offs = bx * BLOCK_W + tl.arange(0, BLOCK_W)
+        ch_offs = bc * BLOCK_CH + tl.arange(0, BLOCK_CH)
+        w_mask = x_offs < W
+        ch_mask = ch_offs < TWO_K
+        fg_mask = ch_offs < K
+
+        b64 = b.to(tl.int64)
+        h64 = tl.full((), H, tl.int64)
+        w64 = tl.full((), W, tl.int64)
+        k64 = tl.full((), K, tl.int64)
+        twok64 = tl.full((), TWO_K, tl.int64)
+        p64 = tl.full((), P, tl.int64)
+        y64 = y.to(tl.int64)
+        x64 = x_offs.to(tl.int64)
+        ch64 = ch_offs.to(tl.int64)
+
+        acc_mo = tl.zeros((BLOCK_W, BLOCK_CH), dtype=tl.float32)
+        acc_fg = tl.zeros((BLOCK_W, BLOCK_CH), dtype=tl.float32)
+
+        for wy in range(WS):
+            yp = y + (wy - RADIUS) * DILATION
+            in_y = (yp >= 0) & (yp < H)
+            yp64 = yp.to(tl.int64)
+            for wx in range(WS):
+                p = wy * WS + wx
+                xp = x_offs + (wx - RADIUS) * DILATION
+                valid = w_mask & in_y & (xp >= 0) & (xp < W)
+                xp64 = xp.to(tl.int64)
+                a_offs = ((b64 * p64 + p) * h64 + y64) * w64 + x64
+                a_val = tl.load(attn_ptr + a_offs, mask=valid, other=0.0).to(tl.float32)
+                as_val = tl.load(asim_ptr + a_offs, mask=valid, other=0.0).to(tl.float32)
+                mo_offs = ((b64 * h64 + yp64) * w64 + xp64)[:, None] * twok64 + ch64[None, :]
+                mv = tl.load(mo_ptr + mo_offs, mask=valid[:, None] & ch_mask[None, :], other=0.0).to(tl.float32)
+                acc_mo += a_val[:, None] * mv
+                acc_fg += as_val[:, None] * mv
+
+        out_mo_offs = ((b64 * h64 + y64) * w64 + x64)[:, None] * twok64 + ch64[None, :]
+        tl.store(out_mo_ptr + out_mo_offs, acc_mo, mask=w_mask[:, None] & ch_mask[None, :])
+        out_fg_offs = ((b64 * h64 + y64) * w64 + x64)[:, None] * k64 + ch64[None, :]
+        tl.store(out_fg_ptr + out_fg_offs, acc_fg, mask=w_mask[:, None] & fg_mask[None, :])
+
+    @triton.jit
+    def _local_mask_warp_bwd_attn_kernel(
+        dwmo_ptr,     # [B, H, W, 2K] contiguous fp32
+        dfg_ptr,      # [B, H, W, K] contiguous fp32
+        mo_ptr,       # [B, H, W, 2K] contiguous fp32
+        dattn_ptr,    # [B, P, H, W] contiguous fp32
+        dasim_ptr,    # [B, P, H, W] contiguous fp32
+        H,
+        W,
+        K,
+        TWO_K,
+        RADIUS: tl.constexpr,
+        DILATION: tl.constexpr,
+        WS: tl.constexpr,
+        P: tl.constexpr,
+        NEED_ATTN: tl.constexpr,
+        NEED_ASIM: tl.constexpr,
+        BLOCK_W: tl.constexpr,
+        BLOCK_CH: tl.constexpr,
+    ):
+        bh = tl.program_id(0)
+        bx = tl.program_id(1)
+        b = bh // H
+        y = bh - b * H
+        x_offs = bx * BLOCK_W + tl.arange(0, BLOCK_W)
+        w_mask = x_offs < W
+
+        b64 = b.to(tl.int64)
+        h64 = tl.full((), H, tl.int64)
+        w64 = tl.full((), W, tl.int64)
+        k64 = tl.full((), K, tl.int64)
+        twok64 = tl.full((), TWO_K, tl.int64)
+        p64 = tl.full((), P, tl.int64)
+        y64 = y.to(tl.int64)
+        x64 = x_offs.to(tl.int64)
+
+        for wy in range(WS):
+            yp = y + (wy - RADIUS) * DILATION
+            in_y = (yp >= 0) & (yp < H)
+            yp64 = yp.to(tl.int64)
+            for wx in range(WS):
+                p = wy * WS + wx
+                xp = x_offs + (wx - RADIUS) * DILATION
+                valid = w_mask & in_y & (xp >= 0) & (xp < W)
+                xp64 = xp.to(tl.int64)
+                da = tl.zeros((BLOCK_W,), dtype=tl.float32)
+                das = tl.zeros((BLOCK_W,), dtype=tl.float32)
+                for c0 in range(0, TWO_K, BLOCK_CH):
+                    ch_offs = c0 + tl.arange(0, BLOCK_CH)
+                    ch_mask = ch_offs < TWO_K
+                    fg_mask = ch_offs < K
+                    ch64 = ch_offs.to(tl.int64)
+                    mo_offs = ((b64 * h64 + yp64) * w64 + xp64)[:, None] * twok64 + ch64[None, :]
+                    mv = tl.load(mo_ptr + mo_offs, mask=valid[:, None] & ch_mask[None, :], other=0.0).to(tl.float32)
+                    if NEED_ATTN:
+                        dw_offs = ((b64 * h64 + y64) * w64 + x64)[:, None] * twok64 + ch64[None, :]
+                        dwv = tl.load(dwmo_ptr + dw_offs, mask=w_mask[:, None] & ch_mask[None, :], other=0.0).to(
+                            tl.float32
+                        )
+                        da += tl.sum(dwv * mv, axis=1)
+                    if NEED_ASIM:
+                        df_offs = ((b64 * h64 + y64) * w64 + x64)[:, None] * k64 + ch64[None, :]
+                        dfv = tl.load(dfg_ptr + df_offs, mask=w_mask[:, None] & fg_mask[None, :], other=0.0).to(
+                            tl.float32
+                        )
+                        das += tl.sum(dfv * mv, axis=1)
+                out_offs = ((b64 * p64 + p) * h64 + y64) * w64 + x64
+                if NEED_ATTN:
+                    tl.store(dattn_ptr + out_offs, da, mask=w_mask)
+                if NEED_ASIM:
+                    tl.store(dasim_ptr + out_offs, das, mask=w_mask)
+
+    @triton.jit
+    def _local_mask_warp_bwd_mo_kernel(
+        dwmo_ptr,     # [B, H, W, 2K] contiguous fp32
+        dfg_ptr,      # [B, H, W, K] contiguous fp32
+        attn_ptr,     # [B, P, H, W] contiguous fp32
+        asim_ptr,     # [B, P, H, W] contiguous fp32
+        dmo_ptr,      # [B, H, W, 2K] contiguous fp32
+        H,
+        W,
+        K,
+        TWO_K,
+        RADIUS: tl.constexpr,
+        DILATION: tl.constexpr,
+        WS: tl.constexpr,
+        P: tl.constexpr,
+        BLOCK_W: tl.constexpr,
+        BLOCK_CH: tl.constexpr,
+    ):
+        bh = tl.program_id(0)
+        bx = tl.program_id(1)
+        bc = tl.program_id(2)
+        b = bh // H
+        y = bh - b * H
+        x_offs = bx * BLOCK_W + tl.arange(0, BLOCK_W)
+        ch_offs = bc * BLOCK_CH + tl.arange(0, BLOCK_CH)
+        w_mask = x_offs < W
+        ch_mask = ch_offs < TWO_K
+        fg_mask = ch_offs < K
+
+        b64 = b.to(tl.int64)
+        h64 = tl.full((), H, tl.int64)
+        w64 = tl.full((), W, tl.int64)
+        k64 = tl.full((), K, tl.int64)
+        twok64 = tl.full((), TWO_K, tl.int64)
+        p64 = tl.full((), P, tl.int64)
+        y64 = y.to(tl.int64)
+        x64 = x_offs.to(tl.int64)
+        ch64 = ch_offs.to(tl.int64)
+
+        acc = tl.zeros((BLOCK_W, BLOCK_CH), dtype=tl.float32)
+        for wy in range(WS):
+            yp = y - (wy - RADIUS) * DILATION
+            in_y = (yp >= 0) & (yp < H)
+            yp64 = yp.to(tl.int64)
+            for wx in range(WS):
+                p = wy * WS + wx
+                xp = x_offs - (wx - RADIUS) * DILATION
+                valid = w_mask & in_y & (xp >= 0) & (xp < W)
+                xp64 = xp.to(tl.int64)
+                a_offs = ((b64 * p64 + p) * h64 + yp64) * w64 + xp64
+                a_val = tl.load(attn_ptr + a_offs, mask=valid, other=0.0).to(tl.float32)
+                as_val = tl.load(asim_ptr + a_offs, mask=valid, other=0.0).to(tl.float32)
+                dw_offs = ((b64 * h64 + yp64) * w64 + xp64)[:, None] * twok64 + ch64[None, :]
+                dwv = tl.load(dwmo_ptr + dw_offs, mask=valid[:, None] & ch_mask[None, :], other=0.0).to(tl.float32)
+                df_offs = ((b64 * h64 + yp64) * w64 + xp64)[:, None] * k64 + ch64[None, :]
+                dfv = tl.load(dfg_ptr + df_offs, mask=valid[:, None] & fg_mask[None, :], other=0.0).to(tl.float32)
+                acc += a_val[:, None] * dwv + as_val[:, None] * dfv
+
+        out_offs = ((b64 * h64 + y64) * w64 + x64)[:, None] * twok64 + ch64[None, :]
+        tl.store(dmo_ptr + out_offs, acc, mask=w_mask[:, None] & ch_mask[None, :])
+
+
+def _fallback_local_corr4d_fwd(
+    phi_cur: torch.Tensor, phi_prev: torch.Tensor, radius: int, dilation: int
+) -> torch.Tensor:
+    b, c, h, w = phi_cur.shape
+    ws = 2 * int(radius) + 1
+    p = ws * ws
+    if b == 0 or h == 0 or w == 0:
+        return torch.empty((b, p, h, w), device=phi_cur.device, dtype=torch.float32)
+    if c == 0:
+        return torch.zeros((b, p, h, w), device=phi_cur.device, dtype=torch.float32)
+    pad = int(radius) * int(dilation)
+    with torch.amp.autocast(device_type=phi_cur.device.type, enabled=False):
+        prev_cols = F.unfold(
+            phi_prev.float(), kernel_size=ws, dilation=int(dilation), padding=pad
+        ).reshape(b, c, p, h * w)
+        sim = (phi_cur.float().reshape(b, c, 1, h * w) * prev_cols).sum(dim=1).reshape(b, p, h, w)
+    return sim.contiguous()
+
+
+def _fallback_local_corr4d_bwd(
+    d_sim: torch.Tensor,
+    phi_cur: torch.Tensor,
+    phi_prev: torch.Tensor,
+    radius: int,
+    dilation: int,
+    needs_cur: bool,
+    needs_prev: bool,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    b, c, h, w = phi_cur.shape
+    ws = 2 * int(radius) + 1
+    p = ws * ws
+    pad = int(radius) * int(dilation)
+    with torch.amp.autocast(device_type=phi_cur.device.type, enabled=False):
+        ds_f = d_sim.float()
+        if needs_cur:
+            if b == 0 or h == 0 or w == 0 or c == 0:
+                d_cur_f = torch.zeros((b, c, h, w), device=phi_cur.device, dtype=torch.float32)
+            else:
+                prev_cols = F.unfold(
+                    phi_prev.float(), kernel_size=ws, dilation=int(dilation), padding=pad
+                ).reshape(b, c, p, h * w)
+                d_cur_f = (ds_f.reshape(b, 1, p, h * w) * prev_cols).sum(dim=2).reshape(b, c, h, w)
+        else:
+            d_cur_f = torch.empty((0,), device=phi_cur.device, dtype=torch.float32)
+
+        if needs_prev:
+            if b == 0 or h == 0 or w == 0 or c == 0:
+                d_prev_f = torch.zeros((b, c, h, w), device=phi_prev.device, dtype=torch.float32)
+            else:
+                # Exact adjoint of F.unfold via F.fold (zero atomics on CPU fallback)
+                d_cols = (ds_f.reshape(b, 1, p, h * w) * phi_cur.float().reshape(b, c, 1, h * w)).reshape(
+                    b, c * p, h * w
+                )
+                d_prev_f = F.fold(
+                    d_cols, output_size=(h, w), kernel_size=ws, dilation=int(dilation), padding=pad
+                )
+        else:
+            d_prev_f = torch.empty((0,), device=phi_prev.device, dtype=torch.float32)
+    return d_cur_f, d_prev_f
+
+
+def _format_grad_like(grad_fp32: torch.Tensor, ref_dtype: torch.dtype, is_cl: bool) -> torch.Tensor:
+    mem_fmt = torch.channels_last if is_cl else torch.contiguous_format
+    out = torch.empty(grad_fp32.shape, device=grad_fp32.device, dtype=ref_dtype, memory_format=mem_fmt)
+    out.copy_(grad_fp32)
+    return out
+
+
+@torch.library.custom_op("distill_vos::local_corr4d_fwd", mutates_args=())
+def _local_corr4d_fwd_op(
+    phi_cur: torch.Tensor,
+    phi_prev: torch.Tensor,
+    radius: int,
+    dilation: int,
+) -> torch.Tensor:
+    if phi_cur.ndim != 4 or phi_prev.ndim != 4 or phi_cur.shape != phi_prev.shape:
+        raise ValueError(
+            f"local_corr4d_fwd requires matching 4D [B,C,H,W] tensors, got {tuple(phi_cur.shape)} and {tuple(phi_prev.shape)}"
+        )
+    b, c, h, w = phi_cur.shape
+    r = int(radius)
+    dil = int(dilation)
+    if r < 0 or dil < 1:
+        raise ValueError(f"local_corr4d_fwd requires radius >= 0 and dilation >= 1, got radius={r}, dilation={dil}")
+    ws = 2 * r + 1
+    p = ws * ws
+    if b == 0 or h == 0 or w == 0:
+        return torch.empty((b, p, h, w), device=phi_cur.device, dtype=torch.float32)
+    if c == 0:
+        return torch.zeros((b, p, h, w), device=phi_cur.device, dtype=torch.float32)
+    if _HAS_TRITON and phi_cur.is_cuda and phi_prev.is_cuda and phi_cur.dtype in _DTYPE_TO_CODE and phi_prev.dtype in _DTYPE_TO_CODE:
+        cur_nhwc = _to_nhwc_contiguous_4d(phi_cur)
+        prev_nhwc = _to_nhwc_contiguous_4d(phi_prev)
+        out = torch.empty((b, p, h, w), device=phi_cur.device, dtype=torch.float32)
+        single_c = c <= 128
+        block_c = max(16, triton.next_power_of_2(c)) if single_c else 64
+        block_w = 16 if (single_c and block_c >= 128) else (32 if w >= 16 else max(16, triton.next_power_of_2(max(w, 1))))
+        nw = 4 if (block_w * block_c) <= 2048 else 8
+        _local_corr4d_fwd_kernel[(b * h, triton.cdiv(w, block_w))](
+            cur_nhwc, prev_nhwc, out,
+            h, w, c,
+            RADIUS=r, DILATION=dil, WS=ws, P=p,
+            BLOCK_W=block_w, BLOCK_C=block_c, SINGLE_C_TILE=single_c,
+            num_warps=nw,
+        )
+        return out
+    return _fallback_local_corr4d_fwd(phi_cur, phi_prev, r, dil)
+
+
+@_local_corr4d_fwd_op.register_fake
+def _local_corr4d_fwd_fake(
+    phi_cur: torch.Tensor,
+    phi_prev: torch.Tensor,
+    radius: int,
+    dilation: int,
+) -> torch.Tensor:
+    b, _, h, w = phi_cur.shape
+    ws = 2 * int(radius) + 1
+    return torch.empty((b, ws * ws, h, w), device=phi_cur.device, dtype=torch.float32)
+
+
+@torch.library.custom_op("distill_vos::local_corr4d_bwd", mutates_args=())
+def _local_corr4d_bwd_op(
+    d_sim: torch.Tensor,
+    phi_cur: torch.Tensor,
+    phi_prev: torch.Tensor,
+    radius: int,
+    dilation: int,
+    needs_cur: bool,
+    needs_prev: bool,
+    cur_cl: bool,
+    prev_cl: bool,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    b, c, h, w = phi_cur.shape
+    r = int(radius)
+    dil = int(dilation)
+    ws = 2 * r + 1
+    p = ws * ws
+    use_triton = (
+        _HAS_TRITON
+        and d_sim.is_cuda
+        and phi_cur.is_cuda
+        and phi_prev.is_cuda
+        and b > 0
+        and c > 0
+        and h > 0
+        and w > 0
+        and phi_cur.dtype in _DTYPE_TO_CODE
+        and phi_prev.dtype in _DTYPE_TO_CODE
+    )
+    if use_triton:
+        dsim_c = d_sim.float().contiguous()
+        block_w = 32 if w >= 16 else max(16, triton.next_power_of_2(max(w, 1)))
+        block_c = 32 if c <= 32 else 64
+        grid = (b * h, triton.cdiv(w, block_w), triton.cdiv(c, block_c))
+        if needs_cur:
+            prev_nhwc = _to_nhwc_contiguous_4d(phi_prev)
+            dcur_nhwc = torch.empty((b, h, w, c), device=phi_cur.device, dtype=torch.float32)
+            _local_corr4d_bwd_kernel[grid](
+                dsim_c, prev_nhwc, dcur_nhwc,
+                h, w, c,
+                RADIUS=r, DILATION=dil, WS=ws, P=p, IS_PREV=False,
+                BLOCK_W=block_w, BLOCK_C=block_c, num_warps=4,
+            )
+            d_cur = _format_grad_like(dcur_nhwc.permute(0, 3, 1, 2), phi_cur.dtype, cur_cl)
+        else:
+            d_cur = torch.empty((0,), device=phi_cur.device, dtype=phi_cur.dtype)
+
+        if needs_prev:
+            cur_nhwc = _to_nhwc_contiguous_4d(phi_cur)
+            dprev_nhwc = torch.empty((b, h, w, c), device=phi_prev.device, dtype=torch.float32)
+            _local_corr4d_bwd_kernel[grid](
+                dsim_c, cur_nhwc, dprev_nhwc,
+                h, w, c,
+                RADIUS=r, DILATION=dil, WS=ws, P=p, IS_PREV=True,
+                BLOCK_W=block_w, BLOCK_C=block_c, num_warps=4,
+            )
+            d_prev = _format_grad_like(dprev_nhwc.permute(0, 3, 1, 2), phi_prev.dtype, prev_cl)
+        else:
+            d_prev = torch.empty((0,), device=phi_prev.device, dtype=phi_prev.dtype)
+        return d_cur, d_prev
+
+    d_cur_f, d_prev_f = _fallback_local_corr4d_bwd(
+        d_sim, phi_cur, phi_prev, r, dil, needs_cur, needs_prev
+    )
+    d_cur = (
+        _format_grad_like(d_cur_f, phi_cur.dtype, cur_cl)
+        if needs_cur
+        else torch.empty((0,), device=phi_cur.device, dtype=phi_cur.dtype)
+    )
+    d_prev = (
+        _format_grad_like(d_prev_f, phi_prev.dtype, prev_cl)
+        if needs_prev
+        else torch.empty((0,), device=phi_prev.device, dtype=phi_prev.dtype)
+    )
+    return d_cur, d_prev
+
+
+@_local_corr4d_bwd_op.register_fake
+def _local_corr4d_bwd_fake(
+    d_sim: torch.Tensor,
+    phi_cur: torch.Tensor,
+    phi_prev: torch.Tensor,
+    radius: int,
+    dilation: int,
+    needs_cur: bool,
+    needs_prev: bool,
+    cur_cl: bool,
+    prev_cl: bool,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    cur_fmt = torch.channels_last if cur_cl else torch.contiguous_format
+    prev_fmt = torch.channels_last if prev_cl else torch.contiguous_format
+    d_cur = (
+        torch.empty(phi_cur.shape, device=phi_cur.device, dtype=phi_cur.dtype, memory_format=cur_fmt)
+        if needs_cur
+        else torch.empty((0,), device=phi_cur.device, dtype=phi_cur.dtype)
+    )
+    d_prev = (
+        torch.empty(phi_prev.shape, device=phi_prev.device, dtype=phi_prev.dtype, memory_format=prev_fmt)
+        if needs_prev
+        else torch.empty((0,), device=phi_prev.device, dtype=phi_prev.dtype)
+    )
+    return d_cur, d_prev
+
+
+def _local_corr4d_setup_context(ctx: Any, inputs: Tuple[Any, ...], output: Any) -> None:
+    phi_cur, phi_prev, radius, dilation = inputs
+    ctx.save_for_backward(phi_cur, phi_prev)
+    ctx.radius = int(radius)
+    ctx.dilation = int(dilation)
+    ctx.cur_cl = bool(_is_strict_channels_last(phi_cur))
+    ctx.prev_cl = bool(_is_strict_channels_last(phi_prev))
+
+
+def _local_corr4d_backward(ctx: Any, d_sim: torch.Tensor) -> Tuple[Optional[torch.Tensor], ...]:
+    phi_cur, phi_prev = ctx.saved_tensors
+    needs_cur = bool(ctx.needs_input_grad[0])
+    needs_prev = bool(ctx.needs_input_grad[1])
+    d_cur, d_prev = _local_corr4d_bwd_op(
+        d_sim, phi_cur, phi_prev, ctx.radius, ctx.dilation,
+        needs_cur, needs_prev, ctx.cur_cl, ctx.prev_cl,
+    )
+    return (
+        d_cur if needs_cur else None,
+        d_prev if needs_prev else None,
+        None,
+        None,
+    )
+
+
+_local_corr4d_fwd_op.register_autograd(_local_corr4d_backward, setup_context=_local_corr4d_setup_context)
+
+
+def _local_corr4d_fwd_autocast_cuda(
+    phi_cur: torch.Tensor, phi_prev: torch.Tensor, radius: int, dilation: int
+) -> torch.Tensor:
+    with torch.amp.autocast("cuda", enabled=False):
+        return _local_corr4d_fwd_op(phi_cur, phi_prev, radius, dilation)
+
+
+def _local_corr4d_bwd_autocast_cuda(
+    d_sim: torch.Tensor, phi_cur: torch.Tensor, phi_prev: torch.Tensor,
+    radius: int, dilation: int, needs_cur: bool, needs_prev: bool, cur_cl: bool, prev_cl: bool,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    with torch.amp.autocast("cuda", enabled=False):
+        return _local_corr4d_bwd_op(d_sim, phi_cur, phi_prev, radius, dilation, needs_cur, needs_prev, cur_cl, prev_cl)
+
+
+def _local_corr4d_fwd_autocast_cpu(
+    phi_cur: torch.Tensor, phi_prev: torch.Tensor, radius: int, dilation: int
+) -> torch.Tensor:
+    with torch.amp.autocast("cpu", enabled=False):
+        return _local_corr4d_fwd_op(phi_cur, phi_prev, radius, dilation)
+
+
+def _local_corr4d_bwd_autocast_cpu(
+    d_sim: torch.Tensor, phi_cur: torch.Tensor, phi_prev: torch.Tensor,
+    radius: int, dilation: int, needs_cur: bool, needs_prev: bool, cur_cl: bool, prev_cl: bool,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    with torch.amp.autocast("cpu", enabled=False):
+        return _local_corr4d_bwd_op(d_sim, phi_cur, phi_prev, radius, dilation, needs_cur, needs_prev, cur_cl, prev_cl)
+
+
+_DISTILL_VOS_AUTOCAST_LIB.impl("local_corr4d_fwd", _local_corr4d_fwd_autocast_cuda, "AutocastCUDA")
+_DISTILL_VOS_AUTOCAST_LIB.impl("local_corr4d_bwd", _local_corr4d_bwd_autocast_cuda, "AutocastCUDA")
+_DISTILL_VOS_AUTOCAST_LIB.impl("local_corr4d_fwd", _local_corr4d_fwd_autocast_cpu, "AutocastCPU")
+_DISTILL_VOS_AUTOCAST_LIB.impl("local_corr4d_bwd", _local_corr4d_bwd_autocast_cpu, "AutocastCPU")
+
+
+def _fallback_local_mask_warp_fwd(
+    attn: torch.Tensor, attn_sim: torch.Tensor, mo_cat: torch.Tensor, radius: int, dilation: int
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    b, two_k, h, w = mo_cat.shape
+    k = two_k // 2
+    ws = 2 * int(radius) + 1
+    p = ws * ws
+    if b == 0 or k == 0 or h == 0 or w == 0:
+        return (
+            torch.empty((b, two_k, h, w), device=mo_cat.device, dtype=torch.float32),
+            torch.empty((b, k, h, w), device=mo_cat.device, dtype=torch.float32),
+        )
+    pad = int(radius) * int(dilation)
+    with torch.amp.autocast(device_type=mo_cat.device.type, enabled=False):
+        mo_win = F.unfold(
+            mo_cat.float(), kernel_size=ws, dilation=int(dilation), padding=pad
+        ).reshape(b, two_k, p, h, w)
+        warped_mo = (attn.float().unsqueeze(1) * mo_win).sum(dim=2)
+        fg_sim_num = (attn_sim.float().unsqueeze(1) * mo_win[:, :k]).sum(dim=2)
+    return warped_mo.contiguous(), fg_sim_num.contiguous()
+
+
+def _fallback_local_mask_warp_bwd(
+    d_warped_mo: torch.Tensor,
+    d_fg_sim: torch.Tensor,
+    attn: torch.Tensor,
+    attn_sim: torch.Tensor,
+    mo_cat: torch.Tensor,
+    radius: int,
+    dilation: int,
+    needs_attn: bool,
+    needs_asim: bool,
+    needs_mo: bool,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    b, two_k, h, w = mo_cat.shape
+    k = two_k // 2
+    ws = 2 * int(radius) + 1
+    p = ws * ws
+    pad = int(radius) * int(dilation)
+    dev = mo_cat.device
+    with torch.amp.autocast(device_type=dev.type, enabled=False):
+        dwmo_f = d_warped_mo.float()
+        dfg_f = d_fg_sim.float()
+        empty_flag = (b == 0 or k == 0 or h == 0 or w == 0)
+        if (needs_attn or needs_asim) and not empty_flag:
+            mo_win = F.unfold(
+                mo_cat.float(), kernel_size=ws, dilation=int(dilation), padding=pad
+            ).reshape(b, two_k, p, h, w)
+        else:
+            mo_win = None
+
+        if needs_attn:
+            if empty_flag:
+                d_attn_f = torch.zeros((b, p, h, w), device=dev, dtype=torch.float32)
+            else:
+                assert mo_win is not None
+                d_attn_f = (dwmo_f.unsqueeze(2) * mo_win).sum(dim=1)
+        else:
+            d_attn_f = torch.empty((0,), device=dev, dtype=torch.float32)
+
+        if needs_asim:
+            if empty_flag:
+                d_asim_f = torch.zeros((b, p, h, w), device=dev, dtype=torch.float32)
+            else:
+                assert mo_win is not None
+                d_asim_f = (dfg_f.unsqueeze(2) * mo_win[:, :k]).sum(dim=1)
+        else:
+            d_asim_f = torch.empty((0,), device=dev, dtype=torch.float32)
+
+        if needs_mo:
+            if empty_flag:
+                d_mo_f = torch.zeros((b, two_k, h, w), device=dev, dtype=torch.float32)
+            else:
+                d_cols = (dwmo_f.unsqueeze(2) * attn.float().unsqueeze(1)).clone()  # [B, 2K, P, H, W]
+                d_cols[:, :k] = d_cols[:, :k] + dfg_f.unsqueeze(2) * attn_sim.float().unsqueeze(1)
+                d_mo_f = F.fold(
+                    d_cols.reshape(b, two_k * p, h * w),
+                    output_size=(h, w),
+                    kernel_size=ws,
+                    dilation=int(dilation),
+                    padding=pad,
+                )
+        else:
+            d_mo_f = torch.empty((0,), device=dev, dtype=torch.float32)
+    return d_attn_f, d_asim_f, d_mo_f
+
+
+@torch.library.custom_op("distill_vos::local_mask_warp_fwd", mutates_args=())
+def _local_mask_warp_fwd_op(
+    attn: torch.Tensor,
+    attn_sim: torch.Tensor,
+    mo_cat: torch.Tensor,
+    radius: int,
+    dilation: int,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    if mo_cat.ndim != 4 or attn.ndim != 4 or attn_sim.ndim != 4:
+        raise ValueError("local_mask_warp_fwd requires 4D tensors")
+    b, two_k, h, w = mo_cat.shape
+    if two_k % 2 != 0:
+        raise ValueError(f"mo_cat must have even channel count 2*K, got {two_k}")
+    k = two_k // 2
+    r = int(radius)
+    dil = int(dilation)
+    if r < 0 or dil < 1:
+        raise ValueError(f"local_mask_warp_fwd requires radius >= 0 and dilation >= 1, got radius={r}, dilation={dil}")
+    ws = 2 * r + 1
+    p = ws * ws
+    if attn.shape != (b, p, h, w) or attn_sim.shape != (b, p, h, w):
+        raise ValueError(
+            f"Expected attn & attn_sim shape {(b, p, h, w)}, got {tuple(attn.shape)} and {tuple(attn_sim.shape)}"
+        )
+    if b == 0 or k == 0 or h == 0 or w == 0:
+        return (
+            torch.empty((b, two_k, h, w), device=mo_cat.device, dtype=torch.float32),
+            torch.empty((b, k, h, w), device=mo_cat.device, dtype=torch.float32),
+        )
+    if _HAS_TRITON and mo_cat.is_cuda and attn.is_cuda and attn_sim.is_cuda:
+        attn_c = attn.float().contiguous()
+        asim_c = attn_sim.float().contiguous()
+        mo_nhwc = _to_nhwc_contiguous_4d(mo_cat.float())
+        out_mo_nhwc = torch.empty((b, h, w, two_k), device=mo_cat.device, dtype=torch.float32)
+        out_fg_nhwc = torch.empty((b, h, w, k), device=mo_cat.device, dtype=torch.float32)
+        block_w = 32 if w >= 16 else max(16, triton.next_power_of_2(max(w, 1)))
+        block_ch = min(32, max(16, triton.next_power_of_2(two_k)))
+        _local_mask_warp_fwd_kernel[(b * h, triton.cdiv(w, block_w), triton.cdiv(two_k, block_ch))](
+            attn_c, asim_c, mo_nhwc, out_mo_nhwc, out_fg_nhwc,
+            h, w, k, two_k,
+            RADIUS=r, DILATION=dil, WS=ws, P=p,
+            BLOCK_W=block_w, BLOCK_CH=block_ch, num_warps=4,
+        )
+        return out_mo_nhwc.permute(0, 3, 1, 2).contiguous(), out_fg_nhwc.permute(0, 3, 1, 2).contiguous()
+    return _fallback_local_mask_warp_fwd(attn, attn_sim, mo_cat, r, dil)
+
+
+@_local_mask_warp_fwd_op.register_fake
+def _local_mask_warp_fwd_fake(
+    attn: torch.Tensor,
+    attn_sim: torch.Tensor,
+    mo_cat: torch.Tensor,
+    radius: int,
+    dilation: int,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    b, two_k, h, w = mo_cat.shape
+    return (
+        torch.empty((b, two_k, h, w), device=mo_cat.device, dtype=torch.float32),
+        torch.empty((b, two_k // 2, h, w), device=mo_cat.device, dtype=torch.float32),
+    )
+
+
+@torch.library.custom_op("distill_vos::local_mask_warp_bwd", mutates_args=())
+def _local_mask_warp_bwd_op(
+    d_warped_mo: torch.Tensor,
+    d_fg_sim: torch.Tensor,
+    attn: torch.Tensor,
+    attn_sim: torch.Tensor,
+    mo_cat: torch.Tensor,
+    radius: int,
+    dilation: int,
+    needs_attn: bool,
+    needs_asim: bool,
+    needs_mo: bool,
+    mo_cl: bool,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    b, two_k, h, w = mo_cat.shape
+    k = two_k // 2
+    r = int(radius)
+    dil = int(dilation)
+    ws = 2 * r + 1
+    p = ws * ws
+    use_triton = (
+        _HAS_TRITON
+        and mo_cat.is_cuda
+        and attn.is_cuda
+        and attn_sim.is_cuda
+        and b > 0
+        and k > 0
+        and h > 0
+        and w > 0
+    )
+    if use_triton:
+        dwmo_nhwc = _to_nhwc_contiguous_4d(d_warped_mo.float())
+        dfg_nhwc = _to_nhwc_contiguous_4d(d_fg_sim.float())
+        block_w = 32 if w >= 16 else max(16, triton.next_power_of_2(max(w, 1)))
+        block_ch = min(32, max(16, triton.next_power_of_2(two_k)))
+        if needs_attn or needs_asim:
+            mo_nhwc = _to_nhwc_contiguous_4d(mo_cat.float())
+            d_attn_f = (
+                torch.empty((b, p, h, w), device=attn.device, dtype=torch.float32)
+                if needs_attn
+                else torch.empty((1,), device=attn.device, dtype=torch.float32)
+            )
+            d_asim_f = (
+                torch.empty((b, p, h, w), device=attn_sim.device, dtype=torch.float32)
+                if needs_asim
+                else torch.empty((1,), device=attn_sim.device, dtype=torch.float32)
+            )
+            _local_mask_warp_bwd_attn_kernel[(b * h, triton.cdiv(w, block_w))](
+                dwmo_nhwc, dfg_nhwc, mo_nhwc, d_attn_f, d_asim_f,
+                h, w, k, two_k,
+                RADIUS=r, DILATION=dil, WS=ws, P=p,
+                NEED_ATTN=needs_attn, NEED_ASIM=needs_asim,
+                BLOCK_W=block_w, BLOCK_CH=block_ch, num_warps=4,
+            )
+            d_attn = d_attn_f.to(dtype=attn.dtype) if needs_attn else torch.empty((0,), device=attn.device, dtype=attn.dtype)
+            d_asim = d_asim_f.to(dtype=attn_sim.dtype) if needs_asim else torch.empty((0,), device=attn_sim.device, dtype=attn_sim.dtype)
+        else:
+            d_attn = torch.empty((0,), device=attn.device, dtype=attn.dtype)
+            d_asim = torch.empty((0,), device=attn_sim.device, dtype=attn_sim.dtype)
+
+        if needs_mo:
+            attn_c = attn.float().contiguous()
+            asim_c = attn_sim.float().contiguous()
+            dmo_nhwc = torch.empty((b, h, w, two_k), device=mo_cat.device, dtype=torch.float32)
+            _local_mask_warp_bwd_mo_kernel[(b * h, triton.cdiv(w, block_w), triton.cdiv(two_k, block_ch))](
+                dwmo_nhwc, dfg_nhwc, attn_c, asim_c, dmo_nhwc,
+                h, w, k, two_k,
+                RADIUS=r, DILATION=dil, WS=ws, P=p,
+                BLOCK_W=block_w, BLOCK_CH=block_ch, num_warps=4,
+            )
+            d_mo = _format_grad_like(dmo_nhwc.permute(0, 3, 1, 2), mo_cat.dtype, mo_cl)
+        else:
+            d_mo = torch.empty((0,), device=mo_cat.device, dtype=mo_cat.dtype)
+        return d_attn, d_asim, d_mo
+
+    d_attn_f, d_asim_f, d_mo_f = _fallback_local_mask_warp_bwd(
+        d_warped_mo, d_fg_sim, attn, attn_sim, mo_cat, r, dil, needs_attn, needs_asim, needs_mo
+    )
+    d_attn = d_attn_f.to(dtype=attn.dtype) if needs_attn else torch.empty((0,), device=attn.device, dtype=attn.dtype)
+    d_asim = d_asim_f.to(dtype=attn_sim.dtype) if needs_asim else torch.empty((0,), device=attn_sim.device, dtype=attn_sim.dtype)
+    d_mo = _format_grad_like(d_mo_f, mo_cat.dtype, mo_cl) if needs_mo else torch.empty((0,), device=mo_cat.device, dtype=mo_cat.dtype)
+    return d_attn, d_asim, d_mo
+
+
+@_local_mask_warp_bwd_op.register_fake
+def _local_mask_warp_bwd_fake(
+    d_warped_mo: torch.Tensor,
+    d_fg_sim: torch.Tensor,
+    attn: torch.Tensor,
+    attn_sim: torch.Tensor,
+    mo_cat: torch.Tensor,
+    radius: int,
+    dilation: int,
+    needs_attn: bool,
+    needs_asim: bool,
+    needs_mo: bool,
+    mo_cl: bool,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    mo_fmt = torch.channels_last if mo_cl else torch.contiguous_format
+    d_attn = (
+        torch.empty(attn.shape, device=attn.device, dtype=attn.dtype)
+        if needs_attn
+        else torch.empty((0,), device=attn.device, dtype=attn.dtype)
+    )
+    d_asim = (
+        torch.empty(attn_sim.shape, device=attn_sim.device, dtype=attn_sim.dtype)
+        if needs_asim
+        else torch.empty((0,), device=attn_sim.device, dtype=attn_sim.dtype)
+    )
+    d_mo = (
+        torch.empty(mo_cat.shape, device=mo_cat.device, dtype=mo_cat.dtype, memory_format=mo_fmt)
+        if needs_mo
+        else torch.empty((0,), device=mo_cat.device, dtype=mo_cat.dtype)
+    )
+    return d_attn, d_asim, d_mo
+
+
+def _local_mask_warp_setup_context(ctx: Any, inputs: Tuple[Any, ...], output: Any) -> None:
+    attn, attn_sim, mo_cat, radius, dilation = inputs
+    ctx.save_for_backward(attn, attn_sim, mo_cat)
+    ctx.radius = int(radius)
+    ctx.dilation = int(dilation)
+    ctx.mo_cl = bool(_is_strict_channels_last(mo_cat))
+
+
+def _local_mask_warp_backward(
+    ctx: Any, d_warped_mo: Optional[torch.Tensor], d_fg_sim: Optional[torch.Tensor]
+) -> Tuple[Optional[torch.Tensor], ...]:
+    attn, attn_sim, mo_cat = ctx.saved_tensors
+    b, two_k, h, w = mo_cat.shape
+    dwmo = d_warped_mo if d_warped_mo is not None else torch.zeros((b, two_k, h, w), device=mo_cat.device, dtype=torch.float32)
+    dfg = d_fg_sim if d_fg_sim is not None else torch.zeros((b, two_k // 2, h, w), device=mo_cat.device, dtype=torch.float32)
+    needs_attn = bool(ctx.needs_input_grad[0])
+    needs_asim = bool(ctx.needs_input_grad[1])
+    needs_mo = bool(ctx.needs_input_grad[2])
+    d_attn, d_asim, d_mo = _local_mask_warp_bwd_op(
+        dwmo, dfg, attn, attn_sim, mo_cat, ctx.radius, ctx.dilation,
+        needs_attn, needs_asim, needs_mo, ctx.mo_cl,
+    )
+    return (
+        d_attn if needs_attn else None,
+        d_asim if needs_asim else None,
+        d_mo if needs_mo else None,
+        None,
+        None,
+    )
+
+
+_local_mask_warp_fwd_op.register_autograd(_local_mask_warp_backward, setup_context=_local_mask_warp_setup_context)
+
+
+def _local_mask_warp_fwd_autocast_cuda(
+    attn: torch.Tensor, attn_sim: torch.Tensor, mo_cat: torch.Tensor, radius: int, dilation: int
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    with torch.amp.autocast("cuda", enabled=False):
+        return _local_mask_warp_fwd_op(attn, attn_sim, mo_cat, radius, dilation)
+
+
+def _local_mask_warp_bwd_autocast_cuda(
+    d_warped_mo: torch.Tensor, d_fg_sim: torch.Tensor, attn: torch.Tensor, attn_sim: torch.Tensor,
+    mo_cat: torch.Tensor, radius: int, dilation: int,
+    needs_attn: bool, needs_asim: bool, needs_mo: bool, mo_cl: bool,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    with torch.amp.autocast("cuda", enabled=False):
+        return _local_mask_warp_bwd_op(
+            d_warped_mo, d_fg_sim, attn, attn_sim, mo_cat, radius, dilation,
+            needs_attn, needs_asim, needs_mo, mo_cl,
+        )
+
+
+def _local_mask_warp_fwd_autocast_cpu(
+    attn: torch.Tensor, attn_sim: torch.Tensor, mo_cat: torch.Tensor, radius: int, dilation: int
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    with torch.amp.autocast("cpu", enabled=False):
+        return _local_mask_warp_fwd_op(attn, attn_sim, mo_cat, radius, dilation)
+
+
+def _local_mask_warp_bwd_autocast_cpu(
+    d_warped_mo: torch.Tensor, d_fg_sim: torch.Tensor, attn: torch.Tensor, attn_sim: torch.Tensor,
+    mo_cat: torch.Tensor, radius: int, dilation: int,
+    needs_attn: bool, needs_asim: bool, needs_mo: bool, mo_cl: bool,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    with torch.amp.autocast("cpu", enabled=False):
+        return _local_mask_warp_bwd_op(
+            d_warped_mo, d_fg_sim, attn, attn_sim, mo_cat, radius, dilation,
+            needs_attn, needs_asim, needs_mo, mo_cl,
+        )
+
+
+_DISTILL_VOS_AUTOCAST_LIB.impl("local_mask_warp_fwd", _local_mask_warp_fwd_autocast_cuda, "AutocastCUDA")
+_DISTILL_VOS_AUTOCAST_LIB.impl("local_mask_warp_bwd", _local_mask_warp_bwd_autocast_cuda, "AutocastCUDA")
+_DISTILL_VOS_AUTOCAST_LIB.impl("local_mask_warp_fwd", _local_mask_warp_fwd_autocast_cpu, "AutocastCPU")
+_DISTILL_VOS_AUTOCAST_LIB.impl("local_mask_warp_bwd", _local_mask_warp_bwd_autocast_cpu, "AutocastCPU")
+
+
+def triton_local_corr4d(
+    phi_cur: torch.Tensor,
+    phi_prev: torch.Tensor,
+    radius: int,
+    dilation: int = 1,
+    force_custom_op: bool = False,
+) -> torch.Tensor:
+    """Lossless FP32 `(2r+1)^2` 4D local correlation (`[B,C,H,W],[B,C,H,W] -> [B,P,H,W]` FP32, atomic-free bwd)."""
+    use_op = (
+        phi_cur.ndim == 4
+        and phi_prev.ndim == 4
+        and phi_cur.shape == phi_prev.shape
+        and int(radius) >= 0
+        and int(dilation) >= 1
+        and phi_cur.dtype in _DTYPE_TO_CODE
+        and phi_prev.dtype in _DTYPE_TO_CODE
+        and (force_custom_op or (is_triton_local_corr_enabled() and _HAS_TRITON and phi_cur.is_cuda))
+    )
+    if not use_op:
+        return _fallback_local_corr4d_fwd(phi_cur, phi_prev, int(radius), int(dilation))
+    return _local_corr4d_fwd_op(phi_cur, phi_prev, int(radius), int(dilation))
+
+
+def triton_local_mask_warp(
+    attn: torch.Tensor,
+    attn_sim: torch.Tensor,
+    mo_cat: torch.Tensor,
+    radius: int,
+    dilation: int = 1,
+    force_custom_op: bool = False,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Lossless FP32 local `(2r+1)^2` mask warp + FG cosine numerator (`([B,2K,H,W], [B,K,H,W])` FP32, atomic-free bwd)."""
+    use_op = (
+        attn.ndim == 4
+        and attn_sim.ndim == 4
+        and mo_cat.ndim == 4
+        and mo_cat.shape[1] % 2 == 0
+        and int(radius) >= 0
+        and int(dilation) >= 1
+        and (force_custom_op or (is_triton_local_corr_enabled() and _HAS_TRITON and mo_cat.is_cuda))
+    )
+    if not use_op:
+        return _fallback_local_mask_warp_fwd(attn, attn_sim, mo_cat, int(radius), int(dilation))
+    return _local_mask_warp_fwd_op(attn, attn_sim, mo_cat, int(radius), int(dilation))

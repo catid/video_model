@@ -903,6 +903,18 @@ def build_student_model(m_cfg: Mapping[str, Any], crop_hw: Tuple[int, int], clip
     train_fifo_size = int(m_cfg.get("train_fifo_size", 0) or 0)
     if train_fifo_size < 0:
         raise ValueError(f"model.train_fifo_size must be >= 0, got {train_fifo_size}")
+    if bool(m_cfg.get("reentry_wakeup", False)):
+        if arch == "vid_vit5_s8_sprint_compic2_128m":
+            arch = "vid_vit5_s8_sprint_compic2_reentry_128m"
+        elif arch == "vid_vit5_s8_sprint_compic2_orthrope_128m":
+            arch = "vid_vit5_s8_sprint_compic2_reentry_orthrope_128m"
+        elif arch not in (
+            "vid_vit5_s8_sprint_compic2_reentry_128m",
+            "vid_vit5_s8_sprint_compic2_reentry_orthrope_128m",
+        ):
+            raise ValueError(
+                f"model.reentry_wakeup=true requires a CompIC2 arch, got model.arch={arch!r}"
+            )
     if arch == "toy_video_vos":
         return _ToyVideoVOSForTests()
     if arch == "toy_video_vos_w17":
@@ -945,6 +957,19 @@ def build_student_model(m_cfg: Mapping[str, Any], crop_hw: Tuple[int, int], clip
         "pretrained": bool(m_cfg.get("pretrained", False)),
         "use_chunked_3d_fft": bool(m_cfg.get("use_chunked_3d_fft", True)),
         "rope_orthogonal": bool(m_cfg.get("rope_orthogonal", False)),
+        "mem_retention_policy": str(m_cfg.get("mem_retention_policy", "fifo") or "fifo"),
+        "mem_retention_num_key": (
+            2 if m_cfg.get("mem_retention_num_key") is None else int(m_cfg["mem_retention_num_key"])
+        ),
+        "mem_retention_min_gap": (
+            4 if m_cfg.get("mem_retention_min_gap") is None else int(m_cfg["mem_retention_min_gap"])
+        ),
+        "asym_kv_pinned_slots": (
+            0 if m_cfg.get("asym_kv_pinned_slots") is None else int(m_cfg["asym_kv_pinned_slots"])
+        ),
+        "asym_kv_pin_min_gap": (
+            4 if m_cfg.get("asym_kv_pin_min_gap") is None else int(m_cfg["asym_kv_pin_min_gap"])
+        ),
     }
     if m_cfg.get("mem_num_layers") is not None:
         candidate_kwargs["mem_num_layers"] = int(m_cfg["mem_num_layers"])
@@ -1240,6 +1265,9 @@ def build_self_kd_teacher_module(
     inferred_ref = _infer_warmstart_ref_hw(ckpt_obj, ckpt_path=ckpt_path)
     eff_ref_hw = inferred_ref if inferred_ref is not None else crop_hw
     eff_win_t = int(ckpt_obj.get("window_t", 8)) if isinstance(ckpt_obj, dict) else 8
+    from src.optim.model_soup import extract_w28_retention_config, is_w28_retention_active
+
+    skd_ret_cfg = extract_w28_retention_config(ckpt_obj, ckpt_path=ckpt_path)
 
     skd_m_cfg: Dict[str, Any] = {
         "arch": arch,
@@ -1251,6 +1279,7 @@ def build_self_kd_teacher_module(
         "max_recent_frames": int(student_m_cfg.get("max_recent_frames", 5)),
         "train_fifo_size": 0,
         "use_chunked_3d_fft": bool(student_m_cfg.get("use_chunked_3d_fft", True)),
+        **skd_ret_cfg,
     }
     skd_model = build_student_model(skd_m_cfg, crop_hw=crop_hw, clip_len=clip_len)
     load_info = _load_warmstart_state_dict(
@@ -1275,6 +1304,8 @@ def build_self_kd_teacher_module(
         "window_t": eff_win_t,
         "params_m": round(sum(p.numel() for p in skd_model.parameters()) / 1e6, 3),
     }
+    if is_w28_retention_active(skd_ret_cfg):
+        info.update(skd_ret_cfg)
     return skd_model, info
 
 
@@ -2914,10 +2945,12 @@ def main() -> None:
 
     # 1. Build pure student model (~128M)
     raw_model = build_student_model(m_cfg, crop_hw=crop_hw, clip_len=model_ref_t).to(device)
-    if bool(m_cfg.get("rope_orthogonal", False)):
+    if bool(m_cfg.get("rope_orthogonal", False)) or bool(m_cfg.get("reentry_wakeup", False)):
         _canon_arch = str(getattr(raw_model, "arch_name", "") or "")
-        if _canon_arch.endswith("_orthrope_128m"):
+        if _canon_arch and _canon_arch != m_cfg.get("arch"):
             m_cfg["arch"] = _canon_arch
+            if is_main:
+                _atomic_write_json(run_dir / "resolved_config.json", cfg)
     if tbptt_chunk_len > 0 and not _model_supports_carry(raw_model):
         raise ValueError(
             f"train.tbptt_chunk_len={tbptt_chunk_len} requires a model supporting carry_state/return_carry, "
@@ -3170,6 +3203,7 @@ def main() -> None:
     iou_head_beta = float(l_cfg.get("iou_head_beta", 0.1))
     occ_head_weight = float(l_cfg.get("occ_head_weight", 0.0))
     occ_head_focal_gamma = float(l_cfg.get("occ_head_focal_gamma", 2.0))
+    occ_head_pos_weight = float(l_cfg.get("occ_head_pos_weight", 1.0))
     distractor_margin_weight = float(l_cfg.get("distractor_margin_weight", 0.0))
     distractor_margin = float(l_cfg.get("distractor_margin", 0.25))
     distractor_topk = int(l_cfg.get("distractor_topk", 32))
@@ -3356,7 +3390,10 @@ def main() -> None:
         if iou_head_weight > 0.0:
             w12_parts.append(f"iou_w={iou_head_weight:g}")
         if occ_head_weight > 0.0:
-            w12_parts.append(f"occ_w={occ_head_weight:g}")
+            if abs(occ_head_pos_weight - 1.0) > 1e-6:
+                w12_parts.append(f"occ_w={occ_head_weight:g}(pw={occ_head_pos_weight:g})")
+            else:
+                w12_parts.append(f"occ_w={occ_head_weight:g}")
         if distractor_margin_weight > 0.0:
             w12_parts.append(f"dist_w={distractor_margin_weight:g}(m={distractor_margin:g},q={distractor_topk})")
         if multimask_oracle_weight > 0.0:
@@ -3384,6 +3421,17 @@ def main() -> None:
             )
         if train_fifo_size > 0:
             w12_parts.append(f"train_fifo={train_fifo_size}")
+        _mrp = str(m_cfg.get("mem_retention_policy", "fifo") or "fifo").strip().lower()
+        if _mrp != "fifo":
+            w12_parts.append(
+                f"mem_ret={_mrp}(k={int(m_cfg.get('mem_retention_num_key', 2) or 2)},"
+                f"gap={int(m_cfg.get('mem_retention_min_gap', 4) or 4)})"
+            )
+        _akp = int(m_cfg.get("asym_kv_pinned_slots", 0) or 0)
+        if _akp > 0:
+            w12_parts.append(
+                f"asym_pin={_akp}(gap={int(m_cfg.get('asym_kv_pin_min_gap', 4) or 4)})"
+            )
         if eff_adamw_cautious:
             w12_parts.append("cautious_adamw=1")
         if eval_hmm_bayes:
@@ -3485,6 +3533,7 @@ def main() -> None:
         iou_head_beta=iou_head_beta,
         occ_head_weight=occ_head_weight,
         occ_head_focal_gamma=occ_head_focal_gamma,
+        occ_head_pos_weight=occ_head_pos_weight,
         distractor_margin_weight=distractor_margin_weight,
         distractor_margin=distractor_margin,
         distractor_topk=distractor_topk,
@@ -4092,6 +4141,9 @@ def main() -> None:
     def _save_last_checkpoint(step_num: int, elapsed_s: float, clips_seen: int) -> None:
         if not is_main:
             return
+        from src.optim.model_soup import model_w28_retention_metadata
+
+        _w28_ret_meta = model_w28_retention_metadata(raw_model, m_cfg)
         _atomic_torch_save(
             last_ckpt,
             {
@@ -4102,6 +4154,7 @@ def main() -> None:
                 "arch": m_cfg["arch"],
                 "ref_hw": list(resolved_ref_hw),
                 "window_t": resolved_window_t,
+                **_w28_ret_meta,
                 "best_jf": best_jf,
                 "best_ema": best_ema_name,
                 "select_metric": select_metric,
@@ -4136,6 +4189,9 @@ def main() -> None:
             if (ema_tracker is not None and len(ema_tracker.names) > 0)
             else _clean_state_dict(raw_model.state_dict())
         )
+        from src.optim.model_soup import model_w28_retention_metadata
+
+        _w28_fork_ret_meta = model_w28_retention_metadata(raw_model, m_cfg)
         _atomic_torch_save(
             out_path,
             {
@@ -4148,6 +4204,7 @@ def main() -> None:
                 "arch": str(m_cfg["arch"]),
                 "ref_hw": [int(resolved_ref_hw[0]), int(resolved_ref_hw[1])],
                 "window_t": int(resolved_window_t),
+                **_w28_fork_ret_meta,
                 "train_elapsed_sec": float(elapsed_s),
                 "total_clips_seen": int(clips_seen),
                 "model": _clean_state_dict(raw_model.state_dict()),
@@ -5362,6 +5419,8 @@ def main() -> None:
                             if (ema_tracker is not None and v_best_name != "raw")
                             else _clean_state_dict(raw_model.state_dict())
                         )
+                        from src.optim.model_soup import model_w28_retention_metadata
+
                         _atomic_torch_save(
                             run_dir / "best.ckpt",
                             {
@@ -5370,6 +5429,7 @@ def main() -> None:
                                 "arch": m_cfg["arch"],
                                 "ref_hw": list(resolved_ref_hw),
                                 "window_t": resolved_window_t,
+                                **model_w28_retention_metadata(raw_model, m_cfg),
                                 "best_jf": best_jf,
                                 "best_ema": best_ema_name,
                                 "select_metric": select_metric,
@@ -5636,6 +5696,8 @@ def main() -> None:
                     if (ema_tracker is not None and final_best_ema != "raw")
                     else _clean_state_dict(raw_model.state_dict())
                 )
+                from src.optim.model_soup import model_w28_retention_metadata
+
                 _atomic_torch_save(
                     run_dir / "best.ckpt",
                     {
@@ -5644,6 +5706,7 @@ def main() -> None:
                         "arch": m_cfg["arch"],
                         "ref_hw": list(resolved_ref_hw),
                         "window_t": resolved_window_t,
+                        **model_w28_retention_metadata(raw_model, m_cfg),
                         "best_jf": best_jf,
                         "best_ema": best_ema_name,
                         "select_metric": select_metric,
@@ -5688,6 +5751,9 @@ def main() -> None:
             )
             cand_path = cand_dir / f"{sname}.ckpt"
             cand_val = final_ema_evals.get(sname) if isinstance(final_ema_evals, Mapping) else None
+            from src.optim.model_soup import model_w28_retention_metadata
+
+            _w28_cand_ret_meta = model_w28_retention_metadata(raw_model, m_cfg)
             _atomic_torch_save(
                 cand_path,
                 {
@@ -5696,6 +5762,7 @@ def main() -> None:
                     "arch": m_cfg["arch"],
                     "ref_hw": list(resolved_ref_hw),
                     "window_t": resolved_window_t,
+                    **_w28_cand_ret_meta,
                     "ema_name": sname,
                     "best_ema": sname,
                     "ema_model": cand_sd,
@@ -5719,12 +5786,15 @@ def main() -> None:
                 }
             )
         if saved_ema_soup_candidates:
+            from src.optim.model_soup import model_w28_retention_metadata
+
             _atomic_write_json(
                 cand_dir / "manifest.json",
                 {
                     "arch": m_cfg["arch"],
                     "ref_hw": list(resolved_ref_hw),
                     "window_t": resolved_window_t,
+                    **model_w28_retention_metadata(raw_model, m_cfg),
                     "step": global_step,
                     "select_metric": select_metric,
                     "candidates": saved_ema_soup_candidates,

@@ -20,7 +20,7 @@ import os
 import random
 import threading
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 import numpy as np
 from PIL import Image
@@ -271,6 +271,10 @@ def load_tar_clip_rgb_masks_and_occ_uncertain(
     allow_void_ignore: bool = True,
     val_mode: bool = False,
     min_mask_pixels: int = 16,
+    exclude_nested_part_whole: Optional[bool] = None,
+    out_distractor_masks: Optional[List[np.ndarray]] = None,
+    out_excluded_lineage_masks: Optional[List[np.ndarray]] = None,
+    out_selected_track_ids: Optional[List[List[str]]] = None,
 ) -> Tuple[List[Image.Image], List[np.ndarray], List[int], Dict[int, int], np.ndarray]:
     """Convenience 5-tuple wrapper returning `(rgbs, masks, oids, first_map, occ_uncertain [T, K])`."""
     occ_buf: List[np.ndarray] = []
@@ -285,6 +289,10 @@ def load_tar_clip_rgb_masks_and_occ_uncertain(
         val_mode=val_mode,
         min_mask_pixels=min_mask_pixels,
         out_occ_uncertain=occ_buf,
+        exclude_nested_part_whole=exclude_nested_part_whole,
+        out_distractor_masks=out_distractor_masks,
+        out_excluded_lineage_masks=out_excluded_lineage_masks,
+        out_selected_track_ids=out_selected_track_ids,
     )
     occ_unc = occ_buf[0] if occ_buf else np.zeros((len(frame_indices), len(oids)), dtype=np.bool_)
     return rgbs, masks, oids, first_map, occ_unc
@@ -453,6 +461,234 @@ def _approx_box_area(tr: Mapping[str, Any], pos_i: int) -> float:
     return 1.0
 
 
+def _normalize_track_id(raw_id: Any) -> Optional[str]:
+    """Normalize a JSONL track identifier (`int`/`str`/int-valued `float`) to canonical `str`, or `None`."""
+    if raw_id is None or isinstance(raw_id, bool):
+        return None
+    if isinstance(raw_id, (int, np.integer)):
+        return str(int(raw_id))
+    if isinstance(raw_id, (float, np.floating)):
+        fv = float(raw_id)
+        if not math.isfinite(fv) or not fv.is_integer():
+            return None
+        return str(int(fv))
+    if isinstance(raw_id, str):
+        s = raw_id.strip()
+        if not s or s.lower() in ("none", "null", "nan"):
+            return None
+        return s
+    return None
+
+
+def _extract_track_id(tr: Mapping[str, Any], fallback_idx: int = 0) -> str:
+    """Return canonical track ID (`track_id` -> `id` -> `fallback_idx + 1`)."""
+    tid = _normalize_track_id(tr.get("track_id"))
+    if tid is not None:
+        return tid
+    tid = _normalize_track_id(tr.get("id"))
+    if tid is not None:
+        return tid
+    return str(int(fallback_idx) + 1)
+
+
+def _extract_parent_track_ids(tr: Mapping[str, Any]) -> Tuple[str, ...]:
+    """Extract all normalized enclosing parent track IDs from `parent_track_id`/`parent_track_ids`/`all_parent_track_ids`.
+
+    Supports scalar `parent_track_id` (`int`/`str`) AND multi-parent `parent_track_ids`/`all_parent_track_ids`
+    (list/tuple/set) for non-transitive / multi-parent DAGs (e.g., `pocket -> [jacket, person]`).
+    """
+    out: List[str] = []
+    seen: Set[str] = set()
+    for field in ("parent_track_id", "parent_track_ids", "all_parent_track_ids"):
+        raw = tr.get(field)
+        if raw is None:
+            continue
+        if isinstance(raw, (list, tuple, set, frozenset)):
+            items = raw
+        else:
+            items = (raw,)
+        for item in items:
+            norm = _normalize_track_id(item)
+            if norm is not None and norm not in seen:
+                seen.add(norm)
+                out.append(norm)
+    return tuple(out)
+
+
+def _is_void_region_ignore_track(tr: Mapping[str, Any]) -> bool:
+    """Return True iff `tr` is a P0-3 `void_region=True` ignore track (never a foreground target slot)."""
+    return bool(tr.get("void_region", False))
+
+
+def _is_empty_parent_field(val: Any) -> bool:
+    """Fast-path emptiness check that treats scalar `0` as non-empty (0-indexed SA-V IDs)."""
+    return val is None or (isinstance(val, (list, tuple, set, frozenset, str)) and len(val) == 0)
+
+
+def has_part_whole_hierarchy(tracks: Sequence[Mapping[str, Any]]) -> bool:
+    """Fast O(N) check for any non-self `parent_track_id`/`parent_track_ids`/`all_parent_track_ids` link.
+
+    Returns `False` immediately on legacy manifests (`v3_clean`, `v4_qa_full`) with zero graph allocations.
+    """
+    for tr_idx, tr in enumerate(tracks):
+        raw_p = tr.get("parent_track_id")
+        raw_ps = tr.get("parent_track_ids")
+        raw_all_ps = tr.get("all_parent_track_ids")
+        if (
+            _is_empty_parent_field(raw_p)
+            and _is_empty_parent_field(raw_ps)
+            and _is_empty_parent_field(raw_all_ps)
+        ):
+            continue
+        ptids = _extract_parent_track_ids(tr)
+        if not ptids:
+            continue
+        tid = _extract_track_id(tr, tr_idx)
+        alt_id = _normalize_track_id(tr.get("id"))
+        for ptid in ptids:
+            if ptid != tid and (alt_id is None or ptid != alt_id):
+                return True
+    return False
+
+
+def build_part_whole_ancestry_maps(
+    tracks: Sequence[Mapping[str, Any]],
+) -> Tuple[Dict[str, Set[str]], Dict[str, Set[str]], Dict[str, Set[str]]]:
+    """Build full transitive `(ancestors_of, descendants_of, related_of)` maps over ALL clip `tracks`.
+
+    Operates over the entire clip track table (BEFORE visibility or `tier=="ignore"` filtering) so
+    3-level+ chains (`grandparent -> parent -> child`) and multi-parent DAGs (`pocket -> [jacket, person]`)
+    stay transitively linked even when intermediate nodes are absent or `ignore`-tier on sampled frames.
+
+    Properties:
+      - `related_of[tid] == ancestors_of[tid] | descendants_of[tid]` (strictly excluding `tid` itself).
+      - Siblings sharing a common parent (`hat` & `backpack` under `person`) do NOT conflict with each other.
+      - Disjoint sub-branch aunt/niece tracks do NOT conflict with each other.
+      - Dangling parent IDs (referencing deleted tracks) are tracked safely without conflicting siblings.
+      - Self-loops (`A -> A`) are ignored; corrupted cycles (`A -> B -> A`) terminate in O(V+E) and
+        mark cycle members mutually conflicting without hanging.
+    """
+    primary_tids: List[str] = [_extract_track_id(tr, idx) for idx, tr in enumerate(tracks)]
+    primary_set: Set[str] = set(primary_tids)
+
+    # Optional aliasing if a record sets distinct `track_id` and `id` and a child points to `id`.
+    alias_counts: Dict[str, int] = {}
+    alias_candidate: Dict[str, str] = {}
+    for idx, tr in enumerate(tracks):
+        pt = primary_tids[idx]
+        alt = _normalize_track_id(tr.get("id"))
+        if alt is not None and alt != pt and alt not in primary_set:
+            alias_counts[alt] = alias_counts.get(alt, 0) + 1
+            alias_candidate[alt] = pt
+    alias_to_primary: Dict[str, str] = {
+        alt: pt for alt, pt in alias_candidate.items() if alias_counts.get(alt, 0) == 1
+    }
+
+    parents_raw: Dict[str, Set[str]] = {tid: set() for tid in primary_set}
+    for idx, tr in enumerate(tracks):
+        tid = primary_tids[idx]
+        for raw_p in _extract_parent_track_ids(tr):
+            p = alias_to_primary.get(raw_p, raw_p)
+            if p != tid:
+                parents_raw[tid].add(p)
+
+    ancestors_of: Dict[str, Set[str]] = {tid: set() for tid in primary_set}
+    descendants_of: Dict[str, Set[str]] = {tid: set() for tid in primary_set}
+
+    for tid in primary_set:
+        visited: Set[str] = {tid}
+        stack: List[str] = list(parents_raw.get(tid, ()))
+        ancs: Set[str] = set()
+        while stack:
+            cur = stack.pop()
+            if cur in visited:
+                continue
+            visited.add(cur)
+            ancs.add(cur)
+            for gp in parents_raw.get(cur, ()):
+                if gp not in visited:
+                    stack.append(gp)
+        ancestors_of[tid] = ancs
+        for anc in ancs:
+            if anc in descendants_of:
+                descendants_of[anc].add(tid)
+            else:
+                descendants_of[anc] = {tid}
+
+    related_of: Dict[str, Set[str]] = {}
+    for tid in primary_set:
+        rel = ancestors_of[tid] | descendants_of.get(tid, set())
+        rel.discard(tid)
+        related_of[tid] = rel
+    return ancestors_of, descendants_of, related_of
+
+
+def build_part_whole_lineage_map(tracks: Sequence[Mapping[str, Any]]) -> Dict[str, Set[str]]:
+    """Return symmetric transitive ancestor/descendant conflict sets (`tid -> ancestors | descendants`)."""
+    _, _, related_of = build_part_whole_ancestry_maps(tracks)
+    return related_of
+
+
+def filter_non_nested_track_candidates(
+    candidates: Sequence[Tuple[int, float, int, Mapping[str, Any], Dict[int, int]]],
+    *,
+    lineage_map: Mapping[str, Set[str]],
+    limit: int,
+) -> List[Tuple[int, float, int, Mapping[str, Any], Dict[int, int]]]:
+    """Greedily filter ordered candidates to a pairwise non-nested antichain (<= `limit`, 0 RNG calls).
+
+    Enforces exclusion across the ENTIRE `pool_limit` (`k_cap + overflow`) so an unselected child can
+    never enter the painter's-order overflow pool and punch a Swiss-cheese hole into a selected parent.
+    """
+    selected: List[Tuple[int, float, int, Mapping[str, Any], Dict[int, int]]] = []
+    selected_tids: Set[str] = set()
+    forbidden_tids: Set[str] = set()
+    cap = max(0, int(limit))
+    for item in candidates:
+        if len(selected) >= cap:
+            break
+        _, _, tr_idx, tr, _ = item
+        tid = _extract_track_id(tr, tr_idx)
+        if tid in selected_tids or tid in forbidden_tids:
+            continue
+        rel = lineage_map.get(tid)
+        if rel and not rel.isdisjoint(selected_tids):
+            continue
+        selected.append(item)
+        selected_tids.add(tid)
+        if rel:
+            forbidden_tids.update(rel)
+    return selected
+
+
+def select_peer_distractor_track_indices(
+    tracks: Sequence[Mapping[str, Any]],
+    *,
+    surviving_tr_indices: Set[int],
+    surviving_tids: Set[str],
+    lineage_forbidden_tids: Set[str],
+) -> List[int]:
+    """Return indices of unselected non-nested peer/sibling tracks eligible for `distractor_masks`.
+
+    Strictly excludes:
+      - Selected surviving tracks (`surviving_tr_indices` / `surviving_tids`),
+      - ALL ancestors & descendants of surviving tracks (`lineage_forbidden_tids`),
+      - `void_region=True` ignore tracks.
+    Retains all non-nested peer objects and non-nested sibling parts at full competitive pressure.
+    """
+    peer_indices: List[int] = []
+    for tr_idx, tr in enumerate(tracks):
+        if tr_idx in surviving_tr_indices:
+            continue
+        if _is_void_region_ignore_track(tr):
+            continue
+        tid = _extract_track_id(tr, tr_idx)
+        if tid in surviving_tids or tid in lineage_forbidden_tids:
+            continue
+        peer_indices.append(tr_idx)
+    return peer_indices
+
+
 def load_tar_clip_rgb_and_masks(
     pool: PreadFilePool,
     video_meta: Mapping[str, Any],
@@ -465,11 +701,23 @@ def load_tar_clip_rgb_and_masks(
     val_mode: bool = False,
     min_mask_pixels: int = 16,
     out_occ_uncertain: Optional[List[np.ndarray]] = None,
+    exclude_nested_part_whole: Optional[bool] = None,
+    out_distractor_masks: Optional[List[np.ndarray]] = None,
+    out_excluded_lineage_masks: Optional[List[np.ndarray]] = None,
+    out_selected_track_ids: Optional[List[List[str]]] = None,
 ) -> Tuple[List[Image.Image], List[np.ndarray], List[int], Dict[int, int]]:
     """Decode `frame_indices` RGBs and selective uint8 composited masks directly from TAR + JSONL.
 
     Supports both `ustar_tar` (`train_v2`) and `scheme_d1_4k` (`exp_4k_v1` via consistent context
-    frame or active tile ROI compositing).
+    frame or active tile ROI compositing), Wave-27 `occ_uncertain`, and Wave-28 `W28-D1`:
+      - Full transitive multi-parent `parent_track_id`/`parent_track_ids` DAG antichain sampling
+        (enabled by default during training; zero extra RNG calls & bit-exact legacy fast path on
+        clips without `parent_track_id`).
+      - Optional `out_distractor_masks` (unselected non-nested peer & sibling masks strictly excluding
+        ancestors/descendants of surviving tracks) and `out_excluded_lineage_masks` (unselected
+        ancestor/descendant masks for lookalike-paste exclusion).
+      - P0-3 `void_region=True` ignore tracks painted onto `fm == 0` as `void_255` (never eligible as
+        foreground target slots; 0 void pixels in `val_mode` or `allow_void_ignore=False`).
 
     Returns:
       ``(rgb_pil_list, mask_np_list, selected_oids, first_frame_idx_map)``
@@ -509,9 +757,16 @@ def load_tar_clip_rgb_and_masks(
     tracks = rec.get("tracks") or ()
     pos_f0: List[Tuple[int, float, int, Mapping[str, Any], Dict[int, int]]] = []
     pos_later: List[Tuple[int, float, int, Mapping[str, Any], Dict[int, int]]] = []
+    void_region_tracks: List[Tuple[Mapping[str, Any], Dict[int, int]]] = []
 
     f0_src = int(frame_indices[0])
     for tr_idx, tr in enumerate(tracks):
+        if _is_void_region_ignore_track(tr):
+            if allow_void_ignore and not val_mode:
+                vr_fmap = _track_frame_pos_map(tr)
+                if any(fn in vr_fmap for fn in frame_indices):
+                    void_region_tracks.append((tr, vr_fmap))
+            continue
         fmap = _track_frame_pos_map(tr)
         # Check which clip positions 0..T-1 have positive masked observations
         clip_pos_ts = [ti for ti, fn in enumerate(frame_indices) if fn in fmap and _is_positive_mask_obs(tr, fmap[fn])]
@@ -542,7 +797,18 @@ def load_tar_clip_rgb_and_masks(
     k_cap = int(max_objects) if max_objects is not None else 254
     # Over-select slightly in training in case a chosen track's RLE decodes to 0 pixels (box-only placeholder)
     pool_limit = min(254, k_cap + (4 if not val_mode else 0))
-    chosen_tracks = (pos_f0 + pos_later)[:pool_limit]
+
+    enforce_part_whole = (not val_mode) if exclude_nested_part_whole is None else bool(exclude_nested_part_whole)
+    has_hierarchy = has_part_whole_hierarchy(tracks) if enforce_part_whole else False
+    lineage_map: Dict[str, Set[str]] = build_part_whole_lineage_map(tracks) if has_hierarchy else {}
+
+    ordered_candidates = pos_f0 + pos_later
+    if enforce_part_whole and has_hierarchy:
+        # Defer antichain commitment into the lazy RLE decode loop below so an empty/0-px RLE
+        # (or 4K-vanished / last-frame-only) parent NEVER prematurely starves its valid relatives!
+        chosen_tracks = ordered_candidates
+    else:
+        chosen_tracks = ordered_candidates[:pool_limit]
 
     # 3. Decode ONLY selected tracks' RLEs on the T sampled frames and composite in painter's order!
     # Note: for scheme_d1_4k (full_h != out_h), decode RLE inside its tight box ROI or full canvas
@@ -590,58 +856,149 @@ def load_tar_clip_rgb_and_masks(
     # become void 255 (never leaking false background 0).
     frame_void_boxes: List[List[Tuple[int, int, int, int, int]]] = []
     frame_void_masks_by_slot: List[List[Tuple[int, np.ndarray]]] = []
-    for ti, fn in enumerate(frame_indices):
-        clean_items: List[Tuple[int, int, np.ndarray]] = []  # (area, temp_oid, bool_mask)
-        cur_void_boxes: List[Tuple[int, int, int, int, int]] = []
-        cur_void_masks_by_slot: List[Tuple[int, np.ndarray]] = []
-        for slot_i, (_, _, _, tr, fmap) in enumerate(chosen_tracks, start=1):
-            pos_i = fmap.get(fn)
-            if pos_i is None:
+    if enforce_part_whole and has_hierarchy:
+        # Wave-28 Overflow-Free Lazy Antichain Compositing: iterate ordered candidates, skip
+        # lineage-conflicting tracks BEFORE decoding RLE (0 wasted decodes, 0 extra RNG calls),
+        # and commit `selected_tids`/`forbidden_tids` ONLY AFTER a track survives `vis_ts` checks!
+        # Guarantees (1) empty/0-px/vanished-RLE parents never starve valid children, and (2) no
+        # unselected `+4` overflow track (incl. untagged 0.40..0.75 mid-zone overlaps) ever carves
+        # a Swiss-cheese hole into a surviving track.
+        per_frame_clean: List[List[Tuple[int, int, np.ndarray]]] = [[] for _ in range(t_len)]
+        frame_void_boxes = [[] for _ in range(t_len)]
+        frame_void_masks_by_slot = [[] for _ in range(t_len)]
+        active_tracks: List[Tuple[int, float, int, Mapping[str, Any], Dict[int, int]]] = []
+        selected_tids: Set[str] = set()
+        forbidden_tids: Set[str] = set()
+        min_px_req = min_mask_pixels if val_mode else 1
+        for item in chosen_tracks:
+            if len(active_tracks) >= k_cap:
+                break
+            _, _, tr_idx, tr, fmap = item
+            tid = _extract_track_id(tr, tr_idx)
+            if tid in selected_tids or tid in forbidden_tids:
                 continue
+            rel = lineage_map.get(tid)
+            if rel and not rel.isdisjoint(selected_tids):
+                continue
+            slot_i = len(active_tracks) + 1
+            tr_clean: List[Tuple[int, int, np.ndarray]] = []  # (ti, area, m_bool)
+            tr_vboxes: List[Tuple[int, int, int, int, int]] = []  # (ti, x0, y0, x1, y1)
+            tr_vmasks: List[Tuple[int, np.ndarray]] = []  # (ti, bool_mask)
+            vis_ts: List[int] = []
             boxes = tr.get("boxes") or ()
-            b_xywh = boxes[pos_i] if pos_i < len(boxes) else None
             masks = tr.get("masks") or ()
-            m_rle = masks[pos_i] if pos_i < len(masks) else None
-            if _is_positive_mask_obs(tr, pos_i) and m_rle:
-                m_bool = _decode_to_out(m_rle, b_xywh)
-                area = int(m_bool.sum())
-                if area >= 1:
-                    clean_items.append((area, slot_i, m_bool))
-                elif allow_void_ignore and not val_mode:
-                    # Positive-tier observation with valid box whose RLE decoded to 0 px -> void 255
-                    xyxy = _box_xywh_to_out_xyxy(b_xywh, full_w, full_h, out_w, out_h)
-                    if xyxy is not None:
-                        cur_void_boxes.append((slot_i, xyxy[0], xyxy[1], xyxy[2], xyxy[3]))
-                if allow_void_ignore and not val_mode:
-                    rings = tr.get("mask_ignore_rings") or ()
-                    if pos_i < len(rings) and rings[pos_i]:
+            rings = tr.get("mask_ignore_rings") or ()
+            for ti, fn in enumerate(frame_indices):
+                pos_i = fmap.get(fn)
+                if pos_i is None:
+                    continue
+                b_xywh = boxes[pos_i] if pos_i < len(boxes) else None
+                m_rle = masks[pos_i] if pos_i < len(masks) else None
+                if _is_positive_mask_obs(tr, pos_i) and m_rle:
+                    m_bool = _decode_to_out(m_rle, b_xywh)
+                    area = int(m_bool.sum())
+                    if area >= 1:
+                        tr_clean.append((ti, area, m_bool))
+                        if area >= min_px_req:
+                            vis_ts.append(ti)
+                    elif allow_void_ignore and not val_mode:
+                        xyxy = _box_xywh_to_out_xyxy(b_xywh, full_w, full_h, out_w, out_h)
+                        if xyxy is not None:
+                            tr_vboxes.append((ti, xyxy[0], xyxy[1], xyxy[2], xyxy[3]))
+                    if allow_void_ignore and not val_mode and pos_i < len(rings) and rings[pos_i]:
                         rm = _decode_to_out(rings[pos_i], b_xywh)
                         if rm.any():
-                            cur_void_masks_by_slot.append((slot_i, rm))
-            elif allow_void_ignore and not val_mode and _is_void_eligible_tier_obs(tr, pos_i):
-                # Selected track is visibly present (`hard_positive`/`soft_positive`/`ignore`) on
-                # frame `fn`, but lacks an active positive mask (`None`, `tier=="ignore"`, or
-                # `mask_supervision_weight<=0`). Paint tight RLE silhouette (if non-empty) or visible
-                # box as void `255` — NEVER pure background `0`! (`verified_absent`/`absent` stays `0`.)
-                used_mask = False
-                if m_rle:
-                    im_bool = _decode_to_out(m_rle, b_xywh)
-                    if im_bool.any():
-                        cur_void_masks_by_slot.append((slot_i, im_bool))
-                        used_mask = True
-                if not used_mask:
-                    xyxy = _box_xywh_to_out_xyxy(b_xywh, full_w, full_h, out_w, out_h)
-                    if xyxy is not None:
-                        cur_void_boxes.append((slot_i, xyxy[0], xyxy[1], xyxy[2], xyxy[3]))
+                            tr_vmasks.append((ti, rm))
+                elif allow_void_ignore and not val_mode and _is_void_eligible_tier_obs(tr, pos_i):
+                    used_mask = False
+                    if m_rle:
+                        im_bool = _decode_to_out(m_rle, b_xywh)
+                        if im_bool.any():
+                            tr_vmasks.append((ti, im_bool))
+                            used_mask = True
+                    if not used_mask:
+                        xyxy = _box_xywh_to_out_xyxy(b_xywh, full_w, full_h, out_w, out_h)
+                        if xyxy is not None:
+                            tr_vboxes.append((ti, xyxy[0], xyxy[1], xyxy[2], xyxy[3]))
 
-        canvas = np.zeros((out_h, out_w), dtype=np.uint8)
-        # Painter's order: descending area -> smaller foreground objects painted cleanly on top
-        clean_items.sort(key=lambda item: (-item[0], item[1]))
-        for _area, temp_oid, m_bool in clean_items:
-            canvas[m_bool] = temp_oid
-        raw_masks.append(canvas)
-        frame_void_boxes.append(cur_void_boxes)
-        frame_void_masks_by_slot.append(cur_void_masks_by_slot)
+            if not vis_ts:
+                continue
+            if t_len > 1 and vis_ts[0] >= t_len - 1:
+                continue
+            if val_mode and len(vis_ts) < 2:
+                continue
+            active_tracks.append(item)
+            selected_tids.add(tid)
+            if rel:
+                forbidden_tids.update(rel)
+            for ti, area, m_bool in tr_clean:
+                per_frame_clean[ti].append((area, slot_i, m_bool))
+            for ti, x0, y0, x1, y1 in tr_vboxes:
+                frame_void_boxes[ti].append((slot_i, x0, y0, x1, y1))
+            for ti, vm in tr_vmasks:
+                frame_void_masks_by_slot[ti].append((slot_i, vm))
+
+        chosen_tracks = active_tracks
+        for ti in range(t_len):
+            canvas = np.zeros((out_h, out_w), dtype=np.uint8)
+            clean_items = per_frame_clean[ti]
+            clean_items.sort(key=lambda it: (-it[0], it[1]))
+            for _area, temp_oid, m_bool in clean_items:
+                canvas[m_bool] = temp_oid
+            raw_masks.append(canvas)
+    else:
+        for ti, fn in enumerate(frame_indices):
+            clean_items: List[Tuple[int, int, np.ndarray]] = []  # (area, temp_oid, bool_mask)
+            cur_void_boxes: List[Tuple[int, int, int, int, int]] = []
+            cur_void_masks_by_slot: List[Tuple[int, np.ndarray]] = []
+            for slot_i, (_, _, _, tr, fmap) in enumerate(chosen_tracks, start=1):
+                pos_i = fmap.get(fn)
+                if pos_i is None:
+                    continue
+                boxes = tr.get("boxes") or ()
+                b_xywh = boxes[pos_i] if pos_i < len(boxes) else None
+                masks = tr.get("masks") or ()
+                m_rle = masks[pos_i] if pos_i < len(masks) else None
+                if _is_positive_mask_obs(tr, pos_i) and m_rle:
+                    m_bool = _decode_to_out(m_rle, b_xywh)
+                    area = int(m_bool.sum())
+                    if area >= 1:
+                        clean_items.append((area, slot_i, m_bool))
+                    elif allow_void_ignore and not val_mode:
+                        # Positive-tier observation with valid box whose RLE decoded to 0 px -> void 255
+                        xyxy = _box_xywh_to_out_xyxy(b_xywh, full_w, full_h, out_w, out_h)
+                        if xyxy is not None:
+                            cur_void_boxes.append((slot_i, xyxy[0], xyxy[1], xyxy[2], xyxy[3]))
+                    if allow_void_ignore and not val_mode:
+                        rings = tr.get("mask_ignore_rings") or ()
+                        if pos_i < len(rings) and rings[pos_i]:
+                            rm = _decode_to_out(rings[pos_i], b_xywh)
+                            if rm.any():
+                                cur_void_masks_by_slot.append((slot_i, rm))
+                elif allow_void_ignore and not val_mode and _is_void_eligible_tier_obs(tr, pos_i):
+                    # Selected track is visibly present (`hard_positive`/`soft_positive`/`ignore`) on
+                    # frame `fn`, but lacks an active positive mask (`None`, `tier=="ignore"`, or
+                    # `mask_supervision_weight<=0`). Paint tight RLE silhouette (if non-empty) or visible
+                    # box as void `255` — NEVER pure background `0`! (`verified_absent`/`absent` stays `0`.)
+                    used_mask = False
+                    if m_rle:
+                        im_bool = _decode_to_out(m_rle, b_xywh)
+                        if im_bool.any():
+                            cur_void_masks_by_slot.append((slot_i, im_bool))
+                            used_mask = True
+                    if not used_mask:
+                        xyxy = _box_xywh_to_out_xyxy(b_xywh, full_w, full_h, out_w, out_h)
+                        if xyxy is not None:
+                            cur_void_boxes.append((slot_i, xyxy[0], xyxy[1], xyxy[2], xyxy[3]))
+
+            canvas = np.zeros((out_h, out_w), dtype=np.uint8)
+            # Painter's order: descending area -> smaller foreground objects painted cleanly on top
+            clean_items.sort(key=lambda item: (-item[0], item[1]))
+            for _area, temp_oid, m_bool in clean_items:
+                canvas[m_bool] = temp_oid
+            raw_masks.append(canvas)
+            frame_void_boxes.append(cur_void_boxes)
+            frame_void_masks_by_slot.append(cur_void_masks_by_slot)
 
     # 4. Filter to surviving non-empty tracks, enforce k_cap, and remap contiguously 1..K
     first_vis: Dict[int, int] = {}
@@ -700,6 +1057,113 @@ def load_tar_clip_rgb_and_masks(
                 if slot_i in surviving_set:
                     roi = fm[y0:y1, x0:x1]
                     roi[roi == 0] = 255
+    if allow_void_ignore and not val_mode and void_region_tracks:
+        # P0-3: paint `void_region=True` ignore tracks (e.g. len==1 orphans, demoted ignore tracks,
+        # static HUDs) strictly onto pure background `fm == 0` as `void_255` (never overwriting FG!).
+        for ti, fn in enumerate(frame_indices):
+            fm = final_masks[ti]
+            for vr_tr, vr_fmap in void_region_tracks:
+                pos_i = vr_fmap.get(fn)
+                if pos_i is None or not _is_void_eligible_tier_obs(vr_tr, pos_i):
+                    continue
+                boxes = vr_tr.get("boxes") or ()
+                b_xywh = boxes[pos_i] if pos_i < len(boxes) else None
+                masks = vr_tr.get("masks") or ()
+                m_rle = masks[pos_i] if pos_i < len(masks) else None
+                used_mask = False
+                if m_rle:
+                    vm = _decode_to_out(m_rle, b_xywh)
+                    if vm.any():
+                        fm[(fm == 0) & vm] = 255
+                        used_mask = True
+                if not used_mask:
+                    xyxy = _box_xywh_to_out_xyxy(b_xywh, full_w, full_h, out_w, out_h)
+                    if xyxy is not None:
+                        roi = fm[xyxy[1] : xyxy[3], xyxy[0] : xyxy[2]]
+                        roi[roi == 0] = 255
+
+    if (
+        out_selected_track_ids is not None
+        or out_distractor_masks is not None
+        or out_excluded_lineage_masks is not None
+    ):
+        surviving_tr_indices: Set[int] = {chosen_tracks[old_oid - 1][2] for old_oid in surviving}
+        surviving_tid_list: List[str] = [
+            _extract_track_id(chosen_tracks[old_oid - 1][3], chosen_tracks[old_oid - 1][2])
+            for old_oid in surviving
+        ]
+        surviving_tids: Set[str] = set(surviving_tid_list)
+        if out_selected_track_ids is not None:
+            out_selected_track_ids.append(surviving_tid_list)
+
+        lineage_forbidden_tids: Set[str] = set()
+        if enforce_part_whole and has_hierarchy and surviving_tids:
+            for tid in surviving_tids:
+                lineage_forbidden_tids.update(lineage_map.get(tid, ()))
+            lineage_forbidden_tids.difference_update(surviving_tids)
+
+        if out_distractor_masks is not None:
+            dist_arr = np.zeros((t_len, out_h, out_w), dtype=np.bool_)
+            peer_indices = select_peer_distractor_track_indices(
+                tracks,
+                surviving_tr_indices=surviving_tr_indices,
+                surviving_tids=surviving_tids,
+                lineage_forbidden_tids=lineage_forbidden_tids,
+            )
+            for p_idx in peer_indices:
+                p_tr = tracks[p_idx]
+                p_fmap = _track_frame_pos_map(p_tr)
+                p_boxes = p_tr.get("boxes") or ()
+                p_masks = p_tr.get("masks") or ()
+                for ti, fn in enumerate(frame_indices):
+                    pos_i = p_fmap.get(fn)
+                    if pos_i is None or not _is_positive_mask_obs(p_tr, pos_i):
+                        continue
+                    m_rle = p_masks[pos_i] if pos_i < len(p_masks) else None
+                    if not m_rle:
+                        continue
+                    b_xywh = p_boxes[pos_i] if pos_i < len(p_boxes) else None
+                    m_bool = _decode_to_out(m_rle, b_xywh)
+                    if m_bool.any():
+                        dist_arr[ti] |= m_bool
+            for ti in range(t_len):
+                if dist_arr[ti].any():
+                    dist_arr[ti] &= final_masks[ti] == 0
+            out_distractor_masks.append(dist_arr)
+
+        if out_excluded_lineage_masks is not None:
+            excl_arr = np.zeros((t_len, out_h, out_w), dtype=np.bool_)
+            if lineage_forbidden_tids:
+                for tr_idx, tr in enumerate(tracks):
+                    if tr_idx in surviving_tr_indices:
+                        continue
+                    tid = _extract_track_id(tr, tr_idx)
+                    if tid not in lineage_forbidden_tids:
+                        continue
+                    e_fmap = _track_frame_pos_map(tr)
+                    e_boxes = tr.get("boxes") or ()
+                    e_masks = tr.get("masks") or ()
+                    for ti, fn in enumerate(frame_indices):
+                        pos_i = e_fmap.get(fn)
+                        if pos_i is None or not _is_void_eligible_tier_obs(tr, pos_i):
+                            continue
+                        b_xywh = e_boxes[pos_i] if pos_i < len(e_boxes) else None
+                        m_rle = e_masks[pos_i] if pos_i < len(e_masks) else None
+                        used_mask = False
+                        if m_rle:
+                            m_bool = _decode_to_out(m_rle, b_xywh)
+                            if m_bool.any():
+                                excl_arr[ti] |= m_bool
+                                used_mask = True
+                        if not used_mask:
+                            xyxy = _box_xywh_to_out_xyxy(b_xywh, full_w, full_h, out_w, out_h)
+                            if xyxy is not None:
+                                excl_arr[ti, xyxy[1] : xyxy[3], xyxy[0] : xyxy[2]] = True
+                for ti in range(t_len):
+                    if excl_arr[ti].any():
+                        excl_arr[ti] &= final_masks[ti] == 0
+            out_excluded_lineage_masks.append(excl_arr)
+
     final_oids = list(range(1, len(surviving) + 1))
     final_first_map = {new_oid: first_vis[old_oid] for new_oid, old_oid in enumerate(surviving, start=1)}
     return rgb_list, final_masks, final_oids, final_first_map

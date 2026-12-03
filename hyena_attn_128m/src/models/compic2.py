@@ -112,8 +112,10 @@ class PS4xCompIC2MaskDecoder(PS4xS8CorrMaskDecoder):
     """
 
     supports_comp_ic2: bool = True
+    supports_reentry_wakeup: bool = True
     COMP_IC2_CHANNELS: int = 15  # 4 comp_proto + 2 collision + 8 anc/disc + 1 p_vis_pre_map
     VIS_PRE_CUES: int = 10
+    REENTRY_CUES: int = 12  # 4 anchor_corr + 4 prev_vis_corr + 4 disc_loo
 
     def __init__(
         self,
@@ -127,6 +129,8 @@ class PS4xCompIC2MaskDecoder(PS4xS8CorrMaskDecoder):
         s8_corr_hidden: int = 32,
         comp_hidden: int = 48,
         vis_hidden: int = 32,
+        use_reentry_wakeup: bool = False,
+        reentry_hidden: int = 24,
     ) -> None:
         super().__init__(
             mem_dim=mem_dim,
@@ -140,6 +144,8 @@ class PS4xCompIC2MaskDecoder(PS4xS8CorrMaskDecoder):
         )
         self.comp_hidden = int(comp_hidden)
         self.vis_hidden = int(vis_hidden)
+        self.reentry_hidden = int(reentry_hidden)
+        self.use_reentry_wakeup = False
 
         # 1. Pre-Pass-2 Anchor-Verified Presence MLP (10 -> 32 -> 1; bias +2.0 matches ~88% visible frame prior)
         vis_fc1 = nn.Linear(self.VIS_PRE_CUES, self.vis_hidden, bias=True)
@@ -177,6 +183,45 @@ class PS4xCompIC2MaskDecoder(PS4xS8CorrMaskDecoder):
         self.comp_occ_gamma._no_weight_decay = True    # type: ignore[attr-defined]
         self.comp_occ_gamma._no_muon = True            # type: ignore[attr-defined]
 
+        # 4. Opt-in Wave-28 P1: Decoupled Spatial Re-Entry Wakeup + Asymmetric Suppression Relief (+364 params, +0B carry)
+        self.reentry_conv: Optional[nn.Sequential] = None
+        self.reentry_boost_gamma: Optional[nn.Parameter] = None
+        self.reentry_relief_gamma: Optional[nn.Parameter] = None
+        if bool(use_reentry_wakeup):
+            self.set_reentry_wakeup(True)
+
+    def set_reentry_wakeup(self, enabled: bool = True) -> None:
+        """Enable/disable Wave-28 P1 decoupled re-entry wakeup (`+364` zero-init params when enabled, `+0B` carry)."""
+        flag = bool(enabled)
+        if not flag:
+            self.use_reentry_wakeup = False
+            return
+        if self.reentry_conv is None:
+            dev = self.comp_occ_gamma.device
+            dt = self.comp_occ_gamma.dtype
+            c1 = nn.Conv2d(self.REENTRY_CUES, self.reentry_hidden, kernel_size=1, bias=True).to(device=dev, dtype=dt)
+            c2 = nn.Conv2d(self.reentry_hidden, 2, kernel_size=1, bias=True).to(device=dev, dtype=dt)
+            # Conservative precision prior on wakeup probability channel (`sigmoid(-1.5) ~= 0.18`) to protect absFP
+            nn.init.constant_(c2.bias[0], -1.5)
+            nn.init.constant_(c2.bias[1], 0.0)
+            c1.weight._no_muon = True  # type: ignore[attr-defined]
+            c2.weight._no_muon = True  # type: ignore[attr-defined]
+            self.reentry_conv = nn.Sequential(c1, nn.GELU(), c2)
+            self.reentry_boost_gamma = nn.Parameter(torch.zeros((), device=dev, dtype=dt))
+            self.reentry_boost_gamma._no_weight_decay = True  # type: ignore[attr-defined]
+            self.reentry_boost_gamma._no_muon = True          # type: ignore[attr-defined]
+            self.reentry_relief_gamma = nn.Parameter(torch.zeros((), device=dev, dtype=dt))
+            self.reentry_relief_gamma._no_weight_decay = True  # type: ignore[attr-defined]
+            self.reentry_relief_gamma._no_muon = True          # type: ignore[attr-defined]
+        self.use_reentry_wakeup = True
+
+    @staticmethod
+    def _monotone_nonneg_st(param: torch.Tensor, scale: float) -> torch.Tensor:
+        """Strictly non-negative monotone straight-through gate in `[0.0, scale]` (exact `0.0` at `param <= 0.0`)."""
+        raw = float(scale) * torch.tanh(param.float() / float(scale))
+        st = torch.where(raw >= 0.0, raw, 0.25 * raw)
+        return raw.clamp_min(0.0).detach() + (st - st.detach())
+
     def _compute_comp_occ_eff(self) -> torch.Tensor:
         """Strictly non-negative monotone straight-through absence suppression scale in `[0.0, 6.0]`.
 
@@ -184,9 +229,7 @@ class PS4xCompIC2MaskDecoder(PS4xS8CorrMaskDecoder):
           mathematically impossible to flip sign and amplify `absent_FP`!).
         - Backward: unit slope `1.0` at `theta == 0.0` (`0.25` leaky recovery at `theta < 0.0`).
         """
-        occ_raw = 6.0 * torch.tanh(self.comp_occ_gamma.float() / 6.0)
-        occ_st = torch.where(occ_raw >= 0.0, occ_raw, 0.25 * occ_raw)
-        return occ_raw.clamp_min(0.0).detach() + (occ_st - occ_st.detach())
+        return self._monotone_nonneg_st(self.comp_occ_gamma, 6.0)
 
     def forward(
         self,
@@ -206,6 +249,8 @@ class PS4xCompIC2MaskDecoder(PS4xS8CorrMaskDecoder):
         disc_2d: Optional[torch.Tensor] = None,
         prompt_ptr: Optional[torch.Tensor] = None,
         has_seen_prev: Optional[torch.Tensor] = None,
+        extra_2d: Optional[torch.Tensor] = None,
+        prev_vis_age: Optional[torch.Tensor] = None,
     ) -> Union[
         Tuple[torch.Tensor, Optional[torch.Tensor]],
         Tuple[torch.Tensor, Optional[torch.Tensor], torch.Tensor],
@@ -510,7 +555,88 @@ class PS4xCompIC2MaskDecoder(PS4xS8CorrMaskDecoder):
 
         # Strictly non-negative monotone absence suppression (`comp_occ_eff >= 0.0` ALWAYS!)
         comp_occ_eff = self._compute_comp_occ_eff()
-        occ_suppress_4 = -(comp_occ_eff * (1.0 - p_vis_pre.view(bk, 1, 1, 1)) * seen_prev_bk)
+
+        # Opt-in Wave-28 P1: Decoupled Spatial Re-Entry Wakeup + Asymmetric Suppression Relief
+        # Strictly `0.0` when `prev_vis_age == 0` (continuous tracking) or `~seen_prev` (prompt frame)
+        # and exact `0.00e+00` at Step 0 (`reentry_boost_gamma == reentry_relief_gamma == 0.0`).
+        reentry_boost_4: Optional[torch.Tensor] = None
+        reentry_zero_term: Optional[torch.Tensor] = None
+        if (
+            self.use_reentry_wakeup
+            and self.reentry_conv is not None
+            and self.reentry_boost_gamma is not None
+            and self.reentry_relief_gamma is not None
+        ):
+            h16_sz, w16_sz = readout.shape[-2], readout.shape[-1]
+            with torch.amp.autocast(device_type=readout.device.type, enabled=False):
+                if corr_2d is not None:
+                    anc_re_4 = (
+                        torch.cat(
+                            [anc_corr_4[:, 0:3], (1.0 - anc_corr_4[:, 3:4]).clamp(0.0, 1.0)],
+                            dim=1,
+                        )
+                        * seen_prev_bk
+                    )
+                else:
+                    anc_re_4 = torch.zeros((bk, 4, h16_sz, w16_sz), device=readout.device, dtype=torch.float32)
+
+                if extra_2d is not None:
+                    e_f = extra_2d.float()
+                    if e_f.shape[-2:] != (h16_sz, w16_sz):
+                        e_f = F.interpolate(e_f, size=(h16_sz, w16_sz), mode="bilinear", align_corners=False)
+                    # Branch C occlusion-frozen `t_prev_vis`: [p_warp_v_area (0), margin_v (4), s_fg_v (5), 1 - p_dust_v (7)]
+                    vis_re_4 = (
+                        torch.cat(
+                            [e_f[:, 0:1], e_f[:, 4:6], (1.0 - e_f[:, 7:8]).clamp(0.0, 1.0)],
+                            dim=1,
+                        )
+                        * seen_prev_bk
+                    )
+                else:
+                    vis_re_4 = torch.zeros((bk, 4, h16_sz, w16_sz), device=readout.device, dtype=torch.float32)
+
+                re_in_16 = torch.cat([anc_re_4, vis_re_4, anc_disc_4], dim=1)  # [BK, 12, H16, W16] FP32
+
+            # Compute 1x1 conv in x4.dtype (bf16 under autocast -> 0 silent FP32->BF16 downcasts!) then cast FP32
+            re_raw = self.reentry_conv(re_in_16.to(dtype=x4.dtype)).float()  # [BK, 2, H16, W16]
+            with torch.amp.autocast(device_type=readout.device.type, enabled=False):
+                re_prob_16 = torch.sigmoid(re_raw[:, 0:1]) * seen_prev_bk
+                re_mag_16 = 2.0 * torch.sigmoid(re_raw[:, 1:2]) * seen_prev_bk
+                k_peak = min(4, n16)
+                re_peak_ev = torch.topk(re_prob_16.reshape(bk, n16), k=k_peak, dim=-1).values.mean(
+                    dim=-1, keepdim=True
+                )  # [BK, 1] coherent cluster evidence
+
+                if prev_vis_age is not None:
+                    age_bk = prev_vis_age.to(device=readout.device, dtype=torch.float32).reshape(bk, 1, 1, 1).clamp_min(0.0)
+                    is_reentry_bk = (age_bk >= 0.5).float() * seen_prev_bk
+                    age_gate = (0.5 + 0.5 * (1.0 - torch.exp(-age_bk / 4.0))) * is_reentry_bk
+                else:
+                    age_gate = torch.zeros((bk, 1, 1, 1), device=readout.device, dtype=torch.float32)
+
+                reentry_relief_eff = self._monotone_nonneg_st(self.reentry_relief_gamma, 1.0)
+                reentry_boost_eff = self._monotone_nonneg_st(self.reentry_boost_gamma, 4.0)
+
+                # All three factors are in [0, 1], so `1 - product <= 1.0` identically; `.clamp_min(0.0)`
+                # (NOT `.clamp(0.0, 1.0)`) avoids zeroing PyTorch `clamp_backward` at Step-0 boundary `1.0`!
+                occ_relief = (
+                    1.0 - reentry_relief_eff * age_gate * re_peak_ev.view(bk, 1, 1, 1)
+                ).clamp_min(0.0)
+                occ_suppress_4 = -(comp_occ_eff * (1.0 - p_vis_pre.view(bk, 1, 1, 1)) * occ_relief * seen_prev_bk)
+
+                re_ev_4 = F.interpolate(
+                    re_prob_16 * re_mag_16, size=(h4, w4), mode="bilinear", align_corners=False
+                )
+                reentry_boost_4 = (
+                    reentry_boost_eff
+                    * age_gate
+                    * re_ev_4
+                    * (1.0 - p_self_bk.float()).clamp(0.0, 1.0)
+                    * seen_prev_bk
+                )
+                reentry_zero_term = re_raw.sum() + reentry_boost_eff.sum() + reentry_relief_eff.sum()
+        else:
+            occ_suppress_4 = -(comp_occ_eff * (1.0 - p_vis_pre.view(bk, 1, 1, 1)) * seen_prev_bk)
 
         logits_4 = (
             coarse_4
@@ -519,9 +645,13 @@ class PS4xCompIC2MaskDecoder(PS4xS8CorrMaskDecoder):
             + self.comp_logit_gamma.to(dtype=coarse_4.dtype) * comp_delta_4.to(dtype=coarse_4.dtype)
             + occ_suppress_4.to(dtype=coarse_4.dtype)
         )
+        if reentry_boost_4 is not None:
+            logits_4 = logits_4 + reentry_boost_4.to(dtype=coarse_4.dtype)
         if torch.is_grad_enabled():
-            # Guarantee 0 unused DDP parameters even on 1-frame / all-prompt / K=1 clips (exact +0.0 numerical effect)
+            # Guarantee 0 unused DDP parameters even on 1-frame / all-prompt / K=1 / age==0 clips (exact +0.0 numerical effect)
             zero_anchor = 0.0 * (vis_pre_logit.sum() + comp_occ_eff.sum())
+            if reentry_zero_term is not None:
+                zero_anchor = zero_anchor + 0.0 * reentry_zero_term
             logits_4 = logits_4 + zero_anchor.to(dtype=logits_4.dtype)
 
         logits_full_base = F.interpolate(logits_4, size=out_hw, mode="bilinear", align_corners=False)

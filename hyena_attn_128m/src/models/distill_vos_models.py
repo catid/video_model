@@ -199,6 +199,11 @@ WAVE25_DISTILL_ARCH_NAMES: Tuple[str, ...] = (
     "vid_vit5_s8_sprint_compic2_128m",
 )
 
+# Wave 28 P1 Decoupled Re-Entry Wakeup over `CompIC2` (+364 params, +0B carry, 0.00e+00 Step-0 warm-start!)
+WAVE28_DISTILL_ARCH_NAMES: Tuple[str, ...] = (
+    "vid_vit5_s8_sprint_compic2_reentry_128m",
+)
+
 # Full registry exposed by build_distill_vos_model
 SUPPORTED_DISTILL_ARCH_NAMES: Tuple[str, ...] = (
     DISTILL_ARCH_NAMES
@@ -218,6 +223,7 @@ SUPPORTED_DISTILL_ARCH_NAMES: Tuple[str, ...] = (
     + WAVE22_DISTILL_ARCH_NAMES
     + WAVE24_DISTILL_ARCH_NAMES
     + WAVE25_DISTILL_ARCH_NAMES
+    + WAVE28_DISTILL_ARCH_NAMES
 )
 
 # Unified multi-scale feature dims exposed by ALL models for fair Feature-KD
@@ -353,7 +359,7 @@ class CausalVideoDistillVOS(BaseDistillVOS):
                 s8_corr_hidden=32,
                 film_hidden=32,
             )
-        elif self.decoder_version == "ps4x_compic2_unc_itercorr2":
+        elif self.decoder_version in ("ps4x_compic2_unc_itercorr2", "ps4x_compic2_reentry_unc_itercorr2"):
             self.mask_decoder = PS4xCompIC2MaskDecoder(
                 mem_dim=mem_dim,
                 p8_dim=p8_dim,
@@ -365,6 +371,7 @@ class CausalVideoDistillVOS(BaseDistillVOS):
                 s8_corr_hidden=32,
                 comp_hidden=48,
                 vis_hidden=32,
+                use_reentry_wakeup=(self.decoder_version == "ps4x_compic2_reentry_unc_itercorr2"),
             )
         elif self.decoder_version == "ps4x_s8corr_unc_itercorr2":
             self.mask_decoder = PS4xS8CorrMaskDecoder(
@@ -633,6 +640,16 @@ class CausalVideoDistillVOS(BaseDistillVOS):
             )
         else:
             raise ValueError(f"Unknown propagator_version={propagator_version!r}")
+
+    def set_reentry_wakeup(self, enabled: bool = True) -> None:
+        """Enable/disable Wave-28 P1 decoupled re-entry wakeup on `PS4xCompIC2MaskDecoder`."""
+        fn = getattr(self.mask_decoder, "set_reentry_wakeup", None)
+        if callable(fn):
+            fn(bool(enabled))
+        elif bool(enabled):
+            raise NotImplementedError(
+                f"{self.arch_name} decoder ({type(self.mask_decoder).__name__}) does not support reentry_wakeup"
+            )
 
     def forward_features_only(self, frames: torch.Tensor) -> Dict[str, torch.Tensor]:
         squeeze_t = frames.ndim == 4
@@ -1206,6 +1223,11 @@ def build_distill_vos_model(
     use_chunked_3d_fft: bool = True,
     train_fifo_size: int = 0,
     rope_orthogonal: bool = False,
+    mem_retention_policy: str = "fifo",
+    mem_retention_num_key: int = 2,
+    mem_retention_min_gap: int = 4,
+    asym_kv_pinned_slots: int = 0,
+    asym_kv_pin_min_gap: int = 4,
 ) -> BaseDistillVOS:
     """Construct any of the parameter-matched (~128M ± 2%) video-native VOS models."""
     orig_arch_name = arch_name
@@ -1237,6 +1259,26 @@ def build_distill_vos_model(
         model.arch_name = orig_arch_name
     if int(train_fifo_size) > 0:
         model.set_train_fifo_size(int(train_fifo_size))
+    _norm_ret_pol = str(mem_retention_policy or "fifo").strip().lower()
+    if int(mem_retention_num_key) < 1:
+        raise ValueError(f"mem_retention_num_key must be >= 1, got {mem_retention_num_key!r}")
+    if int(mem_retention_min_gap) < 1:
+        raise ValueError(f"mem_retention_min_gap must be >= 1, got {mem_retention_min_gap!r}")
+    if int(asym_kv_pinned_slots) < 0:
+        raise ValueError(f"asym_kv_pinned_slots must be >= 0, got {asym_kv_pinned_slots!r}")
+    if int(asym_kv_pin_min_gap) < 1:
+        raise ValueError(f"asym_kv_pin_min_gap must be >= 1, got {asym_kv_pin_min_gap!r}")
+    if _norm_ret_pol != "fifo":
+        model.set_mem_retention_policy(
+            policy=_norm_ret_pol,
+            num_key=int(mem_retention_num_key),
+            min_gap=int(mem_retention_min_gap),
+        )
+    if int(asym_kv_pinned_slots) > 0:
+        model.set_asym_kv_pinned_slots(
+            num_pinned=int(asym_kv_pinned_slots),
+            min_gap=int(asym_kv_pin_min_gap),
+        )
     return model
 
 
@@ -1566,8 +1608,9 @@ def _build_distill_vos_model_impl(
             mask_encoder_version="comp_aware",
         )
 
-    if arch_name == "vid_vit5_s8_sprint_compic2_128m":
+    if arch_name in ("vid_vit5_s8_sprint_compic2_128m", "vid_vit5_s8_sprint_compic2_reentry_128m"):
         # Wave-25 Arch #45: `CompIC2` over `s8corr` (+58,614 params -> ~129.02M, +0 B carry state, 0.00e+00 Step-0!)
+        # Wave-28 P1: `compic2_reentry` adds +364 zero-init re-entry wakeup params (+0 B carry, 0.00e+00 Step-0!)
         # Forward rope_orthogonal when P1 (wave25_rope_corr_fix) is stacked; safe standalone without P1.
         _extra_bb_kw: Dict[str, Any] = (
             {"rope_orthogonal": locals()["rope_orthogonal"]} if "rope_orthogonal" in locals() else {}
@@ -1605,7 +1648,11 @@ def _build_distill_vos_model_impl(
             max_recent_frames=max_recent_frames,
             mem_num_layers=mem_num_layers,
             propagator_version="s8corr_memv3_16",
-            decoder_version="ps4x_compic2_unc_itercorr2",
+            decoder_version=(
+                "ps4x_compic2_reentry_unc_itercorr2"
+                if arch_name == "vid_vit5_s8_sprint_compic2_reentry_128m"
+                else "ps4x_compic2_unc_itercorr2"
+            ),
             mask_encoder_version="comp_aware",
         )
 

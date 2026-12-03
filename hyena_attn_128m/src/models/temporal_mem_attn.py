@@ -19,9 +19,13 @@ import torch.nn.functional as F
 
 from .base_vos import compute_other_masks, soft_aggregate_logits
 from .mem_policy import (
+    DEFAULT_EVAL_MEM_MIN_GAP,
+    DEFAULT_MEM_RETENTION_NUM_KEY,
     apply_eval_mem_policy_to_state,
+    has_env_eval_mem_policy,
     normalize_eval_mem_min_gap,
     normalize_eval_mem_policy,
+    normalize_mem_retention_num_key,
     parse_env_eval_mem_min_gap,
     parse_env_eval_mem_policy,
 )
@@ -40,6 +44,12 @@ from .sdpa_utils import (
     bool_mask_to_additive_bias,
     maybe_enable_blackwell_cudnn_sdpa,
     resolve_sdpa_dtype,
+)
+from .triton_sm120_ops import (
+    get_local_corr_in_bounds,
+    is_triton_local_corr_enabled,
+    triton_local_corr4d,
+    triton_local_mask_warp,
 )
 
 
@@ -207,6 +217,10 @@ class MemoryBankAttentionPropagator(nn.Module):
         self.train_fifo_size: int = 0
         self.eval_mem_policy: str = parse_env_eval_mem_policy()
         self.eval_mem_min_gap: int = parse_env_eval_mem_min_gap()
+        self._eval_mem_policy_explicit: bool = has_env_eval_mem_policy()
+        self.mem_retention_policy: str = "fifo"
+        self.mem_retention_num_key: int = DEFAULT_MEM_RETENTION_NUM_KEY
+        self.mem_retention_min_gap: int = DEFAULT_EVAL_MEM_MIN_GAP
 
         self.key_enc = nn.Sequential(
             nn.Conv2d(mem_dim, mem_dim, kernel_size=3, padding=1, bias=False),
@@ -236,10 +250,37 @@ class MemoryBankAttentionPropagator(nn.Module):
             ConvNeXtBlock2D(mem_dim, kernel_size=5, mlp_ratio=2.0),
         )
 
-    def set_eval_mem_policy(self, policy: str = "fifo", min_gap: int = 4) -> None:
-        """Configure opt-in eval-only FIFO eviction (`'fifo'` default = 0.00e+00 legacy, `'spread'`, `'quality'`, `'recent_fifo'`)."""
+    def set_eval_mem_policy(self, policy: str = "fifo", min_gap: int = 4, *, explicit: bool = True) -> None:
+        """Configure opt-in eval-only FIFO eviction (`'fifo'` default = 0.00e+00 legacy, `'spread'`, `'quality'`, `'recent_fifo'`, `'two_timescale'`)."""
         self.eval_mem_policy = normalize_eval_mem_policy(policy)
         self.eval_mem_min_gap = normalize_eval_mem_min_gap(min_gap)
+        self._eval_mem_policy_explicit = bool(explicit)
+
+    def set_mem_retention_policy(
+        self,
+        policy: str = "fifo",
+        num_key: int = DEFAULT_MEM_RETENTION_NUM_KEY,
+        min_gap: int = DEFAULT_EVAL_MEM_MIN_GAP,
+    ) -> None:
+        """Configure unified train+infer memory-bank retention policy (`'fifo'` legacy or Wave-28 `'two_timescale'`)."""
+        pol = normalize_eval_mem_policy(policy)
+        nk = normalize_mem_retention_num_key(num_key)
+        gap = normalize_eval_mem_min_gap(min_gap)
+        if pol == "two_timescale" and 0 < int(self.train_fifo_size) < int(self.max_recent_frames):
+            raise ValueError(
+                f"train_fifo_size={self.train_fifo_size} (< max_recent_frames={self.max_recent_frames}) "
+                f"is incompatible with mem_retention_policy='two_timescale' (would mask out leftmost pinned "
+                f"keyframe slots); set train_fifo_size=0"
+            )
+        self.mem_retention_policy = pol
+        self.mem_retention_num_key = nk
+        self.mem_retention_min_gap = gap
+
+    def _active_mem_policy(self) -> Tuple[str, int, int]:
+        """Resolve `(policy, num_key, min_gap)` honoring explicit eval override (incl. explicit `'fifo'`) over unified policy."""
+        if (not self.training) and (self._eval_mem_policy_explicit or self.eval_mem_policy != "fifo"):
+            return self.eval_mem_policy, self.mem_retention_num_key, self.eval_mem_min_gap
+        return self.mem_retention_policy, self.mem_retention_num_key, self.mem_retention_min_gap
 
     def _maybe_apply_eval_mem_policy(
         self,
@@ -250,11 +291,13 @@ class MemoryBankAttentionPropagator(nn.Module):
         probs: Optional[torch.Tensor] = None,
         q_cur: Optional[torch.Tensor] = None,
     ) -> Any:
-        if self.training or self.eval_mem_policy == "fifo":
+        active_pol, active_num_key, active_min_gap = self._active_mem_policy()
+        if active_pol == "fifo":
             return next_state
         return apply_eval_mem_policy_to_state(
-            policy=self.eval_mem_policy,
-            min_gap=self.eval_mem_min_gap,
+            policy=active_pol,
+            min_gap=active_min_gap,
+            num_key=active_num_key,
             prev_state=prev_state,
             next_state=next_state,
             hp_mask=hp_mask,
@@ -275,7 +318,8 @@ class MemoryBankAttentionPropagator(nn.Module):
         n = h16 * w16
         d = self.mem_dim
         m = self.max_recent_frames
-        use_eval_pol = (not self.training) and (self.eval_mem_policy != "fifo")
+        active_pol, _, _ = self._active_mem_policy()
+        use_eval_pol = active_pol != "fifo"
         fifo_step = (
             torch.full((batch_size, num_objects, m), -1, device=device, dtype=torch.int32)
             if use_eval_pol
@@ -291,8 +335,8 @@ class MemoryBankAttentionPropagator(nn.Module):
             if (
                 use_eval_pol
                 and (
-                    self.eval_mem_policy == "quality"
-                    or (self.eval_mem_policy == "spread" and getattr(self, "supports_quality_aux", False))
+                    active_pol in ("quality", "two_timescale")
+                    or (active_pol == "spread" and getattr(self, "supports_quality_aux", False))
                 )
                 and not getattr(self, "supports_quality_ranked_fifo", False)
             )
@@ -315,6 +359,11 @@ class MemoryBankAttentionPropagator(nn.Module):
     def _effective_fifo_valid(self, fifo_valid: torch.Tensor) -> torch.Tensor:
         """Optionally mask oldest FIFO slots strictly during `self.training` (`0` = disabled/legacy)."""
         if self.training and 0 < self.train_fifo_size < self.max_recent_frames:
+            if self.mem_retention_policy == "two_timescale":
+                raise ValueError(
+                    f"train_fifo_size={self.train_fifo_size} (< max_recent_frames={self.max_recent_frames}) "
+                    f"is incompatible with mem_retention_policy='two_timescale'; set train_fifo_size=0"
+                )
             n_drop = self.max_recent_frames - self.train_fifo_size
             return torch.cat([torch.zeros_like(fifo_valid[:, :, :n_drop]), fifo_valid[:, :, n_drop:]], dim=2)
         return fifo_valid
@@ -339,6 +388,11 @@ class MemoryBankAttentionPropagator(nn.Module):
         m_rec = self.max_recent_frames
         m_keep = m_rec if max_active_fifo_hint is None else max(0, min(int(max_active_fifo_hint), m_rec))
         if self.training and 0 < self.train_fifo_size < m_rec:
+            if self.mem_retention_policy == "two_timescale":
+                raise ValueError(
+                    f"train_fifo_size={self.train_fifo_size} (< max_recent_frames={m_rec}) "
+                    f"is incompatible with mem_retention_policy='two_timescale'; set train_fifo_size=0"
+                )
             m_keep = min(m_keep, int(self.train_fifo_size))
 
         if m_keep == 0:
@@ -623,7 +677,7 @@ class MemoryBankAttentionPropagator(nn.Module):
             sensory=next_sensory.to(dtype=st_dtype),
             step_idx=state.step_idx + 1,
         )
-        if (not self.training) and self.eval_mem_policy != "fifo":
+        if self._active_mem_policy()[0] != "fifo":
             _wrote = non_prompt_seen if (do_fifo_write and has_non_prompt) else None
             _probs = probs if (do_fifo_write and has_non_prompt) else None
             next_state = self._maybe_apply_eval_mem_policy(state, next_state, hp_mask, _wrote, _probs)
@@ -1962,7 +2016,7 @@ class MemoryBankAttentionPropagatorCorr16(MemoryBankAttentionPropagator):
                 has_prev=new_seen,
             ),
         )
-        if (not self.training) and self.eval_mem_policy != "fifo":
+        if self._active_mem_policy()[0] != "fifo":
             next_state = self._maybe_apply_eval_mem_policy(
                 state, next_state, hp_mask, non_prompt_seen if (do_fifo_write and has_non_prompt) else None, probs
             )
@@ -2150,16 +2204,20 @@ class MFBankCorr16(AnchorCorrS16):
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         _, _, hc, wc = phi_cur_2d.shape
         r = self.LOCAL_RADIUS
+        if is_triton_local_corr_enabled() and phi_cur_2d.is_cuda:
+            sims = triton_local_corr4d(phi_cur_2d, prev_phi_2d, radius=r, dilation=1)
+            valids = get_local_corr_in_bounds(hc, wc, radius=r, dilation=1, device=phi_cur_2d.device)
+            return sims, valids
         k_sz = self.LOCAL_K
         prev_pad = F.pad(prev_phi_2d, (r, r, r, r))
         ones_pad = F.pad(torch.ones((1, 1, hc, wc), device=phi_cur_2d.device, dtype=torch.float32), (r, r, r, r))
-        sims: List[torch.Tensor] = []
-        valids: List[torch.Tensor] = []
+        sims_l: List[torch.Tensor] = []
+        valids_l: List[torch.Tensor] = []
         for dy in range(k_sz):
             for dx in range(k_sz):
-                sims.append((phi_cur_2d * prev_pad[:, :, dy : dy + hc, dx : dx + wc]).sum(dim=1))
-                valids.append(ones_pad[:, 0, dy : dy + hc, dx : dx + wc] > 0.5)
-        return torch.stack(sims, dim=1).contiguous(), torch.stack(valids, dim=1).contiguous()
+                sims_l.append((phi_cur_2d * prev_pad[:, :, dy : dy + hc, dx : dx + wc]).sum(dim=1))
+                valids_l.append(ones_pad[:, 0, dy : dy + hc, dx : dx + wc] > 0.5)
+        return torch.stack(sims_l, dim=1).contiguous(), torch.stack(valids_l, dim=1).contiguous()
 
     def compute_mf_extra_maps(
         self,
@@ -2563,7 +2621,7 @@ class MemoryBankAttentionPropagatorMFCorr16(MemoryBankAttentionPropagatorCorr16)
                 prev_vis_age=next_prev_vis_age,
             ),
         )
-        if (not self.training) and self.eval_mem_policy != "fifo":
+        if self._active_mem_policy()[0] != "fifo":
             next_state = self._maybe_apply_eval_mem_policy(
                 state, next_state, hp_mask, non_prompt_seen if (do_fifo_write and has_non_prompt) else None, probs
             )
@@ -3354,7 +3412,7 @@ class MemoryBankAttentionPropagatorDiscMFCorr16(MemoryBankAttentionPropagatorMFC
                 prev_prob_s8=next_prev_prob_s8,
             ),
         )
-        if (not self.training) and self.eval_mem_policy != "fifo":
+        if self._active_mem_policy()[0] != "fifo":
             next_state = self._maybe_apply_eval_mem_policy(
                 state, next_state, hp_mask, non_prompt_seen if (do_fifo_write and has_non_prompt) else None, probs
             )
@@ -4344,7 +4402,7 @@ class MemoryBankAttentionPropagatorObjPtr(MemoryBankAttentionPropagatorDiscMFCor
             ),
             ptr_state=next_ptr_state,
         )
-        if (not self.training) and self.eval_mem_policy != "fifo":
+        if self._active_mem_policy()[0] != "fifo":
             next_state = self._maybe_apply_eval_mem_policy(
                 state, next_state, hp_mask, non_prompt_seen if (do_fifo_write and has_non_prompt) else None, probs
             )
@@ -4971,7 +5029,7 @@ class MemoryBankAttentionPropagatorMemQuality(MemoryBankAttentionPropagatorObjPt
             ),
             ptr_state=next_ptr_state,
         )
-        if (not self.training) and self.eval_mem_policy != "fifo":
+        if self._active_mem_policy()[0] != "fifo":
             q_eval = (pred_iou.float() * torch.sigmoid(pred_occ.float())).clamp(0.0, 1.0)
             next_state = self._maybe_apply_eval_mem_policy(
                 state,
@@ -5695,7 +5753,7 @@ class MemoryBankAttentionPropagatorMultiMask(MemoryBankAttentionPropagatorMemQua
             ),
             ptr_state=next_ptr_state,
         )
-        if (not self.training) and self.eval_mem_policy != "fifo":
+        if self._active_mem_policy()[0] != "fifo":
             q_eval = (pred_iou.float() * torch.sigmoid(pred_occ.float())).clamp(0.0, 1.0)
             next_state = self._maybe_apply_eval_mem_policy(
                 state,
@@ -6394,7 +6452,7 @@ class MemoryBankAttentionPropagatorMemV3(MemoryBankAttentionPropagatorMemQuality
             ptr_state=next_ptr_state,
             fifo_qual=next_fifo_qual.to(dtype=st_dtype),
         )
-        if (not self.training) and self.eval_mem_policy != "fifo":
+        if self._active_mem_policy()[0] != "fifo":
             next_state = self._maybe_apply_eval_mem_policy(
                 state,
                 next_state,
@@ -6576,24 +6634,33 @@ class LocalCorrS8(nn.Module):
         p25 = ws * ws
         hw = h8 * w8
 
-        phi_prev_cols = F.unfold(
-            phi_prev_st, kernel_size=ws, dilation=int(dilation), padding=pad
-        ).reshape(b, c_s8, p25, hw)
-        sim_25 = (
-            (phi_cur_st.reshape(b, c_s8, 1, hw) * phi_prev_cols)
-            .sum(dim=1, dtype=torch.float32)
-            .reshape(b, p25, h8, w8)
-            .clamp(-1.5, 1.5)
-        )
-        in_bounds = (
-            F.unfold(
-                torch.ones((1, 1, h8, w8), device=phi_cur_st.device, dtype=torch.float32),
-                kernel_size=ws,
-                dilation=int(dilation),
-                padding=pad,
-            ).reshape(1, p25, h8, w8)
-            > 0.5
-        )
+        use_triton_lc = is_triton_local_corr_enabled() and phi_cur_st.is_cuda
+        if use_triton_lc:
+            sim_25 = triton_local_corr4d(
+                phi_cur_st, phi_prev_st, radius=self.radius, dilation=int(dilation)
+            ).clamp(-1.5, 1.5)
+            in_bounds = get_local_corr_in_bounds(
+                h8, w8, radius=self.radius, dilation=int(dilation), device=phi_cur_st.device
+            )
+        else:
+            phi_prev_cols = F.unfold(
+                phi_prev_st, kernel_size=ws, dilation=int(dilation), padding=pad
+            ).reshape(b, c_s8, p25, hw)
+            sim_25 = (
+                (phi_cur_st.reshape(b, c_s8, 1, hw) * phi_prev_cols)
+                .sum(dim=1, dtype=torch.float32)
+                .reshape(b, p25, h8, w8)
+                .clamp(-1.5, 1.5)
+            )
+            in_bounds = (
+                F.unfold(
+                    torch.ones((1, 1, h8, w8), device=phi_cur_st.device, dtype=torch.float32),
+                    kernel_size=ws,
+                    dilation=int(dilation),
+                    padding=pad,
+                ).reshape(1, p25, h8, w8)
+                > 0.5
+            )
 
         inv_temp = log_temp.float().clamp(-2.0, 4.0).exp()
         logits_25 = torch.where(in_bounds, sim_25 * inv_temp, torch.full_like(sim_25, -1e4))
@@ -6602,17 +6669,24 @@ class LocalCorrS8(nn.Module):
         attn_25 = attn_26[:, :p25]                                           # [B, 25, H8, W8]
         local_conf = (1.0 - attn_26[:, p25 : p25 + 1]).clamp(0.0, 1.0)       # [B, 1, H8, W8]
 
-        mo_win = F.unfold(
-            mo_cat, kernel_size=ws, dilation=int(dilation), padding=pad
-        ).reshape(b, 2 * k, p25, h8, w8)
-        m_win = mo_win[:, :k]
-
         attn_sim = attn_25 * sim_25                                        # [B, 25, H8, W8]
         tot_sim_num = attn_sim.sum(dim=1, keepdim=True)                    # [B, 1, H8, W8] shared across K!
-        ro = (attn_25.unsqueeze(1) * mo_win).sum(dim=2)                    # [B, 2*K, H8, W8] fused self + other!
-        warped_local = ro[:, :k]                                           # [B, K, H8, W8]
-        warped_other = ro[:, k:]                                           # [B, K, H8, W8]
-        fg_sim_num = (attn_sim.unsqueeze(1) * m_win).sum(dim=2)            # [B, K, H8, W8]
+        if use_triton_lc:
+            ro, fg_sim_num = triton_local_mask_warp(
+                attn_25, attn_sim, mo_cat, radius=self.radius, dilation=int(dilation)
+            )
+            warped_local = ro[:, :k]                                       # [B, K, H8, W8]
+            warped_other = ro[:, k:]                                       # [B, K, H8, W8]
+        else:
+            mo_win = F.unfold(
+                mo_cat, kernel_size=ws, dilation=int(dilation), padding=pad
+            ).reshape(b, 2 * k, p25, h8, w8)
+            m_win = mo_win[:, :k]
+
+            ro = (attn_25.unsqueeze(1) * mo_win).sum(dim=2)                # [B, 2*K, H8, W8] fused self + other!
+            warped_local = ro[:, :k]                                       # [B, K, H8, W8]
+            warped_other = ro[:, k:]                                       # [B, K, H8, W8]
+            fg_sim_num = (attn_sim.unsqueeze(1) * m_win).sum(dim=2)        # [B, K, H8, W8]
         bg_sim_num = tot_sim_num - fg_sim_num                              # exact sum(a * s * (1 - m))!
 
         sum_fg = warped_local.clamp(0.0, 1.0)
@@ -6925,6 +6999,11 @@ class MemoryBankAttentionPropagatorS8Corr(MemoryBankAttentionPropagatorMemV3):
                 w8=w8,
             )
             if getattr(mask_decoder, "supports_comp_ic2", False):
+                _comp_extra_kw = (
+                    {"extra_2d": extra_2d, "prev_vis_age": c_st.prev_vis_age}
+                    if getattr(mask_decoder, "supports_reentry_wakeup", False)
+                    else {}
+                )
                 dec_out = mask_decoder(
                     readout=readout, f16=f16, p8=p8, p4=p4, out_hw=out_hw,
                     return_aux=return_aux, valid_objects=valid_objects, seen_objects=new_seen,
@@ -6932,6 +7011,7 @@ class MemoryBankAttentionPropagatorS8Corr(MemoryBankAttentionPropagatorMemV3):
                     return_pass1=return_coarse, local_corr_s8=local_corr_s8,
                     corr_2d=corr_2d, disc_2d=disc_2d, prompt_ptr=p_st.prompt_ptr,
                     has_seen_prev=has_seen_prev_valid & (~hp_mask),
+                    **_comp_extra_kw,
                 )
             elif getattr(mask_decoder, "supports_s8_corr", False):
                 dec_out = mask_decoder(
@@ -7212,7 +7292,7 @@ class MemoryBankAttentionPropagatorS8Corr(MemoryBankAttentionPropagatorMemV3):
             fifo_qual=next_fifo_qual.to(dtype=st_dtype),
             s8_state=next_s8_state,
         )
-        if (not self.training) and self.eval_mem_policy != "fifo":
+        if self._active_mem_policy()[0] != "fifo":
             next_state = self._maybe_apply_eval_mem_policy(
                 state,
                 next_state,

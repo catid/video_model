@@ -10,7 +10,13 @@ from typing import Any, Dict, Iterator, Optional, Tuple, Union
 import torch
 import torch.nn as nn
 
-from .mem_policy import DEFAULT_EVAL_MEM_MIN_GAP, normalize_eval_mem_min_gap, normalize_eval_mem_policy
+from .mem_policy import (
+    DEFAULT_EVAL_MEM_MIN_GAP,
+    DEFAULT_MEM_RETENTION_NUM_KEY,
+    normalize_eval_mem_min_gap,
+    normalize_eval_mem_policy,
+    normalize_mem_retention_num_key,
+)
 
 NEG_INF_LOGIT = -1e4
 
@@ -392,9 +398,20 @@ class BaseDistillVOS(nn.Module):
 
     def set_train_fifo_size(self, train_fifo_size: int) -> None:
         """Optionally cap visible spatial FIFO slots during `self.training` (`0` = disabled/legacy)."""
+        tfs = max(int(train_fifo_size), 0)
         prop = getattr(self, "propagator", None)
         if prop is not None and hasattr(prop, "train_fifo_size"):
-            prop.train_fifo_size = max(int(train_fifo_size), 0)
+            m_rec = int(getattr(prop, "max_recent_frames", 0) or 0)
+            if (
+                str(getattr(prop, "mem_retention_policy", "fifo")) == "two_timescale"
+                and 0 < tfs < m_rec
+            ):
+                raise ValueError(
+                    f"train_fifo_size={tfs} (< max_recent_frames={m_rec}) is incompatible with "
+                    f"mem_retention_policy='two_timescale' (would mask out leftmost pinned keyframe slots); "
+                    f"set train_fifo_size=0"
+                )
+            prop.train_fifo_size = tfs
 
     @property
     def eval_mem_policy(self) -> str:
@@ -407,7 +424,7 @@ class BaseDistillVOS(nn.Module):
         eval_mem_policy: str = "fifo",
         min_gap: int = DEFAULT_EVAL_MEM_MIN_GAP,
     ) -> None:
-        """Set opt-in eval-only FIFO eviction policy (`'fifo'|'spread'|'quality'|'recent_fifo'`)."""
+        """Set opt-in eval-only FIFO eviction policy (`'fifo'|'spread'|'quality'|'recent_fifo'|'two_timescale'`)."""
         pol = normalize_eval_mem_policy(eval_mem_policy)
         gap = normalize_eval_mem_min_gap(min_gap)
         prop = getattr(self, "propagator", None)
@@ -418,6 +435,56 @@ class BaseDistillVOS(nn.Module):
                 f"{self.arch_name} propagator ({type(prop).__name__}) does not support eval_mem_policy={pol!r}"
             )
 
+    @property
+    def mem_retention_policy(self) -> str:
+        """Current unified train+infer memory-bank retention policy (`'fifo'` default = legacy)."""
+        prop = getattr(self, "propagator", None)
+        return str(getattr(prop, "mem_retention_policy", "fifo"))
+
+    def set_mem_retention_policy(
+        self,
+        policy: str = "fifo",
+        num_key: int = DEFAULT_MEM_RETENTION_NUM_KEY,
+        min_gap: int = DEFAULT_EVAL_MEM_MIN_GAP,
+    ) -> None:
+        """Set unified train+infer memory-bank retention policy (e.g. Wave-28 `'two_timescale'`)."""
+        pol = normalize_eval_mem_policy(policy)
+        nk = normalize_mem_retention_num_key(num_key)
+        gap = normalize_eval_mem_min_gap(min_gap)
+        prop = getattr(self, "propagator", None)
+        if prop is not None and hasattr(prop, "set_mem_retention_policy"):
+            prop.set_mem_retention_policy(pol, num_key=nk, min_gap=gap)
+        elif pol != "fifo":
+            raise NotImplementedError(
+                f"{self.arch_name} propagator ({type(prop).__name__}) does not support mem_retention_policy={pol!r}"
+            )
+
+    def set_asym_kv_pinned_slots(
+        self,
+        num_pinned: int = 0,
+        min_gap: int = DEFAULT_EVAL_MEM_MIN_GAP,
+    ) -> int:
+        """Configure Wave-28 P2 Anchor-Pinned 2-Timescale AsymKV on all `A_asym` backbone blocks."""
+        np_int = int(num_pinned)
+        mg_int = normalize_eval_mem_min_gap(min_gap)
+        if np_int < 0:
+            raise ValueError(f"asym_kv_pinned_slots must be >= 0, got {num_pinned!r}")
+        n_updated = 0
+        for mod in self.modules():
+            fn = getattr(mod, "set_asym_kv_pinned_slots", None)
+            if callable(fn) and mod is not self:
+                fn(np_int, min_gap=mg_int)
+                n_updated += 1
+        bb = getattr(self, "backbone", None)
+        if bb is not None and hasattr(bb, "asym_kv_pinned_slots"):
+            bb.asym_kv_pinned_slots = np_int
+            bb.asym_kv_pin_min_gap = mg_int
+        if np_int > 0 and n_updated == 0:
+            raise NotImplementedError(
+                f"{self.arch_name} has no CausalSTAsymKVAttentionBlock layers to configure asym_kv_pinned_slots={np_int}"
+            )
+        return n_updated
+
     @contextmanager
     def _eval_mem_policy_scope(self, eval_mem_policy: Optional[str]) -> Iterator[None]:
         if eval_mem_policy is None:
@@ -426,12 +493,16 @@ class BaseDistillVOS(nn.Module):
         prop = getattr(self, "propagator", None)
         prev_pol = str(getattr(prop, "eval_mem_policy", "fifo"))
         prev_gap = int(getattr(prop, "eval_mem_min_gap", DEFAULT_EVAL_MEM_MIN_GAP))
+        prev_explicit = bool(getattr(prop, "_eval_mem_policy_explicit", False))
         self.set_eval_mem_policy(eval_mem_policy, min_gap=prev_gap)
         try:
             yield
         finally:
             if prop is not None and hasattr(prop, "set_eval_mem_policy"):
-                prop.set_eval_mem_policy(prev_pol, min_gap=prev_gap)
+                try:
+                    prop.set_eval_mem_policy(prev_pol, min_gap=prev_gap, explicit=prev_explicit)
+                except TypeError:
+                    prop.set_eval_mem_policy(prev_pol, min_gap=prev_gap)
 
     @torch.no_grad()
     def predict_video(

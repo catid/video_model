@@ -540,6 +540,8 @@ class VideoViT5ConvStemBackbone(nn.Module):
         stage8_pattern: Optional[Sequence[str]] = None,
         stage8_num_heads: Optional[int] = None,
         rope_orthogonal: bool = False,
+        asym_kv_pinned_slots: int = 0,
+        asym_kv_pin_min_gap: int = 4,
     ) -> None:
         super().__init__()
         pattern = tuple(str(tok) for tok in block_pattern)
@@ -575,6 +577,8 @@ class VideoViT5ConvStemBackbone(nn.Module):
         self.use_resformer = bool(use_resformer)
         self.film_pattern_indices = tuple(int(i) for i in film_pattern_indices)
         self.rope_orthogonal = bool(rope_orthogonal)
+        self.asym_kv_pinned_slots = int(asym_kv_pinned_slots)
+        self.asym_kv_pin_min_gap = int(asym_kv_pin_min_gap)
 
         if stem_type == "hyena":
             # Clean 4x4 spatial patchify stem feeding native s4/s8 spatio-temporal HyenaND stages
@@ -733,6 +737,8 @@ class VideoViT5ConvStemBackbone(nn.Module):
                         drop_path=dp,
                         use_swiglu=use_swiglu,
                         rope_orthogonal=self.rope_orthogonal,
+                        asym_kv_pinned_slots=self.asym_kv_pinned_slots,
+                        asym_kv_pin_min_gap=self.asym_kv_pin_min_gap,
                     )
                 )
             elif tok == "A_st":

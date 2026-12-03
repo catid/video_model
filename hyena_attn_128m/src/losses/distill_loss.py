@@ -1223,6 +1223,7 @@ class HardVOSLoss(nn.Module):
         iou_head_beta: float = 0.1,
         occ_head_weight: float = 0.0,
         occ_head_focal_gamma: float = 2.0,
+        occ_head_pos_weight: float = 1.0,
         distractor_margin_weight: float = 0.0,
         distractor_margin: float = 0.25,
         distractor_topk: int = 32,
@@ -1272,6 +1273,10 @@ class HardVOSLoss(nn.Module):
             raise ValueError(f"occ_head_weight must be >= 0.0, got {occ_head_weight}")
         if float(occ_head_focal_gamma) < 0.0:
             raise ValueError(f"occ_head_focal_gamma must be >= 0.0, got {occ_head_focal_gamma}")
+        if (not math.isfinite(float(occ_head_pos_weight))) or float(occ_head_pos_weight) <= 0.0:
+            raise ValueError(
+                f"occ_head_pos_weight must be finite and > 0.0, got {occ_head_pos_weight}"
+            )
         if float(distractor_margin_weight) < 0.0:
             raise ValueError(
                 f"distractor_margin_weight must be >= 0.0, got {distractor_margin_weight}"
@@ -1320,6 +1325,7 @@ class HardVOSLoss(nn.Module):
         self.iou_head_beta = float(iou_head_beta)
         self.occ_head_weight = float(occ_head_weight)
         self.occ_head_focal_gamma = float(occ_head_focal_gamma)
+        self.occ_head_pos_weight = float(occ_head_pos_weight)
         self.distractor_margin_weight = float(distractor_margin_weight)
         self.distractor_margin = float(distractor_margin)
         self.distractor_topk = int(distractor_topk)
@@ -1710,6 +1716,13 @@ class HardVOSLoss(nn.Module):
                     focal_occ = ((1.0 - pt_occ) ** self.occ_head_focal_gamma) * bce_occ
                 else:
                     focal_occ = bce_occ
+                if self.occ_head_pos_weight != 1.0:
+                    pos_w = torch.where(
+                        vis_tgt > 0.5,
+                        torch.full_like(vis_tgt, self.occ_head_pos_weight),
+                        torch.ones_like(vis_tgt),
+                    )
+                    focal_occ = focal_occ * pos_w
                 loss_occ = (focal_occ * occ_valid).sum() / occ_valid.sum().clamp_min(1.0)
 
         # 4e. Hard-Distractor Cosine Margin Loss
@@ -2278,6 +2291,13 @@ class HardVOSLoss(nn.Module):
                     focal_occ = ((1.0 - pt_occ) ** self.occ_head_focal_gamma) * bce_occ
                 else:
                     focal_occ = bce_occ
+                if self.occ_head_pos_weight != 1.0:
+                    pos_w = torch.where(
+                        vis_tgt > 0.5,
+                        torch.full_like(vis_tgt, self.occ_head_pos_weight),
+                        torch.ones_like(vis_tgt),
+                    )
+                    focal_occ = focal_occ * pos_w
                 loss_occ = (focal_occ * occ_valid).sum() / occ_valid.sum().clamp_min(1.0)
 
         # 4e. Opt-in Wave-17 Hard-Distractor Cosine Margin Loss (`L_dist` on `disc_s16_feats` or `feat_16`)
@@ -3455,6 +3475,7 @@ class DistillVOSLoss(nn.Module):
         iou_head_beta: float = 0.1,
         occ_head_weight: float = 0.0,
         occ_head_focal_gamma: float = 2.0,
+        occ_head_pos_weight: float = 1.0,
         distractor_margin_weight: float = 0.0,
         distractor_margin: float = 0.25,
         distractor_topk: int = 32,
@@ -3662,6 +3683,7 @@ class DistillVOSLoss(nn.Module):
             iou_head_beta=iou_head_beta,
             occ_head_weight=occ_head_weight,
             occ_head_focal_gamma=occ_head_focal_gamma,
+            occ_head_pos_weight=occ_head_pos_weight,
             distractor_margin_weight=distractor_margin_weight,
             distractor_margin=distractor_margin,
             distractor_topk=distractor_topk,

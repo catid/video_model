@@ -28,6 +28,147 @@ import torch.nn as nn
 
 from src.security import safe_torch_load
 
+W28_VALID_MEM_RETENTION_POLICIES: Tuple[str, ...] = (
+    "fifo",
+    "spread",
+    "quality",
+    "recent_fifo",
+    "two_timescale",
+)
+W28_RETENTION_META_KEYS: Tuple[str, ...] = (
+    "mem_retention_policy",
+    "mem_retention_num_key",
+    "mem_retention_min_gap",
+    "asym_kv_pinned_slots",
+    "asym_kv_pin_min_gap",
+)
+
+
+def _normalize_w28_policy(policy: Optional[str]) -> str:
+    if policy is None:
+        return "fifo"
+    norm = str(policy).strip().lower()
+    if not norm:
+        return "fifo"
+    if norm not in W28_VALID_MEM_RETENTION_POLICIES:
+        raise ValueError(
+            f"Unsupported mem_retention_policy={policy!r}; expected one of {W28_VALID_MEM_RETENTION_POLICIES}"
+        )
+    return norm
+
+
+def default_w28_retention_config() -> Dict[str, Any]:
+    """Return canonical default Wave-28 P2 retention kwargs (exact legacy behavior)."""
+    return {
+        "mem_retention_policy": "fifo",
+        "mem_retention_num_key": 2,
+        "mem_retention_min_gap": 4,
+        "asym_kv_pinned_slots": 0,
+        "asym_kv_pin_min_gap": 4,
+    }
+
+
+def is_w28_retention_active(cfg: Mapping[str, Any]) -> bool:
+    """Return True iff any non-legacy Wave-28 P2 retention feature is enabled."""
+    pol = _normalize_w28_policy(cfg.get("mem_retention_policy"))
+    pin = int(cfg.get("asym_kv_pinned_slots", 0) or 0)
+    return (pol != "fifo") or (pin > 0)
+
+
+def _merge_w28_retention_from_mapping(dst: Dict[str, Any], src: Any) -> None:
+    if not isinstance(src, Mapping):
+        return
+    if src.get("mem_retention_policy") is not None:
+        dst["mem_retention_policy"] = _normalize_w28_policy(src["mem_retention_policy"])
+    if src.get("mem_retention_num_key") is not None:
+        nk = int(src["mem_retention_num_key"])
+        if nk < 1:
+            raise ValueError(f"mem_retention_num_key must be >= 1, got {nk}")
+        dst["mem_retention_num_key"] = nk
+    if src.get("mem_retention_min_gap") is not None:
+        mg = int(src["mem_retention_min_gap"])
+        if mg < 1:
+            raise ValueError(f"mem_retention_min_gap must be >= 1, got {mg}")
+        dst["mem_retention_min_gap"] = mg
+    if src.get("asym_kv_pinned_slots") is not None:
+        pin = int(src["asym_kv_pinned_slots"])
+        if pin < 0:
+            raise ValueError(f"asym_kv_pinned_slots must be >= 0, got {pin}")
+        dst["asym_kv_pinned_slots"] = pin
+    if src.get("asym_kv_pin_min_gap") is not None:
+        pg = int(src["asym_kv_pin_min_gap"])
+        if pg < 1:
+            raise ValueError(f"asym_kv_pin_min_gap must be >= 1, got {pg}")
+        dst["asym_kv_pin_min_gap"] = pg
+
+
+def extract_w28_retention_config(
+    ckpt_obj: Any,
+    *,
+    ckpt_path: Optional[Union[str, Path]] = None,
+) -> Dict[str, Any]:
+    """Infer Wave-28 P2 retention config from sibling `resolved_config.json`, `ckpt['config']['model']`, and top-level keys.
+
+    Pure-Python (zero `src.models` import) so toy CLI runs without `nvSubquadratic` stay clean.
+    Precedence (lowest -> highest): defaults -> sibling `resolved_config.json` -> `ckpt['config']['model']` -> top-level ckpt keys.
+    """
+    out = default_w28_retention_config()
+    if ckpt_path is not None:
+        cp = Path(ckpt_path)
+        for cand_dir in (cp.parent, cp.parent.parent):
+            cfg_p = cand_dir / "resolved_config.json"
+            if cfg_p.is_file():
+                try:
+                    raw = json.loads(cfg_p.read_text(encoding="utf-8"))
+                    if isinstance(raw, Mapping) and isinstance(raw.get("model"), Mapping):
+                        _merge_w28_retention_from_mapping(out, raw["model"])
+                        break
+                except Exception:
+                    pass
+    if isinstance(ckpt_obj, Mapping):
+        raw_cfg = ckpt_obj.get("config")
+        if isinstance(raw_cfg, Mapping) and isinstance(raw_cfg.get("model"), Mapping):
+            _merge_w28_retention_from_mapping(out, raw_cfg["model"])
+        _merge_w28_retention_from_mapping(out, ckpt_obj)
+    return out
+
+
+def model_w28_retention_metadata(
+    model: Any,
+    m_cfg: Optional[Mapping[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Return Wave-28 P2 retention metadata dict for checkpoint persistence (`{}` when legacy default)."""
+    out = default_w28_retention_config()
+    if m_cfg is not None:
+        _merge_w28_retention_from_mapping(out, m_cfg)
+    prop = getattr(model, "propagator", None)
+    if prop is not None:
+        if hasattr(prop, "mem_retention_policy"):
+            out["mem_retention_policy"] = _normalize_w28_policy(getattr(prop, "mem_retention_policy"))
+        if hasattr(prop, "mem_retention_num_key"):
+            nk = int(getattr(prop, "mem_retention_num_key"))
+            if nk < 1:
+                raise ValueError(f"mem_retention_num_key must be >= 1, got {nk}")
+            out["mem_retention_num_key"] = nk
+        if hasattr(prop, "mem_retention_min_gap"):
+            mg = int(getattr(prop, "mem_retention_min_gap"))
+            if mg < 1:
+                raise ValueError(f"mem_retention_min_gap must be >= 1, got {mg}")
+            out["mem_retention_min_gap"] = mg
+    bb = getattr(model, "backbone", None)
+    if bb is not None:
+        if hasattr(bb, "asym_kv_pinned_slots"):
+            pin = int(getattr(bb, "asym_kv_pinned_slots"))
+            if pin < 0:
+                raise ValueError(f"asym_kv_pinned_slots must be >= 0, got {pin}")
+            out["asym_kv_pinned_slots"] = pin
+        if hasattr(bb, "asym_kv_pin_min_gap"):
+            pg = int(getattr(bb, "asym_kv_pin_min_gap"))
+            if pg < 1:
+                raise ValueError(f"asym_kv_pin_min_gap must be >= 1, got {pg}")
+            out["asym_kv_pin_min_gap"] = pg
+    return out if is_w28_retention_active(out) else {}
+
 DEFAULT_ALIAS_PREFIX_PAIRS: Tuple[Tuple[str, str], ...] = (
     ("backbone.", "feature_encoder.backbone."),
     ("neck.", "feature_encoder.neck."),
@@ -96,7 +237,17 @@ def extract_checkpoint_state_dict(
             raise KeyError("Checkpoint dict contains neither 'ema_model' nor 'model' state_dict")
 
     if is_ckpt_envelope:
-        for mk in ("arch", "ref_hw", "window_t", "best_ema", "step", "best_jf", "best_davis17_jf", "config"):
+        for mk in (
+            "arch",
+            "ref_hw",
+            "window_t",
+            "best_ema",
+            "step",
+            "best_jf",
+            "best_davis17_jf",
+            "config",
+            *W28_RETENTION_META_KEYS,
+        ):
             if mk in ckpt:
                 meta[mk] = ckpt[mk]
 
@@ -351,6 +502,7 @@ def _load_and_validate_checkpoints(
     sources: List[str] = []
     metas: List[Dict[str, Any]] = []
     archs: List[Optional[str]] = []
+    ret_sigs: List[Tuple[Any, ...]] = []
 
     for raw_p in ckpt_paths:
         p = Path(raw_p)
@@ -358,6 +510,18 @@ def _load_and_validate_checkpoints(
             raise FileNotFoundError(f"Checkpoint not found: {p}")
         ckpt = safe_torch_load(p, map_location="cpu")
         sd, res_src, meta = extract_checkpoint_state_dict(ckpt, source=source)
+        ret_cfg = extract_w28_retention_config(ckpt, ckpt_path=p)
+        if is_w28_retention_active(ret_cfg):
+            meta.update(ret_cfg)
+        ret_sigs.append(
+            (
+                ret_cfg["mem_retention_policy"],
+                ret_cfg["mem_retention_num_key"] if ret_cfg["mem_retention_policy"] != "fifo" else None,
+                ret_cfg["mem_retention_min_gap"] if ret_cfg["mem_retention_policy"] != "fifo" else None,
+                ret_cfg["asym_kv_pinned_slots"],
+                ret_cfg["asym_kv_pin_min_gap"] if ret_cfg["asym_kv_pinned_slots"] > 0 else None,
+            )
+        )
         sds.append(sd)
         sources.append(res_src)
         metas.append(meta)
@@ -368,6 +532,10 @@ def _load_and_validate_checkpoints(
     if verify_arch and len(set(known_archs)) > 1:
         raise ValueError(
             f"Incompatible checkpoint architectures for model soup: {list(zip([str(p) for p in ckpt_paths], archs))}"
+        )
+    if verify_arch and len(set(ret_sigs)) > 1:
+        raise ValueError(
+            f"Incompatible Wave-28 retention configs for model soup: {list(zip([str(p) for p in ckpt_paths], ret_sigs))}"
         )
     return sds, sources, metas, resolved_arch
 
@@ -393,6 +561,9 @@ def _pack_soup_checkpoint(
         ckpt_out["window_t"] = int(base_meta["window_t"])
     if base_meta.get("config") is not None:
         ckpt_out["config"] = copy.deepcopy(base_meta["config"])
+    for rk in W28_RETENTION_META_KEYS:
+        if base_meta.get(rk) is not None:
+            ckpt_out[rk] = base_meta[rk]
     return ckpt_out
 
 
@@ -897,6 +1068,9 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             raw_wt = first_ckpt.get("window_t") if isinstance(first_ckpt, Mapping) else None
             if raw_wt is not None:
                 mkw["window_t"] = int(raw_wt)
+            ret_cfg = extract_w28_retention_config(first_ckpt, ckpt_path=ckpt_paths_for_verify[0])
+            if is_w28_retention_active(ret_cfg):
+                mkw.update(ret_cfg)
             ref_model = build_distill_vos_model(str(arch_name), **mkw)
 
     if args.from_run_dir:

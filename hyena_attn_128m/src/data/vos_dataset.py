@@ -21,7 +21,7 @@ import math
 import os
 import random
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, Iterator, List, Mapping, Optional, Sequence, Set, Tuple, Union
 
 import numpy as np
 from PIL import Image
@@ -34,10 +34,55 @@ from src.data.rle import decode_coco_rle
 from src.data.tar_vos_reader import (
     PreadFilePool,
     _is_positive_mask_obs,
+    _is_void_region_ignore_track,
+    _normalize_track_id,
     _track_frame_pos_map,
+    build_part_whole_lineage_map,
     decode_coco_rle_roi,
+    has_part_whole_hierarchy,
     load_tar_clip_rgb_and_masks,
 )
+
+
+def _extract_file_video_lineage_map(video: Mapping[str, Any]) -> Dict[str, Set[str]]:
+    """Extract transitive part-whole lineage map from optional file-based video metadata (O(1) when absent)."""
+    raw_tracks = video.get("tracks")
+    raw_map = video.get("parent_track_id_map")
+    if raw_map is None:
+        raw_map = video.get("track_parents")
+    if not raw_tracks and not raw_map:
+        return {}
+
+    synth_tracks: List[Dict[str, Any]] = []
+    seen_ids: Set[str] = set()
+    if isinstance(raw_tracks, Sequence) and not isinstance(raw_tracks, (str, bytes)):
+        track_dicts = [tr for tr in raw_tracks if isinstance(tr, Mapping)]
+        if track_dicts and has_part_whole_hierarchy(track_dicts):
+            return build_part_whole_lineage_map(track_dicts)
+
+    if isinstance(raw_map, Mapping) and raw_map:
+        referenced_parents: Set[str] = set()
+        for child_raw, parent_raw in raw_map.items():
+            cid = _normalize_track_id(child_raw)
+            if cid is None:
+                continue
+            seen_ids.add(cid)
+            if isinstance(parent_raw, (list, tuple, set, frozenset)):
+                p_list = [p for p in (_normalize_track_id(x) for x in parent_raw) if p is not None and p != cid]
+                referenced_parents.update(p_list)
+                synth_tracks.append({"id": cid, "parent_track_ids": p_list})
+            else:
+                pid = _normalize_track_id(parent_raw)
+                if pid is not None and pid != cid:
+                    referenced_parents.add(pid)
+                    synth_tracks.append({"id": cid, "parent_track_id": pid})
+                else:
+                    synth_tracks.append({"id": cid, "parent_track_id": None})
+        for pid in sorted(referenced_parents - seen_ids):
+            synth_tracks.append({"id": pid, "parent_track_id": None})
+        if synth_tracks and has_part_whole_hierarchy(synth_tracks):
+            return build_part_whole_lineage_map(synth_tracks)
+    return {}
 
 
 def _validate_prob(name: str, value: float) -> float:
@@ -526,6 +571,8 @@ class VOSTrainClipDataset(Dataset):
         long_horizon_min_frames: int = 60,
         long_horizon_max_stride: int = 20,
         long_horizon_short_prob: float = 0.25,
+        exclude_nested_part_whole: bool = True,
+        return_distractor_masks: bool = False,
         autolabel_data_root: Optional[str | Path] = None,
         dataset_roots: Optional[Mapping[str, str | Path]] = None,
         verify_roots: bool = True,
@@ -746,6 +793,8 @@ class VOSTrainClipDataset(Dataset):
         self.long_horizon_short_prob = _validate_prob(
             "long_horizon_short_prob", long_horizon_short_prob
         )
+        self.exclude_nested_part_whole = bool(exclude_nested_part_whole)
+        self.return_distractor_masks = bool(return_distractor_masks)
         self.base_seed = int(seed)
         self._pread_pool = PreadFilePool(max_open_fds=64)
 
@@ -1415,6 +1464,8 @@ class VOSTrainClipDataset(Dataset):
         roi_oid: Optional[int],
         tiny_oid: Optional[int],
         rng: random.Random,
+        extra_bool_masks: Optional[Mapping[str, np.ndarray]] = None,
+        out_extra_bool_masks: Optional[Dict[str, np.ndarray]] = None,
     ) -> Optional[Tuple[List[Image.Image], List[np.ndarray], bool, Optional[float]]]:
         """Wave-22 Pillar 1: Single-pass smooth temporal camera-trajectory affine warp.
 
@@ -1627,6 +1678,28 @@ class VOSTrainClipDataset(Dataset):
                     )
                     out_masks.append(mt_w)
 
+            if extra_bool_masks and out_extra_bool_masks is not None:
+                for ek, earr in extra_bool_masks.items():
+                    warped_e = np.zeros((t_len, self.crop_h, self.crop_w), dtype=np.bool_)
+                    if earr.any():
+                        for ti in range(t_len):
+                            if not earr[ti].any():
+                                continue
+                            warped_e[ti] = (
+                                np.asarray(
+                                    Image.fromarray(earr[ti].astype(np.uint8) * 255, mode="L").transform(
+                                        (self.crop_w, self.crop_h),
+                                        Image.Transform.AFFINE,
+                                        coeffs_list[ti],
+                                        resample=Image.NEAREST,
+                                        fillcolor=0,
+                                    ),
+                                    dtype=np.uint8,
+                                )
+                                > 0
+                            )
+                    out_extra_bool_masks[ek] = warped_e
+
             dx_step = (pan_x * self.crop_w) / denom_t
             dy_step = (pan_y * self.crop_h) / denom_t
             pan_angle = math.atan2(dy_step, dx_step) if math.hypot(dx_step, dy_step) >= 1.5 else None
@@ -1643,6 +1716,10 @@ class VOSTrainClipDataset(Dataset):
         vid_idx: Optional[int] = None,
         dataset_name: Optional[str] = None,
         out_synthetic_oids: Optional[set[int]] = None,
+        extra_bool_masks: Optional[Mapping[str, np.ndarray]] = None,
+        out_extra_bool_masks: Optional[Dict[str, np.ndarray]] = None,
+        lookalike_excluded_target_oids: Optional[Sequence[int] | Set[int]] = None,
+        file_lineage_map: Optional[Mapping[str, Set[str]]] = None,
     ) -> Tuple[torch.Tensor, np.ndarray, Optional[int]]:
         """Clip-consistent geometric + photometric augmentations with strict NEAREST mask resizing.
 
@@ -1699,6 +1776,7 @@ class VOSTrainClipDataset(Dataset):
         cam_pan_angle: Optional[float] = None
         cam_affine_rgbs: Optional[List[Image.Image]] = None
         cam_affine_masks: Optional[List[np.ndarray]] = None
+        warped_extra: Dict[str, np.ndarray] = {}
         placed_roi = False
         eff_cam_affine = self._eff_aug_prob("camera_affine_prob", self.camera_affine_prob, dataset_name)
         if eff_cam_affine > 0.0 and rng.random() < eff_cam_affine:
@@ -1712,6 +1790,8 @@ class VOSTrainClipDataset(Dataset):
                 roi_oid=roi_oid,
                 tiny_oid=tiny_oid,
                 rng=rng,
+                extra_bool_masks=extra_bool_masks,
+                out_extra_bool_masks=warped_extra if extra_bool_masks else None,
             )
             if aff_res is not None:
                 cam_affine_rgbs, cam_affine_masks, placed_roi, cam_pan_angle = aff_res
@@ -1734,12 +1814,17 @@ class VOSTrainClipDataset(Dataset):
                 resized_rgbs.append(img_r)
                 resized_masks.append(np.asarray(m_pil, dtype=np.uint8))
 
+            did_zoom_pad = False
+            pad_y = 0
+            pad_x = 0
+            inner_h, inner_w = new_h, new_w
             if do_zoom_out and (new_h < self.crop_h or new_w < self.crop_w):
                 # Guard: if zoom-out eliminated all frame-0 foreground, re-resize at min_scale safely.
                 fg0_chk = (resized_masks[0] > 0) & (resized_masks[0] < 255)
                 if not fg0_chk.any() and ((mask_list[0] > 0) & (mask_list[0] < 255)).any():
                     new_h = max(int(round(orig_h * min_scale)), self.crop_h)
                     new_w = max(int(round(orig_w * min_scale)), self.crop_w)
+                    inner_h, inner_w = new_h, new_w
                     resized_rgbs = []
                     resized_masks = []
                     for img, m in zip(rgb_list, mask_list):
@@ -1757,6 +1842,7 @@ class VOSTrainClipDataset(Dataset):
                     canv_w = max(new_w, self.crop_w)
                     pad_y = rng.randint(0, canv_h - new_h) if canv_h > new_h else 0
                     pad_x = rng.randint(0, canv_w - new_w) if canv_w > new_w else 0
+                    did_zoom_pad = True
                     mean_rgb = (124, 116, 104)
                     padded_rgbs: List[Image.Image] = []
                     padded_masks: List[np.ndarray] = []
@@ -1850,11 +1936,51 @@ class VOSTrainClipDataset(Dataset):
 
                 cropped_rgbs_np.append(np.asarray(img_c, dtype=np.uint8))
                 cropped_masks_np.append(m_c)
+            if extra_bool_masks:
+                t_extra = len(resized_masks)
+                for ek, earr in extra_bool_masks.items():
+                    out_e = np.zeros((t_extra, self.crop_h, self.crop_w), dtype=np.bool_)
+                    if earr.any():
+                        for ti in range(t_extra):
+                            src_ti = earr[ti]
+                            if not src_ti.any():
+                                continue
+                            if src_ti.shape != (inner_h, inner_w):
+                                r_ti = (
+                                    np.asarray(
+                                        Image.fromarray(src_ti.astype(np.uint8) * 255, mode="L").resize(
+                                            (inner_w, inner_h), Image.NEAREST
+                                        ),
+                                        dtype=np.uint8,
+                                    )
+                                    > 0
+                                )
+                            else:
+                                r_ti = src_ti
+                            if do_hflip:
+                                r_ti = r_ti[:, ::-1]
+                            if did_zoom_pad:
+                                p_ti = np.zeros((new_h, new_w), dtype=np.bool_)
+                                p_ti[pad_y : pad_y + inner_h, pad_x : pad_x + inner_w] = r_ti
+                                r_ti = p_ti
+                            out_e[ti] = r_ti[best_y : best_y + self.crop_h, best_x : best_x + self.crop_w]
+                    warped_extra[ek] = out_e
 
         raw_masks = np.stack(cropped_masks_np, axis=0)                          # [T, H, W]
         eff_priority_oid = roi_oid if placed_roi else None
+        has_dist_extra = "distractor" in warped_extra and bool(warped_extra["distractor"].any())
+
+        def _clear_distractor_on_rgb_change(prev_list: List[np.ndarray], cur_list: List[np.ndarray]) -> None:
+            dist_m = warped_extra.get("distractor")
+            if dist_m is None or not dist_m.any():
+                return
+            for ti_c, (p_rgb, c_rgb) in enumerate(zip(prev_list, cur_list)):
+                if p_rgb is not c_rgb and dist_m[ti_c].any():
+                    dist_m[ti_c] &= ~(p_rgb != c_rgb).any(axis=-1)
+
         eff_copy_paste = self._eff_aug_prob("copy_paste_prob", self.copy_paste_prob, dataset_name)
         if eff_copy_paste > 0.0:
+            pre_cp_rgbs = list(cropped_rgbs_np) if has_dist_extra else None
             pre_cp_present: Optional[np.ndarray] = None
             if out_synthetic_oids is not None:
                 pre_cp_present = np.bincount(raw_masks.ravel(), minlength=256) > 0
@@ -1871,7 +1997,10 @@ class VOSTrainClipDataset(Dataset):
                 for oid_cand in range(1, 255):
                     if post_cp_present[oid_cand] and not pre_cp_present[oid_cand]:
                         out_synthetic_oids.add(oid_cand)
+            if pre_cp_rgbs is not None:
+                _clear_distractor_on_rgb_change(pre_cp_rgbs, cropped_rgbs_np)
         if self.synth_occlusion_prob > 0.0:
+            pre_occ_rgbs = list(cropped_rgbs_np) if has_dist_extra else None
             cropped_rgbs_np, raw_masks, eff_priority_oid = self._apply_synthetic_midclip_occlusion(
                 cropped_rgbs_np=cropped_rgbs_np,
                 raw_masks=raw_masks,
@@ -1880,8 +2009,11 @@ class VOSTrainClipDataset(Dataset):
                 clip_color=(clip_bright, clip_contrast, clip_sat, clip_hue),
                 rng=rng,
             )
+            if pre_occ_rgbs is not None:
+                _clear_distractor_on_rgb_change(pre_occ_rgbs, cropped_rgbs_np)
         eff_occ_sweep = self._eff_aug_prob("occluder_sweep_prob", self.occluder_sweep_prob, dataset_name)
         if eff_occ_sweep > 0.0:
+            pre_swp_rgbs = list(cropped_rgbs_np) if has_dist_extra else None
             cropped_rgbs_np, raw_masks, eff_priority_oid = self._apply_moving_occluder_sweep(
                 cropped_rgbs_np=cropped_rgbs_np,
                 raw_masks=raw_masks,
@@ -1889,15 +2021,43 @@ class VOSTrainClipDataset(Dataset):
                 rng=rng,
                 eff_prob=eff_occ_sweep,
             )
+            if pre_swp_rgbs is not None:
+                _clear_distractor_on_rgb_change(pre_swp_rgbs, cropped_rgbs_np)
         eff_lookalike = self._eff_aug_prob("lookalike_paste_prob", self.lookalike_paste_prob, dataset_name)
         if eff_lookalike > 0.0:
+            excl_paste = warped_extra.get("excluded_lineage")
+            if excl_paste is not None and not excl_paste.any():
+                excl_paste = None
+            excl_oids: Optional[Set[int]] = None
+            if lookalike_excluded_target_oids:
+                excl_oids = {int(o) for o in lookalike_excluded_target_oids}
+            if (
+                file_lineage_map
+                and eff_priority_oid is not None
+                and (out_synthetic_oids is None or eff_priority_oid not in out_synthetic_oids)
+            ):
+                rel_tids = file_lineage_map.get(str(int(eff_priority_oid)))
+                if rel_tids:
+                    if excl_oids is None:
+                        excl_oids = set()
+                    for r_tid in rel_tids:
+                        if r_tid.isdigit():
+                            r_int = int(r_tid)
+                            if out_synthetic_oids is None or r_int not in out_synthetic_oids:
+                                excl_oids.add(r_int)
             cropped_rgbs_np, eff_priority_oid = self._apply_lookalike_distractor_paste(
                 cropped_rgbs_np=cropped_rgbs_np,
                 raw_masks=raw_masks,
                 priority_oid=eff_priority_oid,
                 rng=rng,
                 eff_prob=eff_lookalike,
+                excluded_paste_masks=excl_paste,
+                excluded_target_oids=excl_oids,
             )
+        if out_extra_bool_masks is not None and warped_extra:
+            if "distractor" in warped_extra and warped_extra["distractor"].any():
+                warped_extra["distractor"] &= raw_masks == 0
+            out_extra_bool_masks.update(warped_extra)
         if self._has_video_photo_aug:
             frames_tensor = self._apply_video_photometric_and_degradation(
                 cropped_rgbs_np=cropped_rgbs_np,
@@ -2472,16 +2632,21 @@ class VOSTrainClipDataset(Dataset):
         priority_oid: Optional[int],
         rng: random.Random,
         eff_prob: Optional[float] = None,
+        excluded_paste_masks: Optional[np.ndarray] = None,
+        excluded_target_oids: Optional[Sequence[int] | Set[int]] = None,
     ) -> Tuple[List[np.ndarray], Optional[int]]:
-        """Wave-20 Identical-Lookalike Distractor Copy-Paste Augmentation.
+        """Wave-20 Identical-Lookalike Distractor Copy-Paste Augmentation (with Wave-28 lineage exclusion).
 
         On `lookalike_paste_prob` fraction of clips, pastes a horizontally-flipped, laterally-shifted
         clone of an active frame-0 target object across the clip strictly onto pure background pixels
-        (`raw_masks[t] == 0`) as an explicit hard-negative MOSE lookalike distractor.
+        (`raw_masks[t] == 0` and not in `excluded_paste_masks[t]`) as an explicit hard-negative MOSE
+        lookalike distractor.
 
         Guarantees:
-        - Zero RNG calls & exact bit-for-bit legacy parity when `lookalike_paste_prob <= 0.0`.
-        - NEVER overwrites ANY real foreground object (`0 < raw_masks[t] < 255`) or void-255 pixel.
+        - Zero RNG calls & exact bit-for-bit legacy parity when `lookalike_paste_prob <= 0.0` (and when
+          `excluded_paste_masks` and `excluded_target_oids` are unset/empty).
+        - NEVER overwrites ANY real foreground object (`0 < raw_masks[t] < 255`), void-255 pixel, or
+          excluded ancestor/descendant lineage pixel (`excluded_paste_masks[t] == True`).
         - `raw_masks` (and therefore `t=0` prompts & all GT targets) are 100% unmodified.
         - Preserves/returns `eff_priority_oid` (matching `_apply_synthetic_midclip_occlusion`) so
           the cloned object is guaranteed to be tracked in `chosen[:max_objects]` on crowded MOSE clips.
@@ -2495,12 +2660,26 @@ class VOSTrainClipDataset(Dataset):
         if rng.random() >= p:
             return cropped_rgbs_np, priority_oid
 
+        excl_mask: Optional[np.ndarray] = None
+        if excluded_paste_masks is not None:
+            if tuple(excluded_paste_masks.shape) != (t_len, h, w):
+                raise ValueError(
+                    f"excluded_paste_masks must have shape {(t_len, h, w)}, got {tuple(excluded_paste_masks.shape)}"
+                )
+            excl_b = np.asarray(excluded_paste_masks, dtype=np.bool_)
+            if excl_b.any():
+                excl_mask = excl_b
+        excl_oids: Optional[Set[int]] = {int(o) for o in excluded_target_oids} if excluded_target_oids else None
+
         m0 = raw_masks[0]
+        m0_excl = excl_mask[0] if excl_mask is not None else None
         frame_area = float(max(h * w, 1))
         cand_oids: List[int] = []
         for x in np.unique(m0):
             oid = int(x)
             if not (0 < oid < 255):
+                continue
+            if excl_oids is not None and oid in excl_oids:
                 continue
             px = int(np.count_nonzero(m0 == oid))
             if px >= 16 and (float(px) / frame_area) <= 0.35:
@@ -2537,7 +2716,10 @@ class VOSTrainClipDataset(Dataset):
             sx0 = cx0 - dst_x0
             sy1 = sy0 + (cy1 - cy0)
             sx1 = sx0 + (cx1 - cx0)
-            return int(np.count_nonzero(obj0_flip[sy0:sy1, sx0:sx1] & (m0[cy0:cy1, cx0:cx1] == 0)))
+            bg_ok = m0[cy0:cy1, cx0:cx1] == 0
+            if m0_excl is not None:
+                bg_ok = bg_ok & (~m0_excl[cy0:cy1, cx0:cx1])
+            return int(np.count_nonzero(obj0_flip[sy0:sy1, sx0:sx1] & bg_ok))
 
         # Evaluate laterally-shifted candidate placements (right, left, mirror-x + small vertical jitter)
         gap_min = max(4, bw0 // 8)
@@ -2606,8 +2788,11 @@ class VOSTrainClipDataset(Dataset):
             sy1 = sy0 + (cy1 - cy0)
             sx1 = sx0 + (cx1 - cx0)
 
-            # Strictly paint ONLY onto pure background pixels (`mt == 0`); never touch FG or void-255!
+            # Strictly paint ONLY onto pure non-lineage background pixels (`mt == 0` & `~excl_mask[t]`);
+            # never touch FG, void-255, or excluded ancestor/descendant lineage regions!
             paste_valid = obj_flip_t[sy0:sy1, sx0:sx1] & (mt[cy0:cy1, cx0:cx1] == 0)
+            if excl_mask is not None:
+                paste_valid = paste_valid & (~excl_mask[t, cy0:cy1, cx0:cx1])
             if not paste_valid.any():
                 continue
             rgb_t = out_rgbs[t].copy()
@@ -2702,6 +2887,8 @@ class VOSTrainClipDataset(Dataset):
                     f0 = int(f_indices[0])
                     cand_tracks: List[Tuple[Mapping[str, Any], Dict[int, int]]] = []
                     for tr in rec.get("tracks") or ():
+                        if _is_void_region_ignore_track(tr):
+                            continue
                         fmap = _track_frame_pos_map(tr)
                         if f0 not in fmap or not _is_positive_mask_obs(tr, fmap[f0]):
                             continue
@@ -3581,9 +3768,17 @@ class VOSTrainClipDataset(Dataset):
         vroot: Path = video["_resolved_root"]
 
         frame_indices = self._sample_frame_indices(video, rng)
+        ds_name = str(video.get("dataset", "unknown"))
         tar_occ_unc: Optional[np.ndarray] = None
+        extra_bool_masks: Dict[str, np.ndarray] = {}
+        file_lineage_map: Dict[str, Set[str]] = {}
         if video.get("storage") == "ustar_tar":
             tar_occ_buf: List[np.ndarray] = []
+            tar_dist_buf: Optional[List[np.ndarray]] = [] if self.return_distractor_masks else None
+            eff_lk_pre = self._eff_aug_prob("lookalike_paste_prob", self.lookalike_paste_prob, ds_name)
+            tar_excl_buf: Optional[List[np.ndarray]] = (
+                [] if (eff_lk_pre > 0.0 and self.exclude_nested_part_whole) else None
+            )
             rgb_list, mask_list, _, _ = load_tar_clip_rgb_and_masks(
                 self._pread_pool,
                 video,
@@ -3594,9 +3789,16 @@ class VOSTrainClipDataset(Dataset):
                 allow_void_ignore=True,
                 val_mode=False,
                 out_occ_uncertain=tar_occ_buf,
+                exclude_nested_part_whole=self.exclude_nested_part_whole,
+                out_distractor_masks=tar_dist_buf,
+                out_excluded_lineage_masks=tar_excl_buf,
             )
             if tar_occ_buf:
                 tar_occ_unc = tar_occ_buf[0]
+            if tar_dist_buf:
+                extra_bool_masks["distractor"] = tar_dist_buf[0]
+            if tar_excl_buf and tar_excl_buf[0].any():
+                extra_bool_masks["excluded_lineage"] = tar_excl_buf[0]
         else:
             rgb_list = []
             mask_list = []
@@ -3604,9 +3806,10 @@ class VOSTrainClipDataset(Dataset):
                 f_meta = video["frames"][f_idx]
                 rgb_list.append(_read_rgb(resolve_frame_file(vroot, f_meta["image_rel"])))
                 mask_list.append(_read_mask_uint8(resolve_frame_file(vroot, f_meta["mask_rel"])))
+            file_lineage_map = _extract_file_video_lineage_map(video) if self.exclude_nested_part_whole else {}
 
-        ds_name = str(video.get("dataset", "unknown"))
         synthetic_oids: set[int] = set()
+        warped_extra_masks: Optional[Dict[str, np.ndarray]] = {} if self.return_distractor_masks else None
         frames_tensor, raw_masks, priority_oid = self._apply_paired_augmentations(
             rgb_list,
             mask_list,
@@ -3614,6 +3817,9 @@ class VOSTrainClipDataset(Dataset):
             vid_idx=vid_idx,
             dataset_name=ds_name,
             out_synthetic_oids=synthetic_oids,
+            extra_bool_masks=extra_bool_masks if extra_bool_masks else None,
+            out_extra_bool_masks=warped_extra_masks,
+            file_lineage_map=file_lineage_map if (file_lineage_map and self.exclude_nested_part_whole) else None,
         )
 
         # Select up to max_objects present in the cropped clip (strictly excluding void label 255!)
@@ -3625,9 +3831,31 @@ class VOSTrainClipDataset(Dataset):
         rng.shuffle(later_only)
         if priority_oid is not None and priority_oid in present_f0:
             present_f0 = [priority_oid] + [oid for oid in present_f0 if oid != priority_oid]
-        chosen: List[int] = present_f0[: self.max_objects]
-        if len(chosen) < self.max_objects and later_only:
-            chosen.extend(later_only[: self.max_objects - len(chosen)])
+        if file_lineage_map and self.exclude_nested_part_whole:
+            chosen = []
+            chosen_tids: Set[str] = set()
+            forbidden_tids: Set[str] = set()
+            present_f0_set = set(present_f0)
+            for oid in present_f0 + later_only:
+                if len(chosen) >= self.max_objects:
+                    break
+                # Skip unusable last-frame-only tracks (`first_t >= T-1`) BEFORE committing
+                # `forbidden_tids` so they never starve valid multi-frame relatives!
+                if self.clip_len > 1 and oid not in present_f0_set and not bool((raw_masks[:-1] == oid).any()):
+                    continue
+                tid = str(oid)
+                if oid not in synthetic_oids:
+                    rel = file_lineage_map.get(tid)
+                    if tid in chosen_tids or tid in forbidden_tids or (rel and not rel.isdisjoint(chosen_tids)):
+                        continue
+                    chosen_tids.add(tid)
+                    if rel:
+                        forbidden_tids.update(rel)
+                chosen.append(oid)
+        else:
+            chosen = present_f0[: self.max_objects]
+            if len(chosen) < self.max_objects and later_only:
+                chosen.extend(later_only[: self.max_objects - len(chosen)])
 
         t_len = self.clip_len
         h, w = self.crop_h, self.crop_w
@@ -3640,6 +3868,7 @@ class VOSTrainClipDataset(Dataset):
         occ_uncertain = torch.zeros((t_len, k_max), dtype=torch.bool)
 
         claimed_prompt: Optional[np.ndarray] = None
+        placed_oids: Set[int] = set()
         slot_idx = 0
         for raw_oid in chosen:
             if slot_idx >= k_max:
@@ -3679,6 +3908,7 @@ class VOSTrainClipDataset(Dataset):
                 claimed_prompt[first_t] |= prompt_bin
             prompt_masks[first_t, slot_idx] = torch.from_numpy(prompt_bin.astype(np.float32))
             target_masks[torch.from_numpy(obj_bin)] = slot_idx + 1
+            placed_oids.add(raw_oid)
             if (
                 tar_occ_unc is not None
                 and raw_oid not in synthetic_oids
@@ -3697,7 +3927,7 @@ class VOSTrainClipDataset(Dataset):
             valid_objects[0] = True
             has_prompt[0, 0] = True
 
-        return {
+        sample: Dict[str, Any] = {
             "frames": frames_tensor,
             "masks": target_masks,
             "prompt_masks": prompt_masks,
@@ -3707,6 +3937,26 @@ class VOSTrainClipDataset(Dataset):
             "uid": str(video.get("uid", f"vid_{vid_idx}")),
             "dataset": str(video.get("dataset", "unknown")),
         }
+        if self.return_distractor_masks:
+            dist_np = (
+                warped_extra_masks["distractor"].copy()
+                if (warped_extra_masks is not None and "distractor" in warped_extra_masks)
+                else np.zeros((t_len, h, w), dtype=np.bool_)
+            )
+            placed_forbidden_tids: Set[str] = set()
+            if file_lineage_map and self.exclude_nested_part_whole:
+                for p_oid in placed_oids:
+                    if p_oid not in synthetic_oids:
+                        placed_forbidden_tids.update(file_lineage_map.get(str(p_oid), ()))
+            for u_oid in present_all:
+                if u_oid in placed_oids:
+                    continue
+                if u_oid not in synthetic_oids and str(u_oid) in placed_forbidden_tids:
+                    continue
+                dist_np |= raw_masks == u_oid
+            dist_np &= target_masks.numpy() == 0
+            sample["distractor_masks"] = torch.from_numpy(dist_np)
+        return sample
 
 
 class VOSValVideoDataset(Dataset):

@@ -49,6 +49,8 @@ from src.optim.eval_utils import (
 )
 from src.optim.model_soup import (
     extract_checkpoint_state_dict,
+    extract_w28_retention_config,
+    is_w28_retention_active,
     reconcile_aliased_state_dict,
     verify_alias_parity,
 )
@@ -168,7 +170,13 @@ def _build_member_model(
     ref_hw: Tuple[int, int],
     window_t: int,
     fft_backend: str = "subq_ops_auto",
+    retention_cfg: Optional[Mapping[str, Any]] = None,
 ) -> nn.Module:
+    ret_kw: Dict[str, Any] = (
+        dict(retention_cfg)
+        if (retention_cfg is not None and is_w28_retention_active(retention_cfg))
+        else {}
+    )
     if arch.startswith("toy_video_vos"):
         from src.train_distill import build_student_model
 
@@ -178,6 +186,7 @@ def _build_member_model(
                 "ref_hw": [ref_hw[0], ref_hw[1]],
                 "window_t": int(window_t),
                 "fft_backend": fft_backend,
+                **ret_kw,
             },
             crop_hw=ref_hw,
             clip_len=int(window_t),
@@ -191,6 +200,7 @@ def _build_member_model(
         ref_t=int(window_t),
         window_t=int(window_t),
         fft_backend=fft_backend,
+        **ret_kw,
     )
 
 
@@ -229,12 +239,14 @@ def load_ensemble_member(
         if spec.window_t is not None
         else int(ckpt_obj.get("window_t", 8)) if isinstance(ckpt_obj, Mapping) else 8
     )
+    retention_cfg = extract_w28_retention_config(ckpt_obj, ckpt_path=ckpt_path)
 
     model = _build_member_model(
         arch=arch,
         ref_hw=ref_hw,
         window_t=window_t,
         fft_backend=fft_backend,
+        retention_cfg=retention_cfg,
     )
     sd, source, _meta = extract_checkpoint_state_dict(
         ckpt_obj, source=("auto" if spec.prefer_ema else "model")
@@ -260,6 +272,8 @@ def load_ensemble_member(
         "aliases_reconciled": int(num_aliases),
         "max_alias_diff": float(max_alias_diff),
     }
+    if is_w28_retention_active(retention_cfg):
+        info.update(retention_cfg)
     return model, info
 
 

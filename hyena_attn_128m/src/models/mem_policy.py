@@ -31,9 +31,18 @@ from typing import Any, Optional, Tuple
 
 import torch
 
-VALID_EVAL_MEM_POLICIES: Tuple[str, ...] = ("fifo", "spread", "quality", "recent_fifo")
+VALID_EVAL_MEM_POLICIES: Tuple[str, ...] = ("fifo", "spread", "quality", "recent_fifo", "two_timescale")
 DEFAULT_EVAL_MEM_POLICY: str = "fifo"
 DEFAULT_EVAL_MEM_MIN_GAP: int = 4
+DEFAULT_MEM_RETENTION_NUM_KEY: int = 2
+
+
+def normalize_mem_retention_num_key(num_key: int) -> int:
+    """Validate `mem_retention_num_key >= 1`."""
+    nk = int(num_key)
+    if nk < 1:
+        raise ValueError(f"mem_retention_num_key must be >= 1, got {num_key!r}")
+    return nk
 
 
 def normalize_eval_mem_policy(policy: Optional[str]) -> str:
@@ -56,6 +65,11 @@ def normalize_eval_mem_min_gap(min_gap: int) -> int:
     if gap < 1:
         raise ValueError(f"eval_mem_min_gap must be >= 1, got {min_gap!r}")
     return gap
+
+
+def has_env_eval_mem_policy() -> bool:
+    """Return True iff `DISTILL_VOS_EVAL_MEM_POLICY` is explicitly set to a non-empty value."""
+    return bool(os.environ.get("DISTILL_VOS_EVAL_MEM_POLICY", "").strip())
 
 
 def parse_env_eval_mem_policy() -> str:
@@ -92,6 +106,7 @@ def compute_eval_mem_evict_idx(
     cur_step: int,
     fifo_qual: Optional[torch.Tensor] = None,
     min_gap: int = DEFAULT_EVAL_MEM_MIN_GAP,
+    num_key: int = DEFAULT_MEM_RETENTION_NUM_KEY,
 ) -> torch.Tensor:
     """Return branchless per-`(B, K)` eviction slot index in `[0, M - 1]` (leftmost empty, then stale pre-reprompt)."""
     pol = normalize_eval_mem_policy(policy)
@@ -126,6 +141,47 @@ def compute_eval_mem_evict_idx(
         crowded = (span < gap_thr).to(dtype=torch.float64)
         span_tie = 1e-5 * (span.clamp_max(10000.0) / 10000.0)
         valid_score = q_slot - 2.0 * crowded + span_tie + recency
+    elif pol == "two_timescale":
+        # Wave-28 P2 Anchor-Pinned 2-Timescale Retention:
+        #   - Slots `[0 .. m_key-1]`: pinned top-MemQuality spaced keyframes (`>= min_gap` spacing, occlusion-proof).
+        #   - Slots `[m_key .. M-1]`: sliding recent window (`M - m_key` slots); `[m_key+1 .. M-1]` are NEVER evicted.
+        #   - Exiting sliding slot `m_key` is promoted into `[0 .. m_key-1]` (by evicting a pinned slot) iff it beats
+        #     the crowded closest pinned slot (in-place sharp upgrade) or the weakest well-spaced pinned slot (with a
+        #     bounded `0.05` long-horizon freshness allowance so sharp evolving views adapt while occluded frames never
+        #     corrupt pinned keyframes). Preserves exact chronological & right-aligned order with zero `.item()` syncs!
+        if m_rec <= 1:
+            valid_score = recency
+        else:
+            m_key = min(max(int(num_key), 1), m_rec - 1)
+            eff_gap = max(int(min_gap), 1)
+            pin_steps = fifo_step[:, :, :m_key]               # [B, K, m_key] int32
+            pin_quals = q_slot[:, :, :m_key]                  # [B, K, m_key] float64
+            cand_step = fifo_step[:, :, m_key]                # [B, K] int32
+            cand_qual = q_slot[:, :, m_key]                   # [B, K] float64
+
+            gaps = (cand_step.unsqueeze(2) - pin_steps).clamp_min(0)  # [B, K, m_key] int32
+            min_gap_found, closest_idx = gaps.min(dim=2)              # [B, K], [B, K]
+            is_crowded = min_gap_found < eff_gap
+            closest_qual = pin_quals.gather(2, closest_idx.unsqueeze(2)).squeeze(2)
+            prom_crowded = cand_qual > closest_qual + 1e-12
+
+            age_pin = gaps.to(dtype=torch.float64)
+            eff_pin_qual = pin_quals - 0.05 * (1.0 - torch.exp(-age_pin / 32.0))
+            worst_idx = (eff_pin_qual + recency[:, :, :m_key]).argmin(dim=2)
+            worst_eff_qual = eff_pin_qual.gather(2, worst_idx.unsqueeze(2)).squeeze(2)
+            prom_spaced = cand_qual > worst_eff_qual + 1e-12
+
+            cand_idx_t = torch.full((b, k), m_key, device=dev, dtype=torch.long)
+            target_pin = torch.where(is_crowded, closest_idx, worst_idx)
+            do_promote = torch.where(is_crowded, prom_crowded, prom_spaced)
+            chosen = torch.where(do_promote, target_pin, cand_idx_t)  # [B, K] in [0, m_key]
+
+            valid_score = torch.ones((b, k, m_rec), device=dev, dtype=torch.float64) + recency
+            valid_score = valid_score.scatter(
+                2,
+                chosen.unsqueeze(2),
+                torch.zeros((b, k, 1), device=dev, dtype=torch.float64),
+            )
     else:
         raise ValueError(f"Unsupported eval_mem_policy={policy!r}")
 
@@ -152,6 +208,7 @@ def apply_eval_mem_policy(
     q_cur: Optional[torch.Tensor] = None,
     prev_fifo_qual: Optional[torch.Tensor] = None,
     next_fifo_qual: Optional[torch.Tensor] = None,
+    num_key: int = DEFAULT_MEM_RETENTION_NUM_KEY,
 ) -> Tuple[Any, Optional[torch.Tensor]]:
     """Re-apply opt-in eval-only eviction policy to `next_mem_state` with exact chronological & right-aligned order.
 
@@ -180,7 +237,7 @@ def apply_eval_mem_policy(
 
     has_ext_qual = prev_fifo_qual is not None
     track_internal_qual = (not has_ext_qual) and (
-        prev_mem_state.fifo_qual is not None or policy == "quality" or q_cur is not None
+        prev_mem_state.fifo_qual is not None or policy in ("quality", "two_timescale") or q_cur is not None
     )
     if has_ext_qual:
         qual_bank_cur: Optional[torch.Tensor] = prev_fifo_qual.detach().float()
@@ -226,6 +283,7 @@ def apply_eval_mem_policy(
             cur_step=cur_step,
             fifo_qual=qual_bank_cur,
             min_gap=min_gap,
+            num_key=num_key,
         )
         r_grid = torch.arange(m_rec - 1, device=dev, dtype=torch.long).view(1, 1, m_rec - 1)
         keep_idx = r_grid + (r_grid >= evict_idx.unsqueeze(-1)).to(dtype=torch.long)
@@ -288,6 +346,7 @@ def apply_eval_mem_policy_to_state(
     wrote_mask: Optional[torch.Tensor],
     probs: Optional[torch.Tensor] = None,
     q_cur: Optional[torch.Tensor] = None,
+    num_key: int = DEFAULT_MEM_RETENTION_NUM_KEY,
 ) -> Any:
     """Apply `apply_eval_mem_policy` to either `MemAttnState` or any nested `*MemAttnState` dataclass."""
     is_direct_mem = not hasattr(prev_state, "mem_state")
@@ -308,6 +367,7 @@ def apply_eval_mem_policy_to_state(
         q_cur=q_cur,
         prev_fifo_qual=prev_ext_qual,
         next_fifo_qual=next_ext_qual,
+        num_key=num_key,
     )
     if is_direct_mem:
         return upd_mem
