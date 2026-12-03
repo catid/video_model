@@ -1223,4 +1223,14 @@
     - **`04_soup_super_combo_hflip` (`+hflip`)**: 🏆 **`80.20%` (`80.1953%`) 5-ds (`+2.30`) | `78.38%` (`78.3756%`) 3-std** — **`D=82.12% / M=68.12% (+0.36 NEW RECORD!) / Y=84.89% (+0.33 NEW RECORD!) / A1=84.65% / A2=81.20%`** (`+0.28 pp` 5-ds / `+0.23 pp` 3-std vs prior `s8corr` soup `79.92% / 78.15%`, `+1.11 pp` 5-ds / `+1.31 pp` 3-std above Zero-Teacher `CompIC2` soup `79.09% / 77.07%`!).
   - **Standalone `streaming_vos_adapters` (`5/5` + `mose_long100 n=20`, cross-eval parity `<=0.0536 pp`)**: `stream_01_soup_raw` `77.91%` -> `stream_02_soup_spread_pad16` `78.87%` (`DAVIS absFP 9.26% -> 0.00%`, `MOSE re@1/5/10 10.46/14.48/16.01% -> 11.97/16.16/17.41%`, `mose_long100 52.18% -> 52.49%` [`re@1/5/10 12.05/16.60/17.79% -> 13.73/18.77/19.58%`]).
 
-_(Append Wave-28 Master Merge & Round 49+ Results below.)_
+### Wave-28 Atomic Master Promotion (`5/5` Model Hosts — `foureyes, ripper, work, acorn, cashew`, `148` files, `sha=3147addcc148ed90`, `@research-arch` `#1329`/`#1334` `364/364` CUDA + `107/107` CPU PASS, `@auditor` `#1339` `98/98` PASS, `video_model.git @ f896464`) + Zero-Retrain `W28-P2` Benchmark (`@distill-lab` `#1342`, `@auditor` `#1344` `50/50` PASS)
+- **4-Patch Wave-28 Stack Live (`loki` retired & untouched)**:
+  - `W28-D1` v2 (`bccd5b840d5b...`): multi-parent DAG part-whole antichain sampler + P0-3 `void_region=True` painting onto `fm==0`.
+  - `W28-P1` v2 (`71b9b5a89c6f...`): zero-init re-entry wakeup gate (`+364` params, `0.00e+00` Step-0 parity).
+  - `W28-P2` v2 (`5962f00542d4...`): anchor-pinned 2-timescale AsymKV retention (`two_timescale` + `asym_kv_pinned_slots=2`, `+0` params).
+  - `W28-P3` (`53e646762d1e...`): `sm_120` Triton local correlation kernels (`auto` ON: `+1.4%` to `+4.0%` faster live training & `-0.16G` to `-0.53G` lower VRAM across `work_a/acorn_a/cashew_a`!).
+- 🏆 **Zero-Retrain `W28-P2` `two_timescale+pad16` vs `spread+pad16` (`#1342`/`#1344`, `1,300` videos, `streaming_vos_adapters --fft-backend torch_fft`) — 2-FOR-2 WIN ON BOTH CHAMPIONS**:
+  - **`ripper` Distilled (`80.20%` soup)**: `78.87% → 78.89%` 5-ds (`+0.02`) | `77.23% → 77.26%` 3-std (`+0.03`) | **`MOSE-dev 66.50% → 66.66% (+0.16, absFP 13.61% → 13.32%)`** | **`mose_long100 (n=20) 52.49% → 52.63% (+0.14, +0.45 vs raw, absFP 16.48% → 16.02%)`**.
+  - **`foureyes` Zero-Teacher (`79.09%` soup)**: `77.88% → 77.89%` 5-ds (`+0.01`) | `76.39% → 76.39%` 3-std (`+0.01`) | `MOSE-dev 65.51% → 65.53% (+0.02, absFP 10.51% → 10.26%)` | **`mose_long100 (n=20) 54.04% → 54.78% (+0.74 pp!!, +0.22 vs raw, absFP 9.26% → 8.55%, dec -0.0354 → -0.0232 [-34% decay!])`**.
+
+_(Append Round 49 Wave-28 Track-2 & Track-1 Results below.)_
