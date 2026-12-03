@@ -2520,9 +2520,43 @@ def _s17_hyena_forward_from_qkv(
 
     B, T, H, W, C = q_proj.shape
     use_triton = self._use_triton(q_proj)
+    allow_rp = getattr(self, "allow_reduced_precision", True)
+    z_dtype_ac = (
+        torch.get_autocast_dtype("cuda")
+        if (q_proj.is_cuda and torch.is_autocast_enabled("cuda"))
+        else q_proj.dtype
+    )
+    use_nvsubq_btchw = False
+    if (
+        allow_rp
+        and use_triton
+        and self.spatial_temporal_mode != "3d"
+        and self.film_mode == "none"
+        and self.short_conv_mode == "separable"
+        and self.short_conv is not None
+        and self.short_conv_t is not None
+        and self.short_conv.weight.shape[-2:] == (3, 3)
+        and self.short_conv_t.weight.shape[2] == 3
+        and hasattr(hnd, "nvsubq_fft2d_eligible")
+    ):
+        is_eval_c = (
+            (not self.training)
+            and (not torch.is_grad_enabled())
+            and getattr(self, "_eval_filter_cache_enabled", True)
+            and (not torch.compiler.is_compiling())
+        )
+        use_nvsubq_btchw = (
+            hnd.nvsubq_fft2d_eligible(
+                H, W, 2 * H - 1, 2 * W - 1, H - 1, W - 1,
+                B, T, z_dtype_ac, q_proj.device,
+                channels=C, bk=1, allow_reduced_precision=allow_rp, is_eval_cached=is_eval_c,
+            )
+            is not None
+        )
 
-    # Preserve Gluon 64x64 (512^2), upstream 256^2/384^2, and Wave-10 3D path verbatim!
-    if self.spatial_temporal_mode == "3d" or (H <= 32 and W <= 32):
+    # Preserve Gluon 64x64 (512^2), upstream 256^2/384^2, nvSubquadratic 1024^2 / T>32,
+    # strict allow_reduced_precision=False, and Wave-10 3D path verbatim!
+    if self.spatial_temporal_mode == "3d" or (H <= 32 and W <= 32) or (not allow_rp) or use_nvsubq_btchw or (T > 32):
         orig_fn = getattr(self, "_orig_s17_hyena_forward_from_qkv")
         if wo_fn is not None:
             return orig_fn(

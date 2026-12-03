@@ -8278,8 +8278,39 @@ def _gluon_hyena_forward_from_qkv(
     """
     B, T, H, W, C = q_proj.shape
     compute_dt = _gluon_resolve_cuda_compute_dtype(q_proj)
+    allow_rp = getattr(self, "allow_reduced_precision", True)
+    # Delegate to native HyenaND3D._forward_from_qkv when nvSubquadratic zero-transpose BTCHW cuFFTDx
+    # is eligible (1.21x-1.30x faster than gluon_fft64 on 32x32 shared kernels; FiLM Bk>1 still uses Gluon!).
+    use_nvsubq_btchw = False
+    if (
+        allow_rp
+        and self.spatial_temporal_mode != "3d"
+        and self.film_mode == "none"
+        and self.short_conv_mode == "separable"
+        and self.short_conv is not None
+        and self.short_conv_t is not None
+        and self.short_conv.weight.shape[-2:] == (3, 3)
+        and self.short_conv_t.weight.shape[2] == 3
+        and hasattr(_so_hnd, "nvsubq_fft2d_eligible")
+    ):
+        is_eval_c = (
+            (not self.training)
+            and (not torch.is_grad_enabled())
+            and getattr(self, "_eval_filter_cache_enabled", True)
+            and (not torch.compiler.is_compiling())
+        )
+        use_nvsubq_btchw = (
+            _so_hnd.nvsubq_fft2d_eligible(
+                H, W, 2 * H - 1, 2 * W - 1, H - 1, W - 1,
+                B, T, compute_dt, q_proj.device,
+                channels=C, bk=1, allow_reduced_precision=allow_rp, is_eval_cached=is_eval_c,
+            )
+            is not None
+        )
     use_gluon_fft64 = (
         getattr(self, "_gluon_hyena_fft64_enabled", True)
+        and allow_rp
+        and (not use_nvsubq_btchw)
         and self.spatial_temporal_mode != "3d"
         and H == 32
         and W == 32

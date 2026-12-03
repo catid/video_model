@@ -537,6 +537,10 @@ def test_gpu_deterministic_bitwise_and_compile_fullgraph():
 @NEED_CUDA
 def test_gpu_hyena_module_patched_vs_upstream(monkeypatch):
     from second_opt.vos.hyena_nd import HyenaND3D
+    from second_opt.vos.sm103_speedups import hyena_nvsubq_sm103 as nvsubq
+
+    # Isolate the Toeplitz patch path even when subquadratic_ops_torch is installed
+    monkeypatch.setattr(nvsubq, "_NVSUBQ_ENABLED", False)
 
     torch.manual_seed(2)
     ref = HyenaND3D(d_model=256, kernel_groups=32, l_cache=(4, 32, 32), spatial_temporal_mode="2d_plus_1d_bidir",

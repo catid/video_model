@@ -59,6 +59,18 @@ from second_opt.vos.fp8_linear import (
     _pad_up,
     quantize_mxfp8_swizzled,
 )
+from second_opt.vos.sm103_speedups.hyena_nvsubq_sm103 import (
+    clamp_with_inward_grad,
+    hyena_q3_post_fft_btchw,
+    hyena_q3_post_fft_mxfp8_wo_btchw,
+    hyena_q3_pre_fft_btchw,
+    nvsubq_build_eval_kf,
+    nvsubq_conv1d_t_eligible,
+    nvsubq_conv1d_t_long,
+    nvsubq_eval_fftconv2d_btchw,
+    nvsubq_fft2d_eligible,
+    nvsubq_fused_fftconv2d_btchw,
+)
 
 try:
     from second_opt.vos.nvfp4_mlp import _is_checkpoint_recomputing
@@ -6012,6 +6024,134 @@ if _HAS_TRITON:
         "hyena_fused_dw1d_gate_fwd", _hyena_fused_dw1d_gate_fwd_autocast, "AutocastCUDA"
     )
 
+    def _hyena_ac_cast_t(t: torch.Tensor, dt: torch.dtype) -> torch.Tensor:
+        return t.to(dtype=dt) if (t.is_cuda and t.is_floating_point() and t.dtype != dt) else t
+
+    def _hyena_fused_dw1d_gate_bwd_autocast(qs, ks, vs, w_t, in_norm_w, dz_bhl, dv_blh, inv_ql2, rstd, eps, causal_temporal):
+        with torch.amp.autocast("cuda", enabled=False):
+            return _hyena_fused_dw1d_gate_bwd_op(
+                qs, ks, vs, w_t, in_norm_w, dz_bhl, dv_blh, inv_ql2, rstd, eps, causal_temporal
+            )
+
+    def _hyena_fftconv3d_v3_fwd_ac(x, k, crop_t, crop_h, crop_w, chunk_size, save_cache):
+        with torch.amp.autocast("cuda", enabled=False):
+            return _hyena_fftconv3d_v3_fwd_op(x, k, crop_t, crop_h, crop_w, chunk_size, save_cache)
+
+    def _hyena_fftconv3d_v3_bwd_ac(x, k, dy, cxr, cxi, ckr, cki, crop_t, crop_h, crop_w, chunk_size):
+        with torch.amp.autocast("cuda", enabled=False):
+            return _hyena_fftconv3d_v3_bwd_op(x, k, dy, cxr, cxi, ckr, cki, crop_t, crop_h, crop_w, chunk_size)
+
+    def _hyena_fftconv2d_v3_fwd_ac(x, k, shortcut, crop_h, crop_w, save_cache):
+        with torch.amp.autocast("cuda", enabled=False):
+            return _hyena_fftconv2d_v2_fwd_op(x, k, shortcut, crop_h, crop_w, save_cache)
+
+    def _hyena_fftconv2d_v3_bwd_ac(x, k, shortcut, dy, cxr, cxi, cxnr, cxni, ckr, cki, cknr, ckni, crop_h, crop_w):
+        with torch.amp.autocast("cuda", enabled=False):
+            return _hyena_fftconv2d_v2_bwd_op(
+                x, k, shortcut, dy, cxr, cxi, cxnr, cxni, ckr, cki, cknr, ckni, crop_h, crop_w
+            )
+
+    def _hyena_conv1d_t_v1_fwd_ac(x, k_t, shortcut_t, causal):
+        with torch.amp.autocast("cuda", enabled=False):
+            return _hyena_conv1d_t_v1_fwd_op(x, k_t, shortcut_t, causal)
+
+    def _hyena_conv1d_t_v1_bwd_ac(x, k_t, shortcut_t, dy, causal):
+        with torch.amp.autocast("cuda", enabled=False):
+            return _hyena_conv1d_t_v1_bwd_op(x, k_t, shortcut_t, dy, causal)
+
+    # nvSubquadratic #155: preserve strict FP32 in SIREN pos-embed & Gaussian mask under CUDA autocast
+    def _hyena_siren_pos_fwd_ac(ct, ch, cw, w0, b0, omega_scale, gamma, beta, omega_const, has_film):
+        with torch.amp.autocast("cuda", enabled=False):
+            return _hyena_siren_pos_fwd_op(ct, ch, cw, w0, b0, omega_scale, gamma, beta, omega_const, has_film)
+
+    def _hyena_siren_pos_bwd_ac(ct, ch, cw, w0, b0, omega_scale, gamma, dout, omega_const, has_film):
+        with torch.amp.autocast("cuda", enabled=False):
+            return _hyena_siren_pos_bwd_op(ct, ch, cw, w0, b0, omega_scale, gamma, dout, omega_const, has_film)
+
+    def _hyena_gauss_mask_bhl_fwd_ac(kern_blh, wt, wh, ww):
+        with torch.amp.autocast("cuda", enabled=False):
+            return _hyena_gauss_mask_bhl_fwd_op(kern_blh, wt, wh, ww)
+
+    def _hyena_gauss_mask_bhl_bwd_ac(kern_blh, wt, wh, ww, dout_bhl):
+        with torch.amp.autocast("cuda", enabled=False):
+            return _hyena_gauss_mask_bhl_bwd_op(kern_blh, wt, wh, ww, dout_bhl)
+
+    def _hyena_dwconv3d_qkv_fwd_ac(q_blh, k_blh, v_blh, weight, causal_temporal):
+        dt = torch.get_autocast_dtype("cuda")
+        with torch.amp.autocast("cuda", enabled=False):
+            return _hyena_dwconv3d_qkv_fwd_op(
+                _hyena_ac_cast_t(q_blh, dt), _hyena_ac_cast_t(k_blh, dt), _hyena_ac_cast_t(v_blh, dt), weight, causal_temporal
+            )
+
+    def _hyena_dwconv3d_qkv_bwd_ac(q_blh, k_blh, v_blh, weight, dq_blh, dk_blh, dv_blh, causal_temporal):
+        with torch.amp.autocast("cuda", enabled=False):
+            return _hyena_dwconv3d_qkv_bwd_op(q_blh, k_blh, v_blh, weight, dq_blh, dk_blh, dv_blh, causal_temporal)
+
+    def _hyena_dwconv2d_qkv_fwd_ac(q_blh, k_blh, v_blh, weight):
+        dt = torch.get_autocast_dtype("cuda")
+        with torch.amp.autocast("cuda", enabled=False):
+            return _hyena_dwconv2d_qkv_fwd_op(
+                _hyena_ac_cast_t(q_blh, dt), _hyena_ac_cast_t(k_blh, dt), _hyena_ac_cast_t(v_blh, dt), weight
+            )
+
+    def _hyena_dwconv2d_qkv_bwd_ac(q_blh, k_blh, v_blh, weight, dq_blh, dk_blh, dv_blh):
+        with torch.amp.autocast("cuda", enabled=False):
+            return _hyena_dwconv2d_qkv_bwd_op(q_blh, k_blh, v_blh, weight, dq_blh, dk_blh, dv_blh)
+
+    def _hyena_dwconv1d_t_qkv_fwd_ac(q_blh, k_blh, v_blh, weight, causal_temporal):
+        dt = torch.get_autocast_dtype("cuda")
+        with torch.amp.autocast("cuda", enabled=False):
+            return _hyena_dwconv1d_t_qkv_fwd_op(
+                _hyena_ac_cast_t(q_blh, dt), _hyena_ac_cast_t(k_blh, dt), _hyena_ac_cast_t(v_blh, dt), weight, causal_temporal
+            )
+
+    def _hyena_dwconv1d_t_qkv_bwd_ac(q_blh, k_blh, v_blh, weight, dq_blh, dk_blh, dv_blh, causal_temporal):
+        with torch.amp.autocast("cuda", enabled=False):
+            return _hyena_dwconv1d_t_qkv_bwd_op(q_blh, k_blh, v_blh, weight, dq_blh, dk_blh, dv_blh, causal_temporal)
+
+    def _hyena_inner_gate_fwd_ac(q_blh, k_blh, w, eps):
+        dt = torch.get_autocast_dtype("cuda")
+        with torch.amp.autocast("cuda", enabled=False):
+            return _hyena_inner_gate_fwd_op(_hyena_ac_cast_t(q_blh, dt), _hyena_ac_cast_t(k_blh, dt), w, eps)
+
+    def _hyena_inner_gate_bwd_ac(q_blh, k_blh, w, dz_bhl, inv_ql2, rstd, eps):
+        with torch.amp.autocast("cuda", enabled=False):
+            return _hyena_inner_gate_bwd_op(q_blh, k_blh, w, dz_bhl, inv_ql2, rstd, eps)
+
+    def _hyena_outer_gate_fwd_ac(h, z, v_blh, shortcut, out_w, eps, use_shortcut):
+        dt = torch.get_autocast_dtype("cuda")
+        with torch.amp.autocast("cuda", enabled=False):
+            return _hyena_outer_gate_fwd_op(
+                _hyena_ac_cast_t(h, dt), _hyena_ac_cast_t(z, dt), _hyena_ac_cast_t(v_blh, dt),
+                shortcut, out_w, eps, use_shortcut,
+            )
+
+    def _hyena_outer_gate_bwd_ac(h, z, v_blh, shortcut, out_w, dy_blh, rstd, use_shortcut):
+        with torch.amp.autocast("cuda", enabled=False):
+            return _hyena_outer_gate_bwd_op(h, z, v_blh, shortcut, out_w, dy_blh, rstd, use_shortcut)
+
+    _HYENA_AUTOCAST_LIB.impl("hyena_fused_dw1d_gate_bwd", _hyena_fused_dw1d_gate_bwd_autocast, "AutocastCUDA")
+    _HYENA_AUTOCAST_LIB.impl("hyena_fftconv3d_v3_fwd", _hyena_fftconv3d_v3_fwd_ac, "AutocastCUDA")
+    _HYENA_AUTOCAST_LIB.impl("hyena_fftconv3d_v3_bwd", _hyena_fftconv3d_v3_bwd_ac, "AutocastCUDA")
+    _HYENA_AUTOCAST_LIB.impl("hyena_fftconv2d_v3_fwd", _hyena_fftconv2d_v3_fwd_ac, "AutocastCUDA")
+    _HYENA_AUTOCAST_LIB.impl("hyena_fftconv2d_v3_bwd", _hyena_fftconv2d_v3_bwd_ac, "AutocastCUDA")
+    _HYENA_AUTOCAST_LIB.impl("hyena_conv1d_t_v1_fwd", _hyena_conv1d_t_v1_fwd_ac, "AutocastCUDA")
+    _HYENA_AUTOCAST_LIB.impl("hyena_conv1d_t_v1_bwd", _hyena_conv1d_t_v1_bwd_ac, "AutocastCUDA")
+    _HYENA_AUTOCAST_LIB.impl("hyena_siren_pos_fwd", _hyena_siren_pos_fwd_ac, "AutocastCUDA")
+    _HYENA_AUTOCAST_LIB.impl("hyena_siren_pos_bwd", _hyena_siren_pos_bwd_ac, "AutocastCUDA")
+    _HYENA_AUTOCAST_LIB.impl("hyena_gauss_mask_bhl_fwd", _hyena_gauss_mask_bhl_fwd_ac, "AutocastCUDA")
+    _HYENA_AUTOCAST_LIB.impl("hyena_gauss_mask_bhl_bwd", _hyena_gauss_mask_bhl_bwd_ac, "AutocastCUDA")
+    _HYENA_AUTOCAST_LIB.impl("hyena_dwconv3d_qkv_blh_fwd", _hyena_dwconv3d_qkv_fwd_ac, "AutocastCUDA")
+    _HYENA_AUTOCAST_LIB.impl("hyena_dwconv3d_qkv_blh_bwd", _hyena_dwconv3d_qkv_bwd_ac, "AutocastCUDA")
+    _HYENA_AUTOCAST_LIB.impl("hyena_dwconv2d_qkv_blh_fwd", _hyena_dwconv2d_qkv_fwd_ac, "AutocastCUDA")
+    _HYENA_AUTOCAST_LIB.impl("hyena_dwconv2d_qkv_blh_bwd", _hyena_dwconv2d_qkv_bwd_ac, "AutocastCUDA")
+    _HYENA_AUTOCAST_LIB.impl("hyena_dwconv1d_t_qkv_blh_fwd", _hyena_dwconv1d_t_qkv_fwd_ac, "AutocastCUDA")
+    _HYENA_AUTOCAST_LIB.impl("hyena_dwconv1d_t_qkv_blh_bwd", _hyena_dwconv1d_t_qkv_bwd_ac, "AutocastCUDA")
+    _HYENA_AUTOCAST_LIB.impl("hyena_inner_gate_blh_v2_fwd", _hyena_inner_gate_fwd_ac, "AutocastCUDA")
+    _HYENA_AUTOCAST_LIB.impl("hyena_inner_gate_blh_v2_bwd", _hyena_inner_gate_bwd_ac, "AutocastCUDA")
+    _HYENA_AUTOCAST_LIB.impl("hyena_outer_gate_vblh_v2_fwd", _hyena_outer_gate_fwd_ac, "AutocastCUDA")
+    _HYENA_AUTOCAST_LIB.impl("hyena_outer_gate_vblh_v2_bwd", _hyena_outer_gate_bwd_ac, "AutocastCUDA")
+
     # =========================================================================
     # Gen 8B S12: HyenaND3D Q3 Pre-FFT (Seam 1) & Post-FFT (Seam 2) Kernels
     # All fixed-tile SMEM <= 20 KiB, 0 spills, 0 atomics, 0.0 determinism.
@@ -10727,24 +10867,25 @@ class BlockDiagonalLearnableOmegaSIREN3D(nn.Module):
         return mask
 
     def _clamped_omega_scale(self) -> torch.Tensor:
-        # Pure functional clamp (torch.compile / DDP / CUDA-graph safe; no leaf .data mutation)
-        return self.omega_0_scale.clamp(self.omega_scale_min, self.omega_scale_max)
+        # Pure functional inward-recovery clamp (torch.compile / DDP / CUDA-graph safe; zero dead boundary trap)
+        return clamp_with_inward_grad(self.omega_0_scale, self.omega_scale_min, self.omega_scale_max)
 
     def slice_coords(self, grid_thw: tuple[int, int, int]) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         T, H, W = grid_thw
         LT, LH, LW = self.l_cache
+        # nvSubquadratic #152: compute extrapolated coordinates in float64 before narrowing to float32
         if T <= LT:
             ct = self.coord_t[LT - T : LT + T - 1]
         else:
-            ct = torch.arange(-(T - 1), T, device=self.coord_t.device, dtype=torch.float32) * self.coord_step_t
+            ct = (torch.arange(-(T - 1), T, device=self.coord_t.device, dtype=torch.float64) * self.coord_step_t).to(torch.float32)
         if H <= LH:
             ch = self.coord_h[LH - H : LH + H - 1]
         else:
-            ch = torch.arange(-(H - 1), H, device=self.coord_h.device, dtype=torch.float32) * self.coord_step_h
+            ch = (torch.arange(-(H - 1), H, device=self.coord_h.device, dtype=torch.float64) * self.coord_step_h).to(torch.float32)
         if W <= LW:
             cw = self.coord_w[LW - W : LW + W - 1]
         else:
-            cw = torch.arange(-(W - 1), W, device=self.coord_w.device, dtype=torch.float32) * self.coord_step_w
+            cw = (torch.arange(-(W - 1), W, device=self.coord_w.device, dtype=torch.float64) * self.coord_step_w).to(torch.float32)
         return ct, ch, cw
 
     def forward(
@@ -10953,11 +11094,11 @@ class TemporalKernel1D(nn.Module):
         LT = self.l_cache_t
         if T <= LT:
             return self.coord_t[LT - T : LT + T - 1]
-        # Zero-shot temporal length generalization (e.g. trained T=8, tested T=16/32)
+        # Zero-shot temporal length generalization (nvSubquadratic #152: float64 step arithmetic -> float32)
         return (
-            torch.arange(-(T - 1), T, device=self.coord_t.device, dtype=torch.float32)
+            torch.arange(-(T - 1), T, device=self.coord_t.device, dtype=torch.float64)
             * self.coord_step
-        )
+        ).to(torch.float32)
 
     def forward(
         self,
@@ -10969,7 +11110,7 @@ class TemporalKernel1D(nn.Module):
     ) -> torch.Tensor:
         """Synthesize 1D temporal kernel `[Bk, C_k, KT]` (`KT=T` if causal else `2T-1`)."""
         ct = self.coords_for_T(T)  # [2T - 1] FP32
-        omega_sc = self.omega_0_scale.clamp(self.omega_scale_min, self.omega_scale_max)
+        omega_sc = clamp_with_inward_grad(self.omega_0_scale, self.omega_scale_min, self.omega_scale_max)
 
         film_pairs = None
         if conditioning is not None and self.film_mlp is not None:
@@ -10998,7 +11139,7 @@ class TemporalKernel1D(nn.Module):
                 f_idx += 1
 
         kern = self.out_linear(h)  # [Bk, 2T-1, C_k]
-        std_c = self.std_t.clamp(self.min_std, self.max_std).float()
+        std_c = clamp_with_inward_grad(self.std_t, self.min_std, self.max_std).float()
         wt = torch.exp(-0.5 * ct.square()[:, None] / std_c.square()[None, :])  # [2T-1, C_k]
         kern = (kern.float() * wt.unsqueeze(0)).movedim(-1, 1)  # [Bk, C_k, 2T-1]
         if causal:
@@ -11036,8 +11177,8 @@ class BlockAlignedGaussianMask3D(nn.Module):
         self.std_param._no_weight_decay = True  # type: ignore[attr-defined]
 
     def _clamped_std(self) -> torch.Tensor:
-        # Pure functional clamp (torch.compile / DDP / CUDA-graph safe; no leaf .data mutation)
-        return self.std_param.clamp(self.min_std, self.max_std)
+        # Pure functional inward-recovery clamp (torch.compile / DDP / CUDA-graph safe; zero dead boundary trap)
+        return clamp_with_inward_grad(self.std_param, self.min_std, self.max_std)
 
     def axis_windows(
         self, coords: tuple[torch.Tensor, torch.Tensor, torch.Tensor]
@@ -11061,9 +11202,9 @@ class BlockAlignedGaussianMask3D(nn.Module):
         wt, wh, ww = self.axis_windows(coords)
         if use_triton and _HAS_TRITON and kern_blh.is_cuda:
             return _hyena_gauss_mask_bhl_fwd_op(kern_blh, wt, wh, ww)
-        # Exact PyTorch reference (also factorized in FP32 for exact parity & low memory!)
-        mask = (wt[:, None, None, :] * wh[None, :, None, :] * ww[None, None, :, :]).to(kern_blh.dtype)
-        return (kern_blh * mask.unsqueeze(0)).movedim(-1, 1).contiguous()
+        # Exact PyTorch reference (nvSubquadratic #155: FP32 product before rounding to kern_blh.dtype!)
+        mask = wt[:, None, None, :] * wh[None, :, None, :] * ww[None, None, :, :]
+        return (kern_blh.float() * mask.unsqueeze(0)).to(kern_blh.dtype).movedim(-1, 1).contiguous()
 
 
 class HyenaND3D(nn.Module):
@@ -11109,6 +11250,7 @@ class HyenaND3D(nn.Module):
         temporal_kernel_hidden_dim: int = 32,
         temporal_kernel_num_layers: int = 2,
         out_linear_lr_scale: float = 1.0,
+        allow_reduced_precision: bool = True,
     ) -> None:
         super().__init__()
         if backend not in ("auto", "triton", "pytorch"):
@@ -11136,6 +11278,7 @@ class HyenaND3D(nn.Module):
         self.fft_chunk_size = int(fft_chunk_size)
         self.save_fft_cache = bool(save_fft_cache)
         self.out_linear_lr_scale = float(out_linear_lr_scale)
+        self.allow_reduced_precision = bool(allow_reduced_precision)
 
         # Grouped-channel long kernels (GQA analogue: kernel_groups=0 -> full depthwise C_k=d_model)
         if kernel_groups < 0:
@@ -11502,6 +11645,8 @@ class HyenaND3D(nn.Module):
     ) -> bool:
         if not (use_triton and _HAS_TRITON and cond is None and self.kernel_gen.pos_linear.weight.is_cuda):
             return False
+        if not self.allow_reduced_precision:
+            return False
         # In pure FP32 training (non-autocast), route to exact FP32 SIREN+Mask so omega_0_scale
         # backward preserves <1e-4 FP32 parity (while BF16/FP16 training and all eval use fast 0-spill A4.3).
         if z_dtype == torch.float32 and torch.is_grad_enabled():
@@ -11582,6 +11727,39 @@ class HyenaND3D(nn.Module):
                 raise ValueError(f"x_5d is required for HyenaND3D._forward_from_qkv when film_mode={self.film_mode!r}")
             cond = self._resolve_conditioning(x_5d, conditioning, prompt_mask, z_fg)
 
+        use_eval_cache = (
+            (not self.training)
+            and (not torch.is_grad_enabled())
+            and self._eval_filter_cache_enabled
+            and (cond is None)
+            and (not torch.compiler.is_compiling())
+        )
+        z_dtype_ac = (
+            torch.get_autocast_dtype("cuda")
+            if (q_proj.is_cuda and torch.is_autocast_enabled("cuda"))
+            else q_proj.dtype
+        )
+        can_btchw_seam1 = (
+            use_triton
+            and self.spatial_temporal_mode != "3d"
+            and self.short_conv_mode == "separable"
+            and self.short_conv is not None
+            and self.short_conv_t is not None
+            and self.short_conv.weight.shape[-2:] == (3, 3)
+            and self.short_conv_t.weight.shape[2] == 3
+        )
+        nvsubq_tile: int | None = None
+        if can_btchw_seam1:
+            nvsubq_tile = nvsubq_fft2d_eligible(
+                H, W, 2 * H - 1, 2 * W - 1, H - 1, W - 1,
+                B, T, z_dtype_ac, q_proj.device,
+                channels=C,
+                bk=(1 if cond is None else B),
+                allow_reduced_precision=self.allow_reduced_precision,
+                is_eval_cached=use_eval_cache,
+            )
+        z_is_btchw = nvsubq_tile is not None
+
         if use_triton:
             if self.short_conv_mode == "3d":
                 assert self.short_conv is not None
@@ -11596,16 +11774,28 @@ class HyenaND3D(nn.Module):
             elif self.short_conv_mode == "separable":
                 assert self.short_conv is not None and self.short_conv_t is not None
                 if self.short_conv.weight.shape[-2:] == (3, 3) and self.short_conv_t.weight.shape[2] == 3:
-                    z, v = hyena_q3_pre_fft(
-                        q_proj,
-                        k_proj,
-                        v_proj,
-                        self.short_conv.weight,
-                        self.short_conv_t.weight,
-                        self.in_norm_w,
-                        self.rms_norm_eps,
-                        self.causal_temporal,
-                    )
+                    if z_is_btchw:
+                        z, v = hyena_q3_pre_fft_btchw(
+                            q_proj,
+                            k_proj,
+                            v_proj,
+                            self.short_conv.weight,
+                            self.short_conv_t.weight,
+                            self.in_norm_w,
+                            self.rms_norm_eps,
+                            self.causal_temporal,
+                        )
+                    else:
+                        z, v = hyena_q3_pre_fft(
+                            q_proj,
+                            k_proj,
+                            v_proj,
+                            self.short_conv.weight,
+                            self.short_conv_t.weight,
+                            self.in_norm_w,
+                            self.rms_norm_eps,
+                            self.causal_temporal,
+                        )
                 else:
                     qs, ks, vs = _hyena_dwconv2d_qkv_fwd_op(q_proj, k_proj, v_proj, self.short_conv.weight)
                     if self.short_conv_t.weight.shape[2] == 3:
@@ -11652,20 +11842,16 @@ class HyenaND3D(nn.Module):
             q_hat = F.normalize(q.float(), p=2.0, dim=1, eps=1e-12)
             z = self._rmsnorm_cf_pytorch(q_hat * F.silu(k.float()), self.in_norm_w, self.rms_norm_eps).to(qkv_dtype)
 
-        use_eval_cache = (
-            (not self.training)
-            and (not torch.is_grad_enabled())
-            and self._eval_filter_cache_enabled
-            and (cond is None)
-            and (not torch.compiler.is_compiling())
-        )
-
         # 3 & 4. Long Convolution: Factorized 2D-HW + Exact 1D-T OR Joint 3D FFT-Conv
         if self.spatial_temporal_mode != "3d":
             assert self.temporal_kernel is not None
             k_spec: tuple[Any, ...] | None = None
             if use_eval_cache:
-                cache_key = ("2d1d", T, H, W, self.causal_temporal, use_triton, z.device.type, z.device.index, z.dtype)
+                cache_key = (
+                    "2d1d", T, H, W, self.causal_temporal, use_triton,
+                    self.allow_reduced_precision, nvsubq_tile,
+                    z.device.type, z.device.index, z.dtype,
+                )
                 cached = self._eval_filter_cache.get(cache_key)
                 if cached is not None:
                     kern_hw, kern_t, k_spec = cached
@@ -11679,7 +11865,12 @@ class HyenaND3D(nn.Module):
                         kern_t = self.temporal_kernel(
                             T, conditioning=None, causal=self.causal_temporal, out_dtype=z.dtype
                         ).contiguous()
-                        if use_triton:
+                        if z_is_btchw and nvsubq_tile is not None:
+                            kf_nvsubq = nvsubq_build_eval_kf(
+                                kern_hw, self.shortcut, H - 1, W - 1, nvsubq_tile, z.dtype
+                            )
+                            k_spec = ("nvsubq_kf", nvsubq_tile, kf_nvsubq)
+                        elif use_triton and self.allow_reduced_precision:
                             KH, KW = kern_hw.shape[-2], kern_hw.shape[-1]
                             prec = _dot_prec_for_dtype(z.dtype)
                             if _can_use_nyq64(H, W, KH, KW, H - 1, W - 1):
@@ -11725,7 +11916,12 @@ class HyenaND3D(nn.Module):
                 )
 
             # 4a. Spatial 2D-HW FFT-Conv + spatial shortcut: h_hw = (K_2D *_{HW} z) + s_hw * z
-            if use_triton:
+            if z_is_btchw and nvsubq_tile is not None:
+                if k_spec is not None and k_spec[0] == "nvsubq_kf":
+                    h_hw = nvsubq_eval_fftconv2d_btchw(z, k_spec[2])
+                else:
+                    h_hw = nvsubq_fused_fftconv2d_btchw(z, kern_hw, self.shortcut, H - 1, W - 1, nvsubq_tile)
+            elif use_triton and (self.allow_reduced_precision or z.dtype == torch.float32):
                 if k_spec is not None:
                     h_hw = self._run_fftconv2d_eval_cached(z, k_spec, H - 1, W - 1)
                 else:
@@ -11767,38 +11963,75 @@ class HyenaND3D(nn.Module):
                     + self.shortcut.float().view(1, C, 1, 1, 1) * z.float()
                 ).to(z.dtype)
             # 4b & 5. Seam 2 fused 1D-T temporal conv + outer gate + RMSNorm (+ fused MXFP8 wo when eligible!)
+            use_seam2_triton = use_triton and T <= 32 and (self.allow_reduced_precision or h_hw.dtype == torch.float32)
             if (
-                use_triton
-                and T <= 32
+                use_seam2_triton
                 and wo_fn is None
                 and self.wo is not None
                 and self._can_use_fused_post_fft_wo_mxfp8(h_hw, B * T * H * W)
             ):
-                out = hyena_q3_post_fft_mxfp8_wo(
-                    h_hw,
-                    kern_t,
-                    self.temporal_kernel.shortcut_t,
-                    v,
-                    self.out_norm_w,
-                    self.wo.weight,
-                    self.rms_norm_eps,
-                    self.causal_temporal,
-                )
+                if z_is_btchw:
+                    out = hyena_q3_post_fft_mxfp8_wo_btchw(
+                        h_hw,
+                        kern_t,
+                        self.temporal_kernel.shortcut_t,
+                        v,
+                        self.out_norm_w,
+                        self.wo.weight,
+                        self.rms_norm_eps,
+                        self.causal_temporal,
+                    )
+                else:
+                    out = hyena_q3_post_fft_mxfp8_wo(
+                        h_hw,
+                        kern_t,
+                        self.temporal_kernel.shortcut_t,
+                        v,
+                        self.out_norm_w,
+                        self.wo.weight,
+                        self.rms_norm_eps,
+                        self.causal_temporal,
+                    )
                 return out.view(B, T * H * W, C) if is_flat else out
-            if use_triton and T <= 32:
-                y_blh = hyena_q3_post_fft(
-                    h_hw,
-                    kern_t,
-                    self.temporal_kernel.shortcut_t,
-                    v,
-                    self.out_norm_w,
-                    self.rms_norm_eps,
-                    self.causal_temporal,
-                )
+            if use_seam2_triton:
+                if z_is_btchw:
+                    y_blh = hyena_q3_post_fft_btchw(
+                        h_hw,
+                        kern_t,
+                        self.temporal_kernel.shortcut_t,
+                        v,
+                        self.out_norm_w,
+                        self.rms_norm_eps,
+                        self.causal_temporal,
+                    )
+                else:
+                    y_blh = hyena_q3_post_fft(
+                        h_hw,
+                        kern_t,
+                        self.temporal_kernel.shortcut_t,
+                        v,
+                        self.out_norm_w,
+                        self.rms_norm_eps,
+                        self.causal_temporal,
+                    )
             else:
-                h_tot = self._conv1d_t_pytorch(
-                    h_hw, kern_t, self.temporal_kernel.shortcut_t, self.causal_temporal, self.kernel_group_size
-                )
+                if use_triton and T > 32 and nvsubq_conv1d_t_eligible(
+                    T, int(kern_t.shape[-1]), int(kern_t.shape[0]), h_hw.dtype, h_hw.device,
+                    causal=self.causal_temporal,
+                ):
+                    h_tot = nvsubq_conv1d_t_long(
+                        h_hw,
+                        kern_t,
+                        self.temporal_kernel.shortcut_t,
+                        causal=self.causal_temporal,
+                        allow_reduced_precision=self.allow_reduced_precision,
+                        is_btchw=z_is_btchw,
+                    )
+                else:
+                    h_hw_bhl = h_hw.transpose(1, 2).contiguous() if z_is_btchw else h_hw
+                    h_tot = self._conv1d_t_pytorch(
+                        h_hw_bhl, kern_t, self.temporal_kernel.shortcut_t, self.causal_temporal, self.kernel_group_size
+                    )
                 if use_triton:
                     y_blh, _ = _hyena_outer_gate_fwd_op(
                         h_tot, h_tot, v, self.shortcut, self.out_norm_w, self.rms_norm_eps, False
@@ -11811,7 +12044,10 @@ class HyenaND3D(nn.Module):
         else:
             # Joint 3D mode (100% backward-compatible default + eval filter cache)
             if use_eval_cache:
-                cache_key = ("3d", T, H, W, self.causal_temporal, use_triton, z.device.type, z.device.index, z.dtype)
+                cache_key = (
+                    "3d", T, H, W, self.causal_temporal, use_triton,
+                    self.allow_reduced_precision, z.device.type, z.device.index, z.dtype,
+                )
                 cached = self._eval_filter_cache.get(cache_key)
                 if cached is not None:
                     kern_bhl, crop_t, crop_h, crop_w = cached
@@ -11845,7 +12081,8 @@ class HyenaND3D(nn.Module):
 
             gs = int(self.kernel_group_size)
             max_c = (65535 // max(B * T, 1) // gs) * gs
-            if use_triton and (2 * T) <= 64 and max_c >= gs:
+            use_3d_triton = use_triton and (2 * T) <= 64 and max_c >= gs and (self.allow_reduced_precision or z.dtype == torch.float32)
+            if use_3d_triton:
                 if (B * C * T) > 65535:
                     chunk_3d = self.fft_chunk_size
                     if chunk_3d <= 0 or (B * chunk_3d * T) > 65535 or (chunk_3d % gs != 0):
@@ -11881,6 +12118,9 @@ class HyenaND3D(nn.Module):
                         chunk,
                         self.save_fft_cache and torch.is_grad_enabled(),
                     )
+                y_blh, _ = _hyena_outer_gate_fwd_op(
+                    h_conv, z, v, self.shortcut, self.out_norm_w, self.rms_norm_eps, True
+                )
             else:
                 k_exp = (
                     kern_bhl
@@ -11891,20 +12131,20 @@ class HyenaND3D(nn.Module):
                 fx = torch.fft.rfftn(z.float(), s=fft_shape, dim=(2, 3, 4))
                 fk = torch.fft.rfftn(k_exp.float(), s=fft_shape, dim=(2, 3, 4))
                 h_full = torch.fft.irfftn(fx * fk, s=fft_shape, dim=(2, 3, 4))
-                h_conv = h_full[
-                    :, :, crop_t : crop_t + T, crop_h : crop_h + H, crop_w : crop_w + W
-                ].to(z.dtype)
-
-            if use_triton:
-                y_blh, _ = _hyena_outer_gate_fwd_op(
-                    h_conv, z, v, self.shortcut, self.out_norm_w, self.rms_norm_eps, True
-                )
-            else:
-                h_tot = h_conv + self.shortcut.to(z.dtype).view(1, C, 1, 1, 1) * z
-                y_cf = self._rmsnorm_cf_pytorch(
-                    torch.sigmoid(v.float()) * h_tot.float(), self.out_norm_w, self.rms_norm_eps
+                # nvSubquadratic #155: accumulate conv + shortcut in FP32 and round once to z.dtype
+                h_tot = (
+                    h_full[:, :, crop_t : crop_t + T, crop_h : crop_h + H, crop_w : crop_w + W]
+                    + self.shortcut.float().view(1, C, 1, 1, 1) * z.float()
                 ).to(z.dtype)
-                y_blh = y_cf.movedim(1, -1).contiguous()
+                if use_triton:
+                    y_blh, _ = _hyena_outer_gate_fwd_op(
+                        h_tot, h_tot, v, self.shortcut, self.out_norm_w, self.rms_norm_eps, False
+                    )
+                else:
+                    y_cf = self._rmsnorm_cf_pytorch(
+                        torch.sigmoid(v.float()) * h_tot.float(), self.out_norm_w, self.rms_norm_eps
+                    ).to(z.dtype)
+                    y_blh = y_cf.movedim(1, -1).contiguous()
 
         if self.wo is not None:
             out = wo_fn(y_blh) if wo_fn is not None else self.wo(y_blh)

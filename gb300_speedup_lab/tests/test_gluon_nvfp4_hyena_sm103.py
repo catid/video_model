@@ -678,7 +678,11 @@ def test_gpu_hyena_fft64_autocast_mixed_dtype_partial_grads_and_fallbacks() -> N
 
 
 @pytest.mark.skipif(not HAS_GLUON, reason="Requires Blackwell sm_100+ CUDA + Triton 3.9 Gluon")
-def test_gpu_hyena_module_train_eval_cache_and_wave10_composition() -> None:
+def test_gpu_hyena_module_train_eval_cache_and_wave10_composition(monkeypatch: pytest.MonkeyPatch) -> None:
+    from second_opt.vos.sm103_speedups import hyena_nvsubq_sm103 as nvsubq
+
+    # Isolate the Gluon 64x64 FFT path even when subquadratic_ops_torch is installed
+    monkeypatch.setattr(nvsubq, "_NVSUBQ_ENABLED", False)
     torch.manual_seed(505)
     # 1) Full HyenaND3D 512^2 train + eval cache parity
     h_ref = HyenaND3D(
@@ -858,6 +862,10 @@ def test_gpu_differentiable_wrappers_and_bhld_out_proj(monkeypatch: pytest.Monke
 def test_gpu_stacked_trunk_full_lifecycle_cooldown_eval_ckpt_unpatch(
     skip_kinds: tuple[str, ...], monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from second_opt.vos.sm103_speedups import hyena_nvsubq_sm103 as nvsubq
+
+    # Isolate the Gluon 64x64 FFT path even when subquadratic_ops_torch is installed
+    monkeypatch.setattr(nvsubq, "_NVSUBQ_ENABLED", False)
     torch.manual_seed(707 + len(skip_kinds))
     B, T, H, W, D = 2, 4, 32, 32, 512
     trunk = _build_mini_trunk(kinds=("H", "G", "H", "A", "A"), d_model=D, d_ff=1536, head_dim=128, kernel_groups=64, l_cache=(T, H, W), device="cuda")

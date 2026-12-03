@@ -22,6 +22,13 @@ from .convnext_pw_mlp_resid_sm103 import (
     patch_convnext_pw_mlp_resid_sm103,
     unpatch_convnext_pw_mlp_resid_sm103,
 )
+from .hyena_nvsubq_sm103 import (
+    clamp_with_inward_grad,
+    has_subq_ops,
+    is_nvsubq_enabled,
+    load_subq_ops_kernels,
+    set_nvsubq_enabled,
+)
 from .hyena_tc_fft64_shortconv_sm103 import (
     patch_hyena_toeplitz_fftconv,
     unpatch_hyena_toeplitz_fftconv,
@@ -82,6 +89,11 @@ def unpatch_sm103_loss_corr_pack(model: nn.Module) -> dict[str, Any]:
 __all__ = [
     "apply_sm103_loss_corr_pack",
     "unpatch_sm103_loss_corr_pack",
+    "clamp_with_inward_grad",
+    "has_subq_ops",
+    "is_nvsubq_enabled",
+    "load_subq_ops_kernels",
+    "set_nvsubq_enabled",
     "patch_acv_q2_sm103",
     "unpatch_acv_q2_sm103",
     "patch_convnext_pw_mlp_resid_sm103",
