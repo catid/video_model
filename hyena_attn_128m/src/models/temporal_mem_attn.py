@@ -5121,6 +5121,7 @@ class MemoryBankAttentionPropagatorMemQuality(MemoryBankAttentionPropagatorObjPt
         iou_list = []
         occ_list = []
         disc_feat_list = []
+        reentry_list = []
         for idx in range(t):
             step_out = self.step_from_features(
                 f16=f16_seq[:, idx],
@@ -5154,7 +5155,12 @@ class MemoryBankAttentionPropagatorMemQuality(MemoryBankAttentionPropagatorObjPt
             else:
                 logits_t, obj_t, aux_t, state, qual_pack = step_out
                 coarse_t = None
-            iou_t, occ_t, disc_f_t = qual_pack
+            if len(qual_pack) == 4:
+                iou_t, occ_t, disc_f_t, reentry_t = qual_pack
+                if reentry_t is not None:
+                    reentry_list.append(reentry_t)
+            else:
+                iou_t, occ_t, disc_f_t = qual_pack
             logits_list.append(logits_t)
             obj_list.append(obj_t)
             if aux_t is not None:
@@ -5169,11 +5175,19 @@ class MemoryBankAttentionPropagatorMemQuality(MemoryBankAttentionPropagatorObjPt
         obj_seq = torch.stack(obj_list, dim=1)
         aux_seq = torch.stack(aux_list, dim=1) if aux_list else None
         coarse_seq = torch.stack(coarse_list, dim=1) if coarse_list else None
-        qual_seq = (
-            torch.stack(iou_list, dim=1),
-            torch.stack(occ_list, dim=1),
-            torch.stack(disc_feat_list, dim=1),
-        )
+        if reentry_list:
+            qual_seq = (
+                torch.stack(iou_list, dim=1),
+                torch.stack(occ_list, dim=1),
+                torch.stack(disc_feat_list, dim=1),
+                torch.stack(reentry_list, dim=1),
+            )
+        else:
+            qual_seq = (
+                torch.stack(iou_list, dim=1),
+                torch.stack(occ_list, dim=1),
+                torch.stack(disc_feat_list, dim=1),
+            )
         if return_mem_features and return_coarse:
             return logits_seq, obj_seq, aux_seq, state, torch.stack(mem_list, dim=1), coarse_seq, qual_seq
         if return_mem_features:
@@ -6990,6 +7004,7 @@ class MemoryBankAttentionPropagatorS8Corr(MemoryBankAttentionPropagatorMemV3):
         # 4. O(HW) s16 -> s8 Flow-Warped Prior + Wave-20 `LocalCorrS8` + `PS4x-GN` Mask Decode
         h8, w8 = p8.shape[-2], p8.shape[-1]
         coarse_obj_4: Optional[torch.Tensor] = None
+        reentry_logits_16: Optional[torch.Tensor] = None
         if getattr(mask_decoder, "accepts_flow_prior", False):
             warped_prev_s8, prev_flow_conf_s8 = _warp_prev_mask_s8(
                 prev_prob_s8=c_st.prev_prob_s8,
@@ -6998,9 +7013,20 @@ class MemoryBankAttentionPropagatorS8Corr(MemoryBankAttentionPropagatorMemV3):
                 h8=h8,
                 w8=w8,
             )
+            want_reentry_aux = False
             if getattr(mask_decoder, "supports_comp_ic2", False):
+                want_reentry_aux = bool(
+                    self.training
+                    and return_quality
+                    and getattr(mask_decoder, "supports_reentry_wakeup", False)
+                    and getattr(mask_decoder, "use_reentry_wakeup", False)
+                )
                 _comp_extra_kw = (
-                    {"extra_2d": extra_2d, "prev_vis_age": c_st.prev_vis_age}
+                    {
+                        "extra_2d": extra_2d,
+                        "prev_vis_age": c_st.prev_vis_age,
+                        "return_reentry_aux": want_reentry_aux,
+                    }
                     if getattr(mask_decoder, "supports_reentry_wakeup", False)
                     else {}
                 )
@@ -7027,7 +7053,12 @@ class MemoryBankAttentionPropagatorS8Corr(MemoryBankAttentionPropagatorMemV3):
                     warped_prev_s8=warped_prev_s8, prev_flow_conf_s8=prev_flow_conf_s8,
                     return_pass1=return_coarse,
                 )
-            if return_coarse:
+            if want_reentry_aux:
+                if return_coarse:
+                    obj_logits, aux_obj_8, coarse_obj_4, reentry_logits_16 = dec_out
+                else:
+                    obj_logits, aux_obj_8, reentry_logits_16 = dec_out
+            elif return_coarse:
                 obj_logits, aux_obj_8, coarse_obj_4 = dec_out
             else:
                 obj_logits, aux_obj_8 = dec_out
@@ -7302,7 +7333,11 @@ class MemoryBankAttentionPropagatorS8Corr(MemoryBankAttentionPropagatorMemV3):
                 q_score,
             )
         if return_quality:
-            qual_pack = (pred_iou, pred_occ, disc_s16_map)
+            qual_pack = (
+                (pred_iou, pred_occ, disc_s16_map, reentry_logits_16)
+                if reentry_logits_16 is not None
+                else (pred_iou, pred_occ, disc_s16_map)
+            )
             if return_readout and return_coarse:
                 return logits, obj_logits, aux_logits_8, next_state, readout, coarse_logits_4, qual_pack
             if return_readout:

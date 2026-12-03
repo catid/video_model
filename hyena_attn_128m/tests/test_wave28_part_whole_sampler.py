@@ -920,7 +920,10 @@ def test_bit_exact_legacy_parity_against_live_wave27(tmp_path: Path) -> None:
             s_new = ds_new[seed % len(ds_new)]
             st_new = random.getstate()
 
-            assert set(s_live.keys()) == set(s_new.keys())
+            assert set(s_live.keys()) <= set(s_new.keys())
+            assert (set(s_new.keys()) - set(s_live.keys())) <= {"slot_mask_ignore"}
+            if "slot_mask_ignore" in s_new:
+                assert not s_new["slot_mask_ignore"].any()
             assert st_live == st_new, f"RNG state diverged on legacy clip ({m_path.parent.name}, seed={seed})!"
             for k in ("frames", "masks", "prompt_masks", "has_prompt", "valid_objects", "occ_uncertain"):
                 assert torch.equal(s_live[k], s_new[k]), f"Tensor {k!r} differed on legacy clip (seed={seed})!"

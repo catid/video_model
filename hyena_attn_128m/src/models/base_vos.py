@@ -275,6 +275,7 @@ class BaseDistillVOS(nn.Module):
             "pred_iou",
             "pred_occ",
             "disc_s16_feats",
+            "reentry_logits_16",
             "multimask_logits",
             "multimask_iou",
             "mem_feat_16",

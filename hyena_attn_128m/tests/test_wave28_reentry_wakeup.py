@@ -416,11 +416,14 @@ def test_k1_tiny_1x1_and_padded_object_invariance() -> None:
 
 
 def test_w28_p1_1_step0_zero_init_relief_and_boost_gammas_train_cleanly_with_adamw() -> None:
-    """W28-P1-1: Starting from exact 0.0 init, BOTH reentry_relief_gamma & reentry_boost_gamma get non-zero Step-0 grad and grow under AdamW."""
+    """W28-P1-1 / W29-P2: Zero-Conv `c2=0` + positive gammas give exact 0.0 Step-0 delta AND non-zero grads training cleanly under AdamW."""
     torch.manual_seed(91)
     dec = _small_compic2_decoder(use_reentry_wakeup=True).train()
-    assert dec.reentry_relief_gamma.item() == 0.0
-    assert dec.reentry_boost_gamma.item() == 0.0
+    assert dec.reentry_relief_gamma.item() == pytest.approx(0.25)
+    assert dec.reentry_boost_gamma.item() == pytest.approx(0.5)
+    c2 = dec.reentry_conv[2]
+    assert float(c2.weight.abs().max().item()) == 0.0
+    assert float(c2.bias.abs().max().item()) == 0.0
     with torch.no_grad():
         # Active CompIC2 absence suppression + low p_vis_pre on re-entry frame (`age=3`)
         dec.comp_occ_gamma.fill_(3.0)
@@ -429,31 +432,39 @@ def test_w28_p1_1_step0_zero_init_relief_and_boost_gammas_train_cleanly_with_ada
         dec.vis_pre_mlp[2].weight.zero_()
         dec.vis_pre_mlp[2].bias.fill_(-3.0)
 
-    opt = torch.optim.AdamW([dec.reentry_relief_gamma, dec.reentry_boost_gamma], lr=5e-2, weight_decay=0.0)
+    params = list(dec.reentry_conv.parameters()) + [dec.reentry_relief_gamma, dec.reentry_boost_gamma]
+    opt = torch.optim.AdamW(params, lr=5e-2, weight_decay=0.0)
     inp = _make_decoder_inputs(
         b=1, k=2, h16=4, w16=6, prev_vis_age=torch.tensor([[3, 5]], dtype=torch.int32), seed=93
     )
     target_fg = torch.ones((1, 2, 64, 96))
 
-    step0_relief_grad = 0.0
-    step0_boost_grad = 0.0
-    for st in range(10):
+    step0_c2_grad = 0.0
+    step1_c1_grad = 0.0
+    step1_relief_grad = 0.0
+    step1_boost_grad = 0.0
+    for st in range(15):
         opt.zero_grad(set_to_none=True)
         logits = dec(**inp)[0]
         loss = torch.nn.functional.binary_cross_entropy_with_logits(logits.float(), target_fg)
         loss.backward()
         if st == 0:
-            step0_relief_grad = float(dec.reentry_relief_gamma.grad.item())
-            step0_boost_grad = float(dec.reentry_boost_gamma.grad.item())
+            step0_c2_grad = float(c2.weight.grad.abs().max().item())
+        elif st == 1:
+            step1_c1_grad = float(dec.reentry_conv[0].weight.grad.abs().max().item())
+            step1_relief_grad = float(dec.reentry_relief_gamma.grad.item())
+            step1_boost_grad = float(dec.reentry_boost_gamma.grad.item())
         opt.step()
 
-    assert step0_relief_grad < -1e-4, f"reentry_relief_gamma stuck/dead at Step 0: grad={step0_relief_grad:.3e}"
-    assert step0_boost_grad < -1e-4, f"reentry_boost_gamma stuck/dead at Step 0: grad={step0_boost_grad:.3e}"
-    assert dec.reentry_relief_gamma.item() > 0.05, (
-        f"reentry_relief_gamma failed to train from 0.0: {dec.reentry_relief_gamma.item():.6f}"
+    assert step0_c2_grad > 1e-4, f"c2 stuck/dead at Step 0: max_grad={step0_c2_grad:.3e}"
+    assert step1_c1_grad > 1e-5, f"c1 stuck/dead at Step 1: max_grad={step1_c1_grad:.3e}"
+    assert step1_relief_grad < -1e-4, f"reentry_relief_gamma stuck/dead at Step 1: grad={step1_relief_grad:.3e}"
+    assert step1_boost_grad < -1e-4, f"reentry_boost_gamma stuck/dead at Step 1: grad={step1_boost_grad:.3e}"
+    assert dec.reentry_relief_gamma.item() > 0.30, (
+        f"reentry_relief_gamma failed to grow: {dec.reentry_relief_gamma.item():.6f}"
     )
-    assert dec.reentry_boost_gamma.item() > 0.05, (
-        f"reentry_boost_gamma failed to train from 0.0: {dec.reentry_boost_gamma.item():.6f}"
+    assert dec.reentry_boost_gamma.item() > 0.55, (
+        f"reentry_boost_gamma failed to grow: {dec.reentry_boost_gamma.item():.6f}"
     )
 
 

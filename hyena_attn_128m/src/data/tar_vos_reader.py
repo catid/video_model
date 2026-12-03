@@ -200,6 +200,23 @@ def _occ_box_overlaps_canvas(
     return (x1 > x0) and (y1 > y0)
 
 
+_EMPTY_INT_SET: frozenset[int] = frozenset()
+
+
+def _track_unknown_void_set(tr: Mapping[str, Any]) -> Set[int] | frozenset[int]:
+    """Return integer frame-index set from P0-5 `tr['unknown_void_frames']` (zero-alloc empty fast path)."""
+    uv = tr.get("unknown_void_frames")
+    if not uv:
+        return _EMPTY_INT_SET
+    out: Set[int] = set()
+    for fn in uv:
+        try:
+            out.add(int(fn))
+        except (TypeError, ValueError):
+            continue
+    return out
+
+
 def _compute_surviving_occ_uncertain(
     chosen_tracks: Sequence[Tuple[int, float, int, Mapping[str, Any], Dict[int, int]]],
     surviving: Sequence[int],
@@ -213,20 +230,30 @@ def _compute_surviving_occ_uncertain(
     out_w: int,
     out_h: int,
     decode_to_out: Any,
+    out_slot_mask_ignore: Optional[List[np.ndarray]] = None,
 ) -> np.ndarray:
-    """Compute exact per-`(frame, surviving_obj)` boolean `occ_uncertain [T, K]` for `HardVOSLoss.loss_occ`.
+    """Compute exact per-`(frame, surviving_obj)` boolean `occ_uncertain [T, K]` and optional `slot_mask_ignore [T, K]`.
 
-    `occ_uncertain[ti, k]` is `True` strictly when surviving track `k` has `0` unvoided positive
-    pixels on frame `ti` AND has a void-eligible visible observation (`hard_positive`/`soft_positive`/
-    `ignore` painted void `255` via missing mask, empty/vanished RLE, `ignore` tier, or `msw <= 0.0`).
-    Strictly `False` on `verified_absent`/`absent`/missing frames, on visible masked frames, and
-    whenever `val_mode=True` or `allow_void_ignore=False`. Immune to `camera_affine`/`zoom_out`
-    border `255` padding.
+    - `occ_uncertain[ti, k]` is `True` strictly when surviving track `k` has `0` unvoided positive
+      pixels on frame `ti` AND EITHER:
+        (a) has a localized void-eligible observation in `tr["frames"]` (`hard_positive`/`soft_positive`/
+            `ignore` painted localized void `255` via box/RLE), OR
+        (b) has `int(fn) in tr["unknown_void_frames"]` (P0-5 uncertified / unlocalized void frame).
+    - `slot_mask_ignore[ti, k]` is `True` strictly when surviving track `k` has `0` unvoided positive
+      pixels on frame `ti` AND `int(fn) in tr["unknown_void_frames"]` WITHOUT any localized `void_255`
+      box/RLE painted onto the canvas (so full-frame background `0` cannot be trusted for slot `k`
+      without painting the whole `H x W` frame `255` over co-present sibling slots `k' != k`!).
+    - Both are strictly `False` on `verified_absent`/`absent` frames, on visible masked frames, and
+      whenever `val_mode=True` or `allow_void_ignore=False`. Immune to `camera_affine`/`zoom_out`
+      border `255` padding.
     """
     t_len = len(frame_indices)
     k_surv = len(surviving)
     occ_unc = np.zeros((t_len, k_surv), dtype=np.bool_)
+    slot_ign = np.zeros((t_len, k_surv), dtype=np.bool_)
     if (not allow_void_ignore) or val_mode or k_surv == 0:
+        if out_slot_mask_ignore is not None:
+            out_slot_mask_ignore.append(slot_ign)
         return occ_unc
 
     for k_idx, old_oid in enumerate(surviving):
@@ -234,29 +261,43 @@ def _compute_surviving_occ_uncertain(
         tiers = tr.get("tiers") or ()
         boxes = tr.get("boxes") or ()
         masks = tr.get("masks") or ()
+        uv_set = _track_unknown_void_set(tr)
         for ti, fn in enumerate(frame_indices):
             if bool((raw_masks[ti] == old_oid).any()):
                 continue
+            fn_int = int(fn)
+            in_uv = fn_int in uv_set
             pos_i = fmap.get(fn)
             if pos_i is None:
+                if in_uv:
+                    occ_unc[ti, k_idx] = True
+                    slot_ign[ti, k_idx] = True
                 continue
             tier = str(tiers[pos_i]) if pos_i < len(tiers) else "hard_positive"
-            if tier not in ("hard_positive", "soft_positive", "ignore"):
-                continue
-            b_xywh = boxes[pos_i] if pos_i < len(boxes) else None
-            m_rle = masks[pos_i] if pos_i < len(masks) else None
-            has_box = _occ_box_overlaps_canvas(b_xywh, full_w, full_h, out_w, out_h)
-            if not _is_positive_mask_obs(tr, pos_i):
-                if has_box:
-                    occ_unc[ti, k_idx] = True
-                elif m_rle and bool(decode_to_out(m_rle, b_xywh).any()):
-                    occ_unc[ti, k_idx] = True
-            elif has_box and m_rle:
-                # Rare case: positive-tier RLE decoded to 0 px on output canvas (empty placeholder
-                # or vanished on 4K nearest downscale) vs real mask 100%-occluded by a foreground
-                # track in painter's order.
-                if not bool(decode_to_out(m_rle, b_xywh).any()):
-                    occ_unc[ti, k_idx] = True
+            has_localized_void = False
+            if tier in ("hard_positive", "soft_positive", "ignore"):
+                b_xywh = boxes[pos_i] if pos_i < len(boxes) else None
+                m_rle = masks[pos_i] if pos_i < len(masks) else None
+                has_box = _occ_box_overlaps_canvas(b_xywh, full_w, full_h, out_w, out_h)
+                if in_uv or (not _is_positive_mask_obs(tr, pos_i)):
+                    if has_box:
+                        occ_unc[ti, k_idx] = True
+                        has_localized_void = True
+                    elif m_rle and bool(decode_to_out(m_rle, b_xywh).any()):
+                        occ_unc[ti, k_idx] = True
+                        has_localized_void = True
+                elif has_box and m_rle:
+                    # Rare case: positive-tier RLE decoded to 0 px on output canvas (empty placeholder
+                    # or vanished on 4K nearest downscale) vs real mask 100%-occluded by a foreground
+                    # track in painter's order.
+                    if not bool(decode_to_out(m_rle, b_xywh).any()):
+                        occ_unc[ti, k_idx] = True
+                        has_localized_void = True
+            if in_uv and not has_localized_void:
+                occ_unc[ti, k_idx] = True
+                slot_ign[ti, k_idx] = True
+    if out_slot_mask_ignore is not None:
+        out_slot_mask_ignore.append(slot_ign)
     return occ_unc
 
 
@@ -701,6 +742,7 @@ def load_tar_clip_rgb_and_masks(
     val_mode: bool = False,
     min_mask_pixels: int = 16,
     out_occ_uncertain: Optional[List[np.ndarray]] = None,
+    out_slot_mask_ignore: Optional[List[np.ndarray]] = None,
     exclude_nested_part_whole: Optional[bool] = None,
     out_distractor_masks: Optional[List[np.ndarray]] = None,
     out_excluded_lineage_masks: Optional[List[np.ndarray]] = None,
@@ -768,8 +810,13 @@ def load_tar_clip_rgb_and_masks(
                     void_region_tracks.append((tr, vr_fmap))
             continue
         fmap = _track_frame_pos_map(tr)
-        # Check which clip positions 0..T-1 have positive masked observations
-        clip_pos_ts = [ti for ti, fn in enumerate(frame_indices) if fn in fmap and _is_positive_mask_obs(tr, fmap[fn])]
+        uv_set = _track_unknown_void_set(tr)
+        # Check which clip positions 0..T-1 have positive masked observations (never pick unknown_void_frames!)
+        clip_pos_ts = [
+            ti
+            for ti, fn in enumerate(frame_indices)
+            if fn in fmap and (int(fn) not in uv_set) and _is_positive_mask_obs(tr, fmap[fn])
+        ]
         if not clip_pos_ts:
             continue
         first_clip_t = clip_pos_ts[0]
@@ -780,7 +827,7 @@ def load_tar_clip_rgb_and_masks(
         areas = [_approx_box_area(tr, fmap[frame_indices[ti]]) for ti in clip_pos_ts]
         med_area = float(np.median(areas)) if areas else 1.0
         item = (len(clip_pos_ts), med_area, tr_idx, tr, fmap)
-        if f0_src in fmap and _is_positive_mask_obs(tr, fmap[f0_src]):
+        if f0_src in fmap and (f0_src not in uv_set) and _is_positive_mask_obs(tr, fmap[f0_src]):
             pos_f0.append(item)
         else:
             pos_later.append(item)
@@ -888,13 +935,14 @@ def load_tar_clip_rgb_and_masks(
             boxes = tr.get("boxes") or ()
             masks = tr.get("masks") or ()
             rings = tr.get("mask_ignore_rings") or ()
+            uv_set = _track_unknown_void_set(tr)
             for ti, fn in enumerate(frame_indices):
                 pos_i = fmap.get(fn)
                 if pos_i is None:
                     continue
                 b_xywh = boxes[pos_i] if pos_i < len(boxes) else None
                 m_rle = masks[pos_i] if pos_i < len(masks) else None
-                if _is_positive_mask_obs(tr, pos_i) and m_rle:
+                if (int(fn) not in uv_set) and _is_positive_mask_obs(tr, pos_i) and m_rle:
                     m_bool = _decode_to_out(m_rle, b_xywh)
                     area = int(m_bool.sum())
                     if area >= 1:
@@ -947,10 +995,12 @@ def load_tar_clip_rgb_and_masks(
                 canvas[m_bool] = temp_oid
             raw_masks.append(canvas)
     else:
+        chosen_uv_sets = [_track_unknown_void_set(tr) for _, _, _, tr, _ in chosen_tracks]
         for ti, fn in enumerate(frame_indices):
             clean_items: List[Tuple[int, int, np.ndarray]] = []  # (area, temp_oid, bool_mask)
             cur_void_boxes: List[Tuple[int, int, int, int, int]] = []
             cur_void_masks_by_slot: List[Tuple[int, np.ndarray]] = []
+            fn_int = int(fn)
             for slot_i, (_, _, _, tr, fmap) in enumerate(chosen_tracks, start=1):
                 pos_i = fmap.get(fn)
                 if pos_i is None:
@@ -959,7 +1009,7 @@ def load_tar_clip_rgb_and_masks(
                 b_xywh = boxes[pos_i] if pos_i < len(boxes) else None
                 masks = tr.get("masks") or ()
                 m_rle = masks[pos_i] if pos_i < len(masks) else None
-                if _is_positive_mask_obs(tr, pos_i) and m_rle:
+                if (fn_int not in chosen_uv_sets[slot_i - 1]) and _is_positive_mask_obs(tr, pos_i) and m_rle:
                     m_bool = _decode_to_out(m_rle, b_xywh)
                     area = int(m_bool.sum())
                     if area >= 1:
@@ -1023,22 +1073,23 @@ def load_tar_clip_rgb_and_masks(
         if len(surviving) >= k_cap:
             break
 
-    if out_occ_uncertain is not None:
-        out_occ_uncertain.append(
-            _compute_surviving_occ_uncertain(
-                chosen_tracks,
-                surviving,
-                frame_indices,
-                raw_masks,
-                allow_void_ignore=allow_void_ignore,
-                val_mode=val_mode,
-                full_w=full_w,
-                full_h=full_h,
-                out_w=out_w,
-                out_h=out_h,
-                decode_to_out=_decode_to_out,
-            )
+    if out_occ_uncertain is not None or out_slot_mask_ignore is not None:
+        occ_arr = _compute_surviving_occ_uncertain(
+            chosen_tracks,
+            surviving,
+            frame_indices,
+            raw_masks,
+            allow_void_ignore=allow_void_ignore,
+            val_mode=val_mode,
+            full_w=full_w,
+            full_h=full_h,
+            out_w=out_w,
+            out_h=out_h,
+            decode_to_out=_decode_to_out,
+            out_slot_mask_ignore=out_slot_mask_ignore,
         )
+        if out_occ_uncertain is not None:
+            out_occ_uncertain.append(occ_arr)
 
     lut = np.zeros(256, dtype=np.uint8)
     for new_oid, old_oid in enumerate(surviving, start=1):

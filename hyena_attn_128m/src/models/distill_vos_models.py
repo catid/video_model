@@ -797,6 +797,7 @@ class CausalVideoDistillVOS(BaseDistillVOS):
         pred_iou: Optional[torch.Tensor] = None
         pred_occ: Optional[torch.Tensor] = None
         disc_s16_feats: Optional[torch.Tensor] = None
+        reentry_logits_16: Optional[torch.Tensor] = None
         multimask_logits: Optional[torch.Tensor] = None
         multimask_iou: Optional[torch.Tensor] = None
         if want_multimask:
@@ -830,7 +831,11 @@ class CausalVideoDistillVOS(BaseDistillVOS):
                 pos += 1
             else:
                 coarse_logits = None
-            pred_iou, pred_occ, disc_s16_feats = prop_out[pos]
+            qual_seq_mm = prop_out[pos]
+            if len(qual_seq_mm) == 4:
+                pred_iou, pred_occ, disc_s16_feats, reentry_logits_16 = qual_seq_mm
+            else:
+                pred_iou, pred_occ, disc_s16_feats = qual_seq_mm
             pos += 1
             multimask_logits, multimask_iou = prop_out[pos]
         elif want_quality:
@@ -863,7 +868,10 @@ class CausalVideoDistillVOS(BaseDistillVOS):
                 logits, obj_logits, aux_logits_8, end_prop_state, qual_seq = prop_out
                 mem_feat_16 = None
                 coarse_logits = None
-            pred_iou, pred_occ, disc_s16_feats = qual_seq
+            if len(qual_seq) == 4:
+                pred_iou, pred_occ, disc_s16_feats, reentry_logits_16 = qual_seq
+            else:
+                pred_iou, pred_occ, disc_s16_feats = qual_seq
         elif want_coarse:
             prop_out = self.propagator.forward_clip_from_features(
                 f16_seq=f16_seq,
@@ -922,6 +930,8 @@ class CausalVideoDistillVOS(BaseDistillVOS):
             out["pred_occ"] = pred_occ
         if disc_s16_feats is not None:
             out["disc_s16_feats"] = disc_s16_feats
+        if reentry_logits_16 is not None:
+            out["reentry_logits_16"] = reentry_logits_16
         if multimask_logits is not None:
             out["multimask_logits"] = multimask_logits
         if multimask_iou is not None:

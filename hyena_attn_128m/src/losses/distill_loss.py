@@ -62,6 +62,71 @@ def _resolve_loss_chunk_frames(chunk_frames: Optional[int] = None) -> int:
         return _DEFAULT_LOSS_CHUNK_FRAMES
 
 
+def _sync_ddp_denoms(local_denoms: torch.Tensor) -> torch.Tensor:
+    """Sync detached per-rank loss denominators across DDP via 1 fused all_reduce -> exact global avg denom `global_sum.clamp_min(1.0) / W`."""
+    import torch.distributed as dist
+
+    if (not dist.is_available()) or (not dist.is_initialized()):
+        return local_denoms.clamp_min(1.0)
+    world_size = int(dist.get_world_size())
+    if world_size <= 1:
+        return local_denoms.clamp_min(1.0)
+    g = local_denoms.detach().to(dtype=torch.float32).clone()
+    dist.all_reduce(g, op=dist.ReduceOp.SUM)
+    return g.clamp_min(1.0) / float(world_size)
+
+
+def _compute_occ_head_loss_elem(
+    pred_occ_flat: torch.Tensor,
+    vis_tgt: torch.Tensor,
+    gt_iou: Optional[torch.Tensor],
+    *,
+    focal_gamma_pos: float,
+    focal_gamma_neg: Optional[float],
+    pos_weight: float,
+    iou_alpha: float,
+) -> torch.Tensor:
+    """Per-(frame, obj) occlusion presence loss supporting legacy Focal-BCE, asymmetric gamma_neg, & RF-DETR IA-BCE/QFL."""
+    if iou_alpha == 0.0 and focal_gamma_neg is None:
+        bce_occ = F.binary_cross_entropy_with_logits(pred_occ_flat, vis_tgt, reduction="none")
+        if focal_gamma_pos > 0.0:
+            pt_occ = torch.exp(-bce_occ)
+            focal_occ = ((1.0 - pt_occ) ** focal_gamma_pos) * bce_occ
+        else:
+            focal_occ = bce_occ
+    else:
+        g_pos = float(focal_gamma_pos)
+        g_neg = g_pos if focal_gamma_neg is None else float(focal_gamma_neg)
+        if iou_alpha > 0.0 and gt_iou is not None:
+            q_tgt = vis_tgt * ((1.0 - iou_alpha) + iou_alpha * gt_iou.detach().clamp(0.0, 1.0))
+        else:
+            q_tgt = vis_tgt
+        bce_occ = F.binary_cross_entropy_with_logits(pred_occ_flat, q_tgt, reduction="none")
+        p_occ = torch.sigmoid(pred_occ_flat)
+        gamma_eff = torch.where(
+            vis_tgt > 0.5,
+            torch.full_like(vis_tgt, g_pos),
+            torch.full_like(vis_tgt, g_neg),
+        )
+        # Smooth C^inf |p - q|^gamma modulator (exact generalization of Focal Loss to continuous IA-BCE targets q in [0,1])
+        diff_sq = (p_occ - q_tgt).square()
+        mod = torch.where(
+            gamma_eff > 0.0,
+            (diff_sq + 1e-12).pow(0.5 * gamma_eff),
+            torch.ones_like(p_occ),
+        )
+        focal_occ = mod * bce_occ
+
+    if pos_weight != 1.0:
+        pos_w = torch.where(
+            vis_tgt > 0.5,
+            torch.full_like(vis_tgt, pos_weight),
+            torch.ones_like(vis_tgt),
+        )
+        focal_occ = focal_occ * pos_w
+    return focal_occ
+
+
 def soft_aggregate_logits(
     obj_logits: torch.Tensor,
     valid_objects: Optional[torch.Tensor] = None,
@@ -103,6 +168,7 @@ def _compute_supervision_masks(
     device: torch.device,
     seen_before: Optional[torch.Tensor] = None,
     need_raw_bin: bool = True,
+    slot_mask_ignore: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Compute strictly leak-free per-object and per-pixel supervision masks.
 
@@ -110,10 +176,14 @@ def _compute_supervision_masks(
     - Any object `k` on its own prompt frame (frame 0 OR mid-video entry `t > 0`) is excluded
       from `sup_obj`, so it contributes exact 0.0 gradient.
     - Official DAVIS void pixels (`target == 255`) AND pixels belonging to an object prompted
-      on the current frame `t` are excluded via `ignore_pix`.
+      on the current frame `t` (or excluded via `slot_mask_ignore`) are excluded via `ignore_pix`.
     - When `seen_before` (`[B, K]` bool, Wave-23 Chunk-Carry TBPTT) is supplied, objects
       prompted in an earlier chunk are already marked seen from `t = 0` of this chunk
       (still strictly excluded on any re-prompt frame via `~hp`).
+    - When `slot_mask_ignore` (`[B, T, K]` bool, Wave-29 P4 unlocalized P0-5 `unknown_void_frames`)
+      is supplied, masked `(b, t, k)` slots are excluded from `sup_obj` (exact 0.0 gradient and
+      0.0 denominator contribution across ALL supervision heads) without affecting `seen_obj`
+      memory tracking or co-present visible sibling slots `k' != k`.
     """
     if valid_objects is None:
         vo = torch.ones((b, k), dtype=torch.bool, device=device)
@@ -130,11 +200,21 @@ def _compute_supervision_masks(
     else:
         seen_obj = seen_local & vo[:, None, :]
     sup_obj = seen_obj & (~hp)  # [B, T, K] True iff object k was prompted on a strictly earlier frame
+    if slot_mask_ignore is not None:
+        if tuple(slot_mask_ignore.shape) != (b, t, k):
+            raise ValueError(
+                f"Expected slot_mask_ignore shape {(b, t, k)}, got {tuple(slot_mask_ignore.shape)}"
+            )
+        smi = slot_mask_ignore.to(device=device, dtype=torch.bool) & vo[:, None, :]
+        sup_obj = sup_obj & (~smi)
+        excluded_now = hp | smi
+    else:
+        excluded_now = hp
     sup_frames = sup_obj.any(dim=-1)  # [B, T] (False on t == 0 unless seen_before is active)
 
     bt_mask = sup_frames.reshape(-1)  # [B*T]
     active_obj_flat = sup_obj.reshape(b * t, k)[bt_mask]      # [N_sup, K]
-    prompted_now_flat = hp.reshape(b * t, k)[bt_mask]         # [N_sup, K]
+    prompted_now_flat = excluded_now.reshape(b * t, k)[bt_mask]  # [N_sup, K]
     n_sup = int(active_obj_flat.shape[0])
 
     if target_masks is not None:
@@ -467,6 +547,7 @@ _OPTIONAL_HEAD_KEYS: Tuple[str, ...] = _PASS1_LOGIT_KEYS + (
     "pred_iou",
     "pred_occ",
     "disc_s16_feats",
+    "reentry_logits_16",
     "multimask_logits",
     "multimask_iou",
 )
@@ -656,7 +737,12 @@ class _ChunkedHardVOSFullResFn(torch.autograd.Function):
         aux_pass1_unc_boost: float,
         chunk_frames: int,
         compute_gt_iou: bool,
+        empty_softcap_tau: float,
+        ohem_visible_only: bool,
+        dice_visible_only: bool,
+        ddp_sync_loss_denom: bool,
     ) -> Tuple[
+        torch.Tensor,
         torch.Tensor,
         torch.Tensor,
         torch.Tensor,
@@ -670,6 +756,7 @@ class _ChunkedHardVOSFullResFn(torch.autograd.Function):
         hw = h * w
         n_sup = int(bt_indices.shape[0])
         device = raw_obj_logits.device
+        cdtype = torch.float64 if raw_obj_logits.dtype == torch.float64 else torch.float32
         step_n = max(1, int(chunk_frames))
         has_raw_logits = raw_logits is not None
 
@@ -684,28 +771,28 @@ class _ChunkedHardVOSFullResFn(torch.autograd.Function):
         do_unc = (u1_c is not None) and (float(aux_pass1_unc_boost) > 0.0)
         do_iou = bool(compute_gt_iou)
 
-        ce_num_f = torch.empty((n_sup,), device=device, dtype=torch.float32)
-        ce_den_f = torch.empty((n_sup,), device=device, dtype=torch.float32)
+        ce_num_f = torch.empty((n_sup,), device=device, dtype=cdtype)
+        ce_den_f = torch.empty((n_sup,), device=device, dtype=cdtype)
         ce_topk_idx: Optional[torch.Tensor] = (
             torch.empty((n_sup, k_top), device=device, dtype=idx_dtype) if use_topk else None
         )
 
-        dice_inter = torch.empty((n_sup, k), device=device, dtype=torch.float32)
-        dice_denom = torch.empty((n_sup, k), device=device, dtype=torch.float32)
-        bce_map = torch.empty((n_sup, k), device=device, dtype=torch.float32)
+        dice_inter = torch.empty((n_sup, k), device=device, dtype=cdtype)
+        dice_denom = torch.empty((n_sup, k), device=device, dtype=cdtype)
+        bce_map = torch.empty((n_sup, k), device=device, dtype=cdtype)
 
         emp_idx: Optional[torch.Tensor] = (
             torch.empty((n_sup, k, k_emp), device=device, dtype=idx_dtype) if do_empty else None
         )
-        frame_empty = torch.zeros((n_sup, k), device=device, dtype=torch.float32) if do_empty else None
+        frame_empty = torch.zeros((n_sup, k), device=device, dtype=cdtype) if do_empty else None
 
-        bnd_inter = torch.zeros((n_sup, k), device=device, dtype=torch.float32) if do_boundary else None
-        bnd_denom = torch.zeros((n_sup, k), device=device, dtype=torch.float32) if do_boundary else None
-        bnd_pix_cnt = torch.zeros((n_sup, k), device=device, dtype=torch.float32) if do_boundary else None
-        obj_bnd_loss = torch.zeros((n_sup, k), device=device, dtype=torch.float32) if do_boundary else None
+        bnd_inter = torch.zeros((n_sup, k), device=device, dtype=cdtype) if do_boundary else None
+        bnd_denom = torch.zeros((n_sup, k), device=device, dtype=cdtype) if do_boundary else None
+        bnd_pix_cnt = torch.zeros((n_sup, k), device=device, dtype=cdtype) if do_boundary else None
+        obj_bnd_loss = torch.zeros((n_sup, k), device=device, dtype=cdtype) if do_boundary else None
 
-        bce_unc_map = torch.zeros((n_sup, k), device=device, dtype=torch.float32) if do_unc else None
-        w_unc_den = torch.ones((n_sup, 1), device=device, dtype=torch.float32) if do_unc else None
+        bce_unc_map = torch.zeros((n_sup, k), device=device, dtype=cdtype) if do_unc else None
+        w_unc_den = torch.ones((n_sup, 1), device=device, dtype=cdtype) if do_unc else None
 
         gt_iou = torch.zeros((n_sup, k), device=device, dtype=torch.float32) if do_iou else torch.zeros(
             (0, k), device=device, dtype=torch.float32
@@ -719,6 +806,10 @@ class _ChunkedHardVOSFullResFn(torch.autograd.Function):
         obj_bt = raw_obj_logits.reshape(bt, k, h, w)
         lg_bt = raw_logits.reshape(bt, k + 1, h, w) if raw_logits is not None else None
         obj_ids_1k = torch.arange(1, k + 1, device=device, dtype=torch.long).view(1, k, 1, 1)
+        vpc_cd = valid_pix_count.to(dtype=cdtype)
+        vm_cd = vm.to(dtype=cdtype)
+        vm_w_cd = vm_w.to(dtype=cdtype)
+        obj_w_cd = obj_w.to(dtype=cdtype)
 
         with torch.no_grad(), torch.amp.autocast(device_type=device.type, enabled=False):
             for n0 in range(0, n_sup, step_n):
@@ -731,10 +822,13 @@ class _ChunkedHardVOSFullResFn(torch.autograd.Function):
                 tb_c, tce_c, vp_c = _build_chunk_target_bin_and_ce(
                     target_flat[n0:n1].long(), act_c, ign_c, k
                 )
+                if cdtype != torch.float32:
+                    tb_c = tb_c.to(dtype=cdtype)
+                    vp_c = vp_c.to(dtype=cdtype)
 
-                obj_raw_c = obj_bt.index_select(0, idx_bt).float()
+                obj_raw_c = obj_bt.index_select(0, idx_bt).to(dtype=cdtype)
                 if lg_bt is not None:
-                    lg_raw_c = lg_bt.index_select(0, idx_bt).float()
+                    lg_raw_c = lg_bt.index_select(0, idx_bt).to(dtype=cdtype)
                     lg_fg_sup_c = torch.where(
                         act_4d, lg_raw_c[:, 1:], torch.full_like(lg_raw_c[:, 1:], NEG_INF_LOGIT)
                     )
@@ -751,7 +845,7 @@ class _ChunkedHardVOSFullResFn(torch.autograd.Function):
 
                 # 1. Bootstrapped CE on chunk
                 per_pix = F.cross_entropy(lg_safe_c, tce_c, ignore_index=255, reduction="none")
-                valid_ce_flat = (tce_c != 255).reshape(cn, hw).float()
+                valid_ce_flat = (tce_c != 255).reshape(cn, hw).to(dtype=cdtype)
                 flat_ce = per_pix.reshape(cn, hw)
                 if use_topk:
                     topk_vals, topk_i = torch.topk(flat_ce, k=k_top, dim=1, sorted=False)
@@ -780,14 +874,15 @@ class _ChunkedHardVOSFullResFn(torch.autograd.Function):
                 if do_iou:
                     pred_cls = lg_safe_c.argmax(dim=1)
                     pred_bin_k = ((pred_cls.unsqueeze(1) == obj_ids_1k) & (~ign_c).unsqueeze(1)).float()
-                    inter_k = (pred_bin_k * y_v).sum(dim=(-2, -1))
-                    union_k = (pred_bin_k + y_v - pred_bin_k * y_v).sum(dim=(-2, -1)).clamp_min(1.0)
+                    y_v_f = y_v.float()
+                    inter_k = (pred_bin_k * y_v_f).sum(dim=(-2, -1))
+                    union_k = (pred_bin_k + y_v_f - pred_bin_k * y_v_f).sum(dim=(-2, -1)).clamp_min(1.0)
                     gt_iou[n0:n1] = (inter_k / union_k).clamp(0.0, 1.0)
 
                 # 3. Binary BCE on chunk
                 obj_safe_c = obj_raw_c.clamp(-30.0, 30.0)
                 bce_pix_c = F.binary_cross_entropy_with_logits(obj_safe_c, tb_c, reduction="none")
-                vpc_c = valid_pix_count[n0:n1].clamp_min(1.0)
+                vpc_c = vpc_cd[n0:n1].clamp_min(1.0)
                 bce_map[n0:n1] = (bce_pix_c * vp_c).sum(dim=(-2, -1)) / vpc_c
 
                 # 3b. Empty-Frame Top-K Max-Logit Calibration on chunk
@@ -800,8 +895,13 @@ class _ChunkedHardVOSFullResFn(torch.autograd.Function):
                     ).reshape(cn, k, hw)
                     top_z, top_ei = torch.topk(emp_lg, k=k_emp, dim=-1, sorted=False)
                     emp_idx[n0:n1] = top_ei.to(dtype=idx_dtype)
-                    top_pen = F.softplus(top_z + float(empty_max_logit_margin))
-                    k_eff_c = valid_pix_count[n0:n1].clamp(min=1.0, max=float(k_emp))
+                    s_pen = F.softplus(top_z + float(empty_max_logit_margin))
+                    if float(empty_softcap_tau) > 0.0:
+                        tau_f = float(empty_softcap_tau)
+                        top_pen = tau_f * torch.tanh(s_pen / tau_f)
+                    else:
+                        top_pen = s_pen
+                    k_eff_c = vpc_cd[n0:n1].clamp(min=1.0, max=float(k_emp))
                     frame_empty[n0:n1] = top_pen.sum(dim=-1) / k_eff_c
 
                 # 3c. Morphological Boundary Band (BCE + Soft-Dice) on chunk
@@ -830,7 +930,7 @@ class _ChunkedHardVOSFullResFn(torch.autograd.Function):
                 # 4b-unc. Pass-1 Uncertainty-Weighted BCE on chunk
                 if do_unc:
                     assert u1_c is not None and bce_unc_map is not None and w_unc_den is not None
-                    u1_sl = u1_c[n0:n1]
+                    u1_sl = u1_c[n0:n1].to(dtype=cdtype)
                     if (u1_sl.shape[-2], u1_sl.shape[-1]) != (h, w):
                         u1_full_c = F.interpolate(
                             u1_sl, size=(h, w), mode="bilinear", align_corners=False
@@ -842,21 +942,26 @@ class _ChunkedHardVOSFullResFn(torch.autograd.Function):
                     w_unc_den[n0:n1] = w_den_c
                     bce_unc_map[n0:n1] = (bce_pix_c * w_unc_c).sum(dim=(-2, -1)) / w_den_c
 
-            # Final scalar reductions (strictly FP32, exact legacy formulas)
+            # Final scalar reductions (strictly FP32 in prod, FP64 in gradcheck)
             dice_nk = 1.0 - (2.0 * dice_inter + smooth_f) / (dice_denom + smooth_f)
+            vis_any_f = is_vis_obj.any(dim=1).to(dtype=cdtype)
+            dice_vm_w = vm_w_cd * is_vis_obj.to(dtype=cdtype) if bool(dice_visible_only) else vm_w_cd
             if float(hard_frame_mine_alpha) > 0.0:
                 ce_f = ce_num_f / ce_den_f.clamp_min(1.0)
-                vm_f_sum = vm_w.sum(dim=1).clamp_min(1.0)
-                dice_f = (dice_nk * vm_w).sum(dim=1) / vm_f_sum
-                bce_f = (bce_map * vm_w).sum(dim=1) / vm_f_sum
+                if bool(ohem_visible_only):
+                    ce_f = ce_f * vis_any_f
+                vm_f_sum = vm_w_cd.sum(dim=1).clamp_min(1.0)
+                dice_f_sum = dice_vm_w.sum(dim=1).clamp_min(1.0)
+                dice_f = (dice_nk * dice_vm_w).sum(dim=1) / dice_f_sum
+                bce_f = (bce_map * vm_w_cd).sum(dim=1) / vm_f_sum
                 loss_f = (
                     float(ce_weight) * ce_f
                     + float(dice_weight) * dice_f
                     + float(bce_weight) * bce_f
                 )
                 valid_f_flt = (
-                    (valid_pix_count.squeeze(1) >= 1.0) & (vm.sum(dim=1) >= 0.5)
-                ).float()
+                    (vpc_cd.squeeze(1) >= 1.0) & (vm_cd.sum(dim=1) >= 0.5)
+                ).to(dtype=cdtype)
                 n_valid_f = valid_f_flt.sum()
                 mean_loss = (loss_f * valid_f_flt).sum() / n_valid_f.clamp_min(1.0)
                 active_mining = (n_valid_f >= 1.5) & (mean_loss > 1e-8)
@@ -864,42 +969,54 @@ class _ChunkedHardVOSFullResFn(torch.autograd.Function):
                 w_raw = (1.0 + float(hard_frame_mine_alpha) * (ratio - 1.0)).clamp(0.5, 2.5)
                 w_frame = torch.where(active_mining, w_raw, torch.ones_like(w_raw)) * valid_f_flt
             else:
-                w_frame = torch.ones((n_sup,), device=device, dtype=torch.float32)
+                w_frame = torch.ones((n_sup,), device=device, dtype=cdtype)
 
-            ce_total_den = (ce_den_f * w_frame).sum().clamp_min(1.0)
-            loss_ce = (ce_num_f * w_frame).sum() / ce_total_den
+            w_ce_frame = w_frame * vis_any_f if bool(ohem_visible_only) else w_frame
+            dice_wf = dice_vm_w * w_frame.unsqueeze(1)
+            vm_wf = vm_w_cd * w_frame.unsqueeze(1)
 
-            vm_wf = vm_w * w_frame.unsqueeze(1)
-            vm_wf_denom = vm_wf.sum().clamp_min(1.0)
-            loss_dice = (dice_nk * vm_wf).sum() / vm_wf_denom
+            ce_raw_den = (ce_den_f * w_ce_frame).sum()
+            dice_raw_den = dice_wf.sum()
+            bce_raw_den = vm_wf.sum()
+            vm_raw_den = vm_cd.sum()
+            vm_w_raw_den = vm_w_cd.sum()
+
+            den_floor = 1e-6 if bool(ddp_sync_loss_denom) else 1.0
+            ce_total_den = ce_raw_den.clamp_min(den_floor)
+            loss_ce = (ce_num_f * w_ce_frame).sum() / ce_total_den
+
+            dice_wf_denom = dice_raw_den.clamp_min(den_floor)
+            vm_wf_denom = bce_raw_den.clamp_min(den_floor)
+            loss_dice = (dice_nk * dice_wf).sum() / dice_wf_denom
             loss_bce = (bce_map * vm_wf).sum() / vm_wf_denom
 
-            vm_denom = vm.sum().clamp_min(1.0)
-            vm_w_denom = vm_w.sum().clamp_min(1.0)
+            vm_denom = vm_raw_den.clamp_min(den_floor)
+            vm_w_denom = vm_w_raw_den.clamp_min(1.0)
+            core_denoms = torch.stack([ce_raw_den, dice_raw_den, bce_raw_den, vm_raw_den, vm_w_raw_den]).detach().float()
 
             if do_empty:
                 assert frame_empty is not None
                 is_empty_obj = active_obj_flat & (fg_pix_count < 0.5) & (valid_pix_count >= 1.0)
-                emp_w = is_empty_obj.float()
+                emp_w = is_empty_obj.to(dtype=cdtype)
                 loss_empty = (frame_empty * emp_w).sum() / vm_denom
             else:
                 emp_w = None
-                loss_empty = torch.zeros((), device=device, dtype=torch.float32)
+                loss_empty = torch.zeros((), device=device, dtype=cdtype)
 
             if do_boundary:
                 assert bnd_pix_cnt is not None and obj_bnd_loss is not None
                 is_vis_bnd = is_vis_obj & (bnd_pix_cnt >= 1.0)
-                bnd_w = is_vis_bnd.float() * obj_w
+                bnd_w = is_vis_bnd.to(dtype=cdtype) * obj_w_cd
                 loss_boundary = (obj_bnd_loss * bnd_w).sum() / vm_w_denom
             else:
                 bnd_w = None
-                loss_boundary = torch.zeros((), device=device, dtype=torch.float32)
+                loss_boundary = torch.zeros((), device=device, dtype=cdtype)
 
             if do_unc:
                 assert bce_unc_map is not None
-                loss_unc_focus = (bce_unc_map * vm_w).sum() / vm_w_denom
+                loss_unc_focus = (bce_unc_map * vm_w_cd).sum() / vm_w_denom
             else:
-                loss_unc_focus = torch.zeros((), device=device, dtype=torch.float32)
+                loss_unc_focus = torch.zeros((), device=device, dtype=cdtype)
 
         target_save = (
             torch.where(
@@ -921,8 +1038,10 @@ class _ChunkedHardVOSFullResFn(torch.autograd.Function):
             valid_pix_count,
             vm_w,
             vm_wf,
-            w_frame,
+            dice_wf,
+            w_ce_frame,
             ce_total_den,
+            dice_wf_denom,
             vm_wf_denom,
             vm_denom,
             vm_w_denom,
@@ -944,14 +1063,15 @@ class _ChunkedHardVOSFullResFn(torch.autograd.Function):
         ctx.dice_smooth = smooth_f
         ctx.do_empty = do_empty
         ctx.empty_max_logit_margin = float(empty_max_logit_margin)
+        ctx.empty_softcap_tau = float(empty_softcap_tau)
         ctx.k_emp = k_emp
         ctx.do_boundary = do_boundary
         ctx.boundary_kernel = int(boundary_kernel)
         ctx.do_unc = do_unc
         ctx.aux_pass1_unc_boost = float(aux_pass1_unc_boost)
         ctx.chunk_frames = step_n
-        ctx.mark_non_differentiable(gt_iou)
-        return loss_ce, loss_dice, loss_bce, loss_empty, loss_boundary, loss_unc_focus, gt_iou
+        ctx.mark_non_differentiable(gt_iou, core_denoms)
+        return loss_ce, loss_dice, loss_bce, loss_empty, loss_boundary, loss_unc_focus, gt_iou, core_denoms
 
     @staticmethod
     def backward(  # type: ignore[override]
@@ -963,6 +1083,7 @@ class _ChunkedHardVOSFullResFn(torch.autograd.Function):
         g_boundary: Optional[torch.Tensor],
         g_unc_focus: Optional[torch.Tensor],
         _g_iou: Optional[torch.Tensor],
+        _g_denoms: Optional[torch.Tensor],
     ) -> Tuple[Optional[torch.Tensor], ...]:
         (
             raw_obj_logits,
@@ -974,8 +1095,10 @@ class _ChunkedHardVOSFullResFn(torch.autograd.Function):
             valid_pix_count,
             vm_w,
             vm_wf,
-            w_frame,
+            dice_wf,
+            w_ce_frame,
             ce_total_den,
+            dice_wf_denom,
             vm_wf_denom,
             vm_denom,
             vm_w_denom,
@@ -996,7 +1119,7 @@ class _ChunkedHardVOSFullResFn(torch.autograd.Function):
         needs_lg = bool(ctx.has_raw_logits and ctx.needs_input_grad[1])
         need_lg_path = needs_lg or ((not ctx.has_raw_logits) and needs_obj)
 
-        n_none_tail = 27  # 29 total inputs minus (raw_obj_logits, raw_logits)
+        n_none_tail = 31  # 33 total inputs minus (raw_obj_logits, raw_logits)
         if not (needs_obj or needs_lg):
             return (None, None) + (None,) * n_none_tail
 
@@ -1005,6 +1128,7 @@ class _ChunkedHardVOSFullResFn(torch.autograd.Function):
         hw = h * w
         n_sup = int(bt_indices.shape[0])
         device = raw_obj_logits.device
+        cdtype = torch.float64 if raw_obj_logits.dtype == torch.float64 else torch.float32
         step_n = int(ctx.chunk_frames)
 
         # Allocate contiguous grad buffers so `.view(bt, ...)` is guaranteed zero-copy alias even
@@ -1038,14 +1162,16 @@ class _ChunkedHardVOSFullResFn(torch.autograd.Function):
         lg_bt = raw_logits.reshape(bt, k + 1, h, w) if raw_logits is not None else None
         grad_obj_bt = grad_obj.view(bt, k, h, w) if grad_obj is not None else None
         grad_lg_bt = grad_lg.view(bt, k + 1, h, w) if grad_lg is not None else None
+        vpc_cd = valid_pix_count.to(dtype=cdtype)
+        vm_w_cd = vm_w.to(dtype=cdtype)
 
         with torch.no_grad(), torch.amp.autocast(device_type=device.type, enabled=False):
-            g_ce_f = g_ce.float() if g_ce is not None else None
-            g_dice_f = g_dice.float() if g_dice is not None else None
-            g_bce_f = g_bce.float() if g_bce is not None else None
-            g_empty_f = g_empty.float() if g_empty is not None else None
-            g_bnd_f = g_boundary.float() if g_boundary is not None else None
-            g_unc_f = g_unc_focus.float() if g_unc_focus is not None else None
+            g_ce_f = g_ce.to(dtype=cdtype) if g_ce is not None else None
+            g_dice_f = g_dice.to(dtype=cdtype) if g_dice is not None else None
+            g_bce_f = g_bce.to(dtype=cdtype) if g_bce is not None else None
+            g_empty_f = g_empty.to(dtype=cdtype) if g_empty is not None else None
+            g_bnd_f = g_boundary.to(dtype=cdtype) if g_boundary is not None else None
+            g_unc_f = g_unc_focus.to(dtype=cdtype) if g_unc_focus is not None else None
 
             for n0 in range(0, n_sup, step_n):
                 n1 = min(n0 + step_n, n_sup)
@@ -1057,13 +1183,16 @@ class _ChunkedHardVOSFullResFn(torch.autograd.Function):
                 tb_c, tce_c, vp_c = _build_chunk_target_bin_and_ce(
                     target_flat[n0:n1].long(), act_c, ign_c, k
                 )
-                obj_raw_c = obj_bt.index_select(0, idx_bt).float()
+                if cdtype != torch.float32:
+                    tb_c = tb_c.to(dtype=cdtype)
+                    vp_c = vp_c.to(dtype=cdtype)
+                obj_raw_c = obj_bt.index_select(0, idx_bt).to(dtype=cdtype)
 
                 # --- Branch A: Softmax / Multi-Object Logits (CE + SoftDice) ---
                 d_lg_from_obj: Optional[torch.Tensor] = None
                 if do_ce_b or do_dice_b:
                     if lg_bt is not None:
-                        lg_raw_c = lg_bt.index_select(0, idx_bt).float()
+                        lg_raw_c = lg_bt.index_select(0, idx_bt).to(dtype=cdtype)
                         lg_fg_sup_c = torch.where(
                             act_4d, lg_raw_c[:, 1:], torch.full_like(lg_raw_c[:, 1:], NEG_INF_LOGIT)
                         )
@@ -1078,21 +1207,21 @@ class _ChunkedHardVOSFullResFn(torch.autograd.Function):
                     lg_safe_c = torch.where(
                         lg_fin_c, lg_sup_c, torch.full_like(lg_sup_c, NEG_INF_LOGIT)
                     )
-                    probs_c = F.softmax(lg_safe_c, dim=1)  # [cn, K+1, H, W] FP32
+                    probs_c = F.softmax(lg_safe_c, dim=1)  # [cn, K+1, H, W]
                     d_lg_safe = torch.zeros_like(probs_c)
 
                     if do_ce_b:
                         assert g_ce_f is not None
-                        valid_ce_flat = (tce_c != 255).reshape(cn, hw).float()
+                        valid_ce_flat = (tce_c != 255).reshape(cn, hw).to(dtype=cdtype)
                         if ctx.use_topk:
                             assert ce_topk_idx is not None
                             ti = ce_topk_idx[n0:n1].long()
                             v_sel = torch.gather(valid_ce_flat, 1, ti)
-                            w_ce = torch.zeros((cn, hw), device=device, dtype=torch.float32)
+                            w_ce = torch.zeros((cn, hw), device=device, dtype=cdtype)
                             w_ce.scatter_add_(1, ti, v_sel)
                         else:
                             w_ce = valid_ce_flat
-                        s_ce = g_ce_f * (w_frame[n0:n1] / ce_total_den)
+                        s_ce = g_ce_f * (w_ce_frame[n0:n1] / ce_total_den)
                         w_ce = (w_ce * s_ce.unsqueeze(1)).reshape(cn, 1, h, w)
                         d_ce = probs_c * w_ce
                         d_ce.scatter_add_(1, tce_c.clamp(0, k).unsqueeze(1), -w_ce)
@@ -1100,7 +1229,7 @@ class _ChunkedHardVOSFullResFn(torch.autograd.Function):
 
                     if do_dice_b:
                         assert g_dice_f is not None
-                        s_dice = g_dice_f * (vm_wf[n0:n1] / vm_wf_denom)  # [cn, K]
+                        s_dice = g_dice_f * (dice_wf[n0:n1] / dice_wf_denom)  # [cn, K]
                         inter_c = dice_inter[n0:n1]
                         denom_s = dice_denom[n0:n1] + smooth_f
                         a_y = (-2.0 * s_dice / denom_s).unsqueeze(-1).unsqueeze(-1)
@@ -1121,7 +1250,7 @@ class _ChunkedHardVOSFullResFn(torch.autograd.Function):
                 # --- Branch B: Binary Object Logits (BCE + Empty + Boundary + Pass1 Unc) ---
                 if needs_obj:
                     assert grad_obj_bt is not None
-                    d_obj_safe = torch.zeros(obj_raw_c.shape, device=device, dtype=torch.float32)
+                    d_obj_safe = torch.zeros(obj_raw_c.shape, device=device, dtype=cdtype)
                     obj_safe_c = obj_raw_c.clamp(-30.0, 30.0)
                     need_psig = do_bce_b or do_bnd_b or do_unc_b
                     p_sig_c = torch.sigmoid(obj_safe_c) if need_psig else None
@@ -1131,13 +1260,13 @@ class _ChunkedHardVOSFullResFn(torch.autograd.Function):
                         s_bce = (
                             g_bce_f
                             * (vm_wf[n0:n1] / vm_wf_denom)
-                            / valid_pix_count[n0:n1].clamp_min(1.0)
+                            / vpc_cd[n0:n1].clamp_min(1.0)
                         ).unsqueeze(-1).unsqueeze(-1)
                         d_obj_safe.add_((p_sig_c - tb_c) * vp_c * s_bce)
 
                     if do_unc_b:
                         assert g_unc_f is not None and p_sig_c is not None and u1_c is not None and w_unc_den is not None
-                        u1_sl = u1_c[n0:n1]
+                        u1_sl = u1_c[n0:n1].to(dtype=cdtype)
                         if (u1_sl.shape[-2], u1_sl.shape[-1]) != (h, w):
                             u1_full_c = F.interpolate(
                                 u1_sl, size=(h, w), mode="bilinear", align_corners=False
@@ -1146,7 +1275,7 @@ class _ChunkedHardVOSFullResFn(torch.autograd.Function):
                             u1_full_c = u1_sl
                         w_unc_c = (1.0 + float(ctx.aux_pass1_unc_boost) * u1_full_c) * vp_c
                         s_unc = (
-                            g_unc_f * (vm_w[n0:n1] / vm_w_denom) / w_unc_den[n0:n1]
+                            g_unc_f * (vm_w_cd[n0:n1] / vm_w_denom) / w_unc_den[n0:n1]
                         ).unsqueeze(-1).unsqueeze(-1)
                         d_obj_safe.add_((p_sig_c - tb_c) * w_unc_c * s_unc)
 
@@ -1177,10 +1306,18 @@ class _ChunkedHardVOSFullResFn(torch.autograd.Function):
                         assert g_empty_f is not None and emp_idx is not None and emp_w is not None
                         ei = emp_idx[n0:n1].long()  # [cn, K, k_emp]
                         top_z = obj_safe_c.reshape(cn, k, hw).gather(2, ei)
-                        v_sel_e = (~ign_c).reshape(cn, 1, hw).expand(cn, k, hw).gather(2, ei).float()
-                        k_eff_c = valid_pix_count[n0:n1].clamp(min=1.0, max=float(ctx.k_emp))
+                        v_sel_e = (~ign_c).reshape(cn, 1, hw).expand(cn, k, hw).gather(2, ei).to(dtype=cdtype)
+                        k_eff_c = vpc_cd[n0:n1].clamp(min=1.0, max=float(ctx.k_emp))
                         s_emp = (g_empty_f * (emp_w[n0:n1] / vm_denom) / k_eff_c).unsqueeze(-1)
-                        g_top = torch.sigmoid(top_z + float(ctx.empty_max_logit_margin)) * v_sel_e * s_emp
+                        z_plus_m = top_z + float(ctx.empty_max_logit_margin)
+                        sig_z = torch.sigmoid(z_plus_m)
+                        if float(ctx.empty_softcap_tau) > 0.0:
+                            tau_f = float(ctx.empty_softcap_tau)
+                            u_cap = torch.tanh(F.softplus(z_plus_m) / tau_f)
+                            d_pen = (1.0 - u_cap * u_cap) * sig_z
+                        else:
+                            d_pen = sig_z
+                        g_top = d_pen * v_sel_e * s_emp
                         d_obj_safe.view(cn, k, hw).scatter_add_(2, ei, g_top)
 
                     # Exact PyTorch clamp(-30, 30) backward boundary: strict (-30 < x < 30)
@@ -1191,6 +1328,206 @@ class _ChunkedHardVOSFullResFn(torch.autograd.Function):
                     grad_obj_bt.index_copy_(0, idx_bt, d_obj_raw.to(dtype=grad_obj_bt.dtype))
 
         return (grad_obj, grad_lg) + (None,) * n_none_tail
+
+
+class _ChunkedBoundaryFocalTverskyFn(torch.autograd.Function):
+    """Wave-29 P3 chunked analytical autograd op for morphological boundary-band BCE + Focal-Tversky.
+
+    Eliminates full-res `[N_sup, K, H, W]` autograd graph storage (matching `_ChunkedHardVOSFullResFn`
+    VRAM savings) while supporting asymmetric boundary Tversky beta in `(0, 1)` and focal gamma > 0,
+    with FP32 production compute and native FP64 precision when given FP64 inputs for `gradcheck`.
+    """
+
+    @staticmethod
+    def forward(  # type: ignore[override]
+        ctx: Any,
+        raw_obj_logits: torch.Tensor,
+        bt_indices: torch.Tensor,
+        target_flat: torch.Tensor,
+        active_obj_flat: torch.Tensor,
+        ignore_pix: torch.Tensor,
+        vm_w: torch.Tensor,
+        obj_w: torch.Tensor,
+        is_vis_obj: torch.Tensor,
+        boundary_kernel: int,
+        boundary_tversky_beta: float,
+        boundary_focal_gamma: float,
+        chunk_frames: int,
+    ) -> torch.Tensor:
+        b, t, k, h, w = raw_obj_logits.shape
+        bt = b * t
+        n_sup = int(bt_indices.shape[0])
+        device = raw_obj_logits.device
+        cdtype = torch.float64 if raw_obj_logits.dtype == torch.float64 else torch.float32
+        step_n = max(1, int(chunk_frames))
+        pad_b = int(boundary_kernel) // 2
+        beta_b = float(boundary_tversky_beta)
+        gamma_ft = float(boundary_focal_gamma)
+        w_p = 2.0 * (1.0 - beta_b)
+        w_y = 2.0 * beta_b
+
+        bnd_inter = torch.zeros((n_sup, k), device=device, dtype=cdtype)
+        bnd_denom = torch.zeros((n_sup, k), device=device, dtype=cdtype)
+        bnd_pix_cnt = torch.zeros((n_sup, k), device=device, dtype=cdtype)
+        obj_bnd_loss = torch.zeros((n_sup, k), device=device, dtype=cdtype)
+
+        obj_bt = raw_obj_logits.reshape(bt, k, h, w)
+        vm_w_cd = vm_w.to(dtype=cdtype)
+        obj_w_cd = obj_w.to(dtype=cdtype)
+
+        with torch.no_grad(), torch.amp.autocast(device_type=device.type, enabled=False):
+            for n0 in range(0, n_sup, step_n):
+                n1 = min(n0 + step_n, n_sup)
+                cn = n1 - n0
+                idx_bt = bt_indices[n0:n1]
+                act_c = active_obj_flat[n0:n1]
+                ign_c = ignore_pix[n0:n1]
+                tb_c, _, vp_c = _build_chunk_target_bin_and_ce(
+                    target_flat[n0:n1].long(), act_c, ign_c, k
+                )
+                if cdtype != torch.float32:
+                    tb_c = tb_c.to(dtype=cdtype)
+                    vp_c = vp_c.to(dtype=cdtype)
+
+                obj_safe_c = obj_bt.index_select(0, idx_bt).to(dtype=cdtype).clamp(-30.0, 30.0)
+                bce_pix_c = F.binary_cross_entropy_with_logits(obj_safe_c, tb_c, reduction="none")
+
+                tb_4d = tb_c.reshape(cn * k, 1, h, w)
+                dil = F.max_pool2d(tb_4d, kernel_size=int(boundary_kernel), stride=1, padding=pad_b)
+                ero = -F.max_pool2d(-tb_4d, kernel_size=int(boundary_kernel), stride=1, padding=pad_b)
+                band_v = (dil - ero).clamp(0.0, 1.0).reshape(cn, k, h, w) * vp_c
+                b_cnt = band_v.sum(dim=(-2, -1))
+                bce_band_c = (bce_pix_c * band_v).sum(dim=(-2, -1)) / b_cnt.clamp_min(1.0)
+
+                p_sig_c = torch.sigmoid(obj_safe_c)
+                ib_c = (p_sig_c * tb_c * band_v).sum(dim=(-2, -1))
+                db_c = w_p * (p_sig_c * band_v).sum(dim=(-2, -1)) + w_y * (tb_c * band_v).sum(dim=(-2, -1))
+                t_idx = (2.0 * ib_c + 1.0) / (db_c + 1.0)
+                if gamma_ft == 1.0:
+                    ft_band_c = 1.0 - t_idx
+                else:
+                    ft_band_c = (1.0 - t_idx).clamp_min(1e-7).pow(gamma_ft)
+
+                bnd_pix_cnt[n0:n1] = b_cnt
+                bnd_inter[n0:n1] = ib_c
+                bnd_denom[n0:n1] = db_c
+                obj_bnd_loss[n0:n1] = 0.5 * (bce_band_c + ft_band_c)
+
+            vm_w_denom = vm_w_cd.sum().clamp_min(1.0)
+            is_vis_bnd = is_vis_obj & (bnd_pix_cnt >= 1.0)
+            bnd_w = is_vis_bnd.to(dtype=cdtype) * obj_w_cd
+            loss_boundary = (obj_bnd_loss * bnd_w).sum() / vm_w_denom
+
+        target_save = (
+            torch.where(
+                (target_flat >= 1) & (target_flat <= k),
+                target_flat,
+                torch.zeros_like(target_flat),
+            ).to(dtype=torch.uint8)
+            if k <= 250
+            else target_flat
+        )
+        ctx.save_for_backward(
+            raw_obj_logits,
+            bt_indices,
+            target_save,
+            active_obj_flat,
+            ignore_pix,
+            vm_w_denom,
+            bnd_inter,
+            bnd_denom,
+            bnd_pix_cnt,
+            bnd_w,
+        )
+        ctx.boundary_kernel = int(boundary_kernel)
+        ctx.boundary_tversky_beta = beta_b
+        ctx.boundary_focal_gamma = gamma_ft
+        ctx.chunk_frames = step_n
+        return loss_boundary
+
+    @staticmethod
+    def backward(  # type: ignore[override]
+        ctx: Any,
+        g_boundary: Optional[torch.Tensor],
+    ) -> Tuple[Optional[torch.Tensor], ...]:
+        (
+            raw_obj_logits,
+            bt_indices,
+            target_flat,
+            active_obj_flat,
+            ignore_pix,
+            vm_w_denom,
+            bnd_inter,
+            bnd_denom,
+            bnd_pix_cnt,
+            bnd_w,
+        ) = ctx.saved_tensors
+
+        n_none_tail = 11  # 12 total inputs minus raw_obj_logits
+        if (not bool(ctx.needs_input_grad[0])) or (g_boundary is None):
+            return (None,) + (None,) * n_none_tail
+
+        b, t, k, h, w = raw_obj_logits.shape
+        bt = b * t
+        n_sup = int(bt_indices.shape[0])
+        device = raw_obj_logits.device
+        cdtype = torch.float64 if raw_obj_logits.dtype == torch.float64 else torch.float32
+        step_n = int(ctx.chunk_frames)
+        pad_b = int(ctx.boundary_kernel) // 2
+        w_p = 2.0 * (1.0 - float(ctx.boundary_tversky_beta))
+        gamma_ft = float(ctx.boundary_focal_gamma)
+
+        grad_obj = torch.zeros(raw_obj_logits.shape, device=device, dtype=raw_obj_logits.dtype)
+        obj_bt = raw_obj_logits.reshape(bt, k, h, w)
+        grad_obj_bt = grad_obj.view(bt, k, h, w)
+
+        with torch.no_grad(), torch.amp.autocast(device_type=device.type, enabled=False):
+            g_bnd_f = g_boundary.to(dtype=cdtype)
+            for n0 in range(0, n_sup, step_n):
+                n1 = min(n0 + step_n, n_sup)
+                cn = n1 - n0
+                idx_bt = bt_indices[n0:n1]
+                act_c = active_obj_flat[n0:n1]
+                ign_c = ignore_pix[n0:n1]
+                tb_c, _, vp_c = _build_chunk_target_bin_and_ce(
+                    target_flat[n0:n1].long(), act_c, ign_c, k
+                )
+                if cdtype != torch.float32:
+                    tb_c = tb_c.to(dtype=cdtype)
+                    vp_c = vp_c.to(dtype=cdtype)
+
+                obj_raw_c = obj_bt.index_select(0, idx_bt).to(dtype=cdtype)
+                obj_safe_c = obj_raw_c.clamp(-30.0, 30.0)
+                p_sig_c = torch.sigmoid(obj_safe_c)
+
+                tb_4d = tb_c.reshape(cn * k, 1, h, w)
+                dil = F.max_pool2d(tb_4d, kernel_size=int(ctx.boundary_kernel), stride=1, padding=pad_b)
+                ero = -F.max_pool2d(-tb_4d, kernel_size=int(ctx.boundary_kernel), stride=1, padding=pad_b)
+                band_v = (dil - ero).clamp(0.0, 1.0).reshape(cn, k, h, w) * vp_c
+
+                s_bnd = 0.5 * g_bnd_f * (bnd_w[n0:n1] / vm_w_denom)  # [cn, K]
+                s_bnd_bce = (s_bnd / bnd_pix_cnt[n0:n1].clamp_min(1.0)).unsqueeze(-1).unsqueeze(-1)
+                d_obj_safe = (p_sig_c - tb_c) * band_v * s_bnd_bce
+
+                ib_c = bnd_inter[n0:n1]
+                db_s = bnd_denom[n0:n1] + 1.0
+                if gamma_ft == 1.0:
+                    s_t = s_bnd
+                else:
+                    t_err = 1.0 - (2.0 * ib_c + 1.0) / db_s
+                    t_active = (t_err > 1e-7).to(dtype=cdtype)
+                    s_t = s_bnd * gamma_ft * t_err.clamp_min(1e-7).pow(gamma_ft - 1.0) * t_active
+
+                ab_y = (-2.0 * s_t / db_s).unsqueeze(-1).unsqueeze(-1)
+                ab_p = (s_t * w_p * (2.0 * ib_c + 1.0) / (db_s * db_s)).unsqueeze(-1).unsqueeze(-1)
+                d_p_sig = band_v * (ab_y * tb_c + ab_p)
+                d_obj_safe = d_obj_safe + d_p_sig * p_sig_c * (1.0 - p_sig_c)
+
+                in_clamp = (obj_raw_c > -30.0) & (obj_raw_c < 30.0)
+                d_obj_raw = torch.where(in_clamp, d_obj_safe, torch.zeros_like(d_obj_safe))
+                grad_obj_bt.index_copy_(0, idx_bt, d_obj_raw.to(dtype=grad_obj_bt.dtype))
+
+        return (grad_obj,) + (None,) * n_none_tail
 
 
 class HardVOSLoss(nn.Module):
@@ -1215,6 +1552,8 @@ class HardVOSLoss(nn.Module):
         empty_topk_pixels: int = 1024,
         boundary_loss_weight: float = 0.0,
         boundary_kernel: int = 5,
+        boundary_tversky_beta: float = 0.5,
+        boundary_focal_gamma: float = 1.0,
         tiny_obj_loss_boost: float = 1.0,
         tiny_obj_area_thresh: float = 0.025,
         aux_pass1_weight: float = 0.0,
@@ -1224,6 +1563,12 @@ class HardVOSLoss(nn.Module):
         occ_head_weight: float = 0.0,
         occ_head_focal_gamma: float = 2.0,
         occ_head_pos_weight: float = 1.0,
+        occ_head_focal_gamma_neg: Optional[float] = None,
+        occ_iou_alpha: float = 0.0,
+        empty_softcap_tau: float = 0.0,
+        ohem_visible_only: bool = False,
+        dice_visible_only: bool = False,
+        ddp_sync_loss_denom: bool = False,
         distractor_margin_weight: float = 0.0,
         distractor_margin: float = 0.25,
         distractor_topk: int = 32,
@@ -1232,6 +1577,7 @@ class HardVOSLoss(nn.Module):
         multimask_iou_beta: float = 0.1,
         hard_frame_mine_alpha: float = 0.0,
         tversky_beta: float = 0.5,
+        reentry_aux_weight: float = 0.0,
         chunk_frames: Optional[int] = None,
     ) -> None:
         super().__init__()
@@ -1248,6 +1594,14 @@ class HardVOSLoss(nn.Module):
         if int(boundary_kernel) < 3 or int(boundary_kernel) % 2 == 0:
             raise ValueError(
                 f"boundary_kernel must be an odd integer >= 3, got {boundary_kernel}"
+            )
+        if not math.isfinite(float(boundary_tversky_beta)) or not (0.0 < float(boundary_tversky_beta) < 1.0):
+            raise ValueError(
+                f"boundary_tversky_beta must be finite and in (0, 1), got {boundary_tversky_beta}"
+            )
+        if not math.isfinite(float(boundary_focal_gamma)) or float(boundary_focal_gamma) <= 0.0:
+            raise ValueError(
+                f"boundary_focal_gamma must be finite and > 0.0, got {boundary_focal_gamma}"
             )
         if float(tiny_obj_loss_boost) < 1.0:
             raise ValueError(
@@ -1277,6 +1631,16 @@ class HardVOSLoss(nn.Module):
             raise ValueError(
                 f"occ_head_pos_weight must be finite and > 0.0, got {occ_head_pos_weight}"
             )
+        if occ_head_focal_gamma_neg is not None and (
+            (not math.isfinite(float(occ_head_focal_gamma_neg))) or float(occ_head_focal_gamma_neg) < 0.0
+        ):
+            raise ValueError(
+                f"occ_head_focal_gamma_neg must be None or finite >= 0.0, got {occ_head_focal_gamma_neg}"
+            )
+        if (not math.isfinite(float(occ_iou_alpha))) or not (0.0 <= float(occ_iou_alpha) <= 1.0):
+            raise ValueError(f"occ_iou_alpha must be finite in [0.0, 1.0], got {occ_iou_alpha}")
+        if (not math.isfinite(float(empty_softcap_tau))) or float(empty_softcap_tau) < 0.0:
+            raise ValueError(f"empty_softcap_tau must be finite >= 0.0, got {empty_softcap_tau}")
         if float(distractor_margin_weight) < 0.0:
             raise ValueError(
                 f"distractor_margin_weight must be >= 0.0, got {distractor_margin_weight}"
@@ -1305,6 +1669,10 @@ class HardVOSLoss(nn.Module):
             raise ValueError(
                 f"tversky_beta must be finite and in (0, 1), got {tversky_beta}"
             )
+        if not math.isfinite(float(reentry_aux_weight)) or float(reentry_aux_weight) < 0.0:
+            raise ValueError(
+                f"reentry_aux_weight must be finite and >= 0.0, got {reentry_aux_weight}"
+            )
         self.ce_weight = float(ce_weight)
         self.dice_weight = float(dice_weight)
         self.bce_weight = float(bce_weight)
@@ -1317,6 +1685,12 @@ class HardVOSLoss(nn.Module):
         self.empty_topk_pixels = int(empty_topk_pixels)
         self.boundary_loss_weight = float(boundary_loss_weight)
         self.boundary_kernel = int(boundary_kernel)
+        self.boundary_tversky_beta = float(boundary_tversky_beta)
+        self.boundary_focal_gamma = float(boundary_focal_gamma)
+        self._use_focal_tversky_bnd = (
+            abs(self.boundary_tversky_beta - 0.5) > 1e-9
+            or abs(self.boundary_focal_gamma - 1.0) > 1e-9
+        )
         self.tiny_obj_loss_boost = float(tiny_obj_loss_boost)
         self.tiny_obj_area_thresh = float(tiny_obj_area_thresh)
         self.aux_pass1_weight = float(aux_pass1_weight)
@@ -1326,6 +1700,14 @@ class HardVOSLoss(nn.Module):
         self.occ_head_weight = float(occ_head_weight)
         self.occ_head_focal_gamma = float(occ_head_focal_gamma)
         self.occ_head_pos_weight = float(occ_head_pos_weight)
+        self.occ_head_focal_gamma_neg = (
+            None if occ_head_focal_gamma_neg is None else float(occ_head_focal_gamma_neg)
+        )
+        self.occ_iou_alpha = float(occ_iou_alpha)
+        self.empty_softcap_tau = float(empty_softcap_tau)
+        self.ohem_visible_only = bool(ohem_visible_only)
+        self.dice_visible_only = bool(dice_visible_only)
+        self.ddp_sync_loss_denom = bool(ddp_sync_loss_denom)
         self.distractor_margin_weight = float(distractor_margin_weight)
         self.distractor_margin = float(distractor_margin)
         self.distractor_topk = int(distractor_topk)
@@ -1334,6 +1716,7 @@ class HardVOSLoss(nn.Module):
         self.multimask_iou_beta = float(multimask_iou_beta)
         self.hard_frame_mine_alpha = float(hard_frame_mine_alpha)
         self.tversky_beta = float(tversky_beta)
+        self.reentry_aux_weight = float(reentry_aux_weight)
         self.chunk_frames = chunk_frames
 
         self.ce_loss = BootstrappedCrossEntropyLoss(
@@ -1363,6 +1746,7 @@ class HardVOSLoss(nn.Module):
         seen_before: Optional[torch.Tensor],
         chunk_frames: int,
         occ_uncertain: Optional[torch.Tensor] = None,
+        slot_mask_ignore: Optional[torch.Tensor] = None,
     ) -> Dict[str, torch.Tensor]:
         raw_obj = outputs["obj_logits"]  # [B, T, K, H, W] (kept in original dtype; zero upfront FP32 copy!)
         b, t, k, h, w = raw_obj.shape
@@ -1385,6 +1769,7 @@ class HardVOSLoss(nn.Module):
                 device=device,
                 seen_before=seen_before,
                 need_raw_bin=False,
+                slot_mask_ignore=slot_mask_ignore,
             )
         )
 
@@ -1394,6 +1779,8 @@ class HardVOSLoss(nn.Module):
 
         n_sup = int(active_obj_flat.shape[0])
         if n_sup == 0 or k == 0:
+            if self.ddp_sync_loss_denom:
+                _sync_ddp_denoms(torch.zeros((8,), device=device, dtype=torch.float32))
             zero = raw_obj.float().sum() * 0.0
             if raw_logits is not None and raw_logits.requires_grad:
                 zero = zero + raw_logits.float().sum() * 0.0
@@ -1419,6 +1806,7 @@ class HardVOSLoss(nn.Module):
                 "loss_dist": zero.detach(),
                 "loss_multimask": zero.detach(),
                 "loss_multimask_iou": zero.detach(),
+                "loss_reentry_aux": zero.detach(),
                 "top_p": torch.tensor(top_p, device=device),
             }
 
@@ -1477,6 +1865,17 @@ class HardVOSLoss(nn.Module):
                     )
                 tiny_safe_hws.append((int(mm_logits_raw.shape[-2]), int(mm_logits_raw.shape[-1])))
 
+        reentry_raw: Optional[torch.Tensor] = None
+        if self.reentry_aux_weight > 0.0:
+            reentry_raw = outputs.get("reentry_logits_16")
+            if reentry_raw is not None:
+                if reentry_raw.ndim != 5 or reentry_raw.shape[:3] != (b, t, k):
+                    raise ValueError(
+                        f"Expected 5D reentry_logits_16 [B, T, K, H16, W16] matching {(b, t, k)}, "
+                        f"got {tuple(reentry_raw.shape)}"
+                    )
+                tiny_safe_hws.append((int(reentry_raw.shape[-2]), int(reentry_raw.shape[-1])))
+
         valid_pix_count, fg_pix_count, nearest_bufs, tiny_bufs = _compute_gt_stats_and_downsamples(
             target_flat=target_flat,
             active_obj_flat=active_obj_flat,
@@ -1497,11 +1896,11 @@ class HardVOSLoss(nn.Module):
             boost = raw_boost.clamp(min=1.0, max=self.tiny_obj_loss_boost)
             obj_w = torch.where(is_vis_obj, boost, torch.ones_like(boost))
             vm_w = vm * obj_w
-            dice_valid_mask: torch.Tensor = vm_w
+            dice_valid_mask: torch.Tensor = (vm_w * is_vis_obj.float()) if self.dice_visible_only else vm_w
         else:
             obj_w = torch.ones_like(vm)
             vm_w = vm
-            dice_valid_mask = active_obj_valid
+            dice_valid_mask = is_vis_obj if self.dice_visible_only else active_obj_valid
 
         fg_sup_mask = active_obj_flat.unsqueeze(-1).unsqueeze(-1)
         used_opt_keys: set[str] = set()
@@ -1600,8 +1999,13 @@ class HardVOSLoss(nn.Module):
 
         # Unified chunked full-res (H, W) loss core (CE + SoftDice + BCE + Empty + Boundary + Pass1Unc)
         pred_iou_raw = outputs.get("pred_iou") if self.iou_head_weight > 0.0 else None
-        compute_gt_iou = pred_iou_raw is not None
-        loss_ce, loss_dice, loss_bce, loss_empty, loss_boundary, loss_unc_focus, gt_iou = (
+        need_occ_iou = (
+            self.occ_head_weight > 0.0
+            and self.occ_iou_alpha > 0.0
+            and outputs.get("pred_occ") is not None
+        )
+        compute_gt_iou = (pred_iou_raw is not None) or need_occ_iou
+        loss_ce, loss_dice, loss_bce, loss_empty, loss_boundary, loss_unc_focus, gt_iou, core_denoms = (
             _ChunkedHardVOSFullResFn.apply(
                 raw_obj,
                 raw_logits,
@@ -1627,11 +2031,15 @@ class HardVOSLoss(nn.Module):
                 self.empty_max_logit_weight,
                 self.empty_max_logit_margin,
                 self.empty_topk_pixels,
-                self.boundary_loss_weight,
+                0.0 if self._use_focal_tversky_bnd else self.boundary_loss_weight,
                 self.boundary_kernel,
                 self.aux_pass1_unc_boost,
                 chunk_frames,
                 compute_gt_iou,
+                self.empty_softcap_tau,
+                self.ohem_visible_only,
+                self.dice_visible_only,
+                self.ddp_sync_loss_denom,
             )
         )
 
@@ -1645,6 +2053,24 @@ class HardVOSLoss(nn.Module):
                 loss_aux_pass1 = loss_aux_pass1 + 0.25 * loss_unc
         else:
             loss_aux_pass1 = zero_scalar
+
+        # Wave-29 P3: opt-in chunked Focal-Tversky boundary band (replaces legacy Dice band when active,
+        # leaving g_boundary=None to the core op -> zero duplicate bwd & exact DDP rescaling when stacked!)
+        if self._use_focal_tversky_bnd and self.boundary_loss_weight > 0.0:
+            loss_boundary = _ChunkedBoundaryFocalTverskyFn.apply(
+                raw_obj,
+                bt_indices,
+                target_flat,
+                active_obj_flat,
+                ignore_pix,
+                vm_w,
+                obj_w,
+                is_vis_obj,
+                self.boundary_kernel,
+                self.boundary_tversky_beta,
+                self.boundary_focal_gamma,
+                chunk_frames,
+            )
 
         # 4. Auxiliary 1/8 supervision
         loss_aux = zero_scalar
@@ -1677,6 +2103,7 @@ class HardVOSLoss(nn.Module):
 
         # 4c. Mask-Quality IoU Head Supervision (`gt_iou` already computed inside chunked full-res forward!)
         loss_iou = zero_scalar
+        iou_raw_den = zero_scalar
         if pred_iou_raw is not None:
             if tuple(pred_iou_raw.shape) != (b, t, k):
                 raise ValueError(
@@ -1688,10 +2115,13 @@ class HardVOSLoss(nn.Module):
             iou_err = F.smooth_l1_loss(
                 pred_iou_flat, gt_iou, beta=self.iou_head_beta, reduction="none"
             )
-            loss_iou = (iou_err * iou_valid).sum() / iou_valid.sum().clamp_min(1.0)
+            iou_raw_den = iou_valid.sum().detach()
+            iou_den_floor = 1e-6 if self.ddp_sync_loss_denom else 1.0
+            loss_iou = (iou_err * iou_valid).sum() / iou_raw_den.clamp_min(iou_den_floor)
 
-        # 4d. Occlusion-Presence Head Supervision
+        # 4d. Occlusion-Presence Head Supervision (supports asymmetric gamma_neg & RF-DETR IA-BCE/QFL)
         loss_occ = zero_scalar
+        occ_raw_den = zero_scalar
         if self.occ_head_weight > 0.0:
             pred_occ_raw = outputs.get("pred_occ")
             if pred_occ_raw is not None:
@@ -1710,23 +2140,22 @@ class HardVOSLoss(nn.Module):
                         .index_select(0, bt_indices)
                     )
                     occ_valid = occ_valid * (~occ_unc_flat).float()
-                bce_occ = F.binary_cross_entropy_with_logits(pred_occ_flat, vis_tgt, reduction="none")
-                if self.occ_head_focal_gamma > 0.0:
-                    pt_occ = torch.exp(-bce_occ)
-                    focal_occ = ((1.0 - pt_occ) ** self.occ_head_focal_gamma) * bce_occ
-                else:
-                    focal_occ = bce_occ
-                if self.occ_head_pos_weight != 1.0:
-                    pos_w = torch.where(
-                        vis_tgt > 0.5,
-                        torch.full_like(vis_tgt, self.occ_head_pos_weight),
-                        torch.ones_like(vis_tgt),
-                    )
-                    focal_occ = focal_occ * pos_w
-                loss_occ = (focal_occ * occ_valid).sum() / occ_valid.sum().clamp_min(1.0)
+                focal_occ = _compute_occ_head_loss_elem(
+                    pred_occ_flat,
+                    vis_tgt,
+                    gt_iou if (self.occ_iou_alpha > 0.0 and gt_iou.shape[0] == n_sup) else None,
+                    focal_gamma_pos=self.occ_head_focal_gamma,
+                    focal_gamma_neg=self.occ_head_focal_gamma_neg,
+                    pos_weight=self.occ_head_pos_weight,
+                    iou_alpha=self.occ_iou_alpha,
+                )
+                occ_raw_den = occ_valid.sum().detach()
+                occ_den_floor = 1e-6 if self.ddp_sync_loss_denom else 1.0
+                loss_occ = (focal_occ * occ_valid).sum() / occ_raw_den.clamp_min(occ_den_floor)
 
         # 4e. Hard-Distractor Cosine Margin Loss
         loss_dist = zero_scalar
+        dist_raw_den = zero_scalar
         if disc_raw is not None:
             if disc_used_opt:
                 used_opt_keys.add("disc_s16_feats")
@@ -1757,7 +2186,35 @@ class HardVOSLoss(nn.Module):
             has_fg_16 = (fg_cnt.squeeze(-1) >= 0.5).float()
             has_bg_16 = bg_m.any(dim=-1).float()
             dist_valid = vm * is_vis_obj.float() * has_fg_16 * has_bg_16
-            loss_dist = (margin_viol * dist_valid).sum() / dist_valid.sum().clamp_min(1.0)
+            dist_raw_den = dist_valid.sum().detach()
+            dist_den_floor = 1e-6 if self.ddp_sync_loss_denom else 1.0
+            loss_dist = (margin_viol * dist_valid).sum() / dist_raw_den.clamp_min(dist_den_floor)
+
+        if self.ddp_sync_loss_denom:
+            loc_vec = torch.stack(
+                [
+                    core_denoms[0],
+                    core_denoms[1],
+                    core_denoms[2],
+                    core_denoms[3],
+                    core_denoms[4],
+                    iou_raw_den,
+                    occ_raw_den,
+                    dist_raw_den,
+                ]
+            )
+            avg_d = _sync_ddp_denoms(loc_vec)
+            loss_ce = loss_ce * (core_denoms[0].clamp_min(1e-6) / avg_d[0])
+            loss_dice = loss_dice * (core_denoms[1].clamp_min(1e-6) / avg_d[1])
+            loss_bce = loss_bce * (core_denoms[2].clamp_min(1e-6) / avg_d[2])
+            loss_empty = loss_empty * (core_denoms[3].clamp_min(1e-6) / avg_d[3])
+            vm_w_scale = core_denoms[4].clamp_min(1.0) / avg_d[4]
+            loss_boundary = loss_boundary * vm_w_scale
+            if self.aux_pass1_weight > 0.0 and p1_raw is not None and self.aux_pass1_unc_boost > 0.0:
+                loss_aux_pass1 = loss_aux_pass1 + 0.5 * loss_unc_focus * (vm_w_scale - 1.0)
+            loss_iou = loss_iou * (iou_raw_den.clamp_min(1e-6) / avg_d[5])
+            loss_occ = loss_occ * (occ_raw_den.clamp_min(1e-6) / avg_d[6])
+            loss_dist = loss_dist * (dist_raw_den.clamp_min(1e-6) / avg_d[7])
 
         # 4f. SAM-2.1 Multi-Mask Oracle Loss
         loss_multimask = zero_scalar
@@ -1810,6 +2267,37 @@ class HardVOSLoss(nn.Module):
 
             loss_multimask = loss_mm_mask + self.multimask_iou_weight * loss_mm_iou
 
+        # 4g. Opt-in Wave-29 P2 Re-Entry Wakeup s=16 Spatial Focal BCE (`reentry_logits_16` vs `y_bin_16`)
+        loss_reentry_aux = zero_scalar
+        if reentry_raw is not None:
+            used_opt_keys.add("reentry_logits_16")
+            hr, wr = int(reentry_raw.shape[-2]), int(reentry_raw.shape[-1])
+            re_flat = (
+                reentry_raw.float()
+                .reshape(b * t, k, hr, wr)
+                .index_select(0, bt_indices)
+                .clamp(-30.0, 30.0)
+            )
+            _, y_bin_re, vp_re = tiny_bufs[(hr, wr)]
+            bce_re = F.binary_cross_entropy_with_logits(re_flat, y_bin_re, reduction="none")
+            pt_re = torch.exp(-bce_re)
+            alpha_re = torch.where(
+                y_bin_re > 0.5, torch.full_like(bce_re, 0.75), torch.full_like(bce_re, 0.25)
+            )
+            focal_re = alpha_re * ((1.0 - pt_re) ** 2.0) * bce_re
+            vp_re_f = vp_re.float()
+            re_pix_cnt = vp_re_f.sum(dim=(-2, -1))
+            frame_re = (focal_re * vp_re_f).sum(dim=(-2, -1)) / re_pix_cnt.clamp_min(1.0)
+            re_valid = vm * (re_pix_cnt >= 1.0).float()
+            if occ_uncertain is not None:
+                re_unc_flat = (
+                    occ_uncertain.to(device=device, dtype=torch.bool)
+                    .reshape(b * t, k)
+                    .index_select(0, bt_indices)
+                )
+                re_valid = re_valid * (~re_unc_flat).float()
+            loss_reentry_aux = (frame_re * re_valid).sum() / re_valid.sum().clamp_min(1.0)
+
         total = (
             self.ce_weight * loss_ce
             + self.dice_weight * loss_dice
@@ -1822,6 +2310,7 @@ class HardVOSLoss(nn.Module):
             + self.occ_head_weight * loss_occ
             + self.distractor_margin_weight * loss_dist
             + self.multimask_oracle_weight * loss_multimask
+            + self.reentry_aux_weight * loss_reentry_aux
         )
         for opt_k in _OPTIONAL_HEAD_KEYS:
             if opt_k not in used_opt_keys:
@@ -1843,6 +2332,7 @@ class HardVOSLoss(nn.Module):
             "loss_dist": loss_dist.detach(),
             "loss_multimask": loss_multimask.detach(),
             "loss_multimask_iou": loss_mm_iou.detach(),
+            "loss_reentry_aux": loss_reentry_aux.detach(),
             "top_p": torch.tensor(top_p, device=device),
         }
 
@@ -1856,6 +2346,7 @@ class HardVOSLoss(nn.Module):
         progress: Optional[float] = None,
         seen_before: Optional[torch.Tensor] = None,
         occ_uncertain: Optional[torch.Tensor] = None,
+        slot_mask_ignore: Optional[torch.Tensor] = None,
     ) -> Dict[str, torch.Tensor]:
         cf = _resolve_loss_chunk_frames(self.chunk_frames)
         raw_obj_check = outputs["obj_logits"]
@@ -1875,6 +2366,7 @@ class HardVOSLoss(nn.Module):
                 seen_before=seen_before,
                 chunk_frames=cf,
                 occ_uncertain=occ_uncertain,
+                slot_mask_ignore=slot_mask_ignore,
             )
 
         obj_logits = outputs["obj_logits"].float()  # [B, T, K, H, W]
@@ -1897,6 +2389,7 @@ class HardVOSLoss(nn.Module):
                 w=w,
                 device=device,
                 seen_before=seen_before,
+                slot_mask_ignore=slot_mask_ignore,
             )
         )
 
@@ -1912,6 +2405,8 @@ class HardVOSLoss(nn.Module):
         obj_logits_flat = obj_logits.reshape(b * t, k, h, w)[bt_mask]
 
         if logits_flat.shape[0] == 0 or k == 0:
+            if self.ddp_sync_loss_denom:
+                _sync_ddp_denoms(torch.zeros((8,), device=device, dtype=torch.float32))
             zero = obj_logits.sum() * 0.0
             if logits.requires_grad:
                 zero = zero + logits.sum() * 0.0
@@ -1937,6 +2432,7 @@ class HardVOSLoss(nn.Module):
                 "loss_dist": zero.detach(),
                 "loss_multimask": zero.detach(),
                 "loss_multimask_iou": zero.detach(),
+                "loss_reentry_aux": zero.detach(),
                 "top_p": torch.tensor(top_p, device=device),
             }
 
@@ -1974,6 +2470,8 @@ class HardVOSLoss(nn.Module):
             or self.distractor_margin_weight > 0.0
             or self.multimask_oracle_weight > 0.0
             or self.hard_frame_mine_alpha > 0.0
+            or self.ohem_visible_only
+            or self.dice_visible_only
         )
         if need_area_stats:
             fg_pix_count = (target_bin * vp_f).sum(dim=(-2, -1))  # [N_sup, K]
@@ -1984,10 +2482,10 @@ class HardVOSLoss(nn.Module):
             boost = raw_boost.clamp(min=1.0, max=self.tiny_obj_loss_boost)
             obj_w = torch.where(is_vis_obj, boost, torch.ones_like(boost))
             vm_w = vm * obj_w
-            dice_valid_mask: torch.Tensor = vm_w
+            dice_valid_mask: torch.Tensor = (vm_w * is_vis_obj.float()) if self.dice_visible_only else vm_w
         else:
             vm_w = vm
-            dice_valid_mask = active_obj_valid
+            dice_valid_mask = is_vis_obj if self.dice_visible_only else active_obj_valid
 
         # 1–3. Bootstrapped Multi-Object CE + Per-Object Soft Dice + Binary BCE
         # (Optionally weighted per supervised frame by Wave-19 Online Hard-Frame Mining.)
@@ -2001,35 +2499,53 @@ class HardVOSLoss(nn.Module):
         bce_pix = F.binary_cross_entropy_with_logits(obj_logits_safe, target_bin, reduction="none")
         bce_map = (bce_pix * vp_f).sum(dim=(-2, -1)) / vp_f.sum(dim=(-2, -1)).clamp_min(1.0)
 
-        if self.hard_frame_mine_alpha > 0.0:
+        den_floor = 1e-6 if self.ddp_sync_loss_denom else 1.0
+        vm_raw_den = vm.sum().detach()
+        vm_w_raw_den = vm_w.sum().detach()
+        if self.hard_frame_mine_alpha > 0.0 or self.ohem_visible_only or self.dice_visible_only or self.ddp_sync_loss_denom:
             ce_num_f, ce_den_f = self.ce_loss.forward_per_frame(logits_sup, target_ce, top_p=top_p)
             dice_nk = self.dice_loss.forward_per_object(probs_fg, target_bin, valid_pixels=valid_pix_4d)
-            with torch.no_grad():
-                ce_f = ce_num_f / ce_den_f.clamp_min(1.0)
-                vm_f_sum = vm_w.sum(dim=1).clamp_min(1.0)
-                dice_f = (dice_nk * vm_w).sum(dim=1) / vm_f_sum
-                bce_f = (bce_map * vm_w).sum(dim=1) / vm_f_sum
-                loss_f = (
-                    self.ce_weight * ce_f
-                    + self.dice_weight * dice_f
-                    + self.bce_weight * bce_f
-                )  # [N_sup], strictly detached
-                valid_f_flt = (
-                    (valid_pix_count.squeeze(1) >= 1.0) & (vm.sum(dim=1) >= 0.5)
-                ).float()
-                n_valid_f = valid_f_flt.sum()
-                mean_loss = (loss_f * valid_f_flt).sum() / n_valid_f.clamp_min(1.0)
-                active_mining = (n_valid_f >= 1.5) & (mean_loss > 1e-8)
-                ratio = loss_f / mean_loss.clamp_min(1e-8)
-                w_raw = (1.0 + self.hard_frame_mine_alpha * (ratio - 1.0)).clamp(0.5, 2.5)
-                w_frame = torch.where(active_mining, w_raw, torch.ones_like(w_raw)) * valid_f_flt
+            vis_any_f = is_vis_obj.any(dim=1).float()
+            dice_vm_w = (vm_w * is_vis_obj.float()) if self.dice_visible_only else vm_w
+            if self.hard_frame_mine_alpha > 0.0:
+                with torch.no_grad():
+                    ce_f = ce_num_f / ce_den_f.clamp_min(1.0)
+                    if self.ohem_visible_only:
+                        ce_f = ce_f * vis_any_f
+                    vm_f_sum = vm_w.sum(dim=1).clamp_min(1.0)
+                    dice_f_sum = dice_vm_w.sum(dim=1).clamp_min(1.0)
+                    dice_f = (dice_nk * dice_vm_w).sum(dim=1) / dice_f_sum
+                    bce_f = (bce_map * vm_w).sum(dim=1) / vm_f_sum
+                    loss_f = (
+                        self.ce_weight * ce_f
+                        + self.dice_weight * dice_f
+                        + self.bce_weight * bce_f
+                    )  # [N_sup], strictly detached
+                    valid_f_flt = (
+                        (valid_pix_count.squeeze(1) >= 1.0) & (vm.sum(dim=1) >= 0.5)
+                    ).float()
+                    n_valid_f = valid_f_flt.sum()
+                    mean_loss = (loss_f * valid_f_flt).sum() / n_valid_f.clamp_min(1.0)
+                    active_mining = (n_valid_f >= 1.5) & (mean_loss > 1e-8)
+                    ratio = loss_f / mean_loss.clamp_min(1e-8)
+                    w_raw = (1.0 + self.hard_frame_mine_alpha * (ratio - 1.0)).clamp(0.5, 2.5)
+                    w_frame = torch.where(active_mining, w_raw, torch.ones_like(w_raw)) * valid_f_flt
+            else:
+                w_frame = torch.ones((logits_sup.shape[0],), device=device, dtype=torch.float32)
 
-            loss_ce = (ce_num_f * w_frame).sum() / (ce_den_f * w_frame).sum().clamp_min(1.0)
+            w_ce_frame = w_frame * vis_any_f if self.ohem_visible_only else w_frame
+            dice_wf = dice_vm_w * w_frame.unsqueeze(1)
             vm_wf = vm_w * w_frame.unsqueeze(1)
-            vm_wf_denom = vm_wf.sum().clamp_min(1.0)
-            loss_dice = (dice_nk * vm_wf).sum() / vm_wf_denom
-            loss_bce = (bce_map * vm_wf).sum() / vm_wf_denom
+            ce_raw_den = (ce_den_f * w_ce_frame).sum().detach()
+            dice_raw_den = dice_wf.sum().detach()
+            bce_raw_den = vm_wf.sum().detach()
+            loss_ce = (ce_num_f * w_ce_frame).sum() / ce_raw_den.clamp_min(den_floor)
+            loss_dice = (dice_nk * dice_wf).sum() / dice_raw_den.clamp_min(den_floor)
+            loss_bce = (bce_map * vm_wf).sum() / bce_raw_den.clamp_min(den_floor)
         else:
+            ce_raw_den = torch.zeros((), device=device, dtype=torch.float32)
+            dice_raw_den = vm_w_raw_den
+            bce_raw_den = vm_w_raw_den
             loss_ce = self.ce_loss(logits_sup, target_ce, top_p=top_p)
             loss_dice = self.dice_loss(
                 probs_fg, target_bin, valid_mask=dice_valid_mask, valid_pixels=valid_pix_4d
@@ -2050,11 +2566,15 @@ class HardVOSLoss(nn.Module):
                 torch.full_like(obj_logits_safe, NEG_INF_LOGIT),
             ).reshape(obj_logits_safe.shape[0], k, h * w)
             top_z = torch.topk(emp_logits, k=k_emp, dim=-1, sorted=False).values
-            top_pen = F.softplus(top_z + self.empty_max_logit_margin)
+            s_pen = F.softplus(top_z + self.empty_max_logit_margin)
+            if self.empty_softcap_tau > 0.0:
+                top_pen = self.empty_softcap_tau * torch.tanh(s_pen / self.empty_softcap_tau)
+            else:
+                top_pen = s_pen
             k_eff = valid_pix_count.clamp(min=1.0, max=float(k_emp))
             frame_empty = top_pen.sum(dim=-1) / k_eff  # [N_sup, K]
             emp_w = is_empty_obj.float()
-            loss_empty = (frame_empty * emp_w).sum() / vm.sum().clamp_min(1.0)
+            loss_empty = (frame_empty * emp_w).sum() / vm_raw_den.clamp_min(den_floor)
 
         # 3c. Opt-in Morphological Boundary-Band GT Loss (BCE + Soft-Dice on narrow contour band)
         # Strictly restricted to visible supervised objects (`gt_vis == 1`) & non-void/non-prompt
@@ -2075,8 +2595,21 @@ class HardVOSLoss(nn.Module):
             bce_band = (bce_pix * band_valid).sum(dim=(-2, -1)) / band_pix_count.clamp_min(1.0)
             p_sig = torch.sigmoid(obj_logits_safe)
             inter_b = (p_sig * target_bin * band_valid).sum(dim=(-2, -1))
-            denom_b = (p_sig * band_valid).sum(dim=(-2, -1)) + (target_bin * band_valid).sum(dim=(-2, -1))
-            dice_band = 1.0 - (2.0 * inter_b + 1.0) / (denom_b + 1.0)
+            if self._use_focal_tversky_bnd:
+                w_pb = 2.0 * (1.0 - self.boundary_tversky_beta)
+                w_yb = 2.0 * self.boundary_tversky_beta
+                denom_b = (
+                    w_pb * (p_sig * band_valid).sum(dim=(-2, -1))
+                    + w_yb * (target_bin * band_valid).sum(dim=(-2, -1))
+                )
+                t_idx_b = (2.0 * inter_b + 1.0) / (denom_b + 1.0)
+                if self.boundary_focal_gamma == 1.0:
+                    dice_band = 1.0 - t_idx_b
+                else:
+                    dice_band = (1.0 - t_idx_b).clamp_min(1e-7).pow(self.boundary_focal_gamma)
+            else:
+                denom_b = (p_sig * band_valid).sum(dim=(-2, -1)) + (target_bin * band_valid).sum(dim=(-2, -1))
+                dice_band = 1.0 - (2.0 * inter_b + 1.0) / (denom_b + 1.0)
             obj_bnd_loss = 0.5 * (bce_band + dice_band)  # [N_sup, K]
             bnd_w = is_vis_bnd.float() * (obj_w if self.tiny_obj_loss_boost > 1.0 else 1.0)
             loss_boundary = (obj_bnd_loss * bnd_w).sum() / vm_w.sum().clamp_min(1.0)
@@ -2121,6 +2654,7 @@ class HardVOSLoss(nn.Module):
         # to `aux_logits_8` on Wave-13/14 models. Optionally supervises `unc_logits` if present.
         loss_aux_pass1 = obj_logits.sum() * 0.0
         loss_unc = obj_logits.sum() * 0.0
+        loss_unc_focus_e: Optional[torch.Tensor] = None
         used_opt_keys: set[str] = set()
         if self.aux_pass1_weight > 0.0:
             p1_key, p1_raw = _extract_pass1_logits(outputs)
@@ -2181,8 +2715,8 @@ class HardVOSLoss(nn.Module):
                             u1_full = u1_c
                         w_unc_pix = (1.0 + self.aux_pass1_unc_boost * u1_full) * vp_f
                     bce_unc_map = (bce_pix * w_unc_pix).sum(dim=(-2, -1)) / w_unc_pix.sum(dim=(-2, -1)).clamp_min(1.0)
-                    loss_unc_focus = (bce_unc_map * vm_w).sum() / vm_w.sum().clamp_min(1.0)
-                    loss_aux_pass1 = 0.5 * loss_p1_coarse + 0.5 * loss_unc_focus
+                    loss_unc_focus_e = (bce_unc_map * vm_w).sum() / vm_w.sum().clamp_min(1.0)
+                    loss_aux_pass1 = 0.5 * loss_p1_coarse + 0.5 * loss_unc_focus_e
                 else:
                     loss_aux_pass1 = loss_p1_coarse
 
@@ -2241,36 +2775,47 @@ class HardVOSLoss(nn.Module):
 
         # 4c. Opt-in Wave-17 Mask-Quality IoU Head Supervision (`pred_iou` in [0, 1] vs exact detached frame IoU)
         loss_iou = obj_logits.sum() * 0.0
-        if self.iou_head_weight > 0.0:
-            pred_iou_raw = outputs.get("pred_iou")
-            if pred_iou_raw is not None:
-                if tuple(pred_iou_raw.shape) != (b, t, k):
-                    raise ValueError(
-                        f"Expected pred_iou shape {(b, t, k)}, got {tuple(pred_iou_raw.shape)}"
-                    )
-                used_opt_keys.add("pred_iou")
-                pred_iou_flat = pred_iou_raw.float().reshape(b * t, k)[bt_mask].clamp(0.0, 1.0)
-                with torch.no_grad():
-                    logits_safe_iou = torch.where(
-                        torch.isfinite(logits_sup),
-                        logits_sup,
-                        torch.full_like(logits_sup, NEG_INF_LOGIT),
-                    )
-                    pred_cls = logits_safe_iou.detach().argmax(dim=1)  # [N_sup, H, W]
-                    obj_ids_1k = torch.arange(1, k + 1, device=device, dtype=pred_cls.dtype).view(1, k, 1, 1)
-                    pred_bin_k = ((pred_cls.unsqueeze(1) == obj_ids_1k) & valid_pix_4d).float()
-                    gt_bin_k = target_bin * vp_f
-                    inter_k = (pred_bin_k * gt_bin_k).sum(dim=(-2, -1))
-                    union_k = (pred_bin_k + gt_bin_k - pred_bin_k * gt_bin_k).sum(dim=(-2, -1)).clamp_min(1.0)
-                    gt_iou = (inter_k / union_k).clamp(0.0, 1.0)
-                iou_valid = vm * is_vis_obj.float()  # strictly non-prompt, valid, seen, gt_vis == 1
-                iou_err = F.smooth_l1_loss(
-                    pred_iou_flat, gt_iou, beta=self.iou_head_beta, reduction="none"
+        iou_raw_den = torch.zeros((), device=device, dtype=torch.float32)
+        pred_iou_raw_e = outputs.get("pred_iou") if self.iou_head_weight > 0.0 else None
+        need_occ_iou_e = (
+            self.occ_head_weight > 0.0
+            and self.occ_iou_alpha > 0.0
+            and outputs.get("pred_occ") is not None
+        )
+        gt_iou_e: Optional[torch.Tensor] = None
+        if (pred_iou_raw_e is not None) or need_occ_iou_e:
+            with torch.no_grad():
+                logits_safe_iou = torch.where(
+                    torch.isfinite(logits_sup),
+                    logits_sup,
+                    torch.full_like(logits_sup, NEG_INF_LOGIT),
                 )
-                loss_iou = (iou_err * iou_valid).sum() / iou_valid.sum().clamp_min(1.0)
+                pred_cls = logits_safe_iou.detach().argmax(dim=1)  # [N_sup, H, W]
+                obj_ids_1k = torch.arange(1, k + 1, device=device, dtype=pred_cls.dtype).view(1, k, 1, 1)
+                pred_bin_k = ((pred_cls.unsqueeze(1) == obj_ids_1k) & valid_pix_4d).float()
+                gt_bin_k = target_bin * vp_f
+                inter_k = (pred_bin_k * gt_bin_k).sum(dim=(-2, -1))
+                union_k = (pred_bin_k + gt_bin_k - pred_bin_k * gt_bin_k).sum(dim=(-2, -1)).clamp_min(1.0)
+                gt_iou_e = (inter_k / union_k).clamp(0.0, 1.0)
 
-        # 4d. Opt-in Wave-17 Occlusion-Presence Head Supervision (`pred_occ` visibility logits vs exact gt_vis)
+        if pred_iou_raw_e is not None:
+            assert gt_iou_e is not None
+            if tuple(pred_iou_raw_e.shape) != (b, t, k):
+                raise ValueError(
+                    f"Expected pred_iou shape {(b, t, k)}, got {tuple(pred_iou_raw_e.shape)}"
+                )
+            used_opt_keys.add("pred_iou")
+            pred_iou_flat = pred_iou_raw_e.float().reshape(b * t, k)[bt_mask].clamp(0.0, 1.0)
+            iou_valid = vm * is_vis_obj.float()  # strictly non-prompt, valid, seen, gt_vis == 1
+            iou_err = F.smooth_l1_loss(
+                pred_iou_flat, gt_iou_e, beta=self.iou_head_beta, reduction="none"
+            )
+            iou_raw_den = iou_valid.sum().detach()
+            loss_iou = (iou_err * iou_valid).sum() / iou_raw_den.clamp_min(den_floor)
+
+        # 4d. Opt-in Wave-17/29 Occlusion-Presence Head Supervision (`pred_occ` vs gt_vis / IA-BCE gt_iou)
         loss_occ = obj_logits.sum() * 0.0
+        occ_raw_den = torch.zeros((), device=device, dtype=torch.float32)
         if self.occ_head_weight > 0.0:
             pred_occ_raw = outputs.get("pred_occ")
             if pred_occ_raw is not None:
@@ -2285,23 +2830,21 @@ class HardVOSLoss(nn.Module):
                 if occ_uncertain is not None:
                     occ_unc_flat = occ_uncertain.to(device=device, dtype=torch.bool).reshape(b * t, k)[bt_mask]
                     occ_valid = occ_valid * (~occ_unc_flat).float()
-                bce_occ = F.binary_cross_entropy_with_logits(pred_occ_flat, vis_tgt, reduction="none")
-                if self.occ_head_focal_gamma > 0.0:
-                    pt_occ = torch.exp(-bce_occ)
-                    focal_occ = ((1.0 - pt_occ) ** self.occ_head_focal_gamma) * bce_occ
-                else:
-                    focal_occ = bce_occ
-                if self.occ_head_pos_weight != 1.0:
-                    pos_w = torch.where(
-                        vis_tgt > 0.5,
-                        torch.full_like(vis_tgt, self.occ_head_pos_weight),
-                        torch.ones_like(vis_tgt),
-                    )
-                    focal_occ = focal_occ * pos_w
-                loss_occ = (focal_occ * occ_valid).sum() / occ_valid.sum().clamp_min(1.0)
+                focal_occ = _compute_occ_head_loss_elem(
+                    pred_occ_flat,
+                    vis_tgt,
+                    gt_iou_e if self.occ_iou_alpha > 0.0 else None,
+                    focal_gamma_pos=self.occ_head_focal_gamma,
+                    focal_gamma_neg=self.occ_head_focal_gamma_neg,
+                    pos_weight=self.occ_head_pos_weight,
+                    iou_alpha=self.occ_iou_alpha,
+                )
+                occ_raw_den = occ_valid.sum().detach()
+                loss_occ = (focal_occ * occ_valid).sum() / occ_raw_den.clamp_min(den_floor)
 
         # 4e. Opt-in Wave-17 Hard-Distractor Cosine Margin Loss (`L_dist` on `disc_s16_feats` or `feat_16`)
         loss_dist = obj_logits.sum() * 0.0
+        dist_raw_den = torch.zeros((), device=device, dtype=torch.float32)
         if self.distractor_margin_weight > 0.0:
             disc_raw = outputs.get("disc_s16_feats")
             if disc_raw is not None:
@@ -2352,7 +2895,34 @@ class HardVOSLoss(nn.Module):
                 has_fg_16 = (fg_cnt.squeeze(-1) >= 0.5).float()
                 has_bg_16 = bg_m.any(dim=-1).float()
                 dist_valid = vm * is_vis_obj.float() * has_fg_16 * has_bg_16
-                loss_dist = (margin_viol * dist_valid).sum() / dist_valid.sum().clamp_min(1.0)
+                dist_raw_den = dist_valid.sum().detach()
+                loss_dist = (margin_viol * dist_valid).sum() / dist_raw_den.clamp_min(den_floor)
+
+        if self.ddp_sync_loss_denom:
+            loc_vec_e = torch.stack(
+                [
+                    ce_raw_den,
+                    dice_raw_den,
+                    bce_raw_den,
+                    vm_raw_den,
+                    vm_w_raw_den,
+                    iou_raw_den,
+                    occ_raw_den,
+                    dist_raw_den,
+                ]
+            )
+            avg_d_e = _sync_ddp_denoms(loc_vec_e)
+            loss_ce = loss_ce * (ce_raw_den.clamp_min(1e-6) / avg_d_e[0])
+            loss_dice = loss_dice * (dice_raw_den.clamp_min(1e-6) / avg_d_e[1])
+            loss_bce = loss_bce * (bce_raw_den.clamp_min(1e-6) / avg_d_e[2])
+            loss_empty = loss_empty * (vm_raw_den.clamp_min(1e-6) / avg_d_e[3])
+            vm_w_scale_e = vm_w_raw_den.clamp_min(1.0) / avg_d_e[4]
+            loss_boundary = loss_boundary * vm_w_scale_e
+            if loss_unc_focus_e is not None:
+                loss_aux_pass1 = loss_aux_pass1 + 0.5 * loss_unc_focus_e * (vm_w_scale_e - 1.0)
+            loss_iou = loss_iou * (iou_raw_den.clamp_min(1e-6) / avg_d_e[5])
+            loss_occ = loss_occ * (occ_raw_den.clamp_min(1e-6) / avg_d_e[6])
+            loss_dist = loss_dist * (dist_raw_den.clamp_min(1e-6) / avg_d_e[7])
 
         # 4f. Opt-in Wave-18 SAM-2.1 Multi-Mask Oracle Loss (`multimask_logits [B,T,K,M,Hm,Wm]` + `multimask_iou [B,T,K,M]`)
         loss_multimask = obj_logits.sum() * 0.0
@@ -2424,6 +2994,44 @@ class HardVOSLoss(nn.Module):
 
                 loss_multimask = loss_mm_mask + self.multimask_iou_weight * loss_mm_iou
 
+        # 4g. Opt-in Wave-29 P2 Re-Entry Wakeup s=16 Spatial Focal BCE (`reentry_logits_16` vs `y_bin_16`)
+        loss_reentry_aux = obj_logits.sum() * 0.0
+        if self.reentry_aux_weight > 0.0:
+            reentry_raw = outputs.get("reentry_logits_16")
+            if reentry_raw is not None:
+                if reentry_raw.ndim != 5 or reentry_raw.shape[:3] != (b, t, k):
+                    raise ValueError(
+                        f"Expected 5D reentry_logits_16 [B, T, K, H16, W16] matching {(b, t, k)}, "
+                        f"got {tuple(reentry_raw.shape)}"
+                    )
+                used_opt_keys.add("reentry_logits_16")
+                hr, wr = int(reentry_raw.shape[-2]), int(reentry_raw.shape[-1])
+                re_flat = reentry_raw.float().reshape(b * t, k, hr, wr)[bt_mask].clamp(-30.0, 30.0)
+                is_vis_re = active_obj_valid & ((target_bin * vp_f).sum(dim=(-2, -1)) >= 0.5)
+                _, y_bin_re, vp_re = _downsample_gt_tiny_safe(
+                    target_bin=target_bin,
+                    vp_f=vp_f,
+                    is_vis_obj=is_vis_re,
+                    size_hw=(hr, wr),
+                )
+                bce_re = F.binary_cross_entropy_with_logits(re_flat, y_bin_re, reduction="none")
+                pt_re = torch.exp(-bce_re)
+                alpha_re = torch.where(
+                    y_bin_re > 0.5, torch.full_like(bce_re, 0.75), torch.full_like(bce_re, 0.25)
+                )
+                focal_re = alpha_re * ((1.0 - pt_re) ** 2.0) * bce_re
+                vp_re_f = vp_re.float()
+                re_pix_cnt = vp_re_f.sum(dim=(-2, -1))
+                frame_re = (focal_re * vp_re_f).sum(dim=(-2, -1)) / re_pix_cnt.clamp_min(1.0)
+                re_valid = vm * (re_pix_cnt >= 1.0).float()
+                if occ_uncertain is not None:
+                    re_unc_flat = (
+                        occ_uncertain.to(device=device, dtype=torch.bool)
+                        .reshape(b * t, k)[bt_mask]
+                    )
+                    re_valid = re_valid * (~re_unc_flat).float()
+                loss_reentry_aux = (frame_re * re_valid).sum() / re_valid.sum().clamp_min(1.0)
+
         total = (
             self.ce_weight * loss_ce
             + self.dice_weight * loss_dice
@@ -2436,6 +3044,7 @@ class HardVOSLoss(nn.Module):
             + self.occ_head_weight * loss_occ
             + self.distractor_margin_weight * loss_dist
             + self.multimask_oracle_weight * loss_multimask
+            + self.reentry_aux_weight * loss_reentry_aux
         )
         # DDP(static_graph=True) safety: zero-touch any unused optional Wave-15/17/18 head outputs
         for opt_k in _OPTIONAL_HEAD_KEYS:
@@ -2458,6 +3067,7 @@ class HardVOSLoss(nn.Module):
             "loss_dist": loss_dist.detach(),
             "loss_multimask": loss_multimask.detach(),
             "loss_multimask_iou": loss_mm_iou.detach(),
+            "loss_reentry_aux": loss_reentry_aux.detach(),
             "top_p": torch.tensor(top_p, device=device),
         }
 
@@ -3467,6 +4077,8 @@ class DistillVOSLoss(nn.Module):
         empty_topk_pixels: int = 1024,
         boundary_loss_weight: float = 0.0,
         boundary_kernel: int = 5,
+        boundary_tversky_beta: float = 0.5,
+        boundary_focal_gamma: float = 1.0,
         tiny_obj_loss_boost: float = 1.0,
         tiny_obj_area_thresh: float = 0.025,
         aux_pass1_weight: float = 0.0,
@@ -3476,6 +4088,12 @@ class DistillVOSLoss(nn.Module):
         occ_head_weight: float = 0.0,
         occ_head_focal_gamma: float = 2.0,
         occ_head_pos_weight: float = 1.0,
+        occ_head_focal_gamma_neg: Optional[float] = None,
+        occ_iou_alpha: float = 0.0,
+        empty_softcap_tau: float = 0.0,
+        ohem_visible_only: bool = False,
+        dice_visible_only: bool = False,
+        ddp_sync_loss_denom: bool = False,
         distractor_margin_weight: float = 0.0,
         distractor_margin: float = 0.25,
         distractor_topk: int = 32,
@@ -3555,6 +4173,7 @@ class DistillVOSLoss(nn.Module):
         self_kd_schedule: str = "constant",
         self_kd_min_ratio: float = 0.0,
         self_kd_ens_alpha: float = 0.5,
+        reentry_aux_weight: float = 0.0,
         loss_chunk_frames: Optional[int] = None,
     ) -> None:
         super().__init__()
@@ -3675,6 +4294,8 @@ class DistillVOSLoss(nn.Module):
             empty_topk_pixels=empty_topk_pixels,
             boundary_loss_weight=boundary_loss_weight,
             boundary_kernel=boundary_kernel,
+            boundary_tversky_beta=boundary_tversky_beta,
+            boundary_focal_gamma=boundary_focal_gamma,
             tiny_obj_loss_boost=tiny_obj_loss_boost,
             tiny_obj_area_thresh=tiny_obj_area_thresh,
             aux_pass1_weight=aux_pass1_weight,
@@ -3684,6 +4305,12 @@ class DistillVOSLoss(nn.Module):
             occ_head_weight=occ_head_weight,
             occ_head_focal_gamma=occ_head_focal_gamma,
             occ_head_pos_weight=occ_head_pos_weight,
+            occ_head_focal_gamma_neg=occ_head_focal_gamma_neg,
+            occ_iou_alpha=occ_iou_alpha,
+            empty_softcap_tau=empty_softcap_tau,
+            ohem_visible_only=ohem_visible_only,
+            dice_visible_only=dice_visible_only,
+            ddp_sync_loss_denom=ddp_sync_loss_denom,
             distractor_margin_weight=distractor_margin_weight,
             distractor_margin=distractor_margin,
             distractor_topk=distractor_topk,
@@ -3692,6 +4319,7 @@ class DistillVOSLoss(nn.Module):
             multimask_iou_beta=multimask_iou_beta,
             hard_frame_mine_alpha=hard_frame_mine_alpha,
             tversky_beta=tversky_beta,
+            reentry_aux_weight=reentry_aux_weight,
             chunk_frames=loss_chunk_frames,
         )
         self.feature_kd = MultiScaleFeatureKDLoss(
@@ -3949,6 +4577,8 @@ class DistillVOSLoss(nn.Module):
         sup_loss_scale: Optional[torch.Tensor | float] = None,
         all_frame_loss_scale: Optional[torch.Tensor | float] = None,
         occ_uncertain: Optional[torch.Tensor] = None,
+        slot_mask_ignore: Optional[torch.Tensor] = None,
+        gt_sup_loss_scale: Optional[torch.Tensor | float] = None,
     ) -> Dict[str, torch.Tensor]:
         """Compute total video distillation loss and full metric breakdown."""
         st = self.current_stage_state(progress)
@@ -3995,6 +4625,7 @@ class DistillVOSLoss(nn.Module):
             "loss_dist": zero.detach(),
             "loss_multimask": zero.detach(),
             "loss_multimask_iou": zero.detach(),
+            "loss_reentry_aux": zero.detach(),
             "loss_feat": zero.detach(),
             "loss_aux_feat": zero.detach(),
             "loss_s8_feat": zero.detach(),
@@ -4027,10 +4658,12 @@ class DistillVOSLoss(nn.Module):
                 progress=progress,
                 seen_before=seen_before,
                 occ_uncertain=occ_uncertain,
+                slot_mask_ignore=slot_mask_ignore,
             )
             gt_term = w_gt * gt_res["loss"]
-            if sup_loss_scale is not None:
-                gt_term = gt_term * sup_loss_scale
+            _gt_scale = gt_sup_loss_scale if gt_sup_loss_scale is not None else sup_loss_scale
+            if _gt_scale is not None:
+                gt_term = gt_term * _gt_scale
             total = total + gt_term
             out["loss_gt"] = gt_res["loss"].detach()
             out["loss_ce"] = gt_res["loss_ce"]
@@ -4046,6 +4679,7 @@ class DistillVOSLoss(nn.Module):
             out["loss_dist"] = gt_res["loss_dist"]
             out["loss_multimask"] = gt_res["loss_multimask"]
             out["loss_multimask_iou"] = gt_res["loss_multimask_iou"]
+            out["loss_reentry_aux"] = gt_res["loss_reentry_aux"]
             out["top_p"] = gt_res["top_p"]
         else:
             # DDP(static_graph=True) safety when HardVOSLoss is skipped (backbone_only_mode or w_gt == 0)

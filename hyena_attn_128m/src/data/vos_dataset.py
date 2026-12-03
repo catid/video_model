@@ -3770,10 +3770,12 @@ class VOSTrainClipDataset(Dataset):
         frame_indices = self._sample_frame_indices(video, rng)
         ds_name = str(video.get("dataset", "unknown"))
         tar_occ_unc: Optional[np.ndarray] = None
+        tar_slot_ign: Optional[np.ndarray] = None
         extra_bool_masks: Dict[str, np.ndarray] = {}
         file_lineage_map: Dict[str, Set[str]] = {}
         if video.get("storage") == "ustar_tar":
             tar_occ_buf: List[np.ndarray] = []
+            tar_slot_ign_buf: List[np.ndarray] = []
             tar_dist_buf: Optional[List[np.ndarray]] = [] if self.return_distractor_masks else None
             eff_lk_pre = self._eff_aug_prob("lookalike_paste_prob", self.lookalike_paste_prob, ds_name)
             tar_excl_buf: Optional[List[np.ndarray]] = (
@@ -3789,12 +3791,15 @@ class VOSTrainClipDataset(Dataset):
                 allow_void_ignore=True,
                 val_mode=False,
                 out_occ_uncertain=tar_occ_buf,
+                out_slot_mask_ignore=tar_slot_ign_buf,
                 exclude_nested_part_whole=self.exclude_nested_part_whole,
                 out_distractor_masks=tar_dist_buf,
                 out_excluded_lineage_masks=tar_excl_buf,
             )
             if tar_occ_buf:
                 tar_occ_unc = tar_occ_buf[0]
+            if tar_slot_ign_buf:
+                tar_slot_ign = tar_slot_ign_buf[0]
             if tar_dist_buf:
                 extra_bool_masks["distractor"] = tar_dist_buf[0]
             if tar_excl_buf and tar_excl_buf[0].any():
@@ -3866,6 +3871,7 @@ class VOSTrainClipDataset(Dataset):
         has_prompt = torch.zeros((t_len, k_max), dtype=torch.bool)
         valid_objects = torch.zeros((k_max,), dtype=torch.bool)
         occ_uncertain = torch.zeros((t_len, k_max), dtype=torch.bool)
+        slot_mask_ignore = torch.zeros((t_len, k_max), dtype=torch.bool)
 
         claimed_prompt: Optional[np.ndarray] = None
         placed_oids: Set[int] = set()
@@ -3917,6 +3923,14 @@ class VOSTrainClipDataset(Dataset):
                 occ_uncertain[:, slot_idx] = torch.from_numpy(
                     tar_occ_unc[:, raw_oid - 1] & (per_frame_area == 0)
                 )
+            if (
+                tar_slot_ign is not None
+                and raw_oid not in synthetic_oids
+                and 1 <= raw_oid <= tar_slot_ign.shape[1]
+            ):
+                slot_mask_ignore[:, slot_idx] = torch.from_numpy(
+                    tar_slot_ign[:, raw_oid - 1] & (per_frame_area == 0)
+                )
             slot_idx += 1
 
         void_mask = raw_masks == 255
@@ -3934,6 +3948,7 @@ class VOSTrainClipDataset(Dataset):
             "has_prompt": has_prompt,
             "valid_objects": valid_objects,
             "occ_uncertain": occ_uncertain,
+            "slot_mask_ignore": slot_mask_ignore,
             "uid": str(video.get("uid", f"vid_{vid_idx}")),
             "dataset": str(video.get("dataset", "unknown")),
         }

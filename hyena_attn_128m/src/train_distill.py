@@ -2392,6 +2392,8 @@ def main() -> None:
     parser.add_argument("--empty-max-logit-margin", type=float, default=None, help="Empty-frame max-logit softplus margin (default 1.0)")
     parser.add_argument("--boundary-loss-weight", type=float, default=None, help="Opt-in morphological boundary-band GT loss weight (default 0.0)")
     parser.add_argument("--boundary-kernel", type=int, default=None, help="Morphological boundary-band odd kernel size (default 5)")
+    parser.add_argument("--boundary-tversky-beta", type=float, default=None, help="Opt-in Wave-29 P3 boundary-band recall-balanced Tversky beta in (0, 1) (default 0.50 = legacy SoftDice)")
+    parser.add_argument("--boundary-focal-gamma", type=float, default=None, help="Opt-in Wave-29 P3 boundary-band Focal-Tversky exponent gamma > 0 (default 1.0 = legacy non-focal)")
     parser.add_argument("--tiny-obj-loss-boost", type=float, default=None, help="Opt-in small-object (<2.5%% area) GT loss boost cap (default 1.0)")
     parser.add_argument("--tiny-obj-area-thresh", type=float, default=None, help="Small-object area threshold for loss boost (default 0.025)")
     parser.add_argument("--aux-pass1-weight", type=float, default=None, help="Opt-in Wave-15 Pass-1 coarse-mask & margin-uncertainty aux loss weight (default 0.0)")
@@ -2400,6 +2402,12 @@ def main() -> None:
     parser.add_argument("--iou-head-beta", type=float, default=None, help="Wave-17 pred_iou SmoothL1 beta (default 0.1)")
     parser.add_argument("--occ-head-weight", type=float, default=None, help="Opt-in Wave-17 pred_occ symmetric Focal-BCE visibility head weight (default 0.0)")
     parser.add_argument("--occ-head-focal-gamma", type=float, default=None, help="Wave-17 pred_occ symmetric focal gamma (default 2.0)")
+    parser.add_argument("--occ-head-focal-gamma-neg", type=float, default=None, help="Opt-in Wave-29 asymmetric negative-class focal gamma for pred_occ (None = symmetric occ_head_focal_gamma)")
+    parser.add_argument("--occ-iou-alpha", type=float, default=None, help="Opt-in Wave-29 RF-DETR IA-BCE/QFL IoU target blend alpha in [0, 1] for pred_occ (default 0.0)")
+    parser.add_argument("--empty-softcap-tau", type=float, default=None, help="Opt-in Wave-29 smooth tanh soft-cap tau for empty-frame max-logit loss (0.0 = legacy unbounded softplus)")
+    parser.add_argument("--ohem-visible-only", nargs="?", const=True, type=_parse_bool_arg, default=None, help="Opt-in Wave-29 exclude all-absent frames from full-res OHEM CE (default false)")
+    parser.add_argument("--dice-visible-only", nargs="?", const=True, type=_parse_bool_arg, default=None, help="Opt-in Wave-29 exclude absent objects from SoftDice denominator/numerator (default false)")
+    parser.add_argument("--ddp-sync-loss-denom", nargs="?", const=True, type=_parse_bool_arg, default=None, help="Opt-in Wave-29 sync valid loss denominators across DDP ranks via fused all_reduce (default false)")
     parser.add_argument("--distractor-margin-weight", type=float, default=None, help="Opt-in Wave-17 hard-distractor cosine margin loss weight (default 0.0)")
     parser.add_argument("--distractor-margin", type=float, default=None, help="Wave-17 hard-distractor cosine margin (default 0.25)")
     parser.add_argument("--distractor-topk", type=int, default=None, help="Wave-17 hardest non-void negative pixels per object (default 32)")
@@ -2408,6 +2416,7 @@ def main() -> None:
     parser.add_argument("--multimask-iou-beta", type=float, default=None, help="Wave-18 multimask IoU SmoothL1 beta (default 0.1)")
     parser.add_argument("--hard-frame-mine-alpha", type=float, default=None, help="Opt-in Wave-19 Online Hard-Frame Mining strength alpha (default 0.0; detached per-frame clamp(1+a*(L_f/mean-1), 0.5, 2.5))")
     parser.add_argument("--tversky-beta", type=float, default=None, help="Opt-in Wave-20 recall-balanced Tversky-Dice beta in (0, 1) (default 0.50 = exact standard Soft Dice)")
+    parser.add_argument("--reentry-aux-weight", type=float, default=None, help="Opt-in Wave-29 P2 s=16 spatial Focal BCE aux weight on reentry_logits_16 (default 0.0)")
     parser.add_argument("--self-kd-ckpt", type=str, default=None, help="Opt-in Wave-18 frozen 128M champion ckpt path for Born-Again / Cross-Family logit self-KD")
     parser.add_argument("--self-kd-arch", type=str, default=None, help="Optional arch override for --self-kd-ckpt (auto-read from ckpt when omitted)")
     parser.add_argument("--self-kd-ckpt2", type=str, default=None, help="Opt-in Wave-19 2nd frozen heterogeneous champion ckpt path for Dual-Champion soft-prob ensemble self-KD")
@@ -2644,6 +2653,10 @@ def main() -> None:
         cfg["loss"]["boundary_loss_weight"] = float(args.boundary_loss_weight)
     if args.boundary_kernel is not None:
         cfg["loss"]["boundary_kernel"] = int(args.boundary_kernel)
+    if args.boundary_tversky_beta is not None:
+        cfg["loss"]["boundary_tversky_beta"] = float(args.boundary_tversky_beta)
+    if args.boundary_focal_gamma is not None:
+        cfg["loss"]["boundary_focal_gamma"] = float(args.boundary_focal_gamma)
     if args.tiny_obj_loss_boost is not None:
         cfg["loss"]["tiny_obj_loss_boost"] = float(args.tiny_obj_loss_boost)
     if args.tiny_obj_area_thresh is not None:
@@ -2660,6 +2673,18 @@ def main() -> None:
         cfg["loss"]["occ_head_weight"] = float(args.occ_head_weight)
     if args.occ_head_focal_gamma is not None:
         cfg["loss"]["occ_head_focal_gamma"] = float(args.occ_head_focal_gamma)
+    if args.occ_head_focal_gamma_neg is not None:
+        cfg["loss"]["occ_head_focal_gamma_neg"] = float(args.occ_head_focal_gamma_neg)
+    if args.occ_iou_alpha is not None:
+        cfg["loss"]["occ_iou_alpha"] = float(args.occ_iou_alpha)
+    if args.empty_softcap_tau is not None:
+        cfg["loss"]["empty_softcap_tau"] = float(args.empty_softcap_tau)
+    if args.ohem_visible_only is not None:
+        cfg["loss"]["ohem_visible_only"] = bool(args.ohem_visible_only)
+    if args.dice_visible_only is not None:
+        cfg["loss"]["dice_visible_only"] = bool(args.dice_visible_only)
+    if args.ddp_sync_loss_denom is not None:
+        cfg["loss"]["ddp_sync_loss_denom"] = bool(args.ddp_sync_loss_denom)
     if args.distractor_margin_weight is not None:
         cfg["loss"]["distractor_margin_weight"] = float(args.distractor_margin_weight)
     if args.distractor_margin is not None:
@@ -2676,6 +2701,8 @@ def main() -> None:
         cfg["loss"]["hard_frame_mine_alpha"] = float(args.hard_frame_mine_alpha)
     if args.tversky_beta is not None:
         cfg["loss"]["tversky_beta"] = float(args.tversky_beta)
+    if args.reentry_aux_weight is not None:
+        cfg["loss"]["reentry_aux_weight"] = float(args.reentry_aux_weight)
     if args.self_kd_ckpt is not None:
         cfg["self_kd"]["ckpt"] = str(args.self_kd_ckpt)
     if args.self_kd_arch is not None:
@@ -3195,6 +3222,8 @@ def main() -> None:
     empty_topk_pixels = int(l_cfg.get("empty_topk_pixels", 1024))
     boundary_loss_weight = float(l_cfg.get("boundary_loss_weight", 0.0))
     boundary_kernel = int(l_cfg.get("boundary_kernel", 5))
+    boundary_tversky_beta = float(l_cfg.get("boundary_tversky_beta", 0.5))
+    boundary_focal_gamma = float(l_cfg.get("boundary_focal_gamma", 1.0))
     tiny_obj_loss_boost = float(l_cfg.get("tiny_obj_loss_boost", 1.0))
     tiny_obj_area_thresh = float(l_cfg.get("tiny_obj_area_thresh", 0.025))
     aux_pass1_weight = float(l_cfg.get("aux_pass1_weight", 0.0))
@@ -3204,6 +3233,13 @@ def main() -> None:
     occ_head_weight = float(l_cfg.get("occ_head_weight", 0.0))
     occ_head_focal_gamma = float(l_cfg.get("occ_head_focal_gamma", 2.0))
     occ_head_pos_weight = float(l_cfg.get("occ_head_pos_weight", 1.0))
+    _occ_gneg_raw = l_cfg.get("occ_head_focal_gamma_neg", None)
+    occ_head_focal_gamma_neg = None if _occ_gneg_raw is None else float(_occ_gneg_raw)
+    occ_iou_alpha = float(l_cfg.get("occ_iou_alpha", 0.0))
+    empty_softcap_tau = float(l_cfg.get("empty_softcap_tau", 0.0))
+    ohem_visible_only = bool(l_cfg.get("ohem_visible_only", False))
+    dice_visible_only = bool(l_cfg.get("dice_visible_only", False))
+    ddp_sync_loss_denom = bool(l_cfg.get("ddp_sync_loss_denom", False))
     distractor_margin_weight = float(l_cfg.get("distractor_margin_weight", 0.0))
     distractor_margin = float(l_cfg.get("distractor_margin", 0.25))
     distractor_topk = int(l_cfg.get("distractor_topk", 32))
@@ -3212,6 +3248,7 @@ def main() -> None:
     multimask_iou_beta = float(l_cfg.get("multimask_iou_beta", 0.1))
     hard_frame_mine_alpha = float(l_cfg.get("hard_frame_mine_alpha", 0.0))
     tversky_beta = float(l_cfg.get("tversky_beta", 0.5))
+    reentry_aux_weight = float(l_cfg.get("reentry_aux_weight", 0.0))
     teacher_decay_mode = str(l_cfg.get("teacher_decay_mode", "step")).strip().lower()
     teacher_taper_start = float(l_cfg.get("teacher_taper_start", 0.45))
     self_kd_logit_weight = float(self_kd_cfg.get("logit_weight", 0.0)) if had_self_kd_teacher else 0.0
@@ -3382,7 +3419,12 @@ def main() -> None:
         if empty_max_logit_weight > 0.0:
             w12_parts.append(f"empty_w={empty_max_logit_weight:g}(m={empty_max_logit_margin:g})")
         if boundary_loss_weight > 0.0:
-            w12_parts.append(f"bnd_w={boundary_loss_weight:g}(k={boundary_kernel})")
+            if abs(boundary_tversky_beta - 0.5) > 1e-6 or abs(boundary_focal_gamma - 1.0) > 1e-6:
+                w12_parts.append(
+                    f"bnd_w={boundary_loss_weight:g}(k={boundary_kernel},b={boundary_tversky_beta:g},g={boundary_focal_gamma:g})"
+                )
+            else:
+                w12_parts.append(f"bnd_w={boundary_loss_weight:g}(k={boundary_kernel})")
         if tiny_obj_loss_boost > 1.0:
             w12_parts.append(f"tiny_boost={tiny_obj_loss_boost:g}")
         if aux_pass1_weight > 0.0:
@@ -3390,10 +3432,25 @@ def main() -> None:
         if iou_head_weight > 0.0:
             w12_parts.append(f"iou_w={iou_head_weight:g}")
         if occ_head_weight > 0.0:
+            _occ_tags: list[str] = []
             if abs(occ_head_pos_weight - 1.0) > 1e-6:
-                w12_parts.append(f"occ_w={occ_head_weight:g}(pw={occ_head_pos_weight:g})")
+                _occ_tags.append(f"pw={occ_head_pos_weight:g}")
+            if occ_head_focal_gamma_neg is not None:
+                _occ_tags.append(f"gneg={occ_head_focal_gamma_neg:g}")
+            if occ_iou_alpha > 0.0:
+                _occ_tags.append(f"iou_a={occ_iou_alpha:g}")
+            if _occ_tags:
+                w12_parts.append(f"occ_w={occ_head_weight:g}({','.join(_occ_tags)})")
             else:
                 w12_parts.append(f"occ_w={occ_head_weight:g}")
+        if empty_softcap_tau > 0.0:
+            w12_parts.append(f"empty_tau={empty_softcap_tau:g}")
+        if ohem_visible_only:
+            w12_parts.append("ohem_vis=1")
+        if dice_visible_only:
+            w12_parts.append("dice_vis=1")
+        if ddp_sync_loss_denom:
+            w12_parts.append("ddp_sync_den=1")
         if distractor_margin_weight > 0.0:
             w12_parts.append(f"dist_w={distractor_margin_weight:g}(m={distractor_margin:g},q={distractor_topk})")
         if multimask_oracle_weight > 0.0:
@@ -3402,6 +3459,8 @@ def main() -> None:
             w12_parts.append(f"hfm={hard_frame_mine_alpha:g}")
         if abs(tversky_beta - 0.5) > 1e-6:
             w12_parts.append(f"tversky={tversky_beta:g}")
+        if reentry_aux_weight > 0.0:
+            w12_parts.append(f"re_aux={reentry_aux_weight:g}")
         if teacher_decay_mode == "cosine" and teacher_stop_frac > 0.0:
             w12_parts.append(f"taper=cos({teacher_taper_start:g}->{teacher_stop_frac:g})")
         if had_self_kd_teacher and self_kd_info is not None:
@@ -3525,6 +3584,8 @@ def main() -> None:
         empty_topk_pixels=empty_topk_pixels,
         boundary_loss_weight=boundary_loss_weight,
         boundary_kernel=boundary_kernel,
+        boundary_tversky_beta=boundary_tversky_beta,
+        boundary_focal_gamma=boundary_focal_gamma,
         tiny_obj_loss_boost=tiny_obj_loss_boost,
         tiny_obj_area_thresh=tiny_obj_area_thresh,
         aux_pass1_weight=aux_pass1_weight,
@@ -3534,6 +3595,12 @@ def main() -> None:
         occ_head_weight=occ_head_weight,
         occ_head_focal_gamma=occ_head_focal_gamma,
         occ_head_pos_weight=occ_head_pos_weight,
+        occ_head_focal_gamma_neg=occ_head_focal_gamma_neg,
+        occ_iou_alpha=occ_iou_alpha,
+        empty_softcap_tau=empty_softcap_tau,
+        ohem_visible_only=ohem_visible_only,
+        dice_visible_only=dice_visible_only,
+        ddp_sync_loss_denom=ddp_sync_loss_denom,
         distractor_margin_weight=distractor_margin_weight,
         distractor_margin=distractor_margin,
         distractor_topk=distractor_topk,
@@ -3542,6 +3609,7 @@ def main() -> None:
         multimask_iou_beta=multimask_iou_beta,
         hard_frame_mine_alpha=hard_frame_mine_alpha,
         tversky_beta=tversky_beta,
+        reentry_aux_weight=reentry_aux_weight,
         self_kd_logit_weight=self_kd_logit_weight,
         self_kd_temperature=self_kd_temp,
         self_kd_binary_weight=float(self_kd_cfg.get("binary_weight", 1.0)),
@@ -4577,6 +4645,12 @@ def main() -> None:
                 if occ_uncertain_raw is not None
                 else None
             )
+            slot_mask_ignore_raw = batch.get("slot_mask_ignore")
+            slot_mask_ignore = (
+                slot_mask_ignore_raw.to(device, dtype=torch.bool, non_blocking=True)
+                if slot_mask_ignore_raw is not None
+                else None
+            )
 
             # Fast GPU-side non-prompt frame random occlusion (strictly never modifies prompt frames!)
             frames_student = (
@@ -4734,14 +4808,23 @@ def main() -> None:
             inv_all_ga = inv_ga * all_frac
             _sup_frames_full: Optional[torch.Tensor] = None
             _n_sup_clip_t: Optional[torch.Tensor] = None
+            _gt_sup_frames_full: Optional[torch.Tensor] = None
+            _n_gt_sup_clip_t: Optional[torch.Tensor] = None
             _sup_frames_cons: Optional[torch.Tensor] = None
             _n_sup_cons_t: Optional[torch.Tensor] = None
             if n_chunks > 1:
                 _hp_v_full = has_prompt.to(dtype=torch.bool) & valid_objects[:, None, :].to(dtype=torch.bool)
-                _sup_frames_full = (
-                    (_hp_v_full.to(dtype=torch.int64).cumsum(dim=1) > 0) & (~_hp_v_full)
-                ).any(dim=-1).float()  # [B, total_t]
+                _sup_obj_full = (_hp_v_full.to(dtype=torch.int64).cumsum(dim=1) > 0) & (~_hp_v_full)
+                _sup_frames_full = _sup_obj_full.any(dim=-1).float()  # [B, total_t]
                 _n_sup_clip_t = _sup_frames_full.sum().clamp_min(1.0)
+                if slot_mask_ignore is not None:
+                    _gt_sup_frames_full = (
+                        _sup_obj_full & (~slot_mask_ignore.to(dtype=torch.bool))
+                    ).any(dim=-1).float()
+                    _n_gt_sup_clip_t = _gt_sup_frames_full.sum().clamp_min(1.0)
+                else:
+                    _gt_sup_frames_full = _sup_frames_full
+                    _n_gt_sup_clip_t = _n_sup_clip_t
                 if cons_sample_mask is not None:
                     _sup_frames_cons = _sup_frames_full * cons_sample_mask.to(dtype=torch.float32)[:, None]
                     _n_sup_cons_t = _sup_frames_cons.sum().clamp_min(1.0)
@@ -4761,6 +4844,9 @@ def main() -> None:
                     occ_uncertain_c = (
                         occ_uncertain[:, c0:c1].contiguous() if occ_uncertain is not None else None
                     )
+                    slot_mask_ignore_c = (
+                        slot_mask_ignore[:, c0:c1].contiguous() if slot_mask_ignore is not None else None
+                    )
                 else:
                     c0, c1 = 0, total_t
                     frames_c = frames
@@ -4771,6 +4857,7 @@ def main() -> None:
                     teacher_prompt_masks_c = teacher_prompt_masks
                     has_prompt_c = has_prompt
                     occ_uncertain_c = occ_uncertain
+                    slot_mask_ignore_c = slot_mask_ignore
 
                 # Frozen video teacher(s) forward (strictly no_grad, bf16; skipped cleanly after teacher_stop_frac)
                 teacher_out: Optional[Dict[str, torch.Tensor]] = None
@@ -4914,10 +5001,15 @@ def main() -> None:
                         else None
                     )
                     sup_frac_t: Optional[torch.Tensor] = None
+                    gt_sup_frac_t: Optional[torch.Tensor] = None
                     cons_sup_frac_t: Optional[torch.Tensor] = None
                     if n_chunks > 1:
                         assert _sup_frames_full is not None and _n_sup_clip_t is not None
                         sup_frac_t = _sup_frames_full[:, c0:c1].sum() / _n_sup_clip_t
+                        if _gt_sup_frames_full is not None and _n_gt_sup_clip_t is not None:
+                            gt_sup_frac_t = _gt_sup_frames_full[:, c0:c1].sum() / _n_gt_sup_clip_t
+                        else:
+                            gt_sup_frac_t = sup_frac_t
                         if _sup_frames_cons is not None and _n_sup_cons_t is not None:
                             cons_sup_frac_t = _sup_frames_cons[:, c0:c1].sum() / _n_sup_cons_t
                         else:
@@ -4937,8 +5029,10 @@ def main() -> None:
                         backbone_only_mode=backbone_only_step,
                         seen_before=seen_before,
                         sup_loss_scale=sup_frac_t,
+                        gt_sup_loss_scale=gt_sup_frac_t,
                         all_frame_loss_scale=(all_frac if n_chunks > 1 else None),
                         occ_uncertain=occ_uncertain_c,
+                        slot_mask_ignore=slot_mask_ignore_c,
                     )
                     loss = loss_dict["loss"] * inv_ga
                     if cons_t1 is not None and consistency_loss_fn is not None and "obj_logits" in student_out:
@@ -4971,17 +5065,22 @@ def main() -> None:
                 step_loss_t.add_(loss_dict["loss"].detach().double(), alpha=inv_ga)
                 if sup_frac_t is not None:
                     sup_w_d = sup_frac_t.detach().double() * inv_ga
-                    step_gt_t.add_(loss_dict["loss_gt"].detach().double() * sup_w_d)
-                    step_ce_t.add_(loss_dict["loss_ce"].detach().double() * sup_w_d)
-                    step_dice_t.add_(loss_dict["loss_dice"].detach().double() * sup_w_d)
-                    step_bce_t.add_(loss_dict["loss_bce"].detach().double() * sup_w_d)
-                    step_empty_t.add_(loss_dict["loss_empty"].detach().double() * sup_w_d)
-                    step_boundary_t.add_(loss_dict["loss_boundary"].detach().double() * sup_w_d)
-                    step_aux_pass1_t.add_(loss_dict["loss_aux_pass1"].detach().double() * sup_w_d)
-                    step_iou_t.add_(loss_dict["loss_iou"].detach().double() * sup_w_d)
-                    step_occ_t.add_(loss_dict["loss_occ"].detach().double() * sup_w_d)
-                    step_dist_t.add_(loss_dict["loss_dist"].detach().double() * sup_w_d)
-                    step_mm_t.add_(loss_dict["loss_multimask"].detach().double() * sup_w_d)
+                    gt_sup_w_d = (
+                        gt_sup_frac_t.detach().double() * inv_ga
+                        if gt_sup_frac_t is not None
+                        else sup_w_d
+                    )
+                    step_gt_t.add_(loss_dict["loss_gt"].detach().double() * gt_sup_w_d)
+                    step_ce_t.add_(loss_dict["loss_ce"].detach().double() * gt_sup_w_d)
+                    step_dice_t.add_(loss_dict["loss_dice"].detach().double() * gt_sup_w_d)
+                    step_bce_t.add_(loss_dict["loss_bce"].detach().double() * gt_sup_w_d)
+                    step_empty_t.add_(loss_dict["loss_empty"].detach().double() * gt_sup_w_d)
+                    step_boundary_t.add_(loss_dict["loss_boundary"].detach().double() * gt_sup_w_d)
+                    step_aux_pass1_t.add_(loss_dict["loss_aux_pass1"].detach().double() * gt_sup_w_d)
+                    step_iou_t.add_(loss_dict["loss_iou"].detach().double() * gt_sup_w_d)
+                    step_occ_t.add_(loss_dict["loss_occ"].detach().double() * gt_sup_w_d)
+                    step_dist_t.add_(loss_dict["loss_dist"].detach().double() * gt_sup_w_d)
+                    step_mm_t.add_(loss_dict["loss_multimask"].detach().double() * gt_sup_w_d)
                     step_self_kd_t.add_(loss_dict["loss_self_kd"].detach().double() * sup_w_d)
                     step_logit_t.add_(loss_dict["loss_logit_kd"].detach().double() * sup_w_d)
                 else:

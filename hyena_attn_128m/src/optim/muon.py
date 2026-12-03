@@ -157,6 +157,11 @@ def _step_cautious_adamw_tensors(
         masks = torch._foreach_mul(exp_avgs, grads)
         torch._foreach_sign_(masks)
         torch._foreach_clamp_min_(masks, 0.0)
+        # Wave-29 P2: bypass cautious sign-zeroing on 1-element scalar gates (e.g. comp_occ_gamma,
+        # reentry_{boost,relief}_gamma) so sparse opposite-sign gradients never freeze scalar gates.
+        for p, mk in zip(p_list, masks):
+            if p.numel() == 1:
+                mk.fill_(1.0)
         means = list(torch._foreach_norm(masks, ord=1))
         inv_numels = [1.0 / float(p.numel()) for p in p_list]
         torch._foreach_mul_(means, inv_numels)
@@ -173,7 +178,7 @@ def _step_cautious_adamw_tensors(
         torch._foreach_add_(denoms, eps)
         updates = torch._foreach_div(exp_avgs, denoms)
         for m, g, u in zip(exp_avgs, grads, updates):
-            if u.numel() == 0:
+            if u.numel() <= 1:
                 continue
             if u.dtype in (torch.float16, torch.bfloat16):
                 mask = (((m > 0) & (g > 0)) | ((m < 0) & (g < 0))).to(dtype=u.dtype)
@@ -190,12 +195,13 @@ def _step_cautious_adamw_tensors(
             bc2_sqrt = math.sqrt(1.0 - (beta2 ** sv))
             step_size = lr / bc1
             u = m / (d / bc2_sqrt + eps)
-            if u.dtype in (torch.float16, torch.bfloat16):
-                mask = (((m > 0) & (g > 0)) | ((m < 0) & (g < 0))).to(dtype=u.dtype)
-            else:
-                mask = (m * g > 0).to(dtype=u.dtype)
-            scale = mask.mean(dtype=torch.float32).clamp_min(1e-3).reciprocal().to(dtype=u.dtype)
-            u.mul_(mask).mul_(scale)
+            if p.numel() > 1:
+                if u.dtype in (torch.float16, torch.bfloat16):
+                    mask = (((m > 0) & (g > 0)) | ((m < 0) & (g < 0))).to(dtype=u.dtype)
+                else:
+                    mask = (m * g > 0).to(dtype=u.dtype)
+                scale = mask.mean(dtype=torch.float32).clamp_min(1e-3).reciprocal().to(dtype=u.dtype)
+                u.mul_(mask).mul_(scale)
             p.add_(u, alpha=-step_size)
 
 
