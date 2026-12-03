@@ -131,6 +131,9 @@ def _build_mini_corrgdn2(
     )
     if with_gmoe:
         kw.update(
+            # `gmoe_preset` must be non-empty, otherwise CorrHyena4DV3 silently builds dense VOSMLPs (G4 finding)
+            gmoe_preset="debug_g12a",
+            gmoe_act="swiglu",
             gmoe_layer_indices=tuple(range(len(pattern) // 2, len(pattern))),
             gmoe_groups=2,
             gmoe_experts_per_group=8,
@@ -152,6 +155,10 @@ def _build_mini_corrgdn2(
     model = _so_models.build_vos_model(
         "corrgdn2_2h2g4a_asym_mfbank_fast2tap_v2_discmf_ptr_mq_2048_l8", **kw
     ).to(device)
+    if with_gmoe:
+        from second_opt.vos.gmoe import VideoGroupedMoE
+
+        assert any(isinstance(m_, VideoGroupedMoE) for m_ in model.modules()), "with_gmoe=True built no GMoE layers"
     if fp8_and_nvfp4 and torch.device(device).type == "cuda":
         fp8_cfg = _so_fp8.FP8Config(enabled=True, recipe="mxfp8", min_m=64, min_dim=64, grad_dtype="e4m3fn")
         _so_fp8.convert_vos_trunk_to_fp8(model, fp8_cfg)
