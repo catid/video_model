@@ -118,7 +118,10 @@ def _is_qm_bm(obj: Any) -> bool:
 
 
 def _is_alf_method(obj: Any) -> bool:
-    return isinstance(obj, types.MethodType) and obj.__func__ is _alf_mod._alf_corrgdn2_forward
+    """Upstream ALF forward, or any ALF-contract forward tagged `_g3_alf_like` (e.g. G5 slim tail-only ALF)."""
+    return isinstance(obj, types.MethodType) and (
+        obj.__func__ is _alf_mod._alf_corrgdn2_forward or bool(getattr(obj.__func__, "_g3_alf_like", False))
+    )
 
 
 def _is_classbound_forward(raw: nn.Module, v: Any) -> bool:

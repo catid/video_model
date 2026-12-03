@@ -711,49 +711,13 @@ def test_qm_refiner_causal_no_future_leak() -> None:
 # 9. ptxas sm_103a 0/0/0 + 0 data-dependent barrier branches (ALF kernels)
 # =============================================================================
 
-_REG = re.compile(r"%[a-z]+\d+")
 
 
 def _scan_divergent_barriers(ptx: str) -> list[tuple[int, str, list[str]]]:
-    """Taint scan: a `@%p bra` whose predicate derives from ld.global/ld.shared/atom with a barrier before its label."""
-    lines = [ln.strip() for ln in ptx.splitlines()]
-    tainted: set[str] = set()
-    findings = []
-    label_idx = {ln[:-1]: i for i, ln in enumerate(lines) if re.match(r"^\$L__\w+:$", ln)}
-    for i, ln in enumerate(lines):
-        if not ln or ln.startswith("//") or ln.startswith("."):
-            continue
-        body = ln.split("//")[0]
-        m_br = re.match(r"^@(!?)(%p\d+)\s+bra(?:\.uni)?\s+(\$L__\w+);", body)
-        if m_br:
-            pred, lab = m_br.group(2), m_br.group(3)
-            if pred in tainted and lab in label_idx and label_idx[lab] > i:
-                seg = lines[i + 1 : label_idx[lab]]
-                bars = [s for s in seg if re.search(r"\b(bar\.sync|barrier\.sync|bar\.arrive|barrier\.arrive|bar\.red)\b", s)]
-                if bars:
-                    findings.append((i, body, bars[:3]))
-            continue
-        toks = body.replace(",", " ").replace(";", " ").split()
-        if not toks:
-            continue
-        op_i = 1 if toks[0].startswith("@") else 0
-        if op_i >= len(toks):
-            continue
-        op = toks[op_i]
-        regs = _REG.findall(body)
-        if not regs or op.startswith(("st.", "red.", "bar", "barrier", "tcgen05", "mbarrier", "fence", "membar")):
-            continue
-        mb = re.search(r"\{([^}]*)\}", body)
-        if op.startswith("ld.") and mb:
-            dsts = _REG.findall(mb.group(1))
-            srcs = _REG.findall(body[mb.end() :])
-        else:
-            dsts, srcs = regs[:1], regs[1:]
-        if op.startswith(("ld.global", "ld.shared", "atom.", "ld.volatile")):
-            tainted.update(dsts)
-        elif any(s in tainted for s in srcs):
-            tainted.update(dsts)
-    return findings
+    """Delegate to the vendored repo scanner (`ptx_barrier_scan.scan`: fixpoint taint + loop-label aware, #2151)."""
+    from gb300_speedup_lab.walnut_h4k4_lab import ptx_barrier_scan
+
+    return ptx_barrier_scan.scan(ptx)
 
 
 def test_divergent_barrier_scanner_self_check() -> None:
