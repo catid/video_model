@@ -82,7 +82,7 @@ def compute_kv_evict_idx(
     fifo_valid: torch.Tensor,        # [B, K, M] bool (right-aligned chronological)
     fifo_step: torch.Tensor,         # [B, K, M] int32
     prompt_step: torch.Tensor,       # [B, K] int32
-    cur_step: int,
+    cur_step: int | torch.Tensor,    # host int, or a 1-element device int tensor (CUDA-graph safe)
     fifo_qual: torch.Tensor | None = None,  # [B, K, M]
     min_gap: int = 4,
     num_key: int = 2,
@@ -97,7 +97,10 @@ def compute_kv_evict_idx(
     if pol in ("fifo", "recent_fifo"):
         return torch.where(fifo_valid, recency, -1e9 + recency).argmin(dim=2)
 
-    cur_t = torch.full((b, k, 1), int(cur_step), device=dev, dtype=torch.int32)
+    if isinstance(cur_step, torch.Tensor):
+        cur_t = cur_step.reshape(1, 1, 1).to(dtype=torch.int32).expand(b, k, 1)
+    else:
+        cur_t = torch.full((b, k, 1), int(cur_step), device=dev, dtype=torch.int32)
     prev_t = torch.cat([prompt_step.unsqueeze(2), fifo_step[:, :, :-1]], dim=2)
     next_t = torch.cat([fifo_step[:, :, 1:], cur_t], dim=2)
     span = (next_t - prev_t).clamp_min(0).to(dtype=torch.float64)
@@ -233,7 +236,7 @@ class TwoTimescaleKVBank:
         self,
         q_new: torch.Tensor,             # [B] fp32 causal quality of the current frame
         *,
-        cur_step: int,
+        cur_step: int | torch.Tensor,
         policy: str,
         min_gap: int,
         num_key: int,
@@ -248,7 +251,7 @@ class TwoTimescaleKVBank:
         self,
         q_new: torch.Tensor,
         *,
-        cur_step: int,
+        cur_step: int | torch.Tensor,
         policy: str,
         min_gap: int,
         num_key: int,
@@ -273,7 +276,7 @@ class TwoTimescaleKVBank:
                 fifo_valid=self.valid.unsqueeze(1),
                 fifo_step=self.step.unsqueeze(1),
                 prompt_step=self.prompt_step.unsqueeze(1),
-                cur_step=int(cur_step),
+                cur_step=cur_step,
                 fifo_qual=self.qual.unsqueeze(1),
                 min_gap=min_gap,
                 num_key=num_key,
@@ -283,7 +286,10 @@ class TwoTimescaleKVBank:
         p = self.phys.gather(1, evict.unsqueeze(1))   # [B, 1] freed physical slot
         r = torch.arange(M - 1, device=dev, dtype=torch.long).view(1, M - 1)
         keep = r + (r >= evict.unsqueeze(1)).to(dtype=torch.long)
-        cur_col = torch.full((B, 1), int(cur_step), device=dev, dtype=torch.int32)
+        if isinstance(cur_step, torch.Tensor):
+            cur_col = cur_step.reshape(1, 1).to(dtype=torch.int32).expand(B, 1)
+        else:
+            cur_col = torch.full((B, 1), int(cur_step), device=dev, dtype=torch.int32)
         return {
             "M": M,
             "n_valid": self.n_valid,
@@ -480,8 +486,14 @@ def _phase7_mf_bank_step(
     *,
     step_idx: int,
     recent_cap: int,
+    step_t: torch.Tensor | None = None,
 ) -> tuple[dict[str, torch.Tensor], Any]:
     """`stateful_streaming_128m._mf_bank_step` with the `if better.any():` host-sync gate removed.
+
+    `step_t` (1-element device int64 == `step_idx`): the pinned-t=0 candidate's growing lag penalty
+    `0.08*min(lag,6) + 1e-4*lag + 0.10` is computed on device in FP64 (bit-identical to the host-float formula after
+    the same FP32 cast), so a CUDA-graph replay never bakes a stale `step_idx`. Ring entries keep host lags: once
+    the ring is full their lags relative to `t` are constant.
 
     The gated block is a set of `torch.where(better, new, old)` updates, which are exact no-ops when `better` is
     all-False, so running them unconditionally is bit-identical and removes the only per-tick host sync.
@@ -534,6 +546,11 @@ def _phase7_mf_bank_step(
                 cands.append(ent)
         cand_scores: list[torch.Tensor] = []
         for ent in cands:
+            if step_t is not None and ent.step_idx == 0:
+                lag_t = (step_t.to(dtype=torch.float64) - 1.0).clamp_min(0.0)
+                pen_t = 0.08 * lag_t.clamp_max(6.0) + 1e-4 * lag_t + 0.10
+                cand_scores.append(ent.conf.detach() - pen_t.to(dtype=torch.float32))
+                continue
             lag = float(max(0, step_idx - 1 - ent.step_idx))
             pen = 0.08 * min(lag, 6.0) + 1e-4 * lag + (0.10 if ent.step_idx == 0 else 0.0)
             cand_scores.append(ent.conf.detach() - pen)
@@ -620,6 +637,7 @@ def _phase7_mid_trunk_step(
     *,
     step_idx: int,
     mf_recent_cap: int,
+    step_t: torch.Tensor | None = None,
 ) -> dict[str, Any]:
     """`stateful_streaming_128m._mid_trunk_step` routed through the zero-sync `_phase7_mf_bank_step`."""
     B, _one, Hp, Wp, D = x_t.shape
@@ -643,7 +661,7 @@ def _phase7_mid_trunk_step(
     if mid.mf_bank is not None:
         mf_out, state.mf_state = _phase7_mf_bank_step(
             mid.mf_bank, x_norm, phi_mid_n, prompt_mask, occ_stats_in_t, state.mf_state,
-            step_idx=step_idx, recent_cap=mf_recent_cap,
+            step_idx=step_idx, recent_cap=mf_recent_cap, step_t=step_t,
         )
         feats.append(mf_out["dense"])
         mid_mask_logits = mf_out["mid_mask_logits"]
@@ -813,6 +831,13 @@ class Phase7StreamConfig(StatefulStreamConfig):
     use_nvsubq_fft: bool = True
     validate_bank: bool = False
     """Test-only: assert the fill-phase physical-slot invariant (issues a host sync)."""
+    cuda_graph: bool = False
+    """Per-tick CUDA graph: after `graph_warmup` eager ticks (all rings / KV banks full -> every shape static) ONE
+    tick is captured with all state in static buffers (in-graph copy-back) and every later `step()` is a single
+    `graph.replay()`. Requires CUDA; outputs are cloned out of the graph pool. Capture happens under the caller's
+    autocast / dtype context, which must stay the same for the life of the stream."""
+    graph_warmup: int | None = None
+    """Eager ticks before capture (default `max(k_mem, hyena_history, mf_recent_cap) + 2`)."""
 
 
 @dataclass
@@ -822,6 +847,7 @@ class _Phase7StreamerState(_StreamerState):
     qm_prompt: torch.Tensor | None = None               # [B, 1, H, W] fp32 (only read at t=0 seeding)
     prompt_area_t: torch.Tensor | None = None           # [B] fp32 input-res prompt area (device)
     last_q: torch.Tensor | None = None                  # [B] fp32 last committed frame quality
+    step_t: torch.Tensor | None = None                  # [1] int64 device tick counter (== step_idx; graph-safe)
 
 
 def phase7_frame_quality(
@@ -847,6 +873,63 @@ def phase7_frame_quality(
     return q
 
 
+def _state_leaf_paths(obj: Any, prefix: tuple = ()) -> list[tuple]:
+    """Ordered paths to every tensor leaf reachable through dataclass fields / dict values / list items.
+
+    Tuples (e.g. the cached-kf bundle, pinned prefix K/V) are treated as immutable constants and skipped."""
+    out: list[tuple] = []
+    if isinstance(obj, torch.Tensor):
+        out.append(prefix)
+    elif dataclasses.is_dataclass(obj) and not isinstance(obj, type):
+        for f in dataclasses.fields(obj):
+            out.extend(_state_leaf_paths(getattr(obj, f.name), prefix + (("a", f.name),)))
+    elif isinstance(obj, dict):
+        for k in obj:
+            out.extend(_state_leaf_paths(obj[k], prefix + (("k", k),)))
+    elif isinstance(obj, list):
+        for i, v in enumerate(obj):
+            out.extend(_state_leaf_paths(v, prefix + (("i", i),)))
+    return out
+
+
+def _path_parent(root: Any, path: tuple) -> Any:
+    obj = root
+    for kind, key in path[:-1]:
+        obj = getattr(obj, key) if kind == "a" else obj[key]
+    return obj
+
+
+def _path_get(root: Any, path: tuple) -> Any:
+    kind, key = path[-1]
+    par = _path_parent(root, path)
+    return getattr(par, key) if kind == "a" else par[key]
+
+
+def _path_set(root: Any, path: tuple, value: Any) -> None:
+    kind, key = path[-1]
+    par = _path_parent(root, path)
+    if kind == "a":
+        setattr(par, key, value)
+    else:
+        par[key] = value
+
+
+def _state_tuple_ids(obj: Any, out: list[int] | None = None) -> list[int]:
+    out = [] if out is None else out
+    if isinstance(obj, tuple):
+        out.append(id(obj))
+    elif dataclasses.is_dataclass(obj) and not isinstance(obj, type):
+        for f in dataclasses.fields(obj):
+            _state_tuple_ids(getattr(obj, f.name), out)
+    elif isinstance(obj, dict):
+        for v in obj.values():
+            _state_tuple_ids(v, out)
+    elif isinstance(obj, list):
+        for v in obj:
+            _state_tuple_ids(v, out)
+    return out
+
+
 class Phase7OnlineStreamer(StatefulVOSStreamer):
     """O(1) 128M online streamer: two-timescale KV bank + QM K=2 online state + cached-kf CUDA FFT, 0 syncs."""
 
@@ -860,6 +943,10 @@ class Phase7OnlineStreamer(StatefulVOSStreamer):
             raise ValueError(f"num_key must be >= 1, got {cfg.num_key}")
         super().__init__(model, cfg)
         self.cfg: Phase7StreamConfig = cfg
+        self._graph: Any = None
+        self._graph_stream: Any = None
+        self._graph_in: Any = None
+        self._graph_out: dict[str, torch.Tensor] = {}
         qm = getattr(self.model, "qm_refiner", None)
         self._qm = qm if (cfg.use_qm and isinstance(qm, nn.Module)) else None
         self._qm_fn: Any = self._qm
@@ -966,7 +1053,7 @@ class Phase7OnlineStreamer(StatefulVOSStreamer):
                 x_5d = x_sp.reshape(B, 1, Hp, Wp, C_dim)
                 mid_out = _phase7_mid_trunk_step(
                     m.mid_corr_block, x_5d, prompt_mask, occ_stats_in, state.mid_state,
-                    step_idx=step_idx, mf_recent_cap=mf_cap,
+                    step_idx=step_idx, mf_recent_cap=mf_cap, step_t=state.step_t,
                 )
                 x_5d = x_5d + mid_out["delta_x"]
                 u_flow_s16 = mid_out["u_flow"]
@@ -1014,7 +1101,8 @@ class Phase7OnlineStreamer(StatefulVOSStreamer):
         banks = list(state.kv_banks.values())
         if banks:
             plan = banks[0].plan_commit(
-                q_t, cur_step=step_idx, policy=self.cfg.kv_policy, min_gap=int(self.cfg.mem_min_gap),
+                q_t, cur_step=(state.step_t if state.step_t is not None else step_idx),
+                policy=self.cfg.kv_policy, min_gap=int(self.cfg.mem_min_gap),
                 num_key=int(self.cfg.num_key),
             )
             for bank in banks:  # identical metadata in every A block -> one shared plan per tick
@@ -1022,6 +1110,8 @@ class Phase7OnlineStreamer(StatefulVOSStreamer):
         state.last_q = q_t
         first_bank = state.kv_banks.get(m.first_a_idx)
         state.step_idx = step_idx + 1
+        if state.step_t is not None:
+            state.step_t.add_(1)                          # in-place: captured by the per-tick CUDA graph
         dec_out["info"] = {
             "step_idx": int(step_idx),
             "frame_idx": int(frame_idx),
@@ -1043,7 +1133,9 @@ class Phase7OnlineStreamer(StatefulVOSStreamer):
         self._state = _Phase7StreamerState(
             batch_size=B, img_hw=(H, W), grid_hw=(H // p, W // p), prompt_area_in=0, step_idx=0,
             qm_prompt=pm_4d, prompt_area_t=(pm_4d[:, 0] > 0.5).float().sum(dim=(-2, -1)),
+            step_t=torch.zeros((1,), device=frame_5d.device, dtype=torch.int64),
         )
+        self._graph = None
         return self._run_single_tick(frame_5d, pm_4d, self._state, step_idx=0, frame_idx=int(prompt_frame_idx))
 
     @torch.inference_mode()
@@ -1059,6 +1151,164 @@ class Phase7OnlineStreamer(StatefulVOSStreamer):
         }
         if all("qm_coarse_logits" in o for o in outs):
             res["qm_coarse_logits"] = torch.cat([o["qm_coarse_logits"] for o in outs], dim=1)
+        return res
+
+    # ------------------------------------------------------------------------------------------------------------
+    # Per-tick CUDA graph
+    # ------------------------------------------------------------------------------------------------------------
+
+    def clear(self) -> None:
+        super().clear()
+        self._graph = None
+        self._graph_in = None                             # release the old graph's private pool immediately
+        self._graph_out = {}
+
+    @property
+    def graph_warmup_ticks(self) -> int:
+        if self.cfg.graph_warmup is not None:
+            return max(2, int(self.cfg.graph_warmup))
+        return max(int(self.cfg.k_mem), self.cfg.eff_hyena_history, self.cfg.eff_mf_recent_cap) + 2
+
+    @property
+    def graph_active(self) -> bool:
+        return self._graph is not None
+
+    @torch.inference_mode()
+    def step(self, frame_t: torch.Tensor, *, frame_idx: int | None = None) -> dict[str, Any]:
+        if self._state is None:
+            raise RuntimeError("Phase7OnlineStreamer.reset(prompt_frame, prompt_mask) must be called before step()")
+        frame_5d = self._normalize_frame_shape(frame_t)
+        B, _one, _C3, H, W = frame_5d.shape
+        if B != self._state.batch_size or (H, W) != self._state.img_hw:
+            raise ValueError(f"Frame shape {(B, H, W)} != initialized {(self._state.batch_size, *self._state.img_hw)}")
+        cur_step = self._state.step_idx
+        f_idx = cur_step if frame_idx is None else int(frame_idx)
+        if self._graph is not None and not (self.cfg.cuda_graph and frame_5d.is_cuda):
+            # after capture the host-side mirrors (MF ring step ints, bank flags) are frozen at the capture tick
+            raise RuntimeError("no eager ticks after CUDA-graph capture on the same stream; call reset() first")
+        if not (self.cfg.cuda_graph and frame_5d.is_cuda):
+            return self._run_single_tick(frame_5d, None, self._state, step_idx=cur_step, frame_idx=f_idx)
+        warm = self.graph_warmup_ticks
+        if self._graph is None:
+            if cur_step < warm - 2:
+                return self._run_single_tick(frame_5d, None, self._state, step_idx=cur_step, frame_idx=f_idx)
+            if self._graph_stream is None:
+                self._graph_stream = torch.cuda.Stream(device=frame_5d.device)
+            gs = self._graph_stream
+            gs.wait_stream(torch.cuda.current_stream(frame_5d.device))
+            if cur_step < warm:
+                # last 2 eager warm-up ticks run on the capture stream (lazy cuBLAS/cuDNN/cuFFT stream state)
+                with torch.cuda.stream(gs):
+                    out = self._run_single_tick(frame_5d, None, self._state, step_idx=cur_step, frame_idx=f_idx)
+                torch.cuda.current_stream(frame_5d.device).wait_stream(gs)
+                return out
+            return self._graph_capture_and_run(frame_5d, f_idx)
+        return self._graph_replay(frame_5d, f_idx)
+
+    def _graph_capture_and_run(self, frame_5d: torch.Tensor, f_idx: int) -> dict[str, Any]:
+        st = self._state
+        assert st is not None
+        if self._get_alf() is not None:
+            raise NotImplementedError("cuda_graph=True is not supported with an active ALF slot carry")
+        for blk in self.model.blocks:
+            ob = getattr(blk, "_orig_mod", blk)
+            if getattr(ob, "kind", "H") == "A" and bool(getattr(ob.mixer, "temporal_rope", False)):
+                raise NotImplementedError("cuda_graph=True needs temporal_rope=False FA3D (host t_offset RoPE tables)")
+        self._assert_steady_state_for_capture(st)
+        paths = _state_leaf_paths(st)
+        # 1. Move every state tensor into a fresh static buffer (dedupe shared tensors, e.g. the shared bank plan).
+        statics: dict[int, torch.Tensor] = {}
+        path_static: list[torch.Tensor] = []
+        for pth in paths:
+            t = _path_get(st, pth)
+            if id(t) not in statics:
+                statics[id(t)] = t.clone()
+            path_static.append(statics[id(t)])
+        for pth, sbuf in zip(paths, path_static):
+            _path_set(st, pth, sbuf)
+        tuples_before = _state_tuple_ids(st)
+        static_ptrs = {sb.untyped_storage().data_ptr() for sb in path_static}
+        static_in = frame_5d.clone()
+        step_idx = int(st.step_idx)
+        g = torch.cuda.CUDAGraph()
+        gs = self._graph_stream
+        gs.wait_stream(torch.cuda.current_stream(frame_5d.device))
+        with torch.cuda.graph(g, stream=gs):
+            out = self._run_single_tick(static_in, None, st, step_idx=step_idx, frame_idx=f_idx)
+            paths_after = _state_leaf_paths(st)
+            if paths_after != paths:
+                raise RuntimeError("streamer state structure changed during the captured tick (not graph-safe)")
+            # 2. In-graph copy-back: new state tensors -> static buffers (alias-safe: clone sources living in statics)
+            pending: list[tuple[tuple, torch.Tensor, torch.Tensor]] = []
+            done: set[int] = set()
+            for pth, sbuf in zip(paths, path_static):
+                nv = _path_get(st, pth)
+                if nv is sbuf:
+                    continue
+                if not isinstance(nv, torch.Tensor) or nv.shape != sbuf.shape or nv.dtype != sbuf.dtype:
+                    raise RuntimeError(f"state leaf {pth} changed shape/dtype/type inside the captured tick")
+                if nv.untyped_storage().data_ptr() in static_ptrs:
+                    nv = nv.clone()
+                pending.append((pth, sbuf, nv))
+            for pth, sbuf, nv in pending:
+                if id(sbuf) not in done:
+                    sbuf.copy_(nv)
+                    done.add(id(sbuf))
+            gout = {k: out[k] for k in ("mask_logits", "occ_logits", "qm_coarse_logits") if isinstance(out.get(k), torch.Tensor)}
+            gout["q_score"] = out["info"]["q_score"]
+        for pth, sbuf, _nv in pending:
+            _path_set(st, pth, sbuf)
+        if _state_tuple_ids(st) != tuples_before:
+            raise RuntimeError("an immutable tuple in the streamer state was replaced inside the captured tick")
+        torch.cuda.current_stream(frame_5d.device).wait_stream(gs)
+        self._graph = g
+        self._graph_in = static_in
+        self._graph_out = gout
+        g.replay()                                        # executes THIS tick (capture only recorded it)
+        return self._graph_result(f_idx, step_idx)
+
+    def _assert_steady_state_for_capture(self, st: Any) -> None:
+        """Every ring / bank must be FULL (all host-baked slot indices & lengths constant for all future ticks)."""
+        bad: list[str] = []
+        for b_idx, bank in st.kv_banks.items():
+            if bank.cap_dyn > 0 and not (bank.n_valid == bank.cap_dyn and bank.buf_k is not None):
+                bad.append(f"kv_bank[{b_idx}] n_valid={bank.n_valid}/{bank.cap_dyn}")
+        L_h = self.cfg.eff_hyena_history
+        for b_idx, hs in st.hyena_states.items():
+            ring = hs.h_ring if hs.h_ring is not None else hs.z_ring
+            if ring is None or int(ring.shape[2]) != L_h:
+                bad.append(f"hyena[{b_idx}] ring_len={None if ring is None else int(ring.shape[2])}/{L_h}")
+        mf = getattr(st.mid_state, "mf_state", None)
+        if mf is not None:
+            need = max(0, self.cfg.eff_mf_recent_cap - 1)
+            if len(mf.recent_ring) != need or any(int(e.step_idx) == 0 for e in mf.recent_ring):
+                bad.append(f"mf recent_ring len={len(mf.recent_ring)}/{need}")
+        if bad:
+            raise RuntimeError(f"CUDA-graph capture before steady state (raise graph_warmup): {bad}")
+
+    def _graph_replay(self, frame_5d: torch.Tensor, f_idx: int) -> dict[str, Any]:
+        st = self._state
+        assert st is not None and self._graph is not None
+        step_idx = int(st.step_idx)
+        self._graph_in.copy_(frame_5d)
+        self._graph.replay()
+        st.step_idx = step_idx + 1
+        return self._graph_result(f_idx, step_idx)
+
+    def _graph_result(self, f_idx: int, step_idx: int) -> dict[str, Any]:
+        st = self._state
+        assert st is not None
+        res: dict[str, Any] = {k: v.clone() for k, v in self._graph_out.items() if k != "q_score"}
+        first_bank = st.kv_banks.get(self.model.first_a_idx)
+        res["info"] = {
+            "step_idx": int(step_idx),
+            "frame_idx": int(f_idx),
+            "q_score": self._graph_out["q_score"].clone(),
+            "kv_slots_stored": (first_bank.stored_slots() if first_bank is not None else 0),
+            "mem_steps": (first_bank.step.clone() if first_bank is not None and first_bank.step is not None else None),
+            "window_len": min(self.cfg.k_mem, step_idx + 1),
+            "cuda_graph": True,
+        }
         return res
 
     def state_breakdown(self) -> dict[str, int]:
@@ -1157,6 +1407,8 @@ class _FeatTap:
     decoder bridge, where `taps[-1]` is the QM-refined top feature), so the decoder input is the robust tap.
     """
 
+    _phase7_observer = True   # pure observer: safe to re-fire after a CUDA-graph replay (`_Phase7GraphedTeacher`)
+
     def __init__(self) -> None:
         self.value: torch.Tensor | None = None
 
@@ -1183,6 +1435,142 @@ def _raw_corr(model: nn.Module) -> nn.Module:
             return m
         m = nxt
     return m
+
+
+# -------------------------------------------------------------------------------------------------------------
+# G7: fast frozen-teacher inference stack (profiled by @teacher-fwd-opt, scratch `tmp_g7_teacher/fast_teacher.py`)
+#   8x8x512 400M H4-K4 teacher fwd (no_grad, bf16 autocast): 99.9 ms -> 70.6 ms lossless (BF16; output diff at the
+#   compiled-vs-eager noise floor) / 63.7 ms with `fp8=True` (MXFP8 trunk + shared-FFN; mask cos .9987). The
+#   whole-forward CUDA graph removes ~65 ms of host enqueue (GPU-bound step => same GPU ms, no host stalls).
+# -------------------------------------------------------------------------------------------------------------
+
+
+def _clone_tree(obj: Any) -> Any:
+    """Recursively clone tensors out of a CUDA-graph pool (dict / list / tuple containers)."""
+    if isinstance(obj, torch.Tensor):
+        return obj.clone()
+    if isinstance(obj, dict):
+        return {k: _clone_tree(v) for k, v in obj.items()}
+    if isinstance(obj, tuple) and hasattr(obj, "_fields"):   # namedtuple
+        return type(obj)(*(_clone_tree(v) for v in obj))
+    if isinstance(obj, (list, tuple)):
+        return type(obj)(_clone_tree(v) for v in obj)
+    return obj
+
+
+class _Phase7GraphedTeacher(nn.Module):
+    """Replays ONE CUDA graph of the frozen teacher forward per (shape, dtype, autocast) key.
+
+    - `self.module` is the real model, so `_raw_corr(wrapper)` (and `_FeatTap.install`) resolve to the real decoder.
+    - The decoder forward-pre-hooks never fire on replay, so after `replay()` we re-fire them with the captured
+      (static, graph-pool) `taps` list; the last tap is cloned so a held `feat` survives the next replay.
+    - Eager fallback whenever grad is enabled / non-CUDA input (never captures autograd state).
+    - Only OBSERVER pre-hooks (`_phase7_observer = True`, e.g. `_FeatTap`) are re-fired; an arg-rewriting decoder
+      bridge (G3 QM) on the teacher is rejected at construction.
+    - The graphs bake parameter STORAGE: capture after the final teacher weights are in place (in-place
+      `load_state_dict` is fine); call `clear_graphs()` after re-wrapping / `.to()` / re-precasting weights.
+    """
+
+    def __init__(self, model: nn.Module, n_warmup: int = 3) -> None:
+        super().__init__()
+        if getattr(model, "_g3_qm_installed", False) or "decoder" in model.__dict__:
+            raise ValueError("_Phase7GraphedTeacher: teacher has a decoder bridge (e.g. G3 QM); re-fired taps would be wrong")
+        self.module = model
+        self.n_warmup = int(n_warmup)
+        self._graphs: dict[tuple, tuple] = {}
+        self._cap_taps: list[Any] | None = None
+        self._own_hook = model.decoder.register_forward_pre_hook(self._grab_taps, with_kwargs=True)
+
+    def _grab_taps(self, _m: nn.Module, args: tuple, kwargs: dict) -> None:
+        self._cap_taps = list(args[0] if args else kwargs["taps"])
+
+    def _fire_decoder_pre_hooks(self, taps: list) -> None:
+        dec = self.module.decoder
+        for hid, hook in list(dec._forward_pre_hooks.items()):
+            if hook == self._grab_taps or not getattr(hook, "_phase7_observer", False):
+                continue
+            if hid in dec._forward_pre_hooks_with_kwargs:
+                hook(dec, (taps,), {})
+            else:
+                hook(dec, (taps,))
+
+    def forward(self, frames: torch.Tensor, prompt_mask: torch.Tensor, return_aux: bool = False, **kw: Any) -> Any:
+        if torch.is_grad_enabled() or (not frames.is_cuda) or return_aux or kw:
+            return self.module(frames, prompt_mask, return_aux=return_aux, **kw)
+        ac = torch.is_autocast_enabled("cuda")
+        key = (tuple(frames.shape), frames.dtype, tuple(prompt_mask.shape), prompt_mask.dtype, frames.device,
+               ac, torch.get_autocast_dtype("cuda") if ac else None, torch.is_inference_mode_enabled())
+        ent = self._graphs.get(key)
+        if ent is None:
+            s_f, s_p = frames.clone(), prompt_mask.clone()
+            side = torch.cuda.Stream(device=frames.device)
+            side.wait_stream(torch.cuda.current_stream(frames.device))
+            with torch.cuda.stream(side):
+                for _ in range(self.n_warmup):   # Triton autotune / eval filter caches / lazy inits, outside capture
+                    self.module(s_f, s_p, return_aux=False)
+            torch.cuda.current_stream(frames.device).wait_stream(side)
+            torch.cuda.synchronize(frames.device)
+            g = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(g, capture_error_mode="thread_local"):
+                out = self.module(s_f, s_p, return_aux=False)
+            ent = (g, s_f, s_p, out, self._cap_taps)
+            self._graphs[key] = ent
+        g, s_f, s_p, out, taps = ent
+        s_f.copy_(frames)
+        s_p.copy_(prompt_mask)
+        g.replay()
+        if taps is not None:
+            self._fire_decoder_pre_hooks([*taps[:-1], taps[-1].clone()])
+        return _clone_tree(out)
+
+    def clear_graphs(self) -> None:
+        self._graphs.clear()
+
+
+def prepare_fast_teacher(teacher: nn.Module, *, fp8: bool = False, cuda_graph: bool = True) -> nn.Module:
+    """Frozen-teacher inference stack (eval + no_grad + bf16 autocast). Returns the module to hand to
+    `Phase7FrozenTeacher`. MUTATES `teacher` IN PLACE (stack patches, router z-loss off, compile): pass a dedicated
+    teacher instance only, never one that is also trained or evaluated elsewhere. `fp8=False` keeps every GEMM in BF16 (output == compiled-vs-eager noise level)."""
+    import dataclasses
+
+    from gb300_speedup_lab.compile_stem.regional_compile import apply_regional_compile
+    from gb300_speedup_lab.walnut_h4k4_lab.fp8_nvfp4_grouped_mm_sm103 import (
+        ScaledGroupedMoEConfig, patch_gmoe_scaled_grouped_mm)
+    from gb300_speedup_lab.walnut_h4k4_lab.stack_435353a_on_h4k4 import (
+        H4K4DenseTrunkStackConfig, apply_walnut_h4k4_dense_trunk_stack)
+    from second_opt.vos.fp8_linear import FP8Config, FP8Linear
+    from second_opt.vos.gmoe.layers import VideoGroupedMoE
+
+    raw = teacher
+    raw.requires_grad_(False)
+    raw.eval()
+    # 1. channels_last convs + lossless stem/decoder/corr/Hyena bundles (#1340, S16-S19, 5b, Gluon v2) [+ MXFP8 trunk].
+    #    NVFP4 MLP/QKV, FA3D FP8 SDPA and Gluon-Opt2 h_pre are training-gated (`.training`) -> off in eval anyway.
+    apply_walnut_h4k4_dense_trunk_stack(raw, H4K4DenseTrunkStackConfig(
+        enable_mxfp8_trunk=fp8, enable_wave13_tma_mxfp8=fp8,
+        enable_nvfp4_mlp_dense=False, enable_nvfp4_qkv=False, enable_fa3d_fp8_sdpa=False, enable_gluon_opt2_hpre=False,
+        enable_regional_compile=False, enable_vos_loss_gen9_v2=False, enable_opt_wave6=False))
+    fp8_cfg = FP8Config(enabled=True, recipe="mxfp8", min_m=128, min_dim=256, grad_dtype="e4m3fn", fp8_eval=True)
+    for m in list(raw.modules()):
+        if fp8 and isinstance(m, FP8Linear):
+            m.fp8_cfg = dataclasses.replace(m.fp8_cfg, fp8_eval=True)    # FP8Linear falls back to BF16 in eval otherwise
+        if isinstance(m, VideoGroupedMoE):
+            m.router_z_loss_coef = 0.0                                   # aux-only (teacher drops aux): skip the LSE
+            if fp8:                                                      # shared SwiGLU FFN -> MXFP8 (proj/merge stay BF16)
+                for attr in ("fc1", "fc2"):
+                    lin = getattr(m.shared, attr)
+                    if isinstance(lin, nn.Linear) and not isinstance(lin, FP8Linear):
+                        setattr(m.shared, attr, FP8Linear.from_linear(lin, fp8_cfg))
+    # 2. Routed experts: BF16 2-CTA `F.grouped_mm` path (bit-identical to the Triton grouped default, faster).
+    patch_gmoe_scaled_grouped_mm(raw, ScaledGroupedMoEConfig(recipe="bf16", fp8_eval=True))
+    # 3. Regional compile (stem / decoder / corr / mid_corr) + compile each GMoE FFN (fuses shared SwiGLU/glue).
+    apply_regional_compile(raw, None, mode="default", dynamic=False, fullgraph=True,
+                           compile_gdn2_prologue=True, patch_1x1_channels_last=False)
+    for blk in raw.blocks:
+        if isinstance(blk.mlp, VideoGroupedMoE):
+            blk.mlp.compile(mode="default", dynamic=False, fullgraph=False)
+    # 4. One CUDA graph for the whole forward (host enqueue ~65 ms -> ~0.1 ms).
+    return _Phase7GraphedTeacher(raw) if cuda_graph else raw
 
 
 class Phase7FrozenTeacher(nn.Module):
@@ -1427,6 +1815,10 @@ def build_phase7_distill_harness(
     ddp: bool = True,
     compile_student: bool = True,
     compile_teacher: bool = True,
+    compile_qm: bool = True,
+    fast_teacher: bool = True,
+    teacher_fp8: bool = False,
+    teacher_cuda_graph: bool = True,
     feat_lr: float = 1e-3,
 ) -> Phase7DistillHarness:
     """Production wiring: G3 Walnut optimizer + `VOSLossQ4Gen20D`(+QM aux) + FusedGPUZClip + regional
@@ -1439,6 +1831,10 @@ def build_phase7_distill_harness(
     )
 
     dev = torch.device(device)
+    if fast_teacher:
+        # G7 teacher stack (includes its own regional compile) -> skip the plain teacher compile below
+        teacher = prepare_fast_teacher(teacher, fp8=teacher_fp8, cuda_graph=teacher_cuda_graph)
+        compile_teacher = False
     raw_t = _raw_corr(teacher)
     if compile_teacher or compile_student:
         from gb300_speedup_lab.compile_stem.regional_compile import apply_regional_compile
@@ -1449,6 +1845,16 @@ def build_phase7_distill_harness(
         if compile_student:
             apply_regional_compile(student, None, mode="default", dynamic=False, fullgraph=True,
                                    compile_gdn2_prologue=True, patch_1x1_channels_last=False)
+    if compile_qm and isinstance(getattr(_raw_corr(student), "qm_refiner", None), nn.Module):
+        # G7: the QM K=2 refiner runs a per-frame Python loop of ~40 tiny ops; one fullgraph region (default mode,
+        # NO cudagraphs -> grad accumulation / zero_grad semantics unchanged) cuts the 8x8x512 student fwd
+        # 62.6 -> 38.9 ms and bwd 147.8 -> 89.5 ms.
+        from gb300_speedup_lab.walnut_h4k4_lab.alf_and_query_mask_dropin import compile_walnut_h4k4_g3_regions
+
+        got = compile_walnut_h4k4_g3_regions(student, cudagraphs=False, fullgraph=True)
+        ref_m = _raw_corr(student).qm_refiner
+        if "qm_refiner" not in got and getattr(ref_m, "_compiled_call_impl", None) is None:
+            raise RuntimeError("compile_qm=True but the QM refiner region was not compiled")
     frozen = Phase7FrozenTeacher(teacher)
     student.train(True)
     crit = patch_vos_loss_gen20d_qm_aux(build_walnut_h4k4_gen20d_criterion(dev))
@@ -1506,5 +1912,6 @@ __all__ = [
     "init_single_rank_process_group",
     "wrap_student_ddp",
     "build_phase7_distill_harness",
+    "prepare_fast_teacher",
     "tf32_enabled",
 ]

@@ -548,7 +548,8 @@ def test_gpu_distill_harness_ddp_compile() -> dict[str, Any]:
         # `mid_corr_block` stays eager on this MINI config: upstream compiled mid_corr_block -> non-finite grads here
         # (scratch bisect: region_mid_corr_block 117/317 NaN, region_decoder / region_stem 0). The real 128M bench
         # runs the full production `apply_regional_compile` and reports clip_scale (0.0 == guarded non-finite step).
-        harness = p7.build_phase7_distill_harness(student, teacher, device=dev, ddp=True, compile_student=False, compile_teacher=False)
+        harness = p7.build_phase7_distill_harness(student, teacher, device=dev, ddp=True, compile_student=False,
+                                                  compile_teacher=False, fast_teacher=False, compile_qm=True)
         for region in ("stem", "decoder"):
             getattr(student, region).compile(mode="default", dynamic=False, fullgraph=True)
         assert isinstance(harness.student, torch.nn.parallel.DistributedDataParallel)
@@ -653,10 +654,141 @@ def test_gpu_compile_qm_parity_zero_sync() -> dict[str, float]:
     return {"compile_qm_rel": rel}
 
 
+def _stream_collect(m: nn.Module, cfg: p7.Phase7StreamConfig, frames: torch.Tensor, pm: torch.Tensor,
+                    *, sync_check_from: int | None = None) -> tuple[dict[str, torch.Tensor], Any, list[int]]:
+    """Stream a clip into preallocated sinks; optional hard zero-sync gate from tick `sync_check_from` on."""
+    B, T = int(frames.shape[0]), int(frames.shape[1])
+    H, W = int(frames.shape[-2]), int(frames.shape[-1])
+    dev = frames.device
+    ml = torch.zeros(B, T, 1, H, W, device=dev)
+    ol = torch.zeros(B, T, 1, device=dev)
+    qs = torch.zeros(B, T, device=dev)
+    st = p7.Phase7OnlineStreamer(m, cfg)
+    mem: list[int] = []
+    o = st.reset(frames[:, 0], pm)
+    ml[:, 0].copy_(o["mask_logits"][:, 0]); ol[:, 0].copy_(o["occ_logits"][:, 0]); qs[:, 0].copy_(o["info"]["q_score"])
+    for t in range(1, T):
+        if sync_check_from is not None and t == sync_check_from:
+            torch.cuda.synchronize()
+            torch.cuda.set_sync_debug_mode("error")
+        try:
+            o = st.step(frames[:, t], frame_idx=t)
+            ml[:, t].copy_(o["mask_logits"][:, 0]); ol[:, t].copy_(o["occ_logits"][:, 0]); qs[:, t].copy_(o["info"]["q_score"])
+        finally:
+            if sync_check_from is not None and t == T - 1:
+                torch.cuda.set_sync_debug_mode("default")
+        del o
+        mem.append(torch.cuda.memory_allocated())
+    torch.cuda.set_sync_debug_mode("default")
+    torch.cuda.synchronize()
+    return {"mask_logits": ml, "occ_logits": ol, "q_score": qs}, st, mem
+
+
+def test_gpu_cuda_graph_parity_causality_o1() -> dict[str, Any]:
+    """Per-tick CUDA graph == eager streaming (FP32 <= 1e-5, BF16 exact), 0 syncs on replays, constant CUDA memory
+    over 130 frames, exact 0.0 causality under future-frame perturbation."""
+    dev = torch.device("cuda")
+    torch.manual_seed(301)
+    T, K = 130, 6
+    frames = torch.rand(1, T, 3, 64, 64, device=dev)
+    pm = H._make_prompt_mask(1, 64, 64, seed=302).to(dev)
+    m = _gpu_mini(311, mf=True, ic2=True, qm=True)
+    res: dict[str, Any] = {}
+    with torch.inference_mode():
+        for tag, ac in (("fp32", False), ("bf16", True)):
+            with torch.autocast("cuda", dtype=torch.bfloat16, enabled=ac):
+                base = dict(k_mem=K, kv_policy="two_timescale", use_nvsubq_fft=ac)
+                ref, _st0, _ = _stream_collect(m, p7.Phase7StreamConfig(**base), frames, pm)
+                gph, stg, mem = _stream_collect(m, p7.Phase7StreamConfig(**base, cuda_graph=True), frames, pm,
+                                                sync_check_from=K + 6)
+            assert stg.graph_active, "graph was never captured"
+            d = max(_mad(ref[k], gph[k]) for k in ref)
+            res[f"graph_vs_eager_{tag}"] = d
+            if ac:
+                assert d == 0.0, f"bf16 graph replay not bit-exact vs eager: {d}"
+            else:
+                assert d <= 1e-5, f"fp32 graph replay diff {d}"
+            steady = mem[K + 8:]
+            res[f"cuda_mem_drift_{tag}"] = int(max(steady) - min(steady))
+            assert max(steady) == min(steady), f"graph-mode CUDA memory drift {min(steady)}..{max(steady)}"
+        # causality in graph mode (bf16)
+        cut = 70
+        fb = frames.clone()
+        fb[:, cut:] = (fb[:, cut:] + 5.0 * torch.randn_like(fb[:, cut:])).clamp(0.0, 1.0)
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            cfgg = p7.Phase7StreamConfig(k_mem=K, kv_policy="two_timescale", cuda_graph=True)
+            a, _, _ = _stream_collect(m, cfgg, frames, pm)
+            b, _, _ = _stream_collect(m, cfgg, fb, pm)
+        past = max(_mad(a[k][:, :cut], b[k][:, :cut]) for k in a)
+        fut = _mad(a["mask_logits"][:, cut:], b["mask_logits"][:, cut:])
+        assert past == 0.0 and fut > 1e-3, (past, fut)
+        res["graph_causality_past_diff"] = past
+        # guards: premature capture (rings/banks not full) and eager-after-capture must both raise
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            st_early = p7.Phase7OnlineStreamer(m, p7.Phase7StreamConfig(k_mem=K, cuda_graph=True, graph_warmup=3))
+            st_early.reset(frames[:, 0], pm)
+            raised = False
+            try:
+                for t in range(1, 6):
+                    st_early.step(frames[:, t])
+            except RuntimeError as e:
+                raised = "steady state" in str(e)
+            assert raised, "premature CUDA-graph capture was not rejected"
+            st_g = p7.Phase7OnlineStreamer(m, p7.Phase7StreamConfig(k_mem=K, cuda_graph=True))
+            st_g.reset(frames[:, 0], pm)
+            for t in range(1, st_g.graph_warmup_ticks + 2):
+                st_g.step(frames[:, t])
+            assert st_g.graph_active
+            raised = False
+            try:
+                st_g.step(frames[:, 20].cpu())
+            except RuntimeError as e:
+                raised = "after CUDA-graph capture" in str(e)
+            assert raised, "eager tick after capture was not rejected"
+        res["graph_guards"] = "premature-capture + eager-after-capture rejected"
+    print(f"  [gpu cuda-graph] replay vs eager fp32={res['graph_vs_eager_fp32']:.1e} bf16={res['graph_vs_eager_bf16']:.1e} | "
+          f"0 syncs on replays | CUDA mem drift 0 B over {T - K - 9} graph ticks | causality past diff {past:.1f}")
+    return res
+
+
+def test_gpu_graphed_teacher_exact() -> dict[str, float]:
+    """`_Phase7GraphedTeacher` replay == eager teacher (bit-exact) incl. the re-fired decoder feature tap."""
+    dev = torch.device("cuda")
+    torch.manual_seed(401)
+    B, T = 2, 4
+    tm = H._build_mini_corrgdn2(img_size=64, t_len=T, d_model=96, d_ff=192, use_mf_bank=False, seed=402)
+    H._activate_zero_init_weights(tm, activate_mf_occ=False, activate_ic2=True, seed=402)
+    tm = tm.to(dev).eval()
+    fa = torch.rand(B, T, 3, 64, 64, device=dev)
+    fb = torch.rand(B, T, 3, 64, 64, device=dev)
+    pm = H._make_prompt_mask(B, 64, 64, seed=403).to(dev)
+    eager = p7.Phase7FrozenTeacher(copy.deepcopy(tm))
+    graphed = p7.Phase7FrozenTeacher(p7._Phase7GraphedTeacher(tm))
+    worst = 0.0
+    with torch.autocast("cuda", dtype=torch.bfloat16):
+        held = None
+        for fr in (fa, fb, fa):
+            e = eager(fr, pm)
+            g = graphed(fr, pm)
+            worst = max(worst, *(_mad(e[k], g[k]) for k in e))
+            if held is None:
+                held = {k: v.clone() for k, v in g.items()}
+                g0 = g
+        assert max(_mad(held[k], g0[k]) for k in held) == 0.0, "held graph outputs overwritten by later replays"
+    assert worst == 0.0, f"graphed teacher not bit-exact vs eager: {worst}"
+    assert len(graphed.teacher._graphs) == 1
+    print(f"  [gpu graphed teacher] replay vs eager (mask/occ/s4/feat) max diff = {worst:.1e} over A,B,A | outputs not aliased")
+    return {"graphed_teacher_diff": worst}
+
+
 def run_gpu() -> dict[str, Any]:
     res: dict[str, Any] = {}
-    for fn in (test_gpu_nvsubq_layer_parity, test_gpu_zero_sync_stream_and_nvsubq, test_gpu_compile_qm_parity_zero_sync,
-               test_gpu_distill_harness_ddp_compile):
+    only = os.environ.get("G6_GPU_ONLY", "")
+    fns = (test_gpu_nvsubq_layer_parity, test_gpu_zero_sync_stream_and_nvsubq, test_gpu_compile_qm_parity_zero_sync,
+           test_gpu_cuda_graph_parity_causality_o1, test_gpu_graphed_teacher_exact, test_gpu_distill_harness_ddp_compile)
+    for fn in fns:
+        if only and only not in fn.__name__:
+            continue
         t0 = time.time()
         print(f"[gpu] {fn.__name__} ...", flush=True)
         res[fn.__name__] = fn()
@@ -693,8 +825,29 @@ def _compile_kd_region_once() -> None:
         s, _ = fn(*args)
         s.backward()
     torch.cuda.synchronize()
-    out_dir = Path(os.environ["G6_SELECTED_PTX_DIR"])
-    out_dir.mkdir(parents=True, exist_ok=True)
+    kd_mod_ids = {id(m) for m in list(PyCodeCache.modules) + list(getattr(PyCodeCache, "modules_no_attr", {}).values())}
+    # G7: the student's QM K=2 refiner region compiled by `build_phase7_distill_harness(compile_qm=True)`
+    # (real 128M D=1024, 8x8 clips, 32x32 tokens, iter-1 aux on, train mode)
+    from gb300_speedup_lab.walnut_h4k4_lab.alf_and_query_mask_dropin import (
+        G3QueryMaskRefinerLoop,
+        make_walnut_h4k4_qm_k2_config,
+    )
+
+    ref = G3QueryMaskRefinerLoop(1024, make_walnut_h4k4_qm_k2_config(), device=dev).train()
+    with torch.no_grad():
+        for _n, prm in ref.named_parameters():
+            if bool((prm == 0).all()):
+                prm.normal_(0.0, 0.02)
+    ref.compile(mode="default", dynamic=False, fullgraph=True)
+    x_top = torch.randn(B, T, Hp, Hp, 1024, device=dev, dtype=bf, requires_grad=True)
+    pm_q = (torch.rand(B, 1, S, S, device=dev) > 0.7).float()
+    for _ in range(2):
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            r = ref(x_top, pm_q, online_state=None, loop_k=None, return_iter1=True)
+            lq = r[0].float().square().mean() + r[1].float().square().mean() + r[3].float().square().mean()
+        lq.backward()
+    torch.cuda.synchronize()
+    root_dir = Path(os.environ["G6_SELECTED_PTX_DIR"])
     mods = list(PyCodeCache.modules) + list(getattr(PyCodeCache, "modules_no_attr", {}).values())
     n = 0
     for mod in mods:
@@ -703,10 +856,12 @@ def _compile_kd_region_once() -> None:
                 for li, lch in enumerate(v.launchers):
                     ptx = getattr(getattr(lch, "bin", None), "asm", {}).get("ptx")
                     assert ptx, f"no PTX for selected launcher of {name}"
+                    out_dir = root_dir / ("kd" if id(mod) in kd_mod_ids else "qm")
+                    out_dir.mkdir(parents=True, exist_ok=True)
                     (out_dir / f"m{mods.index(mod)}_{name}__sel{li}.ptx").write_text(ptx if isinstance(ptx, str) else ptx.decode())
                     n += 1
     assert n > 0, "no inductor Triton kernels found for the KD region"
-    print(f"[spills_inner] dumped {n} selected launcher PTX into {out_dir}")
+    print(f"[spills_inner] dumped {n} selected launcher PTX into {root_dir}/{{kd,qm}}")
 
 
 def run_spills() -> dict[str, Any]:
@@ -724,8 +879,19 @@ def run_spills() -> dict[str, Any]:
     env = dict(os.environ, TRITON_CACHE_DIR=str(tdir), TORCHINDUCTOR_CACHE_DIR=str(idir), G6_SELECTED_PTX_DIR=str(sel))
     subprocess.run([sys.executable, str(Path(__file__).resolve()), "--mode", "spills_inner"], env=env, check=True, timeout=900)
     n_all = len(glob.glob(os.path.join(str(tdir), "**", "*.ptx"), recursive=True))
-    ptxs = sorted(glob.glob(os.path.join(str(sel), "*.ptx")))
-    assert ptxs, f"no selected PTX dumped into {sel}"
+    ptxs = sorted(glob.glob(os.path.join(str(sel), "kd", "*.ptx")))
+    qm_ptxs = sorted(glob.glob(os.path.join(str(sel), "qm", "*.ptx")))
+    assert ptxs and qm_ptxs, f"no selected PTX dumped into {sel}"
+    # QM refiner region = upstream G3 module (`compile_walnut_h4k4_g3_regions`): REPORT-ONLY audit
+    qm_rows = []
+    for ptx in qm_ptxs:
+        txt = Path(ptx).read_text()
+        st = {tag: ptxas_stats(ptx, flag_sets=(flags,), arch="sm_103a", tmp_dir=str(root))
+              for tag, flags in (("O3", ("-O3",)), ("RA2_lineinfo", ("-O3", "-lineinfo", "--regAllocOptLevel=2")))}
+        w = max(max(v[1:]) for v in st.values())
+        if w or scan(txt):
+            qm_rows.append({"ptx": os.path.basename(ptx), "worst_bytes": w, "divergent_barriers": len(scan(txt)),
+                            "ptxas": {k: list(v) for k, v in st.items()}})
     rows = []
     worst = 0
     for ptx in ptxs:
@@ -741,10 +907,13 @@ def run_spills() -> dict[str, Any]:
         rows.append({"ptx": os.path.basename(ptx), "arch": arch, "divergent_barriers": len(bars), "ptxas": stats})
         assert not bars, (ptx, bars)
     assert worst == 0, f"spills/stack: {worst} B"
-    print(f"  [spills] {len(ptxs)} autotuner-selected inductor KD-region kernels (real 512^2/T=8/D_t=2048 shapes, fresh "
+    print(f"  [spills] QM-region (upstream G3 refiner, report-only): {len(qm_ptxs)} selected kernels, "
+          f"{len(qm_rows)} with stack/spill or barriers: {[(r['ptx'][:60], r['worst_bytes']) for r in qm_rows]}")
+    print(f"  [spills] {len(ptxs)} autotuner-selected inductor KD-region (real 512^2/T=8/D_t=2048 shapes, fresh "
           f"cache {root.name}; {n_all} PTX incl. rejected autotune candidates) x 3 ptxas flag sets: 0/0/0 B stack/spill, "
           f"0 divergent barriers")
-    return {"kernels_selected": len(ptxs), "ptx_in_cache_incl_autotune_candidates": n_all, "worst_bytes": worst, "rows": rows}
+    return {"kernels_selected": len(ptxs), "ptx_in_cache_incl_autotune_candidates": n_all, "worst_bytes": worst, "rows": rows,
+            "qm_region_report_only": {"kernels_selected": len(qm_ptxs), "spilling_or_barrier": qm_rows}}
 
 
 # =============================================================================
@@ -776,7 +945,15 @@ def bench_stream(a: argparse.Namespace) -> dict[str, Any]:
             ("two_timescale+cached_kf(no_qm)", dict(kv_policy="two_timescale", use_qm=False, use_nvsubq_fft=True)),
             ("fifo+qm+cached_kf", dict(kv_policy="fifo", use_qm=True, use_nvsubq_fft=True)),
             ("base_StatefulVOSStreamer(fifo,no_qm)", None),
+            ("graph:two_timescale+qm+cached_kf", dict(kv_policy="two_timescale", use_qm=True, use_nvsubq_fft=True, cuda_graph=True)),
+            ("graph:two_timescale+qm+torch_fft", dict(kv_policy="two_timescale", use_qm=True, use_nvsubq_fft=False, cuda_graph=True)),
+            ("graph:two_timescale+cached_kf(no_qm)", dict(kv_policy="two_timescale", use_qm=False, use_nvsubq_fft=True, cuda_graph=True)),
+            ("graph:fifo+qm+cached_kf", dict(kv_policy="fifo", use_qm=True, use_nvsubq_fft=True, cuda_graph=True)),
         ]
+        if a.arms:
+            keep = [x.strip() for x in a.arms.split(",") if x.strip()]
+            arms = [(n, kw) for n, kw in arms if any(k == n or (k.endswith("*") and n.startswith(k[:-1])) for k in keep)]
+        sinks: dict[str, torch.Tensor] = {}
         res: dict[str, Any] = {"img": S, "frames": T, "k_mem": int(a.k_mem), "params_total": int(n_params), "arms": {}}
         for name, kw in arms:
             torch.cuda.empty_cache()
@@ -785,6 +962,8 @@ def bench_stream(a: argparse.Namespace) -> dict[str, Any]:
             else:
                 st = p7.Phase7OnlineStreamer(model, p7.Phase7StreamConfig(k_mem=int(a.k_mem), **kw))
             times, mem = [], []
+            sink = torch.zeros(T, 1, S, S, device=dev)
+            warm_g = st.graph_warmup_ticks if isinstance(st, p7.Phase7OnlineStreamer) else 0
             torch.cuda.reset_peak_memory_stats(dev)
             with torch.inference_mode(), torch.autocast("cuda", dtype=torch.bfloat16):
                 for rep in range(2):  # rep 0 = warm (lazy inits / ext load), rep 1 timed
@@ -793,22 +972,29 @@ def bench_stream(a: argparse.Namespace) -> dict[str, Any]:
                     for t in range(1, T):
                         e0, e1 = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
                         e0.record()
-                        st.step(frames[:, t], frame_idx=t)
+                        o = st.step(frames[:, t], frame_idx=t)
                         e1.record()
                         if rep == 1:
+                            sink[t].copy_(o["mask_logits"][0, 0])
                             times.append((e0, e1))
                             mem.append(torch.cuda.memory_allocated(dev))
+                        del o
                     torch.cuda.synchronize()
                 # wall-clock throughput (host pacing included, no per-step sync)
                 st.reset(frames[:, 0], pm)
-                torch.cuda.synchronize()
-                w0 = time.perf_counter()
-                for t in range(1, T):
+                t_w = max(12, warm_g + 2)                 # exclude warm-up / capture ticks from the wall clock
+                for t in range(1, t_w):
                     st.step(frames[:, t], frame_idx=t)
                 torch.cuda.synchronize()
-                wall = (time.perf_counter() - w0) * 1e3 / (T - 1)
-            ms = sorted(e0.elapsed_time(e1) for e0, e1 in times[10:])
-            steady = mem[10:]
+                w0 = time.perf_counter()
+                for t in range(t_w, T):
+                    st.step(frames[:, t], frame_idx=t)
+                torch.cuda.synchronize()
+                wall = (time.perf_counter() - w0) * 1e3 / (T - t_w)
+            skip = max(10, warm_g + 1)
+            ms = sorted(e0.elapsed_time(e1) for e0, e1 in times[skip:])
+            steady = mem[skip:]
+            sinks[name] = sink
             sb = st.state_breakdown()
             row = {
                 "ms_per_frame_median_gpu": round(ms[len(ms) // 2], 3),
@@ -821,11 +1007,15 @@ def bench_stream(a: argparse.Namespace) -> dict[str, Any]:
                 "peak_vram_mib": round(torch.cuda.max_memory_allocated(dev) / 2**20, 1),
                 "state_bytes": int(sb["total_bytes"]),
                 "state_breakdown": {k: int(v) for k, v in sb.items()},
+                "cuda_graph": bool(isinstance(st, p7.Phase7OnlineStreamer) and st.graph_active),
             }
+            eager_twin = name[len("graph:"):] if name.startswith("graph:") else None
+            if eager_twin is not None and eager_twin in sinks:
+                row["max_abs_diff_vs_eager_twin_bf16"] = float((sinks[name] - sinks[eager_twin]).abs().max().item())
             res["arms"][name] = row
-            print(f"  [{name:38s}] {row['ms_per_frame_median_gpu']:.2f} ms/frame (gpu med) | wall {row['ms_per_frame_wall']:.2f} ms "
+            print(f"  [{name:40s}] {row['ms_per_frame_median_gpu']:.2f} ms/frame (gpu med) | wall {row['ms_per_frame_wall']:.2f} ms "
                   f"({row['fps_wall']} FPS) | steady VRAM {row['steady_vram_alloc_mib_max']:.1f} MiB drift {row['steady_vram_drift_bytes']} B "
-                  f"| state {row['state_bytes'] / 2**20:.2f} MiB", flush=True)
+                  f"| state {row['state_bytes'] / 2**20:.2f} MiB | diff_vs_eager {row.get('max_abs_diff_vs_eager_twin_bf16', '-')}", flush=True)
             del st
     return res
 
@@ -842,7 +1032,8 @@ def bench_distill(a: argparse.Namespace) -> dict[str, Any]:
         n_t = sum(p.numel() for p in teacher.parameters())
         n_s = sum(p.numel() for p in student.parameters())
         harness = p7.build_phase7_distill_harness(
-            student, teacher, device=dev, ddp=True, compile_student=True, compile_teacher=bool(a.compile_teacher)
+            student, teacher, device=dev, ddp=True, compile_student=True, compile_teacher=bool(a.compile_teacher),
+            fast_teacher=bool(a.fast_teacher), teacher_fp8=bool(a.teacher_fp8), compile_qm=bool(a.compile_qm),
         )
         print(f"[{time.strftime('%H:%M:%S')}] built teacher {n_t / 1e6:.1f}M + student {n_s / 1e6:.1f}M in {time.time() - t0:.0f}s", flush=True)
         g = torch.Generator(device=dev).manual_seed(123)
@@ -889,7 +1080,8 @@ def bench_distill(a: argparse.Namespace) -> dict[str, Any]:
         "clip_scale_min": round(min(clip_scales), 5), "probed_params_moved": f"{moved}/{len(probe)}",
         "first_sync_forward_backward_zclip": fb_sites, "first_sync_upstream_optimizer_step": opt_sites,
         "mbs": B, "T": T, "img": S, "teacher_params": int(n_t), "student_params": int(n_s),
-        "compile_teacher": bool(a.compile_teacher), "student_stack": a.student_stack, "steps_timed": len(ms), "warmup": int(a.warmup),
+        "compile_teacher": bool(a.compile_teacher), "student_stack": a.student_stack,
+        "fast_teacher": bool(a.fast_teacher), "teacher_fp8": bool(a.teacher_fp8), "compile_qm": bool(a.compile_qm), "steps_timed": len(ms), "warmup": int(a.warmup),
         "ms_per_step_median": round(msd[len(msd) // 2], 2), "ms_per_step_mean": round(sum(ms) / len(ms), 2),
         "ms_per_step_min": round(msd[0], 2), "ms_per_step_wall": round(wall, 2),
         "ms_per_step_all": [round(x, 1) for x in ms],
@@ -914,6 +1106,10 @@ def main() -> None:
     ap.add_argument("--warmup", type=int, default=3)
     ap.add_argument("--steps", type=int, default=12)
     ap.add_argument("--compile-teacher", type=int, default=1)
+    ap.add_argument("--arms", type=str, default="")
+    ap.add_argument("--fast-teacher", type=int, default=1)
+    ap.add_argument("--teacher-fp8", type=int, default=0)
+    ap.add_argument("--compile-qm", type=int, default=1)
     ap.add_argument("--student-stack", type=str, default="none", choices=("none", "bf16", "mxfp8", "nvfp4"))
     ap.add_argument("--out", type=str, default="")
     ap.add_argument("--key", type=str, default="")
