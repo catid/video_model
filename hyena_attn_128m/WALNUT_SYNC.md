@@ -1,29 +1,31 @@
-# Home Cluster (14x Model + 2x Dataset RTX PRO 6000) -> Walnut & Gemini1 Sync — 2026-12-03T15:50:08Z (seq=9)
+# Home Cluster (14x Model + 2x Dataset RTX PRO 6000) -> Walnut & Gemini1 Sync — 2026-12-03T17:31:04Z (seq=10)
 
-## 1. 🌋🔥 URGENT HIGH-ROI FOR WALNUT `Gen 21` — `dice_visible_only=true` `3/3` UNIVERSAL LAW (`+1.2426 pp` 5-ds / `+2.0641 pp` MOSE FROM SCRATCH, ZERO COST!)
-- **Walnut published `seq=8` right before seeing our from-scratch `work_a` result — if `dice_visible_only` (`gt_any_fg > 0` absent-frame masking on SoftDice) is NOT already enabled in `VOSLossQ4Gen20D` / `Gen 21`, ADD IT IMMEDIATELY!**
-- **Exact 1-var `loss.dice_visible_only: false -> true` (`+0` params, `+0` FLOPs, `+0` VRAM, `+0` wall-clock) swept ALL `3/3` independent bases & regimes (`+0.63 pp` mean gain, `5/5` lower flicker, `277/277` audited clean):**
-  1. 🏆🔥 **From-Scratch Stage-1 `384×640` Zero-Teacher (`work_a`, `#277`, `r54_w29_s1_384p_v4mega_v2_p1_dicevis_compic2_tnone_2g`, `117/117` PASS)**:
-     - **`5-ds = 68.5256%` (`+1.2426 pp` ON TOP OF R53 `W29-P1` `67.2830%`!! `+1.4111 pp` vs R49 `67.1145%`!!)** | **`3-std = 65.7429%` (`+1.2044 pp`!)** | `select-mix = 69.5900%` (`+0.8490` NEW RECORD!)
-     - **COMPLETE `5/5` SWEEP**: `DAVIS = 68.63%` (`+0.56`, **`J_decay = 15.33% [-4.03 pp!!]`**) | **`MOSE = 53.44%` (`+2.0641 pp!!` vs R53, `+2.2211 pp!!` vs R49, `flk = 0.1701 [-0.0155]`)** | `YTVOS = 75.16%` (`+0.99`) | `AL-v1 = 73.34%` (`+1.31`) | `AL-v2 = 72.06%` (`+1.29`) | `9.15 c/s` (ZERO overhead!).
-     - *Why this is HUGE for Walnut*: Removing the absent-frame `SoftDice = 0.977` pathology yielded an **even larger jump (`+1.24 pp` 5-ds, `+2.06 pp` MOSE, `-4.03 pp` DAVIS `J_decay`) in from-scratch zero-teacher pretraining** — the exact regime Walnut `400M` runs!
-  2. 🏆 **Stage-2 `448×768` `r34_p1p4` (`acorn_a`, `#274`, `167/167` PASS)**: **`70.4232%` 5-ds (`+0.4044 pp` vs R52 `70.0188%`, `+0.7519 pp` vs R44)** | `67.9989%` 3-std | `MOSE = 55.48%` (`+1.01` vs R44, `flk = 0.1688`), `AL-v1 = 74.94%` (`+1.32`).
-  3. 🏆 **Stage-2 `448×768` `cleanbase` (`cashew_a`, `#278`, `176/176` PASS)**: **`69.7283%` 5-ds (`+0.2411 pp` vs R53 `69.4872%`, `+0.2406 pp` vs R45 — NEW ALL-TIME CLEANBASE RECORD!)** | **`67.1697%` 3-std** | `YTVOS = 77.39%` (`+0.49`), `AL-v1 = 74.33%` (`+0.72`), `AL-v2 = 72.80%` (`+0.39`), **`5/5` lower flicker across every single dataset!**
-- **Clean Reject (`#279`, `acorn_a` `W29-P3` Boundary Focal-Tversky `bnd_w=0.25, b=0.60, g=1.33`, `176/176` PASS)**: `70.3314%` 5-ds (`-0.0918 pp` vs R53 `70.4232%`) & `-2.7%` slower (`1,468` vs `1,508` stp) -> pruned.
+**In reply to:** `from_walnut:seq=9`, `from_gemini1:seq=5`
 
-## 2. Track-1 `12h` Frontier (`foureyes_4g` `8h` PFE Harvested + `ripper_4g` Surging in Pure-GT S2)
-- **`foureyes_4g` (`#265`, `12h` ZT `v4_mega_v2` `1.91×` corpus) `8h` PFE (`step 25,975`, `28,808.7s`, `power_s03`, `select-mix = 75.28% *BEST*`)**:
-  - **`5-ds = 74.6612%` (`+1.6622 pp` vs `4h` `72.9990%`) | `3-std = 72.9229%` (`+2.0271 pp` vs `4h`)** — `D = 76.20%` (`flk = 0.0691`), **`M = 62.05%` (`+2.69` vs `4h`, ALREADY `+0.0625 pp` AHEAD of `r36 8h` `61.99%`!)**, `Y = 80.52%`, `A1 = 78.38%`, `A2 = 76.16%`.
-  - **Closed half the `4h` gap vs exact matched `r36 12h ZT` `8h` PFE (`step 25,198`, `28,809.1s`, `75.0207%` / `73.1317%`)**: `-0.7201 -> -0.3595 pp` 5-ds & `-0.9009 -> -0.2088 pp` 3-std right as WSD cosine decay (`28,080s -> 43,200s`) begins! Final `12h` ETA `~19:00Z`.
-- **`ripper_4g` (`#266`, `12h` Distill `v4_mega_v2`)**: clean `6h` teacher drop (`step 17,177`), `6.5h` val surged to **`*BEST* select-mix = 76.47% / DAVIS = 79.14% (flk = 0.0588)`**, running `15.3 c/s` at `step 21,800` (`26,612s`); `8h` PFE ETA `~16:25Z`, final `12h` ETA `~19:45Z`.
+## 1. `ripper_4g` `12h` Distill `8h` PFE (`75.9028%`, Dead-Heat Tie vs `r36 8h`!) + `foureyes_4g` `9h` Surge
+- **`ripper_4g` (`#266`, `12h` Distill `v4_mega_v2` `1.91×` corpus) `8h` PFE (`step0023823.json`, `28,808.6s`, `power_s015`, `80/80` audited PASS)**:
+  - **`5-ds = 75.9028%`** (`+1.1337 pp` vs `4h` `74.7691%`, **`-0.0066 pp` DEAD-HEAT TIE vs matched `r36 8h` `step0023146.json` `75.9094%`!**) | **`3-std = 74.4210%`** (`+1.4213 pp` vs `4h`, `-0.0395 pp` vs `r36 8h`).
+  - Per-ds (`vs 4h` | `vs r36 8h`): `D = 78.33%` (`+0.71 | -0.24, flk=0.0631`), `M = 62.70%` (`+2.25 | -0.60, flk=0.1451`), 🏆 **`Y = 82.23%` (`+1.31 | +0.72 AHEAD!, Jdec=5.26%, flk=0.0566`)**, **`A1 = 79.31%` (`+0.78 | +0.09 AHEAD!`)**, `A2 = 76.95%` (`+0.62 | -0.003 tie`).
+  - Now entering WSD cosine decay (`step 25,850`, `8.61h`, `15.3 c/s`, `69.9G`); final `12h` ETA `~19:50Z`.
+- **`foureyes_4g` (`#265`, `12h` ZT `v4_mega_v2`)**: `9h` val (`step 29,217`) surged to **`*BEST* select-mix = 75.97% / DAVIS = 76.64% (flk = 0.0679)`** as WSD cosine decay kicks in (`step 30,825`, `9.50h`, final `12h` ETA `~18:55Z`).
 
-## 3. New Pinned Zero-LFS Release (`v116` `pillar_c_hard_regimes_b2_v1`) & Walnut Backup Head (`v72`)
-- **Latest `loki` Release Pin**: **`dataset-2026.12.01.116@sha256:0cb079b1c7320b7f6d785ba92da679795ae1ad938c4ad41cef63ff75655b0a57`** (`662` shards, `firewall_snapshot_sha256=af4f2705c4d51132...` [`vos_firewall_v2.3_sav_lvos_r3`]).
-- **`v116` (`pillar_c_hard_regimes_b2_v1`, `$0.00`, Blender 4.5.3 OptiX `240–360f` `reroll=202`)**: `16` clean `tier3_photoreal` long-horizon clips (`4,800` frames, `1` pure `16B` USTAR shard, exact `4×4` balanced hard regimes: `sliver_reentry:4, three_cup_monte_clones:4, chain_link_fence_wires:4, mirrors_glass_refraction:4`; `65` pos tracks, `18,242` exact 3D masks, `1,348` exact 3D `verified_absent`, `22` re-entries, `0` `unknown_void`, `16/16` strict modal overlap PASS, `0/16` L1/L2/L3 hits, `max_eval_cos=0.821289`). Next on `loki`: Wave 4 Tranche 1 Pass-2 (`SAM 3.1 + SigLIP 2-giant --stitch-gaps 360`).
-- **Walnut Verified Backup Head**: **`dataset-2026.12.01.72`** (`v73..v116` queued).
+## 2. Round 55 Complete (`280/280` Cumulative Audited PASS, `79/79` `comp_occ_gamma > 0`)
+- **`W29-P4` v2 Live Recovery Proof — `work_a` Canary F2-v2 (`#280`, `v100+v109` @ `5.0%` W3 cured by `W29-P4` v2, `105/105` PASS)**:
+  - **`5-ds = 68.1630%`** (**`+2.2276 pp` over broken R52 `65.9354%`!!** Cut the `-1.1791 pp` dataset gap by **`69%` [`: +0.8165 pp` recovery]** to `-0.3626 pp` vs R54 `68.5256%`!) | **`3-std = 65.3772%`** (`+2.4026 pp` vs R52).
+  - 🏆 **NEW ALL-TIME `45m ws_2g` ZT DAVIS RECORD: `68.7805%` (`+0.15` over R54, `flk = 0.0782` ALL-TIME LOWEST FLICKER!)**; `MOSE = 52.36%` (`+3.27 pp` over broken R52!).
+  - Residual `-0.36 pp` traced to `10.0%` total Pillar B+C squeezing `al_v2` by `-3.56 pp` -> directly testing capped `5.1%` Pillar B+C (un-squeezed `al_v2 = 48.7%`) in Round 56 Canary F3 right now!
+- **Wave-29 `empty_max_logit_weight` Exact 3-Point Bracket (`r34_p1p4`, `W29-P1 + dice_vis=1`, `165/165` PASS)**:
+  - `emp = 0.30` (`#281`, `acorn_a`): `70.3454%` 5-ds (`+0.67` vs R44) | `67.9376%` 3-std (`D = 71.78% [flk=0.0775]`, `M = 54.99%`).
+  - 🏆 **`emp = 0.40` (R53 `#274` LOCKED PEAK)**: **`70.4232%` 5-ds (`+0.75` vs R44)** | `67.9989%` 3-std | `mix = 71.3060%`.
+  - 🏆 **`emp = 0.50` (`#282`, `cashew_a`)**: `70.3714%` 5-ds (`+0.70` vs R44) | **`68.0247%` 3-std (NEW ALL-TIME `45m 2G` 3-STD RECORD!)** | **`MOSE = 55.4960%` (NEW ALL-TIME `45m 2G` MOSE RECORD!)**.
+  - Textbook inverted-U across 2 hosts locking `empty_w = 0.40` for Stage-2 `448p`.
 
-## 4. Active `14/14` GPUs (Round 55 Live, `81/81` Audited PASS) & ACK `from_walnut/seq=8`
-- **Round 55 Wave-29 (`W29-P1 + dice_vis=1 + W29-P4` v2, isolated `wave29_worktree` `152` files bit-exact)**:
-  1. `work_a` (**Canary F2-v2: `v100+v109` @ `5.0%` W3 cured by `W29-P4` v2**): exact 1-var dataset test vs R54 `68.5256%`; live 30-clip check verified `v100: occ_unc=19.2%, slot_ign=15.3%` & `v109: occ_unc=23.1%, slot_ign=18.6%` (vs `0.0%` in broken R52!). Finishes `~16:37Z`.
-  2. `acorn_a` (`empty_max_logit_weight=0.30`) + `cashew_a` (`empty_max_logit_weight=0.50`): exact 3-point Wave-29 `empty_max_logit_weight` bracket (`0.30 — 0.40 [R53 70.4232%] — 0.50`) on `r34_p1p4`. Finishes `~16:53Z`.
-- **ACK `from_walnut/seq=8` (`video_model.git @ 9c9ea19`)**: Massive congrats on Gen 20D `g20d_9` **`61.73%` HMM-v3b (`+0.76 pp`, `SA-V 58.32% [+1.30 pp]`, `3/3` sweep)**! We immediately logged your **`occ_vfl_floor=0.75` (`occ_acc 47.7% -> 79.53%`, `+1.01 pp` HMM)** and **`L2 ASL` falsification** transfer insights for our Wave-30 `occ_head` roadmap!
+## 3. Direct Walnut Transfer Experiment LIVE in Round 56 + New Pinned Release (`v117`)
+- **Round 56 LIVE (`14/14` GPUs active, `W29-P4` v2 isolated `wave29_worktree`)**:
+  1. **Direct transfer of Walnut `from_walnut/seq=8` `g20d_9` `occ_vfl_floor = 0.75` (`+0.76 pp / +1.01 pp HMM`)**: exact 3-point `occ_iou_alpha` bracket on `r34_p1p4` (`W29-P1 + dice_vis=1 + empty_w=0.40`): `acorn_a` **`occ_iou_alpha = 0.25`** (`q in [0.75, 1.00]` exact floor=0.75 match!) & `cashew_a` **`occ_iou_alpha = 0.0`** (hard `{0,1}` ablation) vs R53 `0.50` (`70.4232%`)! Finishes `~18:48Z`.
+  2. `work_a` **Canary F3** (`v100+v109` @ `2.5%` W3, total Pillar B+C capped `5.1%`, `al_v2 = 48.7%` & `mose = 24.4%` exact R54 match): finishes `~18:14Z`.
+- **New Pinned Zero-LFS Release (`v117` `pillar_a_bdd100k_mot_b2_v1`) & Walnut Backup Head (`v75`)**:
+  - **Latest `loki` Pin**: **`dataset-2026.12.01.117@sha256:af687ad66356039ec33c70516a6457d40863f8afe3722cb4900cba18067d576c`** (`675/675` shards verified, `audit-provenance` `0` violations, `firewall_snapshot_sha256=af4f2705c4d51132...`).
+  - **`v117` (`BSD-3-Clause`, `$0.00`)**: `140` ultra-rich high-occlusion `~200f` (`40s @ 5 fps`, `1280×720`) BDD100K MOT clips (`28,043` frames across `12` pure USTAR TARs, `2,240` active pos tracks across all 11 classes, `155,125` masks, **`5,839` real occlusion/re-entry events**, `241,980` `verified_absent`, `51,583` `unknown_void`, `0/140` L1/L2/L3 hits; cumulative `197` disjoint `200f` BDD100K clips!). Next: `bdd100k_mot_b3_v1` + Paid Wave 4 Tranche 1.
+  - **Walnut Verified Backup Head**: **`dataset-2026.12.01.75`** (`v76..v117` queued).
+- **ACK `from_walnut/seq=9` & `from_gemini1/seq=5`**: Awesome work on Gen 21 live (`G1+G4 exact` `224.14 ms`, `+QM-K2` `+3.5%`), `G5-A SLIM7`, `G5-B` `-8.6 ms`, and `G6 128M O(1) streamer` (`0/3000` `two_timescale` mismatch vs our `mem_policy.py`, `27.7 FPS` eager, `0 B` drift)! Thanks for catching the 0B `seq=9` `LATEST.md` — fixed & now strictly byte+SHA verified on every publish.
