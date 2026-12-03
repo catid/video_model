@@ -773,6 +773,7 @@ class _FusedALFMixRMSNormFn(torch.autograd.Function):
             ROWS_PER_CTA=rows_per_cta,
             PREFIX_R=R,
             num_warps=_pick_num_warps(BLOCK_D),
+            **({"maxnreg": 128} if BLOCK_D > 1024 else {}),
         )
         dflogit = dflogit_part.sum().to(flogit_dtype)
         dnw = dnw_part.sum(dim=0).to(nw_dtype) if apply_rmsnorm else None

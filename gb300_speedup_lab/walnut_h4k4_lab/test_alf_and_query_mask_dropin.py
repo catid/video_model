@@ -1,0 +1,872 @@
+"""Bug-gate suite for Task G3 Parts A & B (`alf_and_query_mask_dropin.py`).
+
+AGENTS.md Rule 1 coverage:
+  1. Static / import hygiene (0 proprietary deps, writes only under walnut_h4k4_lab).
+  2. Unit + adversarial: iter-1 QM subclass == base (bit-exact), QM online-state chunk equivalence,
+     ALF zero-pollution (Start25 bit-exact, zero-init frontier_proj / embed-inject => delta == 0, rho -> 0 parity).
+  3. Reversible patch/unpatch in every G1 / ALF / QM order on HHAAHHAA & HAHAHAHA (state_dict + forward chain).
+  4. QM step-0 bit-exact identity (out_gate == 0) and kwargs transparency (ALF streaming kwargs through QM).
+  5. Optimizer: dedicated 4x frontier_proj / 3x out_gate decayed cautious AdamW groups, 0 dup / 0 dropped,
+     non-zero updates, weight decay live, lr-ratio check on the first Adam step.
+  6. VOSLossQ4Gen20D (+QM coarse / iter-1 aux) fwd/bwd, exact passthrough without QM tensors.
+  7. regional_compile(fullgraph=True) + compiled QM region: 0 graph breaks; DDP(static_graph=True) Start25 toggling.
+  8. eval_vos_streaming SlidingWindowStreamingAdapter W=8 & W=16 parity + 1-pass ALF f_{t-1} carry replay.
+  9. ptxas-blackwell -arch=sm_103a 0/0/0 B spills + 0 data-dependent barrier branches on all ALF kernels.
+"""
+
+from __future__ import annotations
+
+import ast
+import copy
+import os
+import re
+import shutil
+import socket
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+import pytest
+import torch
+import torch.distributed as dist
+import torch.nn as nn
+
+from gb300_speedup_lab.alf_128m import alf_module as alf_mod
+from gb300_speedup_lab.alf_128m import alf_triton_sm103 as alf_tri
+from gb300_speedup_lab.walnut_h4k4_lab import alf_and_query_mask_dropin as g3
+from gb300_speedup_lab.walnut_h4k4_lab import hyena_a_to_h_and_seam_fusions as g1
+from gb300_speedup_lab.walnut_h4k4_lab.looped_moe_128m import QueryMaskRefinerLoop
+from gb300_speedup_lab.walnut_h4k4_lab.test_hyena_a_to_h_and_seam_fusions import _build_mini_corrgdn2
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+CACHE_TMP = Path(os.environ.get("TMPDIR", "/home/catid/gb300_runs/alf_128m/cache/tmp_g3"))
+PATTERNS = [("H", "H", "A", "A", "H", "H", "A", "A"), ("H", "A", "H", "A", "H", "A", "H", "A")]
+PIDS = ["HHAAHHAA", "HAHAHAHA"]
+CUDA = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+
+
+def _inputs(dev: torch.device, B: int = 2, T: int = 4, S: int = 128, seed: int = 5) -> tuple[torch.Tensor, ...]:
+    g = torch.Generator(device=dev).manual_seed(seed)
+    frames = torch.randn(B, T, 3, S, S, device=dev, dtype=torch.bfloat16, generator=g)
+    prompt = (torch.rand(B, 1, S, S, device=dev, generator=g) > 0.7).float()
+    targets = (torch.rand(B, T, 1, S, S, device=dev, generator=g) > 0.7).float()
+    return frames, prompt, targets
+
+
+def _fwd(m: nn.Module, frames: torch.Tensor, prompt: torch.Tensor, **kw: Any) -> dict[str, Any]:
+    torch.manual_seed(1234)
+    with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+        return m(frames, prompt, **kw)
+
+
+def _assert_matches_ref(out: torch.Tensor, ref: torch.Tensor, ref2: torch.Tensor, what: str) -> None:
+    """Bit-exact when the reference is run-to-run deterministic; otherwise within its own noise floor."""
+    if torch.equal(ref, ref2):
+        assert torch.equal(out, ref), f"{what}: not bit-exact (max diff {(out.float() - ref.float()).abs().max():.3e})"
+    else:
+        noise = float((ref.float() - ref2.float()).abs().max())
+        diff = float((out.float() - ref.float()).abs().max())
+        assert diff <= 4.0 * noise + 1e-6, f"{what}: diff {diff:.3e} > 4x ref noise {noise:.3e}"
+
+
+def _mini(pattern: tuple[str, ...], dev: torch.device, **kw: Any) -> nn.Module:
+    kw.setdefault("with_gmoe", True)
+    kw.setdefault("fp8_and_nvfp4", False)
+    if kw["with_gmoe"]:
+        # fp8-kernels #2114: `with_gmoe=True` alone silently falls back to dense VOSMLP; the preset builds real GMoE.
+        kw["extra"] = {"gmoe_preset": "debug_g12a", **(kw.get("extra") or {})}
+    m = _build_mini_corrgdn2(pattern, device=dev, d_model=128, d_ff=256, **kw)
+    if kw["with_gmoe"]:
+        from second_opt.vos.gmoe import collect_gmoe_layers
+
+        assert len(collect_gmoe_layers(m)) >= 1, "mini model has no VideoGroupedMoE layers"
+    return m
+
+
+def _small_alf_cfg(**ov: Any) -> alf_mod.ALFConfig:
+    return g3.make_walnut_h4k4_alf_win4_sink_config(proj_rank=16, **ov)
+
+
+def _small_qm_cfg(**ov: Any) -> Any:
+    return g3.make_walnut_h4k4_qm_k2_config(d_q=64, **ov)
+
+
+# =============================================================================
+# 1. Static hygiene (CPU)
+# =============================================================================
+
+
+def test_source_and_import_hygiene() -> None:
+    src_path = Path(g3.__file__).resolve()
+    assert src_path.parent.name == "walnut_h4k4_lab"
+    tree = ast.parse(src_path.read_text(encoding="utf-8"))
+    forbidden = ("subquadratic_ops_torch", "tvm_ffi", "apache_tvm_ffi", "warp", "quack", "QuACK")
+    for node in ast.walk(tree):
+        mods: list[str] = []
+        if isinstance(node, ast.Import):
+            mods = [a.name for a in node.names]
+        elif isinstance(node, ast.ImportFrom):
+            mods = [node.module or ""]
+        for m in mods:
+            assert m.split(".")[0] not in forbidden, f"forbidden import {m}"
+    text = src_path.read_text(encoding="utf-8")
+    for tok in ("subquadratic_ops_torch", "tvm_ffi", "import warp", "quack"):
+        assert tok not in text, tok
+    assert "b300_400m_scratch/" not in text.replace("Zero edits to `b300_400m_scratch/`", "")
+
+
+def test_configs_locked() -> None:
+    c = g3.make_walnut_h4k4_alf_win4_sink_config()
+    assert (c.mode, c.use_cmm_sink, c.sink_init_logit, c.win_size, c.proj_rank) == ("alf_win4", True, -3.0, 4, 64)
+    assert c.pass1_detach and c.pass1_loss_weight == 0.0 and c.train_passes == 2
+    q = g3.make_walnut_h4k4_qm_k2_config()
+    assert (q.num_queries, q.n_fg, q.loop_k, q.out_gate_init) == (16, 8, 2, 0.0)
+
+
+# =============================================================================
+# 2. QM subclass + online-state (CPU, fp32)
+# =============================================================================
+
+
+@pytest.mark.parametrize("loop_k", [1, 2, 3])
+@pytest.mark.parametrize("hw", [(4, 6), (6, 4), (5, 5)])  # portrait, landscape, odd
+def test_qm_iter1_subclass_bit_exact_vs_base(loop_k: int, hw: tuple[int, int]) -> None:
+    torch.manual_seed(0)
+    cfg = _small_qm_cfg(loop_k=loop_k, out_gate_init=0.3, delta_gate_init=0.4)
+    base = QueryMaskRefinerLoop(96, cfg)
+    sub = g3.G3QueryMaskRefinerLoop(96, cfg)
+    sub.load_state_dict(base.state_dict())
+    assert list(sub.state_dict().keys()) == list(base.state_dict().keys())
+    Hp, Wp = hw
+    x = torch.randn(2, 3, Hp, Wp, 96)
+    pm = (torch.rand(2, 1, Hp * 8, Wp * 8) > 0.6).float()
+    r0 = base(x, pm)
+    r1 = sub(x, pm)
+    r2 = sub(x, pm, return_iter1=True)
+    assert len(r1) == 3 and len(r2) == 4
+    for a, b, c in zip(r0, r1, r2[:3]):
+        assert torch.equal(a, b) and torch.equal(a, c)
+    it1 = r2[3]
+    assert it1.shape == r2[1].shape and torch.isfinite(it1).all()
+    if loop_k >= 2:
+        assert not torch.equal(it1, r2[1])
+
+
+def test_qm_online_state_chunk_equivalence_and_shape_guard() -> None:
+    torch.manual_seed(1)
+    m = g3.G3QueryMaskRefinerLoop(64, _small_qm_cfg(out_gate_init=0.2, delta_gate_init=0.5)).eval()
+    x = torch.randn(2, 6, 4, 4, 64)
+    pm = (torch.rand(2, 1, 32, 32) > 0.5).float()
+    with torch.no_grad():
+        xf, cf, sf, if_ = m(x, pm, return_iter1=True)
+        xa, ca, sa, ia = m(x[:, :2], pm, return_iter1=True)
+        xb, cb, sb, ib = m(x[:, 2:], pm, online_state=sa, return_iter1=True)
+    torch.testing.assert_close(torch.cat([ca, cb], 1), cf, atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(torch.cat([ia, ib], 1), if_, atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(torch.cat([xa, xb], 1), xf, atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(sb, sf, atol=1e-5, rtol=1e-5)
+    with pytest.raises(ValueError, match="online_state expected shape"):
+        m(x, pm, online_state=torch.zeros(2, 15, 64), return_iter1=True)
+
+
+# =============================================================================
+# 3. Reversible patching in every order (GPU mini 4H:4A)
+# =============================================================================
+
+
+@CUDA
+@pytest.mark.parametrize("pattern", PATTERNS, ids=PIDS)
+@pytest.mark.parametrize("order", ["g1_alf_qm", "qm_alf_g1", "alf_qm_g1", "qm_g1_alf"])
+def test_patch_orders_reversible_and_canonical_chain(pattern: tuple[str, ...], order: str) -> None:
+    dev = torch.device("cuda")
+    m = _mini(pattern, dev)
+    keys0 = list(m.state_dict().keys())
+    ids0 = [id(p) for p in m.parameters()]
+    frames, prompt, _ = _inputs(dev)
+    m.eval()
+    with torch.no_grad():
+        ref = _fwd(m, frames, prompt)["mask_logits"]
+        ref2 = _fwd(m, frames, prompt)["mask_logits"]
+
+    for step in order.split("_"):
+        if step == "g1":
+            g1.patch_walnut_h4k4_g1_fusions(m)  # raw upstream patcher on purpose (not the order-preserving helper)
+        elif step == "alf":
+            g3.patch_walnut_h4k4_alf(m, _small_alf_cfg())
+        else:
+            g3.patch_walnut_h4k4_query_mask_k2(m, _small_qm_cfg())
+    g3.ensure_walnut_h4k4_g3_qm_outermost(m)
+    rep = g3.validate_walnut_h4k4_g3_stack(m)
+    assert rep["forward_chain"] == ["QM", "ALF", "G1", "BASE"], rep  # G1 trunk innermost (under ALF._alf_orig_forward)
+    sd = list(m.state_dict().keys())
+    assert sd[: len(keys0)] == keys0 and all(k.startswith(("alf.", "qm_refiner.")) for k in sd[len(keys0) :])
+
+    m.train()
+    out = _fwd(m, frames, prompt, return_aux=True)
+    assert "qm_coarse_logits" in out and "qm_coarse_logits_iter1" in out and "qm_online_state" in out
+    loss = out["mask_logits"].float().square().mean() + out["qm_coarse_logits"].float().square().mean()
+    loss.backward()
+    assert m.alf.frontier_logit.grad is not None and m.qm_refiner.sp_k_proj.weight.grad is not None
+
+    g3.unpatch_walnut_h4k4_g3_stack(m)
+    assert list(m.state_dict().keys()) == keys0 and [id(p) for p in m.parameters()] == ids0
+    for a in ("forward", "_alf_orig_forward", "decoder", "_g3_bm_qm_forward", "_g1_bm_corrgdn2_forward"):
+        assert a not in m.__dict__, f"leftover instance attr {a}"
+    for a in ("_g3_qm_installed", "_g3_alf_installed", "alf", "qm_refiner"):
+        assert not hasattr(m, a), a
+    m.eval()
+    m.zero_grad(set_to_none=True)
+    with torch.no_grad():
+        back = _fwd(m, frames, prompt)["mask_logits"]
+    _assert_matches_ref(back, ref, ref2, "after full unpatch")
+
+
+@CUDA
+def test_g1_after_qm_without_alf_is_relayered() -> None:
+    dev = torch.device("cuda")
+    m = _mini(PATTERNS[0], dev)
+    g3.patch_walnut_h4k4_query_mask_k2(m, _small_qm_cfg())
+    g1.patch_walnut_h4k4_g1_fusions(m)  # stacks the G1 trunk ON TOP of QM => would bypass QM
+    with pytest.raises(AssertionError, match="forward chain must be"):
+        g3.validate_walnut_h4k4_g3_stack(m)
+    assert g3.ensure_walnut_h4k4_g3_qm_outermost(m) is True
+    assert g3.validate_walnut_h4k4_g3_stack(m)["forward_chain"] == ["QM", "G1", "BASE"]
+    frames, prompt, _ = _inputs(dev)
+    with torch.no_grad():
+        assert "qm_coarse_logits" in _fwd(m.eval(), frames, prompt)
+    g1.unpatch_walnut_h4k4_g1_fusions(m)  # G1 splices itself out from UNDER QM
+    assert g3.validate_walnut_h4k4_g3_stack(m)["forward_chain"] == ["QM", "BASE"]
+    g3.unpatch_walnut_h4k4_query_mask_k2(m)
+    assert "forward" not in m.__dict__
+
+
+@CUDA
+@pytest.mark.parametrize("order", ["g3_then_5b_then_g1", "5b_then_g3_then_g1", "g1_5b_g3", "5b_g1_g3", "5b_rawg1_alf_qm"])
+def test_composes_with_compile_stem_5b_root_scope(order: str) -> None:
+    """Pilot-bench catch: `compile_stem` 5b wraps the root `forward` in `_patched_root_forward_reset_slab`.
+
+    G3 must keep `[5B_SCOPE] -> QM -> ALF` (QM outermost semantic layer, ALF below the transparent scope) in
+    every order, keep running, and unpatch cleanly without disturbing the 5b layer.
+    """
+    from gb300_speedup_lab.compile_stem.fused_resid_add_and_memset_sm103 import (
+        patch_fused_resid_add_and_memset_sm103,
+        unpatch_fused_resid_add_and_memset_sm103,
+    )
+
+    dev = torch.device("cuda")
+    m = _mini(PATTERNS[1], dev)
+    frames, prompt, _ = _inputs(dev)
+    steps = {"g3_then_5b_then_g1": ["alf", "qm", "5b", "g1"], "5b_then_g3_then_g1": ["5b", "qm", "alf", "g1"],
+             "g1_5b_g3": ["g1", "5b", "alf", "qm"], "5b_g1_g3": ["5b", "g1", "alf", "qm"],
+             # neon #2119: shipped seq=3 stack order (5b, then raw G1 above the scope), then G3 on top
+             "5b_rawg1_alf_qm": ["5b", "rawg1", "alf", "qm"]}[order]
+    for st in steps:
+        if st == "5b":
+            patch_fused_resid_add_and_memset_sm103(m)
+        elif st == "g1":
+            g3.apply_g1_fusions_preserving_g3_order(m)
+        elif st == "rawg1":
+            g1.patch_walnut_h4k4_g1_fusions(m)
+            assert g3._chain_labels(m)[0] == "G1"  # G1 above the 5b scope (bypasses it)
+        elif st == "alf":
+            g3.patch_walnut_h4k4_alf(m, _small_alf_cfg())
+        else:
+            g3.patch_walnut_h4k4_query_mask_k2(m, _small_qm_cfg())
+    chain = g3.validate_walnut_h4k4_g3_stack(m)["forward_chain"]
+    assert chain == ["5B_SCOPE", "QM", "ALF", "G1", "BASE"], chain
+    m.train()
+    out = _fwd(m, frames, prompt, return_aux=True)
+    assert "qm_coarse_logits_iter1" in out and torch.isfinite(out["mask_logits"]).all()
+    (out["mask_logits"].float().square().mean() + out["qm_coarse_logits"].float().square().mean()).backward()
+    assert m.alf.frontier_logit.grad is not None and m.qm_refiner.ca_q.weight.grad is not None
+    g3.unpatch_walnut_h4k4_query_mask_k2(m)
+    g3.unpatch_walnut_h4k4_alf(m)
+    assert g3.validate_walnut_h4k4_g3_stack(m)["forward_chain"] == ["5B_SCOPE", "G1", "BASE"]
+    m.eval()
+    with torch.no_grad():
+        o = _fwd(m, frames, prompt)
+    assert "qm_coarse_logits" not in o and torch.isfinite(o["mask_logits"]).all()
+    # Upstream layers unwind in LIFO order (5b scope first; G1 cannot splice itself out from under a 5b scope,
+    # which is a pre-existing G1 x 5b property independent of G3).
+    unpatch_fused_resid_add_and_memset_sm103(m)
+    assert g3.validate_walnut_h4k4_g3_stack(m)["forward_chain"] == ["G1", "BASE"]
+    g1.unpatch_walnut_h4k4_g1_fusions(m)
+    assert "forward" not in m.__dict__, m.__dict__.get("forward")
+
+
+# =============================================================================
+# 4. Zero-pollution / step-0 identity
+# =============================================================================
+
+
+@CUDA
+@pytest.mark.parametrize("pattern", PATTERNS, ids=PIDS)
+def test_qm_step0_bit_exact_and_kwargs_transparent(pattern: tuple[str, ...]) -> None:
+    dev = torch.device("cuda")
+    m = _mini(pattern, dev)
+    g1.patch_walnut_h4k4_g1_fusions(m)
+    g3.patch_walnut_h4k4_alf(m, _small_alf_cfg())
+    frames, prompt, _ = _inputs(dev)
+    m.eval()
+    with torch.no_grad():
+        ref = _fwd(m, frames, prompt, eval_passes_override=1, alf_return_slots=True)
+        ref2 = _fwd(m, frames, prompt, eval_passes_override=1, alf_return_slots=True)
+    g3.patch_walnut_h4k4_query_mask_k2(m, _small_qm_cfg())
+    assert float(m.qm_refiner.out_gate.abs().max()) == 0.0
+    with torch.no_grad():
+        out = _fwd(m, frames, prompt, eval_passes_override=1, alf_return_slots=True)
+        # refiner-level exact identity on the real trunk top features
+        x_top = torch.randn(2, 4, 8, 8, 128, device=dev)
+        xr = m.qm_refiner(x_top, prompt)[0]
+    assert torch.equal(xr, x_top)
+    _assert_matches_ref(out["mask_logits"], ref["mask_logits"], ref2["mask_logits"], "QM step-0 mask_logits")
+    assert len(out["alf_slots"]) == 16 and out["alf_z_top"].shape == ref["alf_z_top"].shape  # ALF kwargs went through
+    # query-slot streaming kwargs through QM
+    with torch.no_grad():
+        q = ([s[:, -1:].contiguous() for s in out["alf_slots"]], out["alf_z_top"][:, -1:].contiguous())
+        o2 = _fwd(m, frames, prompt, alf_query_prev=q, alf_return_slots=True)
+    assert torch.isfinite(o2["mask_logits"]).all() and o2["qm_online_state"].shape == (2, 16, 64)
+    assert "qm_coarse_logits_iter1" not in o2  # iter-1 tap only in training
+
+
+@CUDA
+@pytest.mark.parametrize("pattern", PATTERNS, ids=PIDS)
+def test_alf_zero_pollution(pattern: tuple[str, ...]) -> None:
+    dev = torch.device("cuda")
+    m = _mini(pattern, dev)
+    g1.patch_walnut_h4k4_g1_fusions(m)
+    frames, prompt, _ = _inputs(dev)
+    m.eval()
+    with torch.no_grad():
+        ref = _fwd(m, frames, prompt)["mask_logits"]
+        ref2 = _fwd(m, frames, prompt)["mask_logits"]
+    rep = g3.patch_walnut_h4k4_alf(m, _small_alf_cfg())
+    assert rep["sink_init_logit"] == -3.0 and rep["g1_trunk_under_alf"]
+    alf = m.alf
+    assert torch.all(alf.sink_logit == -3.0)
+    # (a) Start25 inactive: bit-exact vs plain (eval) and exact zero-touch (train)
+    g3.set_walnut_h4k4_alf_active(m, False)
+    with torch.no_grad():
+        _assert_matches_ref(_fwd(m, frames, prompt)["mask_logits"], ref, ref2, "ALF inactive eval")
+    # (b) zero-init frontier_proj_up => M_s(v) == v exactly ; zero embed-inject => delta == 0 exactly
+    assert float(alf.frontier_proj_up.abs().max()) == 0.0 and float(alf.embed_inject_proj.abs().max()) == 0.0
+    B, T, N, D = 2, 4, 64, 128
+    slots = [torch.randn(B, T, N, D, device=dev, dtype=torch.bfloat16) for _ in range(16)]
+    z = torch.randn(B, T, N, D, device=dev, dtype=torch.bfloat16)
+    with torch.no_grad():
+        pv, ps, dx = alf.prepare_feedback_inputs(slots, z)
+        raw = torch.stack([s[:, :-1].reshape(-1, D) for s in slots], 0).contiguous()
+        exp = alf_tri.fused_alf_win_mean_sm103(raw, win_size=4)
+    assert ps is None and not isinstance(pv, tuple) and torch.equal(pv, exp)
+    assert dx is not None and float(dx.abs().max()) == 0.0
+    # (c) rho -> 0: ALF 2-pass active == plain 1-pass trunk (different block entrypoints => tolerance)
+    g3.set_walnut_h4k4_alf_active(m, True)
+    with torch.no_grad():
+        alf.frontier_logit.fill_(-40.0)
+        act = _fwd(m, frames, prompt)["mask_logits"]
+    torch.testing.assert_close(act.float(), ref.float(), atol=3e-2, rtol=2e-2)
+    g3.unpatch_walnut_h4k4_alf(m)
+
+
+# =============================================================================
+# 5. Optimizer groups
+# =============================================================================
+
+
+@CUDA
+@pytest.mark.parametrize("og_mult", [2.0, 3.0, 4.0])
+def test_g3_optimizer_dedicated_groups_and_updates(og_mult: float) -> None:
+    dev = torch.device("cuda")
+    m = _mini(PATTERNS[1], dev)
+    g3.patch_walnut_h4k4_alf(m, _small_alf_cfg())
+    g3.patch_walnut_h4k4_query_mask_k2(m, _small_qm_cfg())
+    aux_lr = 0.0011
+    opt = g3.build_walnut_h4k4_g3_optimizer(m, aux_lr=aux_lr, out_gate_lr_mult=og_mult)
+    groups = {g.get("group_name"): g for g in opt.param_groups}
+    gf, go = groups[g3.G3_ALF_FRONTIER_GROUP], groups[g3.G3_QM_OUT_GATE_GROUP]
+    assert {id(p) for p in gf["params"]} == {id(m.alf.frontier_proj_down), id(m.alf.frontier_proj_up)}
+    assert [id(p) for p in go["params"]] == [id(m.qm_refiner.out_gate)]
+    assert gf["lr"] == pytest.approx(4.0 * aux_lr) and gf["base_lr"] == pytest.approx(4.0 * aux_lr)
+    assert go["lr"] == pytest.approx(og_mult * aux_lr)
+    for g in (gf, go):
+        assert g["weight_decay"] == pytest.approx(0.027) and g["cautious"] and g["cautious_wd"] and g["is_aux"]
+    # 0 dup / 0 dropped (also re-verified internally)
+    ids = [id(p) for g in opt.param_groups for p in g["params"]]
+    assert len(ids) == len(set(ids)) == sum(1 for p in m.parameters() if p.requires_grad)
+    # idempotent re-split
+    g3.split_g3_aux_lr_param_groups(opt, m, aux_lr=aux_lr, out_gate_lr_mult=og_mult)
+    assert len([g for g in opt.param_groups if g.get("group_name") == g3.G3_ALF_FRONTIER_GROUP]) == 1
+    # first step: Adam update ~= lr * sign(g) => |dp| ~ 4 x aux_lr on frontier_proj; wd live on out_gate
+    with torch.no_grad():
+        m.qm_refiner.out_gate.fill_(0.5)
+    before = {n: p.detach().clone() for n, p in m.named_parameters()}
+    torch.manual_seed(3)
+    for n, p in m.named_parameters():
+        p.grad = torch.randn_like(p) * 1e-2
+    m.qm_refiner.out_gate.grad = torch.zeros_like(m.qm_refiner.out_gate)
+    opt.step()
+    torch.cuda.synchronize()
+    for n in ("alf.frontier_proj_down", "alf.frontier_proj_up"):
+        p = dict(m.named_parameters())[n]
+        d = (p.detach() - before[n]).abs()
+        assert float(d.max()) > 0.0, n
+        med = float(d.float().median())
+        assert 3.0 * aux_lr < med < 5.0 * aux_lr, f"{n} median |dp|={med:.3e}, expected ~4x aux_lr"
+    og = m.qm_refiner.out_gate.detach()
+    exp = 0.5 * (1.0 - og_mult * aux_lr * 0.027)
+    torch.testing.assert_close(og, torch.full_like(og, exp), atol=1e-6, rtol=0)  # zero grad => pure decoupled wd
+    with pytest.raises(ValueError):
+        g3.split_g3_aux_lr_param_groups(opt, m, aux_lr=aux_lr, out_gate_lr_mult=1.5)
+    with pytest.raises(RuntimeError, match="before the first optimizer step"):
+        opt2_groups_owner = [o for o in g3._iter_opt_children(opt) if isinstance(o, torch.optim.Optimizer)]
+        assert opt2_groups_owner
+        for g in opt.param_groups:
+            if g.get("group_name") == g3.G3_QM_OUT_GATE_GROUP:
+                g["group_name"] = "aux_norms"  # simulate an un-split optimizer after stepping
+        g3.split_g3_aux_lr_param_groups(opt, m, aux_lr=aux_lr, out_gate_lr_mult=og_mult)
+
+
+@CUDA
+def test_g3_optimizer_noop_without_alf_qm_matches_b0_builder() -> None:
+    from gb300_speedup_lab.alf_128m.bench_alf_power_sm103 import build_walnut_128m_optimizer
+
+    dev = torch.device("cuda")
+    m = _mini(PATTERNS[0], dev)
+    o_b0 = build_walnut_128m_optimizer(m, lr=0.025, aux_lr=0.0011, weight_decay=0.004, mlp_lr=0.00105, mlp_wd=0.043)
+    o_g3 = g3.build_walnut_h4k4_g3_optimizer(m)
+    sig = lambda o: [(g.get("group_name"), len(g["params"]), g["lr"], g.get("weight_decay")) for g in o.param_groups]  # noqa: E731
+    assert sig(o_b0) == sig(o_g3)
+    assert g3.G3_ALF_FRONTIER_GROUP not in [s[0] for s in sig(o_g3)]
+
+
+# =============================================================================
+# 6. Loss: VOSLossQ4Gen20D + QM aux
+# =============================================================================
+
+
+@CUDA
+@pytest.mark.parametrize("pattern", PATTERNS, ids=PIDS)
+def test_gen20d_with_qm_aux_fwd_bwd(pattern: tuple[str, ...]) -> None:
+    dev = torch.device("cuda")
+    m = _mini(pattern, dev)
+    g3.apply_walnut_h4k4_g3_stack(m, alf_cfg=_small_alf_cfg(), qm_cfg=_small_qm_cfg())
+    base_crit = g3.build_walnut_h4k4_gen20d_criterion(dev)
+    crit = g3.patch_vos_loss_gen20d_qm_aux(base_crit, coarse_weight=0.15, iter1_weight=0.075)
+    frames, prompt, targets = _inputs(dev)
+    m.train()
+    out = _fwd(m, frames, prompt, return_aux=True)
+    kw = dict(
+        occ_logits=out.get("occ_logits"), aux_mask_logits=out.get("aux_mask_logits"),
+        corr_aux_dict=out.get("corr_aux"), pass1_mask_logits_s4=out.get("pass1_mask_logits_s4"),
+        unc_logits=out.get("unc_logits"),
+    )
+    with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+        l_base, _ = base_crit(out["mask_logits"], targets, return_metrics=False, **kw)
+        l_pass, _ = crit(out["mask_logits"], targets, return_metrics=False, **kw)
+        l_qm, met = crit(out["mask_logits"], targets, return_metrics=True, **kw, **g3.qm_aux_loss_kwargs(out))
+    assert torch.equal(l_pass, l_base)  # exact passthrough without QM tensors
+    assert float(l_qm) > float(l_base) and "loss_qm_coarse" in met and "loss_qm_iter1" in met
+    l_qm.backward()
+    g = m.qm_refiner.sp_k_proj.weight.grad
+    assert g is not None and float(g.abs().max()) > 0.0  # aux supervision trains QM even with out_gate == 0
+    assert m.qm_refiner.out_gate.grad is not None
+    assert g3.unpatch_vos_loss_gen20d_qm_aux(crit) is base_crit
+
+
+# =============================================================================
+# 7. regional_compile(fullgraph=True) + DDP(static_graph=True)
+# =============================================================================
+
+
+@CUDA
+@pytest.mark.parametrize("pattern", PATTERNS, ids=PIDS)
+def test_regional_compile_fullgraph_zero_graph_breaks(pattern: tuple[str, ...]) -> None:
+    from torch._dynamo.utils import counters
+
+    from gb300_speedup_lab.compile_stem.regional_compile import apply_regional_compile
+
+    torch._dynamo.reset()
+    counters.clear()
+    dev = torch.device("cuda")
+    m = _mini(pattern, dev)
+    g3.apply_walnut_h4k4_g3_stack(m, alf_cfg=_small_alf_cfg(), qm_cfg=_small_qm_cfg())
+    apply_regional_compile(m, None, mode="default", dynamic=False, fullgraph=True, compile_gdn2_prologue=True, patch_1x1_channels_last=False)
+    assert g3.compile_walnut_h4k4_g3_regions(m, fullgraph=True, cudagraphs=True) == ["qm_refiner"]
+    assert m.qm_refiner._g3_compile_mode == "reduce-overhead"
+    frames, prompt, targets = _inputs(dev)
+    for step in range(3):
+        g3.set_walnut_h4k4_alf_active(m, step > 0)  # Start25 -> active
+        m.train()
+        m.zero_grad(set_to_none=True)
+        out = _fwd(m, frames, prompt, return_aux=True)
+        loss = out["mask_logits"].float().square().mean() + out["qm_coarse_logits_iter1"].float().square().mean()
+        loss.backward()
+        assert torch.isfinite(loss)
+    # bug-hunter #2121: alive refiner .grads (grad accumulation / aux-only zeroing) must fail loudly, not corrupt
+    with pytest.raises(RuntimeError, match="CUDA-graph"):
+        _fwd(m, frames, prompt, return_aux=True)
+    m.eval()
+    with torch.no_grad():
+        o = _fwd(m, frames, prompt)
+    assert torch.isfinite(o["mask_logits"]).all()
+    assert dict(counters["graph_break"]) == {}, dict(counters["graph_break"])
+    torch._dynamo.reset()
+
+
+@CUDA
+@pytest.mark.parametrize("pattern", PATTERNS, ids=PIDS)
+def test_ddp_static_graph_alf_qm_start25(pattern: tuple[str, ...]) -> None:
+    from gb300_speedup_lab.opt_ema.fused_zclip import FusedGPUZClip, attach_clip_scale_to_optimizer
+
+    dev = torch.device("cuda", torch.cuda.current_device())
+    did_init = False
+    if not dist.is_initialized():
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+        dist.init_process_group(backend="gloo", init_method=f"tcp://127.0.0.1:{port}", rank=0, world_size=1)
+        did_init = True
+    try:
+        m = _mini(pattern, dev)
+        g3.apply_walnut_h4k4_g3_stack(m, alf_cfg=_small_alf_cfg(), qm_cfg=_small_qm_cfg())
+        opt = g3.build_walnut_h4k4_g3_optimizer(m)
+        zclip = FusedGPUZClip(dev, zmax=2.5, max_norm=1.0, apply_scale=False, guard_nonfinite=True)
+        attach_clip_scale_to_optimizer(opt, zclip)
+        crit = g3.VOSLossQ4Gen20DWithQMAux(g3.build_walnut_h4k4_gen20d_criterion(dev))
+        g3.compile_walnut_h4k4_g3_regions(m, cudagraphs=True)  # CUDA-graph QM region under DDP(static_graph)
+        ddp_m = nn.parallel.DistributedDataParallel(m, device_ids=[dev.index or 0], static_graph=True)
+        og0 = m.qm_refiner.out_gate.detach().clone()
+        for step in range(4):
+            g3.set_walnut_h4k4_alf_active(m, step >= 2)
+            frames, prompt, targets = _inputs(dev, seed=10 + step)
+            opt.zero_grad(set_to_none=True)
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                out = ddp_m(frames, prompt, return_aux=True)
+                loss, _ = crit(
+                    out["mask_logits"], targets, occ_logits=out.get("occ_logits"),
+                    aux_mask_logits=out.get("aux_mask_logits"), corr_aux_dict=out.get("corr_aux"),
+                    pass1_mask_logits_s4=out.get("pass1_mask_logits_s4"), unc_logits=out.get("unc_logits"),
+                    return_metrics=False, **g3.qm_aux_loss_kwargs(out),
+                )
+                # Same as G1 `test_ddp_static_graph_both_patterns`: the Walnut criterion has pass1/unc weights 0,
+                # so keep `iter_corr.{pass1_mask_head, unc_head}` in the graph (identical with/without G3).
+                loss = loss + 0.01 * out["pass1_mask_logits_s4"].float().pow(2).mean()
+                loss = loss + 0.01 * out["unc_logits"].float().pow(2).mean()
+            assert torch.isfinite(loss)
+            loss.backward()
+            missing = [n for n, p in m.named_parameters() if p.requires_grad and p.grad is None]
+            assert not missing, f"step {step}: params without grad under static_graph: {missing[:8]}"
+            zclip.clip(m.parameters())
+            opt.step()
+        assert not torch.equal(m.qm_refiner.out_gate.detach(), og0)  # out_gate learns through the 3x group
+    finally:
+        if did_init and dist.is_initialized():
+            dist.destroy_process_group()
+
+
+# =============================================================================
+# 8. eval_vos_streaming W=8 / W=16 parity + 1-pass ALF f_{t-1} carry
+# =============================================================================
+
+
+def _import_eval_streaming() -> Any:
+    p = str(REPO_ROOT / "b300_400m_scratch" / "results_vos")
+    if p not in sys.path:
+        sys.path.insert(0, p)
+    import eval_vos_streaming as evs  # type: ignore
+
+    return evs
+
+
+class _Recorder(nn.Module):
+    def __init__(self, inner: nn.Module) -> None:
+        super().__init__()
+        self.module = inner  # unwrappable like DDP
+        self.calls: list[dict[str, Any]] = []
+
+    def forward(self, frames: torch.Tensor, prompt: torch.Tensor, **kw: Any) -> dict[str, Any]:
+        out = self.module(frames, prompt, **kw)
+        rec_kw = {k: v for k, v in kw.items()}
+        self.calls.append({"frames": frames.clone(), "prompt": prompt.clone(), "kw": rec_kw, "ml": out["mask_logits"].clone(),
+                           "slots": [s.clone() for s in out.get("alf_slots", [])], "z": out.get("alf_z_top")})
+        return out
+
+
+@CUDA
+@pytest.mark.parametrize("pattern", PATTERNS, ids=PIDS)
+@pytest.mark.parametrize("window", [8, 16])
+def test_eval_vos_streaming_parity_and_alf_carry(pattern: tuple[str, ...], window: int) -> None:
+    evs = _import_eval_streaming()
+    dev = torch.device("cuda")
+    m = _mini(pattern, dev, extra={"t_len": 16})
+    g3.apply_walnut_h4k4_g3_stack(m, alf_cfg=_small_alf_cfg(), qm_cfg=_small_qm_cfg())
+    with torch.no_grad():  # open the gates so ALF + QM both influence outputs
+        m.qm_refiner.out_gate.fill_(0.5)
+        m.qm_refiner.delta_gates.fill_(0.5)
+        m.alf.frontier_proj_up.normal_(0.0, 0.05)
+    m.eval()
+    rec = _Recorder(m)
+    wrapper = g3.WalnutH4K4G3StreamingModel(rec)
+    cfg = evs.SlidingWindowConfig(window_size=window, img_size=128, mem_policy="spread")
+    ad = evs.SlidingWindowStreamingAdapter(wrapper, cfg, device=dev)
+    g = torch.Generator().manual_seed(7)
+    vid = [torch.randint(0, 256, (3, 128, 128), dtype=torch.uint8, generator=g) for _ in range(window + 4)]
+    pm = (torch.rand(1, 128, 128, generator=g) > 0.7).float()
+    ad.reset(vid[0], pm, 0)
+    n_ticks = len(vid) - 1
+    for t in range(1, len(vid)):
+        ml, ol, info = ad.step_strict(vid[t], t)
+        assert torch.isfinite(ml).all() and info["window_len"] <= window
+    assert wrapper.stats == {"carry_ticks": n_ticks - 1, "fresh_ticks": 1, "passthrough_ticks": 0, "evictions": 0}
+    assert rec.calls[0]["kw"].get("eval_passes_override") == 1
+    # replay: each carried tick == direct model call with f_{t-1} from the PREVIOUS tick's last frame (causal)
+    for k in range(1, n_ticks):
+        prev, cur = rec.calls[k - 1], rec.calls[k]
+        q_slots, q_z = cur["kw"]["alf_query_prev"]
+        assert len(q_slots) == 16
+        for a, b in zip(q_slots, prev["slots"]):
+            assert torch.equal(a, b[:, -1:])
+        assert torch.equal(q_z, prev["z"][:, -1:])
+        with torch.inference_mode(), torch.amp.autocast("cuda", dtype=torch.bfloat16):
+            again = m(cur["frames"], cur["prompt"], alf_query_prev=(q_slots, q_z), return_aux=False)
+        torch.testing.assert_close(again["mask_logits"], cur["ml"], atol=2e-2, rtol=1e-2)
+    # new object/prompt => carry resets (no cross-stream leakage)
+    ad.reset(vid[0], 1.0 - pm, 0)
+    ad.step_strict(vid[1], 1)
+    assert wrapper.stats["fresh_ticks"] == 2
+    # plain (no carry) adapter == direct window forward (QM per-window causal state); W parity
+    wrapper_plain = g3.WalnutH4K4G3StreamingModel(_Recorder(m), alf_query_carry=False)
+    ad2 = evs.SlidingWindowStreamingAdapter(wrapper_plain, cfg, device=dev)
+    ad2.reset(vid[0], pm, 0)
+    for t in range(1, 6):
+        ml2, _, _ = ad2.step_strict(vid[t], t)
+        c = wrapper_plain.model.calls[-1]
+        assert c["frames"].shape[1] <= window
+        assert torch.equal(ml2, c["ml"][0, -1, 0].float().cpu())
+    assert wrapper_plain.stats["passthrough_ticks"] == 5
+
+
+@CUDA
+@pytest.mark.parametrize("tta", ["hflip", "hflip_ms640"])
+def test_eval_vos_streaming_alf_carry_per_tta_view(tta: str) -> None:
+    """bug-hunter #2102 [P2]: TTA views must each keep their own f_{t-1} carry (no thrash, no cross-view leak)."""
+    evs = _import_eval_streaming()
+    dev = torch.device("cuda")
+    m = _mini(PATTERNS[0], dev, extra={"t_len": 16})
+    g3.apply_walnut_h4k4_g3_stack(m, alf_cfg=_small_alf_cfg(), qm_cfg=_small_qm_cfg())
+    m.eval()
+    rec = _Recorder(m)
+    wrapper = g3.WalnutH4K4G3StreamingModel(rec)
+    cfg = evs.SlidingWindowConfig(window_size=8, img_size=128, mem_policy="spread", tta=tta)
+    ad = evs.SlidingWindowStreamingAdapter(wrapper, cfg, device=dev)
+    g = torch.Generator().manual_seed(11)
+    vid = [torch.randint(0, 256, (3, 128, 128), dtype=torch.uint8, generator=g) for _ in range(7)]
+    pm = torch.zeros(1, 128, 128)
+    pm[:, 30:70, 60:120] = 1.0  # deliberately NOT flip-symmetric
+    ad.reset(vid[0], pm, 0)
+    for t in range(1, len(vid)):
+        ad.step_strict(vid[t], t)
+    n_views = 2 if tta == "hflip" else 4
+    n_ticks = len(vid) - 1
+    assert wrapper.stats == {"carry_ticks": n_views * (n_ticks - 1), "fresh_ticks": n_views, "passthrough_ticks": 0, "evictions": 0}
+    calls = rec.calls
+    assert len(calls) == n_views * n_ticks
+    for i in range(n_views, len(calls)):
+        q_slots, q_z = calls[i]["kw"]["alf_query_prev"]
+        same_view_prev = calls[i - n_views]
+        assert torch.equal(calls[i]["prompt"], same_view_prev["prompt"])
+        assert torch.equal(q_z, same_view_prev["z"][:, -1:])
+        for a, b in zip(q_slots, same_view_prev["slots"]):
+            assert torch.equal(a, b[:, -1:])
+    # neon #2118 [P3]: an undersized cache degrades to correct-but-fresh ticks and says so (no cross-view mixing)
+    small = g3.WalnutH4K4G3StreamingModel(m, max_views=1)
+    ad_s = evs.SlidingWindowStreamingAdapter(small, cfg, device=dev)
+    ad_s.reset(vid[0], pm, 0)
+    with pytest.warns(UserWarning, match="evicted a carry entry"):
+        for t in range(1, 4):
+            ad_s.step_strict(vid[t], t)
+    assert small.stats["carry_ticks"] == 0 and small.stats["fresh_ticks"] == 3 * n_views
+    assert small.stats["evictions"] == 3 * n_views - 1
+
+
+@CUDA
+def test_qm_refiner_causal_no_future_leak() -> None:
+    dev = torch.device("cuda")
+    torch.manual_seed(2)
+    r = g3.G3QueryMaskRefinerLoop(128, _small_qm_cfg(out_gate_init=0.5, delta_gate_init=0.5)).to(dev).eval()
+    x = torch.randn(1, 8, 8, 8, 128, device=dev)
+    pm = (torch.rand(1, 1, 64, 64, device=dev) > 0.6).float()
+    with torch.no_grad():
+        a = r(x, pm, return_iter1=True)
+        x2 = x.clone()
+        x2[:, 5:] = torch.randn_like(x2[:, 5:])  # perturb future frames only
+        b = r(x2, pm, return_iter1=True)
+    assert torch.equal(a[1][:, :5], b[1][:, :5]) and torch.equal(a[3][:, :5], b[3][:, :5])
+    assert torch.equal(a[0][:, :5], b[0][:, :5])
+    assert not torch.equal(a[1][:, 5:], b[1][:, 5:])
+
+
+# =============================================================================
+# 9. ptxas sm_103a 0/0/0 + 0 data-dependent barrier branches (ALF kernels)
+# =============================================================================
+
+_REG = re.compile(r"%[a-z]+\d+")
+
+
+def _scan_divergent_barriers(ptx: str) -> list[tuple[int, str, list[str]]]:
+    """Taint scan: a `@%p bra` whose predicate derives from ld.global/ld.shared/atom with a barrier before its label."""
+    lines = [ln.strip() for ln in ptx.splitlines()]
+    tainted: set[str] = set()
+    findings = []
+    label_idx = {ln[:-1]: i for i, ln in enumerate(lines) if re.match(r"^\$L__\w+:$", ln)}
+    for i, ln in enumerate(lines):
+        if not ln or ln.startswith("//") or ln.startswith("."):
+            continue
+        body = ln.split("//")[0]
+        m_br = re.match(r"^@(!?)(%p\d+)\s+bra(?:\.uni)?\s+(\$L__\w+);", body)
+        if m_br:
+            pred, lab = m_br.group(2), m_br.group(3)
+            if pred in tainted and lab in label_idx and label_idx[lab] > i:
+                seg = lines[i + 1 : label_idx[lab]]
+                bars = [s for s in seg if re.search(r"\b(bar\.sync|barrier\.sync|bar\.arrive|barrier\.arrive|bar\.red)\b", s)]
+                if bars:
+                    findings.append((i, body, bars[:3]))
+            continue
+        toks = body.replace(",", " ").replace(";", " ").split()
+        if not toks:
+            continue
+        op_i = 1 if toks[0].startswith("@") else 0
+        if op_i >= len(toks):
+            continue
+        op = toks[op_i]
+        regs = _REG.findall(body)
+        if not regs or op.startswith(("st.", "red.", "bar", "barrier", "tcgen05", "mbarrier", "fence", "membar")):
+            continue
+        mb = re.search(r"\{([^}]*)\}", body)
+        if op.startswith("ld.") and mb:
+            dsts = _REG.findall(mb.group(1))
+            srcs = _REG.findall(body[mb.end() :])
+        else:
+            dsts, srcs = regs[:1], regs[1:]
+        if op.startswith(("ld.global", "ld.shared", "atom.", "ld.volatile")):
+            tainted.update(dsts)
+        elif any(s in tainted for s in srcs):
+            tainted.update(dsts)
+    return findings
+
+
+def test_divergent_barrier_scanner_self_check() -> None:
+    bad = "\n".join([
+        "ld.global.b32 %r1, [%rd1];",
+        "setp.gt.s32 %p1, %r1, 0;",
+        "@%p1 bra $L__BB0_2;",
+        "bar.sync 0;",
+        "$L__BB0_2:",
+        "ret;",
+    ])
+    good = bad.replace("ld.global.b32 %r1, [%rd1];", "mov.u32 %r1, %tid.x;")
+    assert _scan_divergent_barriers(bad) and not _scan_divergent_barriers(good)
+
+
+def _find_ptxas() -> str:
+    cand = Path(torch.__file__).resolve().parents[1] / "triton" / "backends" / "nvidia" / "bin" / "ptxas-blackwell"
+    if cand.is_file():
+        return str(cand)
+    p = shutil.which("ptxas-blackwell") or shutil.which("ptxas")
+    assert p is not None, "ptxas-blackwell not found"
+    return p
+
+
+def _alf_compiled_kernels() -> list[tuple[str, Any]]:
+    kernels = {
+        "alf_slot_scores_fwd": alf_tri._alf_slot_scores_fwd_kernel,
+        "alf_slot_scores_bwd_dv": alf_tri._alf_slot_scores_bwd_dv_kernel,
+        "alf_mix_rmsnorm_fwd": alf_tri._alf_mix_rmsnorm_fwd_kernel,
+        "alf_mix_rmsnorm_bwd": alf_tri._alf_mix_rmsnorm_bwd_kernel,
+        "alf_win_mean_fwd": alf_tri._alf_win_mean_fwd_kernel,
+        "alf_win_mean_bwd": alf_tri._alf_win_mean_bwd_kernel,
+    }
+    out: list[tuple[str, Any]] = []
+    for name, kern in kernels.items():
+        for entry in (getattr(kern, "device_caches", None) or {}).values():
+            sub = entry[0] if isinstance(entry, (tuple, list)) and entry else entry
+            if isinstance(sub, dict):
+                out.extend((name, ck) for ck in sub.values())
+    return out
+
+
+@CUDA
+def test_ptxas_sm103a_zero_spills_and_no_divergent_barriers_alf_kernels() -> None:
+    dev = torch.device("cuda")
+    ptxas = _find_ptxas()
+    # Warm every production + adversarial ALF specialization: D in {128, 2048}, bf16/fp32, prefix R in {0, 8},
+    # sink on/off, depth-softmax (slot scores) on/off, norm on/off.
+    for D in (128, 2048):
+        for dt in (torch.bfloat16, torch.float32):
+            for mode, sink in (("alf_win4", True), ("alf_win4", False), ("alf_full", True)):
+                cfg = alf_mod.ALFConfig(mode=mode, proj_rank=16, use_cmm_sink=sink, sink_init_logit=-3.0, pass1_detach=False)
+                alf = alf_mod.AttentionLatentFeedback(D, 2, cfg).to(dev)
+                with torch.no_grad():
+                    if alf.frontier_query is not None:
+                        alf.frontier_query.normal_(0, 0.1)
+                B, T, N = 1, 3, 40
+                slots = [torch.randn(B, T, N, D, device=dev, dtype=dt, requires_grad=True) for _ in range(4)]
+                z = torch.randn(B, T, N, D, device=dev, dtype=dt, requires_grad=True)
+                pv, ps, _dx = alf.prepare_feedback_inputs(slots, z)
+                for R in (0, 8):
+                    for j, nw in ((0, None), (1, torch.ones(D, device=dev))):
+                        if R:
+                            x = torch.randn(B, R + T * N, D, device=dev, dtype=dt, requires_grad=True)
+                            h = alf.mix_sublayer(j, x, pv, ps, norm_weight=nw, prefix_r=R, spatial_tn=(T, N))
+                        else:
+                            x = torch.randn(B, T, N, D, device=dev, dtype=dt, requires_grad=True)
+                            h = alf.mix_sublayer(j, x, pv, ps, norm_weight=nw)
+                        h.float().square().mean().backward(retain_graph=True)
+    # neon-auditor #2105: production H4-K4 row counts reach ROWS_PER_CTA = min(16, cdiv(rows, 4096)) = 16 at
+    # 8x8x512 / 4x16x512 (D=2048, alf_win4 S_ELIG=1 + CMM sink, norm on/off, dpv on). Warm rpc in {2, 8, 16}.
+    for N in (2048, 8192, 16384):
+        cfg = g3.make_walnut_h4k4_alf_win4_sink_config(proj_rank=16, pass1_detach=False)
+        alf = alf_mod.AttentionLatentFeedback(2048, 1, cfg).to(dev)
+        B, T = 1, 4
+        slots = [torch.randn(B, T, N, 2048, device=dev, dtype=torch.bfloat16, requires_grad=True) for _ in range(2)]
+        z = torch.randn(B, T, N, 2048, device=dev, dtype=torch.bfloat16, requires_grad=True)
+        pv, ps, _dx = alf.prepare_feedback_inputs(slots, z)
+        for j, nw in ((0, None), (1, torch.ones(2048, device=dev))):
+            x = torch.randn(B, T, N, 2048, device=dev, dtype=torch.bfloat16, requires_grad=True)
+            alf.mix_sublayer(j, x, pv, ps, norm_weight=nw).float().square().mean().backward(retain_graph=True)
+        del slots, z, pv, x
+        torch.cuda.empty_cache()
+    torch.cuda.synchronize()
+    comp = _alf_compiled_kernels()
+    names = {n for n, _ in comp}
+    assert names == {"alf_slot_scores_fwd", "alf_slot_scores_bwd_dv", "alf_mix_rmsnorm_fwd", "alf_mix_rmsnorm_bwd",
+                     "alf_win_mean_fwd", "alf_win_mean_bwd"}, names
+    spill_re = re.compile(r"(\d+)\s+bytes\s+stack\s+frame,\s+(\d+)\s+bytes\s+spill\s+stores,\s+(\d+)\s+bytes\s+spill\s+loads")
+    work = CACHE_TMP / "ptxas_audit_g3"
+    work.mkdir(parents=True, exist_ok=True)
+    violations: list[str] = []
+    for idx, (name, ck) in enumerate(comp):
+        init = getattr(ck, "_init_handles", None)
+        if callable(init):
+            init()
+        ptx = ck.asm.get("ptx")
+        assert ptx and ".target sm_103a" in ptx, f"{name}: missing sm_103a PTX"
+        assert int(getattr(ck.metadata, "shared", 0)) <= 99 * 1024
+        assert not _scan_divergent_barriers(ptx), f"{name}: data-dependent branch around a CTA barrier"
+        pf, cf = work / f"g3_{idx}.ptx", work / f"g3_{idx}.cubin"
+        pf.write_text(ptx, encoding="utf-8")
+        for flags in (["-O3"], ["-O3", "-lineinfo", "--regAllocOptLevel=2"]):
+            proc = subprocess.run([ptxas, "-arch=sm_103a", "-v", *flags, str(pf), "-o", str(cf)], capture_output=True, text=True, timeout=120)
+            assert proc.returncode == 0, proc.stderr
+            mm = spill_re.findall(proc.stderr + proc.stdout)
+            assert mm, proc.stderr
+            for st, ss, sl in mm:
+                if (int(st), int(ss), int(sl)) != (0, 0, 0):
+                    cm = ck.metadata
+                    violations.append(f"{name} nw={getattr(cm, 'num_warps', '?')} {flags}: {st}/{ss}/{sl} B "
+                                      f"consts={getattr(getattr(ck, 'src', None), 'constants', None)}")
+        pf.unlink(missing_ok=True)
+        cf.unlink(missing_ok=True)
+    assert len(comp) >= 12, len(comp)
+    assert not violations, "sm_103a spill violations:\n" + "\n".join(violations)
