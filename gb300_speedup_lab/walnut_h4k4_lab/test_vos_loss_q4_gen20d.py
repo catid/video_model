@@ -1521,6 +1521,46 @@ def _bench_inputs(bsz: int, t_len: int, hw: int, seed: int = 7) -> dict[str, Any
     }
 
 
+@NEED_CUDA
+def test_proto_corr_aux_eager_and_compiled_parity() -> None:
+    """Regression for #2092 [P1]: `corr_aux_dict` + `proto_loss_weight > 0` matches stock `VOSLossQ4` (eager & compiled)."""
+    from second_opt.vos.metrics import VOSLoss
+
+    dev = torch.device("cuda")
+    torch.manual_seed(2092)
+    B, T, H, W, Hp, Wp, C = 2, 4, 32, 32, 8, 8, 64
+    logits = torch.randn((B, T, 1, H, W), device=dev, dtype=torch.bfloat16)
+    targets = torch.zeros((B, T, 1, H, W), device=dev)
+    targets[:, :, :, 8:20, 8:20] = 1.0
+    occ = torch.randn((B, T, 1), device=dev, dtype=torch.bfloat16)
+    q_s = (torch.ones((B, T, Hp, Wp, C), device=dev) + 0.1 * torch.randn((B, T, Hp, Wp, C), device=dev)).to(torch.bfloat16)
+    k_s = (torch.ones((B, T, Hp, Wp, C), device=dev) + 0.1 * torch.randn((B, T, Hp, Wp, C), device=dev)).to(torch.bfloat16)
+
+    for compile_core in (False, True):
+        base_ref = _bench_walnut_base()
+        base_g20 = _bench_walnut_base()
+        c_ref = VOSLossQ4(base_ref, device=dev, compile_core=compile_core, proto_loss_weight=0.25)
+        c_g20 = VOSLossQ4Gen20D(base_g20, device=dev, compile_core=compile_core, proto_loss_weight=0.25)
+
+        def _run(crit: nn.Module) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+            ml = logits.detach().clone().requires_grad_(True)
+            ol = occ.detach().clone().requires_grad_(True)
+            q_ = q_s.detach().clone().requires_grad_(True)
+            k_ = k_s.detach().clone().requires_grad_(True)
+            ca = {"q": q_, "k": k_, "hw": (Hp, Wp)}
+            loss, m = crit(ml, targets, occ_logits=ol, corr_aux_dict=ca, return_metrics=True)
+            loss.backward()
+            assert torch.isfinite(loss) and m.get("loss_proto", 0.0) > 0.0, m
+            return loss.detach(), ml.grad.detach(), q_.grad.detach(), k_.grad.detach()
+
+        l_ref, gm_ref, gq_ref, gk_ref = _run(c_ref)
+        l_g20, gm_g20, gq_g20, gk_g20 = _run(c_g20)
+        torch.testing.assert_close(l_g20, l_ref, atol=1e-4, rtol=1e-4)
+        torch.testing.assert_close(gm_g20.float(), gm_ref.float(), atol=5e-3, rtol=5e-3)
+        torch.testing.assert_close(gq_g20.float(), gq_ref.float(), atol=5e-3, rtol=5e-3)
+        torch.testing.assert_close(gk_g20.float(), gk_ref.float(), atol=5e-3, rtol=5e-3)
+
+
 def _bench_one(crit: nn.Module, inp: dict[str, Any], warmup: int = 6, iters: int = 30) -> tuple[float, float, float]:
     """Return `(wall_median_ms, gpu_kernel_ms_per_iter, peak_extra_gb)`.
 
@@ -1634,6 +1674,7 @@ def _run_standalone(mode: str = "all") -> int:
     ]
     gpu_tests = [
         test_baseline_parity_vs_stock_vos_loss_q4,
+        test_proto_corr_aux_eager_and_compiled_parity,
         test_l0_occ_has_vp_guard_eliminates_void255_leak,
         test_l0_gpu_ddp_denom_sync_exact_parity,
         test_l1_ohem_visible_only,

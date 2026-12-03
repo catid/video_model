@@ -9281,7 +9281,7 @@ class VOSLossQ4Gen20D(VOSLossQ4):
                             mask_cache_p[mk_key] = cached_mk
                         y_t0_p, y_prop_p, neg_prop_p = cached_mk
                         if not use_custom_op:
-                            p_cfg = (t_len, n_tok, c_dim, inv_n_p, st, use_cache)
+                            p_cfg = (t_len, n_tok, inv_n_p, st, use_cache)
                             p_weighted, p_raw = _VOSQ4ProtoStageFn.apply(
                                 q_raw, k_raw, y_t0_p, y_prop_p, neg_prop_p, vf_prop, sw,
                                 self._buf_proto_margin_same, self._buf_proto_margin_anc, eff_proto_w_buf, p_cfg,
