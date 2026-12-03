@@ -1,0 +1,229 @@
+# Round 50 Track 1 — First Full 12-Hour Wave-28 + v4_mega_v2 Frontier Retrain on ripper_4g & foureyes_4g (#1361)
+# - 2x maxq_4g (ripper_4g + foureyes_4g), 12h = 43,200s pure train, val=1800s (30m), periodic_full_eval=14400s (4h & 8h)
+# - Running on Wave-28 merged code (sha=3147addcc148ed90, W28-D1 void_region/part-whole + W28-P3 Triton local corr ON on sm_120), CL=1
+# - Proven frontier arch: vid_vit5_s8_sprint_compic2_orthrope_128m (129.02M, orth=1, reentry_wakeup=False, mem_retention_policy=fifo, asym_kv_pinned_slots=0)
+# - Breakthrough #126 dataset: v4_mega_v2 (30,115 clips: v4_qa_full_v2 [v93 596.8K void + 247-ID 8-bench 0-leak] + wave1_v92 + wave2_v92 [33,558 void_region=True orphans] + Pillar C)
+# - Exact r36 12h recipe upgraded ONLY with locked empty_w=0.40, v4_mega_v2 + mose:2.8/w1:2.5/w2:2.5/pc:2.5 (mose=24.4%, new=5.2%), save_fork_frac=0.0 (foureyes /home >= 29G), pfe=14400s:
+#     1. ripper_4g:   r50_w28_scale12h_v4mega_v2_distill_compic2_orthrope_4g (Distilled SAM-2.1 stop=0.50, P1+P4 ONLY — ZERO P3-soft!)
+#     2. foureyes_4g: r50_w28_scale12h_v4mega_v2_tnone_compic2_orthrope_4g   (100% teacher-free --teacher none, P1+P4+P3-soft!)
+
+waves:
+  round50_w28_ripper_12h:
+    - run_id: r50_w28_scale12h_v4mega_v2_distill_compic2_orthrope_4g
+      group: r50_w28_scale12h_v4mega_v2_maxq4g
+      slot: ripper_4g
+      arch: vid_vit5_s8_sprint_compic2_orthrope_128m
+      config: configs/vid_vit5_s8_sprint_compic2_128m.yaml
+      train_manifest: /home/catid/distill_vos_env/data/v4_mega_v2_base/v4_qa_full_v2/manifests/train_v4_mega_v2_work.json
+      time_budget_sec: 43200
+      val_every_sec: 1800
+      seed: 42
+      ema_mode: fast_multi_swa85
+      final_full_eval: true
+      overrides:
+        data:
+          dataset_weights: null
+          crop_h: 384
+          crop_w: 640
+          clip_len: 8
+          source_weights: "mose:2.8,pillar_b_wave1:2.5,pillar_b_wave2:2.5,pillar_c_synth:2.5"
+          temporal_stride_mix: true
+          tiny_zoom_prob: 0.20
+          scale_jitter_prob: 0.25
+          prompt_part_drop_prob: 0.10
+          lookalike_paste_prob: 0.0
+          camera_affine_prob: 0.35
+          copy_paste_prob: 0.0
+          video_photo_aug_prob: 0.0
+          grayscale_prob: 0.0
+          temporal_color_drift_prob: 0.0
+          video_degrade_prob: 0.0
+          var_stride_prob: 0.35
+          prompt_mask_jitter_prob: 0.25
+          occluder_sweep_prob: 0.0
+          copy_paste_max_pastes: 1
+          copy_paste_peer_scale_prob: 0.0
+          adaptive_source_aug: false
+          temporal_boomerang_prob: 0.0
+        model:
+          arch: vid_vit5_s8_sprint_compic2_128m
+          rope_orthogonal: true
+          drop_path_rate: 0.05
+          window_t: 8
+          train_fifo_size: 0
+        teacher:
+          enabled: true
+          model_id: facebook/sam2.1-hiera-large
+          teacher_hw: [384, 640]
+          features_only: true
+          compile_mode: default
+        consistency:
+          weight: 0.0
+        loss:
+          gt_weight: 1.5
+          feat_weight: 2.5
+          feat_schedule: cosine
+          feat_min_ratio: 0.20
+          logit_weight: 0.0
+          stage1_frac: 0.0
+          stage1_logit_weight: 0.0
+          affinity_weight: 0.25
+          empty_max_logit_weight: 0.40
+          iou_head_weight: 0.50
+          occ_head_weight: 0.25
+          distractor_margin_weight: 0.20
+          hard_frame_mine_alpha: 0.0
+          tversky_beta: 0.50
+          teacher_stop_frac: 0.50
+          teacher_decay_mode: step
+        train:
+          seed: 42
+          save_fork_frac: 0.0
+          optimizer: muon
+          lr: 4.5e-4
+          muon_lr: 1.8e-3
+          weight_decay: 0.01
+          muon_weight_decay: 0.01
+          muon_include_conv1x1: true
+          muon_precond: none
+          muon_nesterov_alpha: 1.0
+          muon_scale_mode: spectral
+          adamw_cautious: true
+          lr_schedule: wsd
+          wsd_decay_frac: 0.35
+          wsd_decay_type: cosine
+          min_lr_ratio: 0.01
+          batch_size: 4
+          grad_accum: 1
+          stage1_batch_size: 4
+          stage1_grad_accum: 1
+          tbptt_chunk_len: 0
+          channels_last: true
+          compile_mode: default
+          compile_scope: regional
+        ddp:
+          static_graph: true
+          use_no_sync: true
+        ema:
+          enabled: true
+          save_soup_candidates: true
+        eval:
+          hmm_bayes: false
+          tta_hflip: false
+          tta_scales: "1.0"
+          roi_zoom_v3: false
+          pad16: false
+          select_metric: mix
+          select_proxy_manifest: /home/catid/distill_vos_env/data/manifests/val_select_proxy.json
+          select_proxy_data_root: /home/catid/distill_vos_env/data
+          periodic_full_eval_every_sec: 14400.0
+
+  round50_w28_foureyes_12h:
+    - run_id: r50_w28_scale12h_v4mega_v2_tnone_compic2_orthrope_4g
+      group: r50_w28_scale12h_v4mega_v2_maxq4g
+      slot: foureyes_4g
+      arch: vid_vit5_s8_sprint_compic2_orthrope_128m
+      config: configs/vid_vit5_s8_sprint_compic2_128m.yaml
+      teacher: none
+      train_manifest: /home/catid/distill_vos_env/data/v4_mega_v2_base/v4_qa_full_v2/manifests/train_v4_mega_v2_work.json
+      time_budget_sec: 43200
+      val_every_sec: 1800
+      seed: 42
+      ema_mode: fast_multi_swa85
+      final_full_eval: true
+      overrides:
+        data:
+          dataset_weights: null
+          crop_h: 384
+          crop_w: 640
+          clip_len: 8
+          source_weights: "mose:2.8,pillar_b_wave1:2.5,pillar_b_wave2:2.5,pillar_c_synth:2.5"
+          temporal_stride_mix: true
+          tiny_zoom_prob: 0.20
+          scale_jitter_prob: 0.25
+          prompt_part_drop_prob: 0.10
+          lookalike_paste_prob: 0.0
+          camera_affine_prob: 0.35
+          copy_paste_prob: 0.0
+          video_photo_aug_prob: 0.25
+          grayscale_prob: 0.0
+          temporal_color_drift_prob: 0.15
+          video_degrade_prob: 0.0
+          var_stride_prob: 0.35
+          prompt_mask_jitter_prob: 0.25
+          occluder_sweep_prob: 0.0
+          copy_paste_max_pastes: 1
+          copy_paste_peer_scale_prob: 0.0
+          adaptive_source_aug: false
+          temporal_boomerang_prob: 0.0
+        model:
+          arch: vid_vit5_s8_sprint_compic2_128m
+          rope_orthogonal: true
+          drop_path_rate: 0.05
+          window_t: 8
+          train_fifo_size: 0
+        teacher:
+          enabled: false
+          model_id: none
+        consistency:
+          weight: 0.0
+        loss:
+          gt_weight: 1.5
+          feat_weight: 0.0
+          feat_schedule: cosine
+          feat_min_ratio: 0.20
+          logit_weight: 0.0
+          stage1_frac: 0.0
+          stage1_feat_weight: 0.0
+          stage1_logit_weight: 0.0
+          stage1_affinity_weight: 0.0
+          affinity_weight: 0.0
+          empty_max_logit_weight: 0.40
+          iou_head_weight: 0.50
+          occ_head_weight: 0.25
+          distractor_margin_weight: 0.20
+          hard_frame_mine_alpha: 0.0
+          tversky_beta: 0.50
+          teacher_stop_frac: 0.0
+          teacher_decay_mode: step
+        train:
+          seed: 42
+          save_fork_frac: 0.0
+          optimizer: muon
+          lr: 4.5e-4
+          muon_lr: 1.8e-3
+          weight_decay: 0.01
+          muon_weight_decay: 0.01
+          muon_include_conv1x1: true
+          muon_precond: none
+          muon_nesterov_alpha: 1.0
+          muon_scale_mode: spectral
+          adamw_cautious: true
+          lr_schedule: wsd
+          wsd_decay_frac: 0.35
+          wsd_decay_type: cosine
+          min_lr_ratio: 0.01
+          batch_size: 4
+          grad_accum: 1
+          stage1_batch_size: 4
+          stage1_grad_accum: 1
+          tbptt_chunk_len: 0
+          channels_last: true
+          compile_mode: default
+          compile_scope: regional
+        ddp:
+          static_graph: true
+          use_no_sync: true
+        ema:
+          enabled: true
+          save_soup_candidates: true
+        eval:
+          hmm_bayes: false
+          tta_hflip: false
+          tta_scales: "1.0"
+          roi_zoom_v3: false
+          pad16: false
+          select_metric: mix
+          select_proxy_manifest: /home/catid/distill_vos_env/data/manifests/val_select_proxy.json
+          select_proxy_data_root: /home/catid/distill_vos_env/data
+          periodic_full_eval_every_sec: 14400.0
