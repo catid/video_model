@@ -1,0 +1,235 @@
+{
+  "schema": "super_eval_w28_4fam_2ts_v1",
+  "host": "ripper_4g",
+  "fft_backend": "torch_fft",
+  "eval_mem_policy": "two_timescale",
+  "winning_ckpt": "/home/catid/distill_vos_env/super_eval_w27_compic2_distill/ckpts/winning_w27_compic2_distill_soup.ckpt",
+  "winning_ckpt_sha256": "914202576834a5f5a59d3c39d8f0fd18e5b7ea3cc04571de0cfa7e6a715d4f78",
+  "selection_verdict": "Strict leak-free val_select_proxy (n=64) argmax across 13 candidates confirms existing 12-ckpt flat-FP64 W27 soup (01_w27_soup_2ts, 77.2879%, flk=0.1069) strictly beats all r49 4-family linear mixes (77.2434%..77.1560%) and zero-retrain pin2 (77.2491%) due to soup-basin escape of post-soup fine-tune r49 (L2=34.5..53.9). Native r49 best.ckpt shines standalone on long-horizon mose_long100 (53.61%, +0.98 pp vs w27_soup 52.63%, absFP -2.00 pp).",
+  "proxy_selection_n64_two_timescale": {
+    "num_candidates": 13,
+    "winner": {
+      "name": "01_w27_soup_2ts",
+      "num_videos": 64,
+      "JF": 77.2879,
+      "J": 69.7909,
+      "F": 84.7849,
+      "flicker": 0.106873
+    },
+    "ranked_candidates": [
+      {
+        "name": "01_w27_soup_2ts",
+        "num_videos": 64,
+        "JF": 77.2879,
+        "J": 69.7909,
+        "F": 84.7849,
+        "flicker": 0.106873
+      },
+      {
+        "name": "13_w27_soup_2ts_pin2",
+        "num_videos": 64,
+        "JF": 77.2491,
+        "J": 69.7472,
+        "F": 84.7509,
+        "flicker": 0.107478
+      },
+      {
+        "name": "12_swap_20_35_30_15_reentry_pin2",
+        "num_videos": 64,
+        "JF": 77.2434,
+        "J": 69.7548,
+        "F": 84.732,
+        "flicker": 0.107363
+      },
+      {
+        "name": "09_quad_90_10_std1523",
+        "num_videos": 64,
+        "JF": 77.2402,
+        "J": 69.7673,
+        "F": 84.7131,
+        "flicker": 0.107907
+      },
+      {
+        "name": "10_swap_20_35_30_15_std1523",
+        "num_videos": 64,
+        "JF": 77.2388,
+        "J": 69.7542,
+        "F": 84.7234,
+        "flicker": 0.107594
+      },
+      {
+        "name": "04_quad_80_20_std1523",
+        "num_videos": 64,
+        "JF": 77.2297,
+        "J": 69.7615,
+        "F": 84.6979,
+        "flicker": 0.107623
+      },
+      {
+        "name": "11_swap_25_35_25_15_r49best",
+        "num_videos": 64,
+        "JF": 77.2296,
+        "J": 69.7473,
+        "F": 84.7118,
+        "flicker": 0.1077
+      },
+      {
+        "name": "07_quad_75_25_r49best_std1523",
+        "num_videos": 64,
+        "JF": 77.1989,
+        "J": 69.7407,
+        "F": 84.6572,
+        "flicker": 0.107486
+      },
+      {
+        "name": "08_quad_65_35_reentry_pin2",
+        "num_videos": 64,
+        "JF": 77.1974,
+        "J": 69.7512,
+        "F": 84.6437,
+        "flicker": 0.107562
+      },
+      {
+        "name": "05_quad_65_35_std1523",
+        "num_videos": 64,
+        "JF": 77.1924,
+        "J": 69.7479,
+        "F": 84.6369,
+        "flicker": 0.107751
+      },
+      {
+        "name": "06_quad_50_50_std1523",
+        "num_videos": 64,
+        "JF": 77.156,
+        "J": 69.7468,
+        "F": 84.5653,
+        "flicker": 0.108639
+      },
+      {
+        "name": "02_r49_best_20m",
+        "num_videos": 64,
+        "JF": 76.7173,
+        "J": 69.3633,
+        "F": 84.0714,
+        "flicker": 0.111842
+      },
+      {
+        "name": "03_r49_final_s3",
+        "num_videos": 64,
+        "JF": 76.5611,
+        "J": 69.2737,
+        "F": 83.8485,
+        "flicker": 0.115028
+      }
+    ]
+  },
+  "super_combo_two_timescale_hflip": {
+    "file": "/home/catid/distill_vos_env/super_eval_w28_compic2_distill_4fam/super_eval/04_w28_2ts_super_combo_hflip.json",
+    "sha256": "e8e44889e68055040628bc96f0fd1ee09d80d175ac071c1685ef7dea270bf193",
+    "mean_5ds_JF": 80.2089,
+    "mean_3std_JF": 78.3943,
+    "delta_vs_spread_super_combo_pp": {
+      "mean_5ds_JF": 0.0136,
+      "mean_3std_JF": 0.0187,
+      "per_dataset_JF": {
+        "davis17": -0.0078,
+        "mose_dev": 0.0614,
+        "ytvos19_dev": 0.0023,
+        "autolabel_val": -0.0046,
+        "autolabel_v2_val": 0.0167
+      }
+    },
+    "per_dataset": {
+      "davis17": {
+        "num_videos": 30,
+        "JF": 82.1132,
+        "J": 79.2255,
+        "F": 85.001,
+        "flicker": 0.056425,
+        "fps": 40.68
+      },
+      "mose_dev": {
+        "num_videos": 150,
+        "JF": 68.1807,
+        "J": 65.0101,
+        "F": 71.3513,
+        "flicker": 0.13746,
+        "fps": 16.27
+      },
+      "ytvos19_dev": {
+        "num_videos": 200,
+        "JF": 84.8889,
+        "J": 82.7589,
+        "F": 87.0188,
+        "flicker": 0.052648,
+        "fps": 36.97
+      },
+      "autolabel_val": {
+        "num_videos": 100,
+        "JF": 84.6442,
+        "J": 80.2068,
+        "F": 89.0815,
+        "flicker": 0.065523,
+        "fps": 5.12
+      },
+      "autolabel_v2_val": {
+        "num_videos": 150,
+        "JF": 81.2176,
+        "J": 77.3786,
+        "F": 85.0566,
+        "flicker": 0.096664,
+        "fps": 6.32
+      }
+    }
+  },
+  "mose_long100_diagnostics_pad16_two_timescale": {
+    "w27_soup_2ts_pin0": {
+      "file": "/home/catid/distill_vos_env/super_eval_w27_compic2_distill/waveA/stream_03_soup_two_timescale_pad16.json",
+      "sha256": "da12ca13822c0401302e7f8fe8b72fb84177ee5593718e66af8981e989d8840e",
+      "num_videos": 20,
+      "JF": 52.6268,
+      "flicker": 0.193768,
+      "JF_reappear@1": 13.5648,
+      "JF_reappear@5": 18.3832,
+      "JF_reappear@10": 19.4151,
+      "absent_fp_rate": 16.02,
+      "decay_slope_per_100f": -0.078647
+    },
+    "w27_soup_2ts_pin2": {
+      "file": "/home/catid/distill_vos_env/super_eval_w28_compic2_distill_4fam/proxy/mose_long100_w27_2ts_pin2.json",
+      "sha256": "dc6ab6bde3063c99d1ee3f4642e86285787fc8b010e58fffb43eadd1b35f791e",
+      "num_videos": 20,
+      "JF": 52.5669,
+      "flicker": 0.193471,
+      "JF_reappear@1": 13.632,
+      "JF_reappear@5": 18.314,
+      "JF_reappear@10": 19.3269,
+      "absent_fp_rate": 16.0617,
+      "decay_slope_per_100f": -0.075687
+    },
+    "4fam_12_reentry_pin2": {
+      "file": "/home/catid/distill_vos_env/super_eval_w28_compic2_distill_4fam/proxy/mose_long100_4fam_12_reentry_pin2.json",
+      "sha256": "250c235dd194b12cb85bc7bbed09c0570c828fbb016d40398c758053f5ee8d57",
+      "num_videos": 20,
+      "JF": 52.4468,
+      "flicker": 0.194026,
+      "JF_reappear@1": 12.9982,
+      "JF_reappear@5": 17.5801,
+      "JF_reappear@10": 18.5248,
+      "absent_fp_rate": 13.6421,
+      "decay_slope_per_100f": -0.085755
+    },
+    "r49_best_native_w28_p1p2": {
+      "file": "/home/catid/distill_vos_env/super_eval_w28_compic2_distill_4fam/proxy/mose_long100_r49_best.json",
+      "sha256": "272ad57bf72aa88a6a03541b1b34fc5adf991162fc9855b49ecfbf5f62f74719",
+      "num_videos": 20,
+      "JF": 53.61,
+      "flicker": 0.181993,
+      "JF_reappear@1": 12.6584,
+      "JF_reappear@5": 17.6771,
+      "JF_reappear@10": 19.0256,
+      "absent_fp_rate": 14.0175,
+      "decay_slope_per_100f": -0.066419
+    }
+  }
+}
