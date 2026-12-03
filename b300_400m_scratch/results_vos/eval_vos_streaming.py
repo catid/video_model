@@ -117,7 +117,8 @@ PRO6K_AGE_BINS: tuple[tuple[int, int | None], ...] = (
     (101, 200),
     (201, None),
 )
-MEM_POLICIES: tuple[str, ...] = ("quality", "spread", "recent2", "spread_r1", "recent_fifo")
+MEM_POLICIES: tuple[str, ...] = ("quality", "spread", "recent2", "spread_r1", "recent_fifo", "two_timescale")
+TTA_FUSION_MODES: tuple[str, ...] = ("mean", "conf_clamped")
 
 
 # =============================================================================
@@ -794,14 +795,27 @@ def load_streaming_model(
     dev = torch.device(device)
     model = model.to(device=dev)
     model.eval()
+    if dev.type == "cuda":
+        with torch.no_grad():
+            for mod in model.modules():
+                refresh = getattr(mod, "refresh_bf16_shadows_from_weights", None)
+                if callable(refresh):
+                    refresh()
+    model_cfg = getattr(model, "config", None) or getattr(model, "cfg", None)
+    ckpt_rgb_norm = str(
+        ck.get("rgb_norm")
+        or (raw_cfg.get("rgb_norm") if isinstance(raw_cfg, Mapping) else None)
+        or "imagenet"
+    ).strip().lower()
     meta = {
         "ckpt_path": str(p),
         "which": which,
         "model_preset": str(preset),
         "step": ck.get("step"),
         "best_ema_decay": ck.get("best_ema_decay"),
-        "img_size": int(getattr(getattr(model, "cfg", None), "img_size", 512)),
-        "train_t_len": int(getattr(getattr(model, "cfg", None), "t_len", 8)),
+        "img_size": int(getattr(model_cfg, "img_size", 512)),
+        "train_t_len": int(getattr(model_cfg, "t_len", 8)),
+        "ckpt_rgb_norm": ckpt_rgb_norm,
     }
     return model, meta
 
@@ -841,13 +855,76 @@ def _evenly_spread_indices(n_items: int, cap: int) -> list[int]:
     return sorted(chosen)
 
 
+def _select_two_timescale_indices(
+    history: Sequence[PastFrameRecord],
+    *,
+    cap: int,
+    mem_min_gap: int = 4,
+    mem_num_key: int = 0,
+) -> list[int]:
+    """Wave-28 P2 Anchor-Pinned 2-Timescale causal eviction state machine (`mem_policy.py` port).
+
+    Splits `cap` historical slots (in addition to permanent slot-0 `t_prompt`) into:
+      - `slots[:m_key]`: pinned top-quality spaced keyframes (`>= min_gap`, occlusion-proof).
+      - `slots[m_key:]`: continuous recent sliding window (`cap - m_key` slots; never evicted early).
+    When the oldest sliding slot `slots[m_key]` exits, it is promoted into `slots[:m_key]` iff it
+    beats the closest crowded keyframe (`gap < eff_gap`) or the weakest well-spaced keyframe
+    (with bounded `0.05 * (1 - exp(-age / 32))` freshness decay). Strictly causal & ascending.
+    """
+    n_hist = len(history)
+    if cap <= 0 or n_hist == 0:
+        return []
+    if n_hist <= cap:
+        return list(range(n_hist))
+    if cap == 1:
+        return [n_hist - 1]
+
+    default_m_key = max(2, int(round(0.4 * cap)))
+    m_key = int(mem_num_key) if int(mem_num_key) > 0 else default_m_key
+    m_key = min(max(m_key, 1), cap - 1)
+    eff_gap = max(1, int(mem_min_gap))
+
+    slots: list[int] = list(range(cap))
+    for t_idx in range(cap, n_hist):
+        cand_hidx = slots[m_key]
+        cand_step = int(history[cand_hidx].fed_pos)
+        cand_qual = float(history[cand_hidx].q_score)
+
+        closest_i = 0
+        min_gap_found = max(0, cand_step - int(history[slots[0]].fed_pos))
+        worst_i = 0
+        worst_eff_q = float(history[slots[0]].q_score) - 0.05 * (1.0 - math.exp(-float(min_gap_found) / 32.0))
+
+        for i in range(1, m_key):
+            gap_i = max(0, cand_step - int(history[slots[i]].fed_pos))
+            if gap_i < min_gap_found:
+                min_gap_found = gap_i
+                closest_i = i
+            eff_q_i = float(history[slots[i]].q_score) - 0.05 * (1.0 - math.exp(-float(gap_i) / 32.0))
+            if eff_q_i < worst_eff_q - 1e-15:
+                worst_eff_q = eff_q_i
+                worst_i = i
+
+        if min_gap_found < eff_gap:
+            do_promote = cand_qual > float(history[slots[closest_i]].q_score) + 1e-12
+            evict_pos = closest_i if do_promote else m_key
+        else:
+            do_promote = cand_qual > worst_eff_q + 1e-12
+            evict_pos = worst_i if do_promote else m_key
+
+        del slots[evict_pos]
+        slots.append(t_idx)
+    return slots
+
+
 def select_memory_indices(
     history: Sequence[PastFrameRecord],
     *,
     max_mem: int,
     mem_recent: int = 2,
     mem_min_gap: int = 4,
-    policy: Literal["quality", "spread", "recent2", "spread_r1", "recent_fifo"] = "quality",
+    policy: Literal["quality", "spread", "recent2", "spread_r1", "recent_fifo", "two_timescale"] = "quality",
+    mem_num_key: int = 0,
 ) -> list[int]:
     """Deterministic, strictly causal selection of past indices into `history`.
 
@@ -860,6 +937,7 @@ def select_memory_indices(
         * `recent2`: `r = mem_recent` most recent + remaining slots evenly spaced across older frames.
         * `spread_r1`: `1` most recent + remaining slots evenly spaced across older frames.
         * `recent_fifo`: pure last `max_mem` most recent frames `[n_hist - cap .. n_hist - 1]`.
+        * `two_timescale`: W28-P2 anchor-pinned 2-timescale (`m_key` quality keyframes + `cap - m_key` sliding).
     """
     n_hist = len(history)
     cap = max(0, int(max_mem))
@@ -873,6 +951,14 @@ def select_memory_indices(
 
     if policy == "recent_fifo":
         return list(range(n_hist - cap, n_hist))
+
+    if policy == "two_timescale":
+        return _select_two_timescale_indices(
+            history,
+            cap=cap,
+            mem_min_gap=mem_min_gap,
+            mem_num_key=mem_num_key,
+        )
 
     if policy in ("recent2", "spread_r1"):
         r = 1 if policy == "spread_r1" else max(0, min(int(mem_recent), cap, n_hist))
@@ -1011,16 +1097,38 @@ class StreamingVOSAdapter(Protocol):
     ) -> tuple[torch.Tensor, torch.Tensor, list[dict[str, Any]]]: ...
 
 
+def _fuse_hflip_conf_clamped(
+    z1: torch.Tensor,
+    z2_unflipped: torch.Tensor,
+    *,
+    clamp_val: float = 5.0,
+    conf_beta: float = 2.0,
+) -> torch.Tensor:
+    """Gen 9 Eval-v3 confidence-weighted clamped-logit H-flip TTA fusion."""
+    z1f = z1.float()
+    z2f = z2_unflipped.float()
+    z1c = z1f.clamp(min=-clamp_val, max=clamp_val)
+    z2c = z2f.clamp(min=-clamp_val, max=clamp_val)
+    w1 = 1.0 + conf_beta * (torch.sigmoid(z1f) - 0.5).abs()
+    w2 = 1.0 + conf_beta * (torch.sigmoid(z2f) - 0.5).abs()
+    return (w1 * z1c + w2 * z2c) / (w1 + w2).clamp_min(1e-6)
+
+
 @dataclass(frozen=True)
 class SlidingWindowConfig:
     window_size: int = 8
     mem_recent: int = 2
     mem_min_gap: int = 4
-    mem_policy: Literal["quality", "spread", "recent2", "spread_r1", "recent_fifo"] = "quality"
+    mem_policy: Literal["quality", "spread", "recent2", "spread_r1", "recent_fifo", "two_timescale"] = "quality"
+    mem_num_key: int = 0
     quality_source: Literal["fg_conf", "pred_iou"] = "fg_conf"
     img_size: int = 512
     tta: Literal["none", "hflip", "ms640", "hflip_ms640"] = "none"
+    tta_fusion: Literal["mean", "conf_clamped"] = "mean"
+    ms640_weight: float = 0.5
     dtype: str = "bfloat16"
+    imagenet_norm: bool = True
+    rgb_norm: Literal["imagenet", "minus1_1", "none"] = "imagenet"
 
 
 class SlidingWindowStreamingAdapter:
@@ -1042,6 +1150,15 @@ class SlidingWindowStreamingAdapter:
         self.device = torch.device(device)
         self._amp_dtype = torch.bfloat16 if (cfg.dtype == "bfloat16" and self.device.type == "cuda") else torch.float32
         self._use_amp = bool(self.device.type == "cuda" and self._amp_dtype == torch.bfloat16)
+        self._rgb_norm_mode = "none" if (not cfg.imagenet_norm or cfg.rgb_norm == "none") else str(cfg.rgb_norm)
+        if self._rgb_norm_mode == "minus1_1":
+            m_vals = (0.5, 0.5, 0.5)
+            is_vals = (2.0, 2.0, 2.0)
+        else:
+            m_vals = (0.485, 0.456, 0.406)
+            is_vals = (1.0 / 0.229, 1.0 / 0.224, 1.0 / 0.225)
+        self._im_mean = torch.tensor(m_vals, device=self.device, dtype=torch.float32).view(1, 1, 3, 1, 1)
+        self._im_inv_std = torch.tensor(is_vals, device=self.device, dtype=torch.float32).view(1, 1, 3, 1, 1)
 
         self._prompt_frame_u8: torch.Tensor | None = None
         self._prompt_mask_f32: torch.Tensor | None = None
@@ -1105,22 +1222,83 @@ class SlidingWindowStreamingAdapter:
             .to(device=self.device, dtype=torch.float32, non_blocking=self.device.type == "cuda")
             .mul_(1.0 / 255.0)
         )
+        if self._rgb_norm_mode != "none":
+            frames.sub_(self._im_mean).mul_(self._im_inv_std)
         prompt = torch.stack(list(prompts_f32), dim=0).to(
             device=self.device, dtype=torch.float32, non_blocking=self.device.type == "cuda"
         )
 
-        ml_acc, ol_acc, piou_acc = self._run_model_batch(frames, prompt)
-        n_views = 1
-        n_piou = 1 if piou_acc is not None else 0
+        ml_512, ol_512, piou_512 = self._run_model_batch(frames, prompt)
+        use_conf = (self.cfg.tta_fusion == "conf_clamped")
+        w_ms = max(0.0, min(1.0, float(self.cfg.ms640_weight)))
 
+        if not use_conf and abs(w_ms - 0.5) < 1e-12:
+            ml_acc, ol_acc, piou_acc = ml_512, ol_512, piou_512
+            n_views = 1
+            n_piou = 1 if piou_acc is not None else 0
+
+            if self.cfg.tta in ("hflip", "hflip_ms640"):
+                ml_f, ol_f, piou_f = self._run_model_batch(frames.flip(-1), prompt.flip(-1))
+                ml_acc = ml_acc + ml_f.flip(-1)
+                ol_acc = ol_acc + ol_f
+                n_views += 1
+                if piou_f is not None:
+                    piou_acc = piou_f if piou_acc is None else (piou_acc + piou_f)
+                    n_piou += 1
+
+            if self.cfg.tta in ("ms640", "hflip_ms640"):
+                sz640 = 640
+                t_len = int(frames.shape[1])
+                fr_640 = F.interpolate(
+                    frames.reshape(bsz * t_len, 3, h_in, h_in),
+                    size=(sz640, sz640),
+                    mode="bilinear",
+                    align_corners=False,
+                ).reshape(bsz, t_len, 3, sz640, sz640)
+                pm_640 = (
+                    F.interpolate(prompt, size=(sz640, sz640), mode="nearest") > 0.5
+                ).to(dtype=torch.float32)
+
+                ml_640, ol_640, piou_640 = self._run_model_batch(fr_640, pm_640)
+                ml_640_r = F.interpolate(
+                    ml_640.reshape(bsz * t_len, 1, sz640, sz640), size=(h_in, h_in), mode="bilinear", align_corners=False
+                ).reshape(bsz, t_len, h_in, h_in)
+                ml_acc = ml_acc + ml_640_r
+                ol_acc = ol_acc + ol_640
+                n_views += 1
+                if piou_640 is not None:
+                    piou_acc = piou_640 if piou_acc is None else (piou_acc + piou_640)
+                    n_piou += 1
+
+                if self.cfg.tta == "hflip_ms640":
+                    ml_640f, ol_640f, piou_640f = self._run_model_batch(fr_640.flip(-1), pm_640.flip(-1))
+                    ml_640f_r = F.interpolate(
+                        ml_640f.flip(-1).reshape(bsz * t_len, 1, sz640, sz640),
+                        size=(h_in, h_in),
+                        mode="bilinear",
+                        align_corners=False,
+                    ).reshape(bsz, t_len, h_in, h_in)
+                    ml_acc = ml_acc + ml_640f_r
+                    ol_acc = ol_acc + ol_640f
+                    n_views += 1
+                    if piou_640f is not None:
+                        piou_acc = piou_640f if piou_acc is None else (piou_acc + piou_640f)
+                        n_piou += 1
+
+            ml_avg = ml_acc * (1.0 / float(n_views))
+            ol_avg = ol_acc * (1.0 / float(n_views))
+            piou_avg = (piou_acc * (1.0 / float(n_piou))) if (piou_acc is not None and n_piou > 0) else None
+            return ml_avg, ol_avg, piou_avg
+
+        # Scale-aware fusion (`conf_clamped` within each scale + weighted `(1 - w_ms) * 512 + w_ms * 640`)
         if self.cfg.tta in ("hflip", "hflip_ms640"):
             ml_f, ol_f, piou_f = self._run_model_batch(frames.flip(-1), prompt.flip(-1))
-            ml_acc = ml_acc + ml_f.flip(-1)
-            ol_acc = ol_acc + ol_f
-            n_views += 1
-            if piou_f is not None:
-                piou_acc = piou_f if piou_acc is None else (piou_acc + piou_f)
-                n_piou += 1
+            ml_512 = _fuse_hflip_conf_clamped(ml_512, ml_f.flip(-1)) if use_conf else 0.5 * (ml_512 + ml_f.flip(-1))
+            ol_512 = 0.5 * (ol_512 + ol_f)
+            if piou_512 is not None and piou_f is not None:
+                piou_512 = 0.5 * (piou_512 + piou_f)
+            elif piou_f is not None:
+                piou_512 = piou_f
 
         if self.cfg.tta in ("ms640", "hflip_ms640"):
             sz640 = 640
@@ -1136,35 +1314,29 @@ class SlidingWindowStreamingAdapter:
             ).to(dtype=torch.float32)
 
             ml_640, ol_640, piou_640 = self._run_model_batch(fr_640, pm_640)
-            ml_640_r = F.interpolate(
-                ml_640.reshape(bsz * t_len, 1, sz640, sz640), size=(h_in, h_in), mode="bilinear", align_corners=False
-            ).reshape(bsz, t_len, h_in, h_in)
-            ml_acc = ml_acc + ml_640_r
-            ol_acc = ol_acc + ol_640
-            n_views += 1
-            if piou_640 is not None:
-                piou_acc = piou_640 if piou_acc is None else (piou_acc + piou_640)
-                n_piou += 1
-
             if self.cfg.tta == "hflip_ms640":
                 ml_640f, ol_640f, piou_640f = self._run_model_batch(fr_640.flip(-1), pm_640.flip(-1))
-                ml_640f_r = F.interpolate(
-                    ml_640f.flip(-1).reshape(bsz * t_len, 1, sz640, sz640),
-                    size=(h_in, h_in),
-                    mode="bilinear",
-                    align_corners=False,
-                ).reshape(bsz, t_len, h_in, h_in)
-                ml_acc = ml_acc + ml_640f_r
-                ol_acc = ol_acc + ol_640f
-                n_views += 1
-                if piou_640f is not None:
-                    piou_acc = piou_640f if piou_acc is None else (piou_acc + piou_640f)
-                    n_piou += 1
+                ml_640 = _fuse_hflip_conf_clamped(ml_640, ml_640f.flip(-1)) if use_conf else 0.5 * (ml_640 + ml_640f.flip(-1))
+                ol_640 = 0.5 * (ol_640 + ol_640f)
+                if piou_640 is not None and piou_640f is not None:
+                    piou_640 = 0.5 * (piou_640 + piou_640f)
+                elif piou_640f is not None:
+                    piou_640 = piou_640f
 
-        ml_avg = ml_acc * (1.0 / float(n_views))
-        ol_avg = ol_acc * (1.0 / float(n_views))
-        piou_avg = (piou_acc * (1.0 / float(n_piou))) if (piou_acc is not None and n_piou > 0) else None
-        return ml_avg, ol_avg, piou_avg
+            ml_640_r = F.interpolate(
+                ml_640.reshape(bsz * t_len, 1, sz640, sz640),
+                size=(h_in, h_in),
+                mode="bilinear",
+                align_corners=False,
+            ).reshape(bsz, t_len, h_in, h_in)
+            ml_512 = (1.0 - w_ms) * ml_512 + w_ms * ml_640_r
+            ol_512 = (1.0 - w_ms) * ol_512 + w_ms * ol_640
+            if piou_512 is not None and piou_640 is not None:
+                piou_512 = (1.0 - w_ms) * piou_512 + w_ms * piou_640
+            elif piou_640 is not None:
+                piou_512 = piou_640
+
+        return ml_512, ol_512, piou_512
 
     def _prepare_window(
         self, frames_chunk_u8: Sequence[torch.Tensor], frame_indices: Sequence[int]
@@ -1184,6 +1356,7 @@ class SlidingWindowStreamingAdapter:
             mem_recent=self.cfg.mem_recent,
             mem_min_gap=self.cfg.mem_min_gap,
             policy=self.cfg.mem_policy,
+            mem_num_key=self.cfg.mem_num_key,
         )
         mem_frame_ids = [self._history[i].frame_idx for i in mem_sel]
         window_frames: list[torch.Tensor] = [self._prompt_frame_u8]
@@ -1699,6 +1872,7 @@ def iter_infer_videos_batched(
                             mem_recent=ad.cfg.mem_recent,
                             mem_min_gap=ad.cfg.mem_min_gap,
                             policy=ad.cfg.mem_policy,
+                            mem_num_key=ad.cfg.mem_num_key,
                         )
                     )
                     gkey = (id(ad.model), ad.cfg, 1 + mem_len + len(sub_fr), len(sub_fr))
@@ -3048,9 +3222,27 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--mem-recent", type=int, default=2, help="Recent predicted frames pinned in memory M(t)")
     ap.add_argument("--mem-min-gap", type=int, default=4, help="Minimum fed-frame gap between selected memory frames")
     ap.add_argument("--mem-policy", choices=MEM_POLICIES, default="quality")
+    ap.add_argument(
+        "--mem-num-key",
+        type=int,
+        default=0,
+        help="Number of pinned keyframe slots for --mem-policy two_timescale (0 = auto max(2, round(0.4*cap)))",
+    )
     ap.add_argument("--quality-source", choices=("fg_conf", "pred_iou"), default="fg_conf")
     ap.add_argument("--img-size", type=int, default=512)
     ap.add_argument("--tta", choices=("none", "hflip", "ms640", "hflip_ms640"), default="none")
+    ap.add_argument(
+        "--tta-fusion",
+        choices=TTA_FUSION_MODES,
+        default="mean",
+        help="TTA H-flip fusion mode ('mean' legacy equal avg, 'conf_clamped' Gen 9 Eval-v3 confidence-clamped)",
+    )
+    ap.add_argument(
+        "--ms640-weight",
+        type=float,
+        default=0.5,
+        help="Blend weight on 640x640 view for ms640/hflip_ms640 TTA (0.5 legacy equal avg, 0.65 Eval-v3)",
+    )
     ap.add_argument("--hmm", choices=("none", "v3b"), default="none", help="Optional causal online HMM-v3b secondary keys")
     ap.add_argument("--sav-fps", type=int, choices=(6, 24), default=6)
     ap.add_argument("--protocol", choices=("official", "internal", "both"), default="official")
@@ -3059,6 +3251,19 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--max-videos", type=int, default=0, help="Optional cap per shard for quick smoke tests (0 = all)")
     ap.add_argument("--save-png", action="store_true", help="Save native-resolution predicted PNG masks")
     ap.add_argument("--dtype", choices=("bfloat16", "float32"), default="bfloat16")
+    ap.add_argument(
+        "--rgb-norm",
+        choices=("auto", "imagenet", "minus1_1", "none"),
+        default="auto",
+        help="Input RGB standardization ('auto' reads checkpoint metadata, defaulting to 'imagenet')",
+    )
+    ap.add_argument(
+        "--no-imagenet-norm",
+        dest="imagenet_norm",
+        action="store_false",
+        default=True,
+        help="Disable RGB standardization (legacy [0,1] A/B comparison; overrides --rgb-norm auto)",
+    )
     ap.add_argument("--device", type=str, default="auto", help="'auto', 'cuda:0', or 'cpu'")
     ap.add_argument("--hyena-backend", choices=("auto", "triton", "pytorch"), default="auto")
     ap.add_argument(
@@ -3134,15 +3339,28 @@ def main(argv: Sequence[str] | None = None) -> None:
         device=dev,
         hyena_backend=args.hyena_backend,
     )
+    eff_rgb_norm: Literal["imagenet", "minus1_1", "none"]
+    if not bool(args.imagenet_norm):
+        eff_rgb_norm = "none"
+    elif args.rgb_norm == "auto":
+        c_rn = str(ckpt_meta.get("ckpt_rgb_norm", "imagenet")).strip().lower()
+        eff_rgb_norm = "minus1_1" if c_rn == "minus1_1" else "imagenet"
+    else:
+        eff_rgb_norm = args.rgb_norm  # type: ignore[assignment]
     sw_cfg = SlidingWindowConfig(
         window_size=int(args.window),
         mem_recent=int(args.mem_recent),
         mem_min_gap=int(args.mem_min_gap),
         mem_policy=args.mem_policy,
+        mem_num_key=int(args.mem_num_key),
         quality_source=args.quality_source,
         img_size=int(args.img_size),
         tta=args.tta,
+        tta_fusion=args.tta_fusion,
+        ms640_weight=float(args.ms640_weight),
         dtype=args.dtype,
+        imagenet_norm=(eff_rgb_norm != "none"),
+        rgb_norm=eff_rgb_norm,
     )
 
     def _make_cfg_meta(proto_label: str) -> dict[str, Any]:
@@ -3158,12 +3376,22 @@ def main(argv: Sequence[str] | None = None) -> None:
             "quality_source": sw_cfg.quality_source,
             "img_size": sw_cfg.img_size,
             "tta": sw_cfg.tta,
+            "dtype": sw_cfg.dtype,
+            "imagenet_norm": bool(sw_cfg.imagenet_norm),
+            "rgb_norm": str(sw_cfg.rgb_norm),
+            "max_videos": int(args.max_videos),
             "hmm": args.hmm,
             "sav_fps": int(args.sav_fps),
             "protocol": proto_label,
             "bound_th": float(args.bound_th),
             "val_manifest_sha256": firewall.val_manifest_sha256,
         }
+        if sw_cfg.mem_policy == "two_timescale" or sw_cfg.mem_num_key != 0:
+            cm["mem_num_key"] = int(sw_cfg.mem_num_key)
+        if sw_cfg.tta_fusion != "mean":
+            cm["tta_fusion"] = str(sw_cfg.tta_fusion)
+        if abs(float(sw_cfg.ms640_weight) - 0.5) > 1e-12:
+            cm["ms640_weight"] = float(sw_cfg.ms640_weight)
         cm["config_hash"] = compute_config_hash(cm)
         return cm
 
@@ -3300,7 +3528,11 @@ def main(argv: Sequence[str] | None = None) -> None:
             with (int_out / "per_frame.jsonl").open("w") as jf_int:
                 for task in int_tasks:
                     vkey = (task.dataset, task.video_id)
-                    if vkey in recs_by_video and oids_by_video[vkey] == task.object_ids:
+                    if (
+                        task.dataset != "davis2017"
+                        and vkey in recs_by_video
+                        and oids_by_video[vkey] == task.object_ids
+                    ):
                         int_recs.extend(recs_by_video[vkey])
                         int_fwds += fwds_by_video[vkey]
                         for row in rows_by_video[vkey]:
