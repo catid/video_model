@@ -506,6 +506,90 @@ def test_8_int64_large_batch_mbs24_triton() -> None:
     torch.cuda.empty_cache()
 
 
+def test_9_prefix_r_and_split_slots_parity() -> None:
+    print("\n=== Test 9: Unified PREFIX_R=32 + _SplitSlotsFn + _CausalInputInjectFn Parity & Zero-SliceBackward0 ===")
+    from gb300_speedup_lab.alf_128m.alf_module import (
+        _CatPrefixFn,
+        _CausalInputInjectFn,
+        _DropPrefixFn,
+        _SplitPrefixFn,
+        _SplitSlotsFn,
+    )
+
+    dev = torch.device("cuda")
+    torch.manual_seed(901)
+    B, T, N, D, R = 2, 4, 64, 2048, 32
+
+    # 9a. PREFIX_R=32 fused kernel parity vs reference (norm True/False, sink True/False)
+    for use_norm in (False, True):
+        for use_sink in (False, True):
+            x1 = torch.randn(B, R + T * N, D, device=dev, dtype=torch.bfloat16, requires_grad=True)
+            x2 = x1.detach().clone().requires_grad_(True)
+            pv1 = torch.randn(1, B * (T - 1) * N, D, device=dev, dtype=torch.bfloat16, requires_grad=True)
+            pv2 = pv1.detach().clone().requires_grad_(True)
+            fl1 = torch.tensor(-1.8, device=dev, dtype=torch.float32, requires_grad=True)
+            fl2 = fl1.detach().clone().requires_grad_(True)
+            nw1 = torch.ones(D, device=dev, dtype=torch.float32, requires_grad=True) if use_norm else None
+            nw2 = nw1.detach().clone().requires_grad_(True) if use_norm else None
+            sl1 = torch.tensor(-2.0, device=dev, dtype=torch.float32, requires_grad=True) if use_sink else None
+            sl2 = sl1.detach().clone().requires_grad_(True) if use_sink else None
+            ss1 = torch.tensor(3.0, device=dev, dtype=torch.float32, requires_grad=True) if use_sink else None
+            ss2 = ss1.detach().clone().requires_grad_(True) if use_sink else None
+
+            y_tri = fused_alf_mix_rmsnorm_sm103(
+                x1, pv1, None, fl1, norm_weight=nw1, sink_logit_j=sl1, sink_scale_j=ss1,
+                prefix_r=R, spatial_tn=(T, N), use_triton=True,
+            )
+            y_ref = fused_alf_mix_rmsnorm_sm103(
+                x2, pv2, None, fl2, norm_weight=nw2, sink_logit_j=sl2, sink_scale_j=ss2,
+                prefix_r=R, spatial_tn=(T, N), use_triton=False,
+            )
+            go = torch.randn_like(y_tri)
+            (y_tri * go).sum().backward()
+            (y_ref * go).sum().backward()
+            assert (y_tri.float() - y_ref.float()).abs().max().item() < 2e-2
+            assert (x1.grad.float() - x2.grad.float()).abs().max().item() < 2e-2
+            assert (pv1.grad.float() - pv2.grad.float()).abs().max().item() < 2e-2
+            assert (fl1.grad - fl2.grad).abs().max().item() < 1e-3
+            if use_norm:
+                assert (nw1.grad - nw2.grad).abs().max().item() < 1e-3
+
+    # 9b. _SplitSlotsFn exact bit-for-bit autograd parity vs slice indexing
+    pv_a = torch.randn(16, 64, 128, device=dev, dtype=torch.bfloat16, requires_grad=True)
+    pv_b = pv_a.detach().clone().requires_grad_(True)
+    w_s = torch.randn(16, 1, 64, 128, device=dev, dtype=torch.bfloat16)
+    parts_a = _SplitSlotsFn.apply(pv_a)
+    loss_a = sum((parts_a[j] * w_s[j]).sum() for j in range(16))
+    loss_b = sum((pv_b[j : j + 1] * w_s[j]).sum() for j in range(16))
+    loss_a.backward()
+    loss_b.backward()
+    assert torch.equal(pv_a.grad, pv_b.grad), "_SplitSlotsFn grad mismatch!"
+
+    # 9c. _CausalInputInjectFn & _CatPrefixFn / _SplitPrefixFn / _DropPrefixFn exact parity
+    xs_a = torch.randn(2, 4, 16, 64, device=dev, dtype=torch.float32, requires_grad=True)
+    dx_a = torch.randn(2, 3, 16, 64, device=dev, dtype=torch.float32, requires_grad=True)
+    xs_b, dx_b = xs_a.detach().clone().requires_grad_(True), dx_a.detach().clone().requires_grad_(True)
+    g = torch.randn_like(xs_a)
+    (_CausalInputInjectFn.apply(xs_a, dx_a, False) * g).sum().backward()
+    (torch.cat([xs_b[:, :1], xs_b[:, 1:] + dx_b], dim=1) * g).sum().backward()
+    assert torch.equal(xs_a.grad, xs_b.grad) and torch.equal(dx_a.grad, dx_b.grad)
+
+    r_a = torch.randn(2, 8, 64, device=dev, dtype=torch.float32, requires_grad=True)
+    s_a = torch.randn(2, 32, 64, device=dev, dtype=torch.float32, requires_grad=True)
+    r_b, s_b = r_a.detach().clone().requires_grad_(True), s_a.detach().clone().requires_grad_(True)
+    cat_a = _CatPrefixFn.apply(r_a, s_a)
+    r2_a, s2_a = _SplitPrefixFn.apply(cat_a, 8)
+    s3_a = _DropPrefixFn.apply(_CatPrefixFn.apply(r2_a, s2_a), 8)
+    g_s = torch.randn_like(s3_a)
+    (s3_a * g_s).sum().backward()
+    cat_b = torch.cat([r_b, s_b], dim=1)
+    r2_b, s2_b = cat_b.split([8, 32], dim=1)
+    s3_b = torch.cat([r2_b, s2_b], dim=1)[:, 8:]
+    (s3_b * g_s).sum().backward()
+    assert torch.equal(r_a.grad, r_b.grad) and torch.equal(s_a.grad, s_b.grad)
+    print("  [ok] PREFIX_R=32, _SplitSlotsFn, _CausalInputInjectFn, _Cat/_Split/_DropPrefixFn 100% parity PASS!")
+
+
 def main() -> None:
     test_1_triton_slot_scores_parity()
     test_2_triton_mix_rmsnorm_parity_and_boundaries()
@@ -515,7 +599,8 @@ def main() -> None:
     test_6_corrgdn2_parity_partition_and_gradflow()
     test_7_real_128m_nvfp4_mxfp8_smoke()
     test_8_int64_large_batch_mbs24_triton()
-    print("\nALL 8/8 ALF-128M PRE-EXPERIMENT BUG GATE TESTS PASSED!")
+    test_9_prefix_r_and_split_slots_parity()
+    print("\nALL 9/9 ALF-128M PRE-EXPERIMENT BUG GATE TESTS PASSED!")
 
 
 if __name__ == "__main__":

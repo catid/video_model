@@ -272,6 +272,9 @@ def run_train(args: argparse.Namespace) -> dict[str, Any]:
             use_triton=(not bool(args.alf_no_triton)),
             alf_lr_scale=float(args.alf_lr_scale),
             active=(float(args.alf_start_frac) <= 0.0),
+            use_cmm_sink=bool(args.alf_use_cmm_sink),
+            sink_init_logit=float(args.alf_sink_init_logit),
+            sink_init_scale=float(args.alf_sink_init_scale),
         )
         if args.alf_mode != "none"
         else None
@@ -631,6 +634,27 @@ def run_train(args: argparse.Namespace) -> dict[str, Any]:
             "alf_diag": alf_diag,
             "loss_history": loss_history,
         }
+        if args.save_final_ckpt:
+            ckpt_p = Path(args.save_final_ckpt)
+            ckpt_p.parent.mkdir(parents=True, exist_ok=True)
+            torch.save(
+                {
+                    "model": _clean_state_dict(model.state_dict()),
+                    "step": int(step),
+                    "elapsed_s": float(train_wall_s),
+                    "alf_cfg": alf_cfg.to_dict() if alf_cfg is not None else None,
+                    "model_kwargs": {
+                        "d_model": int(args.d_model),
+                        "d_ff": int(args.d_ff),
+                        "kernel_groups": int(args.kernel_groups),
+                        "img_size": int(args.img_size),
+                        "causal_temporal": bool(args.causal_temporal),
+                    },
+                    "best_pri_tag": "live",
+                },
+                ckpt_p,
+            )
+            print(f"[saved-ckpt] {ckpt_p} (skip-eval live)", flush=True)
         if args.out_json:
             Path(args.out_json).parent.mkdir(parents=True, exist_ok=True)
             Path(args.out_json).write_text(json.dumps(result, indent=2, default=str))
@@ -737,6 +761,34 @@ def run_train(args: argparse.Namespace) -> dict[str, Any]:
         "alf_multipass_eval": multipass_res,
         "visual_overlays": visual_files,
     }
+    if args.save_final_ckpt:
+        ckpt_p = Path(args.save_final_ckpt)
+        ckpt_p.parent.mkdir(parents=True, exist_ok=True)
+        # Save both live and best EMA weights cleanly so Request #4 streaming can load EMA directly!
+        save_payload: dict[str, Any] = {
+            "model": _clean_state_dict(model.state_dict()),
+            "step": int(step),
+            "elapsed_s": float(train_wall_s),
+            "alf_cfg": alf_cfg.to_dict() if alf_cfg is not None else None,
+            "model_kwargs": {
+                "d_model": int(args.d_model),
+                "d_ff": int(args.d_ff),
+                "kernel_groups": int(args.kernel_groups),
+                "img_size": int(args.img_size),
+                "causal_temporal": bool(args.causal_temporal),
+            },
+            "best_pri_tag": best_pri_tag,
+        }
+        if averagers is not None and best_pri_tag != "live" and best_pri_tag in set(averagers.active_tags()):
+            try:
+                with averagers.swap_in_tag(best_pri_tag) as ok:
+                    if ok:
+                        save_payload["ema_best"] = _clean_state_dict(model.state_dict())
+            except Exception as exc:
+                print(f"[warn] Could not extract ema_best ({best_pri_tag}): {exc}", flush=True)
+        torch.save(save_payload, ckpt_p)
+        print(f"[saved-ckpt] {ckpt_p} (best_pri_tag={best_pri_tag})", flush=True)
+
     if args.out_json:
         out_p = Path(args.out_json)
         out_p.parent.mkdir(parents=True, exist_ok=True)
@@ -773,12 +825,16 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--alf-lr-scale", type=float, default=1.0)
     ap.add_argument("--alf-start-frac", type=float, default=0.0)
     ap.add_argument("--alf-no-triton", action="store_true")
-    # Shared-base branching
+    ap.add_argument("--alf-use-cmm-sink", action="store_true")
+    ap.add_argument("--alf-sink-init-logit", type=float, default=-2.5)
+    ap.add_argument("--alf-sink-init-scale", type=float, default=2.0)
+    # Shared-base branching & final checkpoint saving
     ap.add_argument("--init-from-ckpt", type=str, default="")
     ap.add_argument("--reset-alf-on-branch", action="store_true")
     ap.add_argument("--save-branch-ckpt", type=str, default="")
     ap.add_argument("--save-branch-frac", type=float, default=0.75)
     ap.add_argument("--stop-after-branch-ckpt", action="store_true")
+    ap.add_argument("--save-final-ckpt", type=str, default="")
     # Training budget / schedule / batching
     ap.add_argument("--budget-s", type=float, default=300.0)
     ap.add_argument("--max-steps", type=int, default=None)
