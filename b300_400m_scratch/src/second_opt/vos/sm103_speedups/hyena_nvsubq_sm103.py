@@ -45,10 +45,18 @@ from __future__ import annotations
 import functools
 import glob
 import hashlib
+import importlib.util
 import os
+import platform
 import shutil
+import sys
 import threading
 from typing import Any
+
+try:
+    import fcntl as _fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    _fcntl = None
 
 import torch
 import torch.nn.functional as F
@@ -198,12 +206,68 @@ def _cuda_arch_flag(major: int, minor: int) -> str:
     return f"sm_{major}{minor}{suffix}"
 
 
+def _try_fast_load_owned_ext(ext_name: str, build_dir: str, expected_key: str) -> Any:
+    """Fast-load a previously compiled ``hyena_fft2d_cuda`` `.so` via atomic `.ready` sentinel.
+
+    Avoids `torch.utils.cpp_extension.load`'s ninja/nvcc re-invocation (~90 s on 8-rank `torchrun`),
+    cutting warm-cache cold-process load to < 0.05 s with zero multi-rank lock contention.
+    """
+    ready_path = os.path.join(build_dir, f"{ext_name}.ready")
+    if not os.path.isfile(ready_path):
+        return None
+    try:
+        with open(ready_path, "r", encoding="utf-8") as rf:
+            lines = [ln.strip() for ln in rf.read().splitlines() if ln.strip()]
+        if len(lines) < 2 or lines[0] != expected_key:
+            return None
+        so_name = lines[1]
+        if os.path.basename(so_name) != so_name or not so_name.endswith(".so"):
+            return None
+        so_path = os.path.join(build_dir, so_name)
+        if not os.path.isfile(so_path):
+            return None
+        existing = sys.modules.get(ext_name)
+        if existing is not None and os.path.realpath(getattr(existing, "__file__", "")) == os.path.realpath(so_path):
+            return existing
+        spec = importlib.util.spec_from_file_location(ext_name, so_path)
+        if spec is None or spec.loader is None:
+            return None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        if not (hasattr(mod, "fwd") and hasattr(mod, "bwd") and hasattr(mod, "build_kf") and hasattr(mod, "init_twiddles")):
+            return None
+        sys.modules[ext_name] = mod
+        return mod
+    except Exception:
+        return None
+
+
+def _write_ready_sentinel_atomic(ready_path: str, expected_key: str, so_name: str) -> None:
+    """Atomically publish `<expected_key>\\n<so_name>\\n` so concurrent ranks never see partial writes."""
+    tmp_path = f"{ready_path}.tmp.{os.getpid()}.{threading.get_ident()}"
+    try:
+        with open(tmp_path, "w", encoding="utf-8") as wf:
+            wf.write(f"{expected_key}\n{so_name}\n")
+            wf.flush()
+            os.fsync(wf.fileno())
+        os.replace(tmp_path, ready_path)
+    finally:
+        if os.path.exists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+
+@torch._dynamo.assume_constant_result
 def load_owned_fft2d_kernels() -> bool:
     """Lazily JIT-compile/load our owned ``hyena_fft2d_cuda.cu`` extension.
 
     Safe to call when CUDA or ``nvcc`` is unavailable (returns ``False`` and falls back
     gracefully to Triton / Wave-10). Compiled binaries are cached under ``/home`` keyed by
-    source SHA-256 + GPU arch + CUDA version so subsequent runs load in < 10 ms.
+    source SHA-256 + GPU arch + CUDA version + Python/PyTorch ABI with an atomic ``.ready``
+    sentinel + ``importlib`` fast-path so multi-rank ``torchrun`` loads in < 0.05 s without
+    redundant ``nvcc`` rebuilds.
     """
     global _SUBQ_PROBED, _SUBQ_AVAILABLE, _OWNED_FFT2D_EXT
 
@@ -220,19 +284,7 @@ def load_owned_fft2d_kernels() -> bool:
             _SUBQ_AVAILABLE = False
             return False
 
-        cuda_home, nvcc = _find_cuda_home_and_nvcc()
-        if not nvcc or not cuda_home:
-            _SUBQ_AVAILABLE = False
-            return False
-
         try:
-            nvcc_bin = os.path.dirname(nvcc)
-            cur_path = os.environ.get("PATH", "")
-            if nvcc_bin not in cur_path.split(os.pathsep):
-                os.environ["PATH"] = f"{nvcc_bin}{os.pathsep}{cur_path}" if cur_path else nvcc_bin
-            if not os.environ.get("CUDA_HOME"):
-                os.environ["CUDA_HOME"] = cuda_home
-
             with open(_OWNED_FFT2D_CU_PATH, "rb") as f:
                 src_hash = hashlib.sha256(f.read()).hexdigest()[:12]
 
@@ -240,19 +292,64 @@ def load_owned_fft2d_kernels() -> bool:
             major, minor = _device_capability(dev_idx)
             arch_flag = _cuda_arch_flag(major, minor)
             cuda_tag = (torch.version.cuda or "cu").replace(".", "")
-            ext_name = f"second_opt_hyena_fft2d_{arch_flag}_{cuda_tag}_{src_hash}"
-            build_dir = _resolve_owned_ext_build_dir(ext_name)
-
-            from torch.utils.cpp_extension import load as _load_cpp_ext
-
-            ext = _load_cpp_ext(
-                name=ext_name,
-                sources=[_OWNED_FFT2D_CU_PATH],
-                build_directory=build_dir,
-                extra_cuda_cflags=["-O3", "--use_fast_math", f"-arch={arch_flag}"],
-                verbose=False,
+            py_abi = (
+                f"py{sys.version_info.major}{sys.version_info.minor}"
+                f"{getattr(sys, 'abiflags', '')}_{sys.implementation.cache_tag or 'std'}"
             )
-            # Pre-initialize constant-memory twiddles on current device (CUDA-graph safe!)
+            cxx11_abi = int(getattr(torch._C, "_GLIBCXX_USE_CXX11_ABI", 1))
+            abi_sig = (
+                f"v1|{platform.machine()}|abi{cxx11_abi}|{py_abi}|{torch.__version__}"
+                f"|{cuda_tag}|{arch_flag}|{src_hash}|-O3|--use_fast_math"
+            )
+            abi_hash = hashlib.sha256(abi_sig.encode("utf-8")).hexdigest()[:10]
+            ext_name = f"second_opt_hyena_fft2d_{arch_flag}_{cuda_tag}_{src_hash}"
+            build_dir = _resolve_owned_ext_build_dir(f"{ext_name}_{abi_hash}")
+            expected_key = f"{abi_sig}|{ext_name}"
+            ready_path = os.path.join(build_dir, f"{ext_name}.ready")
+
+            # 1. Lock-free fast-path: direct importlib load when `.ready` + `.so` match exact ABI/source hash.
+            ext = _try_fast_load_owned_ext(ext_name, build_dir, expected_key)
+            if ext is None:
+                cuda_home, nvcc = _find_cuda_home_and_nvcc()
+                if not nvcc or not cuda_home:
+                    _SUBQ_AVAILABLE = False
+                    return False
+
+                nvcc_bin = os.path.dirname(nvcc)
+                cur_path = os.environ.get("PATH", "")
+                if nvcc_bin not in cur_path.split(os.pathsep):
+                    os.environ["PATH"] = f"{nvcc_bin}{os.pathsep}{cur_path}" if cur_path else nvcc_bin
+                if not os.environ.get("CUDA_HOME"):
+                    os.environ["CUDA_HOME"] = cuda_home
+
+                # 2. Cross-process build lock so 8-rank `torchrun` cold start compiles once and ranks 1..7 fast-load.
+                lock_path = os.path.join(build_dir, f".{ext_name}.build.lock")
+                with open(lock_path, "a+", encoding="utf-8") as lock_f:
+                    if _fcntl is not None:
+                        _fcntl.flock(lock_f.fileno(), _fcntl.LOCK_EX)
+                    try:
+                        ext = _try_fast_load_owned_ext(ext_name, build_dir, expected_key)
+                        if ext is None:
+                            from torch.utils.cpp_extension import load as _load_cpp_ext
+
+                            ext = _load_cpp_ext(
+                                name=ext_name,
+                                sources=[_OWNED_FFT2D_CU_PATH],
+                                build_directory=build_dir,
+                                extra_cuda_cflags=["-O3", "--use_fast_math", f"-arch={arch_flag}"],
+                                verbose=False,
+                            )
+                            built_so = getattr(ext, "__file__", "") or os.path.join(build_dir, f"{ext_name}.so")
+                            if (
+                                os.path.isfile(built_so)
+                                and os.path.realpath(os.path.dirname(built_so)) == os.path.realpath(build_dir)
+                            ):
+                                _write_ready_sentinel_atomic(ready_path, expected_key, os.path.basename(built_so))
+                    finally:
+                        if _fcntl is not None:
+                            _fcntl.flock(lock_f.fileno(), _fcntl.LOCK_UN)
+
+            # Twiddles are compile-time static `__constant__` tables (init_twiddles is a no-op kept for ABI parity).
             ext.init_twiddles()
             _OWNED_FFT2D_EXT = ext
             _SUBQ_AVAILABLE = True

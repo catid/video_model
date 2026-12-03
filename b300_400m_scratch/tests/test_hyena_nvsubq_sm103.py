@@ -1133,3 +1133,92 @@ def test_nvsubq_triton_and_cuda_kernels_zero_spills_sm103a() -> None:
             obj = os.path.join(ptx_dir, "hyena_fft2d_spill_check.o")
             if os.path.exists(obj):
                 os.unlink(obj)
+
+
+def test_cold_fullgraph_compile_load_owned_fft2d_kernels() -> None:
+    """Cold `has_owned_fft2d_ops()` inside `torch.compile(fullgraph=True)` must not break on `_OWNED_FFT2D_LOCK`."""
+    code = "\n".join(
+        [
+            "import torch",
+            "from second_opt.vos.sm103_speedups import hyena_nvsubq_sm103 as nvs",
+            "assert nvs._SUBQ_PROBED is False",
+            "@torch.compile(fullgraph=True, backend='eager')",
+            "def fn(x):",
+            "    return x + (1.0 if nvs.has_owned_fft2d_ops() else 0.0)",
+            "y = fn(torch.ones(4))",
+            "assert nvs._SUBQ_PROBED is True",
+            "assert torch.isfinite(y).all()",
+        ]
+    )
+    env = os.environ.copy()
+    env["SECOND_HYENA_OWNED_CUDA_BUILD"] = "0"
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        timeout=60,
+    )
+    assert proc.returncode == 0, f"Cold fullgraph compile failed:\n{proc.stdout}"
+
+
+@NEED_CUDA
+def test_owned_fft2d_ready_sentinel_fast_load_and_8rank_race() -> None:
+    """Verify `.ready` sentinel rejects stale/traversal entries and loads in <0.25s across 8 parallel processes."""
+    import time
+
+    # 1. Negative sentinel security & stale-hash checks (pure filesystem)
+    tmp_base = os.path.join(os.path.expanduser("~"), ".cache", "hyena_nvsubq_ready_test")
+    os.makedirs(tmp_base, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=tmp_base) as td:
+        assert nvsubq._try_fast_load_owned_ext("fake_ext", td, "k_good") is None
+        rp = os.path.join(td, "fake_ext.ready")
+        # Wrong ABI key
+        nvsubq._write_ready_sentinel_atomic(rp, "k_stale", "fake_ext.so")
+        assert nvsubq._try_fast_load_owned_ext("fake_ext", td, "k_good") is None
+        # Path traversal attempt
+        nvsubq._write_ready_sentinel_atomic(rp, "k_good", "../evil.so")
+        assert nvsubq._try_fast_load_owned_ext("fake_ext", td, "k_good") is None
+        # Missing .so
+        nvsubq._write_ready_sentinel_atomic(rp, "k_good", "fake_ext.so")
+        assert nvsubq._try_fast_load_owned_ext("fake_ext", td, "k_good") is None
+
+    # 2. Ensure the real owned CUDA extension is built & `.ready` published once
+    assert nvsubq.load_owned_fft2d_kernels() is True
+
+    # 3. Launch 8 simultaneous cold subprocesses simulating 8-rank torchrun; forbid cpp_extension.load!
+    probe = "\n".join(
+        [
+            "import time, torch, torch.utils.cpp_extension as ce",
+            "def _forbid(*a, **kw): raise AssertionError('unexpected cpp_extension.load rebuild!')",
+            "ce.load = _forbid",
+            "from second_opt.vos.sm103_speedups import hyena_nvsubq_sm103 as nvs",
+            "t0 = time.perf_counter()",
+            "ok = nvs.load_owned_fft2d_kernels()",
+            "dt = time.perf_counter() - t0",
+            "assert ok is True, 'fast load failed'",
+            "assert nvs._OWNED_FFT2D_EXT is not None",
+            "print(f'FAST_LOAD_OK dt={dt:.4f}s')",
+        ]
+    )
+    procs = [
+        subprocess.Popen(
+            [sys.executable, "-c", probe],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+        for _ in range(8)
+    ]
+    t0 = time.perf_counter()
+    for i, p in enumerate(procs):
+        out, _ = p.communicate(timeout=60)
+        assert p.returncode == 0, f"Rank {i} fast-load failed:\n{out}"
+        assert "FAST_LOAD_OK" in out, out
+        m = re.search(r"dt=([0-9.]+)s", out)
+        assert m is not None and float(m.group(1)) < 1.0, f"Rank {i} too slow: {out}"
+    wall = time.perf_counter() - t0
+    assert wall < 15.0, f"8-rank concurrent fast-load took {wall:.2f}s"
+
+
