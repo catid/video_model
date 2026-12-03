@@ -446,7 +446,7 @@ def _install_g4_gmm_k() -> bool:
     except Exception:  # pragma: no cover
         return False
     with _LOCK:
-        if _GLOBAL_STATE["g4_refs"] == 0:
+        if _GLOBAL_STATE["g4_refs"] == 0 and _GLOBAL_STATE["g4_orig"] is None:  # orig kept => still in the chain
             _GLOBAL_STATE["g4_orig"] = g4._gmm_k
             g4._gmm_k = _g5_gmm_k
         _GLOBAL_STATE["g4_refs"] += 1
@@ -463,7 +463,8 @@ def _uninstall_g4_gmm_k() -> None:
         if _GLOBAL_STATE["g4_refs"] == 0:
             if g4._gmm_k is _g5_gmm_k and _GLOBAL_STATE["g4_orig"] is not None:
                 g4._gmm_k = _GLOBAL_STATE["g4_orig"]
-            _GLOBAL_STATE["g4_orig"] = None
+                _GLOBAL_STATE["g4_orig"] = None
+            # else: buried under a later wrapper -> keep `g4_orig` (a valid pass-through, no recursion) (#2224)
 
 
 _G1_SAVED_OPS = ("_g1_pre_fft_btchw_saved_fwd_op", "_g1_pre_fft_bhl_saved_fwd_op")
@@ -580,7 +581,7 @@ def _install_norm2_swap() -> bool:
     except Exception:  # pragma: no cover
         return False
     with _LOCK:
-        if _N2_STATE["refs"] == 0:
+        if _N2_STATE["refs"] == 0 and _N2_STATE["orig"] is None:  # orig kept => still in the chain (buried)
             _N2_STATE["orig"] = gh._gluon_run_unfused_norm2_mlp
             gh._gluon_run_unfused_norm2_mlp = _g5_run_unfused_norm2_mlp
         _N2_STATE["refs"] += 1
@@ -597,7 +598,8 @@ def _uninstall_norm2_swap() -> None:
         if _N2_STATE["refs"] == 0:
             if gh._gluon_run_unfused_norm2_mlp is _g5_run_unfused_norm2_mlp and _N2_STATE["orig"] is not None:
                 gh._gluon_run_unfused_norm2_mlp = _N2_STATE["orig"]
-            _N2_STATE["orig"] = None
+                _N2_STATE["orig"] = None
+            # else: buried under a later layer (e.g. G8 B-2) -> keep `orig` so we stay a valid pass-through (#2222)
 
 
 # =============================================================================

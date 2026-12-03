@@ -95,6 +95,11 @@ class ALFSlimConfig:
         )
 
 
+# Optional G8 B-2 hook for the plain (`alf is None`) flat walk: `fn(block, x, delta) -> (x + delta, norm2(x + delta))`
+# or None to decline. Installed / removed (refcounted, per-block gated) by `g8_trunk_bw_fusions`; None = legacy path.
+_PLAIN_ADD_NORM2: Any = None
+
+
 # =============================================================================
 # 1. Segmented trunk runner (prefix fast path / tail fast path / tail ALF path)
 # =============================================================================
@@ -329,10 +334,16 @@ def _alf_segment(
                     st.v0 = kv_m[1]
             else:
                 mix_cat = res_m
-            x_flat = x_flat + mix_cat
-            if slots is not None:
-                slots.append(mix_cat[:, R:].reshape(B, T, N_sp, C))
-            h_norm = _mix(j_mlp, x_flat, orig_blk.norm2.weight, n2_eps, orig_blk, prefix_r=R, spatial_tn=(T, N_sp))
+            fused = _PLAIN_ADD_NORM2(orig_blk, x_flat, mix_cat) if (alf is None and _PLAIN_ADD_NORM2 is not None) else None
+            if fused is not None:  # G8 B-2 hook: `(x + d, norm2(x + d))` in one fused Add+RMSNorm
+                x_flat, h_norm = fused
+                if slots is not None:
+                    slots.append(mix_cat[:, R:].reshape(B, T, N_sp, C))
+            else:
+                x_flat = x_flat + mix_cat
+                if slots is not None:
+                    slots.append(mix_cat[:, R:].reshape(B, T, N_sp, C))
+                h_norm = _mix(j_mlp, x_flat, orig_blk.norm2.weight, n2_eps, orig_blk, prefix_r=R, spatial_tn=(T, N_sp))
             mlp_cat = orig_blk.forward_mlp_delta_normed(h_norm)
             x_flat = x_flat + mlp_cat
             if slots is not None:
@@ -372,13 +383,19 @@ def _alf_segment(
                 else:
                     mix_5d = res_m
                 f_mix = mix_5d.reshape(B, T, N_sp, C)
-            x_sp = x_sp + f_mix
-            if slots is not None:
-                slots.append(f_mix)
-            if query_slot_only:
-                h_n = _mixq(j_mlp, x_sp, orig_blk.norm2.weight, n2_eps, orig_blk)
+            fused = _PLAIN_ADD_NORM2(orig_blk, x_sp, f_mix) if (alf is None and _PLAIN_ADD_NORM2 is not None) else None
+            if fused is not None:  # G8 B-2 hook (plain walk only: alf is None => never query_slot_only)
+                x_sp, h_n = fused
+                if slots is not None:
+                    slots.append(f_mix)
             else:
-                h_n = _mix(j_mlp, x_sp, orig_blk.norm2.weight, n2_eps, orig_blk)
+                x_sp = x_sp + f_mix
+                if slots is not None:
+                    slots.append(f_mix)
+                if query_slot_only:
+                    h_n = _mixq(j_mlp, x_sp, orig_blk.norm2.weight, n2_eps, orig_blk)
+                else:
+                    h_n = _mix(j_mlp, x_sp, orig_blk.norm2.weight, n2_eps, orig_blk)
             if use_regs:
                 assert regs is not None
                 h_in = _am._CatPrefixFn.apply(orig_blk.norm2(regs), h_n.reshape(B, L_tok, C))
