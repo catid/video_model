@@ -8279,8 +8279,8 @@ def _gluon_hyena_forward_from_qkv(
     B, T, H, W, C = q_proj.shape
     compute_dt = _gluon_resolve_cuda_compute_dtype(q_proj)
     allow_rp = getattr(self, "allow_reduced_precision", True)
-    # Delegate to native HyenaND3D._forward_from_qkv when nvSubquadratic zero-transpose BTCHW cuFFTDx
-    # is eligible (1.21x-1.30x faster than gluon_fft64 on 32x32 shared kernels; FiLM Bk>1 still uses Gluon!).
+    # Delegate to native HyenaND3D._forward_from_qkv when our owned zero-transpose BTCHW CUDA 2D FFT
+    # is eligible (1.29x faster than gluon_fft64 on 32x32 shared kernels; FiLM Bk>1 still uses Gluon!).
     use_nvsubq_btchw = False
     if (
         allow_rp

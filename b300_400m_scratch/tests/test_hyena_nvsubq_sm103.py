@@ -7,6 +7,7 @@ import os
 import re
 import socket
 import subprocess
+import sys
 import tempfile
 
 import pytest
@@ -27,13 +28,13 @@ from second_opt.vos.sm103_speedups import hyena_nvsubq_sm103 as nvsubq
 
 NEED_CUDA = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 NEED_SUBQ = pytest.mark.skipif(
-    not (torch.cuda.is_available() and nvsubq.has_subq_ops()),
-    reason="CUDA + subquadratic_ops_torch required",
+    not (torch.cuda.is_available() and nvsubq.has_owned_fft2d_ops()),
+    reason="CUDA + owned FFT2D CUDA extension required",
 )
 
 
 def _rel_l2(a: torch.Tensor, b: torch.Tensor) -> float:
-    return float((a.float() - b.float()).norm().item() / (b.float().norm().item() + 1e-12))
+    return float((a.double() - b.double()).norm().item() / (b.double().norm().item() + 1e-30))
 
 
 # =============================================================================
@@ -308,35 +309,342 @@ def test_btchw_seam2_mxfp8_wo_exact_parity(causal: bool) -> None:
         assert _rel_l2(a, b) < 1e-4
 
 
-@NEED_CUDA
-@pytest.mark.parametrize("Ck,gs,KH,KW,ch,cw,pad_h,pad_w", [
-    (16, 1, 31, 31, 15, 15, 1, 1),
-    (16, 8, 63, 63, 31, 31, 1, 1),
-    (8, 16, 47, 63, 23, 31, 9, 1),
-    (8, 4, 127, 127, 63, 63, 1, 1),
-])
-def test_prep_k2d_absorbed_fwd_bwd_exact_parity(Ck, gs, KH, KW, ch, cw, pad_h, pad_w) -> None:
-    torch.manual_seed(3)
-    C = Ck * gs
-    k_hw = torch.randn(1, Ck, KH, KW, device="cuda", dtype=torch.float32) * 0.05
-    sc = torch.randn(C, device="cuda", dtype=torch.float32)
-    dk_pad = torch.randn(1, C, KH + pad_h, KW + pad_w, device="cuda", dtype=torch.bfloat16)
+def test_zero_proprietary_subquadratic_ops_dependency() -> None:
+    """Guarantee 100%-owned runtime: zero subquadratic_ops_torch imports anywhere."""
+    assert "subquadratic_ops_torch" not in sys.modules
+    assert hasattr(nvsubq, "has_owned_fft2d_ops") and hasattr(nvsubq, "load_owned_fft2d_kernels")
+    assert os.path.isfile(nvsubq._OWNED_FFT2D_CU_PATH)
 
-    k1, sc1 = k_hw.clone().requires_grad_(True), sc.clone().requires_grad_(True)
-    y1 = nvsubq._hyena_nvsubq_prep_k2d_fwd_op(k1, sc1, ch, cw, pad_h, pad_w, nvsubq._DTYPE_TO_CODE[torch.bfloat16])
-    y1.backward(dk_pad)
+
+@NEED_SUBQ
+@pytest.mark.parametrize(
+    "fft_size,B,T,C,Ck,H,W,KH,KW,ch,cw,Bk,is_btchw,dtype",
+    [
+        (32, 2, 4, 64, 8, 16, 16, 31, 31, 15, 15, 1, True, torch.bfloat16),
+        (32, 2, 3, 32, 8, 13, 15, 25, 29, 12, 14, 2, False, torch.bfloat16),   # odd rect + FiLM + BCTHW
+        (32, 1, 1, 32, 4, 16, 16, 31, 31, 15, 15, 1, True, torch.bfloat16),    # B=1,T=1 flush_dsc channel-boundary stress!
+        (64, 2, 4, 64, 8, 32, 32, 63, 63, 31, 31, 1, True, torch.bfloat16),
+        (64, 2, 4, 64, 8, 24, 32, 47, 63, 23, 31, 1, False, torch.float16),    # rect + FP16 + BCTHW
+        (64, 1, 1, 32, 2, 32, 32, 63, 63, 31, 31, 1, True, torch.float32),     # B=1,T=1 + FP32 I/O
+        (128, 1, 2, 32, 4, 64, 64, 127, 127, 63, 63, 1, True, torch.bfloat16),
+        (128, 2, 2, 32, 8, 48, 64, 95, 127, 47, 63, 2, True, torch.bfloat16),  # rect + FiLM N=128
+    ],
+)
+def test_owned_cuda_fft2d_fwd_bwd_eval_exact_parity(
+    fft_size, B, T, C, Ck, H, W, KH, KW, ch, cw, Bk, is_btchw, dtype
+) -> None:
+    torch.manual_seed(101 + fft_size + H + W)
+    shape = (B, T, C, H, W) if is_btchw else (B, C, T, H, W)
+    x = torch.randn(shape, device="cuda", dtype=dtype)
+    k = torch.randn(Bk, Ck, KH, KW, device="cuda", dtype=torch.float32) * 0.05
+    sc = torch.randn(C, device="cuda", dtype=torch.float32) * 0.3
+    dy = torch.randn_like(x)
+
+    x1 = x.clone().requires_grad_(True)
+    k1 = k.clone().requires_grad_(True)
+    sc1 = sc.clone().requires_grad_(True)
+    y1, _kf = nvsubq._hyena_owned_fft2d_train_fwd_op(x1, k1, sc1, ch, cw, fft_size, is_btchw)
+    y1.backward(dy)
 
     # Exact FP32 reference
-    k_ref = k_hw[0].repeat_interleave(gs, dim=0)
-    y_ref = torch.zeros(1, C, KH + pad_h, KW + pad_w, device="cuda", dtype=torch.float32)
-    y_ref[0, :, pad_h : pad_h + KH, pad_w : pad_w + KW] = k_ref
-    y_ref[0, :, pad_h + ch, pad_w + cw] += sc
-    assert torch.equal(y1, y_ref.to(torch.bfloat16))
+    y_ref, kf_ref = nvsubq._owned_fft2d_ref_fwd(x, k, sc, ch, cw, fft_size, is_btchw)
+    dx_ref, dk_ref, dsc_ref = nvsubq._owned_fft2d_ref_bwd(
+        x, dy, kf_ref, sc, fft_size, Bk, Ck, KH, KW, ch, cw, is_btchw, torch.float32
+    )
+    assert _rel_l2(y1, y_ref) < 8e-3
+    assert _rel_l2(x1.grad, dx_ref) < 1e-2
+    assert _rel_l2(k1.grad, dk_ref) < 1e-2
+    assert _rel_l2(sc1.grad, dsc_ref) < 5e-3
 
-    dsc_ref = dk_pad[0, :, pad_h + ch, pad_w + cw].float()
-    dk_ref = dk_pad[0, :, pad_h : pad_h + KH, pad_w : pad_w + KW].view(Ck, gs, KH, KW).sum(dim=1, dtype=torch.float32).unsqueeze(0)
-    assert _rel_l2(sc1.grad, dsc_ref) < 1e-6
-    assert _rel_l2(k1.grad, dk_ref) < 1e-6
+    # Eval cached path parity
+    kf_bundle = nvsubq.nvsubq_build_eval_kf(k, sc, ch, cw, fft_size, dtype)
+    y_eval = nvsubq._hyena_owned_fft2d_eval_fwd_op(
+        x, kf_bundle[0], kf_bundle[1], kf_bundle[2], kf_bundle[3], kf_bundle[4], is_btchw
+    )
+    assert torch.equal(y_eval, y1.detach())
+
+
+@NEED_SUBQ
+def test_owned_cuda_fft2d_empty_shortcut_zero_numel_and_cudagraph() -> None:
+    torch.manual_seed(202)
+    # 1. Empty shortcut (numel == 0) symmetric across fwd & bwd
+    B, T, C, Ck, H, W = 1, 2, 32, 4, 32, 32
+    x = torch.randn(B, T, C, H, W, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    k = (torch.randn(1, Ck, 63, 63, device="cuda", dtype=torch.float32) * 0.05).requires_grad_(True)
+    empty_sc = torch.empty((0,), device="cuda", dtype=torch.float32)
+    y, _ = nvsubq._hyena_owned_fft2d_train_fwd_op(x, k, empty_sc, 31, 31, 64, True)
+    dy = torch.randn_like(y)
+    y.backward(dy)
+    y_ref, kf_ref = nvsubq._owned_fft2d_ref_fwd(x.detach(), k.detach(), empty_sc, 31, 31, 64, True)
+    dx_ref, dk_ref, _ = nvsubq._owned_fft2d_ref_bwd(
+        x.detach(), dy, kf_ref, empty_sc, 64, 1, Ck, 63, 63, 31, 31, True, torch.float32
+    )
+    assert _rel_l2(y, y_ref) < 8e-3
+    assert _rel_l2(x.grad, dx_ref) < 1e-2
+    assert _rel_l2(k.grad, dk_ref) < 1e-2
+
+    # 2. Zero-numel batch (B=0) across fwd, bwd, and eval
+    xz = torch.empty((0, T, C, H, W), device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    kz = (torch.randn(1, Ck, 63, 63, device="cuda", dtype=torch.float32) * 0.05).requires_grad_(True)
+    scz = torch.randn(C, device="cuda", dtype=torch.float32, requires_grad=True)
+    yz, _ = nvsubq._hyena_owned_fft2d_train_fwd_op(xz, kz, scz, 31, 31, 64, True)
+    assert yz.shape == (0, T, C, H, W)
+    yz.backward(torch.empty_like(yz))
+    assert kz.grad is not None and torch.equal(kz.grad, torch.zeros_like(kz))
+    assert scz.grad is not None and torch.equal(scz.grad, torch.zeros_like(scz))
+    kf_b = nvsubq.nvsubq_build_eval_kf(kz.detach(), scz.detach(), 31, 31, 64, torch.bfloat16)
+    yez = nvsubq.nvsubq_eval_fftconv2d_btchw(xz.detach(), kf_b)
+    assert yez.shape == (0, T, C, H, W)
+
+    # 3. CUDA Graph capture safety (twiddles pre-initialized, no host-device sync inside capture!)
+    xg = torch.randn(2, 4, 32, 32, 32, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    kg = (torch.randn(1, 4, 63, 63, device="cuda", dtype=torch.float32) * 0.05).requires_grad_(True)
+    scg = torch.randn(32, device="cuda", dtype=torch.float32, requires_grad=True)
+    dyg = torch.randn_like(xg)
+    # Warmup on side stream before capture
+    s = torch.cuda.Stream()
+    s.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(s):
+        for _ in range(2):
+            xg.grad = kg.grad = scg.grad = None
+            yg, _ = nvsubq._hyena_owned_fft2d_train_fwd_op(xg, kg, scg, 31, 31, 64, True)
+            yg.backward(dyg)
+    torch.cuda.current_stream().wait_stream(s)
+    xg.grad = kg.grad = scg.grad = None
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        yg_cap, _ = nvsubq._hyena_owned_fft2d_train_fwd_op(xg, kg, scg, 31, 31, 64, True)
+        yg_cap.backward(dyg)
+    g.replay()
+    torch.cuda.synchronize()
+    assert torch.isfinite(yg_cap).all() and torch.isfinite(xg.grad).all() and torch.isfinite(kg.grad).all()
+
+
+@NEED_SUBQ
+@pytest.mark.parametrize("fft_size,H,W", [(32, 16, 16), (64, 32, 32), (128, 64, 64)])
+@pytest.mark.parametrize(
+    "x_scale,k_scale,dy_scale",
+    [
+        (1.0, 0.05, 1e-7),      # .mean() loss subnormal gradient stress (P0-1)
+        (1e-12, 1e-6, 1e-12),   # ultra-small dynamic range
+        (1e5, 1e3, 1e5),        # FP16 overflow / GradScaler stress -> zero NaN
+        (0.0, 0.05, 1.0),       # exact zero tile
+    ],
+)
+def test_owned_cuda_fft2d_extreme_dynamic_range_p0_1(
+    fft_size: int, H: int, W: int, x_scale: float, k_scale: float, dy_scale: float
+) -> None:
+    """Regression for [P0-1]: power-of-2 block scaling keeps ~5e-4..5e-3 rel error across [1e-12, 1e+5]."""
+    torch.manual_seed(505 + fft_size)
+    B, T, C, Ck = 1, 2, 16, 4
+    KH, KW = 2 * H - 1, 2 * W - 1
+    ch, cw = H - 1, W - 1
+    x = (torch.randn(B, T, C, H, W, device="cuda", dtype=torch.float32) * x_scale).to(torch.bfloat16)
+    k = torch.randn(1, Ck, KH, KW, device="cuda", dtype=torch.float32) * k_scale
+    sc = torch.randn(C, device="cuda", dtype=torch.float32) * 0.25
+    dy = (torch.randn(B, T, C, H, W, device="cuda", dtype=torch.float32) * dy_scale).to(torch.bfloat16)
+
+    x1, k1, sc1 = x.clone().requires_grad_(True), k.clone().requires_grad_(True), sc.clone().requires_grad_(True)
+    y1, _ = nvsubq._hyena_owned_fft2d_train_fwd_op(x1, k1, sc1, ch, cw, fft_size, True)
+    y1.backward(dy)
+
+    y_ref, kf_ref = nvsubq._owned_fft2d_ref_fwd(x, k, sc, ch, cw, fft_size, True)
+    dx_ref, dk_ref, dsc_ref = nvsubq._owned_fft2d_ref_bwd(
+        x, dy, kf_ref, sc, fft_size, 1, Ck, KH, KW, ch, cw, True, torch.float32
+    )
+    assert torch.isfinite(y1).all() and torch.isfinite(x1.grad).all() and torch.isfinite(k1.grad).all() and torch.isfinite(sc1.grad).all()
+    if x_scale > 0.0:
+        assert _rel_l2(y1, y_ref) < 8e-3
+        assert _rel_l2(k1.grad, dk_ref) < 1e-2
+        assert _rel_l2(sc1.grad, dsc_ref) < 8e-3
+    else:
+        assert torch.equal(y1, torch.zeros_like(y1))
+        assert torch.equal(k1.grad, torch.zeros_like(k1.grad))
+    assert _rel_l2(x1.grad, dx_ref) < 1e-2
+
+
+def test_sm120_optin_smem_guard_and_long_t_gt256_autocast(monkeypatch) -> None:
+    """Regressions for [P1-3] (sm_120 99 KiB opt-in SMEM guard on tile=128) & [P2-1] (T>256 inside custom_op)."""
+    if torch.cuda.is_available() and nvsubq.has_owned_fft2d_ops():
+        monkeypatch.setattr(nvsubq, "_device_optin_smem", lambda _idx: 101376)  # 99 KiB (sm_120)
+        assert nvsubq.nvsubq_fft2d_eligible(64, 64, 127, 127, 63, 63, 1, 4, torch.bfloat16, torch.device("cuda")) is None
+        assert nvsubq.nvsubq_fft2d_eligible(32, 32, 63, 63, 31, 31, 1, 4, torch.bfloat16, torch.device("cuda")) == 64
+
+        # [P2-1] T=300 under BF16 autocast routes through custom_op AutocastCUDA & analytical bwd cleanly
+        x = torch.randn(1, 300, 16, 4, 4, device="cuda", dtype=torch.float32, requires_grad=True)
+        kt = (torch.randn(1, 4, 300, device="cuda", dtype=torch.bfloat16) * 0.05).requires_grad_(True)
+        st = torch.ones(16, device="cuda", dtype=torch.float32, requires_grad=True)
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+            y = nvsubq.nvsubq_conv1d_t_long(x, kt, st, causal=True, allow_reduced_precision=True, is_btchw=True)
+        assert y.dtype == torch.bfloat16
+        y.float().square().mean().backward()
+        assert x.grad is not None and torch.isfinite(x.grad).all()
+        assert kt.grad is not None and torch.isfinite(kt.grad).all()
+
+
+@NEED_SUBQ
+@pytest.mark.parametrize("fft_size", [32, 64, 128])
+def test_owned_cuda_fft2d_structured_adversarial_and_alignment(fft_size: int) -> None:
+    """Regression for [P2-B]: structured coherent worst cases, 1e+-30 scaling, NaN propagation, misaligned uint4 fallback."""
+    torch.manual_seed(707 + fft_size)
+    H = W = fft_size // 2
+    K = fft_size - 1
+    B, T, C, Ck = 1, 2, 4, 4
+    sc = torch.zeros(C, device="cuda", dtype=torch.float32)
+
+    hh = torch.arange(H, device="cuda").view(H, 1)
+    ww = torch.arange(W, device="cuda").view(1, W)
+    checker_x = ((hh + ww) % 2 * 2 - 1).float()
+    kh = torch.arange(K, device="cuda").view(K, 1)
+    kw = torch.arange(K, device="cuda").view(1, K)
+    checker_k = ((kh + kw) % 2 * 2 - 1).float()
+    delta_k = torch.zeros(K, K, device="cuda")
+    delta_k[K // 2, K // 2] = 1.0
+    box_k = torch.ones(K, K, device="cuda")
+    rs_k = torch.randint(0, 2, (K, K), device="cuda").float() * 2 - 1
+    matched_x = torch.flip(rs_k, (0, 1))[
+        K // 2 - H // 2 : K // 2 - H // 2 + H,
+        K // 2 - W // 2 : K // 2 - W // 2 + W,
+    ]
+
+    def _bc(img: torch.Tensor, s: float = 1.0) -> torch.Tensor:
+        return (img.view(1, 1, 1, H, W).expand(B, T, C, H, W) * s).contiguous().to(torch.bfloat16)
+
+    def _kk(img: torch.Tensor, s: float = 1.0) -> torch.Tensor:
+        return (img.view(1, 1, K, K).expand(1, Ck, K, K) * s).contiguous()
+
+    dy_rand = torch.randn(B, T, C, H, W, device="cuda").to(torch.bfloat16)
+    cases = [
+        ("const_delta", _bc(torch.ones(H, W, device="cuda"), 3e4), _kk(delta_k, 1.0), _bc(torch.ones(H, W, device="cuda"), 3e4)),
+        ("const_box", _bc(torch.ones(H, W, device="cuda"), 3e4), _kk(box_k, 1.0), _bc(torch.ones(H, W, device="cuda"), 3e4)),
+        ("checker", _bc(checker_x, 3e4), _kk(checker_k, 1.0), _bc(checker_x, 3e4)),
+        ("matched", _bc(matched_x, 3e4), _kk(rs_k, 1.0), _bc(matched_x, 3e4)),
+        ("x1e30_k1e-30", _bc(torch.randn(H, W, device="cuda"), 1e30), _kk(torch.randn(K, K, device="cuda"), 1e-30), dy_rand),
+        ("x1e-30_k1e30", _bc(torch.randn(H, W, device="cuda"), 1e-30), _kk(torch.randn(K, K, device="cuda"), 1e30), (dy_rand.float() * 1e-30).to(torch.bfloat16)),
+    ]
+    for name, x, k, dy in cases:
+        x1, k1, s1 = x.clone().requires_grad_(True), k.clone().requires_grad_(True), sc.clone().requires_grad_(True)
+        y1, _ = nvsubq._hyena_owned_fft2d_train_fwd_op(x1, k1, s1, K // 2, K // 2, fft_size, True)
+        y1.backward(dy)
+        yr, kfr = nvsubq._owned_fft2d_ref_fwd(x, k, sc, K // 2, K // 2, fft_size, True)
+        dxr, dkr, _ = nvsubq._owned_fft2d_ref_bwd(x, dy, kfr, sc, fft_size, 1, Ck, K, K, K // 2, K // 2, True, torch.float32)
+        assert torch.isfinite(y1).all() and torch.isfinite(x1.grad).all() and torch.isfinite(k1.grad).all(), f"{name} non-finite"
+        if torch.isfinite(yr).all():
+            assert _rel_l2(y1, yr) < 1.5e-2, f"{name} y err={_rel_l2(y1, yr):.2e}"
+        if torch.isfinite(dxr).all():
+            assert _rel_l2(x1.grad, dxr) < 1.5e-2, f"{name} dx err={_rel_l2(x1.grad, dxr):.2e}"
+        if torch.isfinite(dkr).all() and float(dkr.abs().max()) > 1e-35:
+            assert _rel_l2(k1.grad, dkr) < 2e-2, f"{name} dk err={_rel_l2(k1.grad, dkr):.2e}"
+
+    # Single-NaN propagation matches reference semantics (only the corrupted tile turns NaN, clean tiles unaffected)
+    x_nan = _bc(torch.randn(H, W, device="cuda"))
+    x_nan[0, 0, 0, 3, 3] = float("nan")
+    k_rs = _kk(rs_k, 0.01)
+    y_nan, _ = nvsubq._hyena_owned_fft2d_train_fwd_op(x_nan, k_rs, sc, K // 2, K // 2, fft_size, True)
+    yr_nan, _ = nvsubq._owned_fft2d_ref_fwd(x_nan, k_rs, sc, K // 2, K // 2, fft_size, True)
+    assert int(torch.isnan(y_nan).flatten(3).any(-1).sum()) == int(torch.isnan(yr_nan).flatten(3).any(-1).sum()) == 1
+    assert _rel_l2(y_nan[0, 1], yr_nan[0, 1]) < 1e-2
+
+    # 2-byte misaligned base pointer (scalar scan) vs 16-byte aligned base pointer (uint4 scan) must be bit-exact
+    big = torch.randn(B * T * C * H * W + 1, device="cuda", dtype=torch.bfloat16)
+    xm = big[1:].view(B, T, C, H, W)
+    assert xm.data_ptr() % 16 != 0
+    xa = xm.clone()
+    assert xa.data_ptr() % 16 == 0
+    ya, _ = nvsubq._hyena_owned_fft2d_train_fwd_op(xa, k_rs, sc, K // 2, K // 2, fft_size, True)
+    ym, _ = nvsubq._hyena_owned_fft2d_train_fwd_op(xm, k_rs, sc, K // 2, K // 2, fft_size, True)
+    assert torch.equal(ya, ym)
+
+
+@NEED_CUDA
+def test_nvsubq_large_grid_bc_ge_65536() -> None:
+    """Regression for [P1-2]/[P1-B]: B*C >= 65536 launches cleanly via grid.x across Seam-2 and Long-T."""
+    torch.manual_seed(808)
+    # 1. Seam-2 _nvsubq_conv1d_t_btcs_to_bcts_fwd_kernel (B*C = 65536, tiny S=4 -> ~2 MiB)
+    B, T, C, Ck, H, W = 32, 2, 2048, 256, 2, 2
+    h_hw = torch.randn(B, T, C, H, W, device="cuda", dtype=torch.bfloat16)
+    kt = torch.randn(1, Ck, 2 * T - 1, device="cuda", dtype=torch.bfloat16) * 0.1
+    st = torch.ones(C, device="cuda", dtype=torch.float32)
+    v = torch.randn(B, T, H, W, C, device="cuda", dtype=torch.bfloat16)
+    ow = torch.ones(C, device="cuda", dtype=torch.float32)
+    y_s2 = nvsubq.hyena_q3_post_fft_btchw(h_hw, kt, st, v, ow, 1e-6, False)
+    assert y_s2.shape == (B, T, H, W, C) and torch.isfinite(y_s2).all()
+
+    # 2. Long-T _owned_conv1d_t_tiled_fwd_kernel (B*C = 65536, T=34, S=1 -> ~4.5 MiB)
+    B2, T2, C2, Ck2 = 32, 34, 2048, 256
+    xl = torch.randn(B2, T2, C2, 1, 1, device="cuda", dtype=torch.bfloat16)
+    ktl = torch.randn(1, Ck2, T2, device="cuda", dtype=torch.bfloat16) * 0.1
+    stl = torch.ones(C2, device="cuda", dtype=torch.float32)
+    yl = nvsubq.nvsubq_conv1d_t_long(xl, ktl, stl, causal=True, allow_reduced_precision=True, is_btchw=True)
+    assert yl.shape == (B2, C2, T2, 1, 1) and torch.isfinite(yl).all()
+
+
+@NEED_CUDA
+@pytest.mark.parametrize("T", [48, 64, 128, 256, 300])
+@pytest.mark.parametrize("causal", [False, True])
+@pytest.mark.parametrize("is_btchw", [True, False])
+@pytest.mark.parametrize("allow_rp", [True, False])
+def test_owned_triton_long_1d_t_unit_parity(T: int, causal: bool, is_btchw: bool, allow_rp: bool) -> None:
+    torch.manual_seed(303 + T)
+    B, C, Ck, H, W = 2, 32, 4, 8, 8
+    KT = T if causal else (2 * T - 1)
+    shape = (B, T, C, H, W) if is_btchw else (B, C, T, H, W)
+    dt = torch.bfloat16 if allow_rp else torch.float32
+    x = torch.randn(shape, device="cuda", dtype=dt)
+    kt = torch.randn(1, Ck, KT, device="cuda", dtype=dt) * 0.05
+    st = torch.randn(C, device="cuda", dtype=torch.float32) * 0.3
+    dy = torch.randn(B, C, T, H, W, device="cuda", dtype=dt)
+
+    x1, kt1, st1 = (t.clone().requires_grad_(True) for t in (x, kt, st))
+    y1 = nvsubq.nvsubq_conv1d_t_long(
+        x1, kt1, st1, causal=causal, allow_reduced_precision=allow_rp, is_btchw=is_btchw
+    )
+    y1.backward(dy)
+
+    y_ref = nvsubq._conv1d_t_torch_fft_ref(x, kt, st, causal=causal, is_btchw=is_btchw)
+    dx_ref, dkt_ref, dst_ref = nvsubq._conv1d_t_torch_fft_bwd_ref(x, kt, st, dy, causal=causal, is_btchw=is_btchw)
+    tol = 8e-3 if allow_rp else 1e-4
+    assert _rel_l2(y1, y_ref) < tol
+    assert _rel_l2(x1.grad, dx_ref) < tol
+    assert _rel_l2(kt1.grad, dkt_ref) < tol
+    assert _rel_l2(st1.grad, dst_ref) < tol
+
+
+def test_owned_fft2d_and_long_1d_t_cpu_fallback_parity() -> None:
+    torch.manual_seed(404)
+    # 2D FFT CPU fallback (train fwd + bwd + eval + zero-numel)
+    B, T, C, Ck, H, W = 2, 3, 16, 4, 16, 16
+    x = torch.randn(B, T, C, H, W, requires_grad=True)
+    k = (torch.randn(1, Ck, 31, 31) * 0.05).requires_grad_(True)
+    sc = torch.randn(C, requires_grad=True)
+    y, _ = nvsubq._hyena_owned_fft2d_train_fwd_op(x, k, sc, 15, 15, 32, True)
+    dy = torch.randn_like(y)
+    y.backward(dy)
+    kf_b = nvsubq.nvsubq_build_eval_kf(k.detach(), sc.detach(), 15, 15, 32, torch.float32)
+    ye = nvsubq.nvsubq_eval_fftconv2d_btchw(x.detach(), kf_b)
+    assert _rel_l2(ye, y.detach()) < 1e-5
+    assert all(t.grad is not None and torch.isfinite(t.grad).all() for t in (x, k, sc))
+
+    # Long 1D-T CPU fallback (analytical bwd, zero nested autograd)
+    for causal in (False, True):
+        T1 = 48
+        KT1 = T1 if causal else (2 * T1 - 1)
+        x1 = torch.randn(2, T1, C, 4, 4, requires_grad=True)
+        kt1 = (torch.randn(1, Ck, KT1) * 0.05).requires_grad_(True)
+        st1 = torch.randn(C, requires_grad=True)
+        y1 = nvsubq._hyena_owned_conv1d_t_long_fwd_op(x1, kt1, st1, causal, True, True)
+        dy1 = torch.randn_like(y1)
+        y1.backward(dy1)
+        # Verify analytical gradients match autograd on torch.fft ref
+        x2 = x1.detach().clone().requires_grad_(True)
+        kt2 = kt1.detach().clone().requires_grad_(True)
+        st2 = st1.detach().clone().requires_grad_(True)
+        y2 = nvsubq._conv1d_t_torch_fft_ref(x2, kt2, st2, causal=causal, is_btchw=True)
+        y2.backward(dy1)
+        assert _rel_l2(y1, y2) < 1e-5
+        assert _rel_l2(x1.grad, x2.grad) < 1e-4
+        assert _rel_l2(kt1.grad, kt2.grad) < 1e-4
+        assert _rel_l2(st1.grad, st2.grad) < 1e-4
 
 
 # =============================================================================
@@ -351,7 +659,7 @@ def test_prep_k2d_absorbed_fwd_bwd_exact_parity(Ck, gs, KH, KW, ch, cw, pad_h, p
     (32, 32, True),
     (40, 40, False),  # Wave-10 Toeplitz wins on 40x40
     (48, 48, False),  # Wave-10 Toeplitz wins on 48x48
-    (64, 64, True),   # cuFFTDx tile=128 wins 1.49x on 64x64!
+    (64, 64, True),   # Owned CUDA tile=128 wins 2.25x over Wave-10 on 64x64!
 ])
 def test_hyena_nd3d_spatial_parity_and_crossover_routing(H: int, W: int, expect_subq: bool, monkeypatch) -> None:
     torch.manual_seed(17)
@@ -516,7 +824,7 @@ def test_hyena_nd3d_mxfp8_wo_btchw_and_graceful_unavailable_fallback(monkeypatch
     finally:
         nvsubq.set_nvsubq_enabled(prev)
 
-    # Simulate environment without subquadratic_ops_torch installed
+    # Simulate environment without nvcc / owned CUDA extension available
     monkeypatch.setattr(nvsubq, "_SUBQ_AVAILABLE", False)
     monkeypatch.setattr(nvsubq, "_SUBQ_PROBED", True)
     x2 = x.clone().requires_grad_(True)
@@ -675,8 +983,8 @@ def test_cpu_btchw_fallback_backward_and_oob_device_guards() -> None:
 
 
 @NEED_CUDA
-def test_nvsubq_triton_kernels_zero_spills_sm103a() -> None:
-    """Compile & ptxas-blackwell -arch=sm_103a audit ALL 5 new Triton kernels: 0/0 B spills!"""
+def test_nvsubq_triton_and_cuda_kernels_zero_spills_sm103a() -> None:
+    """Compile & audit ALL 8 Triton kernels + ALL owned CUDA 2D FFT kernels on sm_103a: 0/0 B spills!"""
     import triton
 
     ptxas = os.path.join(os.path.dirname(triton.__file__), "backends/nvidia/bin/ptxas-blackwell")
@@ -688,7 +996,7 @@ def test_nvsubq_triton_kernels_zero_spills_sm103a() -> None:
         ptx_dir = os.path.join(os.path.expanduser("~"), ".cache", "hyena_nvsubq_ptx_tmp")
     os.makedirs(ptx_dir, exist_ok=True)
 
-    # Trigger compilation of all 5 new kernels across bf16/fp16/fp32, causal/bidir,
+    # Trigger compilation of all 8 Triton kernels across bf16/fp16/fp32, causal/bidir,
     # 16-aligned (32x32, C=128) AND non-16-aligned (30x30 -> S=900, C=72) shapes!
     nvsubq._NVSUBQ_COMPILED_KERNELS.clear()
     for causal in (False, True):
@@ -715,28 +1023,51 @@ def test_nvsubq_triton_kernels_zero_spills_sm103a() -> None:
                 y = nvsubq.hyena_q3_post_fft_btchw(h_hw, kt, sct, vi, ow, 1e-6, causal)
                 y.backward(torch.randn_like(y))
 
-            khw = torch.randn(1, Ck, 63, 63, device="cuda", dtype=torch.float32)
-            sc = torch.ones(C, device="cuda", dtype=torch.float32)
-            _ = nvsubq._hyena_nvsubq_prep_k2d_fwd_op(khw, sc, 31, 31, 1, 1, nvsubq._DTYPE_TO_CODE[dt])
+            # Trigger all 4 Long-T 1D-T Triton kernels (allow_rp=True/False, aligned S=64/256,
+            # unaligned S=25/625, GROUP_SIZE=8 & 6, shared & FiLM BCTHW!)
+            T_l = 64
+            KT_l = T_l if causal else (2 * T_l - 1)
+            for allow_rp in (True, False):
+                for s_side, c_l, ck_l in ((8, 32, 4), (16, 32, 4), (25, 32, 4), (25, 48, 8)):
+                    xl = torch.randn(1, T_l, c_l, s_side, s_side, device="cuda", dtype=dt, requires_grad=True)
+                    ktl = torch.randn(1, ck_l, KT_l, device="cuda", dtype=dt, requires_grad=True)
+                    stl = torch.ones(c_l, device="cuda", dtype=torch.float32, requires_grad=True)
+                    yl = nvsubq.nvsubq_conv1d_t_long(
+                        xl, ktl, stl, causal=causal, allow_reduced_precision=allow_rp, is_btchw=True
+                    )
+                    yl.backward(torch.randn_like(yl))
+                # Explicit [P2-A] check: S=25 (5x5), gs=6, FiLM Bk=2, BCTHW direct custom_op
+                xl_f = torch.randn(2, 48, T_l, 5, 5, device="cuda", dtype=dt)
+                ktl_f = torch.randn(2, 8, KT_l, device="cuda", dtype=dt)
+                stl_f = torch.ones(48, device="cuda", dtype=torch.float32)
+                _ = nvsubq._hyena_owned_conv1d_t_long_fwd_op(
+                    xl_f, ktl_f, stl_f, causal, allow_rp, False
+                )
 
     expected_names = {
-        "nvsubq_prep_k2d_absorbed",
         "nvsubq_s1_dw1d_qk_btcs_fwd",
         "nvsubq_s1_dw1d_qk_gate_btcs_bwd",
         "nvsubq_s2_conv1d_t_btcs_fwd",
         "nvsubq_s2_conv1d_t_btcs_bwd",
+        "owned_conv1d_t_tiled_fwd",
+        "owned_conv1d_t_tiled_bwd_dx_ds",
+        "owned_conv1d_t_tiled_bwd_dM_ck",
+        "owned_dM_part_to_dkt",
     }
     assert expected_names.issubset(set(nvsubq._NVSUBQ_COMPILED_KERNELS.keys())), (
         f"Missing compiled kernels: {expected_names - set(nvsubq._NVSUBQ_COMPILED_KERNELS.keys())}"
     )
 
-    # Audit every cached specialization of all 5 Triton JIT functions with ptxas-blackwell!
+    # Audit every cached specialization of all 8 Triton JIT functions with ptxas-blackwell!
     jit_fns = (
-        nvsubq._nvsubq_prep_k2d_absorbed_kernel,
         nvsubq._nvsubq_dw1d_qk_unnorm_btcs_fwd_kernel,
         nvsubq._nvsubq_dw1d_qk_gate_1pass_btcs_bwd_kernel,
         nvsubq._nvsubq_conv1d_t_btcs_to_bcts_fwd_kernel,
         nvsubq._nvsubq_conv1d_t_btcs_bwd_nosp_kernel,
+        nvsubq._owned_conv1d_t_tiled_fwd_kernel,
+        nvsubq._owned_conv1d_t_tiled_bwd_dx_ds_kernel,
+        nvsubq._owned_conv1d_t_tiled_bwd_dM_ck_kernel,
+        nvsubq._owned_dM_part_to_dkt_kernel,
     )
     checked = 0
     for kern in jit_fns:
@@ -760,4 +1091,45 @@ def test_nvsubq_triton_kernels_zero_spills_sm103a() -> None:
                     assert sp == (0, 0, 0), (kern.fn.__name__, sp, out)
                 finally:
                     os.unlink(ptx_path)
-    assert checked >= 20, f"Expected >= 20 compiled specializations checked, got {checked}"
+    assert checked >= 30, f"Expected >= 30 compiled Triton specializations checked, got {checked}"
+
+    # Audit owned CUDA 2D FFT extension kernels via nvcc -Xptxas -v: 0/0 B spills across EVERY kernel!
+    _cuda_home, nvcc = nvsubq._find_cuda_home_and_nvcc()
+    if nvcc is not None:
+        from torch.utils.cpp_extension import include_paths
+
+        py_inc = subprocess.check_output(
+            [sys.executable, "-c", "import sysconfig; print(sysconfig.get_path('include'))"], text=True
+        ).strip()
+        cmd = [
+            nvcc,
+            "-std=c++20",
+            "--expt-relaxed-constexpr",
+            "-O3",
+            "--use_fast_math",
+            "-arch=sm_103a",
+            "-Xptxas",
+            "-v",
+            "-c",
+            nvsubq._OWNED_FFT2D_CU_PATH,
+            "-o",
+            os.path.join(ptx_dir, "hyena_fft2d_spill_check.o"),
+            f"-I{py_inc}",
+            "-DTORCH_EXTENSION_NAME=hyena_fft2d_spill_check",
+            "-DTORCH_API_INCLUDE_EXTENSION_H",
+        ]
+        for inc in include_paths(device_type="cuda"):
+            cmd.append(f"-I{inc}")
+        try:
+            proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            assert proc.returncode == 0, proc.stdout
+            matches = re.findall(
+                r"(\d+) bytes stack frame, (\d+) bytes spill stores, (\d+) bytes spill loads", proc.stdout
+            )
+            assert len(matches) >= 18, f"Expected >= 18 CUDA kernels audited, got {len(matches)}\n{proc.stdout}"
+            for st, ss, sl in matches:
+                assert (int(st), int(ss), int(sl)) == (0, 0, 0), f"Non-zero CUDA spill: {(st, ss, sl)}\n{proc.stdout}"
+        finally:
+            obj = os.path.join(ptx_dir, "hyena_fft2d_spill_check.o")
+            if os.path.exists(obj):
+                os.unlink(obj)

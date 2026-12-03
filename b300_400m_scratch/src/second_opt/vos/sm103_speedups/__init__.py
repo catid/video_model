@@ -24,8 +24,10 @@ from .convnext_pw_mlp_resid_sm103 import (
 )
 from .hyena_nvsubq_sm103 import (
     clamp_with_inward_grad,
+    has_owned_fft2d_ops,
     has_subq_ops,
     is_nvsubq_enabled,
+    load_owned_fft2d_kernels,
     load_subq_ops_kernels,
     set_nvsubq_enabled,
 )
@@ -90,8 +92,10 @@ __all__ = [
     "apply_sm103_loss_corr_pack",
     "unpatch_sm103_loss_corr_pack",
     "clamp_with_inward_grad",
+    "has_owned_fft2d_ops",
     "has_subq_ops",
     "is_nvsubq_enabled",
+    "load_owned_fft2d_kernels",
     "load_subq_ops_kernels",
     "set_nvsubq_enabled",
     "patch_acv_q2_sm103",
