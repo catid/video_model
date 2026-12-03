@@ -17,6 +17,7 @@ AGENTS.md Rule 1 coverage:
 from __future__ import annotations
 
 import ast
+import collections
 import copy
 import os
 import re
@@ -834,3 +835,76 @@ def test_ptxas_sm103a_zero_spills_and_no_divergent_barriers_alf_kernels() -> Non
         cf.unlink(missing_ok=True)
     assert len(comp) >= 12, len(comp)
     assert not violations, "sm_103a spill violations:\n" + "\n".join(violations)
+
+
+# =============================================================================
+# 10. G7 B-2: 8-GPU sharded HybridOptimizer `pre_seen_ids` invariance (Walnut upstream note)
+# =============================================================================
+
+
+def _build_sharded_hyb(m: nn.Module, rank: int, world: int) -> tuple[Any, Any]:
+    from second_opt.distributed import build_sharding_plan
+    from second_opt.vos.models import partition_vos_model
+    from second_opt.vos.train_vos import create_vos_optimizer
+
+    part = partition_vos_model(m)
+    sharding = build_sharding_plan(part.matrix_params, rank=rank, world_size=world)
+    kw = {  # identical to `bench_alf_power_sm103.build_walnut_128m_optimizer`
+        "mlp_lr": 0.00105, "mlp_wd": 0.043, "mlp_ns_precond": "aol", "mlp_syrk_ns_mode": "auto",
+        "aux_conv_lr": 0.001, "aux_conv_wd": 0.02, "aux_conv_ns_precond": "aol", "aux_corr_lr_scale": 1.5,
+        "nesterov_alpha": 0.5, "sketch_seed": 42, "use_tma_syrk": True, "exact_cov_every": 1,
+        "staggered_refresh": True, "refresh_freq": 20, "stag_max_chunks": 8, "schur_min_block": 256,
+        "split_pole_streams": True, "max_refresh_streams": 2, "bg_staggered_refresh": True,
+    }
+    opt = create_vos_optimizer(
+        name="hyb_norokls_normuon_v3", partition=part, sharding=sharding, lr=0.025, aux_lr=0.0011,
+        weight_decay=0.004, embed_weight_decay=0.027, betas=(0.9, 0.95), eps=1e-8, shard_optimizer=True, kwargs=kw,
+    )
+    return opt, sharding
+
+
+@CUDA
+def test_verify_g3_sharded_pre_seen_ids_invariance() -> None:
+    dev = torch.device("cuda")
+    m = _mini(PATTERNS[1], dev)
+    g3.patch_walnut_h4k4_alf(m, _small_alf_cfg())
+    g3.patch_walnut_h4k4_query_mask_k2(m, _small_qm_cfg())
+    trainable = {id(p) for p in m.parameters() if p.requires_grad}
+    world = 8
+    local_by_rank: list[set[int]] = []
+    for rank in range(world):
+        opt, sharding = _build_sharded_hyb(m, rank, world)
+        pre = g3.g3_foreign_shard_param_ids(opt, sharding)
+        assert pre, "a sharded rank must have foreign-owned params"
+        rep = g3.split_g3_aux_lr_param_groups(opt, m, aux_lr=0.0011, pre_seen_ids=pre)
+        assert set(rep["groups"]) == {g3.G3_ALF_FRONTIER_GROUP, g3.G3_QM_OUT_GATE_GROUP}
+        local = {id(p) for g in opt.param_groups for p in g["params"]}
+        local_by_rank.append(local)
+        assert local | pre == trainable and not (local & pre)  # exact local ⊎ foreign partition
+        # without pre_seen_ids the single-rank coverage invariant must fail loudly
+        with pytest.raises(AssertionError, match="coverage mismatch"):
+            g3.verify_g3_optimizer_groups(opt, m, aux_lr=0.0011)
+        # adversarial pre_seen sets
+        one_local = next(iter(local - {id(m.alf.frontier_proj_up)}))
+        with pytest.raises(AssertionError, match="double ownership"):
+            g3.verify_g3_optimizer_groups(opt, m, aux_lr=0.0011, pre_seen_ids=pre | {one_local})
+        with pytest.raises(AssertionError, match="coverage mismatch"):
+            g3.verify_g3_optimizer_groups(opt, m, aux_lr=0.0011, pre_seen_ids=set(list(pre)[1:]))
+        with pytest.raises(AssertionError, match="not trainable"):
+            g3.verify_g3_optimizer_groups(opt, m, aux_lr=0.0011, pre_seen_ids=pre | {id(object())})
+        # bug-hunter #2178 P3(b): a G3 target that is not local (claimed foreign) must fail loudly
+        gf = [g for g in opt.param_groups if g.get("group_name") == g3.G3_ALF_FRONTIER_GROUP][0]
+        up = m.alf.frontier_proj_up
+        gf["params"] = [q for q in gf["params"] if q is not up]
+        with pytest.raises(AssertionError, match="held locally"):
+            g3.verify_g3_optimizer_groups(opt, m, aux_lr=0.0011, pre_seen_ids=pre | {id(up)})
+        gf["params"].append(up)
+        g3.verify_g3_optimizer_groups(opt, m, aux_lr=0.0011, pre_seen_ids=pre)
+    # G3 dedicated groups + every ALF param are replicated on all ranks; every other param owned by >= 1 rank
+    for p in (m.alf.frontier_proj_down, m.alf.frontier_proj_up, m.qm_refiner.out_gate, *m.alf.parameters()):
+        assert all(id(p) in loc for loc in local_by_rank)
+    assert set().union(*local_by_rank) == trainable
+    counts = {pid: sum(pid in loc for loc in local_by_rank) for pid in trainable}
+    # bug-hunter #2178 P3(a): every param is either replicated on all ranks or owned by exactly one rank
+    assert set(counts.values()) <= {1, world}, collections.Counter(counts.values())
+    assert any(c == 1 for c in counts.values()), "sharding must split some matrices/experts across ranks"

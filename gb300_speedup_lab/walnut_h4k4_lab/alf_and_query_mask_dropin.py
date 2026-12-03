@@ -43,7 +43,7 @@ import time
 import types
 import warnings
 from dataclasses import dataclass
-from typing import Any, Callable
+from typing import Any, Callable, Iterable
 
 import torch
 import torch.nn as nn
@@ -749,6 +749,7 @@ def split_g3_aux_lr_param_groups(
     frontier_proj_weight_decay: float = 0.027,
     out_gate_lr_mult: float = 3.0,
     out_gate_weight_decay: float = 0.027,
+    pre_seen_ids: Iterable[int] | None = None,
 ) -> dict[str, Any]:
     """Move ALF `frontier_proj_{down,up}` / QM `out_gate` into dedicated decayed cautious AdamW groups.
 
@@ -824,8 +825,39 @@ def split_g3_aux_lr_param_groups(
             "owner": type(owner).__name__,
         }
     _refresh(optimizer)
-    verify_g3_optimizer_groups(optimizer, model, aux_lr=aux_lr, frontier_proj_lr_mult=frontier_proj_lr_mult, out_gate_lr_mult=out_gate_lr_mult)
+    verify_g3_optimizer_groups(
+        optimizer, model, aux_lr=aux_lr, frontier_proj_lr_mult=frontier_proj_lr_mult,
+        out_gate_lr_mult=out_gate_lr_mult, pre_seen_ids=pre_seen_ids,
+    )
     return report
+
+
+def g3_foreign_shard_param_ids(optimizer: Any, sharding: Any | None = None) -> set[int]:
+    """ids of params owned by OTHER ranks in every ZeRO-1 `ShardingPlan` reachable from `optimizer` (+ `sharding`).
+
+    Walks the trunk matrix plan (`HybridOptimizer.sharding`), its `gmoe_expert_sharding`, and the aux-conv NorMuon
+    plans (`_aux_conv_sharding` / `aux_conv_sharding`) of every child optimizer.  Feed the result to
+    `verify_g3_optimizer_groups(..., pre_seen_ids=...)` / `split_g3_aux_lr_param_groups(..., pre_seen_ids=...)`.
+    """
+    plans: list[Any] = []
+    seen_plans: set[int] = set()
+
+    def _add(p: Any) -> None:
+        if p is None or id(p) in seen_plans or not hasattr(p, "owner_of") or not hasattr(p, "rank"):
+            return
+        seen_plans.add(id(p))
+        plans.append(p)
+        _add(getattr(p, "gmoe_expert_sharding", None))
+
+    _add(sharding)
+    for o in _iter_opt_children(optimizer):
+        for a in ("sharding", "_aux_conv_sharding", "aux_conv_sharding", "gmoe_expert_sharding"):
+            _add(getattr(o, a, None))
+    out: set[int] = set()
+    for p in plans:
+        r = int(p.rank)
+        out.update(int(pid) for pid, owner in p.owner_of.items() if int(owner) != r)
+    return out
 
 
 def verify_g3_optimizer_groups(
@@ -835,8 +867,16 @@ def verify_g3_optimizer_groups(
     aux_lr: float,
     frontier_proj_lr_mult: float = 4.0,
     out_gate_lr_mult: float = 3.0,
+    pre_seen_ids: Iterable[int] | None = None,
 ) -> dict[str, Any]:
-    """Hard invariants: 0 duplicate / 0 dropped params; dedicated decayed cautious G3 groups at `mult * aux_lr`."""
+    """Hard invariants: 0 duplicate / 0 dropped params; dedicated decayed cautious G3 groups at `mult * aux_lr`.
+
+    `pre_seen_ids` (8-GPU sharded `HybridOptimizer`): ids of trainable params this rank's optimizer legitimately
+    does NOT hold because another rank owns them (ZeRO-1 matrix shards, GMoE expert shards, aux-conv NorMuon
+    shards; see `g3_foreign_shard_param_ids`).  Coverage then becomes `local ⊎ pre_seen == trainable` (disjoint,
+    nothing foreign to the model), while the G3 dedicated groups (`frontier_proj_{down,up}`, `out_gate`, which
+    live in the replicated `aux_adam_opt`) must still be held locally on every rank.
+    """
     raw = _unwrap(model)
     groups = list(optimizer.param_groups)
     seen: dict[int, str] = {}
@@ -847,14 +887,21 @@ def verify_g3_optimizer_groups(
                 raise AssertionError(f"duplicate param in groups {seen[id(p)]!r} and {gname!r}")
             seen[id(p)] = gname
     trainable = {id(p) for p in raw.parameters() if p.requires_grad}
-    if set(seen) != trainable:
+    pre = {int(i) for i in pre_seen_ids} if pre_seen_ids is not None else set()
+    both = set(seen) & pre
+    if both:
+        raise AssertionError(f"{len(both)} params are both held locally and listed in pre_seen_ids (double ownership)")
+    if pre - trainable:
+        raise AssertionError(f"{len(pre - trainable)} pre_seen_ids are not trainable params of this model")
+    if set(seen) | pre != trainable:
         raise AssertionError(
-            f"optimizer coverage mismatch: dropped={len(trainable - set(seen))} extra={len(set(seen) - trainable)}"
+            f"optimizer coverage mismatch: dropped={len(trainable - set(seen) - pre)} extra={len(set(seen) - trainable)}"
+            + (f" (pre_seen={len(pre)})" if pre else "")
         )
     qm = getattr(raw, "qm_refiner", None)
+    by_id = {id(p): g for g in groups for p in g["params"]}
     if isinstance(qm, nn.Module):
-        by_id = {id(p): g for g in groups for p in g["params"]}
-        bad = [n for n, p in qm.named_parameters() if p.requires_grad and (
+        bad = [n for n, p in qm.named_parameters() if p.requires_grad and id(p) in by_id and (
             not bool(by_id[id(p)].get("is_aux", False)) or str(by_id[id(p)].get("group_name", "")).startswith("matrix_"))]
         if bad:
             raise AssertionError(f"QM refiner params must stay out of the trunk matrix optimizer: {bad[:4]}")
@@ -863,10 +910,17 @@ def verify_g3_optimizer_groups(
     if isinstance(qm, nn.Module):
         owner: dict[str, int] = {}
         for _n, p in qm.named_parameters():
+            if id(p) not in by_id:
+                continue
             gname = str(by_id[id(p)].get("group_name", "?"))
             owner[gname] = owner.get(gname, 0) + 1
         out["qm_refiner_param_groups"] = owner  # trunk_opt_pending compat: all aux-child groups
+        if pre:
+            out["qm_refiner_params_owned_elsewhere"] = sum(1 for _n, p in qm.named_parameters() if id(p) in pre)
     for gname, (_kind, mult, named) in targets.items():
+        foreign = [n for n, p in named if id(p) in pre]
+        if foreign:
+            raise AssertionError(f"{gname!r} params {foreign} must be held locally (replicated aux), not in pre_seen_ids")
         gs = [g for g in groups if g.get("group_name") == gname]
         if len(gs) != 1:
             raise AssertionError(f"expected exactly 1 {gname!r} group, got {len(gs)}")
@@ -1367,6 +1421,7 @@ __all__ = [
     "compile_walnut_h4k4_g3_regions",
     "ensure_walnut_h4k4_g3_qm_outermost",
     "g3_aux_lr_targets",
+    "g3_foreign_shard_param_ids",
     "make_walnut_h4k4_alf_win4_sink_config",
     "make_walnut_h4k4_qm_k2_config",
     "patch_vos_loss_gen20d_qm_aux",
