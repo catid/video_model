@@ -118,6 +118,16 @@ def test_fallbacks_and_patcher() -> None:
         assert g13g.uninstall_g13_gmoe_fc1()["refs"] == 1
         assert g13g.uninstall_g13_gmoe_fc1() == {"refs": 0, "restored": 1, "buried": 0}
     assert tg.gather_fc1_swiglu is orig
+    # FULL_F_FC1 routing pin: if production would route f <= 256 to triton_fullf.fc1_full, the drop-in defers to it
+    xs, ws, ss, os_ = _inputs(s=1024, seed=3, e=16, f=256)
+    assert g13g.supported(xs, ss, ws, os_, True, 0)
+    saved = tg.FULL_F_FC1
+    try:
+        tg.FULL_F_FC1 = True
+        assert not g13g.supported(xs, ss, ws, os_, True, 0)
+        assert g13g.supported(x, src, w1, offs, True, 0)  # f=384 > 256 stays on the chunked kernel in production
+    finally:
+        tg.FULL_F_FC1 = saved
     # buried: a later wrapper delegating to our drop-in at uninstall time
     g13g.install_g13_gmoe_fc1()
     ours = tg.gather_fc1_swiglu

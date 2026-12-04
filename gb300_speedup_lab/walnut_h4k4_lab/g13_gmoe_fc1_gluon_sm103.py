@@ -315,6 +315,8 @@ def supported(x, src, w1, offs, save_h, act, cfg=None):
         return False
     e, two_f, d = w1.shape
     f = two_f // 2
+    if getattr(_tg, "FULL_F_FC1", False) and f <= 256:  # production would take triton_fullf.fc1_full: defer to it
+        return False
     if two_f % 2 or x.shape[1] != d or x.stride(1) != 1 or (x.stride(0) * 2) % 16 or x.data_ptr() % 16:
         return False
     if not w1.is_contiguous() or w1.data_ptr() % 16:
