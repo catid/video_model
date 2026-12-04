@@ -951,7 +951,9 @@ class Phase7OnlineStreamer(StatefulVOSStreamer):
         self._qm = qm if (cfg.use_qm and isinstance(qm, nn.Module)) else None
         self._qm_fn: Any = self._qm
         if self._qm is not None and cfg.compile_qm:
-            self._qm_fn = torch.compile(self._qm, fullgraph=True, dynamic=False)
+            from gb300_speedup_lab.walnut_h4k4_lab.alf_and_query_mask_dropin import QM_INDUCTOR_OPTIONS
+
+            self._qm_fn = torch.compile(self._qm, fullgraph=True, dynamic=False, options=dict(QM_INDUCTOR_OPTIONS))
 
     @property
     def cap_dyn(self) -> int:
@@ -1626,8 +1628,13 @@ class Phase7DistillStudent(nn.Module):
         self._tap = _FeatTap()
         self._hook = self._tap.install(student)
 
-    def forward(self, frames: torch.Tensor, prompt_mask: torch.Tensor) -> dict[str, Any]:
-        out = dict(self.student(frames, prompt_mask, return_aux=True))
+    def forward(
+        self, frames: torch.Tensor, prompt_mask: torch.Tensor, qm_prompt_ignore: torch.Tensor | None = None
+    ) -> dict[str, Any]:
+        kw: dict[str, Any] = {"return_aux": True}
+        if qm_prompt_ignore is not None:  # G10: unknown_void prompt pixels never seed QM queries
+            kw["qm_prompt_ignore"] = qm_prompt_ignore
+        out = dict(self.student(frames, prompt_mask, **kw))
         for k in self.detach_outputs:
             if isinstance(out.get(k), torch.Tensor):
                 out[k] = out[k].detach()
@@ -1674,6 +1681,53 @@ def phase7_kd_terms(
     return (terms * w[:4]).sum(), terms.detach()
 
 
+def _bern_kl_frames(z_s: torch.Tensor, z_t: torch.Tensor, inv_tau: torch.Tensor, fv: torch.Tensor) -> torch.Tensor:
+    """`_bern_kl` averaged over VALID frames only (`fv [B, T]` in {0, 1}); void frames are removed with `where`."""
+    zs = z_s.float() * inv_tau
+    zt = z_t.float() * inv_tau
+    m = (fv.reshape(fv.shape[0], fv.shape[1], *([1] * (zs.dim() - 2))) > 0.5).expand_as(zs)
+    zs = torch.where(m, zs, torch.zeros_like(zs))
+    zt = torch.where(m, zt, torch.zeros_like(zt))
+    pt = torch.sigmoid(zt)
+    kl = torch.where(m, F.softplus(zs) - F.softplus(zt) - pt * (zs - zt), torch.zeros_like(zs))
+    return kl.sum() / m.float().sum().clamp_min(1.0) / (inv_tau * inv_tau)
+
+
+def phase7_kd_terms_masked(
+    s_mask: torch.Tensor,
+    t_mask: torch.Tensor,
+    s_occ: torch.Tensor,
+    t_occ: torch.Tensor,
+    s_s4: torch.Tensor,
+    t_s4: torch.Tensor,
+    s_feat: torch.Tensor,
+    t_feat: torch.Tensor,
+    w: torch.Tensor,
+    frame_valid: torch.Tensor,           # [B, T] (1 = labelled / known frame, 0 = unknown_void frame)
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """`phase7_kd_terms` restricted to valid frames (G10 unknown_void isolation: void frames / lanes contribute 0
+    to every KD numerator AND denominator; an all-void batch gives exactly 0)."""
+    inv_tau = w[4]
+    fv = frame_valid.to(device=s_mask.device, dtype=torch.float32)
+    kd_mask = _bern_kl_frames(s_mask, t_mask, inv_tau, fv)
+    kd_occ = _bern_kl_frames(s_occ, t_occ, inv_tau, fv)
+    kd_s4 = _bern_kl_frames(s_s4, t_s4, inv_tau, fv)
+    sf = s_feat.float()
+    tf = t_feat.float()
+    if sf.shape[2:4] != tf.shape[2:4]:
+        B, T, Hs, Ws, D = sf.shape
+        tf = F.interpolate(
+            tf.reshape(B * T, tf.shape[2], tf.shape[3], D).permute(0, 3, 1, 2), size=(Hs, Ws),
+            mode="bilinear", align_corners=False,
+        ).permute(0, 2, 3, 1).reshape(B, T, Hs, Ws, D)
+    mf = (fv > 0.5).reshape(fv.shape[0], fv.shape[1], 1, 1).expand(sf.shape[:4])
+    cos = F.cosine_similarity(torch.where(mf.unsqueeze(-1), sf, torch.ones_like(sf)),
+                              torch.where(mf.unsqueeze(-1), tf, torch.ones_like(tf)), dim=-1, eps=1e-6)
+    feat = torch.where(mf, 1.0 - cos, torch.zeros_like(cos)).sum() / mf.float().sum().clamp_min(1.0)
+    terms = torch.stack([kd_mask, kd_occ, kd_s4, feat])
+    return (terms * w[:4]).sum(), terms.detach()
+
+
 class Phase7DistillHarness:
     """One zero-sync online-distillation step: frozen teacher -> student (DDP static_graph) -> GT + KD loss."""
 
@@ -1705,6 +1759,7 @@ class Phase7DistillHarness:
             device=self.device, dtype=torch.float32,
         )
         self.kd_fn = torch.compile(phase7_kd_terms, fullgraph=True, dynamic=False) if c.compile_kd else phase7_kd_terms
+        self._kd_fn_masked: Any = None  # lazily compiled on the first step that passes `valid_frame_mask`
 
     def set_kd_weights(self, **kw: float) -> None:
         names = ("w_kd_mask", "w_kd_occ", "w_kd_s4", "w_feat")
@@ -1718,18 +1773,49 @@ class Phase7DistillHarness:
     def _params(self) -> list[nn.Parameter]:
         return [p for p in self.student.parameters() if p.requires_grad]
 
-    def step(self, frames: torch.Tensor, prompt_mask: torch.Tensor, targets: torch.Tensor) -> dict[str, torch.Tensor]:
+    def step(self, frames: torch.Tensor, prompt_mask: torch.Tensor, targets: torch.Tensor, **masks: Any) -> dict[str, torch.Tensor]:
         """Fwd + bwd + clip + opt step; returns DETACHED device tensors only (no `.item()`)."""
-        logs = self.forward_backward(frames, prompt_mask, targets)
+        logs = self.forward_backward(frames, prompt_mask, targets, **masks)
         self.clip_and_step()
         return logs
 
-    def forward_backward(self, frames: torch.Tensor, prompt_mask: torch.Tensor, targets: torch.Tensor) -> dict[str, torch.Tensor]:
-        """Teacher fwd (no_grad) + student fwd + GT/KD loss + bwd + zclip: `0` host syncs (harness-owned code)."""
+    def forward_backward(
+        self,
+        frames: torch.Tensor,
+        prompt_mask: torch.Tensor,
+        targets: torch.Tensor,
+        *,
+        ignore_pixel_mask: torch.Tensor | None = None,
+        valid_frame_mask: torch.Tensor | None = None,
+        sample_weights: torch.Tensor | None = None,
+    ) -> dict[str, torch.Tensor]:
+        """Teacher fwd (no_grad) + student fwd + GT/KD loss + bwd + zclip: `0` host syncs (harness-owned code).
+
+        G10 unknown_void isolation (all optional; absent => the original step bit-for-bit):
+        `ignore_pixel_mask [B, T, H, W]` / `valid_frame_mask [B, T]` / `sample_weights [B]` go to the GT criterion
+        (main loss + isolated QM aux with global denominators); frame 0's ignore mask keeps void prompt pixels out
+        of the student's QM query seeding; `valid_frame_mask` restricts every KD term to known frames.
+        """
         self.optimizer.zero_grad(set_to_none=True)
+        crit_masks = {k: v for k, v in (("ignore_pixel_mask", ignore_pixel_mask), ("valid_frame_mask", valid_frame_mask),
+                                        ("sample_weights", sample_weights)) if v is not None}
+        if ignore_pixel_mask is not None or valid_frame_mask is not None:
+            # unknown_void label values (255 / NaN / garbage) are never read by any loss: zero them where void
+            void = torch.zeros(targets.shape, dtype=torch.bool, device=targets.device)
+            if ignore_pixel_mask is not None:
+                ign_t = ignore_pixel_mask.to(device=targets.device) > 0.5
+                void = void | (ign_t.unsqueeze(2) if ign_t.dim() == targets.dim() - 1 else ign_t).expand_as(targets)
+            if valid_frame_mask is not None:
+                vf_t = valid_frame_mask.to(device=targets.device).reshape(targets.shape[0], targets.shape[1])
+                void = void | (vf_t <= 0.5).reshape(targets.shape[0], targets.shape[1], *([1] * (targets.dim() - 2)))
+            targets = torch.where(void, torch.zeros_like(targets), targets)
         with torch.amp.autocast("cuda", dtype=self.cfg.amp_dtype, enabled=self.device.type == "cuda"):
             t_out = self.teacher(frames, prompt_mask)
-            s_out = self.student(frames, prompt_mask)
+            if ignore_pixel_mask is not None:
+                ign0 = ignore_pixel_mask[:, 0] if ignore_pixel_mask.dim() == 4 else ignore_pixel_mask[:, 0, 0]
+                s_out = self.student(frames, prompt_mask, ign0.reshape(prompt_mask.shape))
+            else:
+                s_out = self.student(frames, prompt_mask)
             loss_gt, _ = self.criterion(
                 s_out["mask_logits"], targets,
                 occ_logits=s_out.get("occ_logits"), aux_mask_logits=s_out.get("aux_mask_logits"),
@@ -1741,16 +1827,27 @@ class Phase7DistillHarness:
                     else {}
                 ),
                 return_metrics=False,
+                **crit_masks,
             )
             s_s4 = s_out.get("pass1_mask_logits_s4")
             t_s4 = t_out.get("pass1_mask_logits_s4")
             if not (isinstance(s_s4, torch.Tensor) and isinstance(t_s4, torch.Tensor) and s_s4.shape == t_s4.shape):
                 s_s4 = s_out["occ_logits"]
                 t_s4 = s_out["occ_logits"].detach()     # KL(x || x) == 0 exactly: inert s4 term
-            kd_sum, kd_terms = self.kd_fn(
-                s_out["mask_logits"], t_out["mask_logits"], s_out["occ_logits"], t_out["occ_logits"],
-                s_s4, t_s4, s_out["phase7_feat"], t_out["feat"], self.kd_weights,
-            )
+            if valid_frame_mask is None:
+                kd_sum, kd_terms = self.kd_fn(
+                    s_out["mask_logits"], t_out["mask_logits"], s_out["occ_logits"], t_out["occ_logits"],
+                    s_s4, t_s4, s_out["phase7_feat"], t_out["feat"], self.kd_weights,
+                )
+            else:
+                if self._kd_fn_masked is None:
+                    self._kd_fn_masked = (torch.compile(phase7_kd_terms_masked, fullgraph=True, dynamic=False)
+                                          if self.cfg.compile_kd else phase7_kd_terms_masked)
+                kd_sum, kd_terms = self._kd_fn_masked(
+                    s_out["mask_logits"], t_out["mask_logits"], s_out["occ_logits"], t_out["occ_logits"],
+                    s_s4, t_s4, s_out["phase7_feat"], t_out["feat"], self.kd_weights,
+                    valid_frame_mask.reshape(frames.shape[0], frames.shape[1]),
+                )
             loss = float(self.cfg.w_gt) * loss_gt.float() + kd_sum
         loss.backward()
         logs = {"loss": loss.detach(), "loss_gt": loss_gt.detach().float(), "kd_terms": kd_terms}

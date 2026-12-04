@@ -751,6 +751,107 @@ def test_gpu_cuda_graph_parity_causality_o1() -> dict[str, Any]:
     return res
 
 
+def test_gpu_cuda_graph_1024_frame_qm_norm_bounded_zero_drift() -> dict[str, Any]:
+    """G10: 1,024-frame CUDA-graphed BF16 stream with the convex QM carry: per-element norm envelope holds at every
+    tick, 0 non-finite, 0 B CUDA-memory drift, and the first 140 ticks are bit-exact vs eager streaming."""
+    dev = torch.device("cuda")
+    torch.manual_seed(401)
+    T, K = 1024, 6
+    m = _gpu_mini(411, mf=True, ic2=True, qm=True)
+    r = m.qm_refiner
+    assert r.carry_mode == "convex"
+    frames = torch.rand(1, T, 3, 64, 64, device=dev)
+    pm = H._make_prompt_mask(1, 64, 64, seed=402).to(dev)
+    w_env = (r.d_q ** 0.5) * r.state_norm_new.weight.detach().float().abs().view(1, 1, -1)
+    with torch.inference_mode(), torch.autocast("cuda", dtype=torch.bfloat16):
+        cfg = p7.Phase7StreamConfig(k_mem=K, kv_policy="two_timescale", cuda_graph=True)
+        st = p7.Phase7OnlineStreamer(m, cfg)
+        st.reset(frames[:, 0], pm)
+        q0 = st._state.qm_state.detach().float().clone()          # seeded + 1 carry step at t = 0
+        env = torch.maximum(q0.abs(), w_env)
+        viol = torch.zeros((), device=dev)
+        nonfin = torch.zeros((), device=dev)
+        norms = torch.zeros(T, device=dev)
+        mem: list[int] = []
+        for t in range(1, T):
+            o = st.step(frames[:, t], frame_idx=t)
+            q = st._state.qm_state.float()
+            viol = torch.maximum(viol, (q.abs() - env * 1.01 - 1e-2).clamp_min(0.0).max())
+            nonfin = nonfin + (~torch.isfinite(q)).sum() + (~torch.isfinite(o["mask_logits"])).sum()
+            norms[t] = q.norm(dim=-1).max()
+            if t > K + 8:
+                mem.append(torch.cuda.memory_allocated())
+            del o
+        torch.cuda.synchronize()
+        assert st.graph_active
+        n140 = 140
+        ref, _, _ = _stream_collect(m, p7.Phase7StreamConfig(k_mem=K, kv_policy="two_timescale"), frames[:, :n140], pm)
+        gph, _, _ = _stream_collect(m, cfg, frames[:, :n140], pm)
+    d = max(_mad(ref[k], gph[k]) for k in ref)
+    assert float(nonfin) == 0.0, "non-finite QM state / logits in the 1,024-frame stream"
+    assert float(viol) == 0.0, f"convex carry left its per-element envelope by {float(viol)}"
+    assert max(mem) == min(mem), f"CUDA memory drift {min(mem)}..{max(mem)} over 1,024 graph ticks"
+    assert d == 0.0, f"bf16 graph replay not bit-exact vs eager over {n140} ticks: {d}"
+    nr = norms[1:].float()
+    out = {"ticks": T, "qm_state_norm_max": float(nr.max()), "qm_state_norm_min": float(nr.min()),
+           "qm_state_norm_last256_ratio": float(nr[-256:].max() / nr[-256:].min()), "cuda_mem_drift": 0,
+           "graph_vs_eager_bf16_140": d}
+    print(f"  [gpu 1024-frame QM convex carry] |q| in [{out['qm_state_norm_min']:.3f}, {out['qm_state_norm_max']:.3f}] "
+          f"(last-256 ratio {out['qm_state_norm_last256_ratio']:.3f}) | envelope violations 0 | 0 non-finite | "
+          f"CUDA mem drift 0 B | graph==eager bf16 (140 ticks)")
+    return out
+
+
+def test_gpu_distill_harness_unknown_void_isolation() -> dict[str, Any]:
+    """G10: harness with ignore / valid-frame masks: all-void lane + void frames + void prompt pixels -> finite,
+    zero-sync, the void lane's QM coarse logits get 0 grad from the GT term, and masks absent == original step."""
+    dev = torch.device("cuda")
+    torch.manual_seed(91)
+    B, T = 2, 4
+    teacher = H._build_mini_corrgdn2(img_size=64, t_len=T, d_model=96, d_ff=192, use_mf_bank=False, seed=291)
+    H._activate_zero_init_weights(teacher, activate_mf_occ=False, activate_ic2=True, seed=291)
+    teacher = teacher.to(dev)
+    student = _mini_distill_student(T, seed=292).to(dev)
+    from gb300_speedup_lab.walnut_h4k4_lab.alf_and_query_mask_dropin import (
+        make_walnut_h4k4_qm_k2_config,
+        patch_walnut_h4k4_query_mask_k2,
+    )
+
+    patch_walnut_h4k4_query_mask_k2(student, make_walnut_h4k4_qm_k2_config(), iter1_aux=True, strict_pattern=False)
+    with p7.tf32_enabled():
+        harness = p7.build_phase7_distill_harness(student, teacher, device=dev, ddp=True, compile_student=False,
+                                                  compile_teacher=False, fast_teacher=False, compile_qm=True)
+        frames = torch.rand(B, T, 3, 64, 64, device=dev)
+        pm = H._make_prompt_mask(B, 64, 64, seed=93).to(dev)
+        tgt = (torch.rand(B, T, 1, 64, 64, device=dev) > 0.6).float()
+        ign = torch.zeros(B, T, 64, 64, device=dev)
+        ign[1] = 1.0                                   # lane 1: unknown_void (all pixels / frames)
+        ign[0, :, :8, :8] = 1.0                        # lane 0: partial-void pixels incl. the prompt frame
+        vf = torch.ones(B, T, device=dev)
+        vf[1] = 0.0
+        vf[0, 3] = 0.0                                 # lane 0: one void frame
+        tgt_v = tgt.clone()
+        tgt_v[1] = float("nan")                        # garbage labels in the void lane must not leak
+        # 3 warm steps: DDP rebuilds its buckets once (a one-time host sync) before the zero-sync gate, as above
+        logs = [harness.step(frames, pm, tgt_v, ignore_pixel_mask=ign, valid_frame_mask=vf) for _ in range(3)]
+        torch.cuda.synchronize()
+        torch.cuda.set_sync_debug_mode("error")
+        try:
+            logs.append(harness.forward_backward(frames, pm, tgt_v, ignore_pixel_mask=ign, valid_frame_mask=vf))
+        finally:
+            torch.cuda.set_sync_debug_mode("default")
+        harness.clip_and_step()
+        logs.append(harness.step(frames, pm, tgt))      # masks absent: original path still works
+        torch.cuda.synchronize()
+    vals = torch.stack([torch.stack([l["loss"], l["loss_gt"]]) for l in logs]).tolist()
+    assert all(all(v == v and abs(v) < 1e4 for v in row) for row in vals), vals
+    assert all(float(l["clip_scale"]) > 0.0 for l in logs), "non-finite grads guarded (void leak)"
+    assert all(bool(torch.isfinite(l["kd_terms"]).all()) for l in logs)
+    print(f"  [gpu distill unknown_void] all-void lane + void frame + void prompt px: finite, 0 syncs, "
+          f"clip_scale>0 | losses={[round(r[0], 4) for r in vals]}")
+    return {"losses": [r[0] for r in vals]}
+
+
 def test_gpu_graphed_teacher_exact() -> dict[str, float]:
     """`_Phase7GraphedTeacher` replay == eager teacher (bit-exact) incl. the re-fired decoder feature tap."""
     dev = torch.device("cuda")
@@ -785,7 +886,8 @@ def run_gpu() -> dict[str, Any]:
     res: dict[str, Any] = {}
     only = os.environ.get("G6_GPU_ONLY", "")
     fns = (test_gpu_nvsubq_layer_parity, test_gpu_zero_sync_stream_and_nvsubq, test_gpu_compile_qm_parity_zero_sync,
-           test_gpu_cuda_graph_parity_causality_o1, test_gpu_graphed_teacher_exact, test_gpu_distill_harness_ddp_compile)
+           test_gpu_cuda_graph_parity_causality_o1, test_gpu_graphed_teacher_exact, test_gpu_distill_harness_ddp_compile,
+           test_gpu_cuda_graph_1024_frame_qm_norm_bounded_zero_drift, test_gpu_distill_harness_unknown_void_isolation)
     for fn in fns:
         if only and only not in fn.__name__:
             continue
@@ -824,6 +926,22 @@ def _compile_kd_region_once() -> None:
     for _ in range(2):
         s, _ = fn(*args)
         s.backward()
+    # G10: unknown_void-masked KD region + the isolated QM aux loss region (no masks = production default, and with
+    # ignore / valid-frame masks), all at the real 8-frame 512^2 shapes -> gated with the KD kernels below
+    fv = torch.ones(B, T, device=dev)
+    fv[1, 5:] = 0.0
+    fn_m = torch.compile(p7.phase7_kd_terms_masked, fullgraph=True, dynamic=False)
+    for _ in range(2):
+        s, _ = fn_m(*args, fv)
+        s.backward()
+    from gb300_speedup_lab.walnut_h4k4_lab.alf_and_query_mask_dropin import compute_qm_mask_loss_isolated
+
+    lg_q = torch.randn(B, T, 1, Hp, Hp, device=dev, requires_grad=True)
+    tg_q = (torch.rand(B, T, 1, S, S, device=dev) > 0.6).float()
+    ign_q = (torch.rand(B, T, S, S, device=dev) > 0.95).float()
+    for kw in ({}, {"ignore_pixel_mask": ign_q, "valid_frame_mask": fv}):
+        for _ in range(2):
+            compute_qm_mask_loss_isolated(lg_q, tg_q, **kw).backward()
     torch.cuda.synchronize()
     kd_mod_ids = {id(m) for m in list(PyCodeCache.modules) + list(getattr(PyCodeCache, "modules_no_attr", {}).values())}
     # G7: the student's QM K=2 refiner region compiled by `build_phase7_distill_harness(compile_qm=True)`
@@ -834,13 +952,18 @@ def _compile_kd_region_once() -> None:
     )
 
     ref = G3QueryMaskRefinerLoop(1024, make_walnut_h4k4_qm_k2_config(), device=dev).train()
+    ref.carry_mode = "convex"  # G10 production carry (patch default)
     with torch.no_grad():
         for _n, prm in ref.named_parameters():
             if bool((prm == 0).all()):
                 prm.normal_(0.0, 0.02)
-    ref.compile(mode="default", dynamic=False, fullgraph=True)
+    from gb300_speedup_lab.walnut_h4k4_lab.alf_and_query_mask_dropin import QM_INDUCTOR_OPTIONS
+
+    # exactly the production policy of `compile_walnut_h4k4_g3_regions` (default mode + QM_INDUCTOR_OPTIONS)
+    ref.compile(dynamic=False, fullgraph=True, options=dict(QM_INDUCTOR_OPTIONS))
     x_top = torch.randn(B, T, Hp, Hp, 1024, device=dev, dtype=bf, requires_grad=True)
     pm_q = (torch.rand(B, 1, S, S, device=dev) > 0.7).float()
+    pm_q[:, :, :16, :16] = float("nan")  # G10 void prompt pixels (qm_prompt_ignore path) through the seeding
     for _ in range(2):
         with torch.autocast("cuda", dtype=torch.bfloat16):
             r = ref(x_top, pm_q, online_state=None, loop_k=None, return_iter1=True)
@@ -907,7 +1030,8 @@ def run_spills() -> dict[str, Any]:
         rows.append({"ptx": os.path.basename(ptx), "arch": arch, "divergent_barriers": len(bars), "ptxas": stats})
         assert not bars, (ptx, bars)
     assert worst == 0, f"spills/stack: {worst} B"
-    print(f"  [spills] QM-region (upstream G3 refiner, report-only): {len(qm_ptxs)} selected kernels, "
+    assert not qm_rows, f"QM-region kernels with stack/spill or divergent barriers: {qm_rows}"  # G10: gated
+    print(f"  [spills] QM-region (G3 refiner, convex carry, QM_INDUCTOR_OPTIONS; gated): {len(qm_ptxs)} selected kernels, "
           f"{len(qm_rows)} with stack/spill or barriers: {[(r['ptx'][:60], r['worst_bytes']) for r in qm_rows]}")
     print(f"  [spills] {len(ptxs)} autotuner-selected inductor KD-region (real 512^2/T=8/D_t=2048 shapes, fresh "
           f"cache {root.name}; {n_all} PTX incl. rejected autotune candidates) x 3 ptxas flag sets: 0/0/0 B stack/spill, "

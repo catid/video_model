@@ -240,12 +240,112 @@ def set_walnut_h4k4_alf_active(model: nn.Module, active: bool) -> bool:
 # =============================================================================
 
 
+QM_CARRY_MODES: tuple[str, ...] = ("legacy", "convex")
+QM_INDUCTOR_OPTIONS: dict[str, Any] = {"max_fusion_size": 16}
+
+
 class G3QueryMaskRefinerLoop(QueryMaskRefinerLoop):
     """`QueryMaskRefinerLoop` with an optional iter-1 coarse-logit tap (identical parameters & state_dict).
 
     `forward(..., return_iter1=True)` additionally returns the coarse logits after refinement iteration 1
-    (`[B, T, 1, Hp, Wp]`) for deep supervision; `return_iter1=False` is bit-identical to the base class.
+    (`[B, T, 1, Hp, Wp]`) for deep supervision.
+
+    Task G10 hardening (no new parameters):
+      * `carry_mode = "convex"`: causal state update `q_t = (1 - g) * q_{t-1} + g * RMSNorm_new(q_cur)` (FP32 mix,
+        `g = sigmoid(...)` in `(0, 1)`), reusing the gate's own `state_norm_new(q_cur)`.  A convex combination of
+        the previous state and an RMS-normalized candidate is norm-bounded for ANY stream length:
+        `|q_t[i]| <= max(|q_0[i]|, sqrt(D_q) * max_i |w_new[i]|)` (no drift / blow-up / collapse over 1,000+ frames).
+        `carry_mode = "legacy"` (class default, used by checkpoints / tests vs the base class) is the original
+        `q_{t-1} + g * (q_cur - q_{t-1})` and bit-identical to `QueryMaskRefinerLoop`.
+      * void-safe prompt seeding: prompt pixels that are non-finite or `> 1.5` (e.g. `void_255`, or NaN-marked by
+        `_g3_qm_forward(qm_prompt_ignore=...)`) are excluded from BOTH the FG readout and the BG/distractor
+        readout (bit-identical to the base seeding when no pixel is void).
     """
+
+    carry_mode: str = "legacy"
+
+    def _state_update(self, q_prev: torch.Tensor, q_cur: torch.Tensor) -> torch.Tensor:
+        cand_n = self.state_norm_new(q_cur)
+        gate_in = torch.cat([self.state_norm_prev(q_prev), cand_n], dim=-1)
+        g_f = torch.sigmoid(self.state_gate_proj(gate_in).float())
+        if self.carry_mode == "convex":
+            return ((1.0 - g_f) * q_prev.float() + g_f * cand_n.float()).to(dtype=q_cur.dtype)
+        g_t = g_f.to(dtype=q_cur.dtype)
+        return q_prev + g_t * (q_cur - q_prev)
+
+    def _step_single_frame(  # type: ignore[override]
+        self,
+        q_prev: torch.Tensor,
+        k_sp_t: torch.Tensor,
+        v_sp_t: torch.Tensor,
+        *,
+        loop_k: int,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        q_t, coarse, _ = self._step_single_frame_g3(q_prev, k_sp_t, v_sp_t, loop_k=loop_k)
+        return q_t, coarse
+
+    def _seed_queries_from_prompt(  # type: ignore[override]
+        self,
+        k0: torch.Tensor,
+        v0: torch.Tensor,
+        prompt_mask: torch.Tensor,
+        Hp: int,
+        Wp: int,
+    ) -> torch.Tensor:
+        """Base seeding with void isolation (see class docstring); identical ops / values when nothing is void."""
+        B, N, _ = k0.shape
+        if prompt_mask.ndim == 3:
+            pm = prompt_mask.unsqueeze(1)
+        elif prompt_mask.ndim == 4 and prompt_mask.shape[1] > 1:
+            pm = prompt_mask.amax(dim=1, keepdim=True)
+        else:
+            pm = prompt_mask
+        with _disable_autocast_ctx(k0.device):
+            pm_raw = pm.float()
+            void_px = (~torch.isfinite(pm_raw)) | (pm_raw > 1.5)
+            pm_f = torch.where(void_px, torch.zeros_like(pm_raw), pm_raw)
+            if pm_f.shape[-2:] != (Hp, Wp):
+                m0_max = F.adaptive_max_pool2d(pm_f, (Hp, Wp)).reshape(B, N)
+                void_c = F.adaptive_max_pool2d(void_px.float(), (Hp, Wp)).reshape(B, N) > 0.5
+            else:
+                m0_max = pm_f.reshape(B, N)
+                void_c = void_px.reshape(B, N)
+            m0_fg = (m0_max > 0.05) & ~void_c
+            excl_bg = m0_fg | void_c
+            has_fg = m0_fg.any(dim=-1, keepdim=True)  # [B, 1]
+            has_bg = (~excl_bg).any(dim=-1, keepdim=True)  # [B, 1]
+
+            k0_f = k0.float()
+            v0_f = v0.float()
+            q_base = self.base_queries.float().expand(B, -1, -1)
+            q_fg_b = q_base[:, : self.n_fg]
+            q_bg_b = q_base[:, self.n_fg :]
+            sc = self.d_q ** -0.5
+
+            fg_logits = torch.bmm(q_fg_b, k0_f.transpose(1, 2)) * sc  # [B, n_fg, N]
+            fg_logits = torch.where(has_fg.unsqueeze(1), fg_logits.masked_fill(~m0_fg.unsqueeze(1), -1e4), fg_logits)
+            fg_attn = torch.softmax(fg_logits, dim=-1)
+            q_fg_0 = q_fg_b + torch.bmm(fg_attn, v0_f) * has_fg.float().unsqueeze(-1)
+
+            k0_n = F.normalize(k0_f, p=2.0, dim=-1, eps=1e-6)
+            fg_w = m0_fg.float().unsqueeze(-1)
+            fg_proto = F.normalize(
+                (k0_n * fg_w).sum(dim=1, keepdim=True) / fg_w.sum(dim=1, keepdim=True).clamp_min(1e-4),
+                p=2.0,
+                dim=-1,
+                eps=1e-6,
+            )
+            sim_bg = (k0_n * fg_proto).sum(dim=-1)  # [B, N]
+            sim_bg = torch.where(has_fg, sim_bg, torch.zeros_like(sim_bg))
+            bg_logits = (
+                torch.bmm(q_bg_b, k0_f.transpose(1, 2)) * sc
+                + self.bg_sim_bias.float() * sim_bg.unsqueeze(1)
+            )
+            bg_logits = torch.where(has_bg.unsqueeze(1), bg_logits.masked_fill(excl_bg.unsqueeze(1), -1e4), bg_logits)
+            bg_attn = torch.softmax(bg_logits, dim=-1)
+            q_bg_0 = q_bg_b + torch.bmm(bg_attn, v0_f) * has_bg.float().unsqueeze(-1)
+
+            return torch.cat([q_fg_0, q_bg_0], dim=1)
 
     def _step_single_frame_g3(
         self,
@@ -272,9 +372,7 @@ class G3QueryMaskRefinerLoop(QueryMaskRefinerLoop):
             coarse_logits = coarse_logits + ms * self._compute_mask_logits(q_cur, k_sp_t)
             if k == 0:
                 coarse_iter1 = coarse_logits
-        gate_in = torch.cat([self.state_norm_prev(q_prev), self.state_norm_new(q_cur)], dim=-1)
-        g_t = torch.sigmoid(self.state_gate_proj(gate_in).float()).to(dtype=q_cur.dtype)
-        q_t = q_prev + g_t * (q_cur - q_prev)
+        q_t = self._state_update(q_prev, q_cur)
         coarse_logits = coarse_logits + self.mask_out_scale.float() * self._compute_mask_logits(q_t, k_sp_t)
         return q_t, coarse_logits, coarse_iter1
 
@@ -359,11 +457,14 @@ def _g3_qm_forward(
     *args: Any,
     online_state: torch.Tensor | None = None,
     qm_loop_k: int | None = None,
+    qm_prompt_ignore: torch.Tensor | None = None,
     **kwargs: Any,
 ) -> dict[str, Any]:
     """Outer `CorrHyena4DV3.forward` running `qm_refiner` on `taps[-1]` right before the decoder.
 
     Transparent to every inner layer (ALF `alf_*` / `eval_passes_override` kwargs, G1 trunk, upstream).
+    `qm_prompt_ignore` (optional, prompt-shaped, `> 0.5` = unknown / void): those prompt pixels are excluded from
+    the QM query seeding (FG and BG); the trunk / decoder still see the original `prompt_mask`.
     """
     bm = self.__dict__.get(_QM_TAG, None)
     inner = bm.orig_callable if isinstance(bm, _g1._G1BoundMethod) else types.MethodType(type(self).forward, self)
@@ -381,13 +482,18 @@ def _g3_qm_forward(
             )
     real_decoder = self._modules["decoder"]
     captured: dict[str, torch.Tensor] = {}
+    qm_prompt = prompt_mask
+    if qm_prompt_ignore is not None:
+        ign = qm_prompt_ignore.to(device=prompt_mask.device)
+        qm_prompt = torch.where(ign > 0.5, torch.full_like(prompt_mask, float("nan"), dtype=torch.float32),
+                                prompt_mask.float())
 
     def _decoder_bridge(*dec_args: Any, **dec_kwargs: Any) -> Any:
         if dec_args:
             taps_in, rest = dec_args[0], dec_args[1:]
         else:
             taps_in, rest = dec_kwargs["taps"], ()
-        res = refiner(taps_in[-1], prompt_mask, online_state=online_state, loop_k=qm_loop_k, return_iter1=want_it1)
+        res = refiner(taps_in[-1], qm_prompt, online_state=online_state, loop_k=qm_loop_k, return_iter1=want_it1)
         new_taps = [*taps_in[:-1], res[0]]
         if dec_args:
             dec_out = real_decoder(new_taps, *rest, **dec_kwargs)
@@ -598,8 +704,16 @@ def patch_walnut_h4k4_query_mask_k2(
     compile_refiner: bool = False,
     fullgraph: bool = True,
     strict_pattern: bool = True,
+    carry: str = "convex",
 ) -> dict[str, Any]:
-    """Mount `QueryMaskRefinerLoop(Q=16, K=2)` as the outermost, kwargs-transparent forward layer."""
+    """Mount `QueryMaskRefinerLoop(Q=16, K=2)` as the outermost, kwargs-transparent forward layer.
+
+    `carry`: `"convex"` (default, G10 norm-bounded `(1 - g) q + g RMSNorm(cand)` online state) or `"legacy"`.
+    NOTE: the carry rule is not stored in the state_dict -- QM-K2 checkpoints trained before G10 (legacy update)
+    must be re-mounted with `carry="legacy"` to keep their trained semantics.
+    """
+    if carry not in QM_CARRY_MODES:
+        raise ValueError(f"carry must be one of {QM_CARRY_MODES}, got {carry!r}")
     raw = _unwrap(model)
     _require_corrgdn2(raw)
     pat = _check_h_a_pattern(raw, strict_pattern)
@@ -611,6 +725,7 @@ def patch_walnut_h4k4_query_mask_k2(
         unpatch_walnut_h4k4_query_mask_k2(raw)
     ref_p = next(raw.parameters())
     refiner = G3QueryMaskRefinerLoop(int(raw.config.d_model), qm_cfg, device=ref_p.device)
+    refiner.carry_mode = carry
     refiner.train(raw.training)  # a freshly attached submodule must follow the host's train/eval mode
     raw.qm_refiner = refiner  # type: ignore[attr-defined]
     bm = _g1._G1BoundMethod(_g3_qm_forward, raw, None)
@@ -635,6 +750,7 @@ def patch_walnut_h4k4_query_mask_k2(
         "qm_params": int(refiner.param_count()),
         "iter1_aux": bool(iter1_aux),
         "compiled_refiner": bool(compile_refiner),
+        "carry": carry,
     }
 
 
@@ -677,7 +793,15 @@ def compile_walnut_h4k4_g3_regions(
     ref = getattr(raw, "qm_refiner", None)
     eff_mode = mode if mode is not None else ("reduce-overhead" if cudagraphs else "default")
     if isinstance(ref, nn.Module) and getattr(ref, "_compiled_call_impl", None) is None:
-        ref.compile(mode=eff_mode, dynamic=bool(dynamic), fullgraph=bool(fullgraph))
+        if eff_mode in ("default", "reduce-overhead"):
+            # G10: inductor otherwise fuses the mask-logit logsumexp backward into a 255-reg reduction that spills
+            # 252..616 B on sm_103a; QM_INDUCTOR_OPTIONS keeps every QM kernel at 0/0/0 B (-O3 and RA2).
+            opts = dict(QM_INDUCTOR_OPTIONS)
+            if eff_mode == "reduce-overhead":
+                opts["triton.cudagraphs"] = True
+            ref.compile(dynamic=bool(dynamic), fullgraph=bool(fullgraph), options=opts)
+        else:
+            ref.compile(mode=eff_mode, dynamic=bool(dynamic), fullgraph=bool(fullgraph))
         ref._g3_compile_mode = eff_mode  # type: ignore[attr-defined]
         out.append("qm_refiner")
     return out
@@ -993,18 +1117,166 @@ def build_walnut_h4k4_g3_optimizer(
 # =============================================================================
 
 
+def _pool_qm_targets(
+    target_masks: torch.Tensor, ignore_pixel_mask: torch.Tensor | None, shape: tuple[int, int, int, int, int]
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """`(tgt [B,T,1,Hp,Wp] fp32, void [B,T,1,Hp,Wp] bool)`: a coarse cell is void iff ANY of its pixels is ignored or
+    carries a non-finite target (`void_255`-masked / NaN / Inf lanes).  Full-res work is the same 2 passes as the
+    legacy loss (clamp + avg-pool; + max-pool of the ignore mask): non-finite and `> 1.5` (`void_255`) pixels propagate
+    into their cell's average as NaN and are detected there, then zeroed at coarse resolution (never reach a loss)."""
+    B, T, C, Hp, Wp = shape
+    tgt = target_masks.float()
+    if tgt.ndim == 4:
+        tgt = tgt.unsqueeze(2)
+    if tgt.shape[2] > C:
+        tgt = tgt.amax(dim=2, keepdim=True)
+    # `void_255`-style labels (> 1.5) are void even without an ignore mask (same rule as the QM seeding): mark them
+    # NaN, which propagates through clamp + avg-pool into their cell and is detected below
+    tgt = torch.where(tgt > 1.5, torch.full_like(tgt, float("nan")), tgt).clamp(0.0, 1.0)
+    H0, W0 = int(tgt.shape[-2]), int(tgt.shape[-1])
+    if (H0, W0) != (Hp, Wp):
+        tgt = F.adaptive_avg_pool2d(tgt.reshape(B * T, C, H0, W0), (Hp, Wp)).view(B, T, C, Hp, Wp)
+    void = ~torch.isfinite(tgt)
+    if ignore_pixel_mask is not None:
+        ign = ignore_pixel_mask.to(device=tgt.device).float()
+        if ign.ndim == 4:
+            ign = ign.unsqueeze(2)
+        if ign.shape[2] > 1:
+            ign = ign.amax(dim=2, keepdim=True)
+        if ign.shape[-2:] != (Hp, Wp):
+            ign = F.adaptive_max_pool2d(ign.reshape(B * T, 1, ign.shape[-2], ign.shape[-1]), (Hp, Wp)).view(B, T, 1, Hp, Wp)
+        void = void | (ign > 0.5)
+    return torch.where(void, torch.zeros_like(tgt), tgt), void
+
+
+def _qm_iso_terms(
+    qm_coarse_logits: torch.Tensor,
+    target_masks: torch.Tensor,
+    ignore_pixel_mask: torch.Tensor | None,
+    valid_frame_mask: torch.Tensor | None,
+    sample_weights: torch.Tensor | None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Local `(num_bce, num_dice, den[2])` of the isolated QM loss (pure tensor code, fullgraph-compilable)."""
+    B, T, C, Hp, Wp = qm_coarse_logits.shape
+    logits = qm_coarse_logits.float()
+    tgt, void = _pool_qm_targets(target_masks, ignore_pixel_mask, (B, T, C, Hp, Wp))
+    valid = ~void
+    if valid_frame_mask is not None:
+        valid = valid & (valid_frame_mask.to(device=logits.device).reshape(B, T, 1, 1, 1) > 0.5)
+    zero = torch.zeros_like(logits)
+    lg = torch.where(valid, logits, zero)
+    bce = torch.where(valid, F.binary_cross_entropy_with_logits(lg, tgt, reduction="none"), zero)
+    n_valid = valid.float().sum(dim=(1, 2, 3, 4))
+    has = (n_valid > 0).float()
+    if sample_weights is not None:
+        sw = sample_weights.float().to(device=logits.device).reshape(B)
+        sw = torch.where(torch.isfinite(sw) & (n_valid > 0), sw, torch.zeros_like(sw))
+    else:
+        sw = has
+    probs = torch.where(valid, torch.sigmoid(lg), zero)
+    tg = torch.where(valid, tgt, zero)
+    inter = (probs * tg).sum(dim=(1, 2, 3, 4))
+    denom = probs.sum(dim=(1, 2, 3, 4)) + tg.sum(dim=(1, 2, 3, 4))
+    dice = 1.0 - (2.0 * inter + 1.0) / (denom + 1.0)
+    num_bce = (sw * bce.sum(dim=(1, 2, 3, 4))).sum()
+    num_dice = (sw * has * dice).sum()
+    den = torch.stack([(sw * n_valid).sum(), (sw * has).sum()]).detach()
+    return num_bce, num_dice, den
+
+
+_QM_ISO_COMPILED: dict[str, Any] = {}
+
+
+def _qm_iso_terms_fn(cuda: bool) -> Callable[..., Any]:
+    """CUDA: one fullgraph inductor region (the ~40 tiny eager ops of the loss are launch-bound: 1.0 vs 0.65 ms)."""
+    if not cuda or torch.compiler.is_compiling():
+        return _qm_iso_terms
+    fn = _QM_ISO_COMPILED.get("fn")
+    if fn is None:
+        fn = torch.compile(_qm_iso_terms, fullgraph=True, dynamic=False)
+        _QM_ISO_COMPILED["fn"] = fn
+    return fn
+
+
+def compute_qm_mask_loss_isolated(
+    qm_coarse_logits: torch.Tensor,
+    target_masks: torch.Tensor,
+    *,
+    ignore_pixel_mask: torch.Tensor | None = None,
+    valid_frame_mask: torch.Tensor | None = None,
+    sample_weights: torch.Tensor | None = None,
+    sync_ddp_denoms: bool = True,
+    ddp_group: Any = None,
+    ddp_denoms_override: torch.Tensor | None = None,
+    ddp_world_size_override: int = 0,
+    compiled: bool = True,
+) -> torch.Tensor:
+    """Task G10 QM BCE + soft-Dice aux loss with `unknown_void` isolation and batch-global (DDP-synced) denominators.
+
+    * Void isolation: a coarse cell is valid iff its frame is valid and none of its pixels is ignored / non-finite;
+      invalid cells are removed with `torch.where` (never `x * 0`, so NaN / Inf in void pixels, frames or whole
+      lanes cannot leak into the value or the gradient).
+    * Global denominators (L0 standard): `BCE = sum_b w_b sum_valid bce / sum_b w_b n_valid_b` and
+      `Dice = sum_b w_b [n_valid_b > 0] dice_b / sum_b w_b [n_valid_b > 0]`.  Under DDP (`world_size > 1`) the two
+      denominators are summed with ONE detached `all_reduce(SUM)` and divided by `world_size`, so DDP's gradient
+      averaging yields the exact global-batch mean (no per-rank / per-frame / per-lane bias).  All-void lanes /
+      frames / batches contribute exactly 0 to numerators AND denominators (all-void batch => loss 0, grad 0).
+    * CUDA: the tensor part runs as one `torch.compile(fullgraph=True, dynamic=False)` region (`compiled=False` =
+      eager); each (shape, mask None-ness) combination is its own graph (fixed training shapes => compiled once).
+    * The DDP `all_reduce` runs only under grad mode: every rank of the group must call the loss in training steps.
+    """
+    fn = _qm_iso_terms_fn(bool(compiled) and qm_coarse_logits.is_cuda)
+    num_bce, num_dice, den = fn(qm_coarse_logits, target_masks, ignore_pixel_mask, valid_frame_mask, sample_weights)
+    inv_ws = 1.0
+    if ddp_denoms_override is not None and ddp_world_size_override > 0:
+        den = ddp_denoms_override.detach().to(device=den.device, dtype=torch.float32)
+        inv_ws = 1.0 / float(ddp_world_size_override)
+    elif (
+        sync_ddp_denoms
+        and torch.is_grad_enabled()  # validation / no_grad calls (possibly on a subset of ranks) never collective
+        and torch.distributed.is_available()
+        and torch.distributed.is_initialized()
+    ):
+        ws = torch.distributed.get_world_size(ddp_group)
+        if ws > 1:
+            den = den.clone()
+            torch.distributed.all_reduce(den, op=torch.distributed.ReduceOp.SUM, group=ddp_group)
+            inv_ws = 1.0 / float(ws)
+    den = den * inv_ws
+    return 0.5 * num_bce / den[0].clamp_min(1.0) + 0.5 * num_dice / den[1].clamp_min(1e-6)
+
+
 class VOSLossQ4Gen20DWithQMAux(nn.Module):
     """`(loss, metrics) = criterion(...)` + `w_c * L_qm(coarse) + w_1 * L_qm(iter-1)` (BCE+Dice @ s16).
 
     Masks (`ignore_pixel_mask`, `valid_frame_mask`, `sample_weights`) are shared with the main criterion.
     Absent QM tensors (plain model / eval) => exact passthrough of the wrapped criterion.
+    `qm_loss="isolated"` (default, Task G10): `compute_qm_mask_loss_isolated` (unknown_void isolation + DDP-global
+    denominators); `qm_loss="legacy"`: the original per-sample-mean `compute_qm_coarse_mask_loss`.
     """
 
-    def __init__(self, criterion: nn.Module, *, coarse_weight: float = 0.15, iter1_weight: float = 0.075) -> None:
+    def __init__(
+        self,
+        criterion: nn.Module,
+        *,
+        coarse_weight: float = 0.15,
+        iter1_weight: float = 0.075,
+        qm_loss: str = "isolated",
+        sync_ddp_denoms: bool = True,
+    ) -> None:
         super().__init__()
+        if qm_loss not in ("isolated", "legacy"):
+            raise ValueError(f"qm_loss must be 'isolated' or 'legacy', got {qm_loss!r}")
         self.criterion = criterion
         self.coarse_weight = float(coarse_weight)
         self.iter1_weight = float(iter1_weight)
+        self.qm_loss = qm_loss
+        self.sync_ddp_denoms = bool(sync_ddp_denoms)
+
+    def _qm_term(self, logits: torch.Tensor, target_masks: torch.Tensor, common: dict[str, Any]) -> torch.Tensor:
+        if self.qm_loss == "legacy":
+            return compute_qm_coarse_mask_loss(logits, target_masks, **common)
+        return compute_qm_mask_loss_isolated(logits, target_masks, sync_ddp_denoms=self.sync_ddp_denoms, **common)
 
     def forward(
         self,
@@ -1023,10 +1295,10 @@ class VOSLossQ4Gen20DWithQMAux(nn.Module):
         )
         extra: dict[str, torch.Tensor] = {}
         if qm_coarse_logits is not None and self.coarse_weight > 0.0:
-            extra["loss_qm_coarse"] = compute_qm_coarse_mask_loss(qm_coarse_logits, target_masks, **common)
+            extra["loss_qm_coarse"] = self._qm_term(qm_coarse_logits, target_masks, common)
             loss = loss + self.coarse_weight * extra["loss_qm_coarse"]
         if qm_coarse_logits_iter1 is not None and self.iter1_weight > 0.0:
-            extra["loss_qm_iter1"] = compute_qm_coarse_mask_loss(qm_coarse_logits_iter1, target_masks, **common)
+            extra["loss_qm_iter1"] = self._qm_term(qm_coarse_logits_iter1, target_masks, common)
             loss = loss + self.iter1_weight * extra["loss_qm_iter1"]
         if kwargs.get("return_metrics", True) and isinstance(metrics, dict):
             metrics = dict(metrics)
@@ -1060,26 +1332,46 @@ class WalnutH4K4G3StreamingModel(nn.Module):
       frame's `(slots, z_top)`; every later tick runs ONE pass with `alf_query_prev = f_{t-1}` injected
       only into query slot `W-1` (no 2-pass eval cost).  One cache entry per TTA view (`none` / `hflip` /
       `ms640`), matched on batch/shape + exact prompt + exact pinned slot-0 frame; a new object / video /
-      view starts fresh.  `reset()` clears all entries.
+      view starts fresh.  `reset()` clears all entries.  LRU refresh / eviction is by object identity (never
+      `list.remove`, whose `==` would compare the cached tensors).
+    * `track_ids` (optional, one hashable id per batch row): per-ROW carry keyed on `(track_id, view)` (+ exact
+      per-row prompt / pinned frame check), so dynamically regrouped batches (tracks swapping in / out of the
+      `B` rows across videos) reproduce isolated `B = 1` streams.  Rows are split into a carried and a fresh
+      sub-batch (at most 2 model calls per tick) and the outputs are re-assembled in the caller's row order
+      (outputs must be batch-major).  Eval-streaming path: the per-row `torch.equal` matching costs B host syncs
+      per tick and the variable sub-batching is not CUDA-graph capturable.
+    * `eval_passes_override`: passed through.  A caller value `!= 1` disables the 1-pass carry protocol for that
+      tick (plain forward with the caller's override); `1` / absent = the carry protocol above.
     * QM: per-window causal query state (seeded from the pinned prompt each tick); `qm_online_state`
       is passed through.  Non-ALF models are forwarded unchanged.
     """
 
     def __init__(
-        self, model: nn.Module, *, alf_query_carry: bool = True, n_new_per_tick: int = 1, max_views: int = 8
+        self,
+        model: nn.Module,
+        *,
+        alf_query_carry: bool = True,
+        n_new_per_tick: int = 1,
+        max_views: int = 8,
+        max_tracks: int = 256,
     ) -> None:
         super().__init__()
         self.model = model
         self.alf_query_carry = bool(alf_query_carry)
         self.n_new_per_tick = int(n_new_per_tick)
         self.max_views = int(max_views)
+        self.max_tracks = int(max_tracks)
         # One carry entry per TTA view / stream: matched on (B, H, W, device) + exact prompt + exact window slot-0
         # frame (the pinned prompt frame), so `hflip` / `ms640` views never cross-leak or thrash the cache.
         self._entries: list[dict[str, Any]] = []
-        self.stats = {"carry_ticks": 0, "fresh_ticks": 0, "passthrough_ticks": 0, "evictions": 0}
+        # Per-row carry (track_ids mode): (track_id, view_key) -> entry, insertion order = LRU order.
+        self._tracks: dict[tuple[Any, ...], dict[str, Any]] = {}
+        self.stats = {"carry_ticks": 0, "fresh_ticks": 0, "passthrough_ticks": 0, "evictions": 0,
+                      "track_rows_carried": 0, "track_rows_fresh": 0, "track_evictions": 0}
 
     def reset(self) -> None:
         self._entries.clear()
+        self._tracks.clear()
 
     def _match(self, key: tuple[Any, ...], prompt: torch.Tensor, frame0: torch.Tensor) -> dict[str, Any] | None:
         for e in self._entries:
@@ -1092,23 +1384,49 @@ class WalnutH4K4G3StreamingModel(nn.Module):
                 return e
         return None
 
-    def forward(self, frames_rgb: torch.Tensor, prompt_mask: torch.Tensor, **kwargs: Any) -> dict[str, Any]:
+    def _lru_touch(self, ent: dict[str, Any]) -> None:
+        """Move `ent` to the MRU end by identity (`list.remove` would `==`-compare the cached tensors)."""
+        for i, e in enumerate(self._entries):
+            if e is ent:
+                self._entries.append(self._entries.pop(i))
+                return
+        self._entries.append(ent)
+
+    def _use_carry(self, frames_rgb: torch.Tensor, kwargs: dict[str, Any]) -> bool:
         raw = _unwrap(self.model)
         alf = getattr(raw, "alf", None)
-        T = int(frames_rgb.shape[1])
-        use = (
+        epo = kwargs.get("eval_passes_override", None)
+        return bool(
             self.alf_query_carry
             and self.n_new_per_tick == 1
             and isinstance(alf, AttentionLatentFeedback)
             and alf.active
             and not raw.training
-            and T > 1
+            and int(frames_rgb.shape[1]) > 1
             and "alf_query_prev" not in kwargs
             and "alf_external_prev" not in kwargs
+            and (epo is None or int(epo) == 1)
         )
-        if not use:
+
+    @staticmethod
+    def _last_frame_prev(out: dict[str, Any]) -> tuple[list[torch.Tensor], torch.Tensor]:
+        slots = out.pop("alf_slots")
+        z_top = out.pop("alf_z_top")
+        return [s[:, -1:].detach().clone() for s in slots], z_top[:, -1:].detach().clone()
+
+    def forward(
+        self,
+        frames_rgb: torch.Tensor,
+        prompt_mask: torch.Tensor,
+        *,
+        track_ids: Iterable[Any] | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        if not self._use_carry(frames_rgb, kwargs):
             self.stats["passthrough_ticks"] += 1
             return self.model(frames_rgb, prompt_mask, **kwargs)
+        if track_ids is not None:
+            return self._forward_tracks(frames_rgb, prompt_mask, list(track_ids), kwargs)
         key = (tuple(frames_rgb.shape[:1]) + tuple(frames_rgb.shape[2:]), frames_rgb.device, frames_rgb.dtype)
         frame0 = frames_rgb[:, 0]
         ent = self._match(key, prompt_mask, frame0)
@@ -1121,9 +1439,7 @@ class WalnutH4K4G3StreamingModel(nn.Module):
             kw["eval_passes_override"] = 1
             self.stats["fresh_ticks"] += 1
         out = self.model(frames_rgb, prompt_mask, **kw)
-        slots = out.pop("alf_slots")
-        z_top = out.pop("alf_z_top")
-        prev = ([s[:, -1:].detach().clone() for s in slots], z_top[:, -1:].detach().clone())
+        prev = self._last_frame_prev(out)
         if ent is None:
             ent = {"key": key, "prompt": prompt_mask.detach().clone(), "frame0": frame0.detach().clone()}
             self._entries.append(ent)
@@ -1136,11 +1452,112 @@ class WalnutH4K4G3StreamingModel(nn.Module):
                         "max_views to >= objects x TTA views to keep every stream's f_{t-1} carry",
                         stacklevel=2,
                     )
-        else:  # LRU refresh
-            self._entries.remove(ent)
-            self._entries.append(ent)
+        else:  # LRU refresh (identity-safe)
+            self._lru_touch(ent)
         ent["prev"] = prev
         return out
+
+    # ---------------------------------------------------------------- per-row (track_ids) carry
+    def _forward_tracks(
+        self, frames_rgb: torch.Tensor, prompt_mask: torch.Tensor, tids: list[Any], kwargs: dict[str, Any]
+    ) -> dict[str, Any]:
+        B = int(frames_rgb.shape[0])
+        if len(tids) != B:
+            raise ValueError(f"track_ids has {len(tids)} entries for a batch of {B} rows")
+        if len(set(tids)) != B:
+            raise ValueError(f"track_ids must be unique within a batch, got {tids}")
+        view = (tuple(frames_rgb.shape[2:]), tuple(prompt_mask.shape[1:]), frames_rgb.device, frames_rgb.dtype)
+        rows_c: list[int] = []
+        rows_f: list[int] = []
+        ents: list[dict[str, Any] | None] = []
+        for b, tid in enumerate(tids):
+            e = self._tracks.get((tid, view))
+            if (
+                e is not None
+                and torch.equal(e["prompt"], prompt_mask[b : b + 1])
+                and torch.equal(e["frame0"], frames_rgb[b : b + 1, 0])
+            ):
+                rows_c.append(b)
+                ents.append(e)
+            else:
+                rows_f.append(b)
+                ents.append(None)
+        self.stats["track_rows_carried"] += len(rows_c)
+        self.stats["track_rows_fresh"] += len(rows_f)
+        parts: list[tuple[list[int], dict[str, Any]]] = []
+        for rows, carried in ((rows_c, True), (rows_f, False)):
+            if not rows:
+                continue
+            idx = torch.tensor(rows, device=frames_rgb.device, dtype=torch.long)
+            whole = len(rows) == B
+            fr = frames_rgb if whole else frames_rgb.index_select(0, idx)
+            pm = prompt_mask if whole else prompt_mask.index_select(0, idx.to(prompt_mask.device))
+            # per-row tensor kwargs (leading dim == B, e.g. valid_objects / id_perm / online_state) follow their rows
+            kw = {k: self._select_rows(v, rows, B) for k, v in kwargs.items()}
+            kw["alf_return_slots"] = True
+            if carried:
+                es = [ents[b] for b in rows]
+                n_slots = len(es[0]["prev"][0])
+                kw["alf_query_prev"] = (
+                    [torch.cat([e["prev"][0][j] for e in es], dim=0) for j in range(n_slots)],
+                    torch.cat([e["prev"][1] for e in es], dim=0),
+                )
+                self.stats["carry_ticks"] += 1
+            else:
+                kw["eval_passes_override"] = 1
+                self.stats["fresh_ticks"] += 1
+            out = self.model(fr, pm, **kw)
+            slots_p = out.pop("alf_slots")
+            z_p = out.pop("alf_z_top")
+            for i, b in enumerate(rows):
+                key = (tids[b], view)
+                e = ents[b]
+                if e is None:
+                    e = {"prompt": prompt_mask[b : b + 1].detach().clone(), "frame0": frames_rgb[b : b + 1, 0].detach().clone()}
+                # per-row CLONES (a view would pin the whole sub-batch's [B_sub, 1, N, D] x 2L slot storage)
+                e["prev"] = ([s[i : i + 1, -1:].detach().clone() for s in slots_p], z_p[i : i + 1, -1:].detach().clone())
+                self._tracks.pop(key, None)  # LRU: re-insert at the MRU end
+                self._tracks[key] = e
+            parts.append((rows, out))
+        while len(self._tracks) > self.max_tracks:
+            self._tracks.pop(next(iter(self._tracks)))
+            self.stats["track_evictions"] += 1
+        if len(parts) == 1:
+            return parts[0][1]
+        return self._merge_rows(parts, B)
+
+    @staticmethod
+    def _select_rows(v: Any, rows: list[int], B: int) -> Any:
+        if isinstance(v, torch.Tensor) and v.dim() > 0 and int(v.shape[0]) == B and len(rows) != B:
+            return v.index_select(0, torch.tensor(rows, device=v.device, dtype=torch.long))
+        return v
+
+    @classmethod
+    def _merge_rows(cls, parts: list[tuple[list[int], Any]], B: int) -> Any:
+        """Re-assemble per-sub-batch outputs into the caller's row order.
+
+        Contract: every tensor output is batch-major (dim 0 = rows of that sub-batch).  0-dim tensors / non-tensor
+        metadata must be identical across sub-batches (first part returned); any other tensor that cannot be merged
+        raises instead of being silently mis-assembled."""
+        (rows0, o0) = parts[0]
+        if isinstance(o0, dict):
+            return {k: cls._merge_rows([(r, o[k]) for r, o in parts], B) for k in o0 if all(k in o for _, o in parts)}
+        if isinstance(o0, (list, tuple)) and not isinstance(o0, str):
+            merged = [cls._merge_rows([(r, o[j]) for r, o in parts], B) for j in range(len(o0))]
+            return type(o0)(merged) if isinstance(o0, tuple) else merged
+        if isinstance(o0, torch.Tensor) and o0.dim() > 0 and all(
+            isinstance(o, torch.Tensor) and int(o.shape[0]) == len(r) and o.shape[1:] == o0.shape[1:] for r, o in parts
+        ):
+            full = o0.new_empty((B,) + tuple(o0.shape[1:]))
+            for r, o in parts:
+                full.index_copy_(0, torch.tensor(r, device=o.device, dtype=torch.long), o)
+            return full
+        if isinstance(o0, torch.Tensor) and o0.dim() > 0:
+            raise ValueError(
+                f"WalnutH4K4G3StreamingModel(track_ids=...): output tensor of shape {tuple(o0.shape)} is not batch-major "
+                f"over sub-batches of sizes {[len(r) for r, _ in parts]}; cannot re-assemble rows"
+            )
+        return o0  # 0-dim tensors / non-tensor metadata: identical across sub-batches by construction
 
 
 # =============================================================================
@@ -1411,6 +1828,8 @@ __all__ = [
     "G3QueryMaskRefinerLoop",
     "G3_ALF_FRONTIER_GROUP",
     "G3_QM_OUT_GATE_GROUP",
+    "QM_CARRY_MODES",
+    "QM_INDUCTOR_OPTIONS",
     "VOSLossQ4Gen20DWithQMAux",
     "WalnutH4K4G3StreamingModel",
     "apply_g1_fusions_preserving_g3_order",
@@ -1419,6 +1838,7 @@ __all__ = [
     "build_walnut_h4k4_gen20d_criterion",
     "canonicalize_walnut_h4k4_forward_chain",
     "compile_walnut_h4k4_g3_regions",
+    "compute_qm_mask_loss_isolated",
     "ensure_walnut_h4k4_g3_qm_outermost",
     "g3_aux_lr_targets",
     "g3_foreign_shard_param_ids",

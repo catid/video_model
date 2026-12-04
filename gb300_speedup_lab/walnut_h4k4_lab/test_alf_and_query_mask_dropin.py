@@ -619,7 +619,8 @@ def test_eval_vos_streaming_parity_and_alf_carry(pattern: tuple[str, ...], windo
     for t in range(1, len(vid)):
         ml, ol, info = ad.step_strict(vid[t], t)
         assert torch.isfinite(ml).all() and info["window_len"] <= window
-    assert wrapper.stats == {"carry_ticks": n_ticks - 1, "fresh_ticks": 1, "passthrough_ticks": 0, "evictions": 0}
+    assert {k: wrapper.stats[k] for k in ("carry_ticks", "fresh_ticks", "passthrough_ticks", "evictions")} == \
+        {"carry_ticks": n_ticks - 1, "fresh_ticks": 1, "passthrough_ticks": 0, "evictions": 0}
     assert rec.calls[0]["kw"].get("eval_passes_override") == 1
     # replay: each carried tick == direct model call with f_{t-1} from the PREVIOUS tick's last frame (causal)
     for k in range(1, n_ticks):
@@ -670,7 +671,8 @@ def test_eval_vos_streaming_alf_carry_per_tta_view(tta: str) -> None:
         ad.step_strict(vid[t], t)
     n_views = 2 if tta == "hflip" else 4
     n_ticks = len(vid) - 1
-    assert wrapper.stats == {"carry_ticks": n_views * (n_ticks - 1), "fresh_ticks": n_views, "passthrough_ticks": 0, "evictions": 0}
+    st4 = {k: wrapper.stats[k] for k in ("carry_ticks", "fresh_ticks", "passthrough_ticks", "evictions")}
+    assert st4 == {"carry_ticks": n_views * (n_ticks - 1), "fresh_ticks": n_views, "passthrough_ticks": 0, "evictions": 0}
     calls = rec.calls
     assert len(calls) == n_views * n_ticks
     for i in range(n_views, len(calls)):
@@ -908,3 +910,416 @@ def test_verify_g3_sharded_pre_seen_ids_invariance() -> None:
     # bug-hunter #2178 P3(a): every param is either replicated on all ranks or owned by exactly one rank
     assert set(counts.values()) <= {1, world}, collections.Counter(counts.values())
     assert any(c == 1 for c in counts.values()), "sharding must split some matrices/experts across ranks"
+
+
+# =============================================================================
+# 10. Task G9-A Bug 3 (streaming wrapper) + Task G10 (QM-K2 hardening) -- CPU unless marked
+# =============================================================================
+
+
+class _StubALFModel(nn.Module):
+    """Row-independent stand-in with a real (active) `AttentionLatentFeedback`: outputs are a deterministic function
+    of each row's frames / prompt / carried `alf_query_prev` (exact fp32, batch-composition invariant)."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.alf = alf_mod.AttentionLatentFeedback(8, 1, _small_alf_cfg())
+        self.calls: list[dict[str, Any]] = []
+        self.eval()
+
+    def forward(self, frames: torch.Tensor, prompt: torch.Tensor, *, alf_return_slots: bool = False,
+                alf_query_prev: Any = None, eval_passes_override: int | None = None, **kw: Any) -> dict[str, Any]:
+        B, T = int(frames.shape[0]), int(frames.shape[1])
+        base = frames.double().mean(dim=(2, 3, 4)) + prompt.double().mean(dim=tuple(range(1, prompt.dim())))[:, None]
+        if alf_query_prev is not None:
+            carry = alf_query_prev[1].double().reshape(B, -1).sum(1) + sum(s.double().reshape(B, -1).sum(1) for s in alf_query_prev[0])
+            base = base + 0.25 * torch.tanh(carry)[:, None]
+        ml = base.float()
+        self.calls.append({"B": B, "carried": alf_query_prev is not None, "epo": eval_passes_override, "kw": dict(kw)})
+        out: dict[str, Any] = {"mask_logits": ml.view(B, T, 1, 1, 1).expand(B, T, 1, 2, 2).contiguous(),
+                               "per_row_meta": torch.arange(B, dtype=torch.float32), "scalar_meta": 7}
+        if alf_return_slots:
+            out["alf_slots"] = [ml[:, :, None] * (j + 1) for j in range(2)]
+            out["alf_z_top"] = ml[:, :, None, None]
+        return out
+
+
+def _stub_clip(seed: int, T: int = 3, S: int = 4) -> tuple[torch.Tensor, torch.Tensor]:
+    g = torch.Generator().manual_seed(seed)
+    return torch.randn(1, 12, 3, S, S, generator=g), (torch.rand(1, 1, S, S, generator=g) > 0.5).float()
+
+
+def _window(clip: torch.Tensor, t: int, T: int = 3) -> torch.Tensor:
+    """Pinned slot-0 frame + the last T-1 frames ending at t (sliding-window adapter layout)."""
+    idx = [0] + [max(1, t - T + 2 + i) for i in range(T - 1)]
+    return clip[:, idx]
+
+
+def test_streaming_lru_identity_abb_and_eviction_no_tensor_eq_crash() -> None:
+    m = _StubALFModel()
+    w = g3.WalnutH4K4G3StreamingModel(m, max_views=2)
+    (ca, pa), (cb, pb), (cc, pc) = _stub_clip(1), _stub_clip(2), _stub_clip(3)
+    w(_window(ca, 1), pa)
+    w(_window(cb, 1), pb)
+    w(_window(cb, 2), pb)                 # A, B, B: LRU refresh of the 2nd entry (old `list.remove` -> tensor ==)
+    w(_window(ca, 2), pa)                 # A carried, moved to MRU
+    assert w.stats["fresh_ticks"] == 2 and w.stats["carry_ticks"] == 2 and w.stats["evictions"] == 0
+    assert [e is w._entries[i] for i, e in enumerate(w._entries)] == [True, True]
+    with pytest.warns(UserWarning, match="evicted a carry entry"):
+        w(_window(cc, 1), pc)             # C evicts the LRU entry (= B)
+    w(_window(ca, 3), pa)                 # A still cached
+    w(_window(cb, 3), pb)                 # B was evicted -> fresh
+    assert w.stats["evictions"] == 2 and w.stats["carry_ticks"] == 3 and w.stats["fresh_ticks"] == 4
+    assert [c["carried"] for c in m.calls] == [False, False, True, True, False, True, False]
+
+
+def test_streaming_eval_passes_override_pass_through() -> None:
+    m = _StubALFModel()
+    w = g3.WalnutH4K4G3StreamingModel(m)
+    clip, pm = _stub_clip(4)
+    w(_window(clip, 1), pm, eval_passes_override=2)          # caller override != 1 -> plain passthrough
+    assert m.calls[-1]["epo"] == 2 and not m.calls[-1]["carried"] and w.stats["passthrough_ticks"] == 1
+    w(_window(clip, 1), pm, eval_passes_override=1)          # == 1 -> carry protocol (fresh tick)
+    w(_window(clip, 2), pm, eval_passes_override=1)          # carried tick keeps the caller's override
+    assert [c["epo"] for c in m.calls[1:]] == [1, 1] and m.calls[2]["carried"]
+    w(_window(clip, 3), pm, track_ids=["x"], eval_passes_override=3)
+    assert m.calls[-1]["epo"] == 3 and "track_ids" not in m.calls[-1]["kw"]
+
+
+def test_streaming_track_ids_dynamic_regroup_exact_vs_isolated_b1() -> None:
+    clips = {f"trk{i}": _stub_clip(10 + i) for i in range(5)}
+    # reference: every track streamed alone (B = 1, legacy batch-keyed carry)
+    ref: dict[str, list[torch.Tensor]] = {}
+    for tid, (clip, pm) in clips.items():
+        wr = g3.WalnutH4K4G3StreamingModel(_StubALFModel())
+        ref[tid] = [wr(_window(clip, t), pm)["mask_logits"] for t in range(1, 9)]
+    # regrouped batches: tracks swap in / out of the rows, order changes, new tracks join late
+    sched = [["trk0", "trk1"], ["trk1", "trk2", "trk0"], ["trk3", "trk0"], ["trk2", "trk3", "trk1", "trk0"],
+             ["trk4", "trk2"], ["trk0", "trk4", "trk3", "trk1", "trk2"], ["trk1"], ["trk4", "trk0", "trk1"]]
+    ticks = {tid: 0 for tid in clips}
+    m = _StubALFModel()
+    w = g3.WalnutH4K4G3StreamingModel(m)
+    n_checked = 0
+    for rows in sched:
+        frames, pms, ts = [], [], []
+        for tid in rows:
+            ticks[tid] += 1
+            clip, pm = clips[tid]
+            frames.append(_window(clip, ticks[tid]))
+            pms.append(pm)
+            ts.append(ticks[tid])
+        out = w(torch.cat(frames), torch.cat(pms), track_ids=rows, online_state=torch.arange(len(rows)).float())
+        assert out["scalar_meta"] == 7
+        for b, tid in enumerate(rows):
+            assert torch.equal(out["mask_logits"][b : b + 1], ref[tid][ts[b] - 1]), (tid, ts[b])
+            n_checked += 1
+        carried = [ticks[tid] > 1 for tid in rows]
+        pos_c = {b: i for i, b in enumerate([b for b in range(len(rows)) if carried[b]])}
+        pos_f = {b: i for i, b in enumerate([b for b in range(len(rows)) if not carried[b]])}
+        exp_meta = torch.tensor([float(pos_c[b] if carried[b] else pos_f[b]) for b in range(len(rows))])
+        assert torch.equal(out["per_row_meta"], exp_meta)   # per-row tensors re-assembled in the caller's order
+    assert n_checked == sum(len(r) for r in sched)
+    assert w.stats["track_rows_fresh"] == 5 and w.stats["track_rows_carried"] == n_checked - 5
+    # every mixed tick ran exactly 2 sub-batch calls; per-row tensor kwargs followed their rows
+    assert all(c["kw"]["online_state"].numel() == c["B"] for c in m.calls)
+    # a re-used track id with a NEW prompt starts fresh (no cross-video leak)
+    clip, pm = clips["trk0"]
+    w(_window(clip, 2), 1.0 - pm, track_ids=["trk0"])
+    assert not m.calls[-1]["carried"]
+    with pytest.raises(ValueError, match="unique"):
+        w(torch.cat([_window(clip, 1)] * 2), torch.cat([pm] * 2), track_ids=["a", "a"])
+    with pytest.raises(ValueError, match="entries for a batch"):
+        w(_window(clip, 1), pm, track_ids=["a", "b"])
+
+
+def test_streaming_track_lru_cap() -> None:
+    m = _StubALFModel()
+    w = g3.WalnutH4K4G3StreamingModel(m, max_tracks=2)
+    clips = [_stub_clip(30 + i) for i in range(3)]
+    for i, (c, p) in enumerate(clips):
+        w(_window(c, 1), p, track_ids=[i])
+    assert len(w._tracks) == 2 and w.stats["track_evictions"] == 1
+    w(_window(clips[0][0], 2), clips[0][1], track_ids=[0])       # evicted -> fresh
+    w(_window(clips[2][0], 2), clips[2][1], track_ids=[2])       # cached -> carried
+    assert [c["carried"] for c in m.calls[-2:]] == [False, True]
+    # per-row carry entries are standalone clones (never views pinning a whole sub-batch's storage)
+    for e in w._tracks.values():
+        for t_ in [*e["prev"][0], e["prev"][1]]:
+            assert t_.untyped_storage().nbytes() == t_.numel() * t_.element_size()
+    with pytest.raises(ValueError, match="not batch-major"):
+        g3.WalnutH4K4G3StreamingModel._merge_rows([([0], torch.zeros(3, 1)), ([1, 2], torch.zeros(3, 2))], 3)
+    w.reset()
+    assert not w._tracks and not w._entries
+
+
+# ---------------------------------------------------------------- G10 QM-K2: convex carry / norm bound / causality
+
+
+def _qm_stream(r: Any, x: torch.Tensor, pm: torch.Tensor) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
+    st = None
+    qs, cs = [], []
+    with torch.no_grad():
+        for t in range(x.shape[1]):
+            _, c, st = r(x[:, t : t + 1], pm, online_state=st)[:3]
+            qs.append(st)
+            cs.append(c)
+    return qs, cs
+
+
+def test_qm_convex_carry_1024_frame_norm_bounded_and_legacy_default() -> None:
+    torch.manual_seed(3)
+    cfg = _small_qm_cfg(out_gate_init=0.5, delta_gate_init=1.0)
+    r = g3.G3QueryMaskRefinerLoop(64, cfg).eval()
+    assert r.carry_mode == "legacy"                 # class default stays bit-identical to the base class
+    with torch.no_grad():                           # adversarial: wide-open gate, big residual updates
+        r.state_gate_proj.bias.fill_(4.0)
+        r.state_norm_new.weight.uniform_(0.5, 1.5)
+        for lin in (r.ffn_w2, r.ca_o, r.sa_o):
+            lin.weight.mul_(30.0)
+    T = 1024
+    x = torch.randn(1, T, 2, 2, 64) * 5.0
+    pm = (torch.rand(1, 1, 16, 16) > 0.5).float()
+    r.carry_mode = "convex"
+    qs, cs = _qm_stream(r, x, pm)
+    with torch.no_grad():
+        q0 = r._seed_queries_from_prompt(r.sp_k_norm(r.sp_k_proj(x[:, 0].reshape(1, 4, 64))), r.sp_v_proj(x[:, 0].reshape(1, 4, 64)), pm, 2, 2)
+    bound = torch.maximum(q0.abs(), (64 ** 0.5) * r.state_norm_new.weight.abs().view(1, 1, -1)) * (1 + 1e-5) + 1e-6
+    norms = torch.stack([q.norm(dim=-1).max() for q in qs])
+    assert all(torch.isfinite(q).all() for q in qs) and all(torch.isfinite(c).all() for c in cs)
+    assert all(bool((q.abs() <= bound).all()) for q in qs), "convex carry left the per-element bound"
+    rms = torch.stack([q.pow(2).mean().sqrt() for q in qs])
+    assert float(rms[-256:].max() / rms[-256:].min()) < 4.0          # no collapse / blow-up in the steady state
+    # the legacy additive carry with the same adversarial weights is NOT bounded by the same envelope
+    r.carry_mode = "legacy"
+    ql, _ = _qm_stream(r, x[:, :256], pm)
+    assert float(torch.stack([q.norm(dim=-1).max() for q in ql]).max()) > float(norms[:256].max())
+
+
+def test_qm_convex_carry_streaming_equals_full_clip_and_causal() -> None:
+    torch.manual_seed(4)
+    r = g3.G3QueryMaskRefinerLoop(64, _small_qm_cfg(out_gate_init=0.3, delta_gate_init=0.5)).eval()
+    r.carry_mode = "convex"
+    x = torch.randn(2, 12, 3, 4, 64)
+    pm = (torch.rand(2, 1, 24, 32) > 0.6).float()
+    with torch.no_grad():
+        xf, cf, sf, itf = r(x, pm, return_iter1=True)
+        xr, cr, sr = r(x, pm)                                   # base forward path uses the same carry
+    assert torch.equal(cf, cr) and torch.equal(sf, sr) and torch.equal(xf, xr)
+    qs, cs = _qm_stream(r, x, pm)
+    torch.testing.assert_close(torch.cat(cs, 1), cf, atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(qs[-1], sf, atol=1e-5, rtol=1e-5)
+    x2 = x.clone()
+    x2[:, 7:] = torch.randn_like(x2[:, 7:])
+    with torch.no_grad():
+        b = r(x2, pm, return_iter1=True)
+    assert torch.equal(b[1][:, :7], cf[:, :7]) and not torch.equal(b[1][:, 7:], cf[:, 7:])
+
+
+def test_patch_qm_default_convex_and_legacy_option() -> None:
+    with pytest.raises(ValueError, match="carry must be one of"):
+        g3.patch_walnut_h4k4_query_mask_k2(nn.Module(), carry="bogus")
+    assert g3.QM_CARRY_MODES == ("legacy", "convex")
+
+
+# ---------------------------------------------------------------- G10 QM-K2: void-safe query seeding
+
+
+def test_qm_seeding_void_isolation() -> None:
+    torch.manual_seed(5)
+    cfg = _small_qm_cfg()
+    base = QueryMaskRefinerLoop(64, cfg).eval()
+    r = g3.G3QueryMaskRefinerLoop(64, cfg).eval()
+    r.load_state_dict(base.state_dict())
+    B, Hp, Wp = 2, 4, 6
+    k0, v0 = torch.randn(B, Hp * Wp, 64), torch.randn(B, Hp * Wp, 64)
+    pm = (torch.rand(B, 1, Hp * 4, Wp * 4) > 0.6).float()
+    with torch.no_grad():
+        assert torch.equal(r._seed_queries_from_prompt(k0, v0, pm, Hp, Wp), base._seed_queries_from_prompt(k0, v0, pm, Hp, Wp))
+        pv = pm.clone()
+        pv[:, :, :8, :8] = 255.0                             # void_255 block = coarse cells (0,0),(0,1),(1,0),(1,1)
+        q_v = r._seed_queries_from_prompt(k0, v0, pv, Hp, Wp)
+        pn = pm.clone()
+        pn[:, :, :8, :8] = float("nan")                      # NaN-marked (qm_prompt_ignore path)
+        assert torch.equal(r._seed_queries_from_prompt(k0, v0, pn, Hp, Wp), q_v)
+        void_cells = torch.zeros(Hp, Wp, dtype=torch.bool)
+        void_cells[:2, :2] = True
+        k1, v1 = k0.clone(), v0.clone()
+        k1[:, void_cells.reshape(-1)] += 100.0 * torch.randn_like(k1[:, void_cells.reshape(-1)])
+        v1[:, void_cells.reshape(-1)] += 100.0 * torch.randn_like(v1[:, void_cells.reshape(-1)])
+        q_v1 = r._seed_queries_from_prompt(k1, v1, pv, Hp, Wp)
+        torch.testing.assert_close(q_v1, q_v, atol=1e-5, rtol=1e-5)    # void cells get zero FG AND BG weight
+        allv = torch.full_like(pm, 255.0)                   # all-void lane: base queries only, finite
+        q_a = r._seed_queries_from_prompt(k0, v0, allv, Hp, Wp)
+        assert torch.isfinite(q_a).all() and torch.equal(q_a, r.base_queries.expand(B, -1, -1).float())
+
+
+# ---------------------------------------------------------------- G10 QM-K2: unknown_void loss isolation
+
+
+def _qm_loss_inputs(seed: int, B: int = 4, T: int = 3, Hp: int = 4, Wp: int = 4, S: int = 16):
+    g = torch.Generator().manual_seed(seed)
+    lg = torch.randn(B, T, 1, Hp, Wp, generator=g) * 2.0
+    tgt = (torch.rand(B, T, 1, S, S, generator=g) > 0.6).float()
+    ign = (torch.rand(B, T, S, S, generator=g) > 0.9).float()
+    return lg, tgt, ign
+
+
+def _loss_and_grad(lg: torch.Tensor, tgt: torch.Tensor, **kw: Any) -> tuple[torch.Tensor, torch.Tensor]:
+    x = lg.detach().clone().requires_grad_(True)
+    loss = g3.compute_qm_mask_loss_isolated(x, tgt, **kw)
+    loss.backward()
+    return loss.detach(), x.grad
+
+
+def test_qm_loss_void_lane_frame_and_pixel_isolation() -> None:
+    lg, tgt, ign = _qm_loss_inputs(0)
+    # mixed valid + all-void lane (garbage NaN / 255 targets + NaN logits in the void lane): == valid-only batch
+    lg_m, tgt_m, ign_m = lg.clone(), tgt.clone(), ign.clone()
+    ign_m[3] = 1.0
+    tgt_m[3] = float("nan")
+    lg_m[3] = float("nan")
+    l_m, g_m = _loss_and_grad(lg_m, tgt_m, ignore_pixel_mask=ign_m)
+    l_v, g_v = _loss_and_grad(lg[:3], tgt[:3], ignore_pixel_mask=ign[:3])
+    assert torch.isfinite(l_m) and torch.isfinite(g_m).all()
+    torch.testing.assert_close(l_m, l_v, atol=1e-6, rtol=1e-6)
+    torch.testing.assert_close(g_m[:3], g_v, atol=1e-7, rtol=1e-6)
+    assert float(g_m[3].abs().max()) == 0.0
+    # partial-void frames via valid_frame_mask == dropping those frames (global, not per-frame, denominators)
+    vf = torch.ones(4, 3)
+    vf[1, 2] = 0.0
+    lg_f, tgt_f = lg.clone(), tgt.clone()
+    lg_f[1, 2] = float("inf")
+    l_f, g_f = _loss_and_grad(lg_f, tgt_f, ignore_pixel_mask=ign, valid_frame_mask=vf)
+    assert torch.isfinite(l_f) and torch.isfinite(g_f).all() and float(g_f[1, 2].abs().max()) == 0.0
+    ign_f = ign.clone()
+    ign_f[1, 2] = 1.0
+    l_f2, g_f2 = _loss_and_grad(lg, tgt, ignore_pixel_mask=ign_f)
+    torch.testing.assert_close(l_f, l_f2, atol=1e-6, rtol=1e-6)
+    torch.testing.assert_close(g_f, g_f2, atol=1e-7, rtol=1e-6)
+    # pixel-level: void pixels' target value / NaN never matters
+    tgt_p = tgt.clone()
+    tgt_p[ign.unsqueeze(2).expand_as(tgt) > 0.5] = float("nan")
+    l_p, g_p = _loss_and_grad(lg, tgt_p, ignore_pixel_mask=ign)
+    l_q, g_q = _loss_and_grad(lg, tgt, ignore_pixel_mask=ign)
+    assert torch.equal(l_p, l_q) and torch.equal(g_p, g_q)
+    # void_255 labels without an ignore mask == the same pixels given as an ignore mask (loss/seeding agree)
+    tgt_255 = tgt.clone()
+    ign_255 = torch.zeros_like(ign)
+    tgt_255[0, 1, 0, :5, :7] = 255.0
+    ign_255[0, 1, :5, :7] = 1.0
+    l_a, g_a = _loss_and_grad(lg, tgt_255)
+    l_b, g_b = _loss_and_grad(lg, tgt, ignore_pixel_mask=ign_255)
+    assert torch.equal(l_a, l_b) and torch.equal(g_a, g_b)
+    # all-void batch: exactly 0 loss and 0 grad
+    l_0, g_0 = _loss_and_grad(lg, tgt, ignore_pixel_mask=torch.ones_like(ign))
+    assert float(l_0) == 0.0 and float(g_0.abs().max()) == 0.0
+
+
+def test_qm_loss_global_denominators_match_ddp_average() -> None:
+    lg, tgt, ign = _qm_loss_inputs(1, B=4)
+    l_all, g_all = _loss_and_grad(lg, tgt, ignore_pixel_mask=ign)
+    # 2 simulated ranks with uneven valid counts: per-rank losses use the synced (summed) denominators / world_size
+    halves = [(slice(0, 1), None), (slice(1, 4), None)]
+    dens = []
+    for sl, _ in halves:
+        n_valid, has = [], []
+        lg_h, tgt_h, ign_h = lg[sl], tgt[sl], ign[sl]
+        _, void = g3._pool_qm_targets(tgt_h, ign_h, tuple(lg_h.shape))
+        nv = (~void).float().sum(dim=(1, 2, 3, 4))
+        dens.append(torch.stack([nv.sum(), (nv > 0).float().sum()]))
+    den_sum = dens[0] + dens[1]
+    grads = []
+    for sl, _ in halves:
+        _, g_r = _loss_and_grad(lg[sl], tgt[sl], ignore_pixel_mask=ign[sl], ddp_denoms_override=den_sum,
+                                ddp_world_size_override=2)
+        grads.append(g_r)
+    g_ddp = torch.cat(grads, 0) / 2.0                       # DDP averages the per-rank gradients
+    torch.testing.assert_close(g_ddp, g_all, atol=1e-8, rtol=1e-5)
+
+
+def test_qm_aux_wrapper_isolated_default_and_legacy_option() -> None:
+    lg, tgt, ign = _qm_loss_inputs(2)
+
+    class _Crit(nn.Module):
+        def forward(self, ml: torch.Tensor, tm: torch.Tensor, **kw: Any) -> tuple[torch.Tensor, dict]:
+            return ml.float().mean() * 0.0, {}
+
+    w_iso = g3.VOSLossQ4Gen20DWithQMAux(_Crit())
+    w_leg = g3.VOSLossQ4Gen20DWithQMAux(_Crit(), qm_loss="legacy")
+    assert w_iso.qm_loss == "isolated"
+    l_iso, _ = w_iso(lg, tgt, qm_coarse_logits=lg, ignore_pixel_mask=ign, return_metrics=False)
+    l_leg, _ = w_leg(lg, tgt, qm_coarse_logits=lg, ignore_pixel_mask=ign, return_metrics=False)
+    ref_iso = 0.15 * g3.compute_qm_mask_loss_isolated(lg, tgt, ignore_pixel_mask=ign)
+    ref_leg = 0.15 * g3.compute_qm_coarse_mask_loss(lg, tgt, ignore_pixel_mask=ign)
+    assert torch.equal(l_iso, ref_iso) and torch.equal(l_leg, ref_leg)
+    with pytest.raises(ValueError, match="qm_loss"):
+        g3.VOSLossQ4Gen20DWithQMAux(_Crit(), qm_loss="x")
+
+
+@CUDA
+def test_qm_convex_carry_1024_frames_gpu_zero_vram_drift_and_bf16_bounded() -> None:
+    dev = torch.device("cuda")
+    torch.manual_seed(6)
+    r = g3.G3QueryMaskRefinerLoop(128, _small_qm_cfg(out_gate_init=0.5, delta_gate_init=1.0)).to(dev).eval()
+    r.carry_mode = "convex"
+    with torch.no_grad():
+        r.state_gate_proj.bias.fill_(3.0)
+    pm = (torch.rand(1, 1, 64, 64, device=dev) > 0.5).float()
+    xs = torch.randn(1024, 1, 1, 8, 8, 128, device=dev) * 4.0
+    st = None
+    mem: list[int] = []
+    nmax = 0.0
+    with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.bfloat16):
+        for t in range(1024):
+            _, c, st = r(xs[t], pm, online_state=st)[:3]
+            if t >= 8:
+                mem.append(torch.cuda.memory_allocated(dev))
+            if t % 128 == 127:
+                nmax = max(nmax, float(st.float().norm(dim=-1).max()))
+                assert torch.isfinite(st).all() and torch.isfinite(c).all()
+    w_bound = float((128 ** 0.5) * r.state_norm_new.weight.abs().max())
+    assert nmax <= (128 ** 0.5) * w_bound * 1.02 + 1.0
+    assert max(mem) == min(mem), "VRAM drift over the 1,024-frame stream"
+
+
+@CUDA
+def test_streaming_track_ids_regroup_real_model_vs_isolated_b1() -> None:
+    """Real mini 4H:4A + ALF + QM (eval): dynamically regrouped `track_ids` batches == isolated B=1 carry streams."""
+    dev = torch.device("cuda")
+    m = _mini(PATTERNS[0], dev, extra={"t_len": 16})
+    g3.apply_walnut_h4k4_g3_stack(m, alf_cfg=_small_alf_cfg(), qm_cfg=_small_qm_cfg())
+    with torch.no_grad():
+        m.qm_refiner.out_gate.fill_(0.5)
+        m.qm_refiner.delta_gates.fill_(0.5)
+        m.alf.frontier_proj_up.normal_(0.0, 0.05)
+    m.eval()
+    g = torch.Generator(device=dev).manual_seed(17)
+    clips = {i: (torch.randn(1, 10, 3, 128, 128, device=dev, generator=g),
+                 (torch.rand(1, 1, 128, 128, device=dev, generator=g) > 0.7).float()) for i in range(3)}
+
+    def win(c: torch.Tensor, t: int) -> torch.Tensor:
+        return c[:, [0] + [max(1, t - 2), max(1, t - 1), t]]
+
+    ref: dict[int, list[torch.Tensor]] = {}
+    with torch.no_grad():
+        for i, (c, p) in clips.items():
+            w1 = g3.WalnutH4K4G3StreamingModel(m)
+            ref[i] = [w1(win(c, t), p)["mask_logits"].float() for t in range(1, 6)]
+        sched = [[0, 1], [1, 2, 0], [2, 0], [0, 1, 2], [1, 2], [2, 0, 1]]
+        ticks = {i: 0 for i in clips}
+        w = g3.WalnutH4K4G3StreamingModel(m)
+        worst = 0.0
+        for rows in sched:
+            fr, pms, ts = [], [], []
+            for i in rows:
+                if ticks[i] >= 5:
+                    continue
+                ticks[i] += 1
+                fr.append(win(clips[i][0], ticks[i]))
+                pms.append(clips[i][1])
+                ts.append((i, ticks[i]))
+            out = w(torch.cat(fr), torch.cat(pms), track_ids=[i for i, _ in ts])
+            for b, (i, t) in enumerate(ts):
+                worst = max(worst, float((out["mask_logits"][b : b + 1].float() - ref[i][t - 1]).abs().max()))
+    assert w.stats["track_rows_fresh"] == 3 and w.stats["track_rows_carried"] > 0
+    assert worst <= 2e-2, f"regrouped vs isolated B=1 max |diff| {worst}"
