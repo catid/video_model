@@ -460,6 +460,13 @@ def test_multi_object_rollout_per_object_carry_rows() -> None:
     tgt = gt
     loss, parts = ro.endpoint_step(fr, pm, st2, tgt)                                          # K>1 endpoint rows
     assert torch.isfinite(loss) and float(parts["den"][2]) == 4.0
+    c = g11.get_mfbank_mask_carry(m)                    # #2313 P3: B*K cold start -> buffer never re-bound
+    for kw in ({"num_objects": 2}, {"gt_masks": gt}):
+        ptrs = []
+        st3 = ro.rollout(fr, pm, 5, on_call=lambda t, o: ptrs.append((c.carry_mask.data_ptr(), tuple(c.carry_mask.shape))), **kw)
+        assert len(ptrs) == 4 and len(set(ptrs)) == 1 and ptrs[0][1] == (4, 2, 2), ptrs
+        if "num_objects" in kw:
+            assert torch.equal(st3.carry_mask, st.carry_mask)                                # same result as B-row cold start
 
 
 def test_touch_term_never_overflows_and_presence_gating() -> None:

@@ -478,16 +478,19 @@ class CausalRecoveryRollout:
         step: int = 0,
         t_start: int = 1,
         on_call: Callable[[int, dict[str, Any]], None] | None = None,
+        num_objects: int | None = None,              # K (default: gt_masks.shape[2], else 1) -> cold-start B*K rows
     ) -> RolloutState:
         B = int(frames.shape[0])
+        K0 = int(num_objects) if num_objects is not None else (int(gt_masks.shape[2]) if gt_masks is not None and gt_masks.dim() == 5 else 1)
         Hp, Wp = self._hpwp(frames)
         dev = frames.device
         was_training = self.raw.training
         if self.cfg.rollout_eval:
             self.raw.eval()
-        carry_m = torch.zeros(B, Hp, Wp, device=dev)
-        carry_v = torch.zeros(B, device=dev)
-        pred = torch.zeros(B, Hp, Wp, device=dev)
+        # cold start already has the (b, k) row count, so the carry buffer is never re-bound mid-rollout (no recompiles)
+        carry_m = torch.zeros(B * K0, Hp, Wp, device=dev)
+        carry_v = torch.zeros(B * K0, device=dev)
+        pred = torch.zeros(B * K0, Hp, Wp, device=dev)
         n_gt = torch.zeros((), device=dev, dtype=torch.long)
         n_calls = 0
         try:
