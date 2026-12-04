@@ -25,6 +25,9 @@ Layers, in canonical install order (the order of the audited interleaved A/B ben
 | +G13    | g13_det_norms      | g13_det_muon_zclip_sm103.install_g13_det_muon_zclip (G13-A)       | process  |
 | +G13    | g13_kernel_opts    | g13_kernel_opt_sm103.install_g13_kernel_opts (G13-B pt 1: fc1)    | process  |
 | +G13    | g13_gmoe_fc1       | g13_gmoe_fc1_gluon_sm103.install_g13_gmoe_fc1 (G13-B GMoE fc1)    | process  |
+| +G14    | g14_det_ddp_okls   | g14_det_ddp_cpp_and_okls_sm103 (G14-A C++ det hook + OKLS zero)   | process  |
+| +G14    | g14_opt_step       | g14_opt_step_sm103.install_g14_opt_step (G14-B lever 1)           | process  |
+| +G14    | g14_gmoe_bwd       | g14_gmoe_bwd_sm103.install_g14_gmoe_bwd (G14-B GO #1+#2 GMoE bwd) | process  |
 
 The `prod` base (dense-trunk stack + G1 ALL + regional compile) is Walnut's own build and is NOT installed here.
 G13-A must be installed BEFORE DDP / `register_bf16_zclip_comm_hook`: its deterministic BF16+ZClip comm hook can only
@@ -74,7 +77,8 @@ from typing import Any, Callable, Sequence
 import torch.nn as nn
 
 _LAB = "gb300_speedup_lab.walnut_h4k4_lab."
-RUNGS: tuple[str, ...] = ("prod", "g9", "g11a", "g12b", "g13")
+RUNGS: tuple[str, ...] = ("prod", "g9", "g11a", "g12b", "g13", "g14")
+_DET_DDP_FEATURES = ("g13_det_norms", "g14_det_ddp_okls")
 
 # =============================================================================
 # 1. Feature registry
@@ -157,6 +161,14 @@ def _g13b_call(fn_names: Sequence[str]) -> Callable[..., Any]:
                 return _call_flex(fn, model=model, optimizer=optimizer)
         raise RuntimeError(f"g13_kernel_opt_sm103 exposes none of {list(fn_names)}")
     return call
+
+
+def _g14a_patch(model: Any, optimizer: Any, cfg: Any) -> Any:
+    m = _mod("g14_det_ddp_cpp_and_okls_sm103")
+    rep = {"refs": m.install_g14_det_ddp_cpp_and_okls()}
+    if optimizer is not None:                          # buffers allocated before install: zero their NaN payloads
+        rep["okls_staging_zeroed"] = m.zero_init_okls_staging_buffers(optimizer)
+    return rep
 
 
 def _call_flex(fn: Callable[..., Any], **kw: Any) -> Any:
@@ -262,6 +274,26 @@ def _features() -> tuple[FeatureSpec, ...]:
             unpatch=lambda m, r, o: _call_flex(_mod("g13_gmoe_fc1_gluon_sm103").uninstall_g13_gmoe_fc1, model=m),
             modules=("g13_gmoe_fc1_gluon_sm103",), optional=True,
             doc="G13-B GMoE gather_fc1_swiglu persistent warp-specialized Gluon kernel (bit-exact)"),
+        FeatureSpec(
+            "g14_det_ddp_okls", "g14", "process",
+            patch=_g14a_patch,
+            unpatch=lambda m, r, o: _mod("g14_det_ddp_cpp_and_okls_sm103").uninstall_g14_det_ddp_cpp_and_okls(),
+            modules=("g14_det_ddp_cpp_and_okls_sm103",), optional=True,
+            doc="G14-A C++ load_inline deterministic DDP BF16 ZClip hook + OKLS staging-buffer zero-init"),
+        FeatureSpec(
+            "g14_opt_step", "g14", "process",
+            patch=lambda m, o, c: _call_flex(_mod("g14_opt_step_sm103").install_g14_opt_step, model=m, optimizer=o),
+            unpatch=lambda m, r, o: _call_flex(_mod("g14_opt_step_sm103").uninstall_g14_opt_step, model=m, optimizer=o),
+            modules=("g14_opt_step_sm103",), optional=True,
+            doc="G14-B lever 1: bit-exact Gluon tcgen05 batched SYRK / NS-poly + fused bias-prop (optimizer phase)"),
+        FeatureSpec(
+            # Swaps `g8_gmoe_gather_opt._bwd_v2_impl` (looked up at call time by G8's custom op) -> composes with the
+            # model-scoped g8_gmoe patch in any order; passthrough to the recorded original off G8's fast path.
+            "g14_gmoe_bwd", "g14", "process",
+            patch=lambda m, o, c: _call_flex(_mod("g14_gmoe_bwd_sm103").install_g14_gmoe_bwd, model=m),
+            unpatch=lambda m, r, o: _call_flex(_mod("g14_gmoe_bwd_sm103").uninstall_g14_gmoe_bwd, model=m),
+            modules=("g14_gmoe_bwd_sm103",), optional=True,
+            doc="G14-B GO #1+#2: bit-exact GMoE routed-expert bwd (cp.async-gather dau32 + K-grouped gather wgrad v2)"),
     )
 
 
@@ -273,7 +305,7 @@ CANON: tuple[str, ...] = tuple(f.name for f in FEATURES)
 @dataclass
 class WalnutFastStackV1Config:
     """Per-feature toggles (True = install) + patcher options. `"auto"` (G13 lanes) = install iff available.
-    Default = every audited layer (G9 .. G13-A, G13-B NVFP4 fc1, G13-B GMoE fc1: 15 features) = `walnut_fast_stack_v1`."""
+    Default = every audited layer (G9 .. G13 .. G14-A, G14-B lever 1, G14-B GMoE bwd: 18 features) = `walnut_fast_stack_v1`."""
 
     g4_bwd_dw: bool = True
     g5_elem: bool = True
@@ -292,6 +324,11 @@ class WalnutFastStackV1Config:
     g13_det_norms: bool | str = True
     g13_kernel_opts: bool | str = True
     g13_gmoe_fc1: bool | str = True
+    # G14 lanes: G14-A, G14-B lever 1 and G14-B GO #1+#2 are dual-audited -> on by default
+    g14_det_ddp_okls: bool | str = True
+    g14_opt_step: bool | str = True
+    # G14-B GO #1+#2 GMoE bwd (dual-passed #2512 / #2513) -> on by default
+    g14_gmoe_bwd: bool | str = True
     # options
     g4_dau_mode: str = "exact"
     g8_fp32_wgrad: bool = True
@@ -515,8 +552,8 @@ class WalnutFastStackHandle:
         self.uninstall()
 
     def verify_ddp(self, ddp_model: Any) -> dict[str, Any]:
-        """Call after wrapping in DDP when this handle holds G13-A (no-op otherwise)."""
-        if "g13_det_norms" not in self.held:
+        """Call after wrapping in DDP when this handle holds a deterministic-DDP lane (G13-A / G14-A); no-op otherwise."""
+        if not set(_DET_DDP_FEATURES) & set(self.held):
             return {"g13_det_norms": False}
         return verify_ddp_deterministic(ddp_model)
 
@@ -576,7 +613,7 @@ def apply_walnut_fast_stack_v1(model: nn.Module, optimizer: Any = None, *,
                     raise RuntimeError(f"walnut_fast_stack_v1: feature {name!r} unavailable: {why}")
                 _acquire(model, name, optimizer, cfg)
                 held.append(name)
-            if "g13_det_norms" in held:
+            if set(_DET_DDP_FEATURES) & set(held):
                 verify_ddp_deterministic(model)          # fail loudly on a pre-registered non-deterministic hook
         except BaseException:
             for n in reversed(held):

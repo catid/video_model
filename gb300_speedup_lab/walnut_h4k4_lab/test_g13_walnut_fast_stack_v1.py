@@ -54,7 +54,17 @@ STACK_FILES = ["g13_walnut_fast_stack_v1.py", "gmoe_bf16_align128_bwd_dw.py", "g
                "g8_gmoe_gather_opt.py", "g8_rmsnorm_sm103.py", "g8_gn_sm103.py", "g8_trunk_bw_fusions.py",
                "g9_fused_rmsnorm_quant_sm103.py", "g11_kernel_opt_sm103.py", "g11_sdpa_bprop_sm103.py",
                "g12_kernel_opt_sm103.py", "g12_hyena_prefft_gluon_sm103.py", "hyena_a_to_h_and_seam_fusions.py",
-               "g13_det_muon_zclip_sm103.py", "g13_kernel_opt_sm103.py", "g13_gmoe_fc1_gluon_sm103.py"]
+               "g13_det_muon_zclip_sm103.py", "g13_kernel_opt_sm103.py", "g13_gmoe_fc1_gluon_sm103.py",
+               "g14_det_ddp_cpp_and_okls_sm103.py", "g14_opt_step_sm103.py",
+               "g14_gmoe_bwd_sm103.py", "g14_gmoe_wgrad_gather_v2_sm103.py"]
+
+# Wired but default-off until dual audit (flip the config default + empty this tuple on sign-off).
+PENDING_AUDIT: tuple[str, ...] = ()
+
+
+def full_cfg() -> Any:
+    """Every wired feature (default + PENDING_AUDIT): the GPU tests exercise the full 18-feature stack."""
+    return fs.WalnutFastStackV1Config(**{n: True for n in PENDING_AUDIT})
 
 # =============================================================================
 # CPU: fake-feature registry tests
@@ -168,15 +178,18 @@ def test_source_hygiene() -> None:
 
 def test_ladder_configs_and_registry_order() -> None:
     assert fs.CANON[:3] == ("g4_bwd_dw", "g5_elem", "g8_gmoe")
-    assert fs.CANON[-3:] == ("g13_det_norms", "g13_kernel_opts", "g13_gmoe_fc1") and len(fs.CANON) == 15
+    assert fs.CANON[12:15] == ("g13_det_norms", "g13_kernel_opts", "g13_gmoe_fc1") and fs.CANON[15] == "g14_det_ddp_okls"
+    assert fs.CANON[16:] == ("g14_opt_step", "g14_gmoe_bwd") and len(fs.CANON) == 18
     assert fs.WalnutFastStackV1Config.up_to_rung("prod").wanted() == []
     g9 = fs.WalnutFastStackV1Config.up_to_rung("g9").wanted()
     assert g9 == ["g4_bwd_dw", "g5_elem", "g8_gmoe", "g8_rmsnorm", "g8_gn", "g8_trunk_bw", "g9_rmsnorm_bwd"]
     g12 = fs.WalnutFastStackV1Config.up_to_rung("g12b").wanted()
     assert g12[-3:] == ["g12_router_norm", "g12_padk", "g12_hyena_prefft"] and "g13_det_norms" not in g12
-    full = fs.WalnutFastStackV1Config.up_to_rung("g13")
-    assert full.g13_det_norms == "auto" and full.wanted() == list(fs.CANON)
-    assert fs.WalnutFastStackV1Config().wanted() == list(fs.CANON)               # default = the full audited stack
+    g13 = fs.WalnutFastStackV1Config.up_to_rung("g13")
+    assert g13.g13_det_norms == "auto" and g13.wanted() == [n for n in fs.CANON if fs.FEATURE_BY_NAME[n].rung != "g14"]
+    assert fs.WalnutFastStackV1Config.up_to_rung("g14").wanted() == list(fs.CANON)
+    dflt = fs.WalnutFastStackV1Config().wanted()                                  # default = every AUDITED feature
+    assert dflt == [n for n in fs.CANON if n not in PENDING_AUDIT]
     with pytest.raises(ValueError):
         fs.WalnutFastStackV1Config.up_to_rung("g99")
     for f in fs.FEATURES:                                 # the G8-B2 / G12 router layers sit above G5's router
@@ -568,7 +581,7 @@ def test_gpu_real_stack_compose_refcount_toggle_zero_residue_bit_identical() -> 
     ref = fwd()
     fp0 = fs.patch_surface_fingerprint(model)
     for order in ((0, 1), (1, 0)):
-        h = [fs.apply_walnut_fast_stack_v1(model, base["opt"]) for _ in range(2)]
+        h = [fs.apply_walnut_fast_stack_v1(model, base["opt"], config=full_cfg()) for _ in range(2)]
         man = {r["feature"]: r for r in h[0].manifest()}
         real = [n for n in fs.CANON if not fs.FEATURE_BY_NAME[n].optional]
         assert all(man[n]["installed"] and man[n]["refs"] == 2 and not man[n]["external"] for n in real), man
@@ -577,7 +590,7 @@ def test_gpu_real_stack_compose_refcount_toggle_zero_residue_bit_identical() -> 
         assert _routed_chain(model) == ["g8", "g4", "prod"]
         out_stack = fwd()
         assert torch.isfinite(out_stack).all()
-        h3 = fs.apply_walnut_fast_stack_v1(model)                                             # 3rd ref: idempotent
+        h3 = fs.apply_walnut_fast_stack_v1(model, config=full_cfg())                                          # 3rd ref: idempotent
         assert h3.held and _routed_chain(model) == ["g8", "g4", "prod"]
         assert {r["feature"]: r["refs"] for r in h3.manifest()}["g8_gmoe"] == 3
         # per-feature toggle: drop G4 from EVERY holder -> G8-A stays on top (canonical re-layering, no clobber)
@@ -607,7 +620,7 @@ def test_gpu_compiled_fullgraph_ddp_static_graph_train_with_full_stack() -> None
     dev = torch.device("cuda")
     torch._dynamo.config.cache_size_limit = max(64, torch._dynamo.config.cache_size_limit)
     base = build_prod_base_400m(1, 8, 256, dev, compile_regions=False)
-    h = fs.apply_walnut_fast_stack_v1(base["model"], base["opt"])
+    h = fs.apply_walnut_fast_stack_v1(base["model"], base["opt"], config=full_cfg())
     from gb300_speedup_lab.compile_stem.regional_compile import apply_regional_compile
 
     apply_regional_compile(base["model"], None, mode="default", dynamic=False, fullgraph=True,
@@ -634,6 +647,80 @@ def test_gpu_compiled_fullgraph_ddp_static_graph_train_with_full_stack() -> None
           f"{[round(x, 4) for x in losses]}, {moved}/{len(p0)} probed params moved")
 
 
+@CUDA
+def test_gpu_g14_gmoe_bwd_in_stack_bit_exact_grads() -> None:
+    """G14-B GO #1+#2 layered on the other 17 features. In-situ: EVERY GMoE bwd call of a full fwd+bwd also runs the
+    recorded G8 `_bwd_v2_impl` on the same inputs -> dx / dgate / dW1 / dW2 bitwise equal, fast path taken, 0
+    fallbacks. End-to-end: all param grads bitwise equal on/off the feature (asserted iff the run-to-run control is
+    deterministic, else report-only). Toggling the feature off restores G8's impl; zero residue."""
+    from gb300_speedup_lab.walnut_h4k4_lab import g8_gmoe_gather_opt as g8m
+
+    dev = torch.device("cuda")
+    base = build_prod_base_400m(1, 8, 256, dev, compile_regions=False)
+    model = base["model"]
+    orig_impl = g8m._bwd_v2_impl
+    h17 = fs.apply_walnut_fast_stack_v1(model, base["opt"], config=fs.WalnutFastStackV1Config(g14_gmoe_bwd=False))
+    assert "g14_gmoe_bwd" not in fs.stack_state()["installed"] and g8m._bwd_v2_impl is orig_impl
+    snap = _Snapshot(model)
+    params = [p for p in model.parameters() if p.requires_grad]
+
+    def grads() -> list[torch.Tensor]:
+        snap.restore()
+        for p in params:
+            p.grad = None
+        _fwd_bwd(base)
+        torch.cuda.synchronize()
+        return [p.grad.detach().clone() if p.grad is not None else None for p in params]
+
+    def n_diff(a: list, b: list) -> int:
+        return sum(int((x is None) != (y is None) or (x is not None and not torch.equal(_bits(x), _bits(y))))
+                   for x, y in zip(a, b))
+
+    insitu = {"calls": 0, "bad": 0}
+    try:
+        grads()                                                            # warm-up (lazy caches / autotune)
+        g_a, g_a2 = grads(), grads()
+        ctrl = n_diff(g_a, g_a2)
+        g14b = fs._mod("g14_gmoe_bwd_sm103")
+        hb = fs.apply_walnut_fast_stack_v1(model, config=fs.WalnutFastStackV1Config.up_to_rung("prod", g14_gmoe_bwd=True))
+        assert fs.stack_state()["installed"][-1] == "g14_gmoe_bwd" and g8m._bwd_v2_impl is not orig_impl
+        real_impl = g14b.g14_bwd_v2_impl
+
+        def spy(*args: Any) -> Any:
+            ref = g14b._original()(*[x.clone() if isinstance(x, torch.Tensor) else x for x in args])
+            out = real_impl(*args)
+            insitu["calls"] += 1
+            insitu["bad"] += sum(int(not torch.equal(_bits(o), _bits(r))) for o, r in zip(out, ref))
+            return out
+
+        n0 = dict(g14b.G14B_STATS)
+        g14b.g14_bwd_v2_impl = spy
+        try:
+            grads()
+        finally:
+            g14b.g14_bwd_v2_impl = real_impl
+        g_b = grads()
+        n1 = dict(g14b.G14B_STATS)
+        fast = n1.get("bwd_g14", 0) - n0.get("bwd_g14", 0)
+        fb = n1.get("bwd_fallback", 0) - n0.get("bwd_fallback", 0) + n1.get("bwd_passthrough", 0) - n0.get("bwd_passthrough", 0)
+        assert insitu["calls"] > 0 and insitu["bad"] == 0, insitu
+        assert fast == 2 * insitu["calls"] and fb == 0, (n0, n1, insitu)
+        nd = n_diff(g_a, g_b)
+        if ctrl == 0:
+            assert nd == 0, f"{nd}/{len(params)} param grads differ with g14_gmoe_bwd"
+        hb.uninstall()
+        assert "g14_gmoe_bwd" not in fs.stack_state()["installed"] and g8m._bwd_v2_impl is orig_impl
+        g_c = grads()
+        if ctrl == 0:
+            assert n_diff(g_a, g_c) == 0
+        assert all(g is None or torch.isfinite(g).all() for g in g_b)
+    finally:
+        h17.uninstall()
+    assert fs.stack_state() == {"refs": {}, "installed": []} and g8m._bwd_v2_impl is orig_impl
+    print(f"  [g14 gmoe bwd] in-situ {insitu['calls']} GMoE bwd calls x 4 outputs bitwise == G8, {fast} fast-path calls, "
+          f"0 fallbacks; e2e param grads differ on/off: {nd}/{len(params)} (run-to-run control {ctrl}/{len(params)}"
+          f"{'' if ctrl == 0 else ', report-only'}); toggle-off restores G8 _bwd_v2_impl")
+
 _SPILLS_INNER = r"""
 import torch
 from gb300_speedup_lab.walnut_h4k4_lab import test_g13_walnut_fast_stack_v1 as T
@@ -641,7 +728,7 @@ from gb300_speedup_lab.walnut_h4k4_lab import g13_walnut_fast_stack_v1 as fs
 dev = torch.device('cuda')
 torch._dynamo.config.cache_size_limit = 64
 base = T.build_prod_base_400m(1, 8, 256, dev, compile_regions=False)
-h = fs.apply_walnut_fast_stack_v1(base['model'], base['opt'])
+h = fs.apply_walnut_fast_stack_v1(base['model'], base['opt'], config=T.full_cfg())
 from gb300_speedup_lab.compile_stem.regional_compile import apply_regional_compile
 apply_regional_compile(base['model'], None, mode='default', dynamic=False, fullgraph=True, compile_gdn2_prologue=True, patch_1x1_channels_last=False)
 for _ in range(2):
@@ -857,6 +944,9 @@ def ladder(a: argparse.Namespace) -> dict[str, Any]:
            "results": res, "parity": parity, "rung_reports": reports, "params": base["params"],
            "files_sha256": {f: hashlib.sha256(open(LAB + f, "rb").read()).hexdigest() for f in STACK_FILES if os.path.exists(LAB + f)},
            "gpu": torch.cuda.get_device_name(dev), "time": time.strftime("%Y-%m-%d %H:%M:%S")}
+    g14b = sys.modules.get(fs._LAB + "g14_gmoe_bwd_sm103")
+    if g14b is not None:                                    # G14-B GMoE bwd path counters (fast vs fallback)
+        rec["g14b_gmoe_bwd_stats"] = dict(g14b.G14B_STATS)
     print(json.dumps({"shape": a.shape, "totals": {r: res[r]["total_ms"] for r in rungs}}), flush=True)
     return rec
 
@@ -910,11 +1000,156 @@ def ddp_smoke(a: argparse.Namespace) -> dict[str, Any]:
     return {"ranks": gathered}
 
 
+def collect_train_state(model: nn.Module, opt: Any, zclip: Any) -> dict[str, torch.Tensor]:
+    """name -> tensor for every parameter and every optimizer / zclip tensor reachable through attributes, dicts and
+    lists (stable path names; pointer / address tables excluded)."""
+    pid = {id(p): n for n, p in model.named_parameters()}
+    out: dict[str, torch.Tensor] = {f"param/{n}": p.data for n, p in model.named_parameters()}
+    seen: set[int] = set(id(p) for p in model.parameters())
+
+    def walk(x: Any, path: str, depth: int) -> None:
+        if depth > 14 or id(x) in seen:
+            return
+        if isinstance(x, torch.Tensor):
+            seen.add(id(x))
+            low = path.lower()
+            if x.is_floating_point() or ("ptr" not in low and "addr" not in low and "off" not in low):
+                out[path] = x
+            return
+        if isinstance(x, (nn.Module, type, types.FunctionType, types.MethodType, types.ModuleType)):
+            return
+        seen.add(id(x))
+        if isinstance(x, dict):
+            for k, v in x.items():
+                kk = pid.get(id(k), None) if isinstance(k, torch.Tensor) else str(k)
+                walk(v, f"{path}/{kk}", depth + 1)
+        elif isinstance(x, (list, tuple)):
+            for i, v in enumerate(x):
+                walk(v, f"{path}/{i}", depth + 1)
+        elif hasattr(x, "__dict__") and not isinstance(x, (str, bytes, int, float, bool)):
+            for k, v in vars(x).items():
+                if k in ("param_groups_ref", "_model", "model"):
+                    continue
+                walk(v, f"{path}.{k}", depth + 1)
+
+    walk(opt, "opt", 0)
+    walk(zclip, "zclip", 0)
+    return out
+
+
+def _bits(t: torch.Tensor) -> torch.Tensor:
+    if t.is_floating_point():
+        return t.contiguous().view({8: torch.int64, 4: torch.int32, 2: torch.int16, 1: torch.int8}[t.element_size()])
+    return t
+
+
+def ddp_gate(a: argparse.Namespace) -> dict[str, Any]:
+    """Live multi-node determinism gate for `walnut_fast_stack_v1`, run under `cache/tmp_g12_infra/run_2node.sh`.
+
+    Production path: the 400M prod base with `hyb_norokls_normuon_v3`, Walnut `ema_clip.FusedGPUZClip`, and
+    `register_bf16_zclip_comm_hook(prefer_cpp=True)` registered AFTER the stack. With G13 that resolves to the
+    deterministic hook; without it, to A5-cpp. Also regional fullgraph compile and `DDP(static_graph)`, different data
+    on every rank, and no replica sync.
+
+    After `steps`, every parameter and every reachable optimizer / zclip tensor is compared bitwise against rank 0.
+    NaN bit payloads in optimizer state, e.g. the OKLS staging buffers, are counted separately."""
+    import torch.distributed as dist
+
+    dist.init_process_group("nccl")
+    rank, ws = dist.get_rank(), dist.get_world_size()
+    torch.cuda.set_device(int(os.environ.get("LOCAL_RANK", "0")))
+    dev = torch.device("cuda", torch.cuda.current_device())
+    torch._dynamo.config.cache_size_limit = max(64, torch._dynamo.config.cache_size_limit)
+    B, T, S = (int(v) for v in a.shape.split("x"))
+    base = build_prod_base_400m(B, T, S, dev, compile_regions=False)
+    model, opt = base["model"], base["opt"]
+    cfg = fs.WalnutFastStackV1Config.up_to_rung(a.rung)
+    h = fs.apply_walnut_fast_stack_v1(model, opt, config=cfg)            # BEFORE DDP / comm-hook registration
+    from gb300_speedup_lab.compile_stem.regional_compile import apply_regional_compile
+
+    apply_regional_compile(model, None, mode="default", dynamic=False, fullgraph=True,
+                           compile_gdn2_prologue=True, patch_1x1_channels_last=False)
+    for p in model.parameters():
+        dist.broadcast(p.data, 0)
+    g = torch.Generator(device=dev).manual_seed(1000 + rank)                  # per-rank data
+    base["batch"]["frames"] = torch.randn(base["batch"]["frames"].shape, device=dev, dtype=torch.bfloat16, generator=g)
+    base["batch"]["targets"] = (torch.rand(base["batch"]["targets"].shape, device=dev, generator=g) > 0.7).float()
+    ddp = nn.parallel.DistributedDataParallel(model, device_ids=[dev.index], static_graph=True, broadcast_buffers=False)
+    from second_opt.vos import ema_clip as ec
+
+    zc = ec.FusedGPUZClip(dev, zmax=2.5, max_norm=1.0, apply_scale=False, guard_nonfinite=True)
+    if not ec.attach_clip_scale_to_optimizer(opt, zc):
+        raise RuntimeError("attach_clip_scale_to_optimizer(ema_clip zclip) failed")
+    params = [p for p in model.parameters() if p.requires_grad]
+    hook_state = ec.register_bf16_zclip_comm_hook(ddp, expected_trainable_numel=sum(p.numel() for p in params),
+                                                  prefer_cpp=True)
+    hook_state.zclip = zc
+    res: dict[str, Any] = {"rank": rank, "world_size": ws, "host": socket.gethostname(), "shape": a.shape,
+                           "rung": a.rung, "steps": int(a.steps), "held": list(h.held),
+                           "hook_state_type": type(hook_state).__name__}
+    try:
+        res["ddp_verify"] = fs._jsonable(h.verify_ddp(ddp))
+    except RuntimeError as e:
+        res["ddp_verify"] = f"REJECTED: {e}"[:300]
+    times, losses = [], []
+    for s in range(int(a.steps)):
+        torch.cuda.synchronize()
+        e0, e1 = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+        e0.record()
+        opt.zero_grad(set_to_none=True)
+        hook_state.reset_step()
+        _, loss = _fwd_bwd(base, ddp)
+        zc.clip(params, hook_state=hook_state)
+        opt.step()
+        for gl_ in base["gmoe"]:
+            gl_.update_route_biases()
+        e1.record()
+        torch.cuda.synchronize()
+        times.append(e0.elapsed_time(e1))
+        losses.append(float(loss.detach()))
+    res["step_ms_median_last20"] = round(sorted(times[-20:])[len(times[-20:]) // 2], 2)
+    res["loss_first_last"] = [round(losses[0], 5), round(losses[-1], 5)]
+    res["hook_buckets"] = int(getattr(hook_state, "buckets_accumulated", -1))
+    state = {k: v for k, v in collect_train_state(model, opt, zc).items() if v.is_cuda}   # host pinned rings: skipped
+    names = sorted(state)
+    allnames: list[Any] = [None] * ws
+    dist.all_gather_object(allnames, names)
+    res["same_tensor_set"] = all(x == names for x in allnames)
+    bad_p, bad_s, maxdiff, nan_t = [], [], 0.0, []
+    for n in names:
+        t = state[n].detach()
+        ref = t.clone()
+        dist.broadcast(ref, 0)
+        if not torch.equal(_bits(ref), _bits(t)):
+            (bad_p if n.startswith("param/") else bad_s).append(n)
+            if t.is_floating_point():
+                d = (ref.double() - t.double()).abs()
+                maxdiff = max(maxdiff, float(torch.nan_to_num(d, nan=float("inf")).max()))
+        if t.is_floating_point() and bool(torch.isnan(t).any()):
+            nan_t.append(n)
+    res.update({"n_tensors": len(names), "n_params": sum(n.startswith("param/") for n in names),
+                "n_opt_state": sum(n.startswith("opt") for n in names), "n_zclip": sum(n.startswith("zclip") for n in names),
+                "param_mismatch": len(bad_p), "state_mismatch": len(bad_s), "mismatch_examples": (bad_p + bad_s)[:10],
+                "max_abs_diff": maxdiff, "tensors_with_nan": nan_t[:20], "n_tensors_with_nan": len(nan_t),
+                "okls_staging_nan": [n for n in nan_t if "stag" in n.lower()],
+                "n_okls_staging_tensors": sum("stag" in n.lower() for n in names),
+                "okls_staging_tensors": [n for n in names if "stag" in n.lower()][:12]})
+    dist.barrier()
+    gathered: list[Any] = [None] * ws
+    dist.all_gather_object(gathered, res)
+    h.uninstall()
+    dist.destroy_process_group()
+    if rank == 0:
+        print("G13_GATE " + json.dumps(gathered), flush=True)
+    return {"ranks": gathered}
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--mode", choices=("ladder", "ddp_smoke"), required=True)
+    ap.add_argument("--mode", choices=("ladder", "ddp_smoke", "ddp_gate"), required=True)
+    ap.add_argument("--rung", default="g13")
     ap.add_argument("--shape", default="8x8x512")
-    ap.add_argument("--rungs", default="prod,g9,g11a,g12b,g13")
+    ap.add_argument("--rungs", default="prod,g9,g11a,g12b,g13,g14")
     ap.add_argument("--warmup", type=int, default=4)
     ap.add_argument("--steps", type=int, default=10)
     ap.add_argument("--rounds", type=int, default=2)
@@ -923,7 +1158,7 @@ def main() -> None:
     ap.add_argument("--key", default="")
     ap.add_argument("--g13", type=int, default=0)
     a = ap.parse_args()
-    res = ladder(a) if a.mode == "ladder" else ddp_smoke(a)
+    res = {"ladder": ladder, "ddp_smoke": ddp_smoke, "ddp_gate": ddp_gate}[a.mode](a)
     if a.out and int(os.environ.get("RANK", "0")) == 0:
         out = Path(a.out)
         blob = json.loads(out.read_text()) if out.exists() else {}
