@@ -64,6 +64,8 @@ _WALNUT_G1_AUTOCAST_LIB = torch.library.Library("walnut_g1", "IMPL", "AutocastCU
 _G1_COMPILED_KERNELS: dict[Any, Any] = {}
 _G1_CK_CACHE: dict[Any, tuple[Any, Any, Any]] = {}
 _G1_EMPTY_SENTINELS: dict[tuple[int | None, torch.dtype], torch.Tensor] = {}
+# Pre-RHT -> post-RHT amax bound of the normalized 16-point Hadamard (sqrt(16)); see the Seam-2 cold path.
+_G1_RHT_COLD_BOUND = 4.0
 
 
 def get_g1_compiled_kernels() -> dict[Any, Any]:
@@ -525,7 +527,7 @@ if _HAS_TRITON:
                 yf = yf.to(tl.bfloat16).to(tl.float32)
             local_max = tl.maximum(local_max, tl.max(tl.where(m_nc, tl.abs(yf), 0.0)))
 
-        safe_max = tl.where((local_max == local_max) & (local_max < 3.4e38), local_max, 0.0)
+        safe_max = tl.where((local_max == local_max) & (tl.abs(local_max) <= 3.4028234663852886e38), local_max, 0.0)
         tl.atomic_max(amax_i32_ptr, tl.cast(safe_max, tl.int32, bitcast=True))  # unconditional: no divergent barrier
 
     @triton.jit(do_not_specialize=("sr_seed", "scale_mult"))
@@ -649,7 +651,7 @@ if _HAS_TRITON:
             v3d0 = tl.reshape(vr0, (128, 4, 16))
             bm0 = tl.max(tl.abs(v3d0), axis=2)
             if TRACK_NEXT_AMAX:
-                bm_acc = tl.maximum(bm_acc, tl.where((bm0 == bm0) & (bm0 < 3.4e38), bm0, 0.0))
+                bm_acc = tl.maximum(bm_acc, tl.where((bm0 == bm0) & (tl.abs(bm0) <= 3.4028234663852886e38), bm0, 0.0))
             sb0 = _e4m3_ceil(tl.clamp(bm0 * inv_6_sglob, 0.0, 448.0))
             se0 = sb0.to(tl.float32) * s_glob
             ie0 = tl.where(se0 > 0.0, 1.0 / se0, 0.0)
@@ -673,7 +675,7 @@ if _HAS_TRITON:
                 v3d1 = tl.reshape(vr1, (128, 4, 16))
                 bm1 = tl.max(tl.abs(v3d1), axis=2)
                 if TRACK_NEXT_AMAX:
-                    bm_acc = tl.maximum(bm_acc, tl.where((bm1 == bm1) & (bm1 < 3.4e38), bm1, 0.0))
+                    bm_acc = tl.maximum(bm_acc, tl.where((bm1 == bm1) & (tl.abs(bm1) <= 3.4028234663852886e38), bm1, 0.0))
                 sb1 = _e4m3_ceil(tl.clamp(bm1 * inv_6_sglob, 0.0, 448.0))
                 se1 = sb1.to(tl.float32) * s_glob
                 ie1 = tl.where(se1 > 0.0, 1.0 / se1, 0.0)
@@ -704,7 +706,7 @@ if _HAS_TRITON:
                 c3d0 = tl.reshape(vc0, (128, 4, 16))
                 bmc0 = tl.max(tl.abs(c3d0), axis=2)
                 if TRACK_NEXT_AMAX:
-                    bm_acc = tl.maximum(bm_acc, tl.where((bmc0 == bmc0) & (bmc0 < 3.4e38), bmc0, 0.0))
+                    bm_acc = tl.maximum(bm_acc, tl.where((bmc0 == bmc0) & (tl.abs(bmc0) <= 3.4028234663852886e38), bmc0, 0.0))
                 sbc0 = _e4m3_ceil(tl.clamp(bmc0 * inv_6_sglob, 0.0, 448.0))
                 sec0 = sbc0.to(tl.float32) * s_glob
                 iec0 = tl.where(sec0 > 0.0, 1.0 / sec0, 0.0)
@@ -729,7 +731,7 @@ if _HAS_TRITON:
                 c3d1 = tl.reshape(vc1, (128, 4, 16))
                 bmc1 = tl.max(tl.abs(c3d1), axis=2)
                 if TRACK_NEXT_AMAX:
-                    bm_acc = tl.maximum(bm_acc, tl.where((bmc1 == bmc1) & (bmc1 < 3.4e38), bmc1, 0.0))
+                    bm_acc = tl.maximum(bm_acc, tl.where((bmc1 == bmc1) & (tl.abs(bmc1) <= 3.4028234663852886e38), bmc1, 0.0))
                 sbc1 = _e4m3_ceil(tl.clamp(bmc1 * inv_6_sglob, 0.0, 448.0))
                 sec1 = sbc1.to(tl.float32) * s_glob
                 iec1 = tl.where(sec1 > 0.0, 1.0 / sec1, 0.0)
@@ -750,7 +752,7 @@ if _HAS_TRITON:
 
         if TRACK_NEXT_AMAX:
             tmax = tl.max(tl.max(bm_acc, axis=1), axis=0)
-            safe_max = tl.where((tmax == tmax) & (tmax < 3.4e38), tmax, 0.0)
+            safe_max = tl.where((tmax == tmax) & (tl.abs(tmax) <= 3.4028234663852886e38), tmax, 0.0)
             # Unconditional atomic (bug-hunter #2075 [P0]): a `load(next_amax)` pre-check races with other CTAs'
             # atomics, so warps of one CTA could split on the branch around the elected atomic's `bar.sync 0`
             # pair -> mis-paired barriers -> CTA never exits (GB300 hang). `safe_max >= 0` and finite, so int32
@@ -2688,7 +2690,9 @@ def _impl_seam2_nvfp4_quant_fwd(
         else:
             next_ptr = amax_i32
         sr_seed_buf = _so_nv4m._get_gpu_sr_seed_buf(dev) if gpu_sr_on else amax_i32
-        scale_mult = (2.5 if use_rht else 1.0) / _so_nv4m.NVFP4_MAX_PRODUCT
+        # Cold path: the normalized 16-point Hadamard can grow a block max by up to sqrt(16) = 4x over the pre-RHT
+        # amax (all-equal-magnitude block), so bound with 4.0 (not upstream's 2.5) -> no E4M3 block-scale saturation.
+        scale_mult = (_G1_RHT_COLD_BOUND if use_rht else 1.0) / _so_nv4m.NVFP4_MAX_PRODUCT
         sl_kw_ex = {
             "NC_PAD": nc_pad,
             "eps": float(eps),
@@ -3212,6 +3216,20 @@ def _exec_seam2_ypre_bwd(
     )
 
 
+@torch.library.custom_op("walnut_g1::advance_gpu_sr_seed_v1", mutates_args=("seed_buf",))
+def g1_advance_gpu_sr_seed(seed_buf: torch.Tensor) -> None:
+    """Advance upstream's per-device GPU SR seed buffer in place (1-CTA kernel; CUDA-graph safe; opaque to Dynamo)."""
+    if seed_buf.is_cuda:
+        buf = _so_nv4m._get_gpu_sr_seed_buf(seed_buf.device)
+        if buf.data_ptr() == seed_buf.data_ptr():
+            _so_nv4m._advance_gpu_sr_seed(seed_buf.device)
+
+
+@g1_advance_gpu_sr_seed.register_fake
+def _(seed_buf: torch.Tensor) -> None:
+    return None
+
+
 class _G1HyenaSeam2NVFP4WoFn(torch.autograd.Function):
     """Fused Seam-2 `conv1d_t + outer_gate + RMSNorm -> Q64 RHT Dual-Axis NVFP4 wo` (`BTCHW` & `BHL`)."""
 
@@ -3249,6 +3267,21 @@ class _G1HyenaSeam2NVFP4WoFn(torch.autograd.Function):
         sr_col = _so_nv4m._fwd_col_sr(use_bwd_sr)
 
         with torch.amp.autocast("cuda", enabled=False):
+            if (
+                sr_col
+                and need_bwd
+                and h_hw.is_cuda
+                and not (delayed and rotate_ring)
+                and (torch.compiler.is_compiling() or not _so_nv4m._is_checkpoint_recomputing())
+            ):
+                # Automatic SR active without a ring rotation in this call: advance the per-device GPU SR seed
+                # unconditionally (eager, CUDA-graph capture AND torch.compile via the opaque mutating op) so
+                # replays never reuse a baked host seed. Notes: (a) under torch.compile the checkpoint-recompute
+                # guard is not traceable, so a compiled + activation-checkpointed region advances the seed again on
+                # recompute (the recomputed SR draws differ from the first pass but stay unbiased); (b) the quant
+                # kernels read the buffer implicitly (upstream `_get_gpu_sr_seed_buf`), so Inductor sees no data
+                # edge between this advance and its consumer -- seeds remain distinct per call either way.
+                g1_advance_gpu_sr_seed(_so_nv4m._get_gpu_sr_seed_buf(h_hw.device))
             if delayed:
                 assert amax_ring is not None
                 if rotate_ring:

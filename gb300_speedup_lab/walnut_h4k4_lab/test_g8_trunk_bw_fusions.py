@@ -380,6 +380,158 @@ def test_router_norm_g8_composes_and_is_rmsnorm_kernel_level() -> None:
         _unstack(m), _unstack(m_ref)
 
 
+@pytest.mark.skipif(not CUDA, reason="CUDA required")
+@pytest.mark.parametrize("per_group_norm,fused", [(True, False), (False, True), (True, True)])
+def test_router_fork_walnut_parity_softcap_scale_every_grad_mode(monkeypatch, per_group_norm, fused) -> None:
+    """G9-A #1: the fork never bypasses per_group_norm / native fused_router_gemm / scale / softcap, and no_grad,
+    eval and grad-enabled calls produce identical logits."""
+    from gb300_speedup_lab.walnut_h4k4_lab import g5_elem_memcpy_fusions as g5
+    from gb300_speedup_lab.walnut_h4k4_lab.test_g5_elem_memcpy_fusions import (_fake_fused_router_gemm,
+                                                                               _walnut_router_logits_ref)
+
+    calls = {"n": 0}
+
+    def _spy(zv, w):
+        calls["n"] += 1
+        return _fake_fused_router_gemm(zv, w)
+
+    monkeypatch.setattr(g5, "_fused_router_gemm_fn", lambda: (_spy if fused else None))
+    dev = torch.device("cuda")
+    m_ref = _mk_gmoe(dev, seed=6)
+    for mm in (m_ref,):
+        mm.per_group_norm = per_group_norm
+        mm.strict_fp32_router = False
+        mm.router_logit_scale = 1.3
+        mm.router_logit_softcap = 3.5
+    m = _stack(copy.deepcopy(m_ref))
+    rep = b2.patch_walnut_h4k4_g8_trunk_bw(m, norm2_add_norm=False, gmoe_dual_linear=False, router_norm="aten")
+    assert rep["router_cast_fork"] == 1
+    try:
+        x = torch.randn(1024, 256, device=dev)
+        ref = None
+        for mode in ("grad", "no_grad", "eval"):
+            m.train(mode != "eval")
+            xx = x.clone().requires_grad_(mode == "grad")
+            m.zero_grad(set_to_none=True)
+            m_ref.zero_grad(set_to_none=True)
+            xr = x.clone().requires_grad_(mode == "grad")
+            with torch.set_grad_enabled(mode == "grad"), torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                z1, l1 = m._router_logits(m.proj(xx))
+                z0, l0 = _walnut_router_logits_ref(m_ref, m_ref.proj(xr), _spy if fused else None)
+            assert _bits_equal(z1, z0) and _bits_equal(l1, l0), mode
+            if ref is None:
+                ref = l1.detach()
+            assert _bits_equal(l1, ref), f"{mode}: logits must not depend on the grad mode"
+            if mode == "grad":
+                (l1.float().square().mean() + z1.float().square().mean()).backward()
+                (l0.float().square().mean() + z0.float().square().mean()).backward()
+                assert _bits_equal(xx.grad, xr.grad)
+                for n_, p_ in m_ref.named_parameters():
+                    if p_.grad is not None:
+                        q = dict(m.named_parameters())[n_].grad
+                        assert q is not None and _bits_equal(q, p_.grad), n_
+        assert float(ref.abs().max()) <= 3.5
+        assert (calls["n"] > 0) == fused
+    finally:
+        b2.unpatch_walnut_h4k4_g8_trunk_bw(m)
+        _unstack(m)
+
+
+@pytest.mark.skipif(not CUDA, reason="CUDA required")
+def test_dual_linear_skips_fp8_proj_nvfp4_fc1_and_nvfp4_shared() -> None:
+    """G9-A #4: never fuse an FP8Linear `proj`, an NVFP4 `shared.fc1` / NVFP4 shared MLP, or a shared MLP whose class
+    forward does not call `self.fc1` (Walnut NVFP4 `nvfp4_linear_q1` branch)."""
+    from second_opt.vos.gmoe.layers import SwiGLUMLP
+
+    dev = torch.device("cuda")
+
+    class FP8Linear(nn.Linear):  # name-alike subclass of nn.Linear (production `FP8Linear(nn.Linear)`)
+        pass
+
+    def _fresh():
+        return _stack(_mk_gmoe(dev, seed=8))
+
+    # (a) FP8Linear proj
+    m = _fresh()
+    old = m.proj
+    m.proj = FP8Linear(old.in_features, old.out_features, bias=False).to(dev)
+    m.proj.weight.data.copy_(old.weight.data)
+    assert b2.patch_walnut_h4k4_g8_trunk_bw(m, norm2_add_norm=False, router_cast_fork=False)["gmoe_dual_linear"] == 0
+    b2.unpatch_walnut_h4k4_g8_trunk_bw(m)
+    _unstack(m)
+    # (b) NVFP4 shared.fc1 / (c) NVFP4-enabled shared MLP at patch time
+    for where in ("fc1", "shared"):
+        m = _fresh()
+        (m.shared.fc1 if where == "fc1" else m.shared)._nvfp4_enabled = True
+        assert b2.patch_walnut_h4k4_g8_trunk_bw(m, norm2_add_norm=False,
+                                                router_cast_fork=False)["gmoe_dual_linear"] == 0, where
+        b2.unpatch_walnut_h4k4_g8_trunk_bw(m)
+        _unstack(m)
+
+    # (d) Walnut-style NVFP4 class forward that skips self.fc1(x) on the NVFP4 branch: patched (gated on flags) but
+    #     the runtime gate falls back as soon as the shared MLP is NVFP4-active
+    def nvfp4_linear_q1(x, w):  # stand-in for the NVFP4 GEMM
+        return torch.nn.functional.linear(x, w)
+
+    class WalnutSwiGLU(SwiGLUMLP):
+        def forward(self, x):
+            if getattr(self, "_nvfp4_enabled", False) and getattr(self, "_nvfp4_active", False):
+                h = nvfp4_linear_q1(x, self.fc1.weight)
+                g, u = h.chunk(2, dim=-1)
+                return nvfp4_linear_q1(torch.nn.functional.silu(g) * u, self.fc2.weight)
+            g, u = self.fc1(x).chunk(2, dim=-1)
+            return self.fc2(torch.nn.functional.silu(g) * u)
+
+    class NoFc1Call(SwiGLUMLP):
+        def forward(self, x):
+            g, u = nvfp4_linear_q1(x, self.fc1.weight).chunk(2, dim=-1)
+            return nvfp4_linear_q1(torch.nn.functional.silu(g) * u, self.fc2.weight)
+
+    for cls, expect in ((WalnutSwiGLU, 1), (NoFc1Call, 0)):
+        m = _mk_gmoe(dev, seed=9)
+        sh = cls(m.shared.d_model, m.shared.d_ff).to(dev)
+        sh.load_state_dict(m.shared.state_dict())
+        m.shared = sh
+        m = _stack(m)
+        assert b2.patch_walnut_h4k4_g8_trunk_bw(m, norm2_add_norm=False,
+                                                router_cast_fork=False)["gmoe_dual_linear"] == expect, cls
+        if expect:
+            x = torch.randn(64, 256, device=dev, requires_grad=True)
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                _reset_stats()
+                m.proj(x)
+                assert b2.G8B2_STATS["dual_linear"] == 1
+                m.shared.fc1.__dict__.pop("_g8b2_pending_h", None)
+                m.shared._nvfp4_enabled = m.shared._nvfp4_active = True
+                _reset_stats()
+                m.proj(x)
+                assert b2.G8B2_STATS["dual_fallback"] == 1 and "_g8b2_pending_h" not in m.shared.fc1.__dict__
+        b2.unpatch_walnut_h4k4_g8_trunk_bw(m)
+        _unstack(m)
+
+
+@pytest.mark.skipif(not CUDA, reason="CUDA required")
+def test_dual_linear_fp32_masters_dw_bit_identical_to_eager() -> None:
+    """G9-A #4: the fused dual linear never degrades dW precision on FP32 masters: dW == eager autocast dW bit-for-bit
+    (BF16 GEMM -> ToCopyBackward FP32, exactly as two autocast `F.linear` calls) and stays FP32."""
+    dev = torch.device("cuda")
+    m_ref = _stack(_mk_gmoe(dev, seed=10))
+    m = _stack(_mk_gmoe(dev, seed=10))
+    assert m.proj.weight.dtype == torch.float32 and m.shared.fc1.weight.dtype == torch.float32
+    b2.patch_walnut_h4k4_g8_trunk_bw(m, norm2_add_norm=False, router_cast_fork=False)
+    try:
+        x = torch.randn(2, 2, 8, 8, 256, device=dev)
+        _, _, gp0 = _run_gmoe(m_ref, x)
+        _reset_stats()
+        _, _, gp1 = _run_gmoe(m, x)
+        assert b2.G8B2_STATS["dual_linear"] == 1
+        for n_ in ("proj.weight", "shared.fc1.weight"):
+            assert gp1[n_].dtype == torch.float32 and _bits_equal(gp1[n_], gp0[n_]), n_
+    finally:
+        b2.unpatch_walnut_h4k4_g8_trunk_bw(m)
+        _unstack(m), _unstack(m_ref)
+
+
 # =============================================================================
 # 4. norm2 direct dispatch on the 5b-wrapped mini model
 # =============================================================================

@@ -41,8 +41,8 @@ GELU_STR = {0: None, 1: "none", 2: "tanh"}
 
 
 @contextlib.contextmanager
-def patched():
-    g8.patch_walnut_h4k4_g8_gn()
+def patched(**kw):
+    g8.patch_walnut_h4k4_g8_gn(**kw)
     try:
         yield
     finally:
@@ -93,6 +93,16 @@ S19_CASES = [  # (N, C, H, W, G)
 
 
 def test_s19_cores_exact() -> dict[str, Any]:
+    """`dz_fp32=False`: the g8 s19 cores are bit-identical to the originals (the G9 dz_fp32 default is tested below)."""
+    prev = g8.DZ_FP32[0]
+    g8.DZ_FP32[0] = False
+    try:
+        return _s19_cores_exact()
+    finally:
+        g8.DZ_FP32[0] = prev
+
+
+def _s19_cores_exact() -> dict[str, Any]:
     n = 0
     for ci, (N, C, H, W, G) in enumerate(S19_CASES):
         for dt in (torch.bfloat16, torch.float16, torch.float32):
@@ -213,8 +223,11 @@ def test_launch_proof() -> dict[str, Any]:
 
     with launch_log() as base:
         step()
-    with patched(), launch_log() as new:
+    with patched(dz_fp32=False), launch_log() as new:
         step()
+    with patched(), launch_log() as new32:  # G9 dz_fp32 default: FP32-dz pass 1 + recompute pass 2, no dz store
+        step()
+    assert "_g8_gn_bwd_p2_rc_kernel" in new32 and "_g8_gn_bwd_p2_kernel" not in new32 and len(new32) == len(new)
     swapped_old = {"_s17_gn_stats_pass1_kernel", "_s19_gn_fwd_pass2_vec_kernel", "_s19_gn_bwd_pass1_vec_kernel",
                    "_s19_gn_bwd_pass2_vec_kernel", "_nhwc_add_gn_stats_pass1_kernel", "_nhwc_add_gn_bwd_pass1_kernel",
                    "_nhwc_ps2_add_gn_stats_pass1_kernel", "_nhwc_ps2_add_gn_bwd_pass1_kernel",
@@ -257,6 +270,10 @@ def _ref_model(C=64):
     return M
 
 
+def _rel(a: torch.Tensor, b: torch.Tensor) -> float:
+    return float((a.float() - b.float()).abs().max() / b.float().abs().max().clamp_min(1e-30))
+
+
 def _grads(model, x, compiled=None):
     fn = compiled if compiled is not None else model
     model.zero_grad(set_to_none=True)
@@ -272,17 +289,23 @@ def test_autograd_fullgraph_swap() -> dict[str, Any]:
     model = _ref_model()().to(DEV).to(memory_format=torch.channels_last)
     x = torch.randn(4, 3, 48, 48, device=DEV).contiguous(memory_format=torch.channels_last)
     y0, g0 = _grads(model, x)
-    with patched():
+    with patched(dz_fp32=False):
         y1, g1 = _grads(model, x)
     assert torch.equal(y0, y1) and all(torch.equal(g0[k], g1[k]) for k in g0), "eager autograd differs"
+    with patched():  # dz_fp32: forward identical, grads within BF16-dz rounding of the original
+        y1b, g1b = _grads(model, x)
+    assert torch.equal(y0, y1b) and max(_rel(g1b[k], g0[k]) for k in g0) < 2e-2, "dz_fp32 eager grads off"
     import torch._dynamo as dynamo
 
     dynamo.reset()
     comp = torch.compile(model, fullgraph=True, dynamic=False)
     y2, g2 = _grads(model, x, comp)
-    with patched():
+    with patched(dz_fp32=False):
         y3, g3 = _grads(model, x, comp)
     assert torch.equal(y2, y3) and all(torch.equal(g2[k], g3[k]) for k in g2), "compiled patched != compiled unpatched"
+    with patched():
+        y3b, g3b = _grads(model, x, comp)
+    assert torch.equal(y2, y3b) and max(_rel(g3b[k], g2[k]) for k in g2) < 2e-2, "dz_fp32 compiled grads off"
     # refcount + identity-guarded restore
     orig = (s19._s19_gn_fwd_core, s19._s19_gn_bwd_core, fgg._nhwc_add_gn_bwd_pass1_kernel)
     r1 = g8.patch_walnut_h4k4_g8_gn()
@@ -331,16 +354,144 @@ def test_ddp_static_graph() -> dict[str, Any]:
             out, g = _grads(model, x, dm)
         return out, g
 
+    m3 = copy.deepcopy(m)
     y0, g0 = run(m)
-    with patched():
+    with patched(dz_fp32=False):
         y1, g1 = run(m2)
     assert torch.equal(y0, y1) and all(torch.equal(g0[k], g1[k]) for k in g0), "DDP static_graph step differs"
-    print(f"  [DDP static_graph] 2 steps: outputs & {len(g0)} grads torch.equal patched vs unpatched")
+    with patched():
+        y2, g2 = run(m3)
+    assert torch.equal(y0, y2) and max(_rel(g2[k], g0[k]) for k in g0) < 2e-2, "DDP dz_fp32 grads off"
+    print(f"  [DDP static_graph] 2 steps: outputs & {len(g0)} grads torch.equal patched(dz_fp32=False) vs unpatched; "
+          f"dz_fp32 grads within {max(_rel(g2[k], g0[k]) for k in g0):.1e} rel")
     return {"grads": len(g0)}
 
 
-GPU_TESTS = ("test_launch_proof", "test_s19_cores_exact", "test_upstream_ops_exact", "test_autograd_fullgraph_swap",
-             "test_ddp_static_graph")
+def _ref64_bwd(dy, x, w, b, G, gm):
+    """FP64 ground truth (stats recomputed in FP64, dz never rounded)."""
+    d = torch.float64
+    return s19._s19_gn_bwd_pytorch(dy.to(d), x.to(d), None if w is None else w.to(d), None if b is None else b.to(d),
+                                   torch.zeros(1, device=DEV), torch.zeros(1, device=DEV), G, 1e-5, gm, True, True, True)
+
+
+def test_s19_dz_fp32_accuracy() -> dict[str, Any]:
+    """G9 #4 `dz_fp32`: dz stays FP32 into (ds, db) and dx (no BF16 round-trip). Against an FP64 reference the new
+    dw/db/dx errors are never worse than the original s19's (and dw/db are typically much better); fwd unchanged."""
+    torch.manual_seed(9)
+    rows, n = [], 0
+    cases = [(4, 128, 128, 128, 32, 1, (True, True)), (4, 64, 256, 256, 32, 1, (True, True)),
+             (4, 32, 128, 128, 32, 1, (True, True)), (4, 256, 64, 64, 32, 1, (True, True)),
+             (4, 64, 64, 64, 32, 2, (True, True)), (4, 128, 40, 40, 32, 1, (True, True)),  # tanh / HW%16!=0 (NS=1)
+             (4, 64, 64, 64, 32, 1, (True, False)), (4, 64, 64, 64, 32, 1, (False, False)), (3, 128, 7, 9, 4, 2, (False, True))]
+    prev = g8.DZ_FP32[0]
+    g8.DZ_FP32[0] = True
+    try:
+        for (N, C, H, W, G, gm, aff) in cases:
+            for dt in (torch.bfloat16, torch.float16):
+                x = _mk((N, C, H, W), dt, True, 50 + n, 1.5, 0.3)
+                w = _mk((C,), torch.float32, False, 51 + n, 0.5, 1.0) if aff[0] else None
+                b = _mk((C,), torch.float32, False, 52 + n, 0.2) if aff[1] else None
+                dy = _mk((N, C, H, W), dt, True, 53 + n)
+                ref_f = s19._s19_gn_fwd_core(x, w, b, G, 1e-5, gm)
+                new_f = g8.g8_s19_gn_fwd_core(x, w, b, G, 1e-5, gm)
+                assert all(_eq(r, q) for r, q in zip(ref_f, new_f)), ("fwd", N, C, H, W, gm, dt)
+                o = s19._s19_gn_bwd_core(dy, x, w, b, ref_f[1], ref_f[2], G, 1e-5, gm, True, True, True)
+                q = g8.g8_s19_gn_bwd_core(dy, x, w, b, ref_f[1], ref_f[2], G, 1e-5, gm, True, True, True)
+                r = _ref64_bwd(dy, x, w, b, G, gm)
+                row = {"cfg": f"{N}x{C}x{H}x{W} G{G} gelu{gm} aff{aff} {str(dt)[6:]}"}
+                for i, nm in enumerate(("dx", "dw", "db")):
+                    if r[i].numel() == 0:
+                        continue
+                    e_old = float((o[i].double() - r[i]).abs().max())
+                    e_new = float((q[i].double() - r[i]).abs().max())
+                    scale = float(r[i].abs().max()) + 1e-30
+                    row[nm] = (e_old / scale, e_new / scale)
+                    # dx is a 16-bit output: allow a 1-ulp tie; dw/db (fp32) must not get worse beyond fp32 noise
+                    tol = (2.0 ** -7 if dt == torch.bfloat16 else 2.0 ** -10) * scale if nm == "dx" else 1e-6 * scale
+                    assert e_new <= e_old + tol, (row, nm, e_old, e_new)
+                rows.append(row)
+                n += 1
+    finally:
+        g8.DZ_FP32[0] = prev
+    gain = [r["dw"][0] / max(r["dw"][1], 1e-30) for r in rows if "dw" in r]
+    print(f"  [s19 dz_fp32] {n} configs vs FP64: fwd torch.equal; dx/dw/db error never worse than the original "
+          f"(dw max-err ratio old/new median {sorted(gain)[len(gain) // 2]:.1f}x)")
+    return {"configs": n, "rows": rows}
+
+
+def test_s19_toggle_and_stem_composition() -> dict[str, Any]:
+    """`s19=False` leaves the s19 cores alone; g8 composes with `stem_tma_dw3x3_gn_sm103` in either patch/unpatch order."""
+    import copy
+
+    from gb300_speedup_lab.loss_corr import stem_tma_dw3x3_gn_sm103 as sdw
+    from second_opt.vos.models import ConvNeXtBlock2D, HighResBoundaryStem
+
+    orig = (s19._s19_gn_fwd_core, s19._s19_gn_bwd_core, fgg._nhwc_add_gn_bwd_pass1_kernel)
+    rep = g8.patch_walnut_h4k4_g8_gn(s19=False)
+    try:
+        assert s19._s19_gn_fwd_core is orig[0] and s19._s19_gn_bwd_core is orig[1]
+        assert fgg._nhwc_add_gn_bwd_pass1_kernel is g8._UP_ADD_BWD_P1 and len(rep["swapped"]) == 8
+    finally:
+        g8.unpatch_walnut_h4k4_g8_gn()
+    assert (s19._s19_gn_fwd_core, s19._s19_gn_bwd_core, fgg._nhwc_add_gn_bwd_pass1_kernel) == orig
+
+    torch.manual_seed(3)
+
+    class Net(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.stem = HighResBoundaryStem(c2=32, c4=64)
+            self.head = _ref_model(64)()
+            self.proj = nn.Conv2d(64, 3, 1)
+
+        def forward(self, frames, pm):
+            _f2, f4 = self.stem(frames, pm)
+            f4 = f4.flatten(0, 1) if f4.dim() == 5 else f4
+            return self.head(self.proj(f4))
+
+    base = Net().to(DEV).to(memory_format=torch.channels_last)
+    frames = torch.randn(2, 2, 3, 128, 128, device=DEV)
+    pm = (torch.rand(2, 1, 128, 128, device=DEV) > 0.5).float()
+
+    def run(model):
+        model.zero_grad(set_to_none=True)
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            y = model(frames, pm)
+            loss = y.float().square().mean()
+        loss.backward()
+        return y.detach(), {k: p.grad.clone() for k, p in model.named_parameters() if p.grad is not None}
+
+    m_ref = copy.deepcopy(base)
+    sdw.patch_stem_dw3x3_gn(m_ref)
+    y_ref, g_ref = run(m_ref)  # stem only
+    out = {}
+    for order in ("stem_then_g8", "g8_then_stem"):
+        m = copy.deepcopy(base)
+        if order == "stem_then_g8":
+            sdw.patch_stem_dw3x3_gn(m)
+            g8.patch_walnut_h4k4_g8_gn(dz_fp32=False)
+        else:
+            g8.patch_walnut_h4k4_g8_gn(dz_fp32=False)
+            sdw.patch_stem_dw3x3_gn(m)
+        try:
+            n_stem = sum(1 for mm in m.modules() if isinstance(mm, ConvNeXtBlock2D) and getattr(mm, "_stem_dw3x3_gn_patched", False))
+            assert n_stem > 0 and g8.g8_gn_patched()
+            y, g = run(m)
+            assert torch.equal(y, y_ref) and all(torch.equal(g[k], g_ref[k]) for k in g_ref), order
+        finally:  # stem_then_g8: LIFO unpatch (g8, stem); g8_then_stem: non-LIFO (g8, stem)
+            g8.unpatch_walnut_h4k4_g8_gn()
+            assert not g8.g8_gn_patched()
+            sdw.unpatch_stem_dw3x3_gn(m)
+        assert (s19._s19_gn_fwd_core, s19._s19_gn_bwd_core, fgg._nhwc_add_gn_bwd_pass1_kernel) == orig
+        assert all("forward" not in mm.__dict__ for mm in m.modules() if isinstance(mm, ConvNeXtBlock2D))
+        out[order] = {"stem_blocks": n_stem, "grads": len(g_ref)}
+    print(f"  [s19 toggle + stem composition] s19=False leaves s19 alone; stem dw3x3+GN x g8 in both orders: y & "
+          f"{len(g_ref)} grads torch.equal to stem-only; both unpatch orders restore everything")
+    return out
+
+
+GPU_TESTS = ("test_launch_proof", "test_s19_cores_exact", "test_s19_dz_fp32_accuracy", "test_upstream_ops_exact",
+             "test_autograd_fullgraph_swap", "test_ddp_static_graph", "test_s19_toggle_and_stem_composition")
 
 
 def run_gpu() -> dict[str, Any]:
@@ -392,12 +543,16 @@ def run_bench() -> dict[str, Any]:
         w = torch.ones(C, device=DEV)
         y, m, r = s19._s19_gn_gelu_fast_fwd_op(x, w, w, 32, 1e-5, 1)
         fo, fn_ = _ab(lambda: s19._s19_gn_gelu_fast_fwd_op(x, w, w, 32, 1e-5, 1))
-        bo, bn = _ab(lambda: s19._s19_gn_gelu_fast_bwd_op(y, x, w, w, m, r, 32, 1e-5, 1, True, True, True))
+        bwd = lambda: s19._s19_gn_gelu_fast_bwd_op(y, x, w, w, m, r, 32, 1e-5, 1, True, True, True)  # noqa: E731
+        bo, bn = _ab(bwd)  # default dz_fp32=True
+        with patched(dz_fp32=False):
+            bn_exact = _cg_bench(bwd)
         k = f"s19_C{C}_{H}x{W}"
-        res[k] = {"calls_per_step_8x8": calls, "fwd_ms": [round(fo, 4), round(fn_, 4)], "bwd_ms": [round(bo, 4), round(bn, 4)]}
+        res[k] = {"calls_per_step_8x8": calls, "fwd_ms": [round(fo, 4), round(fn_, 4)], "bwd_ms": [round(bo, 4), round(bn, 4)],
+                  "bwd_ms_dz_fp32_off": round(bn_exact, 4)}
         tot_old += calls * (fo + bo)
         tot_new += calls * (fn_ + bn)
-        print(f"  {k}: fwd {fo:.4f}->{fn_:.4f}  bwd {bo:.4f}->{bn:.4f} ms", flush=True)
+        print(f"  {k}: fwd {fo:.4f}->{fn_:.4f}  bwd {bo:.4f}->{bn:.4f} ms (dz_fp32 off {bn_exact:.4f})", flush=True)
         del x, y
     # upstream add-GN-GELU, (C, H, W, G, calls/step)
     for (C, H, W, G, calls) in ((48, 256, 256, 16, 4), (128, 128, 128, 32, 1), (64, 128, 128, 32, 1)):
@@ -447,24 +602,36 @@ def run_spills() -> dict[str, Any]:
     env = dict(os.environ, TRITON_CACHE_DIR=str(tdir), TORCHINDUCTOR_CACHE_DIR=str(root / "inductor"))
     nparts = int(os.environ.get("G8_GN_SPILL_PARTS", "12"))
     procs = [subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "--mode", "spills_inner"],
-                              env=dict(env, G8_GN_SPILL_PART=f"{i}/{nparts}")) for i in range(nparts)]
+                              env=dict(env, G8_GN_SPILL_PART=f"{i}/{nparts}", G8_GN_SPILL_LOG=str(root)))
+             for i in range(nparts)]
     assert all(pr.wait(timeout=1800) == 0 for pr in procs), "spills_inner failed"
     ptxs = sorted(glob.glob(os.path.join(str(tdir), "**", "*.ptx"), recursive=True))
     from concurrent.futures import ThreadPoolExecutor
 
+    cfgs: dict[str, str] = {}
+    for f in glob.glob(os.path.join(str(root), "cfg_*.json")):
+        cfgs.update(json.loads(Path(f).read_text()))
+
     def one(ptx: str) -> dict[str, Any] | None:
         txt = Path(ptx).read_text()
         name = re.search(r"\.entry\s+(\w+)", txt).group(1)
+        meta = Path(ptx).with_suffix(".json")
+        h = json.loads(meta.read_text()).get("hash", "") if meta.exists() else ""
         if not name.startswith("_g8_"):
             return None  # unchanged upstream helper kernels (merge / c1c2 / dwdb) are not ours
         st = {tag: ptxas_stats(ptx, flag_sets=(f,), arch="sm_103a", tmp_dir=str(root))
               for tag, f in (("O3", ("-O3",)), ("RA2_lineinfo", ("-O3", "-lineinfo", "--regAllocOptLevel=2")))}
         bars = scan(txt)
         return {"kernel": name, "regs": max(v[0] for v in st.values()), "worst_bytes": max(max(v[1:]) for v in st.values()),
-                "barriers": len(bars), "bars": bars}
+                "barriers": len(bars), "bars": bars, "cfg": cfgs.get(h, "?"), "stats": st}
 
     with ThreadPoolExecutor(16) as ex:
         rows = [r for r in ex.map(one, ptxs) if r is not None]
+    for r in rows:
+        if r["worst_bytes"]:
+            print("  SPILL", r["kernel"], r["stats"], r["cfg"])
+    for r in rows:
+        r.pop("stats"), r.pop("cfg")
     worst = max((r["worst_bytes"] for r in rows), default=0)
     for r in rows:
         assert not r.pop("bars"), r
@@ -484,6 +651,24 @@ def run_spills_inner() -> None:
     """
     part, nparts = (int(v) for v in os.environ.get("G8_GN_SPILL_PART", "0/1").split("/"))
     combo = [-1]
+    cfg_log: dict[str, str] = {}
+    log_dir = os.environ.get("G8_GN_SPILL_LOG", "")
+    if log_dir:  # record CompiledKernel.hash -> launch config so the outer gate can name any failing specialization
+        from triton.runtime import jit as _jit
+
+        orig_run = _jit.JITFunction.run
+
+        def run(self, *a, grid, warmup, **kw):
+            ck = orig_run(self, *a, grid=grid, warmup=warmup, **kw)
+            if ck is not None and self.fn.__name__.startswith("_g8_"):
+                dts = [str(t.dtype).split(".")[-1] for t in a if isinstance(t, torch.Tensor)][:3]
+                cfg_log.setdefault(ck.hash, f"{self.fn.__name__} {dts} {sorted(kw.items())}")
+            return ck
+
+        _jit.JITFunction.run = run
+        import triton
+
+        triton.knobs.runtime.launch_enter_hook = lambda *a_, **k_: None  # route s19 launches through run()
 
     def mine() -> bool:
         combo[0] += 1
@@ -502,8 +687,11 @@ def run_spills_inner() -> None:
                             b = torch.ones(C, device=DEV) if aff[1] else None
                             for G in ((32, C // 2) if C >= 64 else (32,)):
                                 y, m, r = g8.g8_s19_gn_fwd_core(x, w, b, G, 1e-5, gm)
-                                for need in ((True, True, True), (False, True, True)):
-                                    g8.g8_s19_gn_bwd_core(y, x, w, b, m, r, G, 1e-5, gm, *need)
+                                for dzf in (True, False):  # G9 dz_fp32 (FP32-dz p1 + recompute p2) and original numerics
+                                    g8.DZ_FP32[0] = dzf
+                                    for need in ((True, True, True), (False, True, True)):
+                                        g8.g8_s19_gn_bwd_core(y, x, w, b, m, r, G, 1e-5, gm, *need)
+                                g8.DZ_FP32[0] = True
             for C in (20, 48, 64, 128, 256):
                 G = 4 if C == 20 else 16
                 for (H4, W4) in ((20, 20), (21, 19), (128, 128)):
@@ -520,6 +708,8 @@ def run_spills_inner() -> None:
                             y, m, r = fgg._fused_ps2_add_gn_gelu_fwd_op(up, sk, w, w, G, 1e-5, gm, _code(dt), True)
                             fgg._fused_ps2_add_gn_gelu_bwd_op(y, up, sk, w, w, m, r, G, gm, True, sk is not None, True, True, True, True)
     torch.cuda.synchronize()
+    if log_dir:
+        Path(log_dir, f"cfg_{part}.json").write_text(json.dumps(cfg_log))
 
 
 # ----------------------------------------------------------------------------- 400M A/B

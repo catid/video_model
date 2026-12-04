@@ -30,6 +30,13 @@ Drop-in (process-wide, refcounted, reversible): `patch_walnut_h4k4_g8_gn()` / `u
     (`_nhwc_{ps2_,}add_gn_{fwd_pass2,bwd_pass2_dx}_kernel`) for a re-gridding shim (`_UpP2Launcher`) that launches
     g8 copies walking 8 consecutive HW tiles per CTA with a pipelined loop (per-element math unchanged).
 No file under `b300_400m_scratch/` is edited.
+
+G9 #4 numerics option (`patch_walnut_h4k4_g8_gn(dz_fp32=True)`, the default): for 16-bit activations with GELU the
+s19 backward keeps the GELU-backward `dz` in FP32 for the (ds, db) reduction and recomputes the same FP32 `dz` in
+pass 2 (`_g8_gn_bwd_p2_rc_kernel`) instead of the original BF16/FP16 `dz` round-trip + store. This is more accurate
+(never worse vs an FP64 reference, see `test_s19_dz_fp32_accuracy`) but intentionally NOT bit-identical to the
+original s19 bwd; `dz_fp32=False` restores bit-identity. Forward passes and the upstream fused_gn_gelu family (which
+already keeps dz in FP32) are bit-identical in both modes.
 """
 
 from __future__ import annotations
@@ -55,6 +62,10 @@ from second_opt.vos.fused_gn_gelu import (  # noqa: F401  (Triton-resolved jit h
     _fast_gelu_exact_fwd_f32,
     _stable_tanh,
 )
+
+# G9: keep the s19 GELU-backward dz in FP32 before the (ds, db) reduction (no BF16 round-trip); set by the first
+# `patch_walnut_h4k4_g8_gn(dz_fp32=...)` (default True). False == the original s19 numerics, bit for bit.
+DZ_FP32 = [True]
 
 _ORIG_S19_FWD_CORE = _s19._s19_gn_fwd_core  # captured at import (before any g8 swap)
 _ORIG_S19_BWD_CORE = _s19._s19_gn_bwd_core
@@ -185,9 +196,12 @@ def _g8_gn_bwd_p1_kernel(
     HW,
     C: tl.constexpr, G: tl.constexpr, C_PER_G: tl.constexpr,
     HAS_WEIGHT: tl.constexpr, HAS_BIAS: tl.constexpr, GELU_MODE: tl.constexpr, STORE_DZ: tl.constexpr,
-    SPLIT_HW: tl.constexpr, BLOCK_HW: tl.constexpr, NS: tl.constexpr,
+    SPLIT_HW: tl.constexpr, BLOCK_HW: tl.constexpr, NS: tl.constexpr, ROUND_DZ: tl.constexpr = True,
 ):
-    """== `s19._s19_gn_bwd_pass1_vec_kernel` + pipelined split-HW tile loops."""
+    """== `s19._s19_gn_bwd_pass1_vec_kernel` + pipelined split-HW tile loops.
+
+    ROUND_DZ=False (G9 `dz_fp32` mode) keeps the GELU-backward `dz` in FP32 for the (ds, db) reduction instead of
+    the original BF16/FP16 round-trip (pass 2 then recomputes the same FP32 `dz`, see `_g8_gn_bwd_p2_rc_kernel`)."""
     pid_s = tl.program_id(0).to(tl.int32)
     n = tl.program_id(1).to(tl.int64)
     HW64 = tl.full((), HW, tl.int64)
@@ -230,7 +244,8 @@ def _g8_gn_bwd_p1_kernel(
                 u = k0 * (z + k1 * z * z2)
                 t = _s19_stable_tanh(u)
                 dz = dyf * (0.5 * (1.0 + t) + 0.5 * z * (1.0 - t * t) * k0 * (1.0 + 3.0 * k1 * z2))
-            dz = dz.to(dz_out_ptr.dtype.element_ty).to(tl.float32)
+            if ROUND_DZ:
+                dz = dz.to(dz_out_ptr.dtype.element_ty).to(tl.float32)
             if STORE_DZ:
                 tl.store(dz_n + offs, dz)
         else:
@@ -258,7 +273,8 @@ def _g8_gn_bwd_p1_kernel(
                 u = k0 * (z + k1 * z * z2)
                 t = _s19_stable_tanh(u)
                 dz = dyf * (0.5 * (1.0 + t) + 0.5 * z * (1.0 - t * t) * k0 * (1.0 + 3.0 * k1 * z2))
-            dz = dz.to(dz_out_ptr.dtype.element_ty).to(tl.float32)
+            if ROUND_DZ:
+                dz = dz.to(dz_out_ptr.dtype.element_ty).to(tl.float32)
             if STORE_DZ:
                 tl.store(dz_n + offs, dz, mask=hm[:, None])
         else:
@@ -301,6 +317,59 @@ def _g8_gn_bwd_p2_kernel(
         offs = hw_offs[:, None].to(tl.int64) * C + c_offs[None, :]
         xf = tl.load(x_n + offs, mask=hm[:, None], other=0.0).to(tl.float32)
         dzf = tl.load(dz_n + offs, mask=hm[:, None], other=0.0).to(tl.float32)
+        dx = (libdevice.mul_rn(dzf, w_c[None, :]) - c2_c[None, :]) * rstd_c[None, :] + (xf - mean_c[None, :]) * b_c[None, :]
+        tl.store(dx_n + offs, dx, mask=hm[:, None])
+
+
+@triton.jit
+def _g8_gn_bwd_p2_rc_kernel(
+    dy_ptr, x_ptr, w_ptr, b_ptr, mean_ptr, rstd_ptr, c1_ptr, c2_ptr, dx_ptr,
+    HW,
+    C: tl.constexpr, G: tl.constexpr, C_PER_G: tl.constexpr,
+    HAS_WEIGHT: tl.constexpr, HAS_BIAS: tl.constexpr, GELU_MODE: tl.constexpr,
+    BLOCK_HW: tl.constexpr, TILES_PER_CTA: tl.constexpr, NS: tl.constexpr,
+):
+    """G9 `dz_fp32` pass 2: recomputes the FP32 GELU-backward `dz` from (dy, x) with pass 1's exact expression (no
+    BF16 `dz` round-trip anywhere), then `dx = (dz * w - c2) * rstd + (x - mean) * (-c1 * rstd^2)` as in
+    `_g8_gn_bwd_p2_kernel`. Reads dy instead of a stored dz, and pass 1 no longer writes dz (one fewer HBM pass)."""
+    pid_blk = tl.program_id(0).to(tl.int32)
+    n = tl.program_id(1).to(tl.int64)
+    HW64 = tl.full((), HW, tl.int64)
+    c_offs = tl.arange(0, C)
+    g_offs = (c_offs // C_PER_G).to(tl.int64)
+    mean_c = tl.load(mean_ptr + n * G + g_offs)
+    rstd_c = tl.load(rstd_ptr + n * G + g_offs)
+    c1_c = tl.load(c1_ptr + n * G + g_offs)
+    c2_c = tl.load(c2_ptr + n * G + g_offs)
+    w_c = tl.load(w_ptr + c_offs).to(tl.float32) if HAS_WEIGHT else tl.full((C,), 1.0, tl.float32)
+    if HAS_BIAS:
+        bb_c = tl.load(b_ptr + c_offs).to(tl.float32)
+    b_c = -c1_c * rstd_c * rstd_c
+    x_n = x_ptr + n * HW64 * C
+    dy_n = dy_ptr + n * HW64 * C
+    dx_n = dx_ptr + n * HW64 * C
+    hw_r = tl.arange(0, BLOCK_HW)
+    base_tile = pid_blk * TILES_PER_CTA
+    for dt in tl.range(0, TILES_PER_CTA, num_stages=NS):
+        hw_offs = (base_tile + dt) * BLOCK_HW + hw_r
+        hm = hw_offs < HW
+        offs = hw_offs[:, None].to(tl.int64) * C + c_offs[None, :]
+        xf = tl.load(x_n + offs, mask=hm[:, None], other=0.0).to(tl.float32)
+        dyf = tl.load(dy_n + offs, mask=hm[:, None], other=0.0).to(tl.float32)
+        x_hat = (xf - mean_c[None, :]) * rstd_c[None, :]
+        z = x_hat * w_c[None, :] if HAS_WEIGHT else x_hat
+        if HAS_BIAS:
+            z = z + bb_c[None, :]
+        if GELU_MODE == 1:
+            _, gp = _gelu_fwd_bwd_exact_f32(z)
+            dzf = dyf * gp
+        else:
+            k0 = 0.7978845608028654
+            k1 = 0.044715
+            z2 = z * z
+            u = k0 * (z + k1 * z * z2)
+            t = _s19_stable_tanh(u)
+            dzf = dyf * (0.5 * (1.0 + t) + 0.5 * z * (1.0 - t * t) * k0 * (1.0 + 3.0 * k1 * z2))
         dx = (libdevice.mul_rn(dzf, w_c[None, :]) - c2_c[None, :]) * rstd_c[None, :] + (xf - mean_c[None, :]) * b_c[None, :]
         tl.store(dx_n + offs, dx, mask=hm[:, None])
 
@@ -420,7 +489,11 @@ def g8_s19_gn_bwd_core(
         )
     if (not x.is_cuda) or (not s._HAS_TRITON) or x.dtype == torch.float64 or C not in s._SUPPORTED_FAST_GN_C or (C % G) != 0:
         return s._s19_gn_bwd_pytorch(dy, x, weight, bias, mean, rstd, G, eps, gelu_mode, need_dx, need_dw, need_db)
-    if x.dtype == torch.float32 or gelu_mode not in (0, 1) or weight is None or bias is None or HW % 16 != 0:
+    orig_regime = x.dtype == torch.float32 or gelu_mode not in (0, 1) or weight is None or bias is None or HW % 16 != 0
+    # G9 `dz_fp32`: the only regime where the original core round-trips dz through BF16/FP16 before (ds, db) is a
+    # 16-bit activation with GELU; it always takes the FP32-dz g8 path (unpipelined in the spill-prone regimes).
+    fp32_dz = bool(DZ_FP32[0]) and gelu_mode != 0 and x.dtype in (torch.bfloat16, torch.float16)
+    if orig_regime and not fp32_dz:
         # FP32 (layout-dependent reduction order), tanh-GELU, partial-affine and HW%16!=0 bwd pass 1 (ptxas spills
         # 8-16 B when pipelined) keep the ORIGINAL s19 core; the FULL stack uses BF16 exact-/no-GELU, weight + bias.
         return _ORIG_S19_BWD_CORE(dy, x, weight, bias, mean, rstd, num_groups, eps, gelu_mode, need_dx, need_dw, need_db)
@@ -437,14 +510,14 @@ def g8_s19_gn_bwd_core(
     has_b = bias is not None
     w_t = weight.contiguous() if has_w else mean
     b_t = bias.contiguous() if has_b else mean
-    store_dz = bool(need_dx and gelu_mode != 0)
+    store_dz = bool(need_dx and gelu_mode != 0 and not fp32_dz)
     dx_nhwc = torch.empty((N, H, W, C), device=dev, dtype=x.dtype) if need_dx else torch.empty((1,), device=dev, dtype=x.dtype)
     part_ds = torch.empty((N, split_hw, C), device=dev, dtype=torch.float32)
     part_db = torch.empty((N, split_hw, C), device=dev, dtype=torch.float32)
 
     nw_bp1 = 8 if (gelu_mode == s._GELU_TANH and block_hw * C >= 2048) else nw
-    ns_b1, ns_pw = NS_BWD_P1, NS_PW
-    k_bp1 = ("g8gn_bp1", C, G, has_w, has_b, gelu_mode, store_dz, split_hw, block_hw, nw_bp1, x.dtype, w_t.dtype, b_t.dtype, ns_b1)
+    ns_b1, ns_pw = (1, 1) if orig_regime else (NS_BWD_P1, NS_PW)
+    k_bp1 = ("g8gn_bp1", C, G, has_w, has_b, gelu_mode, store_dz, split_hw, block_hw, nw_bp1, x.dtype, w_t.dtype, b_t.dtype, ns_b1, fp32_dz)
     a_bp1 = (dy_nhwc, x_nhwc, w_t, b_t, mean, rstd, part_ds, part_db, dx_nhwc, HW)
     if not s._try_fast_run(k_bp1, split_hw, N, 1, stream_h, a_bp1):
         s._fast_triton_launch(
@@ -452,7 +525,9 @@ def g8_s19_gn_bwd_core(
             {
                 "C": C, "G": G, "C_PER_G": c_per_g, "HAS_WEIGHT": has_w, "HAS_BIAS": has_b,
                 "GELU_MODE": gelu_mode, "STORE_DZ": store_dz, "SPLIT_HW": split_hw, "BLOCK_HW": block_hw,
-                "NS": ns_b1, "num_warps": nw_bp1,
+                "NS": ns_b1, "ROUND_DZ": not fp32_dz, "num_warps": nw_bp1,
+                # FP32-dz bias-only C=256 (8 warps): ptxas -O3 caps at 128 regs and spills 8 B; 146 fit with 0 B
+                **({"maxnreg": 192} if (fp32_dz and C >= 256 and not has_w) else {}),
             },
             dev, stream_h,
         )
@@ -470,7 +545,21 @@ def g8_s19_gn_bwd_core(
             dev, stream_h,
         )
 
-    if need_dx:
+    if need_dx and fp32_dz:
+        n_blk = (((HW + block_hw - 1) // block_hw) + tpc - 1) // tpc
+        k_rc = ("g8gn_bp2rc", C, G, has_w, has_b, gelu_mode, block_hw, tpc, nw_bp1, x.dtype, w_t.dtype, b_t.dtype, ns_pw)
+        a_rc = (dy_nhwc, x_nhwc, w_t, b_t, mean, rstd, c1, c2, dx_nhwc, HW)
+        if not s._try_fast_run(k_rc, n_blk, N, 1, stream_h, a_rc):
+            s._fast_triton_launch(
+                _g8_gn_bwd_p2_rc_kernel, "g8_gn_bwd_p2_rc", k_rc, (n_blk, N), a_rc,
+                {
+                    "C": C, "G": G, "C_PER_G": c_per_g, "HAS_WEIGHT": has_w, "HAS_BIAS": has_b, "GELU_MODE": gelu_mode,
+                    "BLOCK_HW": block_hw, "TILES_PER_CTA": tpc, "NS": ns_pw, "num_warps": nw_bp1,
+                },
+                dev, stream_h,
+            )
+        dx_out = s._from_nhwc_to_layout(dx_nhwc, is_cl)
+    elif need_dx:
         dz_src = dx_nhwc if store_dz else dy_nhwc
         n_blk = (((HW + block_hw - 1) // block_hw) + tpc - 1) // tpc
         k_bp2 = ("g8gn_bp2", C, G, has_w, block_hw, tpc, nw, x.dtype, dz_src.dtype, w_t.dtype, ns_pw)
@@ -1169,14 +1258,21 @@ _LOCK = threading.Lock()
 _STATE: dict[str, Any] = {"refs": 0, "orig": None, "buried": {}}
 
 
-def patch_walnut_h4k4_g8_gn(model: Any = None, *, s19: bool = True, upstream: bool = True) -> dict[str, Any]:
+def patch_walnut_h4k4_g8_gn(
+    model: Any = None, *, s19: bool = True, upstream: bool = True, dz_fp32: bool = True
+) -> dict[str, Any]:
     """Install the pipelined GN kernels process-wide (refcounted; `model` is accepted for API symmetry and unused).
 
     The first call records the current globals and installs the swaps; nested calls only bump the refcount.
-    `s19` / `upstream` select the families on the FIRST call (later calls cannot change the selection).
+    `s19` / `upstream` / `dz_fp32` are taken from the FIRST call (later calls cannot change them):
+      - `s19=False` leaves `s19._s19_gn_{fwd,bwd}_core` untouched (only the upstream fused_gn_gelu kernels swap).
+      - `dz_fp32=True` (default): the s19 bwd keeps the 16-bit-activation GELU-backward dz in FP32 for the (ds, db)
+        reduction and for dx (more accurate than the original's BF16 round-trip, not bit-identical to it);
+        `dz_fp32=False` reproduces the original s19 numerics bit for bit. Upstream fused_gn_gelu already keeps dz FP32.
     """
     with _LOCK:
         if _STATE["refs"] == 0:
+            DZ_FP32[0] = bool(dz_fp32)
             buried = _STATE["buried"]  # names still wrapped by a later patcher at our last unpatch (we are in its chain)
             orig: list[tuple[Any, str, Any]] = [e for e in buried.values()]
             for mod, swaps, on in ((_s19, _S19_SWAPS, s19), (_fgg, _FGG_SWAPS, upstream)):
@@ -1192,7 +1288,8 @@ def patch_walnut_h4k4_g8_gn(model: Any = None, *, s19: bool = True, upstream: bo
                     setattr(mod, name, fn)
             _STATE["orig"], _STATE["buried"] = orig, {}
         _STATE["refs"] += 1
-        return {"refs": _STATE["refs"], "swapped": [f"{m.__name__.rsplit('.', 1)[-1]}.{n}" for m, n, _ in _STATE["orig"]]}
+        return {"refs": _STATE["refs"], "dz_fp32": DZ_FP32[0],
+                "swapped": [f"{m.__name__.rsplit('.', 1)[-1]}.{n}" for m, n, _ in _STATE["orig"]]}
 
 
 def unpatch_walnut_h4k4_g8_gn() -> int:

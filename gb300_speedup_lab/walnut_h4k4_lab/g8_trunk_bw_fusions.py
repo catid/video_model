@@ -176,50 +176,35 @@ class _G8B2CastForkFn(torch.autograd.Function):
         return g8b2_cast_accumulate(d_rin, dz, ctx.z_dtype), None
 
 
+def _g8b2_fork_rin(z: torch.Tensor, groups: int) -> tuple[torch.Tensor, torch.Tensor]:
+    return _G8B2CastForkFn.apply(z, int(groups))
+
+
 def _g8b2_router_logits(self: nn.Module, z_pre: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """G5 `_g5_router_logits` with (a) the FP32 cast-view replaced by `_G8B2CastForkFn` (experts get the alias) and
-    (b) optionally B-1's `g8_rmsnorm` for the router RMSNorm. Falls back to the previously bound method otherwise."""
+    """G5's `mirror_router_logits` (Walnut `_router_logits`: per_group_norm, native `fused_router_gemm` when it applies,
+    router_logit_scale / softcap) with the einsum branch's FP32 cast-view replaced by `_G8B2CastForkFn` (the experts
+    consume the alias; backward = one fused cast+accumulate kernel) and optionally B-1's `g8_rmsnorm`.
+
+    The same function runs for training, no_grad and eval (the fork's forward is the plain cast; only its backward
+    differs), so routing / logits never depend on the grad mode. Compile tracing delegates to the previous bound method
+    (G5's router: the identical mirror with the fused cast-view)."""
+    from gb300_speedup_lab.walnut_h4k4_lab import g5_elem_memcpy_fusions as g5
+
     prev = self.__dict__.get(_ROUTER_TAG)
     cfg = self.__dict__.get(_ROUTER_CFG) or {}
-    nw = self.inner_norm.weight
-    if (
-        torch.compiler.is_compiling()
-        or not torch.is_grad_enabled()
-        or not z_pre.is_cuda
-        or z_pre.dim() != 2
-        or z_pre.dtype not in _HALF_DT
-        or not bool(getattr(self, "_g5_router_enabled", True))
-        or (self.d_model % int(self.groups)) != 0
-    ):
+    if torch.compiler.is_compiling() or not bool(getattr(self, "_g5_router_enabled", True)):
         G8B2_STATS["router_fallback"] += 1
         return prev(z_pre) if prev is not None else type(self)._router_logits(self, z_pre)
-    G8B2_STATS["router_fork"] += 1
-    dev_type = z_pre.device.type
-    with torch.amp.autocast(device_type=dev_type, enabled=False):
-        rms = _g8rms() if cfg.get("router_norm") == "g8" else None
-        if nw is not None:
-            nw_scaled = nw.to(z_pre.dtype) * self.scale_g
-            z = (rms.g8_rmsnorm(z_pre, nw_scaled, float(self.inner_norm.eps)) if rms is not None
-                 else F.rms_norm(z_pre, (self.d_model,), nw_scaled, self.inner_norm.eps))
-        else:
-            z = F.rms_norm(z_pre, (self.d_model,), None, self.inner_norm.eps) * self.scale_g
-        if cfg.get("fork", True):
-            rin, z_out = _G8B2CastForkFn.apply(z, int(self.groups))
-        else:
-            from gb300_speedup_lab.walnut_h4k4_lab import g5_elem_memcpy_fusions as g5
-
-            rin, z_out = g5._g5_cast_view3_op(z, int(self.groups), torch.float32), z
-        rw_f = self.router_w.to(torch.float32)
-        if self.strict_fp32_router and dev_type == "cuda":
-            prev_tf32 = torch.backends.cuda.matmul.allow_tf32
-            torch.backends.cuda.matmul.allow_tf32 = False
-            try:
-                logits = torch.einsum("tgd,gnd->tgn", rin, rw_f)
-            finally:
-                torch.backends.cuda.matmul.allow_tf32 = prev_tf32
-        else:
-            logits = torch.einsum("tgd,gnd->tgn", rin, rw_f)
-    return z_out, logits
+    # stats only: the mirror itself decides per call (FP32 / CPU inputs take its plain `_atleast_fp32` branch)
+    G8B2_STATS["router_fork" if (z_pre.is_cuda and z_pre.dtype in (torch.bfloat16, torch.float16))
+               else "router_fallback"] += 1
+    # router_norm="g8" replaces only the full-width affine RMSNorm; `per_group_norm=True` keeps the mirror's aten path.
+    rms = _g8rms() if cfg.get("router_norm") == "g8" else None
+    rms_fn = None
+    if rms is not None:
+        rms_fn = lambda zp, w, eps: rms.g8_rmsnorm(zp, w, eps)  # noqa: E731
+    rin_fn = _g8b2_fork_rin if cfg.get("fork", True) else g5._g5_cast_view_rin
+    return g5.mirror_router_logits(self, z_pre, rin_fn, rms_fn)
 
 
 # =============================================================================
@@ -289,11 +274,18 @@ def _g8b2_proj_forward(self: nn.Linear, x: torch.Tensor) -> torch.Tensor:
     prev = self.__dict__.get(_PROJ_TAG)
     fc1_ref = self.__dict__.get(_PROJ_FC1)
     fc1 = fc1_ref() if fc1_ref is not None else None
+    sh_ref = self.__dict__.get(_PROJ_SH)
+    sh = sh_ref() if sh_ref is not None else None
     if fc1 is not None:
         fc1.__dict__.pop(_PEND, None)
     ac_dt = _ac_dtype(x)
     if (
         fc1 is None
+        or sh is None
+        or _shared_runtime_nvfp4(sh)
+        or _nvfp4_flagged(fc1)
+        or _nvfp4_flagged(self)
+        or type(fc1) is not nn.Linear
         or torch.compiler.is_compiling()
         or not torch.is_grad_enabled()
         or not x.is_cuda
@@ -470,6 +462,44 @@ _ROUTER_CFG = "_g8b2_router_cfg"
 _PROJ_TAG = "_g8b2_orig_proj_forward"
 _PROJ_FC1 = "_g8b2_proj_fc1"
 _FC1_TAG = "_g8b2_orig_fc1_forward"
+_PROJ_SH = "_g8b2_proj_shared"
+
+
+def _nvfp4_flagged(m: Any) -> bool:
+    return bool(getattr(m, "_nvfp4_enabled", False)) if m is not None else False
+
+
+def _shared_runtime_nvfp4(sh: Any) -> bool:
+    """True when the shared SwiGLUMLP would take its NVFP4 branch (fc1 is then never called -> no dual linear)."""
+    return sh is not None and bool(getattr(sh, "_nvfp4_enabled", False)) and bool(getattr(sh, "_nvfp4_active", False))
+
+
+def _shared_calls_fc1_plainly(sh: nn.Module) -> bool:
+    """Patch-time gate: the shared MLP's class forward must call `self.fc1(...)` (co_names fingerprint). Classes whose
+    forward references NVFP4 / quantized-linear entry points are accepted only because the runtime gate
+    (`_shared_runtime_nvfp4`) routes their NVFP4 branch around the dual linear; anything not referencing `fc1` is
+    left unpatched."""
+    fwd = getattr(type(sh), "forward", None)
+    code = getattr(fwd, "__code__", None)
+    if code is None:
+        return False
+    names = set(code.co_names) | set(code.co_freevars) | set(code.co_varnames)
+    if "fc1" not in names:
+        return False
+    try:  # the forward must actually CALL `self.fc1(...)` (not just read `self.fc1.weight` for a quantized GEMM)
+        import ast
+        import inspect
+        import textwrap
+
+        tree = ast.parse(textwrap.dedent(inspect.getsource(fwd)))
+        if not any(isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr == "fc1"
+                   for n in ast.walk(tree)):
+            return False
+    except (OSError, TypeError, SyntaxError):  # no source (e.g. frozen): fall back to the co_names fingerprint
+        pass
+    nvfp4_refs = {n for n in names if "nvfp4" in n.lower()}
+    # NVFP4-referencing forwards must be gated on the documented flags, else the dual linear could compute an unused h.
+    return not nvfp4_refs or {"_nvfp4_enabled", "_nvfp4_active"} <= set(code.co_consts) | names
 _CFG = "_g8b2_patch_cfg"
 
 
@@ -555,6 +585,10 @@ def patch_walnut_h4k4_g8_trunk_bw(
             gmoe_dual_linear
             and type(proj) is nn.Linear
             and type(fc1) is nn.Linear
+            and not _nvfp4_flagged(fc1)
+            and not _nvfp4_flagged(proj)
+            and not _nvfp4_flagged(sh)
+            and _shared_calls_fc1_plainly(sh)
             and _PROJ_TAG not in proj.__dict__
             and _FC1_TAG not in fc1.__dict__
             and "forward" not in proj.__dict__
@@ -562,6 +596,7 @@ def patch_walnut_h4k4_g8_trunk_bw(
         ):
             proj.__dict__[_PROJ_TAG] = None
             proj.__dict__[_PROJ_FC1] = weakref.ref(fc1)
+            proj.__dict__[_PROJ_SH] = weakref.ref(sh)
             proj.forward = types.MethodType(_g8b2_proj_forward, proj)
             fc1.__dict__[_FC1_TAG] = None
             fc1.forward = types.MethodType(_g8b2_fc1_forward, fc1)
@@ -590,6 +625,7 @@ def unpatch_walnut_h4k4_g8_trunk_bw(model: nn.Module) -> dict[str, Any]:
         if _PROJ_TAG in mod.__dict__:
             prev = mod.__dict__.pop(_PROJ_TAG)
             mod.__dict__.pop(_PROJ_FC1, None)
+            mod.__dict__.pop(_PROJ_SH, None)
             if prev is None:
                 mod.__dict__.pop("forward", None)
             else:

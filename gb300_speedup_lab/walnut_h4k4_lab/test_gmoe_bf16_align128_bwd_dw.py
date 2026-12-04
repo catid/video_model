@@ -28,6 +28,7 @@ import torch.distributed as dist
 import torch.nn as nn
 
 from second_opt.vos.gmoe import expert_ops as _so_eo
+from second_opt.vos.gmoe import triton_grouped as _so_tg
 from second_opt.vos.gmoe.layers import RoutedExperts
 
 from gb300_speedup_lab.walnut_h4k4_lab import gmoe_bf16_align128_bwd_dw as g4
@@ -221,6 +222,58 @@ def test_autocast_fp32_master_weights_module_level() -> None:
         assert _cos(a, b) > 0.99995
 
 
+@pytest.mark.skipif(not CUDA, reason="CUDA required")
+@pytest.mark.parametrize("empty", [0, 3, 16])
+def test_gmm_k_fp32_out_precision_and_empty_experts(empty: int) -> None:
+    """G9-A #5: `out_dtype=torch.float32` K-grouped dW (FP32 accumulate + FP32 store) with exact-0 empty experts."""
+    dev = torch.device("cuda")
+    e, m, n, r = 16, 384, 512, 16384
+    counts = torch.randint(1, 2 * r // e, (e,), device=dev)
+    counts[:empty] = 0
+    counts = (counts.double() / counts.sum().clamp_min(1) * r).floor().long() if empty < e else counts
+    counts[:empty] = 0
+    offs = torch.cumsum(counts, 0).to(torch.int32)
+    rt = int(offs[-1]) if e else 0
+    a = torch.randn(max(rt, 1), m, device=dev).to(torch.bfloat16)[:rt]
+    b = torch.randn(max(rt, 1), n, device=dev).to(torch.bfloat16)[:rt]
+    out = g4._gmm_k(a.t(), b.contiguous(), offs, e, out_dtype=torch.float32)
+    assert out.dtype == torch.float32 and out.shape == (e, m, n)
+    ref = torch.zeros(e, m, n, device=dev, dtype=torch.float64)
+    st = [0] + offs.tolist()
+    for ex in range(e):
+        if st[ex + 1] > st[ex]:
+            ref[ex] = a[st[ex]:st[ex + 1]].double().t() @ b[st[ex]:st[ex + 1]].double()
+    assert (out[counts == 0] == 0).all()
+    if rt:
+        assert _rel(out, ref) < 1e-5
+        bf = g4._gmm_k(a.t(), b.contiguous(), offs, e)
+        assert bf.dtype == torch.bfloat16 and (bf[counts == 0] == 0).all() and _rel(bf, ref) > 10 * _rel(out, ref)
+
+
+@pytest.mark.skipif(not CUDA, reason="CUDA required")
+def test_gluon_dims_guard_and_fp32_master_path_runs() -> None:
+    """Walnut parity: Gluon only when d_in/d_out/d_ff <= 256 -> a 512->384->512 module with the flag still runs G4/G9."""
+    dev = torch.device("cuda")
+    big = RoutedExperts(16, 512, 384, use_gluon_fc2_combine_tma=True).to(dev)
+    small = RoutedExperts(16, 256, 128, use_gluon_fc2_combine_tma=True).to(dev)
+    assert not g4._gluon_dims_ok(big) and g4._gluon_dims_ok(small)
+    ref = copy.deepcopy(big)
+    g4.patch_gmoe_bf16_bwd_dw(big)
+    idx, gate = _routing(4096, 4, 16, skew=1.0, dev=dev, empty_experts=2, sentinel_frac=0.02)
+    x = torch.randn(4096, 512, device=dev).to(torch.bfloat16)
+    with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+        y = big(x, idx, gate)
+    y.float().square().mean().backward()
+    assert big.w1.grad.dtype == torch.float32 and (big.w1.grad[:2] == 0).all() and (big.w2.grad[:2] == 0).all()
+    # same forward as production (BF16 cast of the masters) and grads within BF16-dW noise of production
+    ref.use_gluon_fc2_combine_tma = False
+    with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+        yr = ref(x, idx, gate)
+    yr.float().square().mean().backward()
+    assert torch.equal(y, yr)
+    assert _cos(big.w1.grad, ref.w1.grad) > 0.99999 and _cos(big.w2.grad, ref.w2.grad) > 0.99999
+
+
 # =============================================================================
 # 3. Patcher semantics
 # =============================================================================
@@ -387,3 +440,91 @@ def test_ptxas_sm103a_zero_spills() -> None:
             assert p.returncode == 0, p.stderr
             m = rx.findall(p.stderr + p.stdout)
             assert m and all(tuple(map(int, t)) == (0, 0, 0) for t in m), (key, flags, m)
+
+
+# =============================================================================
+# 6. G9-A FP32 wgrad kernel: bit-identical to upstream, spill-free, barrier-scan waiver proven
+# =============================================================================
+
+
+def _thread_variant_regs(ptx: str) -> set[str]:
+    """Registers whose value may differ between threads of one CTA, assuming global memory read by the kernel is not
+    written during the launch: seeds = %tid / %laneid / %warpid moves and shared / local / TMEM / ldmatrix loads and
+    atomics; a global load is thread-variant only if its address or guard predicate is. Propagated to a fixpoint."""
+    reg = re.compile(r"%[a-z]+\d+")
+    edges = []
+    for ln in ptx.splitlines():
+        body = ln.split("//")[0].strip()
+        if not body or body.startswith(".") or body.endswith(":") or " bra" in body or body.startswith("bra"):
+            continue
+        toks = body.replace(",", " ").replace(";", " ").split()
+        guard = reg.findall(toks[0]) if toks[0].startswith("@") else []
+        op = toks[1] if toks[0].startswith("@") and len(toks) > 1 else toks[0]
+        rest = body.split(None, 2 if toks[0].startswith("@") else 1)[-1]
+        regs = reg.findall(rest)
+        if not regs or op.startswith(("st.", "bar", "barrier", "fence", "membar", "mbarrier")):
+            continue
+        mb = re.search(r"\{([^}]*)\}", rest)
+        if op.startswith("ld") and mb:
+            dsts, srcs = reg.findall(mb.group(1)), reg.findall(rest[mb.end():])
+        elif op.startswith("setp") and re.search(r"%p\d+\s*\|\s*%p\d+", rest):
+            dsts, srcs = regs[:2], regs[2:]
+        else:
+            dsts, srcs = regs[:1], regs[1:]
+        seed = bool(re.search(r"%(tid|laneid|warpid)\b", rest)) or op.startswith(
+            ("ld.shared", "ld.local", "ldmatrix", "tcgen05.ld", "atom.", "ld.volatile"))
+        edges.append((dsts, srcs + guard, seed))
+    var: set[str] = set()
+    changed = True
+    while changed:
+        changed = False
+        for dsts, srcs, seed in edges:
+            if (seed or any(x in var for x in srcs)) and not var.issuperset(dsts):
+                var.update(dsts)
+                changed = True
+    return var
+
+
+@pytest.mark.skipif(not CUDA, reason="CUDA required")
+def test_g4_wgrad_fp32_bitexact_upstream_spill_free_and_uniform_barrier_waiver() -> None:
+    from gb300_speedup_lab.walnut_h4k4_lab.ptx_barrier_scan import ptxas_stats, scan
+
+    probe = ("ld.param.u64 %rd1, [k_param_0];\nmov.u32 %r1, %tid.x;\nsetp.lt.u32 %p1, %r1, 5;\n"
+             "ld.global.b32 %r2, [%rd1+0];\nsetp.lt.s32 %p2, %r2, 7;\nld.shared.b32 %r3, [%r1];\n"
+             "setp.eq.s32 %p3, %r3, 0;\nadd.s64 %rd2, %rd1, %r1;\nld.global.b32 %r4, [%rd2+0];\nsetp.ne.s32 %p4, %r4, 0;")
+    pv = _thread_variant_regs(probe)
+    assert {"%p1", "%p3", "%p4"} <= pv and "%p2" not in pv, pv  # tid / shared / tid-addressed load vs uniform load
+    dev = torch.device("cuda")
+    g4.clear_g4_caches()
+    for (r, m_, n_, e, dt) in ((20000, 768, 512, 16, torch.bfloat16), (9000, 512, 384, 12, torch.bfloat16),
+                               (3000, 64, 96, 5, torch.float16), (777, 40, 24, 3, torch.bfloat16)):
+        counts = torch.randint(0, 2 * r // e, (e,), device=dev)
+        counts[e // 2] = 0
+        offs = torch.cumsum(counts, 0).to(torch.int32)
+        rt = int(offs[-1])
+        a = torch.randn(rt, m_, device=dev).to(dt)
+        b = torch.randn(rt, n_, device=dev).to(dt)
+        out = g4.g4_wgrad_fp32(a, b, offs, e)
+        ref = _so_tg.wgrad(a, b, offs, e, out_dtype=torch.float32)
+        assert out.dtype == torch.float32 and torch.equal(out, ref), (r, m_, n_)
+        assert (out[counts == 0] == 0).all()
+    torch.cuda.synchronize()
+    kernels = {k: ck for k, ck in g4.get_g4_compiled_kernels().items() if k[0] == "g4_wgrad_fp32"}
+    assert kernels
+    out_dir = CACHE_TMP / "ptxas_audit_g4_wgrad"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    for key, ck in kernels.items():
+        ptx = ck.asm["ptx"]
+        assert int(ck.metadata.shared) <= 99 * 1024, key
+        assert tuple(ptxas_stats(ptx, tmp_dir=str(out_dir))[1:]) == (0, 0, 0), key  # -O3 AND RA2
+        ops = [ln.split("//")[0].split() for ln in ptx.splitlines()]
+        ops = [t[1] if t[0].startswith("@") and len(t) > 1 else t[0] for t in ops if t]
+        assert not any(o.startswith(("atom.", "red.")) for o in ops), "waiver premise: no atomics / global reductions"
+        st_targets = re.findall(r"st\.global[^\[]*\[\s*(%rd\d+)", ptx)
+        assert st_targets, key
+        var = _thread_variant_regs(ptx)
+        findings = scan(ptx)
+        for _i, br, _bars in findings:
+            pred = re.match(r"^@!?(%p\d+)", br).group(1)
+            assert pred not in var, (key, br, "branch predicate is thread-variant -> real divergence")
+

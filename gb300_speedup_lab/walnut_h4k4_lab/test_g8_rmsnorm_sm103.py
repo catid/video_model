@@ -78,7 +78,7 @@ def test_eager_exact_ops_autograd() -> dict[str, Any]:
     torch.manual_seed(1)
     out = {}
     for N, D in ((65536, 2048), (16400, 2048), (77, 1024)):
-        for dt in (torch.bfloat16, torch.float32):
+        for dt in (torch.bfloat16, torch.float16):  # fp32 takes the guarded eager fallback (test_input_guards)
             x0 = torch.randn(N, D, device=DEV, dtype=dt)
             r0 = torch.randn(N, D, device=DEV, dtype=dt)
             dy = torch.randn(N, D, device=DEV, dtype=dt)
@@ -117,6 +117,87 @@ def test_eager_exact_ops_autograd() -> dict[str, Any]:
     print(f"  [eager-exact ops] g8_rmsnorm == upstream RMSNorm (y/dx/dw torch.equal); g8_add_rmsnorm == eager add+norm "
           f"(s/y/dx/dres torch.equal; dw {max(v['dw_add_vs_eager_rel'] for v in out.values()):.1e} rel: fp32 partial order)")
     return out
+
+
+def test_input_guards() -> dict[str, Any]:
+    """G9 #4: shape/dtype/D guards -> clean fallback (public API, 5b swap) or ValueError (raw launchers); no OOB."""
+    f5b = _f5b()
+    F = torch.nn.functional
+    torch.manual_seed(5)
+    N, D = 64, 512
+    x = torch.randn(N, D, device=DEV, dtype=torch.bfloat16)
+    w = (1 + 0.1 * torch.randn(D, device=DEV)).float()
+    rb = torch.randn(1, D, device=DEV, dtype=torch.bfloat16)          # broadcast residual
+    rs = torch.randn(N, D, device=DEV, dtype=torch.bfloat16)
+    checks = 0
+    # (1) broadcast residual: g8_add_rmsnorm == eager x + r (broadcast) then norm; no kernel launch on a short row set
+    s1, y1 = g8.g8_add_rmsnorm(x, rb, w, 1e-6)
+    s_ref = x + rb
+    assert torch.equal(s1, s_ref) and torch.equal(y1, g8.g8_rmsnorm(s_ref, w, 1e-6)); checks += 1
+    # (2) mismatched / broadcast weight -> aten semantics (aten raises for a wrong-length w; we must too, not read OOB)
+    for bad_w in (torch.ones(D + 1, device=DEV), torch.ones(1, D, device=DEV)):
+        try:
+            ref = F.rms_norm(x, (D,), bad_w.to(x.dtype), 1e-6)
+        except RuntimeError:
+            ref = None
+        if ref is None:
+            raised = False
+            try:
+                g8.g8_rmsnorm(x, bad_w, 1e-6)
+            except RuntimeError:
+                raised = True
+            assert raised, ("bad w accepted", tuple(bad_w.shape))
+        else:
+            assert torch.equal(g8.g8_rmsnorm(x, bad_w, 1e-6), ref)
+        checks += 1
+    # (3) D == 0 and unsupported dtypes -> aten fallback, bit-equal to F.rms_norm
+    z = torch.empty(4, 0, device=DEV, dtype=torch.bfloat16)
+    assert g8.g8_rmsnorm(z, torch.ones(0, device=DEV), 1e-6).shape == (4, 0); checks += 1
+    for dt in (torch.float32, torch.float64):
+        xd = x.to(dt)
+        assert torch.equal(g8.g8_rmsnorm(xd, w, 1e-6), F.rms_norm(xd, (D,), w.to(dt), 1e-6)), dt
+        sd, yd = g8.g8_add_rmsnorm(xd, rs.to(dt), w, 1e-6)
+        assert torch.equal(sd, xd + rs.to(dt)) and torch.equal(yd, F.rms_norm(xd + rs.to(dt), (D,), w.to(dt), 1e-6)); checks += 2
+    # (4) raw launchers reject (ValueError) instead of reading out of bounds
+    bad_calls = [
+        lambda: g8.g8_rmsnorm_fwd_raw(x, torch.ones(D + 1, device=DEV), 1e-6),
+        lambda: g8.g8_rmsnorm_fwd_raw(x, w, 1e-6, rb),
+        lambda: g8.g8_rmsnorm_fwd_raw(z, torch.ones(0, device=DEV), 1e-6),
+        lambda: g8.g8_rmsnorm_fwd_raw(x.double(), w, 1e-6),
+        lambda: g8.g8_rmsnorm_bwd_raw(x, w, x[:1], torch.ones(N, device=DEV)),
+        lambda: g8.g8_rmsnorm_bwd_raw(x, w, x, torch.ones(N - 1, device=DEV)),
+        lambda: g8.g8_rmsnorm_bwd_raw(x, w, x, torch.ones(N, device=DEV), rb, dres_mode=1),
+        lambda: g8.g8_rmsnorm_bwd_raw(x, w, x, torch.ones(N, device=DEV), rs.float(), dres_mode=2),
+    ]
+    for i, call in enumerate(bad_calls):
+        try:
+            call()
+        except ValueError:
+            checks += 1
+            continue
+        raise AssertionError(f"raw launcher accepted bad input #{i}")
+    # (5) 5b swap: guarded inputs go to the original fast path (results == _ORIG), valid ones to g8
+    orig = {k: getattr(f5b, a) for k, (a, _) in g8._SWAPS.items()}
+    g8.patch_walnut_h4k4_g8_rmsnorm()
+    try:
+        xf = x.float()
+        for args, key in (((xf, w, 1e-6), "fwd"), ((xf, rs.float(), w, 1e-6), "add_fwd")):  # fp32 -> original
+            a = getattr(f5b, g8._SWAPS[key][0])(*args)
+            b = orig[key](*args)
+            assert all(torch.equal(u, v) for u, v in zip(a, b)), key
+            checks += 1
+        _y, rstd_f = orig["fwd"](xf, w, 1e-6)
+        a = f5b._fast_rmsnorm_bwd_cuda(xf, w, xf, rstd_f)                  # fp32 bwd -> original
+        b = orig["bwd"](xf, w, xf, rstd_f)
+        assert torch.equal(a[0], b[0]) and torch.equal(a[1], b[1]); checks += 1
+        assert not g8._fast_ok(x, w, rb) and not g8._fast_ok(x, torch.ones(D + 1, device=DEV)) and g8._fast_ok(x, w, rs)
+        assert not g8._rstd_ok(torch.ones(N - 1, device=DEV), x) and g8._rstd_ok(torch.ones(N, device=DEV), x)
+        checks += 2
+    finally:
+        g8.unpatch_walnut_h4k4_g8_rmsnorm()
+    print(f"  [input guards] {checks} checks: broadcast res / bad w / D=0 / fp32+fp64 -> eager-equal fallback; "
+          f"raw launchers raise ValueError; 5b swap falls back to the original fast path")
+    return {"checks": checks}
 
 
 def test_fullgraph_and_swap() -> dict[str, Any]:
@@ -218,7 +299,8 @@ def test_mini_model_ddp_static_graph() -> dict[str, Any]:
 
 def run_gpu() -> dict[str, Any]:
     res = {}
-    for fn in (test_exact_vs_5b_fast_paths, test_eager_exact_ops_autograd, test_fullgraph_and_swap, test_mini_model_ddp_static_graph):
+    for fn in (test_exact_vs_5b_fast_paths, test_eager_exact_ops_autograd, test_input_guards, test_fullgraph_and_swap,
+               test_mini_model_ddp_static_graph):
         t0 = time.time()
         print(f"[gpu] {fn.__name__} ...", flush=True)
         res[fn.__name__] = fn()

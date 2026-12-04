@@ -53,7 +53,7 @@ def test_source_hygiene_and_no_divergent_atomics() -> None:
             for node in ast.walk(fn):
                 assert not isinstance(node, ast.While), fn.name
                 if isinstance(node, ast.If):  # only compile-time (constexpr) branches
-                    assert ast.unparse(node.test) in ("NF > 1", "NF > 2", "NF > 3", "HAS_GATE"), (fn.name, ast.unparse(node.test))
+                    assert ast.unparse(node.test) in ("NF > 1", "NF > 2", "NF > 3", "HAS_GATE", "MASK_G0", "GATE_MASK_ONLY"), (fn.name, ast.unparse(node.test))
                 if isinstance(node, ast.Return):
                     assert fn.name in ("_g8_dswiglu_chunk", "_g8_load_dau"), f"{fn.name}: no early returns"
     assert n == 6
@@ -331,6 +331,246 @@ def test_e2e_mini_parity_and_ddp_static_graph(pattern) -> None:
     finally:
         if did_init and dist.is_initialized():
             dist.destroy_process_group()
+
+
+# =============================================================================
+# Task G9-A: v2 op (FP32 masters -> FP32 dW, shadows, route reuse, NaN-safe masking, gluon dims guard)
+# =============================================================================
+
+
+def _v2_inputs(dev, *, s=4096, k=4, e=16, d=512, f=384, seed=11, **rk):
+    idx, gate = _routing(s, k, e, skew=1.0, dev=dev, seed=seed, **rk)
+    g = torch.Generator(device=dev).manual_seed(seed)
+    x = torch.randn(s, d, device=dev, generator=g).to(torch.bfloat16)
+    w1 = torch.randn(e, 2 * f, d, device=dev, generator=g) * 0.05
+    w2 = torch.randn(e, d, f, device=dev, generator=g) * 0.05
+    dout = torch.randn(s, d, device=dev, generator=g).to(torch.bfloat16)
+    return idx, gate, x, w1, w2, dout
+
+
+def _fp64_dw_ref(x, idx, gate, w1b, w2b, dout, k):
+    """FP64 dW1/dW2 from the production BF16 intermediates (fwd H, fused dAu/dSwiGLU dH, Aw) -> isolates dW rounding."""
+    e = int(w1b.shape[0])
+    _, h, perm, inv, offs, te, ts = _so_eo.expert_ffn_fwd(x, idx, gate, w1b, w2b, 0)
+    src = perm // k
+    gate_r = gate.reshape(-1).index_select(0, perm).float().contiguous()
+    dh, aw, _ = _so_tg.gather_dau_dswiglu(dout, src, w2b, offs, h, gate_r, tile_map=(te, ts), act=0)
+    live = (gate_r != 0)[:, None]
+    dog = torch.where(live, dout.index_select(0, src).double(), 0.0)
+    xs = torch.where(live, x.index_select(0, src).double(), 0.0)
+    dw1 = torch.zeros(w1b.shape, device=x.device, dtype=torch.float64)
+    dw2 = torch.zeros(w2b.shape, device=x.device, dtype=torch.float64)
+    st = [0] + offs.tolist()
+    for ex in range(e):
+        a, b = st[ex], st[ex + 1]
+        if b > a:
+            dw1[ex] = dh[a:b].double().t() @ xs[a:b]
+            dw2[ex] = dog[a:b].t() @ aw[a:b].double()
+    return dw1, dw2, offs
+
+
+@pytest.mark.skipif(not CUDA, reason="CUDA required")
+@pytest.mark.parametrize("dau_impl", [g8.DAU_G8, g8.DAU_PROD_FUSED, g8.DAU_CUTLASS_BF16])
+def test_v2_fp32_masters_emit_fp32_dw_and_match_v1(dau_impl: int) -> None:
+    dev = torch.device("cuda")
+    k = 4
+    idx, gate, x, w1, w2, dout = _v2_inputs(dev, k=k, empty_experts=3, sentinel_frac=0.05, zero_gate_frac=0.05)
+    w1b, w2b = w1.to(torch.bfloat16), w2.to(torch.bfloat16)
+    w1m, w2m = w1.clone().requires_grad_(True), w2.clone().requires_grad_(True)
+    xx, gt = x.clone().requires_grad_(True), gate.clone().requires_grad_(True)
+    y = g8.g8_expert_ffn_v2(xx, idx, gt, w1m, w2m, "swiglu", dau_impl=dau_impl)
+    y.backward(dout)
+    assert torch.equal(y, _so_eo.expert_ffn_fwd(x, idx, gate, w1b, w2b, 0)[0]), "forward bit-identical to production"
+    assert w1m.grad.dtype == torch.float32 and w2m.grad.dtype == torch.float32
+    dw1_r, dw2_r, offs = _fp64_dw_ref(x, idx, gate, w1b, w2b, dout, k)
+    counts = torch.diff(offs, prepend=offs.new_zeros(1))
+    assert bool((counts == 0).any())
+    assert (w1m.grad[counts == 0] == 0).all() and (w2m.grad[counts == 0] == 0).all(), "empty experts exact 0"
+    tol = 2e-5 if dau_impl != g8.DAU_CUTLASS_BF16 else 1e-2
+    assert _rel(w1m.grad, dw1_r) < tol and _rel(w2m.grad, dw2_r) < 2e-5, (_rel(w1m.grad, dw1_r), _rel(w2m.grad, dw2_r))
+    # legacy BF16 dW (28bdca0 path) is ~1e-3 off the same reference -> FP32 dW is strictly more precise
+    xr, gr = x.clone().requires_grad_(True), gate.clone().requires_grad_(True)
+    w1r, w2r = w1b.clone().requires_grad_(True), w2b.clone().requires_grad_(True)
+    g8.g8_expert_ffn(xr, idx, gr, w1r, w2r).backward(dout)
+    assert _rel(w2r.grad, dw2_r) > 10 * _rel(w2m.grad, dw2_r)
+    if dau_impl != g8.DAU_CUTLASS_BF16:
+        assert torch.equal(xx.grad, xr.grad) and torch.equal(gt.grad, gr.grad), "dx / dgate bit-identical to v1"
+    else:
+        assert _cos(xx.grad, xr.grad) > 0.9999 and _cos(gt.grad, gr.grad) > 0.9999
+
+
+def _poison_allocator(dev, gib: float = 2.0) -> None:
+    """Fill (then free) caching-allocator blocks with NaN so uninitialised kernel outputs read NaN, not zeros."""
+    torch.cuda.synchronize()
+    torch.cuda.empty_cache()
+    bufs = [torch.full((int(gib * 2 ** 28) // 8,), float("nan"), device=dev) for _ in range(8)]
+    for b_ in bufs:
+        b_.view(torch.bfloat16).fill_(float("nan"))
+    del bufs
+
+
+@pytest.mark.skipif(not CUDA, reason="CUDA required")
+@pytest.mark.parametrize("mode", ["all_sentinel", "partial_empty", "gate0_nan_dout", "single_live_expert"])
+@pytest.mark.parametrize("dau_impl", [g8.DAU_G8, g8.DAU_PROD_FUSED, g8.DAU_CUTLASS_BF16])
+def test_v2_poisoned_storage_empty_routing_sentinels(mode: str, dau_impl: int) -> None:
+    dev = torch.device("cuda")
+    s, k, e = 2048, 2, 16
+    idx, gate, x, w1, w2, dout = _v2_inputs(dev, s=s, k=k, e=e, empty_experts=5, sentinel_frac=0.1,
+                                            zero_gate_frac=0.1, seed=3)
+    if mode == "all_sentinel":
+        idx = torch.full_like(idx, e)
+    elif mode == "single_live_expert":
+        idx = torch.where(idx == 7, idx, torch.full_like(idx, e))
+    elif mode == "gate0_nan_dout":
+        gate[:64] = 0.0
+        dout[:64] = float("nan")
+    _poison_allocator(dev)
+    w1m, w2m = w1.clone().requires_grad_(True), w2.clone().requires_grad_(True)
+    xx, gt = x.clone().requires_grad_(True), gate.clone().requires_grad_(True)
+    y = g8.g8_expert_ffn_v2(xx, idx, gt, w1m, w2m, "swiglu", dau_impl=dau_impl)
+    y.backward(dout)
+    dead_tok = ((idx == e) | (gate == 0)).all(dim=1)
+    assert torch.isfinite(y).all() and (y[dead_tok] == 0).all(), "dead tokens: exact 0 output, no 0*NaN"
+    for name, t in (("dx", xx.grad), ("dw1", w1m.grad), ("dw2", w2m.grad)):
+        assert torch.isfinite(t).all(), name
+    live_routes = (idx != e) & (gate != 0)
+    assert torch.isfinite(gt.grad[live_routes]).all()
+    assert (gt.grad[idx == e] == 0).all(), "sentinel routes: exact 0 dgate"
+    assert (xx.grad[dead_tok] == 0).all()
+    used = torch.zeros(e, dtype=torch.bool, device=dev)
+    used[idx[idx < e].long()] = True
+    assert (w1m.grad[~used] == 0).all() and (w2m.grad[~used] == 0).all(), "empty experts exact 0"
+    if mode == "all_sentinel":
+        assert (y == 0).all() and (xx.grad == 0).all() and (w1m.grad == 0).all() and (w2m.grad == 0).all()
+    if mode == "gate0_nan_dout":
+        ref = _v2_inputs(dev, s=s, k=k, e=e, empty_experts=5, sentinel_frac=0.1, zero_gate_frac=0.1, seed=3)
+        dclean = ref[5].clone()
+        dclean[:64] = 0.0
+        w1c, w2c = w1.clone().requires_grad_(True), w2.clone().requires_grad_(True)
+        xc, gc = x.clone().requires_grad_(True), gate.clone().requires_grad_(True)
+        g8.g8_expert_ffn_v2(xc, idx, gc, w1c, w2c, "swiglu", dau_impl=dau_impl).backward(dclean)
+        assert torch.equal(w1m.grad, w1c.grad) and torch.equal(w2m.grad, w2c.grad), "NaN dY on dropped routes: no effect"
+        assert torch.equal(xx.grad, xc.grad)
+
+
+@pytest.mark.skipif(not CUDA, reason="CUDA required")
+def test_v2_fp32_fallback_masks_nan_and_zeroes_empty_experts() -> None:
+    dev = torch.device("cuda")
+    s, k, e, d, f = 256, 2, 8, 64, 32
+    idx, gate = _routing(s, k, e, skew=0.0, dev=dev, empty_experts=2, sentinel_frac=0.1)
+    gate[:8] = 0.0
+    x = torch.randn(s, d, device=dev, requires_grad=True)
+    w1 = (torch.randn(e, 2 * f, d, device=dev) * 0.1).requires_grad_(True)
+    w2 = (torch.randn(e, d, f, device=dev) * 0.1).requires_grad_(True)
+    dout = torch.randn(s, d, device=dev)
+    dout[:8] = float("nan")
+    _poison_allocator(dev, 0.5)
+    y = g8.g8_expert_ffn_v2(x, idx, gate, w1, w2)
+    y.backward(dout)
+    assert torch.isfinite(y).all() and torch.isfinite(x.grad).all()
+    assert torch.isfinite(w1.grad).all() and torch.isfinite(w2.grad).all()
+    assert (w1.grad[:2] == 0).all() and (w2.grad[:2] == 0).all()
+    x2, w1r, w2r = (t.detach().clone().requires_grad_(True) for t in (x, w1, w2))
+    dclean = torch.where(torch.arange(s, device=dev)[:, None] < 8, 0.0, dout)
+    _so_eo.expert_ffn(x2, idx, gate, w1r, w2r).backward(dclean)
+    for a, b in ((x.grad, x2.grad), (w1.grad, w1r.grad), (w2.grad, w2r.grad)):
+        assert _rel(a, b) < 1e-5
+
+
+@pytest.mark.skipif(not CUDA, reason="CUDA required")
+def test_v2_shadows_never_starve_master_grads_and_route_reuse() -> None:
+    dev = torch.device("cuda")
+    k, e = 4, 16
+    idx, gate, x, w1, w2, dout = _v2_inputs(dev, k=k, e=e, empty_experts=2, sentinel_frac=0.02)
+    outs = []
+    for variant in ("plain", "shadow", "route", "shadow+route"):
+        w1m, w2m = w1.clone().requires_grad_(True), w2.clone().requires_grad_(True)
+        xx, gt = x.clone().requires_grad_(True), gate.clone().requires_grad_(True)
+        kw = {}
+        if "shadow" in variant:
+            kw.update(w1_bf16=w1m.detach().to(torch.bfloat16), w2_bf16=w2m.detach().to(torch.bfloat16))
+        if "route" in variant:
+            src, slot, inv, offs = g8._route_full(idx, e, k)
+            kw["route"] = {"sorted_tok": src, "sorted_slot": slot, "inv": inv, "offs": offs}
+        y = g8.g8_expert_ffn_v2(xx, idx, gt, w1m, w2m, "swiglu", **kw)
+        y.backward(dout)
+        assert w1m.grad is not None and w2m.grad is not None and w1m.grad.dtype == torch.float32
+        if "shadow" in variant:
+            assert kw["w1_bf16"].grad is None and not kw["w1_bf16"].requires_grad
+        outs.append((y, xx.grad, gt.grad, w1m.grad, w2m.grad))
+    for o in outs[1:]:
+        for a, b in zip(o, outs[0]):
+            assert torch.equal(a, b)
+
+
+@pytest.mark.skipif(not CUDA, reason="CUDA required")
+def test_gluon_flag_on_512_384_512_still_runs_g4_and_g8(monkeypatch) -> None:
+    dev = torch.device("cuda")
+    e, d, f = 16, 512, 384
+    idx, gate, x, _, _, _ = _v2_inputs(dev, e=e, d=d, f=f, empty_experts=1)
+    m_ref = RoutedExperts(e, d, f, use_gluon_fc2_combine_tma=True).to(dev)
+    assert not g8._gluon_dims_ok(m_ref) and not g8.routed_experts_uses_gluon(m_ref, x)
+    assert not g4._gluon_dims_ok(m_ref)
+    calls = {"n": 0}
+    orig = g8.g8_expert_ffn_v2
+
+    def spy(*a, **kw):
+        calls["n"] += 1
+        return orig(*a, **kw)
+
+    monkeypatch.setattr(g8, "g8_expert_ffn_v2", spy)
+    grads = []
+    for which in ("g4", "g4+g8"):
+        m = copy.deepcopy(m_ref)
+        g4.patch_gmoe_bf16_bwd_dw(m)
+        if which == "g4+g8":
+            g8.patch_walnut_h4k4_g8_gmoe(m)
+        n0 = calls["n"]
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+            y = m(x, idx, gate)
+        y.float().square().mean().backward()
+        assert calls["n"] == n0 + 1, f"{which}: the G9 FP32-master path must execute despite the Gluon flag"
+        assert m.w1.grad.dtype == torch.float32
+        grads.append((y, m.w1.grad, m.w2.grad))
+    for a, b in zip(*grads):
+        assert torch.equal(a, b)
+    small = RoutedExperts(8, 128, 128, use_gluon_fc2_combine_tma=True).to(dev)
+    assert g8._gluon_dims_ok(small) and g8.routed_experts_uses_gluon(small, x[:, :128])
+
+
+@pytest.mark.skipif(not CUDA, reason="CUDA required")
+def test_torch_compile_fullgraph_v2_fp32_masters_and_legacy_mode() -> None:
+    torch._dynamo.reset()
+    dev = torch.device("cuda")
+    k, e = 4, 16
+    idx, gate, x, w1, w2, dout = _v2_inputs(dev, s=2048, k=k, e=e, d=256, f=128, empty_experts=2)
+
+    def fn(x_, g_, w1_, w2_):
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+            return g8.g8_expert_ffn_v2(x_, idx, g_, w1_, w2_)
+
+    args = [t.clone().requires_grad_(True) for t in (x, gate, w1, w2)]
+    torch.compile(fn, fullgraph=True, dynamic=False)(*args).backward(dout)
+    ref = [t.clone().requires_grad_(True) for t in (x, gate, w1, w2)]
+    fn(*ref).backward(dout)
+    for a, b in zip(args, ref):
+        assert a.grad.dtype == b.grad.dtype and torch.equal(a.grad, b.grad)
+    assert args[2].grad.dtype == torch.float32
+    torch._dynamo.reset()
+    # legacy opt-out (`fp32_wgrad=False`): BF16 dW through the BF16 cast, as shipped in 28bdca0
+    m = RoutedExperts(e, 256, 128).to(dev)
+    m_ref = copy.deepcopy(m)
+    g4.patch_gmoe_bf16_bwd_dw(m_ref)
+    m_ref._g4_dau_mode = "exact"
+    rep = g8.patch_walnut_h4k4_g8_gmoe(m, fp32_wgrad=False)
+    assert rep["fp32_wgrad"] is False
+    with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+        y = m(x[:, :256].contiguous(), idx, gate)
+    y.float().square().mean().backward()
+    w1b = m_ref.w1.detach().to(torch.bfloat16).requires_grad_(True)
+    w2b = m_ref.w2.detach().to(torch.bfloat16).requires_grad_(True)
+    g8.g8_expert_ffn(x[:, :256].contiguous(), idx, gate, w1b, w2b).float().square().mean().backward()
+    assert torch.equal(m.w1.grad, w1b.grad.float()) and torch.equal(m.w2.grad, w2b.grad.float())
 
 
 @pytest.mark.skipif(not CUDA, reason="CUDA required")

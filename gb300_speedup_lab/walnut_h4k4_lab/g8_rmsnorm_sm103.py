@@ -134,11 +134,44 @@ def _bwd_rpp_nw(N: int, BLOCK_D: int) -> tuple[int, int]:
     return rpp, (4 if BLOCK_D <= 4096 else 16)
 
 
+_KERNEL_DTYPES = (torch.bfloat16, torch.float16, torch.float32)   # raw launchers
+_PUBLIC_DTYPES = (torch.bfloat16, torch.float16)                  # public API / 5b swap fast path (G9 #4 guard)
+
+
+def _check_raw(x: torch.Tensor, w: torch.Tensor, *others: tuple[str, torch.Tensor | None]) -> int:
+    """Raw-launcher contract (raises ValueError): CUDA, supported dtypes, D>0, w.shape==(D,), every other row tensor
+    exactly x.shape on x's device (no broadcasting -> no out-of-bounds row reads). Returns D."""
+    if x.dim() < 1 or int(x.shape[-1]) <= 0:
+        raise ValueError(f"g8 rmsnorm: need D > 0, got x.shape={tuple(x.shape)}")
+    D = int(x.shape[-1])
+    if not x.is_cuda or x.dtype not in _KERNEL_DTYPES:
+        raise ValueError(f"g8 rmsnorm: x must be CUDA {_KERNEL_DTYPES}, got {x.device} {x.dtype}")
+    if tuple(w.shape) != (D,) or w.device != x.device or w.dtype not in _KERNEL_DTYPES:
+        raise ValueError(f"g8 rmsnorm: w must be ({D},) {_KERNEL_DTYPES} on {x.device}, got {tuple(w.shape)} {w.dtype} {w.device}")
+    for name, t in others:
+        if t is not None and (tuple(t.shape) != tuple(x.shape) or t.device != x.device or t.dtype not in _KERNEL_DTYPES):
+            raise ValueError(f"g8 rmsnorm: {name} must match x {tuple(x.shape)} on {x.device}, got {tuple(t.shape)} {t.dtype} {t.device}")
+    return D
+
+
+def _fast_ok(x: torch.Tensor, w: torch.Tensor, *others: torch.Tensor | None) -> bool:
+    """Public-API / swap fast-path guard: CUDA BF16/FP16 x, 0 < D <= MAX_D, w (D,) float on the same device, every
+    other row tensor same shape+dtype+device as x. Anything else takes the eager / original path."""
+    if x.dim() < 1 or not x.is_cuda or x.dtype not in _PUBLIC_DTYPES:
+        return False
+    D = int(x.shape[-1])
+    if not (0 < D <= MAX_D) or tuple(w.shape) != (D,) or w.device != x.device or w.dtype not in _KERNEL_DTYPES:
+        return False
+    return all(t is None or (t.shape == x.shape and t.dtype == x.dtype and t.device == x.device) for t in others)
+
+
 def g8_rmsnorm_fwd_raw(
     x: torch.Tensor, w: torch.Tensor, eps: float, res: torch.Tensor | None = None, *, inv_d_mul: bool = False
 ) -> tuple[torch.Tensor, ...]:
-    """`(y, rstd)` or, with `res`, `(s, y, rstd)`; contiguous outputs in `x.dtype`, rstd fp32 [N]."""
-    D = int(x.shape[-1])
+    """`(y, rstd)` or, with `res`, `(s, y, rstd)`; contiguous outputs in `x.dtype`, rstd fp32 [N].
+
+    Raises ValueError unless x is CUDA bf16/fp16/fp32 with D > 0, w.shape == (D,), res.shape == x.shape."""
+    D = _check_raw(x, w, ("res", res))
     x2 = _rows2d(x, D)
     N = int(x2.shape[0])
     y = torch.empty((N, D), device=x.device, dtype=x.dtype)
@@ -173,10 +206,15 @@ def g8_rmsnorm_bwd_raw(
     x: torch.Tensor, w: torch.Tensor, dy: torch.Tensor, rstd: torch.Tensor,
     dres: torch.Tensor | None = None, *, dres_mode: int = 0,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """`(dx, dw)`; `dres_mode` 0 none / 1 upstream fp32 `ds + dnorm` / 2 eager `round(round(dnorm) + ds)`."""
-    D = int(x.shape[-1])
+    """`(dx, dw)`; `dres_mode` 0 none / 1 upstream fp32 `ds + dnorm` / 2 eager `round(round(dnorm) + ds)`.
+
+    Raises ValueError unless x/dy/dres share x.shape (CUDA, supported dtypes, D > 0), w.shape == (D,) and rstd is
+    fp32 with one entry per row."""
+    D = _check_raw(x, w, ("dy", dy), ("dres", dres))
     x2 = _rows2d(x, D)
     N = int(x2.shape[0])
+    if rstd.dtype != torch.float32 or rstd.numel() != N or rstd.device != x.device:
+        raise ValueError(f"g8 rmsnorm: rstd must be fp32 with {N} entries on {x.device}, got {tuple(rstd.shape)} {rstd.dtype}")
     dy2 = _rows2d(dy if dy.dtype == x.dtype else dy.to(x.dtype), D)
     if dres is not None:
         if dres_mode == 2 and dres.dtype != x.dtype:
@@ -308,7 +346,7 @@ def g8_rmsnorm(x: torch.Tensor, w: torch.Tensor, eps: float) -> torch.Tensor:
     """Drop-in for `F.rms_norm(x, (D,), w, eps)` / upstream `RMSNorm.forward` (same per-row math as upstream).
 
     `eps` is a `tl.constexpr` (one kernel specialization per distinct eps). D > 8192 / non-CUDA -> `F.rms_norm`."""
-    if x.shape[-1] > MAX_D or not x.is_cuda:
+    if not _fast_ok(x, w):  # fp32/fp64, D==0 or > MAX_D, mismatched / broadcast w, non-CUDA -> aten (raises if invalid)
         return torch.nn.functional.rms_norm(x, (int(x.shape[-1]),), w.to(x.dtype), float(eps))
     return _rmsnorm_fwd_op(x, w, float(eps))[0]
 
@@ -317,8 +355,8 @@ def g8_add_rmsnorm(x: torch.Tensor, res: torch.Tensor, w: torch.Tensor, eps: flo
     """`(s, y)` with `s = x + res` (eager rounding) and `y = rmsnorm(s)`; bwd emits `ds_total` in one pass.
 
     Returns the SAME `dx` tensor for both `x` and `res` grads when dtypes match (autograd accumulates by reference)."""
-    if x.dtype != res.dtype or x.shape[-1] > MAX_D or not x.is_cuda:
-        s = x + res                                      # eager type promotion / large-D fallback
+    if not _fast_ok(x, w, res):
+        s = x + res                                      # eager broadcasting / type promotion / guard fallback
         return s, g8_rmsnorm(s, w, eps)
     s, y, _rstd = _add_rmsnorm_fwd_op(x, res, w, float(eps))
     return s, y
@@ -329,8 +367,12 @@ def g8_add_rmsnorm(x: torch.Tensor, res: torch.Tensor, w: torch.Tensor, eps: flo
 # =============================================================================
 
 
+def _rstd_ok(rstd: torch.Tensor, x: torch.Tensor) -> bool:
+    return rstd.dtype == torch.float32 and rstd.device == x.device and rstd.numel() == x.numel() // int(x.shape[-1])
+
+
 def _g8_fast_rmsnorm_fwd_cuda(x: torch.Tensor, weight: torch.Tensor, eps: float) -> tuple[torch.Tensor, torch.Tensor]:
-    if x.numel() == 0 or x.shape[-1] > 8192:
+    if x.numel() == 0 or not _fast_ok(x, weight):
         return _ORIG["fwd"](x, weight, eps)
     return g8_rmsnorm_fwd_raw(x, weight, eps)  # type: ignore[return-value]
 
@@ -338,7 +380,7 @@ def _g8_fast_rmsnorm_fwd_cuda(x: torch.Tensor, weight: torch.Tensor, eps: float)
 def _g8_fast_rmsnorm_bwd_cuda(
     x: torch.Tensor, weight: torch.Tensor, dy: torch.Tensor, rstd: torch.Tensor
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    if x.numel() == 0 or x.shape[-1] > 8192:
+    if x.numel() == 0 or not _fast_ok(x, weight, dy) or not _rstd_ok(rstd, x):
         return _ORIG["bwd"](x, weight, dy, rstd)
     return g8_rmsnorm_bwd_raw(x, weight, dy, rstd)
 
@@ -346,7 +388,7 @@ def _g8_fast_rmsnorm_bwd_cuda(
 def _g8_fast_add_rmsnorm_fwd_cuda(
     x: torch.Tensor, residual: torch.Tensor, weight: torch.Tensor, eps: float
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    if x.numel() == 0 or x.shape[-1] > 8192 or residual.dtype != x.dtype:
+    if x.numel() == 0 or not _fast_ok(x, weight, residual):
         return _ORIG["add_fwd"](x, residual, weight, eps)
     return g8_rmsnorm_fwd_raw(x, weight, eps, residual, inv_d_mul=True)  # type: ignore[return-value]
 
@@ -354,7 +396,9 @@ def _g8_fast_add_rmsnorm_fwd_cuda(
 def _g8_fast_add_rmsnorm_bwd_cuda(
     x_sum: torch.Tensor, weight: torch.Tensor, dsum: torch.Tensor, dy: torch.Tensor, rstd: torch.Tensor
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    if x_sum.numel() == 0 or x_sum.shape[-1] > 8192:
+    if x_sum.numel() == 0 or not _fast_ok(x_sum, weight, dy) or not _rstd_ok(rstd, x_sum) or not (
+        dsum.shape == x_sum.shape and dsum.device == x_sum.device and dsum.dtype in _KERNEL_DTYPES
+    ):
         return _ORIG["add_bwd"](x_sum, weight, dsum, dy, rstd)
     return g8_rmsnorm_bwd_raw(x_sum, weight, dy, rstd, dsum, dres_mode=1)
 

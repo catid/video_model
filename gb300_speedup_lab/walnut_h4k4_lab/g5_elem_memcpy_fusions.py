@@ -352,7 +352,31 @@ _SWIGLU_TAG = "_g5_orig_swiglu_forward"
 _ROUTER_TAG = "_g5_orig_router_logits"
 
 
+# `SwiGLUMLP.forward` variants G5 knows how to replace: the stock eager `fc2(silu(g) * u)` (ae84b63). Walnut's
+# newer class forward already runs NVFP4 (`nvfp4_linear_q1`) / a fused Triton `fused_swiglu`; those are auto-skipped.
+_SWIGLU_FOREIGN_NAMES = frozenset({"fused_swiglu", "nvfp4_linear_q1", "_nvfp4_enabled", "_nvfp4_active",
+                                   "can_use_nvfp4_swiglu_mlp"})
+
+
+def _swiglu_patchable(mod: nn.Module) -> bool:
+    """True iff `mod` runs the stock eager SwiGLU (no fused / NVFP4 class path, plain or FP8 linears, no NVFP4)."""
+    fwd = getattr(type(mod), "forward", None)
+    names = set(getattr(getattr(fwd, "__code__", None), "co_names", ()) or ())
+    if names & _SWIGLU_FOREIGN_NAMES or "silu" not in names:
+        return False
+    if bool(getattr(mod, "_nvfp4_enabled", False)):
+        return False
+    for lin in (getattr(mod, "fc1", None), getattr(mod, "fc2", None)):
+        if not isinstance(lin, nn.Linear) or bool(getattr(lin, "_nvfp4_enabled", False)):
+            return False
+        if type(lin) is not nn.Linear and "FP8Linear" not in type(lin).__name__:
+            return False  # NVFP4 / unknown linear subclasses keep their own forward
+    return True
+
+
 def _g5_swiglu_mlp_forward(self: nn.Module, x: torch.Tensor) -> torch.Tensor:
+    if bool(getattr(self, "_nvfp4_enabled", False)) and bool(getattr(self, "_nvfp4_active", False)):
+        return type(self).forward(self, x)  # NVFP4 enabled after patching: never bypass the NVFP4 path
     h = self.fc1(x)
     if (
         bool(getattr(self, "_g5_swiglu_enabled", True))
@@ -368,41 +392,104 @@ def _g5_swiglu_mlp_forward(self: nn.Module, x: torch.Tensor) -> torch.Tensor:
     return self.fc2(a)
 
 
-def _g5_router_logits(self: nn.Module, z_pre: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """Exact copy of `VideoGroupedMoE._router_logits` with `rin = _atleast_fp32(z).view(t, G, d)` fused."""
+# Attribute / global names used by the `VideoGroupedMoE._router_logits` versions mirrored below: ae84b63 (local
+# `second_opt`) and Walnut `second/` (layers.py:761-805: `per_group_norm`, `fused_router_gemm`, `router_logit_scale`,
+# `router_logit_softcap`). A class method using any other name is a newer upstream variant -> G5 leaves it alone.
+_ROUTER_KNOWN_NAMES = frozenset({
+    "shape", "device", "type", "torch", "amp", "autocast", "inner_norm", "weight", "to", "dtype", "scale_g", "F",
+    "rms_norm", "d_model", "eps", "_atleast_fp32", "view", "groups", "d_g", "router_w", "strict_fp32_router",
+    "float32", "backends", "cuda", "matmul", "allow_tf32", "einsum", "per_group_norm", "reshape", "bfloat16",
+    "experts_per_group", "fused_router_gemm", "router_logit_scale", "router_logit_softcap", "tanh",
+})
+
+
+def router_logits_mirrorable(mod: nn.Module) -> bool:
+    fn = getattr(type(mod), "_router_logits", None)
+    code = getattr(fn, "__code__", None)
+    return code is not None and set(code.co_names) <= _ROUTER_KNOWN_NAMES
+
+
+def _fused_router_gemm_fn() -> Any | None:
+    try:
+        from second_opt.vos.gmoe import fused_router_sort as _frs
+    except Exception:  # pragma: no cover
+        return None
+    return getattr(_frs, "fused_router_gemm", None)
+
+
+def mirror_router_logits(self: nn.Module, z_pre: torch.Tensor, rin_fn: Any | None,
+                         rms_fn: Any | None = None) -> tuple[torch.Tensor, torch.Tensor]:
+    """Walnut `VideoGroupedMoE._router_logits` (per_group_norm, fused_router_gemm, router_logit_scale/softcap; their
+    ae84b63 defaults reproduce the local class method exactly) with the einsum branch's `_atleast_fp32(z).view(t,G,d)`
+    supplied by `rin_fn(z, G) -> (rin_fp32 [t, G, d], z_out)` (e.g. G5's fused cast-view, G8-B2's cast fork).
+    `rms_fn(z_pre, w, eps)` optionally replaces the full-width affine `F.rms_norm` (G8-B2 `router_norm="g8"`).
+    Returns `(z_out, logits)`; `z_out` is what the routed experts consume."""
     t = z_pre.shape[0]
     dev_type = z_pre.device.type
+    groups, d_g = int(self.groups), int(self.d_g)
     with torch.amp.autocast(device_type=dev_type, enabled=False):
         nw = self.inner_norm.weight
-        if nw is not None:
-            nw_scaled = (nw.to(z_pre.dtype) * self.scale_g)
-            z = F.rms_norm(z_pre, (self.d_model,), nw_scaled, self.inner_norm.eps)
+        if bool(getattr(self, "per_group_norm", False)):
+            zg = z_pre.view(t, groups, d_g)
+            z_unit = F.rms_norm(zg, (d_g,), None, self.inner_norm.eps)
+            if nw is not None:
+                nw_g = (nw.to(z_pre.dtype) * self.scale_g).view(1, groups, d_g)
+                z = (z_unit * nw_g).reshape(t, self.d_model)
+            else:
+                z = (z_unit * self.scale_g).reshape(t, self.d_model)
         else:
-            z = F.rms_norm(z_pre, (self.d_model,), None, self.inner_norm.eps) * self.scale_g
+            if nw is not None:
+                nw_scaled = (nw.to(z_pre.dtype) * self.scale_g)
+                z = (rms_fn(z_pre, nw_scaled, float(self.inner_norm.eps)) if rms_fn is not None
+                     else F.rms_norm(z_pre, (self.d_model,), nw_scaled, self.inner_norm.eps))
+            else:
+                z = F.rms_norm(z_pre, (self.d_model,), None, self.inner_norm.eps) * self.scale_g
+        frg = _fused_router_gemm_fn()
+        z_out = z
         if (
-            bool(getattr(self, "_g5_router_enabled", True))
-            and z.is_cuda
-            and z.dtype in (torch.bfloat16, torch.float16)
-            and z.dim() == 2
-            and _HAS_TRITON
+            frg is not None
+            and (not self.strict_fp32_router)
+            and dev_type == "cuda"
+            and z.dtype == torch.bfloat16
+            and self.router_w.dtype == torch.float32
+            and d_g >= 16
+            and int(getattr(self, "experts_per_group", 0)) >= 16
+            and t >= 64
         ):
-            rin = _g5_cast_view3_op(z, int(self.groups), torch.float32)
-            rdt = torch.float32
+            logits = frg(z.view(t, groups, d_g), self.router_w)
         else:
-            z_rtr = z.float() if z.dtype in (torch.bfloat16, torch.float16) else z
-            rin = z_rtr.view(t, self.groups, self.d_g)
-            rdt = z_rtr.dtype
-        rw_f = self.router_w.to(rdt)
-        if self.strict_fp32_router and dev_type == "cuda" and rdt == torch.float32:
-            prev_tf32 = torch.backends.cuda.matmul.allow_tf32
-            torch.backends.cuda.matmul.allow_tf32 = False
-            try:
+            if rin_fn is not None and z.is_cuda and z.dtype in (torch.bfloat16, torch.float16) and z.dim() == 2:
+                rin, z_out = rin_fn(z, groups)
+            else:
+                z_rtr = z.float() if z.dtype in (torch.bfloat16, torch.float16) else z  # == _atleast_fp32
+                rin = z_rtr.view(t, groups, d_g)
+            rw_f = self.router_w.to(rin.dtype)
+            if self.strict_fp32_router and dev_type == "cuda" and rin.dtype == torch.float32:
+                prev_tf32 = torch.backends.cuda.matmul.allow_tf32
+                torch.backends.cuda.matmul.allow_tf32 = False
+                try:
+                    logits = torch.einsum("tgd,gnd->tgn", rin, rw_f)
+                finally:
+                    torch.backends.cuda.matmul.allow_tf32 = prev_tf32
+            else:
                 logits = torch.einsum("tgd,gnd->tgn", rin, rw_f)
-            finally:
-                torch.backends.cuda.matmul.allow_tf32 = prev_tf32
-        else:
-            logits = torch.einsum("tgd,gnd->tgn", rin, rw_f)
-    return z, logits
+        scale = float(getattr(self, "router_logit_scale", 1.0))
+        if scale != 1.0:
+            logits = logits * scale
+        cap = float(getattr(self, "router_logit_softcap", 0.0))
+        if cap > 0.0:
+            logits = cap * torch.tanh(logits / cap)
+    return z_out, logits
+
+
+def _g5_cast_view_rin(z: torch.Tensor, groups: int) -> tuple[torch.Tensor, torch.Tensor]:
+    return _g5_cast_view3_op(z, groups, torch.float32), z
+
+
+def _g5_router_logits(self: nn.Module, z_pre: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """`mirror_router_logits` with G5's fused FP32 cast-view (bit-identical to the class method it replaces)."""
+    use = bool(getattr(self, "_g5_router_enabled", True)) and _HAS_TRITON
+    return mirror_router_logits(self, z_pre, _g5_cast_view_rin if use else None)
 
 
 # =============================================================================
@@ -412,11 +499,18 @@ def _g5_router_logits(self: nn.Module, z_pre: torch.Tensor) -> tuple[torch.Tenso
 _GLOBAL_STATE: dict[str, Any] = {"g4_refs": 0, "g4_orig": None, "g1_refs": 0, "g1_orig": {}}
 
 
-def _g5_gmm_k(a_t: torch.Tensor, b: torch.Tensor, offs: torch.Tensor, e: int) -> torch.Tensor:
-    """G4 `_gmm_k` with the empty-expert `torch.where` replaced by masked +0.0 stores into empty slices only."""
+def _g5_gmm_k(a_t: torch.Tensor, b: torch.Tensor, offs: torch.Tensor, e: int,
+              out_dtype: torch.dtype | None = None) -> torch.Tensor:
+    """G4 `_gmm_k` with the empty-expert `torch.where` replaced by masked +0.0 stores into empty slices only.
+
+    `out_dtype=torch.float32` (FP32 master weights) is delegated to G4's own FP32 path (direct FP32 wgrad; torch 2.15
+    `F.grouped_mm` cannot emit FP32 from BF16 operands), which zeros empty experts by construction."""
     from gb300_speedup_lab.walnut_h4k4_lab import gmoe_bf16_align128_bwd_dw as g4
 
     m, n = int(a_t.shape[0]), int(b.shape[1])
+    if out_dtype is not None and out_dtype != b.dtype:
+        orig = _GLOBAL_STATE["g4_orig"] or g4._gmm_k
+        return orig(a_t, b, offs, e, out_dtype=out_dtype)
     if (
         e > 0
         and b.shape[0] > 0
@@ -437,7 +531,7 @@ def _g5_gmm_k(a_t: torch.Tensor, b: torch.Tensor, offs: torch.Tensor, e: int) ->
         counts = torch.diff(offs, prepend=offs.new_zeros(1))
         return torch.where((counts > 0)[:, None, None], dw, torch.zeros_like(dw))
     orig = _GLOBAL_STATE["g4_orig"] or g4._gmm_k
-    return orig(a_t, b, offs, e)
+    return orig(a_t, b, offs, e)  # orig always zeros empty experts (G4 `_gmm_k` / upstream loop `new_zeros`)
 
 
 def _install_g4_gmm_k() -> bool:
@@ -710,11 +804,11 @@ def patch_walnut_h4k4_g5_elem_fusions(
     rep: dict[str, Any] = {"swiglu": 0, "router_cast": 0, "g4_empty_expert_zero": False, "g1_no_materialize": -1,
                            "g1_below_5b_scope": None, "norm2_add_norm": 0}
     for mod in raw.modules():
-        if swiglu and isinstance(mod, SwiGLUMLP) and "forward" not in mod.__dict__:
+        if swiglu and isinstance(mod, SwiGLUMLP) and "forward" not in mod.__dict__ and _swiglu_patchable(mod):
             if _bind(mod, "forward", _SWIGLU_TAG, _g5_swiglu_mlp_forward):
                 rep["swiglu"] += 1
         if router_cast and isinstance(mod, VideoGroupedMoE) and "_router_logits" not in mod.__dict__:
-            if type(mod)._router_logits is VideoGroupedMoE._router_logits:
+            if type(mod)._router_logits is VideoGroupedMoE._router_logits and router_logits_mirrorable(mod):
                 if _bind(mod, "_router_logits", _ROUTER_TAG, _g5_router_logits):
                     rep["router_cast"] += 1
     if g4_empty_expert_zero:

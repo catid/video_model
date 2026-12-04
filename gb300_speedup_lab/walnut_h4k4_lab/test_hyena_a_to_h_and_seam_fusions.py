@@ -469,14 +469,24 @@ def test_seam2_nvfp4_rht_step0_and_delayed_parity(
         out_ref.backward(dy)
         out_g1.backward(dy)
 
-        torch.testing.assert_close(out_g1, out_ref, atol=0.0, rtol=0.0)
+        # G9-A #6: the cold (step-0) RHT path deliberately uses the 4x Hadamard bound (upstream: 2.5x), so step 0
+        # with RHT matches to quantization noise only; the exact post-RHT amax written to the ring is unchanged and
+        # every delayed step (ring-driven scales) is bit-identical again.
+        exact = not (step == 0 and use_rht)
+        if exact:
+            torch.testing.assert_close(out_g1, out_ref, atol=0.0, rtol=0.0)
+        else:
+            assert _cos_sim(out_g1, out_ref) > 0.995
         assert torch.equal(ring_g1, ring_ref), f"Ring mismatch at step {step}:\n{ring_g1}\nvs\n{ring_ref}"
         assert _cos_sim(h1.grad, h0.grad) > 0.9999
         assert _cos_sim(kt1.grad, kt0.grad) > 0.9999
         assert _cos_sim(st1.grad, st0.grad) > 0.9999
         assert _cos_sim(v1.grad, v0.grad) > 0.9999
         assert _cos_sim(ow1.grad, ow0.grad) > 0.9999
-        torch.testing.assert_close(wo1.grad, wo0.grad, atol=0.0, rtol=0.0)
+        if exact:
+            torch.testing.assert_close(wo1.grad, wo0.grad, atol=0.0, rtol=0.0)
+        else:
+            assert _cos_sim(wo1.grad, wo0.grad) > 0.995
 
     # Verify [P1-1] eval / no_grad NEVER mutates `amax_ring`!
     snap_ring = ring_g1.clone()
@@ -592,6 +602,72 @@ print("STRESS_OK")
         pytest.fail(f"Seam-2 ring atomic stress timed out (GPU deadlock regression): {e}")
     assert res.returncode == 0, f"stress failed:\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr[-4000:]}"
     assert "STRESS_OK" in res.stdout
+
+
+def test_seam2_finiteness_checks_and_cold_bound_source() -> None:
+    """G9-A #6: true finiteness (`|x| <= FLT_MAX`, NaN fails `x == x`) instead of `< 3.4e38`; 4x cold RHT bound."""
+    src = Path(g1.__file__).read_text(encoding="utf-8")
+    assert "< 3.4e38" not in src and src.count("tl.abs(") >= 6 and "3.4028234663852886e38" in src
+    assert g1._G1_RHT_COLD_BOUND == 4.0 and "(2.5 if use_rht" not in src
+    # the 16-point normalized Hadamard really can reach 4x the pre-RHT amax (all-equal-magnitude block)
+    q16 = _so_nv4m.get_rht16_matrix(torch.device("cpu")).double()
+    x = torch.sign(q16[3]).view(1, 16)  # |x| == 1 everywhere, signs of one Hadamard row
+    assert float((x @ q16.t()).abs().max()) == pytest.approx(4.0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("use_rht", [True, False])
+def test_seam2_cold_path_global_scale_uses_4x_bound(use_rht: bool) -> None:
+    dev = torch.device("cuda")
+    B, T, C, C_k, H, W = 2, 4, 256, 32, 16, 16
+    torch.manual_seed(7)
+    h = torch.randn(B, T, C, H, W, device=dev, dtype=torch.bfloat16)
+    kt = torch.randn(1, C_k, 2 * T - 1, device=dev, dtype=torch.bfloat16)
+    st = torch.randn(C, device=dev, dtype=torch.float32)
+    v = torch.randn(B, T, H, W, C, device=dev, dtype=torch.bfloat16)
+    ow = torch.ones(C, device=dev, dtype=torch.float32) + 0.1 * torch.randn(C, device=dev)
+    y_mid = _so_nvsubq.hyena_q3_post_fft_btchw(h, kt, st, v, ow, 1e-6, False)
+    amax = float(y_mid.float().abs().max())
+    res = g1._exec_seam2_nvfp4_quant(h, kt, st, v, ow, None, _so_nv4q.QKV_SITE_O_IN, 1.0, 1e-6, False, True,
+                                     use_rht, False, True, True, False)
+    s_glob = float(res[6].float().reshape(-1)[0])
+    want = amax * (4.0 if use_rht else 1.0) / _so_nv4m.NVFP4_MAX_PRODUCT
+    assert s_glob == pytest.approx(want, rel=1e-2), (s_glob, want)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_seam2_gpu_sr_seed_advances_whenever_auto_sr_active() -> None:
+    """G9-A #6: with automatic fwd-col SR active the per-device GPU SR seed advances on EVERY grad-enabled Seam-2
+    call (non-delayed, delayed without rotation, delayed with rotation), never under no_grad, never with SR off."""
+    dev = torch.device("cuda")
+    B, T, C, C_k, H, W = 1, 4, 256, 32, 16, 16
+    torch.manual_seed(9)
+    mk = lambda *s_, dt=torch.bfloat16: torch.randn(*s_, device=dev, dtype=dt)  # noqa: E731
+    h, kt, st, v = mk(B, T, C, H, W), mk(1, C_k, 2 * T - 1), mk(C, dt=torch.float32), mk(B, T, H, W, C)
+    ow = torch.ones(C, device=dev)
+    wo = (mk(C, C) * 0.05).requires_grad_(True)
+    buf = _so_nv4m._get_gpu_sr_seed_buf(dev)
+
+    def _run(grad: bool, **kw) -> bool:
+        before = buf.clone()
+        with torch.set_grad_enabled(grad):
+            out = g1.hyena_q3_post_fft_nvfp4_wo_btchw(h, kt, st, v, ow, wo, use_rht=True, **kw)
+        if grad:
+            out.float().sum().backward()
+        torch.cuda.synchronize()
+        return not torch.equal(before, buf)
+
+    ring = _so_nv4q.create_nvfp4_qkv_amax_ring(dev)
+    assert _run(True, amax_ring=None, use_bwd_sr=True, use_delayed_amax=False)
+    assert _run(True, amax_ring=ring, rotate_ring=False, use_bwd_sr=True, use_delayed_amax=True)
+    assert _run(True, amax_ring=ring, rotate_ring=True, use_bwd_sr=True, use_delayed_amax=True)
+    assert not _run(False, amax_ring=None, use_bwd_sr=True, use_delayed_amax=False)
+    assert not _run(True, amax_ring=None, use_bwd_sr=False, use_delayed_amax=False)
+    prev = _so_nv4m.set_nvfp4_fwd_col_sr(False)
+    try:
+        assert not _run(True, amax_ring=None, use_bwd_sr=True, use_delayed_amax=False)
+    finally:
+        _so_nv4m.set_nvfp4_fwd_col_sr(prev)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")

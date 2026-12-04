@@ -52,6 +52,8 @@ try:
     import triton
     import triton.language as tl
 
+    from triton.tools.tensor_descriptor import TensorDescriptor
+
     _HAS_TRITON = True
 except Exception:  # pragma: no cover
     _HAS_TRITON = False
@@ -139,6 +141,112 @@ if _HAS_TRITON:
         tl.store(g_ptr + rows[:, None] * stride_g + cols[None, :], z, mask=m)
 
 
+    @triton.jit
+    def _g4_wgrad_fp32_kernel(
+        a_desc,         # TMA descriptor over a [R, M] (block [BK, BM]); ignored unless USE_TMA
+        b_desc,         # TMA descriptor over b [R, N] (block [BK, BN]); ignored unless USE_TMA
+        a_ptr,          # [R, M] rows (sorted by expert), unit column stride
+        b_ptr,          # [R, N] rows, unit column stride
+        offs_ptr,       # [E] int32 inclusive cumulative row counts
+        out_ptr,        # [E, M, N] FP32
+        M,
+        N,
+        stride_a,
+        stride_b,
+        BM: tl.constexpr,
+        BN: tl.constexpr,
+        BK: tl.constexpr,
+        USE_TMA: tl.constexpr,
+    ):
+        """dW[e] = A[rows_e]^T @ B[rows_e] with FP32 accumulate AND FP32 store, one fixed spill-free config.
+
+        Same row-chunk order / tile math as upstream `_wgrad_kernel` -> bit-identical FP32 results. Grid is
+        (mn_tile, expert): CTAs resident together work on the SAME expert, so its A / B rows are re-read from L2
+        instead of HBM (upstream's (expert, mn_tile) order re-streamed them from HBM: 2.26 -> 0.89 ms for dW1 at
+        R = 1M). Full BK chunks use TMA when USE_TMA, the ragged tail uses masked loads. Empty experts store 0.
+
+        Barrier-scan waiver (documented, tested): the K loop runs `[offs[e-1], offs[e])` with `e = program_id(1)`.
+        All threads of the CTA load the SAME two `offs` words (address = param + ctaid only), `offs` is read-only
+        for the whole launch and the kernel has no atomics / global reductions, so the loop-latch predicate is
+        CTA-uniform. The vendored `ptx_barrier_scan` taints every `ld.global` value and reports that latch; the
+        test proves every reported predicate is thread-invariant with a %tid / shared-load aware analysis."""
+        e = tl.program_id(1)
+        pid = tl.program_id(0)
+        nt_n = tl.cdiv(N, BN)
+        pm = pid // nt_n
+        pn = pid % nt_n
+        r_beg = tl.load(offs_ptr + e - 1, mask=e > 0, other=0)
+        r_end = tl.maximum(tl.load(offs_ptr + e), r_beg)
+        m0 = pm * BM
+        n0 = pn * BN
+        m = m0 + tl.arange(0, BM)
+        n = n0 + tl.arange(0, BN)
+        mm = m < M
+        nm = n < N
+        acc = tl.zeros([BM, BN], dtype=tl.float32)
+        if USE_TMA:
+            nfull = (r_end - r_beg) // BK
+            for i in range(0, nfull):
+                r0 = r_beg + i * BK
+                at = a_desc.load([r0, m0])
+                bt = b_desc.load([r0, n0])
+                acc = tl.dot(tl.trans(at), bt, acc)
+            rows = r_beg + nfull * BK + tl.arange(0, BK)
+            rk = rows < r_end
+            r64 = rows.to(tl.int64)
+            at = tl.load(a_ptr + r64[None, :] * stride_a + m[:, None], mask=mm[:, None] & rk[None, :], other=0.0)
+            bt = tl.load(b_ptr + r64[:, None] * stride_b + n[None, :], mask=rk[:, None] & nm[None, :], other=0.0)
+            acc = tl.dot(at, bt, acc)
+        else:
+            for r0 in range(r_beg, r_end, BK):
+                rows = r0 + tl.arange(0, BK)
+                rk = rows < r_end
+                r64 = rows.to(tl.int64)
+                at = tl.load(a_ptr + r64[None, :] * stride_a + m[:, None], mask=mm[:, None] & rk[None, :], other=0.0)
+                bt = tl.load(b_ptr + r64[:, None] * stride_b + n[None, :], mask=rk[:, None] & nm[None, :], other=0.0)
+                acc = tl.dot(at, bt, acc)
+        tl.store(out_ptr + e.to(tl.int64) * M * N + m.to(tl.int64)[:, None] * N + n[None, :], acc,
+                 mask=mm[:, None] & nm[None, :])
+
+
+# Fixed FP32-wgrad config (GB300, R = 1,048,576, E = 256, (mn_tile, expert) grid): dW1 768x512 0.892 ms (TMA) /
+# 0.949 ms (pointer); dW2 512x384 0.563 / 0.588 ms -- vs upstream autotuned `_wgrad_kernel` FP32 2.262 / 1.196 ms and
+# CUTLASS BF16-out `grouped_mm` 0.981 / 0.487 ms; bit-identical to upstream. 122 regs, 0/0/0 B under -O3 and RA2,
+# 98,352 B SMEM (<= 99 KiB). (Upstream's autotune space has nw=8/BN=64 FP32 configs that spill 8 B under RA2.)
+_WGRAD_FP32_CFG = dict(BM=128, BN=128, BK=64, num_warps=8, num_stages=3)
+
+
+def _tma_ok(t: torch.Tensor, block_cols: int) -> bool:
+    return (t.stride(1) == 1 and t.data_ptr() % 16 == 0 and (t.stride(0) * t.element_size()) % 16 == 0
+            and int(t.shape[1]) >= block_cols)
+
+
+def g4_wgrad_fp32(a: torch.Tensor, b: torch.Tensor, offs: torch.Tensor, e: int) -> torch.Tensor:
+    """FP32 dW [E, M, N] = per-expert a[rows_e]^T @ b[rows_e]  (a [R, M], b [R, N] BF16/FP16, offs [E] int32)."""
+    a = a if a.stride(1) == 1 else a.contiguous()
+    b = b if b.stride(1) == 1 else b.contiguous()
+    m_dim, n_dim = int(a.shape[1]), int(b.shape[1])
+    out = torch.empty((e, m_dim, n_dim), device=b.device, dtype=torch.float32)
+    if e == 0 or m_dim == 0 or n_dim == 0 or int(a.shape[0]) == 0:
+        return out.zero_()
+    if e > 65535:
+        raise ValueError("g4_wgrad_fp32: more than 65535 experts")
+    c = _WGRAD_FP32_CFG
+    offs_i = (offs if offs.dtype == torch.int32 else offs.to(torch.int32)).contiguous()
+    use_tma = _tma_ok(a, c["BM"]) and _tma_ok(b, c["BN"])
+    if use_tma:
+        ad = TensorDescriptor.from_tensor(a, block_shape=[c["BK"], c["BM"]])
+        bd = TensorDescriptor.from_tensor(b, block_shape=[c["BK"], c["BN"]])
+    else:
+        ad, bd = a, b
+    grid = (triton.cdiv(m_dim, c["BM"]) * triton.cdiv(n_dim, c["BN"]), e)
+    ck = _g4_wgrad_fp32_kernel[grid](ad, bd, a, b, offs_i, out, m_dim, n_dim, a.stride(0), b.stride(0),
+                                     BM=c["BM"], BN=c["BN"], BK=c["BK"], USE_TMA=use_tma,
+                                     num_warps=c["num_warps"], num_stages=c["num_stages"])
+    _record(("g4_wgrad_fp32", a.dtype, use_tma), ck)
+    return out
+
+
 def _next_pow2(n: int) -> int:
     return 1 << max(0, int(n) - 1).bit_length()
 
@@ -206,18 +314,41 @@ def _gmm_rows(a: torch.Tensor, b_ekn: torch.Tensor, offs: torch.Tensor,
     return _so_eo._gmm_rows(a, b_ekn, offs)
 
 
-def _gmm_k(a_t: torch.Tensor, b: torch.Tensor, offs: torch.Tensor, e: int) -> torch.Tensor:
-    """dW[e] = a_t[:, rows_e] @ b[rows_e]  (a_t [M, R], b [R, N]) -> [E, M, N]; empty experts exact 0."""
+def _gmm_k(a_t: torch.Tensor, b: torch.Tensor, offs: torch.Tensor, e: int,
+           out_dtype: torch.dtype | None = None) -> torch.Tensor:
+    """dW[e] = a_t[:, rows_e] @ b[rows_e]  (a_t [M, R], b [R, N]) -> [E, M, N]; empty experts exact 0 on EVERY path.
+
+    `out_dtype=torch.float32` (FP32 master weights, Task G9-A): torch 2.15 `F.grouped_mm` cannot emit FP32 from BF16
+    operands, so the K-grouped GEMM runs on G4's fixed-config Triton `g4_wgrad_fp32` (FP32 accumulate AND FP32
+    output, bit-identical to upstream `wgrad(out_dtype=fp32)`; empty experts store the zero accumulator)."""
     m, n = int(a_t.shape[0]), int(b.shape[1])
+    odt = out_dtype if out_dtype is not None else b.dtype
     if e == 0:
-        return b.new_zeros((0, m, n))
+        return b.new_zeros((0, m, n), dtype=odt)
     if b.shape[0] == 0:
-        return b.new_zeros((e, m, n))
+        return b.new_zeros((e, m, n), dtype=odt)
+    if odt != b.dtype:
+        if (_HAS_TRITON and b.is_cuda and b.dtype in (torch.bfloat16, torch.float16) and a_t.dtype == b.dtype
+                and odt == torch.float32 and int(offs.numel()) == int(e)):
+            return g4_wgrad_fp32(a_t.t(), b, offs, e)
+        if b.is_cuda and torch.cuda.is_current_stream_capturing():
+            raise RuntimeError("_gmm_k: no capture-safe kernel for this out_dtype / operand dtype combination")
+        out = b.new_zeros((e, m, n), dtype=odt)
+        starts = [0] + offs.tolist()
+        for ex in range(e):  # reference path for exotic dtype combos (FP32/FP64 operands; host sync)
+            s0, s1 = starts[ex], starts[ex + 1]
+            if s1 > s0:
+                out[ex] = a_t[:, s0:s1].to(odt) @ b[s0:s1].to(odt)
+        return out
     if b.is_cuda and b.dtype == torch.bfloat16 and a_t.dtype == torch.bfloat16:
         dw = F.grouped_mm(a_t, b, offs=offs)
         counts = torch.diff(offs, prepend=offs.new_zeros(1))
         return torch.where((counts > 0)[:, None, None], dw, torch.zeros_like(dw))
-    return _so_eo._gmm_k(a_t, b, offs, e)
+    dw = _so_eo._gmm_k(a_t, b, offs, e)
+    if dw.is_cuda and dw.shape[0] == offs.numel():  # native grouped_mm leaves empty groups undefined on some builds
+        counts = torch.diff(offs, prepend=offs.new_zeros(1))
+        dw = torch.where((counts > 0)[:, None, None], dw, torch.zeros_like(dw))
+    return dw
 
 
 # =============================================================================
@@ -382,16 +513,32 @@ def g4_expert_ffn(
 _TAG = "_g4_bf16_bwd_dw_orig_forward"
 
 
+def _gluon_dims_ok(mod: nn.Module) -> bool:
+    """Walnut `RoutedExperts.forward` (layers.py:529): Gluon tcgen05 kernels only engage when d_in/d_out/d_ff <= 256,
+    so a `use_gluon_*` flag on the H4-K4 512->384->512 experts must NOT bypass G4 (Task G9-A #2)."""
+    return (int(getattr(mod, "d_in", 1 << 30)) <= 256 and int(getattr(mod, "d_out", 1 << 30)) <= 256
+            and int(getattr(mod, "d_ff", 1 << 30)) <= 256)
+
+
 def _g4_routed_experts_forward(self: nn.Module, x: torch.Tensor, idx: torch.Tensor, gate: torch.Tensor, *,
                                route: dict[str, torch.Tensor] | None = None) -> torch.Tensor:
-    use_gluon = bool(getattr(self, "use_gluon_fc2_combine_tma", False)) or (
+    dims_ok = _gluon_dims_ok(self)
+    use_gluon = dims_ok and (bool(getattr(self, "use_gluon_fc2_combine_tma", False)) or (
         bool(getattr(self, "use_gluon_infer_resident", False)) and (not self.training) and (not torch.is_grad_enabled())
-    )
+    ))
     if use_gluon or not (x.is_cuda and x.dtype == torch.bfloat16) or not bool(getattr(self, "_g4_bwd_enabled", True)):
         return self.__dict__[_TAG](x, idx, gate, route=route)
-    w1 = self.w1.to(x.dtype) if self.w1.dtype != x.dtype else self.w1
-    w2 = self.w2.to(x.dtype) if self.w2.dtype != x.dtype else self.w2
-    return g4_expert_ffn(x, idx, gate, w1, w2, self.act, dau_mode=str(getattr(self, "_g4_dau_mode", "exact")))
+    mode = str(getattr(self, "_g4_dau_mode", "exact"))
+    if self.w1.dtype != x.dtype or self.w2.dtype != x.dtype:
+        # FP32 (non-BF16) master weights: keep them at the autograd boundary so the backward emits dW in the masters'
+        # dtype directly (FP32 accumulate + FP32 output), reusing valid ZeRO-1 BF16 shadows for the forward (G9-A #5)
+        from gb300_speedup_lab.walnut_h4k4_lab import g8_gmoe_gather_opt as _g8
+
+        w1_sh, w2_sh = _g8.valid_bf16_shadows(self, x)
+        return _g8.g8_expert_ffn_v2(x, idx, gate, self.w1, self.w2, self.act, route=route, w1_bf16=w1_sh,
+                                    w2_bf16=w2_sh,
+                                    dau_impl=(_g8.DAU_CUTLASS_BF16 if mode == "fast" else _g8.DAU_PROD_FUSED))
+    return g4_expert_ffn(x, idx, gate, self.w1, self.w2, self.act, dau_mode=mode)
 
 
 def _unwrap(model: nn.Module) -> nn.Module:

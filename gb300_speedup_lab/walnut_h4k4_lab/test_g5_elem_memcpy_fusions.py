@@ -336,6 +336,178 @@ def test_router_fp32_input_and_strict_router_fallbacks() -> None:
         g5.unpatch_walnut_h4k4_g5_elem_fusions(m)
 
 
+def _walnut_router_logits_ref(self, z_pre, fused_router_gemm):
+    """Verbatim transcription of Walnut `second/src/second_opt/vos/gmoe/layers.py:752-805` (G9-A router parity)."""
+    t = z_pre.shape[0]
+    dev_type = z_pre.device.type
+    with torch.amp.autocast(device_type=dev_type, enabled=False):
+        nw = self.inner_norm.weight
+        if self.per_group_norm:
+            zg = z_pre.view(t, self.groups, self.d_g)
+            z_unit = F.rms_norm(zg, (self.d_g,), None, self.inner_norm.eps)
+            if nw is not None:
+                nw_g = (nw.to(z_pre.dtype) * self.scale_g).view(1, self.groups, self.d_g)
+                z = (z_unit * nw_g).reshape(t, self.d_model)
+            else:
+                z = (z_unit * self.scale_g).reshape(t, self.d_model)
+        else:
+            if nw is not None:
+                nw_scaled = (nw.to(z_pre.dtype) * self.scale_g)
+                z = F.rms_norm(z_pre, (self.d_model,), nw_scaled, self.inner_norm.eps)
+            else:
+                z = F.rms_norm(z_pre, (self.d_model,), None, self.inner_norm.eps) * self.scale_g
+        if (
+            fused_router_gemm is not None
+            and (not self.strict_fp32_router)
+            and dev_type == "cuda"
+            and z.dtype == torch.bfloat16
+            and self.router_w.dtype == torch.float32
+            and self.d_g >= 16
+            and self.experts_per_group >= 16
+            and t >= 64
+        ):
+            logits = fused_router_gemm(z.view(t, self.groups, self.d_g), self.router_w)
+        else:
+            z_rtr = z.float() if z.dtype in (torch.bfloat16, torch.float16) else z
+            rin = z_rtr.view(t, self.groups, self.d_g)
+            rw_f = self.router_w.to(z_rtr.dtype)
+            if self.strict_fp32_router and dev_type == "cuda" and z_rtr.dtype == torch.float32:
+                prev_tf32 = torch.backends.cuda.matmul.allow_tf32
+                torch.backends.cuda.matmul.allow_tf32 = False
+                try:
+                    logits = torch.einsum("tgd,gnd->tgn", rin, rw_f)
+                finally:
+                    torch.backends.cuda.matmul.allow_tf32 = prev_tf32
+            else:
+                logits = torch.einsum("tgd,gnd->tgn", rin, rw_f)
+        if self.router_logit_scale != 1.0:
+            logits = logits * self.router_logit_scale
+        if self.router_logit_softcap > 0.0:
+            logits = self.router_logit_softcap * torch.tanh(logits / self.router_logit_softcap)
+    return z, logits
+
+
+def _fake_fused_router_gemm(zv, w):
+    """Stand-in for Walnut's `fused_router_gemm` (BF16 z x FP32 W -> FP32 logits), differentiable, distinct numerics."""
+    return torch.einsum("tgd,gnd->tgn", zv.float(), w.to(torch.bfloat16).float())
+
+
+@pytest.mark.skipif(not CUDA, reason="CUDA required")
+@pytest.mark.parametrize("per_group_norm", [False, True])
+@pytest.mark.parametrize("strict", [False, True])
+@pytest.mark.parametrize("fused", [False, True])
+def test_router_mirror_walnut_parity(monkeypatch, per_group_norm: bool, strict: bool, fused: bool) -> None:
+    dev = torch.device("cuda")
+    m = _mk_gmoe(dev, seed=4)
+    m.per_group_norm = per_group_norm
+    m.strict_fp32_router = strict
+    m.router_logit_scale = 1.7
+    m.router_logit_softcap = 3.5
+    frg = _fake_fused_router_gemm if fused else None
+    calls = {"n": 0}
+
+    def _spy(zv, w):
+        calls["n"] += 1
+        return frg(zv, w)
+
+    monkeypatch.setattr(g5, "_fused_router_gemm_fn", lambda: (_spy if fused else None))
+    m_ref = copy.deepcopy(m)
+    rep = g5.patch_walnut_h4k4_g5_elem_fusions(m, g1_no_materialize=False, g4_empty_expert_zero=False)
+    assert rep["router_cast"] == 1
+    try:
+        for ac, gm in ((True, True), (True, False), (False, True)):
+            x = torch.randn(512, 256, device=dev)
+            outs = []
+            for mm, fn in ((m_ref, lambda z: _walnut_router_logits_ref(m_ref, z, frg)), (m, m._router_logits)):
+                mm.zero_grad(set_to_none=True)
+                xx = x.clone().requires_grad_(True)
+                with torch.set_grad_enabled(gm), torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=ac):
+                    z, lg = fn(mm.proj(xx))
+                if gm:
+                    (lg.float().square().mean() + z.float().square().mean()).backward()
+                outs.append((z.detach(), lg.detach(), xx.grad, mm.router_w.grad, mm.inner_norm.weight.grad))
+            for a, b in zip(*outs):
+                assert (a is None and b is None) or _bits_equal(a, b), (ac, gm)
+            assert float(outs[0][1].abs().max()) <= 3.5
+        expect_fused = fused and not strict
+        assert (calls["n"] > 0) == expect_fused, calls
+    finally:
+        g5.unpatch_walnut_h4k4_g5_elem_fusions(m)
+
+
+@pytest.mark.skipif(not CUDA, reason="CUDA required")
+def test_router_unknown_variant_left_unpatched() -> None:
+    dev = torch.device("cuda")
+
+    class _NewRouter(VideoGroupedMoE):
+        def _router_logits(self, z_pre):  # newer upstream variant using an unknown attribute
+            z, lg = super()._router_logits(z_pre)
+            return z, lg * self.some_new_temperature
+
+    torch.manual_seed(0)
+    m = _NewRouter(d_model=256, groups=4, experts_per_group=16, top_k=4, expert_ffn=48, shared_ffn=136).to(dev)
+    m.some_new_temperature = 2.0
+    assert not g5.router_logits_mirrorable(m)
+    rep = g5.patch_walnut_h4k4_g5_elem_fusions(m, g1_no_materialize=False, g4_empty_expert_zero=False)
+    assert rep["router_cast"] == 0 and "_router_logits" not in m.__dict__
+    g5.unpatch_walnut_h4k4_g5_elem_fusions(m)
+
+
+@pytest.mark.skipif(not CUDA, reason="CUDA required")
+def test_swiglu_auto_skip_nvfp4_and_fused_classes(monkeypatch) -> None:
+    dev = torch.device("cuda")
+
+    def fused_swiglu(h):  # name matches Walnut's fused activation
+        g, u = h.chunk(2, dim=-1)
+        return F.silu(g) * u
+
+    class _FusedSwiGLU(SwiGLUMLP):
+        def forward(self, x):
+            return self.fc2(fused_swiglu(self.fc1(x)))
+
+    plain, nv_mod, nv_fc1, fused = (SwiGLUMLP(64, 96).to(dev), SwiGLUMLP(64, 96).to(dev), SwiGLUMLP(64, 96).to(dev),
+                                    _FusedSwiGLU(64, 96).to(dev))
+    nv_mod._nvfp4_enabled = True
+    nv_fc1.fc1._nvfp4_enabled = True
+    holder = nn.ModuleList([plain, nv_mod, nv_fc1, fused])
+    rep = g5.patch_walnut_h4k4_g5_elem_fusions(holder, router_cast=False, g4_empty_expert_zero=False,
+                                               g1_no_materialize=False)
+    assert rep["swiglu"] == 1 and "forward" in plain.__dict__
+    assert all("forward" not in mm.__dict__ for mm in (nv_mod, nv_fc1, fused))
+    # NVFP4 switched on AFTER patching: the patched forward defers to the class (NVFP4) path
+    seen = {"n": 0}
+    orig = SwiGLUMLP.forward
+
+    def spy(self, x):
+        seen["n"] += 1
+        return orig(self, x)
+
+    monkeypatch.setattr(SwiGLUMLP, "forward", spy)
+    plain._nvfp4_enabled = plain._nvfp4_active = True
+    x = torch.randn(32, 64, device=dev)
+    plain(x)
+    assert seen["n"] == 1
+    plain._nvfp4_active = False
+    plain(x)
+    assert seen["n"] == 1
+    g5.unpatch_walnut_h4k4_g5_elem_fusions(holder)
+
+
+@pytest.mark.skipif(not CUDA, reason="CUDA required")
+def test_g5_gmm_k_fp32_out_delegates_to_g4() -> None:
+    from gb300_speedup_lab.walnut_h4k4_lab import gmoe_bf16_align128_bwd_dw as g4
+
+    dev = torch.device("cuda")
+    e, m_, n_, r = 8, 128, 256, 4096
+    counts = torch.tensor([0, 700, 0, 900, 1000, 0, 1496, 0], device=dev)
+    offs = torch.cumsum(counts, 0).to(torch.int32)
+    a = torch.randn(r, m_, device=dev).to(torch.bfloat16)
+    b = torch.randn(r, n_, device=dev).to(torch.bfloat16)
+    out = g5._g5_gmm_k(a.t(), b, offs, e, out_dtype=torch.float32)
+    ref = g4._gmm_k(a.t(), b, offs, e, out_dtype=torch.float32)
+    assert out.dtype == torch.float32 and torch.equal(out, ref) and (out[counts == 0] == 0).all()
+
+
 # =============================================================================
 # 4. G4 `_gmm_k` empty-expert masked zeroing
 # =============================================================================
