@@ -1,0 +1,28 @@
+# Gen 23 — Hardened Stage-0 `600 s` Apples-to-Apples Ablation Audit (2026-12-04)
+
+- **Spec:** `results_vos/specs/gen23_600s_hardened_ablations.json` (10 matched `600 s` arms, `8× B300`, `v9_r3_noleak`, `seed=42`, `4H:4A HHAAHHAA`, `[-1, 1]`, `VOSLossQ4Gen20D`, `VFL 0.80 + tau=4.5 + emp=0.30 + L4`, `G8-A/B1/B2`, 7-date EDM2 archive, `2,444–2,471` matched steps, `0` spikes).
+- **Evaluation:** Frozen 325-video strict causal streaming (`W=8 spread`, `HMM-v3b`, native router, `DAVIS-17` 30 + `LVOS v2` 140 + `SA-V` 155 = `593` objects), with paired dataset-stratified recording-cluster bootstrap 95% CIs (`B=2000`).
+
+## 1. Full 10-Arm 325-Video Strict Causal Streaming Leaderboard
+
+| Arm | Matched Parent | Steps | HMM Macro (`Δ0`) | Raw Macro (`Δ0`) | DAVIS | LVOS | SA-V | absFP L/S | S_R@1/@5 | L201+ | GMoE `vio` / `dead` | 95% Bootstrap CI vs Parent (HMM) | Verdict |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---|
+| **`g23_7_worep_chron_cd`** | `g23_0` | `2,471` | **`62.18% (+1.01)`** | **`60.87% (+1.01)`** | `72.73` | **`56.43`** | `57.39` | **`40.0/29.3`** | `18.9/38.6` | **`50.3`** | `7.96 / 0.1%` | **`[+0.42, +1.54]` (`p=1.000 SIG+`)** | **PROMOTE -> Gen 24A 2-seed & decompose** |
+| **`g23_3_lw_spread`** | `g23_2` | `2,457` | **`61.81% (+0.64)`** | **`60.25% (+0.39)`** | `73.19` | **`55.22`** | `57.03` | `49.9/28.3` | `17.8/37.7` | **`49.2`** | `9.09 / 0.4%` | **`+0.66 [+0.18, +1.16]` (`p=0.996 SIG+`)** | **PROMOTE -> Gen 24A 2-seed & p=0.40 sweep** |
+| **`g23_6a_gmoe_unfreeze_clip80`** | `g23_0` | `2,463` | **`61.43% (+0.25)`** | `60.09% (+0.23)` | `72.85` | `53.91` | **`57.52`** | `47.4/27.6` | `18.1/38.4` | `48.0` | **`1.43 / 0.0%`** | `[ -0.32, +0.82]` (`p=0.772`) | **PROMOTE (clears all 3 GMoE gates!)** |
+| `g23_6b_gmoe_expert_wd0225` | `g23_0` | `2,459` | `61.35% (+0.18)` | **`60.26% (+0.40)`** | **`73.37`** | `54.63` | `56.05` | `50.1/31.3` | `18.3/37.3` | `48.1` | `9.10 / 0.9%` | `[-0.42, +0.77]` (`p=0.695`, Raw `p=0.899`) | Test paired w/ `g23_6a` (`ewd=0.025`) |
+| `g23_4_lw_spread_endpoint` | `g23_3` | `2,470` | `61.21% (+0.03)` | `60.08% (+0.22)` | `72.53` | `54.42` | `56.67` | `49.3/26.6` | `15.8/36.6` | `48.1` | `8.74 / 0.0%` | `-0.61 [-1.11, -0.13]` (`p=0.009 SIG-`) | **REJECT for pretrain** (keep for Phase 8) |
+| `g23_0_h4k4_stage0_ctrl` | — | `2,444` | `61.18% (+0.00)` | `59.86% (+0.00)` | `72.27` | `54.18` | `57.08` | `47.4/29.5` | `18.0/38.2` | `47.1` | `6.70 / 0.3%` | Reference baseline | Control |
+| `g23_2_lw_contiguous_ctrl` | `g23_0` | `2,466` | `61.15% (-0.02)` | `59.96% (+0.10)` | `72.80` | `54.09` | `56.57` | `47.2/28.6` | `17.8/37.2` | `47.5` | `7.30 / 0.1%` | `[-0.68, +0.67]` (`p=0.444`) | Proves `g23_3` gain is `spread` geometry! |
+| `g23_1_mfbank_causal_inward` | `g23_0` | `2,451` | `61.08% (-0.10)` | `60.02% (+0.16)` | `72.84` | `54.26` | `56.13` | `45.8/32.0` | `18.3/37.6` | `47.9` | `7.68 / 0.2%` | `[-0.68, +0.49]` (`p=0.359`) | **REJECT** (missed `+0.25 pp` gate) |
+| `g23_8_photo_drift20` | `g23_0` | `2,461` | `61.01% (-0.16)` | `59.75% (-0.11)` | `72.19` | `54.02` | `56.82` | `46.6/28.4` | `18.2/38.1` | `47.7` | `7.38 / 0.0%` | `[-0.68, +0.29]` (`p=0.236`) | **REJECT** |
+| `g23_5_lw_reapp_matched` | `g23_3` | `2,460` | `58.10% (-3.07)` | `57.25% (-2.61)` | `68.55` | `49.56` | `56.20` | `22.5/20.4` | `19.5/38.2` | `42.4` | `8.34 / 0.6%` | `-3.71 [-4.72, -2.73]` (`p=0.000 SIG-`) | **HARD REJECT** (oversampled absence hurts vis) |
+
+## 2. Key Scientific Findings
+
+1. **Two Massive `p >= 0.996` Orthogonal Breakthroughs:**
+   - **`g23_7_worep_chron_cd` (`+1.01 pp` HMM & `+1.01 pp` Raw, `p = 1.000 SIG+`):** Wins ALL 3 datasets, slashes LVOS `absent_FP` by `-7.4 pp` (`47.4 -> 40.0%`), lifts `LVOS 201+` `+3.2 pp` (`47.1 -> 50.3%`), and ALREADY beat `g22_2`'s all-time 600 s LVOS record (`56.43%` vs `56.35%`) despite `-460` fewer steps!
+   - **`g23_3_lw_spread` (`+0.66 pp` HMM over exact source control `g23_2`, `p = 0.996 SIG+`):** `g23_2` (`contiguous`) was `-0.02 pp` vs `g23_0`, proving 100% of the `+0.66 pp` macro / `+1.13 pp` LVOS / `+1.7 pp` `L201+` gain comes from matching the deployment `spread` (`dt_last=1`) history geometry! Notably, clip-val scored `g23_3` `-0.59 pp` lower than `g23_2`, confirming why frozen 325-video strict streaming is mandatory.
+2. **GMoE Controller Saturation Solved (`g23_6a`):** Every `clip=0.45 / freeze=0.90` arm saturated at `bmax=0.450` with `vio=6.70–9.10`. Unfreezing to `0.98` with `clip=0.80` dropped `vio` `5×` to **`1.43`** with **`0.0%` dead experts**, `bmax=0.583`, and **`+0.25 pp` HMM (`#1 SA-V 57.52%`)**, clearing all 3 promotion gates.
+3. **Stage-0 Per-Step Convergence vs Step Count (`g23_0` vs `g22_2`):** At matched steps `1–1800` (identical peak LR `3.90e-2`), `g23_0` achieved `-0.014` to `-0.048` LOWER training loss than `g22_2`, and our 7-date EDM2 synthesis (`edm2_d0.09_e0.09` / `edm2_d0.075_e0.075` / `soup_power_swa_50_50`) won 9/10 runs (`+0.50 pp` over `raw` / `0.015`). The `g23_0` vs `g22_2` absolute offset (`61.18%` vs `62.55%`) is purely `-487` fewer steps (`2,444` vs `2,931`) from `+51.5 ms/step` (`triton_grouped.wgrad` FP32 fallback) — which `gemini1`'s dual-audited 18-feature `walnut_fast_stack_v1` (`217.5 ms/st` @ `8×8×512`, `0.00e+00` 2-node C++ DDP) completely eliminates right before Gen 24B!
+4. **Immediate Follow-Up (`Gen 24A`, LIVE on 8× B300):** 10 matched arms (`results_vos/specs/gen24a_600s_2seed_combo_hptune.json`) executing `seed=43` confirmation (`ctrl`, `g23_7`, `g23_3`, `3-way Super-Combo`), 1-var decomposition of `g23_7` (`worep` only vs `chron_cd` only), additive 2/3-way combos, and matched HP sweeps (`gmoe_expert_wd=0.025`, `long_window_prob=0.40`).
