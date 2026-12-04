@@ -488,6 +488,20 @@ def _release(model: Any, name: str, optimizer: Any, cfg: "WalnutFastStackV1Confi
 # =============================================================================
 
 
+def _check_det_ddp_lanes() -> None:
+    """G14-A (deterministic C++ DDP hook) without G13-A (deterministic NorMuon / fused_zclip norm reductions) is an
+    incomplete determinism config: the hook is bit-exact, but the optimizer's fp32-atomic norms still drift replicas
+    apart. `verify_ddp` must not certify it. Checks the process-wide installed set (G13-A held by any handle
+    counts) and G13-A's own `_ACTIVE` flag (G13-A installed directly via `install_g13_det_muon_zclip()`)."""
+    inst = set(_PROC["installed"])
+    if "g14_det_ddp_okls" in inst and "g13_det_norms" not in inst:
+        g13a = sys.modules.get(_LAB + "g13_det_muon_zclip_sm103")
+        if g13a is not None and bool(getattr(g13a, "_ACTIVE", False)):
+            return                                       # G13-A installed directly (outside the stack): complete
+        raise RuntimeError("walnut_fast_stack_v1: g14_det_ddp_okls is installed without g13_det_norms; replicas can "
+                           "still drift (G13-A optimizer norm shims absent). Enable g13_det_norms.")
+
+
 def verify_ddp_deterministic(ddp_model: Any) -> dict[str, Any]:
     """With G13-A active, a DDP-wrapped model must use the deterministic comm path.
     - Acceptable: DDP's default all-reduce (bitwise identical across ranks), or the G13 deterministic BF16 + ZClip
@@ -555,6 +569,8 @@ class WalnutFastStackHandle:
         """Call after wrapping in DDP when this handle holds a deterministic-DDP lane (G13-A / G14-A); no-op otherwise."""
         if not set(_DET_DDP_FEATURES) & set(self.held):
             return {"g13_det_norms": False}
+        if isinstance(ddp_model, nn.parallel.DistributedDataParallel):
+            _check_det_ddp_lanes()
         return verify_ddp_deterministic(ddp_model)
 
     def manifest(self) -> list[dict[str, Any]]:
@@ -614,6 +630,8 @@ def apply_walnut_fast_stack_v1(model: nn.Module, optimizer: Any = None, *,
                 _acquire(model, name, optimizer, cfg)
                 held.append(name)
             if set(_DET_DDP_FEATURES) & set(held):
+                if isinstance(model, nn.parallel.DistributedDataParallel):
+                    _check_det_ddp_lanes()               # G14-A alone is not a deterministic config
                 verify_ddp_deterministic(model)          # fail loudly on a pre-registered non-deterministic hook
         except BaseException:
             for n in reversed(held):

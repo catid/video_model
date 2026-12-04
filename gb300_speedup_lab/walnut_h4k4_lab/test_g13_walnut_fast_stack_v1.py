@@ -56,7 +56,8 @@ STACK_FILES = ["g13_walnut_fast_stack_v1.py", "gmoe_bf16_align128_bwd_dw.py", "g
                "g12_kernel_opt_sm103.py", "g12_hyena_prefft_gluon_sm103.py", "hyena_a_to_h_and_seam_fusions.py",
                "g13_det_muon_zclip_sm103.py", "g13_kernel_opt_sm103.py", "g13_gmoe_fc1_gluon_sm103.py",
                "g14_det_ddp_cpp_and_okls_sm103.py", "g14_opt_step_sm103.py",
-               "g14_gmoe_bwd_sm103.py", "g14_gmoe_wgrad_gather_v2_sm103.py"]
+               "g14_gmoe_bwd_sm103.py", "g14_gmoe_wgrad_gather_v2_sm103.py",
+               "g9_vos_aug_motion_exposure_sm103.py"]
 
 # Wired but default-off until dual audit (flip the config default + empty this tuple on sign-off).
 PENDING_AUDIT: tuple[str, ...] = ()
@@ -311,6 +312,26 @@ def test_real_g12_padk_deepcopy_twin_is_external() -> None:
     assert type(c[0]) is nn.Linear and g12._STATE["padk"]["refs"] == 0
     he.uninstall()
     assert type(e[0]) is g12._G12PadKLinear                 # inherited by the copy; never touched by the stack
+
+
+def test_det_ddp_lanes_g14a_without_g13a_rejected(monkeypatch: pytest.MonkeyPatch) -> None:
+    g13a = types.ModuleType("g13a_stub")                  # hermetic: G13-A's own flag pinned off for the table
+    g13a._ACTIVE = False
+    monkeypatch.setitem(sys.modules, fs._LAB + "g13_det_muon_zclip_sm103", g13a)
+    for inst, bad in (([], False), (["g13_det_norms"], False), (["g13_det_norms", "g14_det_ddp_okls"], False),
+                      (["g14_det_ddp_okls"], True), (["g14_opt_step", "g14_det_ddp_okls"], True)):
+        monkeypatch.setitem(fs._PROC, "installed", list(inst))
+        if bad:
+            with pytest.raises(RuntimeError, match="without g13_det_norms"):
+                fs._check_det_ddp_lanes()
+        else:
+            fs._check_det_ddp_lanes()
+    g13a._ACTIVE = True                                   # G13-A installed directly (outside the stack) -> accepted
+    monkeypatch.setitem(fs._PROC, "installed", ["g14_det_ddp_okls"])
+    fs._check_det_ddp_lanes()
+    g13a._ACTIVE = False
+    with pytest.raises(RuntimeError, match="without g13_det_norms"):
+        fs._check_det_ddp_lanes()
 
 
 def test_fingerprint_detects_leak_and_is_clean_after_uninstall(fake: Any) -> None:
@@ -1086,7 +1107,10 @@ def ddp_gate(a: argparse.Namespace) -> dict[str, Any]:
     hook_state.zclip = zc
     res: dict[str, Any] = {"rank": rank, "world_size": ws, "host": socket.gethostname(), "shape": a.shape,
                            "rung": a.rung, "steps": int(a.steps), "held": list(h.held),
-                           "hook_state_type": type(hook_state).__name__}
+                           "hook_state_type": type(hook_state).__name__,
+                           "files_sha256": {f: hashlib.sha256(open(LAB + f, "rb").read()).hexdigest()
+                                            for f in STACK_FILES + ["test_g13_walnut_fast_stack_v1.py"]
+                                            if os.path.exists(LAB + f)}}
     try:
         res["ddp_verify"] = fs._jsonable(h.verify_ddp(ddp))
     except RuntimeError as e:
