@@ -578,7 +578,7 @@ class G12E2EHarness:
             loss = float(b.cfg.w_gt) * loss_gt.float() + kd_sum + self.ep_weight * ep_loss
         loss.backward()
         logs = {"loss": loss.detach(), "loss_gt": loss_gt.detach().float(), "kd_terms": kd_terms,
-                "ep_loss": ep_loss.detach(), "ep_den": ep_parts["den"].detach(), "dagger_used_gt": state.used_gt.detach(),
+                "ep_loss": ep_loss.detach(), "ep_den": ep_parts["den_eff"].detach(), "dagger_used_gt": state.used_gt.detach(),
                 "ep_loss_per_endpoint": per_endpoint_bce(
                     s_out["ep_mask_logits"], ep_targets[:, t_end : t_end + 1],
                     ignore_pixel_mask=ep_ignore[:, t_end : t_end + 1] if ep_ignore is not None else None,

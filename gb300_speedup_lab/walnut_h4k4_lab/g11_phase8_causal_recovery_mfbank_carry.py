@@ -73,34 +73,41 @@ class MFBankMaskCarry(nn.Module):
         self.register_buffer("carry_mask", torch.zeros(0, device=device), persistent=False)
         self.register_buffer("carry_valid", torch.zeros(0, device=device), persistent=False)
 
-    @torch.no_grad()
     def set_carry(self, mask_s16: torch.Tensor, valid: torch.Tensor) -> None:
-        """Persist a detached stride-16 probability mask `[B, (1,) Hp, Wp]` + validity `[B]` (in place when shapes match)."""
-        m = mask_s16.detach().float()
-        if m.dim() == 4:
-            m = m[:, 0]
-        v = valid.detach().float().reshape(-1).to(device=m.device)
-        if v.shape[0] != m.shape[0]:
-            raise ValueError(f"carry valid has {v.shape[0]} rows for a mask batch of {m.shape[0]}")
-        finite = torch.isfinite(m).flatten(1).all(dim=1)
-        v = torch.where(finite, (v > 0.5).float(), torch.zeros_like(v))
-        m = torch.where(torch.isfinite(m), m, torch.zeros_like(m)).clamp(0.0, 1.0)
-        m = torch.where(v.view(-1, 1, 1) > 0.5, m, torch.zeros_like(m))  # invalid rows carry exact zeros
-        if self.carry_mask.shape != m.shape or self.carry_mask.device != m.device:
-            self.carry_mask = m.clone()
-            self.carry_valid = v.clone()
-        else:
-            self.carry_mask.copy_(m)
-            self.carry_valid.copy_(v)
+        """Persist a detached stride-16 probability mask `[B, (1,) Hp, Wp]` + validity `[B]` (in place when shapes match).
 
-    @torch.no_grad()
+        G18 `inference_mode` safety: the buffers are ALWAYS normal tensors -- written under `inference_mode(False)`
+        (inputs born under `torch.inference_mode()` are read, never stored), and a buffer that is somehow an inference
+        tensor is re-bound instead of updated in place, so a grad-mode endpoint step after an inference-mode rollout
+        never hits "Inplace update to inference tensor outside InferenceMode" / "cannot be saved for backward".
+        NaN `valid` entries read as invalid."""
+        with torch.inference_mode(False), torch.no_grad():
+            m = mask_s16.detach().float()
+            if m.dim() == 4:
+                m = m[:, 0]
+            v = valid.detach().float().reshape(-1).to(device=m.device)
+            if v.shape[0] != m.shape[0]:
+                raise ValueError(f"carry valid has {v.shape[0]} rows for a mask batch of {m.shape[0]}")
+            finite = torch.isfinite(m).flatten(1).all(dim=1)
+            v = torch.where(finite & torch.isfinite(v), (v > 0.5).float(), torch.zeros_like(v))
+            m = torch.where(torch.isfinite(m), m, torch.zeros_like(m)).clamp(0.0, 1.0)
+            m = torch.where(v.view(-1, 1, 1) > 0.5, m, torch.zeros_like(m))  # invalid rows carry exact zeros
+            if (self.carry_mask.shape != m.shape or self.carry_mask.device != m.device
+                    or self.carry_mask.is_inference() or self.carry_valid.is_inference()):
+                self.carry_mask = m
+                self.carry_valid = v
+            else:
+                self.carry_mask.copy_(m)
+                self.carry_valid.copy_(v)
+
     def reset_carry(self, B: int, Hp: int, Wp: int, device: torch.device | str) -> None:
         """Cold start: zero mask, `v = 0` for every row."""
         self.set_carry(torch.zeros(B, Hp, Wp, device=device), torch.zeros(B, device=device))
 
     def clear(self) -> None:
-        self.carry_mask = torch.zeros(0, device=self.gamma.device)
-        self.carry_valid = torch.zeros(0, device=self.gamma.device)
+        with torch.inference_mode(False):
+            self.carry_mask = torch.zeros(0, device=self.gamma.device)
+            self.carry_valid = torch.zeros(0, device=self.gamma.device)
 
     def residual(self, BK: int, Hp: int, Wp: int, dtype: torch.dtype) -> torch.Tensor:
         """`[BK, 1, Hp, Wp, out_dim]` residual (zeros-input when no matching carry is set -> params stay in the graph)."""
@@ -255,11 +262,11 @@ def gt_to_stride16(gt: torch.Tensor, fallback_probs: torch.Tensor, Hp: int, Wp: 
     if g.dim() == 3:
         g = g.unsqueeze(1)
     fb = fallback_probs.detach().float().reshape(g.shape)
-    ok = torch.isfinite(g) & (g <= 1.5)
+    ok = torch.isfinite(g) & (g <= 1.5) & (g >= -0.5)          # G18: negative labels are void too
     if ignore_pixel_mask is not None:
-        ign = ignore_pixel_mask.to(device=g.device).float()
+        ign = _void_flag(ignore_pixel_mask.to(device=g.device))   # G18: NaN ignore entries are void
         ign = ign.reshape(g.shape[0], -1, g.shape[-2], g.shape[-1])
-        ok = ok & ~(ign > 0.5)
+        ok = ok & ~ign
     g = torch.where(ok, g.clamp(0.0, 1.0), fb)
     return F.adaptive_avg_pool2d(g.reshape(-1, 1, g.shape[-2], g.shape[-1]), (Hp, Wp))[:, 0]
 
@@ -290,7 +297,7 @@ class DAggerMaskMixer:
         """-> `(carry_mask [B,Hp,Wp] detached, valid [B] float, used_gt [B] bool)`."""
         B = int(pred_s16.shape[0])
         dev = pred_s16.device
-        void = (frame_void.to(device=dev).reshape(B) > 0.5) if frame_void is not None else torch.zeros(B, dtype=torch.bool, device=dev)
+        void = _void_flag(frame_void.to(device=dev).reshape(B)) if frame_void is not None else torch.zeros(B, dtype=torch.bool, device=dev)
         use_gt = self.draws(B, step, t).to(dev) & ~void
         if gt_s16 is None:
             use_gt = torch.zeros_like(use_gt)
@@ -308,27 +315,49 @@ class DAggerMaskMixer:
 # =============================================================================
 
 
+# [valid-pixel weight, labelled-frame weight, presence-frame weight] floors: tiny (scale-invariant weighted loss,
+# bug-hunter #2685); the unweighted counts are integers (D >= 1 whenever any numerator is non-zero) -> unchanged
+_DEN_FLOORS = (1e-6, 1e-6, 1e-6)
+
+
+def _void_flag(x: torch.Tensor) -> torch.Tensor:
+    """`1 = void` flags (frame_void / ignore): non-finite entries are void too (G18: NaN never reads as labelled)."""
+    xf = x.float()
+    return (~torch.isfinite(xf)) | (xf > 0.5)
+
+
 def _sync_dens(den: torch.Tensor, sync_ddp: bool | None, group: Any = None,
                override: torch.Tensor | None = None, ws_override: int = 0) -> torch.Tensor:
+    """Effective per-rank denominators `max(D_global, floor) / world_size`.
+
+    G18: the floor is applied to the GLOBAL denominator BEFORE the division (clamping `D / ws` afterwards scales
+    the DDP gradient by `D / ws` whenever `0 < D_global < ws`).  Single process: `max(D, floor)` (unchanged)."""
     if override is not None and ws_override > 0:
-        return override.detach().to(device=den.device, dtype=torch.float32) / float(ws_override)
+        d = override.detach().to(device=den.device, dtype=torch.float32)
+        return _floor_dens(d) / float(ws_override)
     do_sync = torch.is_grad_enabled() if sync_ddp is None else bool(sync_ddp)
     if do_sync and torch.distributed.is_available() and torch.distributed.is_initialized():
         ws = torch.distributed.get_world_size(group)
         if ws > 1:
-            den = den.clone()
-            torch.distributed.all_reduce(den, op=torch.distributed.ReduceOp.SUM, group=group)
-            return den / float(ws)
-    return den
+            d = den.detach().clone()
+            torch.distributed.all_reduce(d, op=torch.distributed.ReduceOp.SUM, group=group)
+            return _floor_dens(d) / float(ws)
+    return _floor_dens(den)
+
+
+def _floor_dens(d: torch.Tensor) -> torch.Tensor:
+    """Per-entry floors via device-side `clamp_min` (no host->device constant: zero-sync / CUDA-graph safe)."""
+    return torch.stack([d[i].clamp_min(f) for i, f in enumerate(_DEN_FLOORS)])
 
 
 def endpoint_recovery_loss(
-    mask_logits: torch.Tensor,                 # [B, 1, 1, H, W] (final query frame)
-    target_masks: torch.Tensor,                # [B, 1, 1, H, W] or [B, 1, H, W]
+    mask_logits: torch.Tensor,                 # [B, 1, K, H, W] (final query frame)
+    target_masks: torch.Tensor,                # same numel as mask_logits
     *,
-    occ_logits: torch.Tensor | None = None,    # [B, 1, 1] / [B, 1]
-    ignore_pixel_mask: torch.Tensor | None = None,
-    frame_void: torch.Tensor | None = None,    # [B] / [B, 1] (1 = unknown_void endpoint)
+    occ_logits: torch.Tensor | None = None,    # [B, 1, K] / [B, 1] / [B]
+    ignore_pixel_mask: torch.Tensor | None = None,   # [B, (1,) H, W] (shared by the K objects) or one per object
+    frame_void: torch.Tensor | None = None,    # [B] / [B, 1] (1 = unknown_void endpoint; NaN = void)
+    sample_weights: torch.Tensor | None = None,  # [B] per-endpoint weights (non-finite / negative -> 0)
     occ_weight: float = 0.5,
     sync_ddp: bool | None = None,
     ddp_group: Any = None,
@@ -337,10 +366,15 @@ def endpoint_recovery_loss(
 ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
     """Mask BCE + soft-Dice + presence BCE on the endpoint frame, `unknown_void`-isolated, batch-global denominators.
 
-    Valid pixel = non-void frame & not ignored & finite label `<= 1.5` (void_255 / NaN labels are void).  All
-    masking is `torch.where` (void values never reach a loss op).  Denominators `[sum valid px, n frames with a
-    valid px, n non-void frames]` are synced with ONE detached `all_reduce(SUM)` / world_size under grad mode
-    (override with `sync_ddp`), so DDP gradient averaging gives the exact global-batch mean.
+    Valid pixel = non-void frame (`frame_void` NaN counts as void) & not ignored (`ignore_pixel_mask` non-finite or
+    `> 0.5`) & finite label in `[-0.5, 1.5]` (void_255 / negative / NaN labels are void).  All masking is
+    `torch.where` (void values never reach a loss op).  `sample_weights` (G18) weight every row's numerators AND
+    denominators (`w >= 0`, non-finite / negative -> 0; `None` = the unweighted G11 path, bit-identical).
+    Denominators `[sum w * valid px, sum w * [frame has a valid px], sum w * presence-supervised frames]` are synced
+    with ONE detached `all_reduce(SUM)` under grad mode (override with `sync_ddp`) and floored BEFORE `/ world_size`,
+    so DDP gradient averaging gives the exact global-batch mean for any (also tiny) global count.
+    `parts["den"]` = this rank's LOCAL raw denominators (sum them over ranks for `ddp_denoms_override`),
+    `parts["den_eff"]` = the effective per-rank denominators actually used.
     """
     B0 = int(mask_logits.shape[0])
     K = int(mask_logits.shape[2]) if mask_logits.dim() == 5 else 1   # multi-object: one row per (b, k)
@@ -350,12 +384,21 @@ def endpoint_recovery_loss(
     lg = mask_logits.float().reshape(B, -1)
     tgt = target_masks.float().reshape(B, -1)
     dev = lg.device
-    fvoid = (frame_void.to(device=dev).reshape(B0) > 0.5) if frame_void is not None else torch.zeros(B0, dtype=torch.bool, device=dev)
+    fvoid = _void_flag(frame_void.to(device=dev).reshape(B0)) if frame_void is not None else torch.zeros(B0, dtype=torch.bool, device=dev)
     fvoid = fvoid.repeat_interleave(K)
-    valid = (~fvoid).view(B, 1) & torch.isfinite(tgt) & (tgt <= 1.5)
+    valid = (~fvoid).view(B, 1) & torch.isfinite(tgt) & (tgt <= 1.5) & (tgt >= -0.5)
     if ignore_pixel_mask is not None:
-        ign = ignore_pixel_mask.to(device=dev).reshape(B0, 1, -1) > 0.5
-        valid = valid & ~ign.expand(B0, K, ign.shape[-1]).reshape(B, -1)
+        ign = _void_flag(ignore_pixel_mask.to(device=dev))
+        if ign.numel() == B * lg.shape[1]:                 # one ignore map per object row
+            ign = ign.reshape(B, -1)
+        else:                                              # shared by the K objects of a sample
+            ign = ign.reshape(B0, 1, -1).expand(B0, K, lg.shape[1]).reshape(B, -1)
+        valid = valid & ~ign
+    w = None
+    if sample_weights is not None:
+        w = sample_weights.detach().float().to(device=dev).reshape(B0).repeat_interleave(K)
+        w = torch.where(torch.isfinite(w) & (w > 0.0), w, torch.zeros_like(w))
+        valid = valid & (w > 0.0).view(B, 1)        # zero / NaN / negative-weight rows are void (never 0 * NaN)
     zero = torch.zeros_like(lg)
     lg_v = torch.where(valid, lg, zero)
     tg_v = torch.where(valid, tgt.clamp(0.0, 1.0), zero)
@@ -365,23 +408,31 @@ def endpoint_recovery_loss(
     pr = torch.where(valid, torch.sigmoid(lg_v), zero)
     inter = (pr * tg_v).sum(dim=1)
     dice = 1.0 - (2.0 * inter + 1.0) / (pr.sum(dim=1) + tg_v.sum(dim=1) + 1.0)
-    num_bce = bce.sum()
-    num_dice = (has * dice).sum()
     occ_valid = ((~fvoid) & (n_px > 0)).float()   # presence is only supervised where some pixel is labelled
-    num_occ = torch.zeros((), device=dev)
+    occ_bce = None
     if occ_logits is not None and occ_weight > 0.0:
         ol = occ_logits.float().reshape(B)
         present = ((tg_v > 0.5) & valid).any(dim=1).float()
         ok = occ_valid > 0.5
         ol_v = torch.where(ok, ol, torch.zeros_like(ol))
-        num_occ = torch.where(ok, F.binary_cross_entropy_with_logits(ol_v, present, reduction="none"), torch.zeros_like(ol)).sum()
-    den = torch.stack([n_px.sum(), has.sum(), occ_valid.sum()]).detach()
-    den = _sync_dens(den, sync_ddp, ddp_group, ddp_denoms_override, ddp_world_size_override)
-    l_bce = num_bce / den[0].clamp_min(1.0)
-    l_dice = num_dice / den[1].clamp_min(1e-6)
-    l_occ = num_occ / den[2].clamp_min(1e-6)
+        occ_bce = torch.where(ok, F.binary_cross_entropy_with_logits(ol_v, present, reduction="none"), torch.zeros_like(ol))
+    if w is None:
+        num_bce = bce.sum()
+        num_dice = (has * dice).sum()
+        num_occ = occ_bce.sum() if occ_bce is not None else torch.zeros((), device=dev)
+        den = torch.stack([n_px.sum(), has.sum(), occ_valid.sum()]).detach()
+    else:
+        num_bce = (w * bce.sum(dim=1)).sum()      # zero-weight rows are already void (all-zero terms)
+        num_dice = (w * has * dice).sum()
+        num_occ = (w * occ_bce).sum() if occ_bce is not None else torch.zeros((), device=dev)
+        den = torch.stack([(w * n_px).sum(), (w * has).sum(), (w * occ_valid).sum()]).detach()
+    den_eff = _sync_dens(den, sync_ddp, ddp_group, ddp_denoms_override, ddp_world_size_override)
+    l_bce = num_bce / den_eff[0]
+    l_dice = num_dice / den_eff[1]
+    l_occ = num_occ / den_eff[2]
     loss = 0.5 * l_bce + 0.5 * l_dice + float(occ_weight) * l_occ
-    return loss, {"bce": l_bce.detach(), "dice": l_dice.detach(), "occ": l_occ.detach(), "den": den.detach()}
+    return loss, {"bce": l_bce.detach(), "dice": l_dice.detach(), "occ": l_occ.detach(), "den": den,
+                  "den_eff": den_eff.detach()}
 
 
 # =============================================================================
@@ -516,7 +567,7 @@ class CausalRecoveryRollout:
                     n_gt += used.sum()
                 else:
                     carry_m = pred
-                    carry_v = (~(fv.to(dev) > 0.5)).float() if fv is not None else torch.ones(B * K, device=dev)
+                    carry_v = (~_void_flag(fv.to(dev))).float() if fv is not None else torch.ones(B * K, device=dev)
                 del out
         finally:
             self.raw.train(was_training)
@@ -532,6 +583,7 @@ class CausalRecoveryRollout:
         *,
         ignore_pixel_mask: torch.Tensor | None = None,   # [B, T, H, W]
         frame_void: torch.Tensor | None = None,          # [B, T]
+        sample_weights: torch.Tensor | None = None,      # [B] (G18: non-finite / negative -> 0)
         backward: bool = True,
         loss_kw: dict[str, Any] | None = None,
         touch_outputs: bool = True,
@@ -555,7 +607,7 @@ class CausalRecoveryRollout:
             ign = ignore_pixel_mask[:, t : t + 1] if ignore_pixel_mask is not None else None
             fv = frame_void[:, t] if frame_void is not None else None
             loss, parts = endpoint_recovery_loss(ml, targets[:, t : t + 1], occ_logits=ol, ignore_pixel_mask=ign,
-                                                 frame_void=fv, **(loss_kw or {}))
+                                                 frame_void=fv, sample_weights=sample_weights, **(loss_kw or {}))
             if touch_outputs:
                 # DDP(static_graph) marks every param reachable from a returned output as used; outputs outside the
                 # endpoint loss (pass-1 / unc / aux heads) get an exact-zero touch so their params receive 0 grads
@@ -694,8 +746,12 @@ class RegretReplaySampler:
     """Deterministic 50/50 replay: half highest-regret recovery endpoints, half uniform baseline windows.
 
     Keys are hashable endpoint ids (e.g. `(video_id, t_end)`); `void` endpoints are never sampled.  The regret table
-    is bounded (`capacity`, lowest regrets evicted first); ties broken by key order.  Uniform draws come from a
-    generator seeded by `(seed, step)`, so every rank / rerun gets the same batch for the same step.
+    is bounded (`capacity`, lowest regrets evicted first); ties broken by key order (`repr`).  Uniform draws come from
+    a generator seeded by `(seed, step)`, so every rank / rerun gets the same batch for the same step.
+    G18: an endpoint whose new regret is non-finite (`endpoint_regret` -> -inf) is DROPPED from the table (a stale
+    older regret never keeps it "hard"); the uniform half is drawn WITHOUT replacement from the non-void universe
+    minus this batch's hard keys (no key twice in a batch -> the hard / uniform split is exactly the requested one;
+    with replacement only when that pool is smaller than the uniform half).
     """
 
     def __init__(self, universe: Sequence[Any], *, capacity: int = 65536, seed: int = 0, hard_frac: float = 0.5) -> None:
@@ -706,8 +762,14 @@ class RegretReplaySampler:
         self.regret: dict[Any, float] = {}
         self.void: set[Any] = set()
 
+    @staticmethod
+    def _rank_key(kv: tuple[Any, float]) -> tuple[float, str]:
+        return (-kv[1], repr(kv[0]))
+
     def update(self, keys: Sequence[Any], regret: torch.Tensor | Sequence[float], void: Sequence[bool] | None = None) -> None:
         vals = regret.detach().float().cpu().tolist() if isinstance(regret, torch.Tensor) else [float(x) for x in regret]
+        if len(vals) != len(keys):
+            raise ValueError(f"{len(keys)} keys but {len(vals)} regrets")
         for i, (k, r) in enumerate(zip(keys, vals)):
             if void is not None and bool(void[i]):
                 self.void.add(k)
@@ -716,19 +778,29 @@ class RegretReplaySampler:
             self.void.discard(k)
             if math.isfinite(r):
                 self.regret[k] = r
+            else:
+                self.regret.pop(k, None)
         if len(self.regret) > self.capacity:
-            keep = sorted(self.regret.items(), key=lambda kv: (-kv[1], repr(kv[0])))[: self.capacity]
+            keep = sorted(self.regret.items(), key=self._rank_key)[: self.capacity]
             self.regret = dict(keep)
+
+    def hard_keys(self, n_hard: int) -> list[Any]:
+        return [k for k, _ in sorted(self.regret.items(), key=self._rank_key) if k not in self.void][: max(0, int(n_hard))]
 
     def sample(self, n: int, step: int) -> tuple[list[Any], list[bool]]:
         """-> `(keys, is_hard)` with `round(hard_frac * n)` hard keys (fewer if the table is small) + uniform rest."""
         n = int(n)
-        n_hard_target = int(round(self.hard_frac * n))
-        hard = [k for k, _ in sorted(self.regret.items(), key=lambda kv: (-kv[1], repr(kv[0]))) if k not in self.void][:n_hard_target]
-        pool = [k for k in self.universe if k not in self.void]
+        hard = self.hard_keys(int(round(self.hard_frac * n)))
+        hard_set = set(hard)
+        pool = [k for k in self.universe if k not in self.void and k not in hard_set]
         g = torch.Generator().manual_seed(self.seed * 1_000_003 + int(step))
         n_uni = n - len(hard)
-        uni = [pool[int(i)] for i in torch.randint(0, max(1, len(pool)), (n_uni,), generator=g).tolist()] if pool else []
+        if not pool or n_uni <= 0:
+            uni: list[Any] = []
+        elif len(pool) >= n_uni:
+            uni = [pool[int(i)] for i in torch.randperm(len(pool), generator=g)[:n_uni].tolist()]
+        else:
+            uni = [pool[int(i)] for i in torch.randint(0, len(pool), (n_uni,), generator=g).tolist()]
         return hard + uni, [True] * len(hard) + [False] * len(uni)
 
 
