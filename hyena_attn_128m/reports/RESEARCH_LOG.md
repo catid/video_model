@@ -1737,4 +1737,21 @@
     - `AL-v2 = 79.0107% (+0.5504 pp vs r68, J=73.87%, F=84.15%, flk=0.09854, Jdec=0.06428, 20.77 fps)`
   - **Trajectory & Cross-Objective Orthogonality**: `1h` (`step=1,994`) `78.7316%` -> `2h` (`step=4,071`) `79.1118%` (`MOSE 68.31%`) -> `3h` FINAL (`step=6,207`) **`79.5290%` (`MOSE 69.3942%`, `+0.4172 pp` 5-ds & `+1.08 pp` MOSE cooldown surge!)**. Cleanly complements `4G` `ripper_4g` `r76` Pure-GT (`D17 83.55%, YTVOS 84.35%, AL-v2 79.24%`) via **`+0.47 pp` MOSE & `-0.00098` `flk5`**, forming a killer Cross-Objective member for our upcoming Wave-29 Distilled Co-Basin Soup!
 
-_(Append `foureyes_4g` `r76` 4G Flagship, `ripper_4g` `r78_w36p3`, & `acorn_a` `r76` Fork D results below.)_
+### 🌋🏆🔥🤯 ALL-TIME SINGLE-MODEL WORLD RECORD (`79.8528%` 5-ds, FIRST `>79.0%` `3-std` `79.0802%`, FIRST `>70.0%` FINAL RAW `MOSE` `70.1012%`, NEW `AL-v1` WR `82.8137%`, ALL-TIME LOWEST `flk5` `0.07537`!) — `foureyes_4g` `r76` `4G` `3h 448×768` Cross-Objective 50%-Distilled Flagship (`#350`, `s4201`, `0` NaN, `comp_occ_gamma > 0` `149/149`!)
+- **Finding #212 — `foureyes_4g` (`maxq_4g`, `r76_w29_s2_448p_3h_distill_p1_dicevis_tau45_s4201_from_r68distill_4g`, `3h = 10,800s`, exact 2-key diff vs `#313`: `init_from=r68/best.ckpt` `b8940675f7096788` + `seed=4201`, `v3_clean` `mose:3.0`, `emp=0.40, tau=4.5`, 50%-Distilled `teacher_stop_frac=0.50`, `last.ckpt` retained pending `@auditor` PASS)**:
+  - **Telemetry**: `10,864` stp (`86,912` clips, `10,800.77s` pure train, `469.94s` compile, `8.05 c/s`), `51.56G` VRAM, `recomp=1` (`5,400s` teacher drop, `dynamo=48`), `nan=0`, `win=final_best_ema=best_ema=swa_85` (`step=10,864`, `best_select_score=79.5237%`), `best.ckpt=bc020f9cfbfd47bc` (`step=10,864`, `swa_85`, `ref_hw=[384,640]`), `co_raw=+0.172500 / co_ema=+0.172388` (`149/149` consecutive `>0`), `3×` cooled `step=10,864` `ema_soup_candidates` (`power_s015=0682d89d4102ee06`, `swa_85=e0f5a3be7398824e`, `swa_90=c9ac8b7f4c7d3efa`, `co=+0.172388..+0.172500`).
+  - **🌋🏆 ALL-TIME SINGLE-MODEL WORLD RECORD (`0` Soup, `0` TTA, `0` ROI-Zoom — `88 FPS`!)**: **`5-ds = 79.8528% | 3-std = 79.0802% (FIRST >79.0% RAW 3-STD!) | flk5 = 0.07537 (ALL-TIME LOWEST FINAL FLICKER!) | Jdec5 = 0.08011`**:
+    - `DAVIS-17`: `82.8291%` (`J=79.19%, F=86.47%, flk=0.04494, Jdec=0.09408, 87.73 fps`)
+    - **`MOSE-dev`**: **`70.1012%`** (`J=66.13%, F=74.08%, flk=0.12086, Jdec=0.11893, 73.39 fps`) *(FIRST-EVER `>70.0%` FINAL RAW SINGLE-MODEL MOSE!! `+2.3684 pp` vs `r68`, `+1.1803 pp` ABOVE `ripper r76` Pure-GT!!)*
+    - **`YTVOS-19`**: **`84.3102%`** (`J=81.82%, F=86.80%, flk=0.04984 [FIRST <0.050!], Jdec=0.04384 [ALL-TIME LOWEST!], 80.84 fps`)
+    - **`AL-v1`**: **`82.8137%`** (`J=76.73%, F=88.89%, flk=0.06384, Jdec=0.07722`) *(NEW ALL-TIME SINGLE-MODEL `AL-v1` WR! `+0.3831 pp` vs `ripper r76`!)*
+    - **`AL-v2`**: **`79.2098%`** (`J=74.10%, F=84.32%, flk=0.09739 [ALL-TIME LOWEST!], Jdec=0.06648`)
+  - **Exact Deltas**:
+    - **vs `r68` `12h` Distilled (`78.8458% / 77.7447%`)**: **`+1.0070 pp` 5-ds | `+1.3355 pp` 3-std** (`5/5` wins: `D +0.94, M +2.37!!, Y +0.70, A1 +0.28, A2 +0.75`).
+    - **vs `ripper_4g` `r76` Pure-GT WR (`79.6977% / 78.9408%`)**: **`+0.1551 pp` 5-ds | `+0.1394 pp` 3-std | `flk5 -0.00119`** (`M +1.18!!, A1 +0.38`, complementary to `ripper`'s `D +0.72`!).
+    - **vs `cashew_a` `r76` `2G` 50%-Distilled (`79.5290% / 78.7981%`)**: **`+0.3238 pp` 5-ds | `+0.2821 pp` 3-std** (`M +0.71, A1 +0.57, A2 +0.20`).
+    - **vs Exact `#313` Control (`78.2044% / 77.0484%`)**: **`+1.6484 pp` 5-ds | `+2.0318 pp` 3-std**!
+    - **🏆 vs Prior 4-Family Distilled Soup RAW WR (`79.6031%`, `#1747`)**: **`+0.2497 pp` HIGHER WITH ONE SINGLE MODEL!!**
+  - **Trajectory**: `1h` (`step=3,356`) `78.9321%` (`MOSE 68.50%`) -> `2h` (`step=7,020`) `79.6997%` (`MOSE 70.0947%`, `flk5 0.07463`) -> `3h` FINAL (`step=10,864`, `swa_85`) **`79.8528%` (`MOSE 70.1012%`, `3-std 79.0802%`)**.
+
+_(Append `ripper_4g` `r78_w36p3`, `acorn_a` `r76` Fork D, & `cashew_a` `r79_w36p2` results below.)_
