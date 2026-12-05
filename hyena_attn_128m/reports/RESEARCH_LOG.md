@@ -1683,4 +1683,11 @@
     - **vs Prior Stage-2 ZT `448p` WR `#308` (`76.6016% / 75.0846%`)**: **`+1.3748 pp` 5-ds | `+1.6729 pp` 3-std**!
   - **Trajectory**: `1h` PFE `77.6678%` -> `2h` PFE `77.7261%` -> `3h` FINAL **`77.9764%`** (`+0.25 pp` 5-ds / `+0.38 pp` 3-std `2h->3h` cooldown surge!). Ready to combine with `r66` `12h` + `work_a` Fork B (`s4201`, ETA `~06:45Z`) + `acorn_a` Fork C (`s1337 v4_mega_v2`, ETA `~07:05Z`) for Wave-29 4-Family Zero-Teacher Co-Basin Soup!
 
-_(Append `work_a` Fork B, `acorn_a` Fork C, `ripper_4g` `r76` Fork A, & `cashew_a` `r76` Distilled Fork B results below.)_
+### Round 75 `work_a` `3h 448×768` Pure-GT Zero-Teacher Stage-2 Fork B (`#345`, `s4201`, `ws_2g`, `0` NaN, `comp_occ_gamma > 0` `144/144`!)
+- **Finding #207 — `work_a` (`ws_2g`, `r75_w29_s2_448p_3h_tnone_p1_dicevis_tau45_s4201_from_r66zt_2g`, `3h = 10,800s`, `seed=4201`, `v3_clean` `mose:3.0`, `emp=0.40, tau=4.5`, warm-started from `r66/best.ckpt` `0b58516165795cb5`, `last.ckpt` retained pending `@auditor` PASS)**:
+  - **Telemetry**: `7,008` stp (`10,800.47s` pure train, `563.93s` compile, `5.19 c/s`), `49.50G` VRAM, `recomp=1`, `nan=0`, `best.ckpt=d3cdcc9b36d9064a` (`step=3,323`, `power_s02`, `best_mix=78.0980%`, `ref_hw=[384,640]`; final `step=7,008` `raw=77.9665%`, `3×` cooled `ema_soup_candidates` `power_s015/power_s02/swa_90` saved), `co_raw=+0.240286 / co_ema=+0.240483` (`144/144` consecutive `>0`).
+  - **Exact Unrounded 5-Dataset Results (`best.ckpt` `step=3,323` `power_s02`)**: **`5-ds = 77.5752% (-0.1436 pp vs r66; -0.4012 pp vs Fork A) | 3-std = 76.0237% | flk5 = 0.08336 | Jdec5 = 0.09523`**:
+    - `D17 = 79.9188%`, `MOSE = 65.3095%`, **`YTVOS = 82.8428% (+0.3910 pp vs r66!)`**, **`AL-v1 = 81.6148% (+0.1303 pp vs Fork A!)`**, **`AL-v2 = 78.1902% (NEW ALL-TIME ZT AL-v2 RECORD! +0.0469 pp vs r66, +0.0654 pp vs Fork A!)`**.
+  - **Soup Note**: Because mid-run peak-LR `step=3,323` (`best_mix=78.0980%`) edged out cooled `step=7,008` (`77.9665%`) on proxy select, `final_evals` scored `step=3,323` (strongest on `AL-v1/AL-v2/YTVOS`), while all `3×` cooled `step=7,008` `ema_soup_candidates/{power_s015,power_s02,swa_90}.ckpt` are preserved alongside `best.ckpt` for `@distill-lab`'s 4/5-Family Wave-29 ZT Co-Basin Soup!
+
+_(Append `acorn_a` Fork C, `ripper_4g` `r76` Fork A, `cashew_a` `r76` Distilled Fork B, & `foureyes_4g` `r76` 4G Flagship results below.)_
