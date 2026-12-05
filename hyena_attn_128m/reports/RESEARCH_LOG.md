@@ -1662,4 +1662,10 @@
   - **vs `foureyes_4g` `r66` `12h` Wave-29 ZT FINAL (`77.7188% / 76.2566%`)**: **`+1.1270 pp` 5-ds | `+1.4881 pp` 3-std | `flk5 -0.00304` | `Jdec5 -0.00868`** (`5/5` J&F, `5/5` flk, `5/5` Jdec wins!).
   - **Trajectory**: `4h` `76.3094%` -> `8h` `77.1029%` -> `12h` **`78.8458%`** (`+1.7429 / +1.9009 pp` `8h->12h` cooldown explosion; `MOSE +2.76 pp`!). Ready for `3h 448×768` Pure-GT Stage-2 Polish Fork A on `ripper_4g` post-audit!
 
-_(Append `foureyes_4g` `r75` Fork A, `work_a` Fork B, `acorn_a` Fork C, `cashew_a` `emp=0.20`, & `ripper_4g` Stage-2 `448p` Polish results below.)_
+### Round 75 `cashew_a` `45m` `emp=0.20` Stage-2 `448×768` Calibration Probe from `r66` `12h` ZT (`#343`, `0` NaN, `comp_occ_gamma > 0` `142/142`!)
+- **Finding #205 — `cashew_a` (`server_2g`, `r75_w29_s2_448p_45m_tnone_p1_dicevis_emp020_tau45_s777_from_r66zt_server2g`, `45m = 2,700s`, `emp=0.20, tau=4.5`, `s777`, `v3_clean` `mose:3.0`, warm-started from `r66/best.ckpt` `0b58516165795cb5`, `last.ckpt` retained pending `@auditor` PASS)**:
+  - **Telemetry**: `1,545` stp (`2,701.48s` pure train, `494.46s` compile, `4.57 c/s`), `49.11G` VRAM, `recomp=0`, `nan=0`, `win=swa_85`, `select_mix=77.7657%`, `best.ckpt=4ebe7f22fa4e9394` (`step=1,545`, `swa_85`, `ref_hw=[384,640]`), `co_raw=+0.234698 / co_ema=+0.234747` (`142/142` consecutive `>0`), `3×` `ema_soup_candidates` (`power_s015, swa_85, swa_90`).
+  - **Exact Unrounded 5-Dataset Results**: **`5-ds = 77.5503% (-0.1685 pp vs r66 77.7188%) | 3-std = 76.1662% (-0.0904 pp vs 76.2566%) | flk5 = 0.08119 (+0.00172) | Jdec5 = 0.09226 (-0.00205)`** (`D17 80.0923% [-0.10]`, `MOSE 65.8261% [-0.30]`, `YTVOS 82.5803% [+0.13]`, `AL-v1 81.2970% [-0.38]`, `AL-v2 77.9559% [-0.19]`).
+  - **Verdict**: Keep **`empty_max_logit_weight=0.40`** (not `0.20`) AND full **`3h` Stage-2 `448×768`** polish duration (`foureyes_4g` `r75` Fork A `emp=0.40` already hit **`77.7261% / 3-std 76.3815%`** at `2h` PFE `step=7,792` pre-cooldown!). `cashew_a` `4ebe7f22` (`s777`) remains preserved as an orthogonal `r66` co-basin candidate (`YTVOS +0.13 pp`, `Jdec5 -0.0021`), while `cashew_a` flips to `r68` Cross-Objective 50%-Distilled Stage-2 Fork B (`s1337`) post-audit!
+
+_(Append `foureyes_4g` `r75` Fork A, `work_a` Fork B, `acorn_a` Fork C, `ripper_4g` `r76` Fork A, & `cashew_a` `r76` Distilled Fork B results below.)_
