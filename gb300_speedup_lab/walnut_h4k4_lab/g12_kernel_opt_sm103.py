@@ -20,6 +20,9 @@ Public API:
     patch_walnut_h4k4_g12(model, router_norm=True, padk_linear=True) -> report
     unpatch_walnut_h4k4_g12(model) -> report
     (and the per-item patch_/unpatch_ functions below)
+
+Refcounting is per module (G17-A1): patching / unpatching model A never affects model B; `unpatch(None)` keeps the
+legacy process-wide semantics. Exact rules in section 5.
 """
 from __future__ import annotations
 
@@ -302,8 +305,10 @@ def _g12_router_logits(self: nn.Module, z_pre: torch.Tensor) -> tuple[torch.Tens
     """Walnut `_router_logits` (per_group_norm branch) with the group RMSNorm x affine fused; the remainder mirrors G5's
     `mirror_router_logits` tail (fused_router_gemm when present, else rin_fn cast + einsum; scale; softcap)."""
     prev = self.__dict__.get(_ROUTER_TAG)
-    st = _STATE["router"]
-    active = st["refs"] > 0 and not bool(self.__dict__.get("_g12_router_off", False))
+    # Per-instance gate (G17-A1): the wrapper is only present while this module holds >= 1 acquisition, or buried
+    # under a later wrapper (then `_g12_router_off` makes it a pass-through). No process-wide state is read here, so
+    # releasing model A never flips model B (nor a `deepcopy` twin, whose inherited patch lives on the instance).
+    active = not bool(self.__dict__.get("_g12_router_off", False))
     if not (active and _router_eligible(self, z_pre)):
         G12_STATS["router_fallback"] += 1
         return prev(z_pre) if prev is not None else type(self)._router_logits(self, z_pre)
@@ -377,13 +382,33 @@ class _G12PadKLinear(nn.Linear):
 
 
 # =============================================================================
-# 5. Reversible, refcounted patchers
+# 5. Reversible, per-module refcounted patchers
 # =============================================================================
+#
+# Refcount semantics (G17-A1 Fix #5; replaces the single process-wide refcount):
+#   * Each `patch_*(model)` call is one ACQUISITION, recorded against its root `_unwrap(model)`, that holds one
+#     reference on every eligible module of that model. A module stays patched while >= 1 acquisition holds it; the
+#     release that drops it to 0 restores the exact original (router: the exact prior `_router_logits` object, or the
+#     class method by deleting the instance attribute; padK: `__class__ = nn.Linear`), or, for the router, BURIES ours
+#     as a pass-through when a later wrapper sits on top (retried on later releases that cover that module).
+#     => patching / unpatching model A never touches a module of model B. Modules SHARED by A and B stay patched until
+#     both have released them.
+#   * `unpatch_*(model)` releases the most recent acquisition of that model, matched (in order) by root identity, by a
+#     root that `model` wraps, or by an acquisition whose live modules all lie inside `model`. No match -> no-op.
+#   * `unpatch_*(None)` keeps the legacy process-wide semantics bit-for-bit: it drops one process-wide reference, and
+#     when the process-wide count `_STATE[kind]["refs"]` (= acquisitions - anonymous releases) reaches 0, every
+#     acquisition is released, i.e. everything is restored exactly as the old global refcount did. The reported
+#     `refs` is always that process-wide count (same values as before for any call sequence that uses `None`).
+#   * Inherited patches that were never acquired here (e.g. a `copy.deepcopy` twin of a patched model) are
+#     self-contained on the instance: the twin keeps its inherited behaviour whatever happens to the source model;
+#     `patch_*(twin)` adopts them and the twin's last `unpatch_*` restores them exactly.
 
 _LOCK = threading.Lock()
 _STATE: dict[str, Any] = {
-    "router": {"refs": 0, "mods": []},
-    "padk": {"refs": 0, "mods": []},
+    # refs: process-wide count (acquisitions - anon); acq: [{"root": weakref, "mods": [weakref, ...]}] oldest first;
+    # anon: pending `unpatch(None)` releases; mods: id(module) -> [weakref(module), per-module refcount]
+    "router": {"refs": 0, "acq": [], "anon": 0, "mods": {}},
+    "padk": {"refs": 0, "acq": [], "anon": 0, "mods": {}},
 }
 
 
@@ -395,86 +420,204 @@ def _unwrap(model: Any) -> Any:
     return m
 
 
+def _dead() -> None:
+    return None
+
+
+def _wref(obj: Any) -> Any:
+    try:
+        return weakref.ref(obj)
+    except TypeError:  # pragma: no cover - nn.Module is always weak-referenceable
+        return _dead
+
+
+def _entry(st: dict[str, Any], mod: nn.Module, create: bool) -> list[Any] | None:
+    """Per-module refcount entry (identity-checked: a stale entry whose module died and whose id was reused is
+    discarded)."""
+    e = st["mods"].get(id(mod))
+    if e is not None and e[0]() is not mod:
+        del st["mods"][id(mod)]
+        e = None
+    if e is None and create:
+        e = [weakref.ref(mod), 0]
+        st["mods"][id(mod)] = e
+    return e
+
+
+def _router_restore(mod: nn.Module) -> str | None:
+    """Count reached 0: exact-original restore when ours is on top, else bury ours as a pass-through."""
+    if _ROUTER_TAG not in mod.__dict__:  # already gone (removed by a third party): nothing of ours to undo
+        mod.__dict__.pop("_g12_router_off", None)
+        return None
+    cur = mod.__dict__.get("_router_logits")
+    if isinstance(cur, types.MethodType) and cur.__func__ is _g12_router_logits:
+        prev = mod.__dict__.pop(_ROUTER_TAG)
+        mod.__dict__.pop("_g12_router_off", None)
+        if isinstance(prev, types.MethodType) and prev.__self__ is mod and prev.__func__ is type(mod)._router_logits:
+            mod.__dict__.pop("_router_logits", None)
+        else:
+            mod._router_logits = prev
+        return "restored"
+    mod.__dict__["_g12_router_off"] = True  # buried under a later wrapper: stay in its chain as a pass-through
+    return "buried"
+
+
+def _padk_restore(mod: nn.Module) -> str | None:
+    if type(mod) is _G12PadKLinear:
+        mod.__class__ = nn.Linear
+        return "restored"
+    return None
+
+
+_RESTORE = {"router": _router_restore, "padk": _padk_restore}
+
+
+def _sync_refs(st: dict[str, Any]) -> None:
+    st["refs"] = len(st["acq"]) - st["anon"]
+
+
+def _model_refs(st: dict[str, Any], root: Any) -> int:
+    return sum(1 for rec in st["acq"] if rec["root"]() is root)
+
+
+def _find_acq(st: dict[str, Any], model: Any) -> int | None:
+    root = _unwrap(model)
+    acq = st["acq"]
+    order = range(len(acq) - 1, -1, -1)
+    for i in order:
+        if acq[i]["root"]() is root:
+            return i
+    if not isinstance(root, nn.Module):
+        return None
+    inside = {id(m): m for m in root.modules()}
+    for i in order:  # `model` wraps the acquired root (e.g. an outer container)
+        r = acq[i]["root"]()
+        if r is not None and inside.get(id(r)) is r:
+            return i
+    for i in order:  # every live module of the acquisition lies inside `model` (e.g. a fresh temporary wrapper)
+        live = [m for m in (w() for w in acq[i]["mods"]) if m is not None]
+        if live and all(inside.get(id(m)) is m for m in live):
+            return i
+    return None
+
+
+def _release(kind: str, st: dict[str, Any], rec: dict[str, Any], rep: dict[str, int]) -> None:
+    for w in rec["mods"]:
+        mod = w()
+        if mod is None:
+            continue
+        e = _entry(st, mod, False)
+        if e is None or e[1] <= 0:
+            continue
+        e[1] -= 1
+        if e[1] == 0:
+            res = _RESTORE[kind](mod)
+            if res != "buried":
+                st["mods"].pop(id(mod), None)
+            if res is not None:
+                rep[res] = rep.get(res, 0) + 1
+
+
+def _retry_buried(kind: str, st: dict[str, Any], rep: dict[str, int], scope: dict[int, Any] | None) -> None:
+    """Re-attempt the exact restore of count-0 (buried) entries, restricted to `scope` (id -> module) when given.
+    A buried entry is a pure pass-through, so restoring it once ours is on top again is output-identical."""
+    for key, e in list(st["mods"].items()):
+        mod = e[0]()
+        if mod is None:
+            st["mods"].pop(key, None)
+            continue
+        if e[1] != 0 or (scope is not None and scope.get(key) is not mod):
+            continue
+        if _RESTORE[kind](mod) != "buried":
+            st["mods"].pop(key, None)
+            rep["restored"] = rep.get("restored", 0) + 1
+
+
+def _unpatch(kind: str, model: Any, rep: dict[str, int]) -> dict[str, Any]:
+    st = _STATE[kind]
+    if model is None:  # legacy process-wide release
+        if st["refs"] <= 0:
+            return dict(rep, refs=0)
+        st["anon"] += 1
+        scope = None
+    else:
+        i = _find_acq(st, model)
+        root = _unwrap(model)
+        if i is None:
+            return dict(rep, refs=st["refs"], model_refs=_model_refs(st, root))
+        _release(kind, st, st["acq"].pop(i), rep)
+        scope = {id(m): m for m in root.modules()} if isinstance(root, nn.Module) else {}
+    if st["anon"] and st["anon"] >= len(st["acq"]):  # process-wide count hit 0: release everything (legacy)
+        for rec in reversed(st["acq"]):
+            _release(kind, st, rec, rep)
+        st["acq"] = []
+        st["anon"] = 0
+        scope = None
+    _retry_buried(kind, st, rep, scope)
+    _sync_refs(st)
+    out = dict(rep, refs=st["refs"])
+    if model is not None:
+        out["model_refs"] = _model_refs(st, _unwrap(model))
+    return out
+
+
 def patch_walnut_h4k4_g12_router_norm(model: nn.Module) -> dict[str, Any]:
     """Install the fused per-group router norm on every `VideoGroupedMoE` (instance attribute `_router_logits`, on top
-    of whatever router G5 / G8-B2 installed; that one stays the fallback). Refcounted, reversible, buried-safe."""
+    of whatever router G5 / G8-B2 installed; that one stays the fallback). Per-module refcounted (one acquisition of
+    `model`), reversible, buried-safe; see the section header for the exact semantics."""
     from second_opt.vos.gmoe.layers import VideoGroupedMoE
 
     with _LOCK:
         st = _STATE["router"]
+        root = _unwrap(model)
+        rec: dict[str, Any] = {"root": _wref(root), "mods": []}
         n = 0
-        for mod in _unwrap(model).modules():
+        for mod in root.modules():
             if isinstance(mod, VideoGroupedMoE):
                 if _ROUTER_TAG not in mod.__dict__:
                     mod.__dict__[_ROUTER_TAG] = mod._router_logits
                     mod._router_logits = types.MethodType(_g12_router_logits, mod)
-                    st["mods"].append(weakref.ref(mod))
+                e = _entry(st, mod, True)  # fresh install, re-acquire, or adopt an inherited (deepcopy twin) patch
                 mod.__dict__.pop("_g12_router_off", None)
+                e[1] += 1
+                rec["mods"].append(weakref.ref(mod))
                 n += 1
-        st["refs"] += 1
-        return {"router_modules": n, "refs": st["refs"]}
+        st["acq"].append(rec)
+        _sync_refs(st)
+        return {"router_modules": n, "refs": st["refs"], "model_refs": _model_refs(st, root)}
 
 
 def unpatch_walnut_h4k4_g12_router_norm(model: nn.Module | None = None) -> dict[str, Any]:
+    """Release one acquisition of `model` (or, for `None`, one process-wide reference; legacy semantics)."""
     with _LOCK:
-        st = _STATE["router"]
-        if st["refs"] == 0:
-            return {"refs": 0, "restored": 0, "buried": 0}
-        st["refs"] -= 1
-        restored = buried = 0
-        if st["refs"] == 0:
-            keep = []
-            for r in st["mods"]:
-                mod = r()
-                if mod is None:
-                    continue
-                cur = mod.__dict__.get("_router_logits")
-                if isinstance(cur, types.MethodType) and cur.__func__ is _g12_router_logits:
-                    prev = mod.__dict__.pop(_ROUTER_TAG)
-                    if isinstance(prev, types.MethodType) and prev.__self__ is mod and \
-                            prev.__func__ is type(mod)._router_logits:
-                        mod.__dict__.pop("_router_logits", None)
-                    else:
-                        mod._router_logits = prev
-                    restored += 1
-                else:  # buried under a later wrapper: stay in its chain as a pass-through
-                    mod.__dict__["_g12_router_off"] = True
-                    keep.append(r)
-                    buried += 1
-            st["mods"] = keep
-        return {"refs": st["refs"], "restored": restored, "buried": buried}
+        return _unpatch("router", model, {"restored": 0, "buried": 0})
 
 
 def patch_walnut_h4k4_g12_padk_linear(model: nn.Module) -> dict[str, Any]:
-    """Zero-pad K to a multiple of 8 for every plain `nn.Linear` with K % 8 != 0, K >= 64, N % 8 == 0 (class swap)."""
+    """Zero-pad K to a multiple of 8 for every plain `nn.Linear` with K % 8 != 0, K >= 64, N % 8 == 0 (class swap).
+    Per-module refcounted (one acquisition of `model`); see the section header for the exact semantics."""
     with _LOCK:
         st = _STATE["padk"]
+        root = _unwrap(model)
+        rec: dict[str, Any] = {"root": _wref(root), "mods": []}
         names = []
-        for name, mod in _unwrap(model).named_modules():
+        for name, mod in root.named_modules():
             if _padk_eligible(mod):
                 if type(mod) is nn.Linear:
                     mod.__class__ = _G12PadKLinear
-                    st["mods"].append(weakref.ref(mod))
+                e = _entry(st, mod, True)  # fresh swap, re-acquire, or adopt an inherited (deepcopy twin) swap
+                e[1] += 1
+                rec["mods"].append(weakref.ref(mod))
                 names.append(f"{name}({mod.in_features}->{mod.out_features})")
-        st["refs"] += 1
-        return {"padk_linears": names, "refs": st["refs"]}
+        st["acq"].append(rec)
+        _sync_refs(st)
+        return {"padk_linears": names, "refs": st["refs"], "model_refs": _model_refs(st, root)}
 
 
 def unpatch_walnut_h4k4_g12_padk_linear(model: nn.Module | None = None) -> dict[str, Any]:
+    """Release one acquisition of `model` (or, for `None`, one process-wide reference; legacy semantics)."""
     with _LOCK:
-        st = _STATE["padk"]
-        if st["refs"] == 0:
-            return {"refs": 0, "restored": 0}
-        st["refs"] -= 1
-        restored = 0
-        if st["refs"] == 0:
-            for r in st["mods"]:
-                mod = r()
-                if mod is not None and type(mod) is _G12PadKLinear:
-                    mod.__class__ = nn.Linear
-                    restored += 1
-            st["mods"] = []
-        return {"refs": st["refs"], "restored": restored}
+        return _unpatch("padk", model, {"restored": 0})
 
 
 def patch_walnut_h4k4_g12(model: nn.Module, *, router_norm: bool = True, padk_linear: bool = True) -> dict[str, Any]:

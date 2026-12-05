@@ -1,6 +1,6 @@
-# `walnut_fast_stack_v1` port checklist for `train_vos.py` (G15-A)
+# `walnut_fast_stack_v1` port checklist for `train_vos.py` (G15-A + G17-A Backport Parity)
 
-This is the 18-feature `walnut_fast_stack_v1`, committed at `44dd7c5`. Every line reference below points into this repo's read-only `b300_400m_scratch/src/second_opt/vos/train_vos.py`. Evidence for every item is in `walnut_h4k4_runs/g15_fast_stack_lifecycle_stress_gb300_bench.json`.
+This is the 18-feature `walnut_fast_stack_v1` (originally locked at `44dd7c5`, updated by **Task G17-A** to backport all 5 Walnut 9-pass audit fixes + `inference_mode` leak hardening into `origin/exp/alf-128m`). Every line reference below points into this repo's read-only `b300_400m_scratch/src/second_opt/vos/train_vos.py`. Evidence is in `walnut_h4k4_runs/g15_fast_stack_lifecycle_stress_gb300_bench.json` (plus G17-A dual-audited 2-node 50-step `ddp_gate` `0/349` param & `0/1075` opt-state parity).
 
 ## 1. Files
 
@@ -8,7 +8,7 @@ Copy all of these files, under `gb300_speedup_lab/walnut_h4k4_lab/`.
 
 | File | Role | sha256 |
 |---|---|---|
-| `g13_walnut_fast_stack_v1.py` | entrypoint (`apply_walnut_fast_stack_v1`) | `d0d13e53d74a5786a7031f39f6ce2216057507bedaacd9f46a9d0e3c942e8d06` |
+| `g13_walnut_fast_stack_v1.py` | entrypoint (`apply_walnut_fast_stack_v1`) | `fdec1af014127ea8e9d5f16b078be89686fc3c1a1a23cdb3e568dba63d6b3320` |
 | `gmoe_bf16_align128_bwd_dw.py` | stack component | `a122f68b57d7ee5e7de4f254559fd614ae7a8d013b9710e58c0f9aff25992544` |
 | `g5_elem_memcpy_fusions.py` | stack component | `497c0f559d3fe94cfc8dbc1a9386a0abc6186b149dc5acc0c07e6be0d69cfc6d` |
 | `g8_gmoe_gather_opt.py` | stack component | `2e11be98b44bdd4c78cb9a3bda695a3c44a0399780680512271b0b1df5d5bd45` |
@@ -19,16 +19,17 @@ Copy all of these files, under `gb300_speedup_lab/walnut_h4k4_lab/`.
 | `g9_vos_aug_motion_exposure_sm103.py` | G9-B #2 data-aug export | `79f51b9e92dd2214d2146ad747bc8b516473a4b29e7743482ff2f8f2cfd2e4bc` |
 | `g11_kernel_opt_sm103.py` | stack component | `6f11a3829fd88cd78b35d3788714f8c70ddcc322a1f61421e73a137dd192fa84` |
 | `g11_sdpa_bprop_sm103.py` | stack component | `0c467063c09dce9c65f694559099a877c52a81ce0008c56a51cd7d0fb2eda5dc` |
-| `g12_kernel_opt_sm103.py` | stack component | `abdcbb0755a3ac21fe0676c023ae1f20b17ec74023cc35ee960dc63e4c520578` |
+| `g12_kernel_opt_sm103.py` | stack component (G17-A per-module refcount) | `fbd2b4c96f52238340be04c75e18a8915e24517bf6a932fc749ff3e00d85a919` |
 | `g12_hyena_prefft_gluon_sm103.py` | stack component | `a1d7f31ed76a554700495e29dcdf1ae8d62c9646e1fb37ae8bfad1f5ba4e53f7` |
-| `hyena_a_to_h_and_seam_fusions.py` | stack component | `a94ceaccfc48488253af5203cd59f6d41a70be9293b164a265d573419def1104` |
-| `g13_det_muon_zclip_sm103.py` | stack component | `68915f44591129b14f1d6c17ec94eaa4ceb86924e6de575fc274ac8b7c624cff` |
+| `hyena_a_to_h_and_seam_fusions.py` | stack component (G17-A `inference_mode` guard) | `9e28481e273f1b7ddf1fad72b0f323002a1585ea9cda2bbac87d94cc4056f597` |
+| `g13_det_muon_zclip_sm103.py` | stack component (G17-A `reset_step` + CG inval) | `7f1c8047a996766ddca7f754f935ffc0ecf5ee6b4f64f5d124b8a8499a2dd0b3` |
 | `g13_kernel_opt_sm103.py` | stack component | `c77bafb58e010bd3e9c62592e321f39c1b2c7719423a175ee7ed3202aab0546b` |
 | `g13_gmoe_fc1_gluon_sm103.py` | stack component | `722f6bb56e9dd83d0ca9be30abde13a1c3a8edd31290eea178827ac07ebccb66` |
-| `g14_det_ddp_cpp_and_okls_sm103.py` | stack component | `c8b9f3e51fea37640b84a8ce20ada64bff33b52e36447891c7b07c958e115fb4` |
-| `g14_opt_step_sm103.py` | stack component | `1ca90335f60a13504897afa941013a32c7a7233158a2f9f5ca3e36a2de4e5380` |
+| `g14_det_ddp_cpp_and_okls_sm103.py` | stack component (G17-A `module_local` + OKLS + `reset_step`) | `a3e03e5b9e0345117358485131f4ebeff09bab37975a8d09897b688152681020` |
+| `g14_opt_step_sm103.py` | stack component (G17-A halve-first + alias + `is_inference`) | `fdd1c48e35ccd57f82cccb4735a039b6adaee2f7681721b41758a8880ced713a` |
 | `g14_gmoe_bwd_sm103.py` | stack component | `da53fa2ed0a7d82f4004f3a85e1b8336099dbc4eb68fc30cbba89c7b40e9816f` |
-| `g14_gmoe_wgrad_gather_v2_sm103.py` | stack component | `563a8cf61bccede7ebcfd4c880e8c357bcbb69cef99c8f2fd72e48ba3cce7511` |
+| `g14_gmoe_wgrad_gather_v2_sm103.py` | stack component (G17-A `cfg_valid` guard) | `7d8ec1e90b9ddbf089ebe571357b23a8f7e6e4a5f112a1560621b9190e61fbb3` |
+| `g16_muon_scratch_and_edm2_disk_archive.py` | optional G16-B companion (G17-A `PTR_CACHE_PAIRS` fix) | `a04623ca35a962fbf8f51192501b9547182a4a7206129de92db0d93534b4792f` |
 | `stack_435353a_on_h4k4.py` | prerequisite (06c0111 dense-trunk build) | `fd14bd62e5f0f3d4d8ee4eeaa72a68c0e3ab63ab55774c25623b812cf86b56b7` |
 | `vos_loss_q4_gen20d.py` | prerequisite (39a1c59 VOSLossQ4Gen20D) | `8e1fc7e01324ce792a6ac5036a76a7aa58f93797f585531a324c64ef36d1672f` |
 

@@ -123,6 +123,161 @@ def test_cpu_patcher_refcount_alias_buried():
     assert not D.g13_det_muon_zclip_status()["active"] and not isinstance(common._cadamw_batched_pass1_kernel, D._DetShim)
 
 
+def test_cpu_hook_state_reset_step_unconditional():
+    """G17-A1 #3: `G13DetBF16ZClipHookState.reset_step()` clears `_bsq` and resets `max_bucket_idx = -1` EVERY call,
+    in particular after a successful ZClip finalize already cleared `_dirty_gpu_accum`; the ZClip slot zeroing stays
+    gated on the dirty flag (unchanged), `_bsq` is zeroed IN PLACE (fast-path records keep its pointer)."""
+    import types
+    cls = D.g13_det_state_class()
+    zc = types.SimpleNamespace(_bucket_sq_buf=torch.full((64, 32), 3.0))
+    st = cls(None, zc, expected_trainable_numel=10)
+    assert st.max_bucket_idx == -1 and st._bsq is None
+    st.reset_step()                                                    # _bsq None: no-op, no error
+    # (a) after a SUCCESSFUL step: dirty already False, 70 buckets accumulated (overflow fold range)
+    st._bsq = torch.full((4096,), 7.0)
+    bsq_ptr = st._bsq.data_ptr()
+    st.max_bucket_idx, st.buckets_accumulated, st.accum_numel, st.fallback_required = 69, 70, 10, True
+    st._dirty_gpu_accum = False
+    st.reset_step()
+    assert float(st._bsq.abs().sum()) == 0.0 and st._bsq.data_ptr() == bsq_ptr, "bsq must be zeroed in place"
+    assert st.max_bucket_idx == -1 and st.buckets_accumulated == 0 and st.accum_numel == 0 and not st.fallback_required
+    assert float(zc._bucket_sq_buf.sum()) == 64 * 32 * 3.0, "ZClip slots are only zeroed when dirty (unchanged)"
+    # (b) failed / fallback step: dirty -> slots + bsq zeroed, dirty cleared
+    st._bsq.fill_(1.0)
+    st.max_bucket_idx, st._dirty_gpu_accum = 5, True
+    st.reset_step()
+    assert float(zc._bucket_sq_buf.abs().sum()) == 0.0 and float(st._bsq.abs().sum()) == 0.0
+    assert not st._dirty_gpu_accum and st.max_bucket_idx == -1
+    # (c) no zclip attached + dirty: bsq / max index still reset; dirty stays set (slots unknown, unchanged semantics)
+    st2 = cls(None, None, expected_trainable_numel=1)
+    st2._bsq, st2.max_bucket_idx, st2._dirty_gpu_accum = torch.ones(4096), 3, True
+    st2.reset_step()
+    assert float(st2._bsq.abs().sum()) == 0.0 and st2.max_bucket_idx == -1 and st2._dirty_gpu_accum
+    # (d) the fold reads only [63, max_bucket_idx]: after reset the fold is a no-op even with a stale planted entry
+    st._bsq[100] = 1e30
+    st.reset_step()
+    assert float(st._bsq.abs().sum()) == 0.0
+    st._fold_overflow()                                                # max_bucket_idx = -1 -> returns before launch
+    RESULTS["cpu_reset_step"] = {"ok": True}
+
+
+def _fake_graph_plans(muon: Any, common: Any) -> tuple[Any, Any, Any, Any]:
+    """One CPU MuonOptimizer + one CautiousAdamW with every audited graph-cache field set to sentinel values."""
+    import types
+    pm = [nn.Parameter(torch.randn(8, 8)) for _ in range(2)]
+    mo = muon.MuonOptimizer(pm, lr=0.01)
+    ca = common.CautiousAdamW([nn.Parameter(torch.randn(8, 8))], lr=1e-3)
+    return mo, ca, pm, types
+
+
+def _plant_graph_state(mo: Any, ca: Any, muon: Any, types: Any) -> dict[str, Any]:
+    g1, g2, g3 = object(), object(), object()
+    pl = muon._GroupPlan(param_keys=())
+    pl.cg_graph, pl.cg_phase_graphs = g1, (g1, g2, g3)
+    pl.cg_key = pl.cg_phase_key = pl.cg_last_key = ("k",)
+    pl.cg_capture_count, pl.cg_mono_capture_count, pl.cg_phase_capture_count = 3, 2, 1
+    pl.cg_warmup_done = True
+    pl.cg_warmed_streams.add(11)
+    pl._canon_warmed_streams = {12}
+    pl._sb_warmed_streams = {13}
+    mo._group_plans = {0: pl}
+    ca._fast_plan = types.SimpleNamespace(cg_graph=g2, cg_key=(1,), cg_capture_count=2, warmed_streams={14})
+    ca._wave2_cadamw_plan = types.SimpleNamespace(cg_graph=g3, cg_key=(2,), cg_capture_count=4, warmed_streams=None)
+    return {"muon_plan": pl, "fast": ca._fast_plan, "wave2": ca._wave2_cadamw_plan}
+
+
+def _assert_dropped(p: dict[str, Any]) -> None:
+    pl = p["muon_plan"]
+    assert pl.cg_graph is None and pl.cg_phase_graphs is None and pl.cg_key is None and pl.cg_phase_key is None
+    assert pl.cg_last_key is None and pl.cg_capture_count == pl.cg_mono_capture_count == pl.cg_phase_capture_count == 0
+    assert not pl.cg_warmup_done and not pl.cg_warmed_streams and not pl._canon_warmed_streams and not pl._sb_warmed_streams
+    for k in ("fast", "wave2"):
+        assert p[k].cg_graph is None and p[k].cg_key is None and p[k].cg_capture_count == 0, k
+    assert p["fast"].warmed_streams == set() and p["wave2"].warmed_streams is None
+
+
+def _assert_intact(p: dict[str, Any]) -> None:
+    assert p["muon_plan"].cg_graph is not None and p["muon_plan"].cg_warmup_done and p["muon_plan"].cg_warmed_streams
+    assert p["fast"].cg_graph is not None and p["wave2"].cg_graph is not None and p["fast"].warmed_streams
+
+
+def test_cpu_final_uninstall_invalidates_graphs_before_bufs_clear():
+    """G17-A1 #3: only the FINAL uninstall invalidates the CUDA-graph caches of live MuonOptimizer AND CautiousAdamW
+    instances (Muon `_group_plans[*]`: cg_graph / cg_phase_graphs / keys / capture caps / warm-up gates incl. the lab
+    `_canon_` / `_sb_warmed_streams`; C-AdamW `_fast_plan` + opt_wave2 `_wave2_cadamw_plan`), and it does so BEFORE
+    `_BUFS.clear()`. Registry path (step pre-hook, gc sweep disabled) and gc-sweep path (never-stepped instances);
+    the registry is weak and the global hook is removed afterwards."""
+    import gc
+    from torch.optim import optimizer as topt
+    muon, common, _fz = _mods()
+    mo, ca, pm, types = _fake_graph_plans(muon, common)
+    order: list[str] = []
+    orig_inv = D.invalidate_optimizer_cudagraphs
+
+    def spy(o: Any) -> int:
+        order.append(f"inv:{type(o).__name__}:bufs={'y' if D._BUFS else 'n'}")
+        return orig_inv(o)
+
+    D.invalidate_optimizer_cudagraphs = spy
+    try:
+        # ---- registry path: instances register through the global step pre-hook while active ----
+        D._GC_SWEEP_ON_UNINSTALL = False
+        assert D.install_g13_det_muon_zclip() == 1 and D.install_g13_det_muon_zclip() == 2
+        assert len(D._STEP_HOOK) == 1 and D._STEP_HOOK[0].id in topt._global_optimizer_pre_hooks
+        for p in pm:
+            p.grad = torch.randn_like(p)
+        mo.step()
+        ca.step()                                                      # no grads: pre-hook still fires
+        assert mo in D._OPT_REGISTRY and ca in D._OPT_REGISTRY
+        planted = _plant_graph_state(mo, ca, muon, types)
+        D._BUFS[(None, 0, 1, 1)] = torch.zeros(1, 1)                   # a CPU stand-in scratch (no device sync)
+        assert D.uninstall_g13_det_muon_zclip() == 1                   # NOT final: nothing invalidated / released
+        _assert_intact(planted)
+        assert order == [] and len(D._BUFS) >= 1
+        assert D.uninstall_g13_det_muon_zclip() == 0                   # final
+        _assert_dropped(planted)
+        assert sorted(order) == ["inv:CautiousAdamW:bufs=y", "inv:MuonOptimizer:bufs=y"], order   # before the clear
+        assert D._BUFS == {} and len(D._OPT_REGISTRY) == 0 and D._STEP_HOOK == []
+        assert all(h is not D._registry_step_pre_hook for h in topt._global_optimizer_pre_hooks.values())
+        # ---- not registered + gc sweep disabled: left alone (proves the sweep is what finds unregistered ones) ----
+        order.clear()
+        planted = _plant_graph_state(mo, ca, muon, types)
+        with D.g13_det_muon_zclip():
+            pass
+        _assert_intact(planted)
+        assert order == []
+        # ---- gc sweep path: never-stepped live instances are found and invalidated ----
+        D._GC_SWEEP_ON_UNINSTALL = True
+        with D.g13_det_muon_zclip():
+            D._BUFS[(None, 0, 2, 2)] = torch.zeros(2, 2)
+        _assert_dropped(planted)
+        assert {"inv:CautiousAdamW:bufs=y", "inv:MuonOptimizer:bufs=y"} <= set(order) and D._BUFS == {}, order
+        # ---- weak registry: never keeps an optimizer alive ----
+        D.install_g13_det_muon_zclip()
+        tmp = common.CautiousAdamW([nn.Parameter(torch.randn(4, 4))], lr=1e-3)
+        tmp.step()
+        assert tmp in D._OPT_REGISTRY
+        n0 = len(D._OPT_REGISTRY)
+        del tmp
+        gc.collect()
+        assert len(D._OPT_REGISTRY) == n0 - 1
+        D.uninstall_g13_det_muon_zclip()
+        # inactive: the hook is gone, stepping registers nothing
+        fresh = common.CautiousAdamW([nn.Parameter(torch.randn(4, 4))], lr=1e-3)
+        fresh.step()
+        assert len(D._OPT_REGISTRY) == 0
+        # direct helper on unrelated objects is a no-op
+        assert D.invalidate_optimizer_cudagraphs(object()) == 0
+    finally:
+        D.invalidate_optimizer_cudagraphs = orig_inv
+        D._GC_SWEEP_ON_UNINSTALL = True
+        while D.g13_det_muon_zclip_status()["refs"]:
+            D.uninstall_g13_det_muon_zclip()
+    st = D.g13_det_muon_zclip_status()["launches"]
+    RESULTS["cpu_uninstall_graph_invalidation"] = {"ok": True, "graph_invalidated_optimizers": st.get("graph_invalidated_optimizers"),
+                                                   "graph_invalidated_plans": st.get("graph_invalidated_plans")}
+
+
 # ---------------------------------------------------------------------------------------------------------------
 # GPU: kernel parity vs the original atomic kernels
 # ---------------------------------------------------------------------------------------------------------------
@@ -679,6 +834,146 @@ def test_gpu_real_optimizer_replica_determinism():
     d = res["det"]
     assert d["param_mismatch"] == 0 and d["state_mismatch"] == 0 and d["only_in_one"] == 0 and d["n_params"] > 300, d
     assert D.g13_det_muon_zclip_status()["launches"]["det_launches"] > 0
+
+
+def _graph_subs(opt: Any) -> list[Any]:
+    """Every MuonOptimizer / CautiousAdamW reachable from `opt` (Hybrid trees), discovery order, deduplicated."""
+    muon, common, _fz = _mods()
+    found: list[Any] = []
+    seen: set[int] = set()
+
+    def walk(o: Any, depth: int) -> None:
+        if depth > 8 or id(o) in seen or isinstance(o, (torch.Tensor, str, bytes, int, float, bool, type(None))):
+            return
+        seen.add(id(o))
+        if isinstance(o, (muon.MuonOptimizer, common.CautiousAdamW)):
+            found.append(o)
+            return
+        if isinstance(o, (list, tuple)):
+            for x in o:
+                walk(x, depth + 1)
+        elif isinstance(o, dict):
+            for x in o.values():
+                walk(x, depth + 1)
+        elif hasattr(o, "__dict__") and not isinstance(o, nn.Module):
+            for x in vars(o).values():
+                walk(x, depth + 1)
+
+    walk(opt, 0)
+    return found
+
+
+def _graph_plans(subs: list[Any]) -> list[tuple[str, Any]]:
+    muon, _common, _fz = _mods()
+    out = []
+    for o in subs:
+        if isinstance(o, muon.MuonOptimizer):
+            out += [(f"{type(o).__name__}.plan", pl) for pl in o._group_plans.values()]
+        else:
+            out += [(f"CautiousAdamW.{a}", getattr(o, a)) for a in D._CADAMW_PLAN_ATTRS if getattr(o, a, None) is not None]
+    return out
+
+
+def _plan_graphs(pl: Any) -> list[Any]:
+    gs = [getattr(pl, "cg_graph", None)] + list(getattr(pl, "cg_phase_graphs", None) or ())
+    return [g for g in gs if g is not None]
+
+
+def _uninstall_graph_arm(*, use_cg: bool, dev: Any, pre: int = 6, post: int = 4) -> dict[str, Any]:
+    from gb300_speedup_lab.walnut_h4k4_lab import phase7_128m_online_distill as p7
+    rec: dict[str, Any] = {}
+    D.install_g13_det_muon_zclip()
+    try:
+        with p7.tf32_enabled():
+            stu, opt, zc = _build_real(0, dev)
+            subs = _graph_subs(opt)
+            muon, common, _fz = _mods()
+            assert any(isinstance(o, muon.MuonOptimizer) for o in subs) and any(isinstance(o, common.CautiousAdamW) for o in subs)
+            for o in subs:
+                o.use_cudagraph = bool(use_cg)
+            params = [p for p in stu.parameters() if p.requires_grad]
+            for s in range(pre):
+                _fill_grads(stu, s, dev)
+                zc.clip(params)
+                opt.step()
+            torch.cuda.synchronize()
+            rec["pre_state"] = {k: v.clone() for k, v in collect_state(stu, opt, zc).items()}
+            plans = _graph_plans(subs)
+            old = {id(pl): _plan_graphs(pl) for _n, pl in plans}
+            rec["captured_before"] = sorted(n for n, pl in plans if old[id(pl)])
+            rec["registered"] = all(o in D._OPT_REGISTRY for o in subs)
+            rec["bufs_before"] = len(D._BUFS)
+            det0 = D.g13_det_muon_zclip_status()["launches"]["det_launches"]
+        assert D.uninstall_g13_det_muon_zclip() == 0
+        rec["bufs_after"] = len(D._BUFS)
+        bad = []
+        for n, pl in plans:
+            if _plan_graphs(pl) or getattr(pl, "cg_key", None) is not None or getattr(pl, "cg_capture_count", 0) != 0:
+                bad.append(n)
+            if getattr(pl, "cg_warmup_done", False) or any(getattr(pl, a, None) for a in D._WARM_SET_ATTRS):
+                bad.append(n + ".warm")
+        rec["not_invalidated"] = bad
+        with p7.tf32_enabled():
+            for s in range(pre, pre + post):                       # original kernels: eager warm-up, then recapture
+                _fill_grads(stu, s, dev)
+                zc.clip(params)
+                opt.step()
+            torch.cuda.synchronize()
+            new = {id(pl): _plan_graphs(pl) for _n, pl in plans}
+            rec["recaptured"] = sorted(n for n, pl in plans if new[id(pl)])
+            rec["reused_old_graph"] = sorted(n for n, pl in plans if any(any(g is o for o in old[id(pl)]) for g in new[id(pl)]))
+            rec["det_launches_after_uninstall"] = D.g13_det_muon_zclip_status()["launches"]["det_launches"] - det0
+            rec["post_state"] = {k: v.clone() for k, v in collect_state(stu, opt, zc).items()}
+            rec["post_finite"] = all(bool(torch.isfinite(v).all()) for k, v in rec["post_state"].items()
+                                     if k.startswith("param/") and v.is_floating_point())
+        del stu, opt, zc, subs, plans, old, new, params
+        torch.cuda.empty_cache()
+        return rec
+    finally:
+        while D.g13_det_muon_zclip_status()["refs"]:
+            D.uninstall_g13_det_muon_zclip()
+
+
+def _param_rel_l2(a: dict[str, torch.Tensor], b: dict[str, torch.Tensor]) -> float:
+    keys = sorted(k for k in set(a) & set(b) if k.startswith("param/"))
+    num = sum(float((a[k].double() - b[k].double()).square().sum()) for k in keys)
+    den = sum(float(b[k].double().square().sum()) for k in keys)
+    return math.sqrt(num / max(den, 1e-300))
+
+
+def test_gpu_final_uninstall_invalidates_real_optimizer_graphs():
+    """G17-A1 #3 on the REAL Walnut optimizer (NorMuon mono + phase graphs, C-AdamW `_fast_plan` graph): while G13 is
+    active the graphs capture the deterministic shims + `_BUFS` scratch; the final uninstall drops every one of them
+    (graphs, keys, capture caps, warm-up gates) and only then releases `_BUFS`; the next steps run the restored
+    original kernels eagerly and RECAPTURE fresh graphs (never replay a stale one), 0 shim launches after uninstall.
+    Two graph replicas are bitwise equal before the uninstall (deterministic mode) and close (float-atomic order only)
+    after it; an eager (no-graph) arm is a numerical sanity reference (upstream graph vs eager paths are not bitwise)."""
+    _need_cuda()
+    dev = torch.device("cuda")
+    cg = _uninstall_graph_arm(use_cg=True, dev=dev)
+    cg2 = _uninstall_graph_arm(use_cg=True, dev=dev)
+    eg = _uninstall_graph_arm(use_cg=False, dev=dev)
+    pre = _compare_states(cg["pre_state"], cg2["pre_state"])
+    out = {k: v for k, v in cg.items() if not k.endswith("_state")}
+    out.update({"replica_recaptured": cg2["recaptured"], "eager_captured_before": eg["captured_before"],
+                "pre_uninstall_graph_replicas": pre,
+                "post_uninstall_param_rel_l2_graph_replicas": _param_rel_l2(cg["post_state"], cg2["post_state"]),
+                "pre_uninstall_param_rel_l2_graph_vs_eager": _param_rel_l2(cg["pre_state"], eg["pre_state"]),
+                "post_uninstall_param_rel_l2_graph_vs_eager": _param_rel_l2(cg["post_state"], eg["post_state"])})
+    RESULTS["final_uninstall_graph_invalidation"] = out
+    print("uninstall graphs", json.dumps(out, default=str))
+    names = cg["captured_before"]
+    assert any(n.startswith("NorMuonOptimizer") or n.startswith("MuonOptimizer") for n in names), names
+    assert any(n.startswith("CautiousAdamW") for n in names), names
+    for r in (cg, cg2):
+        assert r["registered"] and r["bufs_before"] > 0 and r["bufs_after"] == 0, out
+        assert r["not_invalidated"] == [], out
+        assert set(r["recaptured"]) >= set(r["captured_before"]) and r["reused_old_graph"] == [], out
+        assert r["det_launches_after_uninstall"] == 0 and r["post_finite"], out
+    assert eg["captured_before"] == [] and eg["post_finite"], eg["captured_before"]
+    assert pre["param_mismatch"] == 0 and pre["state_mismatch"] == 0 and pre["only_in_one"] == 0 and pre["n_params"] > 300, pre
+    assert out["post_uninstall_param_rel_l2_graph_replicas"] < 1e-4, out
+    assert out["pre_uninstall_param_rel_l2_graph_vs_eager"] < 1e-4 and out["post_uninstall_param_rel_l2_graph_vs_eager"] < 1e-4, out
 
 
 def test_gpu_step_overhead():

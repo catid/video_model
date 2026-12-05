@@ -325,14 +325,31 @@ def g16_state() -> dict[str, Any]:
                       for mn, s in _SLOTS.items()}}
 
 
-# Documented scratch fields of upstream plan dataclasses (muon.py line refs in the module docstring). Restored-state
-# fields (`M_flat`, `V_flat`, `M_buf`, `V_buf`, `Scale_flat`, `NormSq_buf`, pointer tables built from params, ...)
-# are deliberately NOT listed.
+# Documented FLOAT scratch fields of upstream plan dataclasses (muon.py line refs in the module docstring).
+# Restored-state fields (`M_flat`, `V_flat`, `M_buf`, `V_buf`, `Scale_flat`, `NormSq_buf`, ...) are NOT listed, and
+# neither is any device POINTER table (`g_ptrs_dev` / `p_ptrs_dev`, G17-A1 fix #1): muon.py refreshes those only when
+# the host-side `cached_g_ptrs` / `cached_p_ptrs` tuple changes (L2628-2634, L3009-3012), so zeroing a table while
+# its cached tuple still matches the live (stable) grad / param storage hands NULL pointers to the next step's kernel.
+# Pointer tables are integers (never NaN) and are fully rewritten on every cache miss, so they are not scratch.
 MUON_SCRATCH_FIELDS: dict[str, tuple[str, ...]] = {
-    "_PaddedSuperBucket": ("U_flat", "V_mean_flat", "A_buf", "B_buf", "g_ptrs_dev"),
+    "_PaddedSuperBucket": ("U_flat", "V_mean_flat", "A_buf", "B_buf"),
     "_CanonicalBucket": ("X0_buf", "X1_buf", "A_buf", "B_buf"),
-    "_OrientationSlice": ("U_buf", "norms_buf", "v_mean_buf", "g_ptrs_dev"),
+    "_OrientationSlice": ("U_buf", "norms_buf", "v_mean_buf"),
 }
+# Device pointer table -> host cache tuple that gates its refresh. If a pointer table is ever cleared, its cache
+# MUST be reset in the same breath (see `_zero_field`), forcing a full refresh on the next step.
+PTR_CACHE_PAIRS: dict[str, str] = {"g_ptrs_dev": "cached_g_ptrs", "p_ptrs_dev": "cached_p_ptrs"}
+
+
+def _zero_field(o: Any, f: str) -> bool:
+    t = getattr(o, f, None)
+    if not (isinstance(t, torch.Tensor) and t.numel()):
+        return False
+    t.zero_()
+    cache = PTR_CACHE_PAIRS.get(f)
+    if cache is not None and hasattr(o, cache):
+        setattr(o, cache, ())                       # never leave a zeroed pointer table behind a matching cache
+    return True
 
 
 def iter_optimizer_nodes(optimizer: Any) -> list[Any]:
@@ -372,10 +389,7 @@ def zero_init_muon_scratch_buffers(optimizer: Any) -> int:
                     objs.extend(getattr(cb, "slices", []) or [])
                 for o in objs:
                     for f in MUON_SCRATCH_FIELDS.get(type(o).__name__, ()):
-                        t = getattr(o, f, None)
-                        if isinstance(t, torch.Tensor) and t.numel():
-                            t.zero_()
-                            n += 1
+                        n += int(_zero_field(o, f))
     try:
         from gb300_speedup_lab.walnut_h4k4_lab import g14_det_ddp_cpp_and_okls_sm103 as g14a
 
@@ -1219,6 +1233,7 @@ __all__ = [
     "DiskBackedEDM2Archive",
     "G16_STATS",
     "MUON_SCRATCH_FIELDS",
+    "PTR_CACHE_PAIRS",
     "BUILDER_SITES",
     "PROXY_MODULES",
     "atomic_torch_save",

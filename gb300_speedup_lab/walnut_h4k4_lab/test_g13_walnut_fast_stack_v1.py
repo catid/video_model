@@ -33,6 +33,7 @@ import gc
 import hashlib
 import json
 import os
+import re
 import socket
 import subprocess
 import sys
@@ -364,6 +365,135 @@ def test_optional_lane_auto_skip_and_strict_raise(fake: Any, monkeypatch: pytest
         fs.apply_walnut_fast_stack_v1(_model(), config=S(["z"]))
 
 
+# -----------------------------------------------------------------------------
+# GMoE router chain (G17-A1 fix #5): never clobber a foreign `_router_logits` layer; deferred G8-B2 fork
+# -----------------------------------------------------------------------------
+
+
+class VideoGroupedMoE(nn.Module):                      # name-matched stand-in for `router_report`
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return x
+
+
+def _router_world(monkeypatch: pytest.MonkeyPatch) -> tuple[Any, Any]:
+    """Fake router features `ra` (bottom, G5-like blind unbind) and `rb` (top), bound as `_router_logits` layers."""
+    mod = types.ModuleType("gb300_speedup_lab.walnut_h4k4_lab._g13_fake_router")
+
+    def ra_router(self: Any, z: Any) -> Any:
+        return ("ra", z)
+
+    def rb_router(self: Any, z: Any) -> Any:
+        return ("rb", self.__dict__["_rb_prev"](z))
+
+    mod.ra_router, mod.rb_router = ra_router, rb_router
+    sys.modules[mod.__name__] = mod
+
+    def mk(name: str, fn: Any, tag: str) -> fs.FeatureSpec:
+        def patch(m: Any, o: Any, c: Any) -> Any:
+            for g in m.modules():
+                if isinstance(g, VideoGroupedMoE):
+                    g.__dict__[tag] = g.__dict__.get("_router_logits")
+                    g._router_logits = types.MethodType(fn, g)
+            return {"ok": name}
+
+        def unpatch(m: Any, r: Any, o: Any) -> Any:                    # blind, like G5's `_unbind`
+            for g in m.modules():
+                if tag in g.__dict__:
+                    prev = g.__dict__.pop(tag)
+                    if prev is None:
+                        g.__dict__.pop("_router_logits", None)
+                    else:
+                        g.__dict__["_router_logits"] = prev
+
+        return fs.FeatureSpec(name, "g9", "model", patch=patch, unpatch=unpatch)
+
+    specs = (mk("ra", ra_router, "_ra_prev"), mk("rb", rb_router, "_rb_prev"))
+    monkeypatch.setattr(fs, "FEATURES", specs)
+    monkeypatch.setattr(fs, "FEATURE_BY_NAME", {x.name: x for x in specs})
+    monkeypatch.setattr(fs, "CANON", tuple(x.name for x in specs))
+    monkeypatch.setattr(fs, "_PROC", {"refs": {}, "installed": [], "reports": {}})
+    monkeypatch.setattr(fs, "_ROUTER_LAYERS", {"ra": ("_g13_fake_router", "ra_router", "_ra_prev"),
+                                               "rb": ("_g13_fake_router", "rb_router", "_rb_prev")})
+    m = nn.Sequential(VideoGroupedMoE(), VideoGroupedMoE())
+    return mod, m
+
+
+def test_router_chain_foreign_layer_is_never_clobbered(monkeypatch: pytest.MonkeyPatch) -> None:
+    mod, m = _router_world(monkeypatch)
+    try:
+        h = fs.apply_walnut_fast_stack_v1(m, config=_Cfg(["ra"]))
+        g = m[0]
+        assert fs.router_unwind_blocked(m, ["ra"]) == []
+        saved = {id(gg): gg.__dict__["_router_logits"] for gg in m}
+
+        def foreign(self: Any, z: Any) -> Any:                         # someone else layers on top of our `ra`
+            return ("foreign", saved[id(self)](z))
+
+        for gg in m:
+            gg._router_logits = types.MethodType(foreign, gg)
+        assert fs.router_unwind_blocked(m, ["ra"]) == ["0", "1"]
+        assert fs.router_foreign_above(m, "ra") == ["0", "1"]
+        h.uninstall()                                                    # must NOT pop the foreign layer
+        assert g._router_logits(1) == ("foreign", ("ra", 1))
+        reg = m.__dict__[fs._REG_KEY]
+        assert "ra" in reg["pending"] and reg["refs"] == {"ra": 1} and reg["installed"] == ["ra"]
+        h2 = fs.apply_walnut_fast_stack_v1(m, config=_Cfg(["rb"]))      # rb lands on top: no unwind needed
+        assert g._router_logits(2) == ("rb", ("foreign", ("ra", 2)))
+        h2.uninstall()                                                   # rb is on top -> unwinds cleanly
+        assert g._router_logits(3) == ("foreign", ("ra", 3))
+        fs.apply_walnut_fast_stack_v1(m, config=_Cfg(["ra"])).uninstall()   # refcount churn on the pending ref
+        assert m.__dict__[fs._REG_KEY]["refs"] == {"ra": 1}
+        assert fs.retry_pending_releases(m) == {"released": [], "still_pending": ["ra"]}
+        for gg in m:                                                     # the foreign party restores its saved ref
+            gg.__dict__["_router_logits"] = saved[id(gg)]
+        assert fs.retry_pending_releases(m) == {"released": ["ra"], "still_pending": []}
+        assert all("_router_logits" not in gg.__dict__ and "_ra_prev" not in gg.__dict__ for gg in m)
+        assert fs._REG_KEY not in m.__dict__                             # zero residue
+    finally:
+        sys.modules.pop(mod.__name__, None)
+
+
+def test_router_chain_acquire_that_must_unwind_a_blocked_layer_raises_cleanly(monkeypatch: pytest.MonkeyPatch) -> None:
+    mod, m = _router_world(monkeypatch)
+    try:
+        h_top = fs.apply_walnut_fast_stack_v1(m, config=_Cfg(["rb"]))
+        saved = {id(gg): gg.__dict__["_router_logits"] for gg in m}
+
+        def foreign(self: Any, z: Any) -> Any:
+            return ("foreign", saved[id(self)](z))
+
+        for gg in m:
+            gg._router_logits = types.MethodType(foreign, gg)
+        before = (dict(m.__dict__[fs._REG_KEY]["refs"]), list(m.__dict__[fs._REG_KEY]["installed"]))
+        with pytest.raises(fs.RouterChainBlocked):                       # ra must go BELOW rb -> would unwind rb
+            fs.apply_walnut_fast_stack_v1(m, config=_Cfg(["ra"]))
+        assert (m.__dict__[fs._REG_KEY]["refs"], m.__dict__[fs._REG_KEY]["installed"]) == before   # all-or-nothing
+        for gg in m:
+            gg.__dict__["_router_logits"] = saved[id(gg)]
+        h_top.uninstall()
+        assert all("_router_logits" not in gg.__dict__ for gg in m) and fs._REG_KEY not in m.__dict__
+    finally:
+        sys.modules.pop(mod.__name__, None)
+
+
+def test_router_chain_managed_layers_unwind_together_and_deferred_top_layer(monkeypatch: pytest.MonkeyPatch) -> None:
+    mod, m = _router_world(monkeypatch)
+    try:
+        h_top = fs.apply_walnut_fast_stack_v1(m, config=_Cfg(["rb"]))  # top layer first (no bottom yet)
+        assert m[0]._router_logits.__func__ is mod.rb_router
+        h_bot = fs.apply_walnut_fast_stack_v1(m, config=_Cfg(["ra"]))  # bottom arrives: canonical re-layer
+        assert m.__dict__[fs._REG_KEY]["installed"] == ["ra", "rb"]
+        assert m[0]._router_logits(5) == ("rb", ("ra", 5))               # deferred top layer now sits on ra
+        assert fs.router_unwind_blocked(m, ["ra", "rb"]) == []           # managed layers unwind together
+        assert fs.router_unwind_blocked(m, ["ra"]) == ["0", "1"]         # but never ra from under rb
+        h_bot.uninstall()                                                # canonical: unwind rb, drop ra, re-add rb
+        assert m[0]._router_logits.__func__ is mod.rb_router and "_ra_prev" not in m[0].__dict__
+        h_top.uninstall()
+        assert all("_router_logits" not in g.__dict__ for g in m) and fs._REG_KEY not in m.__dict__
+    finally:
+        sys.modules.pop(mod.__name__, None)
+
+
 # =============================================================================
 # Production 400M base (Walnut GMoE semantics emulated process-locally, exactly as the audited G9..G12 benches)
 # =============================================================================
@@ -666,6 +796,196 @@ def test_gpu_compiled_fullgraph_ddp_static_graph_train_with_full_stack() -> None
             dist.destroy_process_group()
     print(f"  [g13 compile+ddp] regional fullgraph compile + DDP(static_graph) 3 steps with the full stack: losses "
           f"{[round(x, 4) for x in losses]}, {moved}/{len(p0)} probed params moved")
+
+
+@CUDA
+def test_gpu_router_chain_external_g8_fork_and_foreign_layer_pending() -> None:
+    """G17-A1 fix #5 on the real 400M: (a) Stage-0 G8-B2 applied before any G5 router -> external, its cast fork is
+    unavailable and reported; (b) a G8-B2 applied by someone else ON TOP of the stack's G5 router is never clobbered:
+    the stack's release stays pending, retried after the foreign layer leaves; zero residue at the end."""
+    from gb300_speedup_lab.walnut_h4k4_lab import g8_trunk_bw_fusions as b2
+
+    dev = torch.device("cuda")
+    base = build_prod_base_400m(1, 8, 256, dev, compile_regions=False)
+    model = base["model"]
+    snap = _Snapshot(model)
+
+    def fwd() -> torch.Tensor:
+        snap.restore()
+        with torch.no_grad():
+            out, _ = _fwd_bwd(base, backward=False)
+        torch.cuda.synchronize()
+        return out["mask_logits"].detach().clone()
+
+    ref = fwd()
+    fp0 = fs.patch_surface_fingerprint(model)
+    # (a) Stage-0 order G8-B2 -> stack(G5 ...): fork unavailable, everything still exact
+    b2.patch_walnut_h4k4_g8_trunk_bw(model)
+    h = fs.apply_walnut_fast_stack_v1(model, base["opt"])
+    rr = fs.router_report(model)
+    assert rr["fork"] == 0 and rr["fork_unavailable_external"] == 4, rr
+    assert "g8_trunk_bw" in [r["feature"] for r in h.manifest() if r["external"]]
+    assert torch.isfinite(fwd()).all()
+    h.uninstall()
+    b2.unpatch_walnut_h4k4_g8_trunk_bw(model)
+    assert fs.fingerprint_diff(fp0, fs.patch_surface_fingerprint(model))["changed"] == []
+    # (b) stack owns G5 only; someone else layers G8-B2 (cast fork) on top of the stack's G5 router
+    cfg = fs.WalnutFastStackV1Config.up_to_rung("prod", g5_elem=True)
+    h = fs.apply_walnut_fast_stack_v1(model, config=cfg)
+    b2.patch_walnut_h4k4_g8_trunk_bw(model)
+    assert fs.router_report(model)["fork"] == 4
+    out_on = fwd()
+    h.uninstall()                                                        # must not pop the foreign fork
+    reg = _unwrap_reg(model)
+    assert reg is not None and "g5_elem" in reg["pending"], reg
+    assert fs.router_report(model)["fork"] == 4 and torch.equal(fwd(), out_on)
+    assert fs.retry_pending_releases(model)["still_pending"] == ["g5_elem"]
+    b2.unpatch_walnut_h4k4_g8_trunk_bw(model)                            # foreign party leaves
+    assert fs.retry_pending_releases(model) == {"released": ["g5_elem"], "still_pending": []}
+    assert fs.fingerprint_diff(fp0, fs.patch_surface_fingerprint(model))["changed"] == []
+    assert torch.equal(fwd(), ref)
+    print("  [g17 router chain] external-first G8-B2: fork unavailable (4 reported); foreign G8-B2 over stack G5: "
+          "release pending, retried after it left; zero residue, forward bit-identical")
+
+
+_INFER_FIRST_INNER = r"""
+import re, sys, torch
+from gb300_speedup_lab.walnut_h4k4_lab import test_g13_walnut_fast_stack_v1 as T
+from gb300_speedup_lab.walnut_h4k4_lab import g13_walnut_fast_stack_v1 as fs
+dev = torch.device('cuda')
+base = T.build_prod_base_400m(1, 8, 256, dev, compile_regions=False)
+h = fs.apply_walnut_fast_stack_v1(base['model'], base['opt'], config=fs.WalnutFastStackV1Config.up_to_rung(sys.argv[1]))
+with torch.inference_mode():                      # FIRST touch of every lazily-created buffer happens in here
+    out, _ = T._fwd_bwd(base, backward=False)
+    assert torch.isfinite(out['mask_logits']).all()
+print('UPSTREAM_SANITIZED', T.sanitize_upstream_inference_caches(base))
+for _ in range(2):                                # then grad-mode training must not hit a stack-born inference tensor
+    T._train_step(base)
+torch.cuda.synchronize()
+h.uninstall()
+print('INNER_OK')
+"""
+
+
+def _san_value(x: Any, depth: int = 0) -> tuple[Any, int]:
+    if depth > 6:
+        return x, 0
+    if isinstance(x, torch.Tensor):
+        return (x.clone(), 1) if x.is_inference() else (x, 0)
+    if isinstance(x, dict):
+        n = 0
+        for k in list(x):
+            x[k], c = _san_value(x[k], depth + 1)
+            n += c
+        return x, n
+    if isinstance(x, list):
+        n = 0
+        for i in range(len(x)):
+            x[i], c = _san_value(x[i], depth + 1)
+            n += c
+        return x, n
+    if isinstance(x, tuple):
+        vals = [_san_value(v, depth + 1) for v in x]
+        n = sum(c for _, c in vals)
+        return (tuple(v for v, _ in vals) if n else x), n
+    return x, 0
+
+
+def sanitize_upstream_inference_caches(base: dict[str, Any]) -> list[str]:
+    """Clone inference tensors cached by NON-stack code (upstream `second_opt.*` modules, the prod criterion, and model
+    instance caches whose attribute names are not stack-owned `_g<N>*`). Those upstream leaks (e.g. models.py
+    `_coord_cache` / `_grid_cache` / `_scan_mask_cache`, loss_kernels_q4 `_SCRATCH_CACHE`, nvfp4_qkv `_EMPTY_SENTINELS`,
+    VOSLossQ4Gen20D `_zero_distractor_cache`) break inference-first-then-train with the stack OFF too; they are out of
+    scope here. Stack component modules (`STACK_FILES`) are never sanitized, so a leak born in the stack still fails."""
+    stack = {fs._LAB + f[:-3] for f in STACK_FILES} | {fs.__name__}
+    sites: list[str] = []
+
+    def walk_obj(o: Any, path: str, seen: set[int], depth: int = 0) -> None:
+        if depth > 4 or id(o) in seen:
+            return
+        seen.add(id(o))
+        for sub in (o.modules() if isinstance(o, nn.Module) else [o]):
+            if isinstance(sub, nn.Module):
+                for k in list(sub._buffers):
+                    b = sub._buffers[k]
+                    if isinstance(b, torch.Tensor) and b.is_inference() and not re.match(r"^_g\d", k):
+                        sub._buffers[k] = b.clone()
+                        sites.append(f"{path}:{type(sub).__name__}._buffers.{k}")
+            for k, v in list(getattr(sub, "__dict__", {}).items()):
+                if k in ("_buffers", "_parameters", "_modules") or re.match(r"^_g\d", k):
+                    continue
+                if isinstance(v, (torch.Tensor, dict, list, tuple)):
+                    nv, c = _san_value(v)
+                    if c:
+                        sub.__dict__[k] = nv
+                        sites.append(f"{path}:{type(sub).__name__}.{k}")
+                elif (hasattr(v, "__dict__") and not isinstance(v, (type, nn.Module))
+                      and type(v).__module__.startswith(("second_opt", "gb300_speedup_lab"))
+                      and type(v).__module__ not in stack):
+                    walk_obj(v, f"{path}.{k}", seen, depth + 1)
+
+    walk_obj(base["model"], "model", set())
+    walk_obj(base["crit"], "crit", set())
+    for mname, mod in list(sys.modules.items()):
+        if mod is None or not mname.startswith(("second_opt.", "gb300_speedup_lab.")) or mname in stack \
+                or ".test_" in mname:
+            continue
+        for k, v in list(vars(mod).items()):
+            if k.startswith("__") or not isinstance(v, (torch.Tensor, dict, list, tuple)):
+                continue
+            try:
+                nv, c = _san_value(v)
+            except Exception:  # noqa: BLE001 - exotic containers are left alone
+                continue
+            if c:
+                setattr(mod, k, nv)
+                sites.append(f"{mname}:{k}")
+    return sites
+
+
+@CUDA
+@pytest.mark.parametrize("rung", ["prod", "g14"])
+def test_gpu_inference_mode_first_then_training_fresh_process(rung: str) -> None:
+    """G17-A1 fix #5 (hermetic): in a FRESH process the very first forward runs under `torch.inference_mode()`, so every
+    lazily-created cache is born as an inference tensor; after cloning the UPSTREAM / prod-criterion caches (out of
+    scope, they fail with the stack off too), grad-mode training with the full 18-feature stack must work."""
+    res = subprocess.run([sys.executable, "-c", _INFER_FIRST_INNER, rung], env=dict(os.environ), capture_output=True,
+                         text=True, timeout=2400)
+    assert res.returncode == 0 and "INNER_OK" in res.stdout, (res.stdout[-2000:], res.stderr[-4000:])
+    line = next(x for x in res.stdout.splitlines() if x.startswith("UPSTREAM_SANITIZED"))
+    assert "g13_walnut_fast_stack_v1" not in line
+    print(f"  [g17 inference_mode first/{rung}] fresh process OK; {line[:300]}")
+
+
+def _unwrap_reg(model: nn.Module) -> Any:
+    return fs._unwrap(model).__dict__.get(fs._REG_KEY)
+
+
+@CUDA
+def test_gpu_full_stack_under_inference_mode() -> None:
+    """G17-A1 fix #5: the composed 18-feature stack runs under `torch.inference_mode()` (no `._version` /
+    `increment_version` on inference tensors): forward bit-identical to `no_grad`, GMoE route-bias update OK."""
+    dev = torch.device("cuda")
+    base = build_prod_base_400m(1, 8, 256, dev, compile_regions=False)
+    model = base["model"]
+    snap = _Snapshot(model)
+    h = fs.apply_walnut_fast_stack_v1(model, base["opt"])
+    try:
+        outs = []
+        for ctx in (torch.no_grad, torch.inference_mode):
+            snap.restore()
+            with ctx():
+                out, _ = _fwd_bwd(base, backward=False)
+                outs.append(out["mask_logits"].detach().clone())
+                for gl_ in base["gmoe"]:
+                    gl_.update_route_biases()
+            torch.cuda.synchronize()
+        assert outs[1].is_inference() and torch.isfinite(outs[1]).all()
+        assert torch.equal(outs[0], outs[1].clone())
+    finally:
+        h.uninstall()
+    print("  [g17 inference_mode] 18-feature stack: inference_mode forward == no_grad forward (bitwise), "
+          "route-bias update OK")
 
 
 @CUDA

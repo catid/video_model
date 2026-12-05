@@ -47,9 +47,20 @@ Composition contract:
   - So per-feature toggles (`handle.uninstall_feature(name)`) never clobber a later layer.
 * Model-scoped patchers that were already applied by someone else are detected and treated as external: never
   re-patched, never unpatched by us. This includes the instance methods a `deepcopy` twin inherits.
-  - Caveat: the G12-B router / padK patchers keep ONE process-wide refcount across models. With the stack on two
-    distinct models A and B, uninstalling A's handle leaves A's G12-B instance patches in place, still exact and
-    bit-identical to padK semantics, until B's handle also releases them. The final state is clean.
+  - G12-B router / padK patchers are refcounted PER MODULE (G17-A1 fix #5): releasing model A never touches model B.
+* GMoE `_router_logits` chain (G5 router cast -> G8-B2 cast fork -> G12-B router norm, bottom to top):
+  - Canonical layering applies the G8-B2 `router_cast_fork` only on top of a bound G5 router. When G8-B2 is held
+    before G5 is (another handle / config), the fork is DEFERRED and appears as soon as G5 is acquired: `_reconcile`
+    unwinds G8-B2, installs G5 and re-installs G8-B2 on top.
+  - An EXTERNAL G8-B2 that was applied before any G5 router (e.g. a Stage-0 install order G8-B2 -> G5) has no fork and
+    is never re-patched by us; `router_report()` lists such layers as `fork_unavailable_external`. Install G5 first
+    (or let the stack own G8-B2) to get the fork.
+  - A foreign layer bound ABOVE a stack-owned router layer (G5 / G8-B2 / G12-B installed later by someone else) must
+    never be clobbered: the stack does not unpatch a router layer that is not on top of its module's chain. Such a
+    release stays PENDING (layer kept, still exact) and is retried ONLY by an explicit
+    `retry_pending_releases(model)` call (make it after the foreign layer is gone); acquiring a feature that would
+    have to unwind it raises instead. A pending entry holds strong refs to the (optimizer, cfg) its unpatch needs,
+    so it keeps that optimizer alive until the retry succeeds.
 * Process-scoped patchers are themselves refcounted and buried-safe; our single reference composes with external
   ones.
 * `patch_surface_fingerprint()` captures every module-level attribute / class attribute of `second_opt.*` and
@@ -400,6 +411,97 @@ def _scope_reg(spec: FeatureSpec, model: Any) -> dict[str, Any]:
     return _model_reg(model) if spec.scope == "model" else _PROC
 
 
+# feature -> (module, bound router function, per-module tag holding the previous `_router_logits`)
+_ROUTER_LAYERS: dict[str, tuple[str, str, str]] = {
+    "g5_elem": ("g5_elem_memcpy_fusions", "_g5_router_logits", "_g5_orig_router_logits"),
+    "g8_trunk_bw": ("g8_trunk_bw_fusions", "_g8b2_router_logits", "_g8b2_orig_router_logits"),
+    "g12_router_norm": ("g12_kernel_opt_sm103", "_g12_router_logits", "_g12_orig_router_logits"),
+}
+
+
+class RouterChainBlocked(RuntimeError):
+    """A stack-owned GMoE router layer is not on top of its module's `_router_logits` chain (foreign layer above)."""
+
+
+def _router_fn(name: str) -> Any:
+    modname, fn, _tag = _ROUTER_LAYERS[name]
+    m = sys.modules.get(_LAB + modname)
+    return getattr(m, fn, None) if m is not None else None
+
+
+def router_foreign_above(model: Any, name: str) -> list[str]:
+    """Modules where `name`'s router layer is bound but something else sits above it in `_router_logits`."""
+    if name not in _ROUTER_LAYERS or model is None:
+        return []
+    fn, tag = _router_fn(name), _ROUTER_LAYERS[name][2]
+    if fn is None:
+        return []
+    out = []
+    for mn, mod in _unwrap(model).named_modules():
+        if tag in mod.__dict__:
+            cur = mod.__dict__.get("_router_logits")
+            if not (isinstance(cur, types.MethodType) and cur.__func__ is fn and cur.__self__ is mod):
+                out.append(mn)
+    return out
+
+
+def router_unwind_blocked(model: Any, unwind: Sequence[str]) -> list[str]:
+    """Modules where unwinding the router layers in `unwind` (top-down) would clobber a layer we do not own: walking
+    each GMoE `_router_logits` chain from the top, every layer met before all of `unwind`'s layers are passed must
+    itself be in `unwind` (managed, unwound first). A foreign / external layer above one of ours blocks."""
+    ours = [n for n in unwind if n in _ROUTER_LAYERS]
+    if not ours or model is None:
+        return []
+    fns = {k: _router_fn(k) for k in _ROUTER_LAYERS}
+    tags = {k: v[2] for k, v in _ROUTER_LAYERS.items()}
+    out = []
+    for mn, mod in _unwrap(model).named_modules():
+        remaining = {n for n in ours if tags[n] in mod.__dict__}
+        if not remaining:
+            continue
+        cur = mod.__dict__.get("_router_logits")
+        for _ in range(len(_ROUTER_LAYERS) + 2):
+            if not remaining:
+                break
+            feat = next((k for k, f in fns.items() if f is not None and isinstance(cur, types.MethodType)
+                         and cur.__func__ is f and cur.__self__ is mod), None)
+            if feat is None or feat not in ours:
+                break
+            remaining.discard(feat)
+            cur = mod.__dict__.get(tags[feat])
+        if remaining:
+            out.append(mn)
+    return out
+
+
+def router_report(model: Any) -> dict[str, Any]:
+    """Per-GMoE `_router_logits` chain summary (top -> bottom) + G8-B2 cast-fork status."""
+    names = {k: _router_fn(k) for k in _ROUTER_LAYERS}
+    rep: dict[str, Any] = {"layers": {}, "fork": 0, "fork_deferred_no_g5": 0, "fork_unavailable_external": 0}
+    g8 = sys.modules.get(_LAB + "g8_trunk_bw_fusions")
+    ext_g8 = False
+    reg = _unwrap(model).__dict__.get(_REG_KEY) if model is not None else None
+    if g8 is not None and _unwrap(model).__dict__.get(getattr(g8, "_CFG", "")) is not None:
+        ext_g8 = bool(reg is None or "g8_trunk_bw" in reg.get("external", set()))
+    for mn, mod in _unwrap(model).named_modules():
+        if type(mod).__name__ != "VideoGroupedMoE":
+            continue
+        chain = []
+        for k in ("g12_router_norm", "g8_trunk_bw", "g5_elem"):
+            if _ROUTER_LAYERS[k][2] in mod.__dict__:
+                chain.append(k)
+        rep["layers"][mn] = chain
+        has_g5, has_fork = "g5_elem" in chain, "g8_trunk_bw" in chain
+        rep["fork"] += int(has_fork)
+        if g8 is not None and _unwrap(model).__dict__.get(getattr(g8, "_CFG", "")) is not None and not has_fork:
+            if ext_g8:
+                rep["fork_unavailable_external"] += 1
+            elif not has_g5:
+                rep["fork_deferred_no_g5"] += 1
+    rep["router_fns_loaded"] = sorted(k for k, v in names.items() if v is not None)
+    return rep
+
+
 def _reconcile(reg: dict[str, Any], model: Any, optimizer: Any, cfg: "WalnutFastStackV1Config") -> None:
     """Make `reg["installed"]` == canonical order restricted to held (refs > 0, non-external) features."""
     desired = [n for n in CANON if reg["refs"].get(n, 0) > 0 and n not in reg.get("external", ())
@@ -409,6 +511,12 @@ def _reconcile(reg: dict[str, Any], model: Any, optimizer: Any, cfg: "WalnutFast
     p = 0
     while p < len(inst) and p < len(desired) and inst[p] == desired[p]:
         p += 1
+    if reg is not _PROC:                                         # never clobber a foreign router layer (checked
+        blocked = router_unwind_blocked(model, inst[p:])         # BEFORE any mutation: all-or-nothing)
+        if blocked:
+            raise RouterChainBlocked(f"walnut_fast_stack_v1: cannot unwind {inst[p:]!r}: a foreign `_router_logits` "
+                                     f"layer sits above a stack-owned one on {len(blocked)} module(s) "
+                                     f"(e.g. {blocked[0]!r})")
     for n in reversed(inst[p:]):                                 # unwind everything above the divergence point
         spec = FEATURE_BY_NAME[n]
         spec.unpatch(model, reg["reports"].get(n), optimizer)
@@ -471,6 +579,7 @@ def _release(model: Any, name: str, optimizer: Any, cfg: "WalnutFastStackV1Confi
         return
     reg["refs"][name] -= 1
     if reg["refs"][name] == 0:
+        opts = reg.setdefault("opts", {}).get(name, {})
         del reg["refs"][name]
         reg.setdefault("opts", {}).pop(name, None)
         if name in reg.get("external", ()):
@@ -478,9 +587,30 @@ def _release(model: Any, name: str, optimizer: Any, cfg: "WalnutFastStackV1Confi
         elif name in reg.get("failed", ()):
             reg["failed"].discard(name)
         else:
-            _reconcile(reg, model, optimizer, cfg)
+            try:
+                _reconcile(reg, model, optimizer, cfg)
+            except RouterChainBlocked:
+                # keep the layer (still exact) owned by a PENDING reference; retried later (see module docstring)
+                reg["refs"][name] = 1
+                reg["opts"][name] = opts
+                reg.setdefault("pending", {})[name] = (optimizer, cfg)
     if spec.scope == "model" and not reg["refs"] and not reg["installed"]:
         _unwrap(model).__dict__.pop(_REG_KEY, None)              # zero residue on the model
+
+
+def retry_pending_releases(model: Any) -> dict[str, Any]:
+    """Retry releases that were kept PENDING because a foreign router layer sat above a stack-owned one."""
+    reg = _unwrap(model).__dict__.get(_REG_KEY)
+    if reg is None or not reg.get("pending"):
+        return {"released": [], "still_pending": []}
+    done, left = [], []
+    for name in list(reg["pending"]):
+        optimizer, cfg = reg["pending"].pop(name)
+        with _LOCK:
+            _release(model, name, optimizer, cfg)
+        r2 = _unwrap(model).__dict__.get(_REG_KEY)
+        (left if (r2 is not None and name in r2.get("pending", {})) else done).append(name)
+    return {"released": done, "still_pending": left}
 
 
 # =============================================================================
@@ -723,6 +853,11 @@ def stack_state() -> dict[str, Any]:
 
 
 __all__ = [
+    "RouterChainBlocked",
+    "retry_pending_releases",
+    "router_foreign_above",
+    "router_unwind_blocked",
+    "router_report",
     "CANON",
     "FEATURES",
     "FeatureSpec",

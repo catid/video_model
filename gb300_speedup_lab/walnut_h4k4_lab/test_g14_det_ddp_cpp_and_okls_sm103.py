@@ -233,6 +233,92 @@ def test_cpu_registrar_buried_reinstall_no_cycle():
         D._BURIED_KEYS.discard(D._REG_KEY)
 
 
+def _fake_okls_with_buckets(dbs: list[Any]) -> Any:
+    """A bare `OKLSOptimizer` instance (no __init__) whose single plan owns `dbs` (iter_okls_* only walk plans)."""
+    import types
+    from second_opt.optimizers import okls
+    o = okls.OKLSOptimizer.__new__(okls.OKLSOptimizer)
+    o._group_plans = {0: types.SimpleNamespace(dim_buckets=list(dbs), matrix_buckets=[])}
+    return o
+
+
+def _fake_db(seed: int, pending: Any) -> Any:
+    import types
+    g = torch.Generator().manual_seed(seed)
+    db = types.SimpleNamespace(stag_bg_pending=pending)
+    for n in D.STAG_BG_NAMES + D.STAG_CG_NAMES:
+        setattr(db, n, torch.randn(3, 4, 4, generator=g) + 5.0)          # never zero anywhere
+    db.stag_bg_P_bf16_buf = db.stag_bg_P_bf16_buf.to(torch.bfloat16)
+    return db
+
+
+def test_cpu_zero_init_skips_pending_unlaunched_and_launched():
+    """G17-A1 #2: `zero_init_okls_staging_buffers` must NEVER erase queued / in-flight background-refresh state:
+    launched (bg stream may still write) and launched+discard (`wait_bg_refresh` keeps the pending object) buckets are
+    untouched; a queued-but-unlaunched bucket keeps `stag_bg_S_buf` (the queued covariance snapshot
+    `launch_pending_bg_refresh` will read) bit-identical while its never-read-before-written bg outputs and `stag_cg_*`
+    are zeroed; buckets with no pending refresh are fully zeroed. The return value counts exactly the zeroed buffers."""
+    from second_opt.optimizers import okls
+    P = okls._PendingBgRefresh
+    cases = {
+        "none": None,
+        "queued_unlaunched": P(sl=slice(0, 3), eps=1e-6, target_step=5, materialize_q=True, launched=False, discard=False),
+        "launched": P(sl=slice(0, 3), eps=1e-6, target_step=5, materialize_q=True, launched=True, discard=False),
+        "launched_discard": P(sl=slice(0, 3), eps=1e-6, target_step=5, materialize_q=True, launched=True, discard=True),
+        "unlaunched_discard": P(sl=slice(0, 3), eps=1e-6, target_step=5, materialize_q=True, launched=False, discard=True),
+    }
+    dbs = {k: _fake_db(i, pend) for i, (k, pend) in enumerate(cases.items())}
+    names = D.STAG_BG_NAMES + D.STAG_CG_NAMES
+    snap = {k: {n: getattr(db, n).clone() for n in names} for k, db in dbs.items()}
+    opt = _fake_okls_with_buckets(list(dbs.values()))
+    # reachable through a Hybrid-like wrapper too (dedup: the same OKLS twice)
+    import types
+    wrapper = types.SimpleNamespace(subs=[opt, {"again": opt}])
+    n = D.zero_init_okls_staging_buffers(wrapper)
+    assert n == len(names) + 2 * (len(names) - 1), n             # none: all; 2 queued buckets: all but S_buf
+    for k in cases:
+        for nm in names:
+            t, z = getattr(dbs[k], nm), float(getattr(dbs[k], nm).float().abs().sum()) == 0.0
+            if k == "none" or (k in ("queued_unlaunched", "unlaunched_discard") and nm != "stag_bg_S_buf"):
+                assert z, (k, nm, "free / never-read-before-written staging must be zeroed")
+            else:
+                assert bitwise_equal(t, snap[k][nm]), (k, nm, "queued covariance / in-flight staging was modified")
+        assert dbs[k].stag_bg_pending is cases[k]                 # ownership untouched
+    # the pending slot clears (consumed / dropped) -> the buffers are free scratch -> now fully zeroed
+    dbs["queued_unlaunched"].stag_bg_pending = None
+    assert D.zero_init_okls_staging_buffers(opt) == 2 * len(names) + (len(names) - 1)
+    assert float(dbs["queued_unlaunched"].stag_bg_S_buf.abs().sum()) == 0.0
+    assert float(dbs["launched"].stag_bg_S_buf.abs().sum()) > 0.0 and float(dbs["unlaunched_discard"].stag_bg_S_buf.abs().sum()) > 0.0
+    # None tensors / empty tensors are tolerated and not counted
+    db_e = _fake_db(99, None)
+    db_e.stag_cg_Q_bf16_buf = None
+    db_e.stag_bg_Q_bf16_buf = torch.empty(0)
+    assert D.zero_init_okls_staging_buffers(_fake_okls_with_buckets([db_e])) == len(names) - 2
+    RESULTS["cpu_zero_init_pending"] = {"ok": True}
+
+
+def test_cpu_host_src_module_local_and_reset_step_unconditional():
+    """Static guards on the C++ host source (the GPU tests exercise them for real): `G14State` is registered
+    `py::module_local()`, and `reset_step` clears `bsq` OUTSIDE the `dirty_gpu_accum` branch and resets
+    `max_bucket_idx` to -1 unconditionally. The CUDA kernel source is unchanged by G17-A1 (byte-identical)."""
+    src = D.HOST_SRC
+    assert re.search(r'py::class_<G14State,\s*std::shared_ptr<G14State>>\(m,\s*"G14State",\s*py::module_local\(\)\)', src), \
+        "G14State must be py::module_local()"
+    body = src[src.index("void reset_step() {"):src.index("// Consumption-time fold")]
+    dirty_blk = body[body.index("if (dirty_gpu_accum.exchange"):]
+    dirty_blk = dirty_blk[:dirty_blk.index("}") + 1]
+    assert "bsq" not in dirty_blk, dirty_blk
+    rest = body.replace(dirty_blk, "")
+    assert re.search(r"\n\s*if \(bsq\.defined\(\)\) bsq\.zero_\(\);", rest), rest
+    assert re.search(r"\n\s*max_bucket_idx\.store\(-1,", rest), rest
+    assert hashlib.sha256(D.KERNELS_SRC.encode()).hexdigest() == G17A1_KERNELS_SRC_SHA256, "kernel source changed"
+    RESULTS["cpu_host_src_guards"] = {"ok": True, "kernels_src_sha256": G17A1_KERNELS_SRC_SHA256}
+
+
+# sha256 of `KERNELS_SRC` before AND after G17-A1 (host-only change: the audited kernels are byte-identical)
+G17A1_KERNELS_SRC_SHA256 = "24c7fa44b8f47fab51dd14530206edd521274b05afb5f11cb7640635fcf1f4fc"
+
+
 # ---------------------------------------------------------------------------------------------------------------
 # GPU: kernel parity vs A5-cpp
 # ---------------------------------------------------------------------------------------------------------------
@@ -564,6 +650,175 @@ def test_gpu_okls_staging_nan_fix():
     RESULTS["okls_staging"] = out
     print("okls", json.dumps({k: {kk: vv for kk, vv in v.items() if kk != "parity_excl_staging"} if isinstance(v, dict) else v
                               for k, v in out.items()}, default=str))
+
+
+@torch.no_grad()
+def _legacy_zero_init(optimizer: Any) -> int:
+    """Pre-G17-A1 `zero_init_okls_staging_buffers` (skipped LAUNCHED pendings only): negative control."""
+    n = 0
+    for db in D.iter_okls_dim_buckets(optimizer):
+        pend = getattr(db, "stag_bg_pending", None)
+        if pend is not None and getattr(pend, "launched", False):
+            continue
+        for name in D.STAG_BG_NAMES + D.STAG_CG_NAMES:
+            t = getattr(db, name, None)
+            if isinstance(t, torch.Tensor) and t.numel():
+                t.zero_()
+                n += 1
+    return n
+
+
+def _okls_queued_arm(*, zero_fn: Any, steps: int, dev: Any) -> dict:
+    """train_vos production bg mode: step -> [zero_fn while the next slice is QUEUED, not yet launched] -> launch."""
+    from gb300_speedup_lab.walnut_h4k4_lab import phase7_128m_online_distill as p7
+    G13.install_g13_det_muon_zclip()
+    try:
+        with p7.tf32_enabled():
+            stu, opt, zc = T13._build_real(0, dev)
+            leaves = D.iter_okls_optimizers(opt)
+            assert leaves, "walnut optimizer must contain OKLS"
+            params = [p for p in stu.parameters() if p.requires_grad]
+            queued = erased = preserved = outputs_zeroed = 0
+            for s in range(steps):
+                T13._fill_grads(stu, s, dev)
+                zc.clip(params)
+                opt.step()
+                if zero_fn is not None:
+                    torch.cuda.synchronize()
+                    pend = [db for db in D.iter_okls_dim_buckets(opt) if db.stag_bg_pending is not None
+                            and not db.stag_bg_pending.launched and isinstance(db.stag_bg_S_buf, torch.Tensor)]
+                    snap = [(db, db.stag_bg_S_buf.clone()) for db in pend]
+                    assert all(float(sv.abs().sum()) > 0.0 for _db, sv in snap), "queued covariance snapshot is empty"
+                    zero_fn(opt)
+                    torch.cuda.synchronize()
+                    queued += len(pend)
+                    for db, sv in snap:
+                        assert db.stag_bg_pending is not None and not db.stag_bg_pending.launched
+                        if bitwise_equal(db.stag_bg_S_buf, sv):
+                            preserved += 1
+                        else:
+                            erased += 1
+                        outs = [getattr(db, nm) for nm in D.STAG_BG_NAMES[1:] if isinstance(getattr(db, nm, None), torch.Tensor)]
+                        outputs_zeroed += int(bool(outs) and all(float(t.float().abs().sum()) == 0.0 for t in outs))
+                for o in leaves:
+                    o.launch_pending_bg_refresh()
+            torch.cuda.synchronize()
+            state = {k: v.clone() for k, v in T13.collect_state(stu, opt, zc).items()}
+            del stu, opt, zc, leaves, params
+            torch.cuda.empty_cache()
+        return {"state": state, "queued": queued, "erased": erased, "preserved": preserved, "outputs_zeroed": outputs_zeroed}
+    finally:
+        G13.uninstall_g13_det_muon_zclip()
+
+
+def test_gpu_okls_zero_init_preserves_queued_bg_refresh():
+    """G17-A1 #2 regression (real Walnut OKLS, launched-bg production mode): calling `zero_init_okls_staging_buffers`
+    between `opt.step()` (which QUEUES the next background slice: `stag_bg_S_buf = S[sl]`, launched=False) and
+    `launch_pending_bg_refresh()` must leave every queued covariance snapshot bit-identical (its never-read-before-
+    written bg outputs are zeroed, ordered via `s_ready_ev` before the launch), and the whole run
+    (params + every non-staging optimizer tensor) bitwise identical to a run that never calls it. Negative control:
+    the pre-fix helper erases the queued snapshots and the committed preconditioners diverge."""
+    _need_cuda()
+    dev = torch.device("cuda", torch.cuda.current_device())
+    steps = 12
+    ref = _okls_queued_arm(zero_fn=None, steps=steps, dev=dev)
+    fix = _okls_queued_arm(zero_fn=D.zero_init_okls_staging_buffers, steps=steps, dev=dev)
+    leg = _okls_queued_arm(zero_fn=_legacy_zero_init, steps=steps, dev=dev)
+    c_fix = _cmp_excl_staging(ref["state"], fix["state"])
+    c_leg = _cmp_excl_staging(ref["state"], leg["state"])
+    out = {"fixed": {k: fix[k] for k in ("queued", "erased", "preserved", "outputs_zeroed")}, "fixed_parity_excl_staging": c_fix,
+           "legacy": {k: leg[k] for k in ("queued", "erased", "preserved", "outputs_zeroed")},
+           "legacy_parity_excl_staging": {k: c_leg[k] for k in ("compared", "params", "mismatch", "examples")}}
+    RESULTS["okls_zero_init_queued_bg"] = out
+    print("okls queued bg", json.dumps(out, default=str))
+    assert fix["queued"] > 0, ("no queued-but-unlaunched bg slice was exercised", out)
+    assert fix["erased"] == 0 and fix["preserved"] == fix["queued"] and fix["outputs_zeroed"] == fix["queued"], out
+    assert c_fix["mismatch"] == 0 and c_fix["only_in_one"] == 0 and c_fix["params"] > 300, c_fix
+    assert leg["queued"] == fix["queued"] and leg["erased"] == leg["queued"], ("negative control did not erase", out)
+    assert c_leg["mismatch"] > 0, ("negative control: erasing the queued covariance must change the run", out)
+
+
+def test_gpu_reset_step_clears_bsq_after_successful_step():
+    """G17-A1 #2: `G14State::reset_step` clears the private per-bucket sums `bsq` and resets `max_bucket_idx = -1`
+    UNCONDITIONALLY -- in particular after a successful ZClip finalize (which already cleared `_dirty_gpu_accum`).
+    96 buckets (> 63: overflow fold) on 1-rank NCCL DDP; a stale planted entry beyond the live range is cleared too;
+    the next step stays bitwise equal to a lock-step replica."""
+    _need_cuda()
+    dev = torch.device("cuda", torch.cuda.current_device())
+    torch.backends.cuda.matmul.allow_tf32 = True
+    with _PG():
+        arms = {k: _ddp_arm(k, 96, 512, 1, dev) for k in ("g14", "g14r")}
+        g = torch.Generator(device=dev).manual_seed(11)
+        xs = [torch.randn(256, 512, device=dev, generator=g) for _ in range(4)]
+        rows = []
+        for step, x in enumerate(xs):
+            norms = {}
+            for k, (ddp, zc, st, params) in arms.items():
+                st.reset_step()
+                torch.cuda.synchronize()
+                assert float(st._cpp_state.bsq.abs().sum()) == 0.0, (k, step, "bsq not cleared by reset_step")
+                assert st.max_bucket_idx == -1 and st.buckets_accumulated == 0 and st.accum_numel == 0, (k, step)
+                ddp(x).float().square().mean().backward()
+                norms[k] = zc.clip(params, hook_state=st).clone()            # successful hook finalize
+                torch.cuda.synchronize()
+                assert not st._dirty_gpu_accum and not st.fallback_required and st.buckets_accumulated > 0, (k, step)
+                mx = st.max_bucket_idx
+                bsq = st._cpp_state.bsq
+                live = float(bsq[: mx + 1].abs().sum())
+                assert live > 0.0 and (step == 0 or mx >= 63), (k, step, mx, live)   # >= 63 after DDP's bucket rebuild
+                if k == "g14":                                             # adversarial stale entry past the live range
+                    bsq[mx + 7] = 12345.0
+                for p in params:
+                    p.grad = None
+                rows.append({"arm": k, "step": step, "max_bucket_idx": mx, "bsq_live_sum": live})
+            assert bitwise_equal(norms["g14"], norms["g14r"]), (step, "replica norms must be bitwise equal")
+        for k, (_ddp, _zc, st, _params) in arms.items():                    # final reset after a successful step
+            st.reset_step()
+            torch.cuda.synchronize()
+            assert float(st._cpp_state.bsq.abs().sum()) == 0.0 and st.max_bucket_idx == -1, k
+            assert st.uses_bucket_sq_buf                                     # fold with max_bucket_idx = -1: no-op
+            torch.cuda.synchronize()
+            assert float(arms[k][1]._bucket_sq_buf.abs().sum()) == 0.0, k
+        del arms
+        torch.cuda.empty_cache()
+    RESULTS["reset_step_bsq"] = {"steps": len(xs), "rows": rows}
+    print("reset_step bsq", rows[-2:])
+
+
+def test_gpu_module_local_two_builds_coexist():
+    """G17-A1 #2: `G14State` is `py::module_local()`, so a second build of the extension (different src hash / arch,
+    e.g. a stale multi-arch `.so` in the same process) imports next to the live one instead of failing with pybind11's
+    'generic_type: type "G14State" is already registered!'; each module keeps its own distinct type."""
+    _need_cuda()
+    import fcntl
+
+    from torch.utils.cpp_extension import load_inline
+    ext = D.load_g14_ext()
+    src = D.KERNELS_SRC + D.HOST_SRC + "\n// g17a1 module_local coexistence probe\n"
+    h = hashlib.sha256(src.encode()).hexdigest()[:16]
+    bdir = D.G14_EXT_DIR / f"g14_det_ddp_probe_{h}"
+    bdir.mkdir(parents=True, exist_ok=True)
+    prev = os.environ.get("TORCH_CUDA_ARCH_LIST")
+    os.environ["TORCH_CUDA_ARCH_LIST"] = "10.3a"
+    try:
+        with open(bdir / ".build.lock", "w") as lf:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+            try:
+                probe = load_inline(name=f"g14_det_ddp_probe_{h}", cpp_sources=[""], cuda_sources=[src],
+                                    build_directory=str(bdir), extra_cflags=["-O3", "-std=c++20"],
+                                    extra_cuda_cflags=["-O3", "-std=c++20"], with_cuda=True, verbose=False)
+            finally:
+                fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+    finally:
+        if prev is None:
+            os.environ.pop("TORCH_CUDA_ARCH_LIST", None)
+        else:
+            os.environ["TORCH_CUDA_ARCH_LIST"] = prev
+    assert probe is not ext and probe.G14State is not ext.G14State
+    assert probe.G14State.__name__ == ext.G14State.__name__ == "G14State"
+    assert callable(probe.G14State.reset_step) and callable(ext.G14State.reset_step)
+    assert int(probe.MAX_BUCKETS) == int(ext.MAX_BUCKETS) == 4096
+    RESULTS["module_local"] = {"ok": True, "probe": probe.__name__, "live": ext.__name__}
 
 
 # ---------------------------------------------------------------------------------------------------------------

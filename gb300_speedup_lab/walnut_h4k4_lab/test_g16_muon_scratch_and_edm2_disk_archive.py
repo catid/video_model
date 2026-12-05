@@ -286,6 +286,84 @@ def test_dislodged_by_pristine_restore_rewraps_on_next_install() -> None:
         sys.modules.pop("_g16_t_dis", None)
 
 
+def test_helper_never_zeroes_pointer_tables_and_pairs_caches() -> None:
+    """G17-A1 fix #1: pointer tables are not scratch; if one is ever cleared, its host cache tuple is reset too."""
+    assert not any("ptr" in f for fs_ in g16.MUON_SCRATCH_FIELDS.values() for f in fs_)
+    o = types.SimpleNamespace(g_ptrs_dev=torch.arange(1, 5), cached_g_ptrs=(1, 2, 3, 4),
+                              p_ptrs_dev=torch.arange(1, 5), cached_p_ptrs=(9,), U_buf=torch.ones(3))
+    assert g16._zero_field(o, "g_ptrs_dev") and o.cached_g_ptrs == () and int(o.g_ptrs_dev.abs().sum()) == 0
+    assert g16._zero_field(o, "p_ptrs_dev") and o.cached_p_ptrs == ()
+    assert g16._zero_field(o, "U_buf") and not g16._zero_field(o, "missing")
+
+
+CUDA = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+
+
+@CUDA
+@pytest.mark.parametrize("padded", [0, 4])
+def test_gpu_helper_after_cached_ptrs_on_stable_grad_storage_bit_exact(padded: int) -> None:
+    """Live GPU regression (G17-A1 fix #1): step 1 caches `cached_g_ptrs` / `cached_p_ptrs` on STABLE grad storage,
+    `zero_init_muon_scratch_buffers(opt)` runs, step 2 on the exact same storage must not crash and must be
+    bit-identical to a twin optimizer that never ran the helper."""
+    from second_opt.optimizers.muon import NorMuonOptimizer
+
+    from gb300_speedup_lab.walnut_h4k4_lab import g13_det_muon_zclip_sm103 as g13a
+
+    dev = torch.device("cuda")
+    # production config: G13-A deterministic norm reductions (the padded super-bucket path's upstream norms are
+    # otherwise run-to-run nondeterministic, even for two twin optimizers with no helper involved)
+    g13a.install_g13_det_muon_zclip()
+
+    def make() -> tuple[nn.Module, Any]:
+        torch.manual_seed(0)
+        m = nn.Sequential(nn.Linear(256, 512, bias=False), nn.Linear(512, 256, bias=False),
+                          nn.Linear(256, 256, bias=False)).to(dev)
+        o = NorMuonOptimizer(list(m.parameters()), lr=0.02, weight_decay=0.01, max_padded_buckets=padded)
+        for p in m.parameters():
+            p.grad = torch.zeros_like(p)                               # stable grad storage for every step
+        return m, o
+
+    def fill(m: nn.Module, s: int) -> None:
+        for i, p in enumerate(m.parameters()):
+            g = torch.Generator(device=dev).manual_seed(97 * s + i)
+            p.grad.copy_(torch.randn(p.shape, device=dev, generator=g) * 1e-2)
+
+    (m1, o1), (m2, o2) = make(), make()
+    for m, o in ((m1, o1), (m2, o2)):
+        fill(m, 1)
+        o.step()
+    torch.cuda.synchronize()
+
+    def ptr_objs(o: Any) -> list[Any]:
+        out = []
+        for plan in o._group_plans.values():
+            out += list(getattr(plan, "super_buckets", []) or [])
+            for cb in getattr(plan, "canonical_buckets", []) or []:
+                out += list(cb.slices)
+        return [x for x in out if getattr(x, "g_ptrs_dev", None) is not None]
+
+    objs = ptr_objs(o1)
+    assert objs and all(len(x.cached_g_ptrs) > 0 for x in objs)        # step 1 cached the stable grad pointers
+    tables = [x.g_ptrs_dev.clone() for x in objs]
+    caches = [x.cached_g_ptrs for x in objs]
+    assert g16.zero_init_muon_scratch_buffers(o1) > 0
+    assert all(torch.equal(a, x.g_ptrs_dev) for a, x in zip(tables, objs))       # pointer tables untouched
+    assert [x.cached_g_ptrs for x in objs] == caches
+    # the latent bug, shown at the data level (no kernel launch): zeroing the table alone leaves a matching cache
+    assert all(x.cached_g_ptrs == tuple(p.grad.data_ptr() for p in x.params) for x in objs)
+    for m, o in ((m1, o1), (m2, o2)):
+        fill(m, 2)
+        o.step()
+    torch.cuda.synchronize()                                           # no illegal-address crash
+    try:
+        assert all(torch.equal(a.view(torch.int32), b.view(torch.int32))
+                   for a, b in zip(m1.parameters(), m2.parameters()))
+        s1, s2 = o1.state_dict()["state"], o2.state_dict()["state"]
+        assert all(torch.equal(s1[k][kk], s2[k][kk]) for k in s1 for kk in s1[k] if isinstance(s1[k][kk], torch.Tensor))
+    finally:
+        g13a.uninstall_g13_det_muon_zclip()
+
+
 def test_install_refcount_zero_residue_and_restore() -> None:
     import gb300_speedup_lab.opt_ema.opt_wave2 as w2
     from second_opt.optimizers import muon, okls

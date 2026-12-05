@@ -20,6 +20,15 @@ CUDA = torch.cuda.is_available()
 CACHE_TMP = Path(os.environ.get("TMPDIR", "/home/catid/gb300_runs/alf_128m/cache/tmp_fp8k"))
 
 
+def _drain_g12() -> None:
+    """Test cleanup: drop every outstanding acquisition through the legacy process-wide path."""
+    for kind, un in (("router", g12.unpatch_walnut_h4k4_g12_router_norm),
+                     ("padk", g12.unpatch_walnut_h4k4_g12_padk_linear)):
+        while g12._STATE[kind]["refs"] > 0:
+            un(None)
+        assert g12._STATE[kind]["acq"] == [] and g12._STATE[kind]["anon"] == 0
+
+
 def _rel(a: torch.Tensor, b: torch.Tensor) -> float:
     a, b = a.detach(), b.detach()
     return float((a.double() - b.double()).norm() / b.double().norm().clamp_min(1e-300))
@@ -201,8 +210,7 @@ def test_router_dropin_matches_installed_router(stack) -> None:
                 b = prev(z32)
             assert torch.equal(a[0], b[0]) and torch.equal(a[1], b[1])
         finally:
-            while g12._STATE["router"]["refs"] > 0:
-                g12.unpatch_walnut_h4k4_g12_router_norm(model)
+            _drain_g12()
         assert "_router_logits" not in moe.__dict__ or not (
             isinstance(moe.__dict__["_router_logits"], types.MethodType)
             and moe.__dict__["_router_logits"].__func__ is g12._g12_router_logits)
@@ -244,7 +252,8 @@ def test_router_patcher_refcount_and_buried() -> None:
         assert g12.patch_walnut_h4k4_g12_router_norm(model)["refs"] == 2
         assert moe.__dict__["_router_logits"].__func__ is g12._g12_router_logits
         assert g12.unpatch_walnut_h4k4_g12_router_norm(model)["refs"] == 1
-        assert g12.unpatch_walnut_h4k4_g12_router_norm(model) == {"refs": 0, "restored": 1, "buried": 0}
+        assert g12.unpatch_walnut_h4k4_g12_router_norm(model) == {"refs": 0, "restored": 1, "buried": 0,
+                                                                  "model_refs": 0}
         assert moe.__dict__["_router_logits"] == before
         # buried: a later wrapper on top of ours at unpatch time -> ours stays in its chain as a pass-through
         g12.patch_walnut_h4k4_g12_router_norm(model)
@@ -267,8 +276,7 @@ def test_router_patcher_refcount_and_buried() -> None:
         g12.unpatch_walnut_h4k4_g12_router_norm(model)
         assert moe.__dict__["_router_logits"] == before
     finally:
-        while g12._STATE["router"]["refs"] > 0:
-            g12.unpatch_walnut_h4k4_g12_router_norm(model)
+        _drain_g12()
         g5.unpatch_walnut_h4k4_g5_elem_fusions(model)
 
 
@@ -348,8 +356,7 @@ def test_padk_linear_compile_guards_stay_bounded() -> None:
             assert _rel(f(x), ref) < 1e-6
         assert cnt["n"] == 2, cnt
     finally:
-        while g12._STATE["padk"]["refs"] > 0:
-            g12.unpatch_walnut_h4k4_g12_padk_linear(model)
+        _drain_g12()
         torch._dynamo.reset()
 
 
@@ -448,3 +455,417 @@ def test_ptxas_sm103a_zero_spills_and_no_divergent_barriers() -> None:
         assert "atom." not in ptx, key
         assert scan(ptx) == [], (key, "divergent barrier")
         assert tuple(ptxas_stats(ptx, tmp_dir=str(out_dir))[1:]) == (0, 0, 0), key
+
+
+# -------------------------------------------------------------------------------------------------------------------
+# G17-A1 Fix #5: per-module refcounting (CPU-runnable state machine, GPU bit-identity) + torch.inference_mode()
+# -------------------------------------------------------------------------------------------------------------------
+
+DEVS = ["cpu"] + (["cuda"] if CUDA else [])
+_UN_R = g12.unpatch_walnut_h4k4_g12_router_norm
+_P_R = g12.patch_walnut_h4k4_g12_router_norm
+_UN_K = g12.unpatch_walnut_h4k4_g12_padk_linear
+_P_K = g12.patch_walnut_h4k4_g12_padk_linear
+
+
+def _mk(dev):
+    """Model with one GMoE router (`m[1]`) and one padK-eligible Linear (`m[0]`, 441 -> 256)."""
+    torch.manual_seed(0)
+    return _Wrap(nn.Sequential(nn.Linear(441, 256), _moe(dev)).to(dev))
+
+
+def _snap(model) -> tuple:
+    """Exact instance surface of the two patch targets: the router module's `__dict__` keys + router object, and the
+    Linear's class + `__dict__` keys."""
+    moe, lin = model.m[1], model.m[0]
+    return (frozenset(moe.__dict__), moe.__dict__.get("_router_logits"), type(lin), frozenset(lin.__dict__))
+
+
+def _router_active(moe) -> bool:
+    return g12._ROUTER_TAG in moe.__dict__ and "_g12_router_off" not in moe.__dict__
+
+
+def _padk_on(lin) -> bool:
+    return type(lin) is g12._G12PadKLinear
+
+
+def _assert_state(models: dict, counts: dict, clean: dict) -> None:
+    for k, m in models.items():
+        on = counts[k] > 0
+        assert _router_active(m.m[1]) == on and _padk_on(m.m[0]) == on, (k, counts)
+        if not on:
+            assert _snap(m) == clean[k], k  # exact original restored: zero residue on the instance
+
+
+@pytest.mark.parametrize("dev", DEVS)
+def test_per_model_refcount_unpatch_a_never_touches_b(dev) -> None:
+    _drain_g12()
+    A, B = _mk(dev), _mk(dev)
+    ca, cb = _snap(A), _snap(B)
+    try:
+        assert _P_R(A) == {"router_modules": 1, "refs": 1, "model_refs": 1}
+        assert _P_K(A)["padk_linears"] == ["m.0(441->256)"]
+        assert _P_R(B) == {"router_modules": 1, "refs": 2, "model_refs": 1}
+        _P_K(B)
+        sb = _snap(B)
+        assert _UN_R(A) == {"restored": 1, "buried": 0, "refs": 1, "model_refs": 0}
+        assert _UN_K(A) == {"restored": 1, "refs": 1, "model_refs": 0}
+        assert _snap(A) == ca and "_router_logits" not in A.m[1].__dict__, "A fully restored"
+        assert _snap(B) == sb and _router_active(B.m[1]) and _padk_on(B.m[0]), "B untouched"
+        # releasing A again is a no-op (A holds nothing): never steals B's reference
+        assert _UN_R(A) == {"restored": 0, "buried": 0, "refs": 1, "model_refs": 0}
+        assert _UN_K(A) == {"restored": 0, "refs": 1, "model_refs": 0}
+        assert _snap(B) == sb
+        assert _UN_R(B)["restored"] == 1 and _UN_K(B)["restored"] == 1
+        assert _snap(B) == cb
+        for kind in ("router", "padk"):
+            st = g12._STATE[kind]
+            assert st["refs"] == 0 and st["acq"] == [] and st["anon"] == 0 and st["mods"] == {}
+    finally:
+        _drain_g12()
+
+
+@pytest.mark.parametrize("dev", DEVS)
+def test_per_model_refcount_interleaved_orders(dev) -> None:
+    import itertools
+
+    _drain_g12()
+    models = {"A": _mk(dev), "B": _mk(dev), "C": _mk(dev)}
+    clean = {k: _snap(m) for k, m in models.items()}
+    acqs = ["A", "B", "A", "C", "B"]
+    try:
+        for p_order in itertools.permutations(range(len(acqs)), len(acqs)):
+            if p_order[0] > 1:  # 48 patch orders x matching release orders is plenty (all release orders below)
+                continue
+            counts = {k: 0 for k in models}
+            for i in p_order:
+                k = acqs[i]
+                rep = g12.patch_walnut_h4k4_g12(models[k])
+                counts[k] += 1
+                assert rep["router_norm"]["model_refs"] == counts[k] == rep["padk_linear"]["model_refs"]
+                assert rep["router_norm"]["refs"] == sum(counts.values())
+                _assert_state(models, counts, clean)
+            rel = [acqs[i] for i in reversed(p_order)] if p_order[1] % 2 else [acqs[i] for i in p_order]
+            for k in rel:
+                rep = g12.unpatch_walnut_h4k4_g12(models[k])
+                counts[k] -= 1
+                assert rep["router_norm"]["model_refs"] == counts[k] == rep["padk_linear"]["model_refs"]
+                assert rep["router_norm"]["refs"] == sum(counts.values()) == g12._STATE["padk"]["refs"]
+                _assert_state(models, counts, clean)
+            assert all(_snap(m) == clean[k] for k, m in models.items())
+            assert g12._STATE["router"]["mods"] == {} and g12._STATE["padk"]["mods"] == {}
+    finally:
+        _drain_g12()
+
+
+@pytest.mark.parametrize("dev", DEVS)
+def test_model_none_keeps_legacy_process_wide_semantics(dev) -> None:
+    """`unpatch(None)` == the old single global refcount, step for step (randomized patch / None-release sequences,
+    plus the mixed model / None sequences whose legacy outcome is fixed)."""
+    import random
+
+    _drain_g12()
+    models = {"A": _mk(dev), "B": _mk(dev)}
+    clean = {k: _snap(m) for k, m in models.items()}
+    rng = random.Random(1234)
+    try:
+        g, live = 0, set()  # legacy model: global count g; models patched since the last g == 0
+        for _ in range(160):
+            if rng.random() < 0.5:
+                k = rng.choice("AB")
+                rep = g12.patch_walnut_h4k4_g12(models[k])
+                g += 1
+                live.add(k)
+                assert rep["router_norm"]["refs"] == g == rep["padk_linear"]["refs"]
+            else:
+                rep = g12.unpatch_walnut_h4k4_g12(None)
+                if g == 0:
+                    assert rep["router_norm"] == {"refs": 0, "restored": 0, "buried": 0}
+                    assert rep["padk_linear"] == {"refs": 0, "restored": 0}
+                else:
+                    g -= 1
+                    n_live = len(live)
+                    if g == 0:
+                        live.clear()
+                    assert rep["router_norm"]["refs"] == g == rep["padk_linear"]["refs"]
+                    assert rep["router_norm"]["restored"] == (n_live if g == 0 else 0)
+            _assert_state(models, {k: int(k in live) for k in models}, clean)
+        _drain_g12()
+        assert all(_snap(m) == clean[k] for k, m in models.items())
+        # mixed: legacy restored everything when the global count hit 0, whoever released last
+        A, B = models["A"], models["B"]
+        _P_R(A), _P_R(B)
+        assert _UN_R(None) == {"restored": 0, "buried": 0, "refs": 1}
+        assert _router_active(A.m[1]) and _router_active(B.m[1])
+        assert _UN_R(A) == {"restored": 2, "buried": 0, "refs": 0, "model_refs": 0}
+        assert _snap(A)[:2] == clean["A"][:2] and _snap(B)[:2] == clean["B"][:2]
+        _P_K(A), _P_K(A)
+        assert _UN_K(A) == {"restored": 0, "refs": 1, "model_refs": 1}
+        assert _UN_K(None) == {"restored": 1, "refs": 0}
+        assert _UN_K(None) == {"restored": 0, "refs": 0}
+    finally:
+        _drain_g12()
+
+
+@pytest.mark.parametrize("dev", DEVS)
+def test_shared_module_wrapper_matching_and_unrelated_noop(dev) -> None:
+    _drain_g12()
+    torch.manual_seed(0)
+    moe = _moe(dev)
+    k0 = frozenset(moe.__dict__)
+    try:
+        A, B = _Wrap(moe), _Wrap(moe)  # two models sharing one GMoE
+        _P_R(A), _P_R(B)
+        assert g12._STATE["router"]["mods"][id(moe)][1] == 2
+        assert _UN_R(A)["restored"] == 0 and _router_active(moe), "shared module stays patched while B holds it"
+        assert _UN_R(B)["restored"] == 1 and frozenset(moe.__dict__) == k0
+        # a fresh temporary wrapper matches the acquisition whose modules it contains; an outer wrapper matches the root
+        _P_R(_Wrap(moe))
+        assert _UN_R(_Wrap(moe)) == {"restored": 1, "buried": 0, "refs": 0, "model_refs": 0}
+        _P_R(moe)
+        assert _UN_R(nn.Sequential(_Wrap(moe)))["restored"] == 1 and frozenset(moe.__dict__) == k0
+        # an unrelated model releases nothing
+        _P_R(A)
+        C = _Wrap(_moe(dev))
+        assert _UN_R(C) == {"restored": 0, "buried": 0, "refs": 1, "model_refs": 0} and _router_active(moe)
+        # DDP / torch.compile-style wrappers unwrap to the same root
+        class _DDPLike(nn.Module):
+            def __init__(self, m):
+                super().__init__()
+                self.module = m
+        assert _UN_R(_DDPLike(A))["restored"] == 1 and frozenset(moe.__dict__) == k0
+    finally:
+        _drain_g12()
+
+
+@pytest.mark.parametrize("dev", DEVS)
+def test_per_model_buried_and_legacy_retry(dev) -> None:
+    _drain_g12()
+    A, B = _mk(dev), _mk(dev)
+    ca, cb = _snap(A), _snap(B)
+    try:
+        _P_R(A), _P_R(B)
+        ours_b = B.m[1]._router_logits
+        B.m[1]._router_logits = lambda zp: ours_b(zp)  # a later third-party wrapper on top of ours (B only)
+        assert _UN_R(B) == {"restored": 0, "buried": 1, "refs": 1, "model_refs": 0}
+        assert not _router_active(B.m[1]) and g12._ROUTER_TAG in B.m[1].__dict__ and _router_active(A.m[1])
+        assert _UN_R(A) == {"restored": 1, "buried": 0, "refs": 0, "model_refs": 0}
+        assert _snap(A) == ca and "_g12_router_off" in B.m[1].__dict__, "A's release never retries B's buried entry"
+        B.m[1].__dict__["_router_logits"] = ours_b  # third party unwinds: ours on top again (still a pass-through)
+        _P_R(B)
+        assert _router_active(B.m[1])
+        assert _UN_R(B)["restored"] == 1 and _snap(B) == cb
+        # legacy: a process-wide release that drops the count to 0 retries every buried entry (pass-through -> exact)
+        _P_R(B)
+        ours_b = B.m[1]._router_logits
+        B.m[1]._router_logits = lambda zp: ours_b(zp)
+        assert _UN_R(B)["buried"] == 1
+        B.m[1].__dict__["_router_logits"] = ours_b
+        _P_R(A)
+        assert _UN_R(None) == {"restored": 2, "buried": 0, "refs": 0}
+        assert _snap(A) == ca and _snap(B) == cb and g12._STATE["router"]["mods"] == {}
+    finally:
+        _drain_g12()
+
+
+@pytest.mark.parametrize("dev", DEVS)
+def test_deepcopy_twin_is_decoupled_and_adoptable(dev) -> None:
+    _drain_g12()
+    A = _mk(dev)
+    ca = _snap(A)
+    try:
+        g12.patch_walnut_h4k4_g12(A)
+        T = copy.deepcopy(A)
+        tm = T.m[1]
+        assert _router_active(tm) and _padk_on(T.m[0])
+        assert tm.__dict__[g12._ROUTER_TAG].__self__ is tm and tm.__dict__["_router_logits"].__self__ is tm
+        st_t = _snap(T)
+        rep = g12.unpatch_walnut_h4k4_g12(A)
+        assert rep["router_norm"]["restored"] == 1 and rep["padk_linear"]["restored"] == 1 and _snap(A) == ca
+        assert _snap(T) == st_t and _router_active(tm) and _padk_on(T.m[0]), "twin keeps its inherited patch"
+        assert g12._STATE["router"]["refs"] == 0 and g12._STATE["router"]["mods"] == {}
+        prev_t = tm.__dict__[g12._ROUTER_TAG]
+        rep = g12.patch_walnut_h4k4_g12(T)  # adopt (no double wrap)
+        assert rep["router_norm"]["model_refs"] == 1 and tm.__dict__[g12._ROUTER_TAG] is prev_t
+        rep = g12.unpatch_walnut_h4k4_g12(T)
+        assert rep["router_norm"]["restored"] == 1 and rep["padk_linear"]["restored"] == 1
+        assert _snap(T) == ca, "twin restored to the exact unpatched surface"
+        # and the reverse: unpatching the twin never touches the source
+        g12.patch_walnut_h4k4_g12(A)
+        T2 = copy.deepcopy(A)
+        g12.patch_walnut_h4k4_g12(T2)
+        g12.unpatch_walnut_h4k4_g12(T2)
+        assert _router_active(A.m[1]) and _padk_on(A.m[0]) and _snap(T2) == ca
+        g12.unpatch_walnut_h4k4_g12(A)
+        assert _snap(A) == ca
+    finally:
+        _drain_g12()
+
+
+def _router_run(moe, z_pre0, dz_out, dlog):
+    z_pre = z_pre0.clone().requires_grad_(True)
+    with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+        z, logits = moe._router_logits(z_pre)
+    torch.autograd.backward((z, logits), (dz_out, dlog))
+    return z.detach(), logits.detach(), z_pre.grad.detach()
+
+
+@pytest.mark.skipif(not CUDA, reason="CUDA required")
+def test_gpu_unpatch_a_keeps_b_bit_identical_and_restores_a_exactly() -> None:
+    from gb300_speedup_lab.walnut_h4k4_lab import g5_elem_memcpy_fusions as g5
+
+    _drain_g12()
+    dev = torch.device("cuda")
+    A, B = _mk(dev), _mk(dev)
+    g5.patch_walnut_h4k4_g5_elem_fusions(A)
+    g5.patch_walnut_h4k4_g5_elem_fusions(B)
+    gen = torch.Generator(device=dev).manual_seed(3)
+    z0 = (torch.randn(1000, 256, device=dev, generator=gen) * 2).to(torch.bfloat16)
+    dz = torch.randn(1000, 256, device=dev, generator=gen).to(torch.bfloat16)
+    dl = torch.randn(1000, 4, 16, device=dev, generator=gen)
+    x = torch.randn(3, 77, 441, device=dev, generator=gen).to(torch.bfloat16)
+    dy = torch.randn(3, 77, 256, device=dev, generator=gen).to(torch.bfloat16)
+
+    def lin_run(m):
+        xx = x.clone().requires_grad_(True)
+        m.m[0].zero_grad(set_to_none=True)
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+            y = m.m[0](xx)
+        y.backward(dy)
+        return y.detach(), xx.grad.detach(), m.m[0].weight.grad.detach()
+
+    try:
+        ref_a = _router_run(A.m[1], z0, dz, dl) + lin_run(A)
+        g12.patch_walnut_h4k4_g12(A)
+        g12.patch_walnut_h4k4_g12(B)
+        g12.G12_STATS.update(router_fused=0, padk=0)
+        out_b = _router_run(B.m[1], z0, dz, dl) + lin_run(B)
+        assert g12.G12_STATS["router_fused"] == 1 and g12.G12_STATS["padk"] == 1
+        g12.unpatch_walnut_h4k4_g12(A)
+        out_b2 = _router_run(B.m[1], z0, dz, dl) + lin_run(B)
+        assert g12.G12_STATS["router_fused"] == 2 and g12.G12_STATS["padk"] == 2, "B still fused after A's release"
+        assert all(torch.equal(a, b) for a, b in zip(out_b, out_b2)), "B bit-identical across A's unpatch"
+        out_a = _router_run(A.m[1], z0, dz, dl) + lin_run(A)
+        assert g12.G12_STATS["router_fused"] == 2 and g12.G12_STATS["padk"] == 2, "A no longer fused"
+        assert all(torch.equal(a, b) for a, b in zip(ref_a, out_a)), "A restored exactly (bit-identical to pre-G12)"
+        # deepcopy twin of B: decoupled from B's release, bit-identical to B while fused
+        T = copy.deepcopy(B)
+        out_t = _router_run(T.m[1], z0, dz, dl) + lin_run(T)
+        assert all(torch.equal(a, b) for a, b in zip(out_b, out_t))
+        g12.unpatch_walnut_h4k4_g12(B)
+        out_t2 = _router_run(T.m[1], z0, dz, dl) + lin_run(T)
+        assert all(torch.equal(a, b) for a, b in zip(out_t, out_t2)), "twin unaffected by B's release"
+    finally:
+        _drain_g12()
+        g5.unpatch_walnut_h4k4_g5_elem_fusions(B)
+        g5.unpatch_walnut_h4k4_g5_elem_fusions(A)
+
+
+def _no_tensor_globals() -> None:
+    """g12 keeps no module-level tensor state (so nothing created under inference_mode can leak into grad mode)."""
+    for k, v in vars(g12).items():
+        assert not isinstance(v, torch.Tensor), k
+        if isinstance(v, dict):
+            assert not any(isinstance(t, torch.Tensor) for t in v.values()), k
+
+
+@pytest.mark.parametrize("dev", DEVS)
+def test_inference_mode_patcher_and_forward(dev) -> None:
+    """Patch / forward / unpatch entirely under `torch.inference_mode()` (no `_version` / in-place on inference
+    tensors anywhere in g12), outputs == no_grad outputs bitwise, then a grad-mode step still works."""
+    _drain_g12()
+    m = _mk(dev)
+    clean = _snap(m)
+    torch.manual_seed(5)
+    x = torch.randn(4, 441, device=dev)
+    z = torch.randn(64, 256, device=dev)
+    try:
+        with torch.no_grad():
+            g12.patch_walnut_h4k4_g12(m)
+            ref_y, ref_r = m.m[0](x), m.m[1]._router_logits(z)
+            g12.unpatch_walnut_h4k4_g12(m)
+        with torch.inference_mode():
+            rep = g12.patch_walnut_h4k4_g12(m)
+            assert rep["router_norm"]["router_modules"] == 1 and len(rep["padk_linear"]["padk_linears"]) == 1
+            y, r = m.m[0](x), m.m[1]._router_logits(z)
+            assert y.is_inference() and torch.equal(y, ref_y)
+            assert torch.equal(r[0], ref_r[0]) and torch.equal(r[1], ref_r[1])
+            g12.unpatch_walnut_h4k4_g12(m)
+        assert _snap(m) == clean
+        assert not any(p.is_inference() for p in m.parameters()) and not any(b.is_inference() for b in m.buffers())
+        g12.patch_walnut_h4k4_g12(m)
+        xg = x.clone().requires_grad_(True)
+        m.m[0](xg).square().mean().backward()
+        assert xg.grad is not None and torch.isfinite(xg.grad).all()
+        _no_tensor_globals()
+    finally:
+        _drain_g12()
+
+
+@pytest.mark.skipif(not CUDA, reason="CUDA required")
+def test_gpu_inference_mode_custom_ops_and_fused_paths() -> None:
+    """GPU-only paths under `torch.inference_mode()`: the fused fwd / bwd custom ops (eager + fullgraph compile), the
+    fused router (on G5 + G8-B2), padK under autocast, and the full mini model; all == no_grad bitwise; then a
+    grad-mode step afterwards on the same model / process state."""
+    from gb300_speedup_lab.walnut_h4k4_lab import g5_elem_memcpy_fusions as g5
+    from gb300_speedup_lab.walnut_h4k4_lab import g8_trunk_bw_fusions as b2
+
+    _drain_g12()
+    dev = torch.device("cuda")
+    gen = torch.Generator(device=dev).manual_seed(7)
+    x = (torch.randn(300, 4 * 64, device=dev, generator=gen) * 2).to(torch.bfloat16)
+    w = (1 + 0.1 * torch.randn(4, 64, device=dev, generator=gen)).to(torch.bfloat16)
+    dz = torch.randn_like(x)
+    with torch.no_grad():
+        z_ref, r_ref = g12.g12_group_rmsnorm_affine_fwd(x, w, 1e-6)
+        b_ref = g12.g12_group_rmsnorm_affine_bwd(dz, x, w, r_ref, True)
+    with torch.inference_mode():
+        xi, wi, dzi = x.clone(), w.clone(), dz.clone()  # inference tensors as op inputs
+        z_i, r_i = g12.g12_group_rmsnorm_affine_fwd(xi, wi, 1e-6)
+        b_i = g12.g12_group_rmsnorm_affine_bwd(dzi, xi, wi, r_i, True)
+        assert z_i.is_inference() and torch.equal(z_i, z_ref) and torch.equal(r_i, r_ref)
+        assert torch.equal(b_i[0], b_ref[0]) and torch.equal(b_i[1], b_ref[1])
+        torch._dynamo.reset()
+        f = torch.compile(lambda a_, b_: g12.g12_group_rmsnorm_affine(a_, b_, 1e-6), fullgraph=True)
+        assert torch.equal(f(xi, wi), z_ref)
+    torch._dynamo.reset()
+    # grad mode after inference-mode first use of the ops: autograd still works and matches eager-before
+    xg, wg = x.clone().requires_grad_(True), w.clone().requires_grad_(True)
+    g12.g12_group_rmsnorm_affine(xg, wg, 1e-6).backward(dz)
+    assert torch.equal(xg.grad, b_ref[0]) and torch.equal(wg.grad, b_ref[1])
+
+    torch.manual_seed(0)
+    net = nn.Sequential(nn.Linear(441, 256), _moe(dev), nn.Linear(256, 64)).to(dev)
+    model = _Wrap(net)
+    g5.patch_walnut_h4k4_g5_elem_fusions(model)
+    b2.patch_walnut_h4k4_g8_trunk_bw(model)
+    xin = torch.randn(512, 441, device=dev, generator=gen)
+    z0 = (torch.randn(1000, 256, device=dev, generator=gen) * 2).to(torch.bfloat16)
+    try:
+        g12.patch_walnut_h4k4_g12(model)
+        with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.bfloat16):
+            y_ng = model(xin)
+            r_ng = net[1]._router_logits(z0)
+            l_ng = net[0](xin)
+        g12.G12_STATS.update(router_fused=0, padk=0)
+        with torch.inference_mode(), torch.amp.autocast("cuda", dtype=torch.bfloat16):
+            y_im = model(xin)
+            r_im = net[1]._router_logits(z0)
+            l_im = net[0](xin)
+        assert g12.G12_STATS["router_fused"] >= 2 and g12.G12_STATS["padk"] >= 2, g12.G12_STATS
+        assert y_im.is_inference() and torch.equal(y_im, y_ng)
+        assert torch.equal(r_im[0], r_ng[0]) and torch.equal(r_im[1], r_ng[1]) and torch.equal(l_im, l_ng)
+        # training step after inference: no inference tensor leaked into params / buffers / process state
+        assert not any(p.is_inference() for p in model.parameters())
+        assert not any(b.is_inference() for b in model.buffers())
+        _no_tensor_globals()
+        model.zero_grad(set_to_none=True)
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+            loss = model(xin).float().square().mean()
+        loss.backward()
+        assert torch.isfinite(loss) and all(torch.isfinite(p.grad).all() for p in model.parameters()
+                                            if p.grad is not None)
+    finally:
+        _drain_g12()
+        b2.unpatch_walnut_h4k4_g8_trunk_bw(model)
+        g5.unpatch_walnut_h4k4_g5_elem_fusions(model)

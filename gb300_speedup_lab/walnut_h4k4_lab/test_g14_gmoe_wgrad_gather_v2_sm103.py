@@ -130,8 +130,9 @@ def test_ragged_boundaries_and_other_shapes() -> None:
             sup1 = g14w.supported_dw1(dh, x, src, gate_r, offs, e, cfg)
             sup2 = g14w.supported_dw2(dout, src, gate_r, aw, offs, e, cfg)
             nm = cfg.get("NM", 0)
-            ok1 = 2 * f % 128 == 0 and d % 128 == 0 and (nm == 0 or (2 * f // 128) % nm == 0)
-            ok2 = dout_dim % 128 == 0 and f % 128 == 0 and (nm == 0 or (f // 128) % nm == 0)
+            ks_ok = cfg.get("KS", 4) >= 1                 # G17 Fix #4b: KS >= 1 enforced (KS = 0 -> fallback)
+            ok1 = 2 * f % 128 == 0 and d % 128 == 0 and (nm == 0 or (2 * f // 128) % nm == 0) and ks_ok
+            ok2 = dout_dim % 128 == 0 and f % 128 == 0 and (nm == 0 or (f // 128) % nm == 0) and ks_ok
             assert sup1 == ok1 and sup2 == ok2, (e, d, f, dout_dim, cfg)
             g14w.G14W_STATS.clear()
             dw1 = g14w.g14_wgrad_dw1_gather(dh, x, src, gate_r, offs, e, cfg=cfg)
@@ -276,3 +277,71 @@ def test_mma_instruction_descriptor_matches_reference() -> None:
     new = [ck for k, ck in g14w.get_g14w_compiled_kernels().items() if k[0] == "dw1"]
     assert ref and new
     assert idescs(ref[0].asm["ptx"]) == idescs(new[0].asm["ptx"]) == {136414352}
+
+
+# ----------------------------------------------------------------------------- G17 Fix #4b config guards
+
+
+INVALID_CFGS = [dict(NGW=1), dict(NGW=3), dict(NGW=8), dict(LA=0), dict(LA=8), dict(LA=9), dict(LA=-1),
+                dict(KS=0), dict(KS=-2), dict(BK=32), dict(BK=16, NGW=2), dict(IDXST=6, LA=6), dict(NGW=None)]
+VALID_ALT_CFGS = [dict(NGW=2), dict(LA=7), dict(LA=1), dict(KS=1), dict(IDXST=4, LA=3)]
+
+
+def test_cfg_guards_cpu() -> None:
+    assert g14w.cfg_valid() and g14w.cfg_valid(g14w.DEFAULT_CFG)
+    for c in VALID_ALT_CFGS:
+        assert g14w.cfg_valid(c), c
+    for c in INVALID_CFGS:
+        assert not g14w.cfg_valid(c), c
+    # RW = BK // (NGW // 2): >= 32 and a multiple of 32
+    assert g14w.cfg_valid(dict(BK=128, NGW=4)) and g14w.cfg_valid(dict(BK=32, NGW=2))
+    assert not g14w.cfg_valid(dict(BK=48, NGW=2))
+    with pytest.raises(ValueError):
+        g14w._launch(None, None, True, None, None, None, None, torch.empty(1, 1, 1), dict(g14w.DEFAULT_CFG, NGW=3))
+
+
+@pytest.mark.skipif(not SM10X, reason="sm_100 / sm_103 GPU required")
+def test_invalid_cfgs_fall_back_and_valid_alternates_bit_exact() -> None:
+    dout, x, dh, aw, src, gate_r, offs = _bwd_inputs(s=16384, seed=51)
+    e = int(offs.numel())
+    ref1, ref2 = _reference(dout, x, dh, aw, src, gate_r, offs, e)
+    for cfg in INVALID_CFGS:
+        if cfg.get("NGW", 4) is None:
+            continue
+        assert not g14w.supported_dw1(dh, x, src, gate_r, offs, e, cfg), cfg
+        assert not g14w.supported_dw2(dout, src, gate_r, aw, offs, e, cfg), cfg
+        g14w.G14W_STATS.clear()
+        dw1 = g14w.g14_wgrad_dw1_gather(dh, x, src, gate_r, offs, e, cfg=cfg)
+        dw2 = g14w.g14_wgrad_dw2_gather(dout, src, gate_r, aw, offs, e, cfg=cfg)
+        assert g14w.G14W_STATS == {"dw1_fallback": 1, "dw2_fallback": 1}, cfg
+        assert _eq(dw1, ref1) and _eq(dw2, ref2), cfg
+    for cfg in VALID_ALT_CFGS:
+        assert g14w.supported_dw1(dh, x, src, gate_r, offs, e, cfg), cfg
+        g14w.G14W_STATS.clear()
+        dw1 = g14w.g14_wgrad_dw1_gather(dh, x, src, gate_r, offs, e, cfg=cfg)
+        dw2 = g14w.g14_wgrad_dw2_gather(dout, src, gate_r, aw, offs, e, cfg=cfg)
+        assert g14w.G14W_STATS == {"dw1": 1, "dw2": 1}, cfg
+        assert _eq(dw1, ref1) and _eq(dw2, ref2), cfg
+
+
+@pytest.mark.skipif(not SM10X, reason="sm_100 / sm_103 GPU required")
+def test_ptxas_valid_alternate_cfgs_zero_spills_scan_smem() -> None:
+    from gb300_speedup_lab.walnut_h4k4_lab.ptx_barrier_scan import ptxas_stats, scan
+
+    dout, x, dh, aw, src, gate_r, offs = _bwd_inputs(s=16384, seed=52)
+    e = int(offs.numel())
+    for cfg in VALID_ALT_CFGS:
+        g14w.g14_wgrad_dw1_gather(dh, x, src, gate_r, offs, e, cfg=cfg)
+        g14w.g14_wgrad_dw2_gather(dout, src, gate_r, aw, offs, e, cfg=cfg)
+    torch.cuda.synchronize()
+    out_dir = CACHE_TMP / "ptxas_audit_g14w_alt"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    allk = g14w.get_g14w_compiled_kernels()          # registry: every compiled specialization in this process
+    hashes = {k[2] for k in allk}
+    assert len(hashes) >= 2 + len(VALID_ALT_CFGS), len(hashes)   # alternates compile distinct kernels
+    for key, ck in allk.items():
+        assert int(ck.metadata.shared) <= 227 * 1024, key
+        ptx = ck.asm["ptx"]
+        assert not re.search(r"^\s*(@!?%p\d+\s+)?(atom|red)\.", ptx, re.M), key
+        _assert_scan_only_dispatch_barrier(ptx, scan(ptx), key)
+        assert tuple(ptxas_stats(ptx, tmp_dir=str(out_dir))[1:]) == (0, 0, 0), key

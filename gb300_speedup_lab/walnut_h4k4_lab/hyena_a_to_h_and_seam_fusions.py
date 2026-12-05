@@ -158,9 +158,26 @@ def _empty_sentinel(device: torch.device, dtype: torch.dtype) -> torch.Tensor:
     key = (device.index, dtype)
     t = _G1_EMPTY_SENTINELS.get(key)
     if t is None or type(t) is not torch.Tensor:
-        t = torch.empty((0,), device=device, dtype=dtype)
+        # Never cache an inference tensor: a sentinel first built under `torch.inference_mode()` would later be
+        # `ctx.save_for_backward`-ed by grad-mode Seam-2 ("Inference tensors cannot be saved for backward").
+        with torch.inference_mode(False):
+            t = torch.empty((0,), device=device, dtype=dtype)
         _G1_EMPTY_SENTINELS[key] = t
     return t
+
+
+def _g1_gpu_sr_seed_buf(device: torch.device) -> torch.Tensor:
+    """Upstream's persistent per-device GPU SR seed buffer, never FIRST-TOUCHED by us as an inference tensor.
+
+    `_so_nv4m._get_gpu_sr_seed_buf` lazily `torch.zeros` the buffer on first touch; first touched under
+    `torch.inference_mode()` it would be cached as an inference tensor, and later grad-mode in-place updates of it
+    (upstream `seed_nvfp4_sr_rank` / resume `copy_` / `zero_`) would raise "Inplace update to inference tensor outside
+    InferenceMode". Lookup only (no copy, no re-homing): the buffer object / data_ptr is unchanged once it exists.
+    """
+    if (not torch.compiler.is_compiling()) and torch.is_inference_mode_enabled():
+        with torch.inference_mode(False):
+            return _so_nv4m._get_gpu_sr_seed_buf(device)
+    return _so_nv4m._get_gpu_sr_seed_buf(device)
 
 
 def _use_eager_fastpath(t: torch.Tensor) -> bool:
@@ -2582,7 +2599,7 @@ def _impl_seam2_nvfp4_quant_fwd(
     if not use_exact_path:
         a_in = amax_ring[s_idx, 4:5]
         a_next = amax_ring[s_idx, 5:6]
-        sr_seed_buf = _so_nv4m._get_gpu_sr_seed_buf(dev) if gpu_sr_on else a_in
+        sr_seed_buf = _g1_gpu_sr_seed_buf(dev) if gpu_sr_on else a_in
         sl_args = (
             y_pre,
             ms_part,
@@ -2689,7 +2706,7 @@ def _impl_seam2_nvfp4_quant_fwd(
             next_ptr = amax_ring[s_idx, 5:6]
         else:
             next_ptr = amax_i32
-        sr_seed_buf = _so_nv4m._get_gpu_sr_seed_buf(dev) if gpu_sr_on else amax_i32
+        sr_seed_buf = _g1_gpu_sr_seed_buf(dev) if gpu_sr_on else amax_i32
         # Cold path: the normalized 16-point Hadamard can grow a block max by up to sqrt(16) = 4x over the pre-RHT
         # amax (all-equal-magnitude block), so bound with 4.0 (not upstream's 2.5) -> no E4M3 block-scale saturation.
         scale_mult = (_G1_RHT_COLD_BOUND if use_rht else 1.0) / _so_nv4m.NVFP4_MAX_PRODUCT

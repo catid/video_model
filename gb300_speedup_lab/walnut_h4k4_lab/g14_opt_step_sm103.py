@@ -15,10 +15,14 @@
      instruction sequence in the same k order (k-steps of 64, first step `use_acc=False`), so the FP32 accumulator
      is identical; the epilogues replicate the originals op-for-op:
        * syrk off-diagonal block: `acc -> bf16` stored at (tm, tn) and transposed at (tn, tm);
-       * syrk diagonal block: `(0.5 * (acc + acc^T)) -> bf16` (acc^T read back through a per-CTA FP32 workspace);
+       * syrk diagonal block: `(0.5 * acc + 0.5 * acc^T) -> bf16` (acc^T read back through a per-CTA FP32
+         workspace). Halve-before-sum (G17 Fix #4a): identical to the original's `0.5 * (acc + acc^T)` for every
+         finite non-subnormal input (scaling by 0.5 is exact), but cannot overflow to inf near the FP32 / BF16 max
+         (2^127 + 2^127);
        * poly off-diagonal: `b * A_tile + c * acc` -> bf16, contracted exactly like the Triton kernel
          (`fma(A_tile, b, c * acc)` when Triton FP fusion is enabled, the default; plain mul/add otherwise);
-       * poly diagonal: `b * 0.5 (A + A^T) + c * 0.5 (acc + acc^T) + where(i == j, a, 0)`, same contraction rule.
+       * poly diagonal: `(b * (0.5 A + 0.5 A^T) + c * (0.5 acc + 0.5 acc^T)) + where(i == j, a, 0)`: halve-before-sum
+         symmetrization and the exact `(b A + c A^2) + a I` evaluation order, same contraction rule.
    - Upper-triangle tile schedule: per matrix, row-block pairs (2i, 2i+1) own the 256-col chunks j >= i
      (NC (NC + 1) tiles, NC = R / 256; 6% of the computed sub-blocks are below-diagonal and discarded).
    - Used only where the original takes its 2D-TMA (128, 64, 3, 4) path and the persistent grid is full:
@@ -33,6 +37,10 @@
    chain, instead of ~9 tiny aten kernels per layer. After `optimizer.step()`'s device sync these launches are
    host-bound, so this shortens the serialized opt-phase tail. Op-for-op identical FP32 math (fp fusion disabled,
    IEEE `div_rn`); bumps `bias._version` like `add_`.
+
+Aliasing (G17 Fix #4a): an `out=` that shares storage bytes with the input (`_tensors_overlap`) is never written while
+the input is still being read: the result is computed into a fresh buffer and copied into `out` afterwards.
+`torch.inference_mode()`: the route-bias drop-in only bumps `bias._version` for non-inference tensors.
 
 API: `install_g14_opt_step(model=None, optimizer=None, *, syrk=True, route_bias=True)` /
 `uninstall_g14_opt_step()`. Refcounted, buried-safe module-attribute swaps; fallbacks always call the recorded
@@ -181,15 +189,15 @@ def _syrk_epilogue(acc, acc_full, acc_empty, scratch, ws_ptr, out_ptr, a_ptr, n_
                     if POLY:
                         at = gl.load(a_ptr + base + rows_m[:, None] * R64 + cols_n[None, :]).to(gl.float32)
                         att = gl.load(a_ptr + base + cols_n[None, :] * R64 + rows_m[:, None]).to(gl.float32)
-                        a_sym = 0.5 * (at + att)
-                        acc_sym = 0.5 * (v + vt)
+                        a_sym = 0.5 * at + 0.5 * att            # halve-before-sum: no 2^127 overflow
+                        acc_sym = 0.5 * v + 0.5 * vt
                         dg = gl.where(rows_m[:, None] == cols_n[None, :], ca, 0.0)
-                        if FM == 1:
+                        if FM == 1:   # exact (b * A + c * A^2) + a * I order
                             res = (gl.fma(a_sym, cb, cc * acc_sym) + dg).to(gl.bfloat16)
                         else:
-                            res = (cb * a_sym + cc * acc_sym + dg).to(gl.bfloat16)
+                            res = ((cb * a_sym + cc * acc_sym) + dg).to(gl.bfloat16)
                     else:
-                        res = (0.5 * (v + vt)).to(gl.bfloat16)
+                        res = (0.5 * v + 0.5 * vt).to(gl.bfloat16)
                     gl.store(out_ptr + base + rows_m[:, None] * R64 + cols_n[None, :], res)
                 gl.barrier()  # workspace reads done before the next diagonal tile overwrites it
         mbarrier.arrive(acc_empty.index(a))
@@ -306,6 +314,10 @@ def _launch_syrk(X, out, poly=None, cfg=None, nsm=None, warmup=False):
 
 def g14_batched_syrk_bf16(X: torch.Tensor, out: torch.Tensor | None = None) -> torch.Tensor:
     K, R, _ = X.shape
+    if out is not None and _tensors_overlap(out, X):
+        if not _alias_out_ok(X, out):
+            raise ValueError(f"g14_batched_syrk_bf16: out {tuple(out.shape)} {out.dtype} invalid for X {tuple(X.shape)}")
+        return out.copy_(g14_batched_syrk_bf16(X))
     if out is None:
         out = torch.empty((K, R, R), device=X.device, dtype=X.dtype)
     _record("syrk", _launch_syrk(X, out))
@@ -315,6 +327,10 @@ def g14_batched_syrk_bf16(X: torch.Tensor, out: torch.Tensor | None = None) -> t
 def g14_batched_ns_poly_from_A(A: torch.Tensor, a: float, b: float, c: float,
                                out: torch.Tensor | None = None) -> torch.Tensor:
     K, R, _ = A.shape
+    if out is not None and _tensors_overlap(out, A):
+        if not _alias_out_ok(A, out):
+            raise ValueError(f"g14_batched_ns_poly_from_A: out {tuple(out.shape)} {out.dtype} invalid for A {tuple(A.shape)}")
+        return out.copy_(g14_batched_ns_poly_from_A(A, a, b, c))
     if out is None:
         out = torch.empty((K, R, R), device=A.device, dtype=A.dtype)
     _record("poly", _launch_syrk(A, out, poly=(a, b, c)))
@@ -461,8 +477,42 @@ class _Slot:
         return "buried"
 
 
+def _byte_span(t: torch.Tensor) -> tuple[int, int]:
+    """[start, end) byte span touched by `t` (strides may be arbitrary / negative-free; empty -> empty span)."""
+    if t.numel() == 0:
+        return 0, 0
+    start = t.data_ptr()
+    extent = 1 + sum((int(sz) - 1) * int(st) for sz, st in zip(t.shape, t.stride()))
+    return start, start + extent * t.element_size()
+
+
+def _tensors_overlap(a: Any, b: Any) -> bool:
+    """True iff `a` and `b` are tensors on the same storage whose touched byte spans intersect (conservative: two
+    interleaved strided views of one storage count as overlapping)."""
+    if not (torch.is_tensor(a) and torch.is_tensor(b)) or a.numel() == 0 or b.numel() == 0:
+        return False
+    if a.device != b.device:
+        return False
+    # byte spans only (no storage-object shortcut: distinct storages may alias one allocation via from_blob / DLPack)
+    a0, a1 = _byte_span(a)
+    b0, b1 = _byte_span(b)
+    return a0 < b1 and b0 < a1
+
+
+def _alias_out_ok(inp: torch.Tensor, out: torch.Tensor) -> bool:
+    """An aliasing `out` takes the copy path only when it is a valid upstream `out` ([K, R, R], same dtype / device);
+    otherwise the recorded original receives it and raises its own error (no silent cast in `copy_`)."""
+    return (inp.dim() == 3 and tuple(out.shape) == (int(inp.shape[0]), int(inp.shape[1]), int(inp.shape[1]))
+            and out.dtype == inp.dtype and out.device == inp.device)
+
+
 def _syrk_impl(slot: _Slot) -> Callable[..., Any]:
     def impl(X, *, out=None, use_tma=True, block_size=None, block_k=None, num_stages=None, num_warps=None):
+        if out is not None and _tensors_overlap(out, X) and _alias_out_ok(X, out):   # never write an aliasing out
+            _stat("syrk_alias_copy")
+            res = impl(X, out=None, use_tma=use_tma, block_size=block_size, block_k=block_k, num_stages=num_stages,
+                       num_warps=num_warps)
+            return out.copy_(res)
         if (use_tma and block_size is None and block_k is None and num_stages is None and num_warps is None
                 and syrk_supported(X, out, square=False)):
             return g14_batched_syrk_bf16(X, out=out)
@@ -475,6 +525,11 @@ def _syrk_impl(slot: _Slot) -> Callable[..., Any]:
 def _poly_impl(slot: _Slot) -> Callable[..., Any]:
     def impl(A, a, b, c, *, out=None, use_tma=True, block_size=None, block_k=None, num_stages=None,
              num_warps=None):
+        if out is not None and _tensors_overlap(out, A) and _alias_out_ok(A, out):   # never write an aliasing out
+            _stat("poly_alias_copy")
+            res = impl(A, a, b, c, out=None, use_tma=use_tma, block_size=block_size, block_k=block_k,
+                       num_stages=num_stages, num_warps=num_warps)
+            return out.copy_(res)
         if (use_tma and block_size is None and block_k is None and num_stages is None and num_warps is None
                 and syrk_supported(A, out, square=True)):
             return g14_batched_ns_poly_from_A(A, a, b, c, out=out)
@@ -499,7 +554,8 @@ def _bias_impl(slot: _Slot) -> Callable[..., Any]:
         _g14_bias_prop_kernel[(g,)](bias, c, total, n, bias.stride(0), c.stride(0), 1.0 / float(n),
                                     float(rate), float(clip), HAS_CLIP=clip > 0.0,
                                     BLOCK=triton.next_power_of_2(n), num_warps=1, enable_fp_fusion=False)
-        torch.autograd.graph.increment_version(bias)  # like aten add_ (in-place version bump)
+        if not bias.is_inference():  # inference tensors carry no version counter (torch.inference_mode())
+            torch.autograd.graph.increment_version(bias)  # like aten add_ (in-place version bump)
         _stat("bias_prop")
         return None
     return impl

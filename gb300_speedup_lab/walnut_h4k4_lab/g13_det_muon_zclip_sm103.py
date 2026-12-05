@@ -35,7 +35,9 @@ hook); `g13_verify_ddp_deterministic(ddp_model)` raises if a non-deterministic A
 
 API: `install_g13_det_muon_zclip()` / `uninstall_g13_det_muon_zclip()` (refcounted, buried-safe: a shim that was
 re-wrapped by a later patch stays a pass-through to the original after uninstall), `g13_det_muon_zclip()` context
-manager, `g13_det_muon_zclip_status()`, `g13_verify_ddp_deterministic(ddp_model)`.
+manager, `g13_det_muon_zclip_status()`, `g13_verify_ddp_deterministic(ddp_model)`. The FINAL uninstall invalidates the
+cached CUDA graphs of every live `MuonOptimizer` / `CautiousAdamW` (WeakSet registry + gc sweep) BEFORE releasing the
+partial-sum scratch `_BUFS`; `invalidate_optimizer_cudagraphs(opt)` / `g13_register_optimizer(opt)` are public.
 """
 
 from __future__ import annotations
@@ -326,8 +328,9 @@ def _scratch(out: torch.Tensor, rows: int, nb: int) -> torch.Tensor:
     key = (out.device.index, out.data_ptr(), rows, nb)
     buf = _BUFS.get(key)
     if buf is None:
-        # never evicted: a scratch may be baked into an already-captured optimizer CUDA graph (keys are the data_ptrs
-        # of persistent optimizer buffers, so the set is bounded by the number of call sites)
+        # never evicted while active: a scratch may be baked into an already-captured optimizer CUDA graph (keys are the
+        # data_ptrs of persistent optimizer buffers, so the set is bounded by the number of call sites). Released only
+        # by the FINAL uninstall, after every live Muon / C-AdamW graph was invalidated (`_release_graphs_and_scratch`).
         buf = _BUFS[key] = torch.empty((rows, nb), device=out.device, dtype=torch.float32)
     return buf
 
@@ -582,9 +585,14 @@ def _make_det_state_class() -> Any:
         def reset_step(self) -> None:
             if self._dirty_gpu_accum and self.zclip is not None:
                 self.zclip._bucket_sq_buf.zero_()
-                if self._bsq is not None:
-                    self._bsq.zero_()
                 self._dirty_gpu_accum = False
+            # UNCONDITIONAL (G17-A1 #3): a successful ZClip finalize clears `_dirty_gpu_accum` (and zeroes only its 64
+            # slots), so the private per-bucket sums and the per-step max bucket index are reset here every step --
+            # a stale Bsq[b] / max index (bucket that does not fire next step, DDP bucket rebuild shrinking the count)
+            # would otherwise be folded into slot 63. In-place: the fast-path records keep the same `_bsq` pointer.
+            if self._bsq is not None:
+                self._bsq.zero_()
+            self.max_bucket_idx = -1
             self.buckets_accumulated = 0
             self.accum_numel = 0
             self.fallback_required = False
@@ -788,6 +796,7 @@ def install_g13_det_muon_zclip() -> int:
     global _REFS, _ACTIVE, _BURIED
     with _LOCK:
         if _REFS == 0:
+            _install_step_registry_hook()
             pairs: list[tuple[Any, Any]] = []
             for _mod, attr, orig, run, bound in _originals():
                 pairs.append((orig, _SHIMS.setdefault(id(orig), _DetShim(attr, orig, run, bound))))
@@ -821,7 +830,12 @@ def install_g13_det_muon_zclip() -> int:
 
 def uninstall_g13_det_muon_zclip() -> int:
     """Deactivate (refcounted). Restores every patched name that still holds our shim; a shim that was re-wrapped
-    by a later patch is left in place as a pure pass-through to the original (buried-safe). Returns the refcount."""
+    by a later patch is left in place as a pure pass-through to the original (buried-safe). Returns the refcount.
+
+    The FINAL uninstall also (G17-A1 #3) invalidates the cached CUDA graphs of every live `MuonOptimizer` (incl.
+    NorMuon / UnifiedAuxConv subclasses) and `CautiousAdamW` -- graphs captured while active bake in the shim kernels
+    and the `_BUFS` partial scratch -- and only THEN releases `_BUFS` (after a device sync). The next step of each
+    optimizer runs one eager warm-up with the restored original kernels and recaptures."""
     global _REFS, _ACTIVE, _BURIED
     with _LOCK:
         if _REFS == 0:
@@ -835,7 +849,136 @@ def uninstall_g13_det_muon_zclip() -> int:
                 else:
                     _BURIED = True
             _PATCHES.clear()
+            _release_graphs_and_scratch()
         return _REFS
+
+
+# =============================================================================
+# Final-uninstall CUDA-graph invalidation + scratch release (G17-A1 #3)
+# =============================================================================
+#
+# Graph caches (read-only audit):
+#   MuonOptimizer (second_opt/optimizers/muon.py `_GroupPlan`, per `self._group_plans[k]`): `cg_graph` (mono),
+#     `cg_phase_graphs` (stats/decomp/apply triple), keys `cg_key` / `cg_phase_key` / `cg_last_key`, capture caps
+#     `cg_capture_count` / `cg_mono_capture_count` / `cg_phase_capture_count` (< 4), warm-up gate `cg_warmup_done` +
+#     `cg_warmed_streams`; `MuonOptimizer._invalidate_cudagraphs()` resets graphs / keys / counts but NOT the warm-up
+#     gate. Lab variants on the same plans: `_canon_warmed_streams` (dual_stream_cg_opt canonical CG) and
+#     `_sb_warmed_streams` (opt_wave2 / unified_aux_conv_normuon super-bucket CG).
+#   CautiousAdamW (second_opt/optimizers/common.py `_FastCAdamWPlan` at `self._fast_plan`; also driven by the gb300
+#     `opt_ema/opt_wave6_fused_step.py` `_wave6_cadamw_step`, which calls `CautiousAdamW.step`): `cg_graph`, `cg_key`,
+#     `cg_capture_count` (< 4), `warmed_streams`. `opt_ema/opt_wave2.py` keeps the same fields on
+#     `self._wave2_cadamw_plan` (`warmed_streams` may be None).
+# Registry: a WeakSet fed by a global optimizer step pre-hook while active (every Muon / C-AdamW whose wrapped
+# `step` runs) plus a `gc` sweep at the final uninstall (instances driven through a replaced instance `step` that
+# bypasses the class wrapper, or created before install). Weak: never keeps an optimizer alive.
+
+_OPT_REGISTRY: "weakref.WeakSet[Any]" = weakref.WeakSet()
+_STEP_HOOK: list[Any] = []                 # [RemovableHandle] while installed
+_GC_SWEEP_ON_UNINSTALL = True              # test knob: False -> invalidate the step-hook registry only
+_GRAPH_NONE_ATTRS = ("cg_graph", "cg_phase_graphs", "cg_key", "cg_phase_key", "cg_last_key")
+_GRAPH_COUNT_ATTRS = ("cg_capture_count", "cg_mono_capture_count", "cg_phase_capture_count")
+_WARM_SET_ATTRS = ("cg_warmed_streams", "warmed_streams", "_canon_warmed_streams", "_sb_warmed_streams")
+_CADAMW_PLAN_ATTRS = ("_fast_plan", "_wave2_cadamw_plan")
+
+
+def _graph_opt_types() -> tuple[type, ...]:
+    """(MuonOptimizer, CautiousAdamW) among the LOADED modules (an unloaded module has no live instances)."""
+    out = []
+    for mod_name, cls_name in (("second_opt.optimizers.muon", "MuonOptimizer"), ("second_opt.optimizers.common", "CautiousAdamW")):
+        c = getattr(sys.modules.get(mod_name), cls_name, None)
+        if isinstance(c, type):
+            out.append(c)
+    return tuple(out)
+
+
+def _registry_step_pre_hook(opt: Any, _args: Any, _kwargs: Any) -> None:
+    if _ACTIVE:
+        t = _graph_opt_types()
+        if t and isinstance(opt, t):
+            try:
+                _OPT_REGISTRY.add(opt)
+            except TypeError:                  # not weak-referenceable / unhashable: the gc sweep still finds it
+                pass
+    return None
+
+
+def _install_step_registry_hook() -> None:
+    if not _STEP_HOOK:
+        from torch.optim.optimizer import register_optimizer_step_pre_hook
+        _STEP_HOOK.append(register_optimizer_step_pre_hook(_registry_step_pre_hook))
+
+
+def g13_register_optimizer(opt: Any) -> None:
+    """Explicitly register an optimizer (any Muon / C-AdamW) for final-uninstall graph invalidation."""
+    _OPT_REGISTRY.add(opt)
+
+
+def _drop_plan_graphs(pl: Any) -> None:
+    for a in _GRAPH_NONE_ATTRS:
+        if hasattr(pl, a):
+            setattr(pl, a, None)
+    for a in _GRAPH_COUNT_ATTRS:
+        if hasattr(pl, a):
+            setattr(pl, a, 0)
+    if hasattr(pl, "cg_warmup_done"):
+        pl.cg_warmup_done = False
+    for a in _WARM_SET_ATTRS:
+        s = getattr(pl, a, None)
+        if isinstance(s, set):
+            s.clear()
+
+
+def invalidate_optimizer_cudagraphs(opt: Any) -> int:
+    """Drop every cached CUDA graph (+ keys, capture caps, warm-up gates) of one Muon / C-AdamW. Returns #plans."""
+    n = 0
+    muon_t = getattr(sys.modules.get("second_opt.optimizers.muon"), "MuonOptimizer", None)
+    if isinstance(muon_t, type) and isinstance(opt, muon_t):
+        inv = getattr(opt, "_invalidate_cudagraphs", None)
+        if callable(inv):
+            inv()
+        plans = getattr(opt, "_group_plans", None)
+        for pl in (plans.values() if isinstance(plans, dict) else ()):
+            _drop_plan_graphs(pl)
+            n += 1
+    cad_t = getattr(sys.modules.get("second_opt.optimizers.common"), "CautiousAdamW", None)
+    if isinstance(cad_t, type) and isinstance(opt, cad_t):
+        for a in _CADAMW_PLAN_ATTRS:
+            pl = getattr(opt, a, None)
+            if pl is not None:
+                _drop_plan_graphs(pl)
+                n += 1
+    return n
+
+
+def _live_graph_optimizers() -> list[Any]:
+    found: dict[int, Any] = {id(o): o for o in list(_OPT_REGISTRY)}
+    t = _graph_opt_types()
+    if _GC_SWEEP_ON_UNINSTALL and t:
+        import gc
+        for o in gc.get_objects():
+            if issubclass(type(o), t):
+                found.setdefault(id(o), o)
+    return list(found.values())
+
+
+def _release_graphs_and_scratch() -> None:
+    """Final uninstall (under `_LOCK`): sync -> invalidate every live Muon / C-AdamW graph -> `_BUFS.clear()`."""
+    capturing = bool(torch.cuda.is_available() and torch.cuda.is_initialized() and torch.cuda.is_current_stream_capturing())
+    if not capturing:
+        for dev in sorted({k[0] for k in _BUFS if isinstance(k[0], int)}):
+            torch.cuda.synchronize(dev)        # no in-flight replay / launch still reads a scratch we are freeing
+    opts = _live_graph_optimizers()
+    plans = sum(invalidate_optimizer_cudagraphs(o) for o in opts)
+    _STATS["graph_invalidated_optimizers"] = _STATS.get("graph_invalidated_optimizers", 0) + len(opts)
+    _STATS["graph_invalidated_plans"] = _STATS.get("graph_invalidated_plans", 0) + plans
+    if capturing:                              # never free memory a capture in progress may reference
+        _STATS["bufs_kept_capturing"] = _STATS.get("bufs_kept_capturing", 0) + 1
+    else:
+        _STATS["bufs_released"] = _STATS.get("bufs_released", 0) + len(_BUFS)
+        _BUFS.clear()
+    _OPT_REGISTRY.clear()
+    while _STEP_HOOK:
+        _STEP_HOOK.pop().remove()
 
 
 @contextlib.contextmanager
@@ -856,4 +999,4 @@ def g13_det_muon_zclip_status() -> dict[str, Any]:
 
 __all__ = ["install_g13_det_muon_zclip", "uninstall_g13_det_muon_zclip", "g13_det_muon_zclip", "g13_det_muon_zclip_status",
            "g13_register_det_bf16_zclip_comm_hook", "g13_det_bf16_zclip_comm_hook", "g13_det_state_class",
-           "g13_verify_ddp_deterministic", "G13_HOOK_NAME"]
+           "g13_verify_ddp_deterministic", "G13_HOOK_NAME", "invalidate_optimizer_cudagraphs", "g13_register_optimizer"]

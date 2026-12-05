@@ -349,3 +349,127 @@ def test_uninstall_without_optimizer_invalidates_remembered_cpu(monkeypatch) -> 
     g14o.uninstall_g14_opt_step(route_bias=False)                 # 1 -> 0 without optimizer
     assert set(map(id, calls[1:])) == {id(o1), id(o2)} and g14o._STATE["syrk"] == 0
     g14o._SEEN_OPTS.clear()
+
+
+# ----------------------------------------------------------------------------- G17 Fix #4a regression tests
+
+
+def test_tensors_overlap_cpu() -> None:
+    base = torch.zeros(4, 64, 64)
+    assert g14o._tensors_overlap(base, base)
+    assert g14o._tensors_overlap(base[1:3], base[2:4])                      # partial overlap
+    assert not g14o._tensors_overlap(base[0:2], base[2:4])                  # disjoint halves of one storage
+    assert g14o._tensors_overlap(base[:, :, :32], base[:, :, 32:])          # interleaved strided views (conservative)
+    assert g14o._tensors_overlap(base.transpose(1, 2), base)                # same bytes, other strides
+    assert not g14o._tensors_overlap(base, torch.zeros(4, 64, 64))         # different storages
+    assert not g14o._tensors_overlap(base[0:0], base)                       # empty never overlaps
+    assert not g14o._tensors_overlap(base, None)
+    flat = torch.zeros(1000)
+    assert g14o._tensors_overlap(flat[10:20], flat[19:30]) and not g14o._tensors_overlap(flat[10:20], flat[20:30])
+    # two distinct storage objects aliasing one allocation (DLPack round trip): still detected by byte spans
+    alias = torch.utils.dlpack.from_dlpack(torch.utils.dlpack.to_dlpack(flat[100:200]))
+    assert g14o._tensors_overlap(alias, flat[150:160])
+    assert g14o._alias_out_ok(base, base) and not g14o._alias_out_ok(base, base.float()[:, :, :32])
+    assert not g14o._alias_out_ok(base, base.view(torch.int32))
+
+
+@pytest.mark.skipif(not CUDA, reason="CUDA required")
+def test_bf16_2pow127_diagonal_no_overflow() -> None:
+    """Diagonal values near the FP32 / BF16 max (2.25e38 = 1.32 * 2^127): halve-before-sum keeps them finite where
+    `0.5 * (acc + acc^T)` overflows (2 * 2.25e38 > FP32 max); off-diagonal / non-overflow entries unchanged."""
+    s_big = torch.tensor(1.5e19, dtype=torch.bfloat16)
+    sq = (s_big.double() ** 2).float()                       # exact single-product FP32 accumulator value
+    assert torch.isfinite(sq) and not torch.isfinite(sq * 2)
+    exp = sq.to(torch.bfloat16).cuda()
+    # syrk: X = s in column 0 of every row -> X X^T = s^2 everywhere (diagonal tiles symmetrized)
+    K, R, C = 3, 2048, 128
+    X = torch.zeros(K, R, C, dtype=torch.bfloat16, device="cuda")
+    X[:, :, 0] = s_big
+    assert g14o.syrk_supported(X, None, square=False)
+    out = g14o.g14_batched_syrk_bf16(X)
+    torch.cuda.synchronize()
+    assert bool(torch.isfinite(out.float()).all()) and bool((out == exp).all())
+    old = g14o._SLOTS["w3_syrk"].original()(X, use_tma=True)                # unfixed upstream reference
+    assert not bool(torch.isfinite(old.float().diagonal(dim1=1, dim2=2)).all())   # the bug the fix removes
+    # poly: A with symmetric off-diagonal pairs (i, i^1) = s -> A^2 = s^2 I (diag acc ~ 1.32 * 2^127)
+    A = torch.zeros(K, R, R, dtype=torch.bfloat16, device="cuda")
+    idx = torch.arange(R, device="cuda")
+    A[:, idx, idx ^ 1] = s_big
+    outp = g14o.g14_batched_ns_poly_from_A(A, 1.0, 1.0, 1.0)
+    torch.cuda.synchronize()
+    d = outp.diagonal(dim1=1, dim2=2)
+    assert bool(torch.isfinite(outp.float()).all()) and bool((d == exp).all())
+    assert bool((outp[:, idx, idx ^ 1] == s_big.cuda()).all())
+
+
+@pytest.mark.skipif(not CUDA, reason="CUDA required")
+def test_poly_diagonal_order_is_bA_plus_cA2_then_aI() -> None:
+    """A = 2^15 I, (a, b, c) = (1, 2^15, -1): exact (b A + c A^2) + a = (2^30 - 2^30) + 1 = 1, whereas the wrong order
+    (a + b A) + c A^2 = (1 + 2^30) - 2^30 = 0 in FP32 (BF16-visible difference)."""
+    K, R = 3, 2048
+    A = torch.zeros(K, R, R, dtype=torch.bfloat16, device="cuda")
+    A.diagonal(dim1=1, dim2=2).fill_(2.0 ** 15)
+    out = g14o.g14_batched_ns_poly_from_A(A, 1.0, 2.0 ** 15, -1.0)
+    ref = g14o._SLOTS["w3_poly"].original()(A, 1.0, 2.0 ** 15, -1.0, use_tma=True)
+    torch.cuda.synchronize()
+    assert bool((out.diagonal(dim1=1, dim2=2) == 1.0).all())
+    off = out.clone()
+    off.diagonal(dim1=1, dim2=2).zero_()
+    assert int(off.float().abs().sum()) == 0 and _ndiff(out, ref) == 0
+    wrong = (torch.tensor(1.0) + torch.tensor(2.0 ** 30)) + torch.tensor(-(2.0 ** 30))
+    assert float(wrong) == 0.0                                              # the order matters for this input
+
+
+@pytest.mark.skipif(not CUDA, reason="CUDA required")
+def test_aliased_out_never_corrupts_input() -> None:
+    torch.manual_seed(11)
+    a, b, c = COEFFS[0]
+    X = (torch.randn(8, 2048, 2048, device="cuda") / 2048 ** 0.5).to(torch.bfloat16)
+    A = g14o._SLOTS["w3_syrk"].original()(X, use_tma=True)
+    ref_s = g14o.g14_batched_syrk_bf16(X)
+    ref_p = g14o.g14_batched_ns_poly_from_A(A, a, b, c)
+    Xa, Aa = X.clone(), A.clone()
+    r = g14o.g14_batched_syrk_bf16(Xa, out=Xa)                             # out IS the input
+    assert r is Xa and _ndiff(Xa, ref_s) == 0
+    r = g14o.g14_batched_ns_poly_from_A(Aa, a, b, c, out=Aa)
+    assert r is Aa and _ndiff(Aa, ref_p) == 0
+    big = torch.zeros(9, 2048, 2048, device="cuda", dtype=torch.bfloat16)  # partial overlap (shifted by 1 matrix)
+    big[:8].copy_(A)
+    r = g14o.g14_batched_ns_poly_from_A(big[:8], a, b, c, out=big[1:])
+    assert _ndiff(big[1:], ref_p) == 0
+    # a mis-typed / mis-shaped aliasing out is rejected (no silent cast through copy_)
+    with pytest.raises(ValueError):
+        g14o.g14_batched_ns_poly_from_A(A, a, b, c, out=A.view(torch.int16))
+    with pytest.raises(ValueError):
+        g14o.g14_batched_syrk_bf16(X, out=X[:4])
+    w3 = importlib.import_module(_W3)
+    g14o.install_g14_opt_step(syrk=True, route_bias=False)
+    try:
+        g14o.G14O_STATS.clear()
+        Aa = A.clone()
+        w3.triton_batched_ns_poly_from_A(Aa, a, b, c, out=Aa)               # through the installed drop-in
+        Xa = X.clone()
+        w3.triton_batched_syrk_bf16(Xa, out=Xa)
+        assert _ndiff(Aa, ref_p) == 0 and _ndiff(Xa, ref_s) == 0
+        assert g14o.G14O_STATS.get("poly_alias_copy") == 1 and g14o.G14O_STATS.get("syrk_alias_copy") == 1
+    finally:
+        g14o.uninstall_g14_opt_step(syrk=True, route_bias=False)
+    torch.cuda.synchronize()
+
+
+@pytest.mark.skipif(not CUDA, reason="CUDA required")
+def test_bias_prop_under_inference_mode() -> None:
+    orig = g14o._SLOTS["layers_bias_prop"].original()
+    torch.manual_seed(12)
+    cnt = torch.randint(0, 50000, (4, 64), device="cuda")
+    with torch.inference_mode():
+        b1 = torch.randn(4, 64, device="cuda") * 0.01                       # inference tensors (no version counter)
+        b2 = b1.clone()
+        assert b2.is_inference()
+        orig(b1, cnt, rate=0.01)
+        g14o.g14_update_lossfree_bias_prop(b2, cnt, rate=0.01)              # must not raise
+    assert _ndiff(b1, b2) == 0
+    b3 = torch.randn(4, 64, device="cuda")                                   # normal tensor still bumps _version
+    v0 = b3._version
+    g14o.g14_update_lossfree_bias_prop(b3, cnt, rate=0.01)
+    assert b3._version > v0

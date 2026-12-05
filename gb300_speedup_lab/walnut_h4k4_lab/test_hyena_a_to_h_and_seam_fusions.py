@@ -1143,3 +1143,44 @@ def test_ptxas_sm103a_zero_spills_all_g1_kernels() -> None:
                 )
         ptx_file.unlink(missing_ok=True)
         cubin_file.unlink(missing_ok=True)
+
+
+# G17-A1 Fix #5: inference-mode leak regression (cached sentinel / SR seed buffer never born as inference tensors)
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_g17a1_inference_mode_never_leaks_cached_inference_tensors() -> None:
+    """A Seam-2 / prefix-split call under `torch.inference_mode()` must not first-create any persistent cached
+    tensor (empty sentinel, upstream GPU SR seed buffer) as an inference tensor: later grad-mode training would
+    `save_for_backward` the sentinel / in-place-advance the seed buffer and raise."""
+    dev = torch.device("cuda")
+    B, T, C, C_k, H, W = 1, 4, 256, 32, 16, 16
+    torch.manual_seed(17)
+    mk = lambda *s_, dt=torch.bfloat16: torch.randn(*s_, device=dev, dtype=dt)  # noqa: E731
+    h, kt, st, v = mk(B, T, C, H, W), mk(1, C_k, 2 * T - 1), mk(C, dt=torch.float32), mk(B, T, H, W, C)
+    ow = torch.ones(C, device=dev)
+    wo = (mk(C, C) * 0.05).requires_grad_(True)
+    saved_seed = dict(_so_nv4m._GPU_SR_SEED_BUFS)
+    saved_sent = dict(g1._G1_EMPTY_SENTINELS)
+    try:
+        _so_nv4m._GPU_SR_SEED_BUFS.clear()  # force first touch inside inference_mode
+        g1._G1_EMPTY_SENTINELS.clear()
+        with torch.inference_mode():
+            g1.fused_hyena_split_prefix_pending(mk(B, 4 + T * H * W, C), None, 4, (T, H, W))
+            g1.hyena_q3_post_fft_nvfp4_wo_btchw(h, kt, st, v, ow, wo, use_rht=True)
+        torch.cuda.synchronize()
+        assert g1._G1_EMPTY_SENTINELS and not any(t.is_inference() for t in g1._G1_EMPTY_SENTINELS.values())
+        print(f"  [g17a1 inference leak] sentinels={len(g1._G1_EMPTY_SENTINELS)} seed_bufs={len(_so_nv4m._GPU_SR_SEED_BUFS)}")
+        assert not any(t.is_inference() for t in _so_nv4m._GPU_SR_SEED_BUFS.values())
+        # Grad mode afterwards: full train (seed advance op) and frozen `wo` (sentinel saved for backward).
+        for wo_rg in (True, False):
+            hh = h.detach().clone().requires_grad_(True)
+            out = g1.hyena_q3_post_fft_nvfp4_wo_btchw(
+                hh, kt, st, v, ow, wo.detach().clone().requires_grad_(wo_rg), use_rht=True
+            )
+            out.float().square().mean().backward()
+            assert hh.grad is not None and torch.isfinite(hh.grad).all()
+        torch.cuda.synchronize()
+    finally:
+        _so_nv4m._GPU_SR_SEED_BUFS.clear()
+        _so_nv4m._GPU_SR_SEED_BUFS.update(saved_seed)
+        g1._G1_EMPTY_SENTINELS.clear()
+        g1._G1_EMPTY_SENTINELS.update(saved_sent)

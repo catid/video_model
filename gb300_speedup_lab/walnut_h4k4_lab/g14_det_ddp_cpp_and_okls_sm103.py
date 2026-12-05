@@ -29,7 +29,8 @@ Part 2 -- OKLS staging-buffer NaN root cause + fix
   `_ensure_stag_bg_buffers_` (re)allocates it -- on the allocating stream, BEFORE the queue path records
   `stag_bg_s_ready_ev`, so a background refresh can never race the zeroing. Step outputs stay bit-identical (tested).
   `zero_init_okls_staging_buffers(optimizer)` zero-fills already-allocated staging buffers of existing optimizers
-  (skipping buckets whose background refresh is in flight).
+  (never erasing queued / in-flight background-refresh state: launched slots are skipped, a queued slot keeps
+  its covariance snapshot `stag_bg_S_buf`).
 
 API: `install_g14_det_ddp_cpp_and_okls()` / `uninstall_g14_det_ddp_cpp_and_okls()` (refcounted, buried-safe) + context
 manager `g14_det_ddp_cpp_and_okls()`, `g14_status()`, `zero_init_okls_staging_buffers(optimizer)`,
@@ -230,8 +231,11 @@ struct G14State {
   void reset_step() {
     if (dirty_gpu_accum.exchange(false, std::memory_order_acq_rel)) {
       if (bucket_sq_buf.defined()) bucket_sq_buf.zero_();
-      if (bsq.defined()) bsq.zero_();
     }
+    // UNCONDITIONAL (G17-A1 #2): a successful ZClip finalize clears `dirty_gpu_accum` and zeroes only its 64 slots,
+    // so the private per-bucket sums must be cleared here every step (stale Bsq[b] of a bucket that does not fire
+    // next step -- fallback, DDP bucket rebuild -- could otherwise be folded into slot 63). 16 KiB memset, main stream.
+    if (bsq.defined()) bsq.zero_();
     buckets_accumulated.store(0, std::memory_order_relaxed);
     accum_numel.store(0, std::memory_order_relaxed);
     max_bucket_idx.store(-1, std::memory_order_relaxed);   // per-step: a DDP bucket rebuild may shrink the count
@@ -367,7 +371,9 @@ int64_t t_grid_ctas(int64_t n) { return grid_ctas(n); }
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   using namespace g14;
   m.attr("MAX_BUCKETS") = kMaxBuckets;
-  py::class_<G14State, std::shared_ptr<G14State>>(m, "G14State")
+  // module_local: each (src-hash / arch) build of this extension registers its OWN G14State type, so two loaded
+  // `.so`s never collide in pybind11's global type registry
+  py::class_<G14State, std::shared_ptr<G14State>>(m, "G14State", py::module_local())
       .def(py::init<c10::intrusive_ptr<c10d::ProcessGroup>, std::optional<at::Tensor>, int64_t, int>(), py::arg("process_group"),
            py::arg("bucket_sq_buf") = std::nullopt, py::arg("expected_trainable_numel") = 0, py::arg("world_size") = 0)
       .def("reset_step", &G14State::reset_step)
@@ -658,19 +664,52 @@ def iter_okls_dim_buckets(optimizer: Any) -> list[Any]:
 
 @torch.no_grad()
 def zero_init_okls_staging_buffers(optimizer: Any) -> int:
-    """Zero every allocated OKLS staging buffer (`stag_bg_*`, `stag_cg_*`) of every dim bucket reachable from
-    `optimizer`, skipping buckets whose background refresh is in flight. Staging buffers are scratch that is fully
-    written before any read, so step outputs are unchanged. Returns the number of buffers zeroed."""
+    """Zero the allocated OKLS staging buffers (`stag_bg_*`, `stag_cg_*`) of every dim bucket reachable from
+    `optimizer` WITHOUT ever erasing queued or in-flight background-refresh state. Returns the number of buffers zeroed.
+
+    `stag_bg_*` ownership (okls.py, read-only):
+      queue   `_enqueue_bg_refresh_if_needed_` (only when pending is None): `stag_bg_S_buf.copy_(S[sl])` (the QUEUED
+              covariance snapshot), records `stag_bg_s_ready_ev`, sets `pending(launched=False)`.
+      launch  `launch_pending_bg_refresh`: bg stream `wait_event(s_ready_ev)`, READS `S_buf`, WRITES P / P_bf16 /
+              Q_bf16 / s0 / s0_rsqrt (fully, before any read), records `stag_bg_done_ev`, sets `launched=True`.
+      consume steady path (step start): pending -> None; if launched, wait `done_ev` + `_commit_stag_bg_slice_` (reads
+              P / s0 / s0_rsqrt / P_bf16 / Q_bf16 on the main stream); unlaunched -> dropped (never read).
+      drop    general path / `_invalidate_steady_graphs` / `close` / `on_precision_switch` (unlaunched only): pending ->
+              None (launched ones are first joined with `wait_event(done_ev)`); `wait_bg_refresh` joins + `discard=True`
+              but KEEPS the pending object.
+    Hence, per bucket:
+      pending LAUNCHED (incl. discard / joined): skipped entirely -- the bg stream may still write every buffer.
+      pending QUEUED (launched=False): `stag_bg_S_buf` (the queued covariance, the slot's only live state) is NEVER
+              touched; the bg OUTPUT buffers (P, P_bf16, Q_bf16, s0, s0_rsqrt -- written by the bg body before any read)
+              and `stag_cg_*` are zeroed on the current stream ordered after `s_ready_ev` (current stream waits on it)
+              and `s_ready_ev` is re-recorded after the zeroing, so a later `launch_pending_bg_refresh` (whose bg
+              stream waits on the latest record) can never race the zero-fill. No `s_ready_ev` -> left untouched.
+      no pending: every staging buffer is free scratch (fully re-written before its next read) -> zeroed.
+    `stag_cg_*` is written and consumed inside one `_refresh_it_cancels_slice_` call (never pending state).
+    Step outputs are unchanged (tested bitwise, incl. zero-init between queue and launch)."""
     n = 0
     for db in iter_okls_dim_buckets(optimizer):
         pend = getattr(db, "stag_bg_pending", None)
         if pend is not None and getattr(pend, "launched", False):
             continue
-        for name in STAG_BG_NAMES + STAG_CG_NAMES:
-            t = getattr(db, name, None)
-            if isinstance(t, torch.Tensor) and t.numel():
-                t.zero_()
-                n += 1
+        names = STAG_BG_NAMES + STAG_CG_NAMES
+        if pend is not None:
+            names = tuple(nm for nm in names if nm != "stag_bg_S_buf")       # the queued covariance stays intact
+        ts = [t for t in (getattr(db, nm, None) for nm in names) if isinstance(t, torch.Tensor) and t.numel()]
+        if not ts:
+            continue
+        ev = cur = None
+        if pend is not None and any(t.is_cuda for t in ts):
+            ev = getattr(db, "stag_bg_s_ready_ev", None)
+            if ev is None:
+                continue                                     # cannot order vs a later launch: leave untouched
+            cur = torch.cuda.current_stream(next(t for t in ts if t.is_cuda).device)
+            cur.wait_event(ev)
+        for t in ts:
+            t.zero_()
+        n += len(ts)
+        if ev is not None:
+            ev.record(cur)
     return n
 
 

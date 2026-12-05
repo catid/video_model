@@ -80,7 +80,7 @@ from triton.experimental.gluon.language.nvidia.blackwell import (
 from triton.experimental.gluon.language.nvidia.ampere import async_copy
 from triton.experimental.gluon.nvidia.blackwell import TensorDescriptor
 
-__all__ = ["DEFAULT_CFG", "G14W_STATS", "g14_wgrad_dw1_gather", "g14_wgrad_dw2_gather", "get_g14w_compiled_kernels",
+__all__ = ["DEFAULT_CFG", "G14W_STATS", "cfg_valid", "g14_wgrad_dw1_gather", "g14_wgrad_dw2_gather", "get_g14w_compiled_kernels",
            "smem_bytes", "supported_dw1", "supported_dw2"]
 
 
@@ -386,6 +386,22 @@ def _stat(name: str) -> None:
     G14W_STATS[name] = G14W_STATS.get(name, 0) + 1
 
 
+def cfg_valid(cfg: dict | None = None) -> bool:
+    """Structural config guards (G17 Fix #4b): the kernel only instantiates NGW in (2, 4) gather warps; the (src,
+    gate) idx ring prefetches LA chunks ahead into IDXST slots, so 1 <= LA < IDXST; KS >= 1 S-tile experts; and the
+    cp.async row layout `BlockedLayout([RW // 32], [32], ...)` needs RW = BK // (NGW // 2) >= 32 and RW % 32 == 0.
+    Anything else is rejected (callers fall back to the reference path)."""
+    c = dict(DEFAULT_CFG, **(cfg or {}))
+    try:
+        ngw, la, idxst, ks, bk = (int(c[k]) for k in ("NGW", "LA", "IDXST", "KS", "BK"))
+    except (TypeError, ValueError, KeyError):
+        return False
+    if ngw not in (2, 4) or not (1 <= la < idxst) or ks < 1 or bk < 32:
+        return False
+    rw = bk // (ngw // (2 if ngw >= 2 else 1))
+    return rw >= 32 and rw % 32 == 0 and bk % rw == 0
+
+
 def smem_bytes(cfg: dict | None = None) -> int:
     """Static SMEM estimate: operand ring + idx rings + barriers + epilogue layout-conversion scratch."""
     c = dict(DEFAULT_CFG, **(cfg or {}))
@@ -420,6 +436,8 @@ def _lpt_order(offs: torch.Tensor) -> torch.Tensor:
 
 def _launch(a, b, gather_a, src, gate_r, offs, order, out, cfg):
     """dW[e] = A[rows_e]^T @ B[rows_e]; A = a[src] (gather_a) else B = b[src]; gate==0 rows of the gathered one = 0."""
+    if not cfg_valid(cfg):  # defensive: every public entry point already falls back on an invalid config
+        raise ValueError(f"g14 wgrad gather v2: invalid config {cfg}")
     BK = cfg["BK"]
     e, m_dim, n_dim = out.shape
     g, d = (a, b) if gather_a else (b, a)
@@ -447,6 +465,8 @@ def _tma2d_ok(t: torch.Tensor) -> bool:
 def _common_ok(g, d, src, gate_r, offs, e, cfg) -> bool:
     """g: tensor gathered by src ([S, Dg]); d: direct operand ([R, Dd]); both bf16 CUDA on an sm_10x device."""
     c = dict(DEFAULT_CFG, **(cfg or {}))
+    if not cfg_valid(c):
+        return False
     if not all(torch.is_tensor(t) for t in (g, d, src, gate_r, offs)):
         return False
     if not (g.is_cuda and d.is_cuda and src.is_cuda and gate_r.is_cuda and offs.is_cuda):
