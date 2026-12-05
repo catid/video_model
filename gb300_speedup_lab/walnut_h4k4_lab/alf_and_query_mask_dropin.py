@@ -242,6 +242,15 @@ def set_walnut_h4k4_alf_active(model: nn.Module, active: bool) -> bool:
 
 QM_CARRY_MODES: tuple[str, ...] = ("legacy", "convex")
 QM_INDUCTOR_OPTIONS: dict[str, Any] = {"max_fusion_size": 16}
+# G17 (opt-in, NOT the default): with the Phase-9 QM-K2 config (16 queries = 8 FG + 8 BG) at the 8x8x512 training
+# shapes, `max_fusion_size=16` horizontally fuses the per-frame scalar-parameter grad reductions (r = B*Hp*Wp = 8,192)
+# into 255-register kernels with 70+ I/O buffers, a few of which spill 8..128 B under -O3 (pre-existing since G10's
+# 8-query tuning; 0 B at B=2 / B=4@384).  Capping the unique I/O buffers per fused kernel at 16 gives 0 B under -O3
+# for every autotuner-selected QM kernel at (B, Hp) in {(2, 32), (4, 24), (8, 32)}, but costs ~3 ms per 8x8x512 step
+# (QM region fwd+bwd 80.8/82.9 -> 83.5/86.6 ms; max_fusion_size 4/6, io 24/32/40/48 and persistent_reductions=False
+# each still leave an -O3 spill).  Set `QM_INDUCTOR_OPTIONS = dict(QM_INDUCTOR_OPTIONS_SPILL_FREE)` before compiling to
+# trade the ~3 ms for spill-free QM kernels.
+QM_INDUCTOR_OPTIONS_SPILL_FREE: dict[str, Any] = {"max_fusion_size": 16, "max_fusion_unique_io_buffers": 16}
 
 
 class G3QueryMaskRefinerLoop(QueryMaskRefinerLoop):
@@ -257,7 +266,7 @@ class G3QueryMaskRefinerLoop(QueryMaskRefinerLoop):
         `|q_t[i]| <= max(|q_0[i]|, sqrt(D_q) * max_i |w_new[i]|)` (no drift / blow-up / collapse over 1,000+ frames).
         `carry_mode = "legacy"` (class default, used by checkpoints / tests vs the base class) is the original
         `q_{t-1} + g * (q_cur - q_{t-1})` and bit-identical to `QueryMaskRefinerLoop`.
-      * void-safe prompt seeding: prompt pixels that are non-finite or `> 1.5` (e.g. `void_255`, or NaN-marked by
+      * void-safe prompt seeding: prompt pixels that are non-finite, `> 1.5` or `< -0.5` (e.g. `void_255`, or NaN-marked by
         `_g3_qm_forward(qm_prompt_ignore=...)`) are excluded from BOTH the FG readout and the BG/distractor
         readout (bit-identical to the base seeding when no pixel is void).
     """
@@ -267,9 +276,17 @@ class G3QueryMaskRefinerLoop(QueryMaskRefinerLoop):
     def _state_update(self, q_prev: torch.Tensor, q_cur: torch.Tensor) -> torch.Tensor:
         cand_n = self.state_norm_new(q_cur)
         gate_in = torch.cat([self.state_norm_prev(q_prev), cand_n], dim=-1)
-        g_f = torch.sigmoid(self.state_gate_proj(gate_in).float())
+        # FP32 mix for BF16 / FP16 / FP32 states (bit-identical to `.float()`); FP64 states stay FP64 (gradcheck)
+        acc = torch.promote_types(q_cur.dtype, torch.float32)
+        g_f = torch.sigmoid(self.state_gate_proj(gate_in).to(acc))
         if self.carry_mode == "convex":
-            return ((1.0 - g_f) * q_prev.float() + g_f * cand_n.float()).to(dtype=q_cur.dtype)
+            # G17 hardening (bit-identical whenever every value is finite): a non-finite candidate element (an
+            # overflowing / NaN `q_cur` from a pathological frame) or gate keeps the previous state element instead of
+            # poisoning the carry forever, so the convex norm bound holds for ANY input stream.
+            cand_f = cand_n.to(acc)
+            mix = (1.0 - g_f) * q_prev.to(acc) + g_f * cand_f
+            ok = torch.isfinite(mix)
+            return torch.where(ok, mix, q_prev.to(acc)).to(dtype=q_cur.dtype)
         g_t = g_f.to(dtype=q_cur.dtype)
         return q_prev + g_t * (q_cur - q_prev)
 
@@ -302,7 +319,7 @@ class G3QueryMaskRefinerLoop(QueryMaskRefinerLoop):
             pm = prompt_mask
         with _disable_autocast_ctx(k0.device):
             pm_raw = pm.float()
-            void_px = (~torch.isfinite(pm_raw)) | (pm_raw > 1.5)
+            void_px = (~torch.isfinite(pm_raw)) | (pm_raw > 1.5) | (pm_raw < -0.5)   # G17: negative labels void
             pm_f = torch.where(void_px, torch.zeros_like(pm_raw), pm_raw)
             if pm_f.shape[-2:] != (Hp, Wp):
                 m0_max = F.adaptive_max_pool2d(pm_f, (Hp, Wp)).reshape(B, N)
@@ -795,7 +812,8 @@ def compile_walnut_h4k4_g3_regions(
     if isinstance(ref, nn.Module) and getattr(ref, "_compiled_call_impl", None) is None:
         if eff_mode in ("default", "reduce-overhead"):
             # G10: inductor otherwise fuses the mask-logit logsumexp backward into a 255-reg reduction that spills
-            # 252..616 B on sm_103a; QM_INDUCTOR_OPTIONS keeps every QM kernel at 0/0/0 B (-O3 and RA2).
+            # 252..616 B on sm_103a; QM_INDUCTOR_OPTIONS keeps every QM kernel at 0/0/0 B (-O3 and RA2) at the G10
+            # shapes (see QM_INDUCTOR_OPTIONS_SPILL_FREE for the G17 8x8x512 QM-K2 residual).
             opts = dict(QM_INDUCTOR_OPTIONS)
             if eff_mode == "reduce-overhead":
                 opts["triton.cudagraphs"] = True
@@ -1120,32 +1138,46 @@ def build_walnut_h4k4_g3_optimizer(
 def _pool_qm_targets(
     target_masks: torch.Tensor, ignore_pixel_mask: torch.Tensor | None, shape: tuple[int, int, int, int, int]
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """`(tgt [B,T,1,Hp,Wp] fp32, void [B,T,1,Hp,Wp] bool)`: a coarse cell is void iff ANY of its pixels is ignored or
-    carries a non-finite target (`void_255`-masked / NaN / Inf lanes).  Full-res work is the same 2 passes as the
-    legacy loss (clamp + avg-pool; + max-pool of the ignore mask): non-finite and `> 1.5` (`void_255`) pixels propagate
-    into their cell's average as NaN and are detected there, then zeroed at coarse resolution (never reach a loss)."""
+    """`(tgt [B,T,1,Hp,Wp] fp32, void [B,T,1,Hp,Wp] bool)`: a coarse cell is void iff ANY of its pixels is void.
+
+    A pixel is void iff its target is non-finite, `> 1.5` (`void_255`) or `< -0.5` (negative ignore labels), or its
+    `ignore_pixel_mask` entry is non-finite or `> 0.5` (G17: a NaN ignore entry is void -- `NaN > 0.5` is False).
+    The void mask is an explicit bool computed BEFORE any arithmetic and max-pooled to the coarse grid; void pixels
+    are zeroed before the clamp + avg-pool, so correctness never depends on NaN surviving `clamp` / pooling (eager or
+    inductor).  Void cells are zeroed at coarse resolution and never reach a loss."""
     B, T, C, Hp, Wp = shape
     tgt = target_masks.float()
     if tgt.ndim == 4:
         tgt = tgt.unsqueeze(2)
+    void_px = (~torch.isfinite(tgt)) | (tgt > 1.5) | (tgt < -0.5)
+    tgt = torch.where(void_px, torch.zeros_like(tgt), tgt)
     if tgt.shape[2] > C:
         tgt = tgt.amax(dim=2, keepdim=True)
-    # `void_255`-style labels (> 1.5) are void even without an ignore mask (same rule as the QM seeding): mark them
-    # NaN, which propagates through clamp + avg-pool into their cell and is detected below
-    tgt = torch.where(tgt > 1.5, torch.full_like(tgt, float("nan")), tgt).clamp(0.0, 1.0)
+        void_px = void_px.any(dim=2, keepdim=True)
+    tgt = tgt.clamp(0.0, 1.0)
     H0, W0 = int(tgt.shape[-2]), int(tgt.shape[-1])
-    if (H0, W0) != (Hp, Wp):
-        tgt = F.adaptive_avg_pool2d(tgt.reshape(B * T, C, H0, W0), (Hp, Wp)).view(B, T, C, Hp, Wp)
-    void = ~torch.isfinite(tgt)
+    ign_c: torch.Tensor | None = None
     if ignore_pixel_mask is not None:
         ign = ignore_pixel_mask.to(device=tgt.device).float()
         if ign.ndim == 4:
             ign = ign.unsqueeze(2)
-        if ign.shape[2] > 1:
-            ign = ign.amax(dim=2, keepdim=True)
-        if ign.shape[-2:] != (Hp, Wp):
-            ign = F.adaptive_max_pool2d(ign.reshape(B * T, 1, ign.shape[-2], ign.shape[-1]), (Hp, Wp)).view(B, T, 1, Hp, Wp)
-        void = void | (ign > 0.5)
+        ign_v = (~torch.isfinite(ign)) | (ign > 0.5)
+        if ign_v.shape[2] > 1:
+            ign_v = ign_v.any(dim=2, keepdim=True)
+        if tuple(ign_v.shape[-2:]) == (H0, W0):
+            void_px = void_px | ign_v
+        elif tuple(ign_v.shape[-2:]) == (Hp, Wp):
+            ign_c = ign_v
+        else:
+            ign_c = F.adaptive_max_pool2d(ign_v.float().reshape(B * T, 1, ign_v.shape[-2], ign_v.shape[-1]),
+                                          (Hp, Wp)).view(B, T, 1, Hp, Wp) > 0.5
+    if (H0, W0) != (Hp, Wp):
+        tgt = F.adaptive_avg_pool2d(tgt.reshape(B * T, C, H0, W0), (Hp, Wp)).view(B, T, C, Hp, Wp)
+        void = F.adaptive_max_pool2d(void_px.float().reshape(B * T, C, H0, W0), (Hp, Wp)).view(B, T, C, Hp, Wp) > 0.5
+    else:
+        void = void_px
+    if ign_c is not None:
+        void = void | ign_c
     return torch.where(void, torch.zeros_like(tgt), tgt), void
 
 
@@ -1170,7 +1202,7 @@ def _qm_iso_terms(
     has = (n_valid > 0).float()
     if sample_weights is not None:
         sw = sample_weights.float().to(device=logits.device).reshape(B)
-        sw = torch.where(torch.isfinite(sw) & (n_valid > 0), sw, torch.zeros_like(sw))
+        sw = torch.where(torch.isfinite(sw) & (n_valid > 0), sw, torch.zeros_like(sw)).clamp_min(0.0)   # G17: w < 0 -> 0
     else:
         sw = has
     probs = torch.where(valid, torch.sigmoid(lg), zero)
@@ -1242,8 +1274,11 @@ def compute_qm_mask_loss_isolated(
             den = den.clone()
             torch.distributed.all_reduce(den, op=torch.distributed.ReduceOp.SUM, group=ddp_group)
             inv_ws = 1.0 / float(ws)
-    den = den * inv_ws
-    return 0.5 * num_bce / den[0].clamp_min(1.0) + 0.5 * num_dice / den[1].clamp_min(1e-6)
+    # G17 (bug-hunter #2655): clamp the GLOBAL denominators BEFORE the `/ world_size`, so DDP gradient averaging equals
+    # the single-rank concatenated batch also when 0 < D_global < world_size (bit-identical for world_size == 1)
+    den_bce = den[0].clamp_min(1.0) * inv_ws
+    den_dice = den[1].clamp_min(1e-6) * inv_ws
+    return 0.5 * num_bce / den_bce + 0.5 * num_dice / den_dice
 
 
 class VOSLossQ4Gen20DWithQMAux(nn.Module):
@@ -1830,6 +1865,7 @@ __all__ = [
     "G3_QM_OUT_GATE_GROUP",
     "QM_CARRY_MODES",
     "QM_INDUCTOR_OPTIONS",
+    "QM_INDUCTOR_OPTIONS_SPILL_FREE",
     "VOSLossQ4Gen20DWithQMAux",
     "WalnutH4K4G3StreamingModel",
     "apply_g1_fusions_preserving_g3_order",

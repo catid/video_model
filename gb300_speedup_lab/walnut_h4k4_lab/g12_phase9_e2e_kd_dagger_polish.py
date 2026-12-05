@@ -376,11 +376,13 @@ def _void_zero_targets(targets: torch.Tensor, ignore_pixel_mask: torch.Tensor | 
         return targets
     void = torch.zeros(targets.shape, dtype=torch.bool, device=targets.device)
     if ignore_pixel_mask is not None:
-        ign_t = ignore_pixel_mask.to(device=targets.device) > 0.5
+        ig = ignore_pixel_mask.to(device=targets.device).float()
+        ign_t = (~torch.isfinite(ig)) | (ig > 0.5)                       # G17: NaN-marked pixels are void
         void = void | (ign_t.unsqueeze(2) if ign_t.dim() == targets.dim() - 1 else ign_t).expand_as(targets)
     if valid_frame_mask is not None:
-        vf_t = valid_frame_mask.to(device=targets.device).reshape(targets.shape[0], targets.shape[1])
-        void = void | (vf_t <= 0.5).reshape(targets.shape[0], targets.shape[1], *([1] * (targets.dim() - 2)))
+        vf_t = valid_frame_mask.to(device=targets.device).float().reshape(targets.shape[0], targets.shape[1])
+        bad_f = (~torch.isfinite(vf_t)) | (vf_t <= 0.5)                  # G17: NaN frames are void
+        void = void | bad_f.reshape(targets.shape[0], targets.shape[1], *([1] * (targets.dim() - 2)))
     return torch.where(void, torch.zeros_like(targets), targets)
 
 
@@ -530,9 +532,12 @@ class G12E2EHarness:
             state = self.run_rollout(ep_frames, ep_prompt, t_end, step=step, ep_targets=ep_targets,
                                      ep_frame_void=ep_frame_void, ep_ignore=ep_ignore)
         win = self.rollout._window(ep_frames, t_end)
+        masked = ignore_pixel_mask is not None or valid_frame_mask is not None or sample_weights is not None
+        if masked:   # G17: NaN-safe canonical void masks shared by GT, QM aux and KD (see p7.sanitize_void_masks)
+            ignore_pixel_mask, valid_frame_mask, sample_weights, targets = p7.sanitize_void_masks(
+                targets, ignore_pixel_mask, valid_frame_mask, sample_weights)
         crit_masks = {k: v for k, v in (("ignore_pixel_mask", ignore_pixel_mask), ("valid_frame_mask", valid_frame_mask),
                                         ("sample_weights", sample_weights)) if v is not None}
-        targets = _void_zero_targets(targets, ignore_pixel_mask, valid_frame_mask)
         ign0 = ep_ign0 = None
         if ignore_pixel_mask is not None and self._has_qm:
             ign0 = (ignore_pixel_mask[:, 0] if ignore_pixel_mask.dim() == 4 else ignore_pixel_mask[:, 0, 0]).reshape(prompt_mask.shape)
@@ -554,17 +559,15 @@ class G12E2EHarness:
             s_s4, t_s4 = s_out.get("pass1_mask_logits_s4"), t_out.get("pass1_mask_logits_s4")
             if not (isinstance(s_s4, torch.Tensor) and isinstance(t_s4, torch.Tensor) and s_s4.shape == t_s4.shape):
                 s_s4, t_s4 = s_out["occ_logits"], s_out["occ_logits"].detach()
-            if valid_frame_mask is None:
+            if not masked:
                 kd_sum, kd_terms = b.kd_fn(s_out["mask_logits"], t_out["mask_logits"], s_out["occ_logits"], t_out["occ_logits"],
                                            s_s4, t_s4, s_out["phase7_feat"], t_out["feat"], b.kd_weights)
-            else:
-                if b._kd_fn_masked is None:
-                    b._kd_fn_masked = (torch.compile(p7.phase7_kd_terms_masked, fullgraph=True, dynamic=False)
-                                       if b.cfg.compile_kd else p7.phase7_kd_terms_masked)
-                kd_sum, kd_terms = b._kd_fn_masked(
+            else:   # G17: void pixels + lane weights + DDP-global denominators (compiled parts, sync outside)
+                kd_sum, kd_terms = b.kd_masked(
                     s_out["mask_logits"], t_out["mask_logits"], s_out["occ_logits"], t_out["occ_logits"],
-                    s_s4, t_s4, s_out["phase7_feat"], t_out["feat"], b.kd_weights,
-                    valid_frame_mask.reshape(frames.shape[0], frames.shape[1]))
+                    s_s4, t_s4, s_out["phase7_feat"], t_out["feat"],
+                    valid_frame_mask.reshape(frames.shape[0], frames.shape[1]) if valid_frame_mask is not None else None,
+                    ignore_pixel_mask, sample_weights)
             ep_loss, ep_parts = g11.endpoint_recovery_loss(
                 s_out["ep_mask_logits"], ep_targets[:, t_end : t_end + 1],
                 occ_logits=s_out["ep_occ_logits"],

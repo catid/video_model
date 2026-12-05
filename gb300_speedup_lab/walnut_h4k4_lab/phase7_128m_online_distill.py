@@ -1693,6 +1693,121 @@ def _bern_kl_frames(z_s: torch.Tensor, z_t: torch.Tensor, inv_tau: torch.Tensor,
     return kl.sum() / m.float().sum().clamp_min(1.0) / (inv_tau * inv_tau)
 
 
+def _kd_valid_mask(z: torch.Tensor, fv_b: torch.Tensor, ign_v: torch.Tensor | None) -> torch.Tensor:
+    """Bool validity of every element of a `[B, T, ...]` KD tensor: valid frame AND (for spatial tensors) no void
+    pixel in the element's footprint (`ign_v [B, T, H, W]` bool, max-pooled to the tensor's grid)."""
+    B, T = int(z.shape[0]), int(z.shape[1])
+    m = fv_b.reshape(B, T, *([1] * (z.dim() - 2)))
+    if ign_v is not None and z.dim() >= 4 and int(z.shape[-1]) > 1 and int(z.shape[-2]) > 1:
+        Hz, Wz = int(z.shape[-2]), int(z.shape[-1])
+        iv = ign_v
+        if tuple(iv.shape[-2:]) != (Hz, Wz):
+            iv = F.adaptive_max_pool2d(iv.float().reshape(B * T, 1, iv.shape[-2], iv.shape[-1]), (Hz, Wz)).reshape(B, T, Hz, Wz) > 0.5
+        m = m & ~iv.reshape(B, T, *([1] * (z.dim() - 4)), Hz, Wz)
+    return m.expand_as(z)
+
+
+def _kd_kl_parts(z_s: torch.Tensor, z_t: torch.Tensor, inv_tau: torch.Tensor, m: torch.Tensor,
+                 lane_w: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """`(sum_b w_b sum_valid KL, sum_b w_b n_valid_b)` with void / non-finite elements removed via `where`."""
+    zs = z_s.float() * inv_tau
+    zt = z_t.float() * inv_tau
+    m = m & torch.isfinite(zs) & torch.isfinite(zt)
+    zs = torch.where(m, zs, torch.zeros_like(zs))
+    zt = torch.where(m, zt, torch.zeros_like(zt))
+    pt = torch.sigmoid(zt)
+    kl = torch.where(m, F.softplus(zs) - F.softplus(zt) - pt * (zs - zt), torch.zeros_like(zs))
+    B = int(zs.shape[0])
+    num = (lane_w * kl.reshape(B, -1).sum(dim=1)).sum()
+    den = (lane_w * m.reshape(B, -1).float().sum(dim=1)).sum()
+    return num, den
+
+
+def phase7_kd_terms_masked_parts(
+    s_mask: torch.Tensor,
+    t_mask: torch.Tensor,
+    s_occ: torch.Tensor,
+    t_occ: torch.Tensor,
+    s_s4: torch.Tensor,
+    t_s4: torch.Tensor,
+    s_feat: torch.Tensor,
+    t_feat: torch.Tensor,
+    w: torch.Tensor,
+    frame_valid: torch.Tensor | None,           # [B, T] (1 = known frame, 0 / NaN = unknown_void frame) or None
+    ignore_pixel_mask: torch.Tensor | None = None,   # [B, T, H, W] (or [B, T, 1, H, W]); > 0.5 or non-finite = void
+    sample_weights: torch.Tensor | None = None,      # [B] (negative / non-finite -> 0)
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Pure-tensor (fullgraph-compilable) LOCAL `(nums[4], dens[4])` of the masked KD terms (mask, occ, s4 Bernoulli
+    KL at tau and the feature cosine): `num_k = sum_b w_b sum_{valid elems} term`, `den_k = sum_b w_b n_valid_b`.
+    Validity = valid frame AND no void pixel in the element's footprint AND finite student / teacher values."""
+    inv_tau = w[4]
+    B, T = int(s_mask.shape[0]), int(s_mask.shape[1])
+    if frame_valid is None:
+        fv_b = torch.ones((B, T), dtype=torch.bool, device=s_mask.device)
+    else:
+        fv = frame_valid.to(device=s_mask.device, dtype=torch.float32).reshape(B, T)
+        fv_b = torch.isfinite(fv) & (fv > 0.5)
+    ign_v = None
+    if ignore_pixel_mask is not None:
+        ig = ignore_pixel_mask.to(device=s_mask.device).float()
+        bad = (~torch.isfinite(ig)) | (ig > 0.5)                     # NaN-safe: a NaN ignore entry is void
+        if bad.dim() == 5:
+            bad = bad.any(dim=2)
+        ign_v = bad.reshape(B, T, bad.shape[-2], bad.shape[-1])
+    if sample_weights is None:
+        lane_w = torch.ones((B,), dtype=torch.float32, device=s_mask.device)
+    else:
+        sw = sample_weights.to(device=s_mask.device, dtype=torch.float32).reshape(B)
+        lane_w = torch.where(torch.isfinite(sw), sw, torch.zeros_like(sw)).clamp_min(0.0)
+    nums, dens = [], []
+    for zs, zt in ((s_mask, t_mask), (s_occ, t_occ), (s_s4, t_s4)):
+        n_, d_ = _kd_kl_parts(zs, zt, inv_tau, _kd_valid_mask(zs, fv_b, ign_v), lane_w)
+        nums.append(n_ / (inv_tau * inv_tau))
+        dens.append(d_)
+    sf = s_feat.float()
+    tf = t_feat.float()
+    if sf.shape[2:4] != tf.shape[2:4]:
+        Bf, Tf, Hs, Ws, D = sf.shape
+        tf = F.interpolate(
+            tf.reshape(Bf * Tf, tf.shape[2], tf.shape[3], D).permute(0, 3, 1, 2), size=(Hs, Ws),
+            mode="bilinear", align_corners=False,
+        ).permute(0, 2, 3, 1).reshape(Bf, Tf, Hs, Ws, D)
+    mf = _kd_valid_mask(sf[..., 0].unsqueeze(2), fv_b, ign_v).squeeze(2)          # [B, T, Hs, Ws]
+    mf = mf & torch.isfinite(sf).all(dim=-1) & torch.isfinite(tf).all(dim=-1)
+    cos = F.cosine_similarity(torch.where(mf.unsqueeze(-1), sf, torch.ones_like(sf)),
+                              torch.where(mf.unsqueeze(-1), tf, torch.ones_like(tf)), dim=-1, eps=1e-6)
+    nums.append((lane_w * torch.where(mf, 1.0 - cos, torch.zeros_like(cos)).reshape(B, -1).sum(dim=1)).sum())
+    dens.append((lane_w * mf.reshape(B, -1).float().sum(dim=1)).sum())
+    return torch.stack(nums), torch.stack(dens).detach()
+
+
+def phase7_kd_global_denoms(dens: torch.Tensor, *, sync_ddp_denoms: bool = True, ddp_group: Any = None,
+                            ddp_denoms_override: torch.Tensor | None = None,
+                            ddp_world_size_override: int = 0) -> torch.Tensor:
+    """Per-rank effective denominators `D_global / world_size` (ONE detached `all_reduce(SUM)` under DDP with
+    world_size > 1 and grad mode; identity otherwise), so DDP's gradient averaging yields the exact global-batch mean
+    -- uneven valid counts across ranks give the same result as one rank holding the concatenated batch."""
+    # The `>= 1` clamp is applied to the GLOBAL denominator BEFORE the `/ world_size` (bug-hunter #2655): clamping
+    # after the division would scale the DDP gradient by D/ws whenever 0 < D_global < world_size.
+    if ddp_denoms_override is not None and ddp_world_size_override > 0:
+        d = ddp_denoms_override.detach().to(device=dens.device, dtype=torch.float32)
+        return d.clamp_min(1.0) / float(ddp_world_size_override)
+    if (sync_ddp_denoms and torch.is_grad_enabled() and torch.distributed.is_available()
+            and torch.distributed.is_initialized()):
+        ws = torch.distributed.get_world_size(ddp_group)
+        if ws > 1:
+            d = dens.detach().clone()
+            torch.distributed.all_reduce(d, op=torch.distributed.ReduceOp.SUM, group=ddp_group)
+            return d.clamp_min(1.0) / float(ws)
+    return dens.clamp_min(1.0)
+
+
+def phase7_kd_finalize(nums: torch.Tensor, dens_eff: torch.Tensor, w: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """`dens_eff` from `phase7_kd_global_denoms` (already clamped to `>= 1` globally, then divided by world size)."""
+    terms = nums / dens_eff
+    return (terms * w[:4]).sum(), terms.detach()
+
+
 def phase7_kd_terms_masked(
     s_mask: torch.Tensor,
     t_mask: torch.Tensor,
@@ -1703,29 +1818,73 @@ def phase7_kd_terms_masked(
     s_feat: torch.Tensor,
     t_feat: torch.Tensor,
     w: torch.Tensor,
-    frame_valid: torch.Tensor,           # [B, T] (1 = labelled / known frame, 0 = unknown_void frame)
+    frame_valid: torch.Tensor | None,    # [B, T] (1 = labelled / known frame, 0 = unknown_void frame)
+    ignore_pixel_mask: torch.Tensor | None = None,
+    sample_weights: torch.Tensor | None = None,
+    *,
+    sync_ddp_denoms: bool = True,
+    ddp_group: Any = None,
+    ddp_denoms_override: torch.Tensor | None = None,
+    ddp_world_size_override: int = 0,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """`phase7_kd_terms` restricted to valid frames (G10 unknown_void isolation: void frames / lanes contribute 0
-    to every KD numerator AND denominator; an all-void batch gives exactly 0)."""
-    inv_tau = w[4]
-    fv = frame_valid.to(device=s_mask.device, dtype=torch.float32)
-    kd_mask = _bern_kl_frames(s_mask, t_mask, inv_tau, fv)
-    kd_occ = _bern_kl_frames(s_occ, t_occ, inv_tau, fv)
-    kd_s4 = _bern_kl_frames(s_s4, t_s4, inv_tau, fv)
-    sf = s_feat.float()
-    tf = t_feat.float()
-    if sf.shape[2:4] != tf.shape[2:4]:
-        B, T, Hs, Ws, D = sf.shape
-        tf = F.interpolate(
-            tf.reshape(B * T, tf.shape[2], tf.shape[3], D).permute(0, 3, 1, 2), size=(Hs, Ws),
-            mode="bilinear", align_corners=False,
-        ).permute(0, 2, 3, 1).reshape(B, T, Hs, Ws, D)
-    mf = (fv > 0.5).reshape(fv.shape[0], fv.shape[1], 1, 1).expand(sf.shape[:4])
-    cos = F.cosine_similarity(torch.where(mf.unsqueeze(-1), sf, torch.ones_like(sf)),
-                              torch.where(mf.unsqueeze(-1), tf, torch.ones_like(tf)), dim=-1, eps=1e-6)
-    feat = torch.where(mf, 1.0 - cos, torch.zeros_like(cos)).sum() / mf.float().sum().clamp_min(1.0)
-    terms = torch.stack([kd_mask, kd_occ, kd_s4, feat])
-    return (terms * w[:4]).sum(), terms.detach()
+    """`phase7_kd_terms` restricted to valid elements with batch-GLOBAL (DDP-synced) denominators (G17).
+
+    G10 unknown_void isolation (void frames / lanes contribute 0 to every KD numerator AND denominator; an all-void
+    batch gives exactly 0) + G17: void pixels (`ignore_pixel_mask`, NaN-safe), per-lane `sample_weights` (clamped
+    >= 0), non-finite student / teacher elements removed with `where`, and DDP-global denominators (one detached
+    all_reduce under grad mode, like `compute_qm_mask_loss_isolated`; every rank must call it in training steps).
+    For a fused training step compile `phase7_kd_terms_masked_parts` and call the two helpers outside the graph."""
+    nums, dens = phase7_kd_terms_masked_parts(s_mask, t_mask, s_occ, t_occ, s_s4, t_s4, s_feat, t_feat, w, frame_valid,
+                                              ignore_pixel_mask, sample_weights)
+    dens_eff = phase7_kd_global_denoms(dens, sync_ddp_denoms=sync_ddp_denoms, ddp_group=ddp_group,
+                                       ddp_denoms_override=ddp_denoms_override,
+                                       ddp_world_size_override=ddp_world_size_override)
+    return phase7_kd_finalize(nums, dens_eff, w)
+
+
+def sanitize_void_masks(
+    targets: torch.Tensor,
+    ignore_pixel_mask: torch.Tensor | None,
+    valid_frame_mask: torch.Tensor | None,
+    sample_weights: torch.Tensor | None,
+) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None, torch.Tensor]:
+    """G17 NaN-safe unknown_void canonicalisation (pure tensor ops, 0 host syncs) for the masked training path.
+
+    Returns `(ignore_pixel_mask [B,T,H,W] fp32 in {0,1}, valid_frame_mask [B,T] fp32 in {0,1} | None,
+    sample_weights [B] fp32 >= 0 | None, targets with every void label zeroed)`:
+      * a pixel is void iff its ignore entry is non-finite or `> 0.5`, OR its target is non-finite / `> 1.5`
+        (`void_255`) / `< -0.5` (negative ignore labels) on any channel -- `NaN > 0.5` is False, so the raw
+        comparison used to treat NaN-marked pixels as valid;
+      * a frame is valid iff its `valid_frame_mask` entry is finite and `> 0.5` (`NaN <= 0.5` is False too);
+      * non-finite / negative sample weights become 0.
+    The ignore mask is always materialised here (target-derived void pixels need it even when only a frame mask or
+    weights were given), so every downstream loss sees one consistent void set."""
+    B, T = int(targets.shape[0]), int(targets.shape[1])
+    H, W = int(targets.shape[-2]), int(targets.shape[-1])
+    tg = targets.float()
+    tvoid = (~torch.isfinite(tg)) | (tg > 1.5) | (tg < -0.5)
+    tvoid_px = tvoid.reshape(B, T, -1, H, W).any(dim=2)
+    if ignore_pixel_mask is not None:
+        ig = ignore_pixel_mask.to(device=targets.device).float()
+        bad = (~torch.isfinite(ig)) | (ig > 0.5)
+        if bad.dim() == 5:
+            bad = bad.any(dim=2)
+        ign_px = bad.reshape(B, T, H, W) | tvoid_px
+    else:
+        ign_px = tvoid_px
+    vf_ok = None
+    if valid_frame_mask is not None:
+        vf = valid_frame_mask.to(device=targets.device).float().reshape(B, T)
+        vf_ok = torch.isfinite(vf) & (vf > 0.5)
+    void = ign_px.reshape(B, T, *([1] * (targets.dim() - 4)), H, W).expand(targets.shape)
+    if vf_ok is not None:
+        void = void | (~vf_ok).reshape(B, T, *([1] * (targets.dim() - 2)))
+    targets = torch.where(void, torch.zeros_like(targets), targets)
+    sw = None
+    if sample_weights is not None:
+        s_ = sample_weights.to(device=targets.device).float().reshape(B)
+        sw = torch.where(torch.isfinite(s_), s_, torch.zeros_like(s_)).clamp_min(0.0)
+    return ign_px.float(), (vf_ok.float() if vf_ok is not None else None), sw, targets
 
 
 class Phase7DistillHarness:
@@ -1797,18 +1956,12 @@ class Phase7DistillHarness:
         of the student's QM query seeding; `valid_frame_mask` restricts every KD term to known frames.
         """
         self.optimizer.zero_grad(set_to_none=True)
+        masked = ignore_pixel_mask is not None or valid_frame_mask is not None or sample_weights is not None
+        if masked:
+            ignore_pixel_mask, valid_frame_mask, sample_weights, targets = sanitize_void_masks(
+                targets, ignore_pixel_mask, valid_frame_mask, sample_weights)
         crit_masks = {k: v for k, v in (("ignore_pixel_mask", ignore_pixel_mask), ("valid_frame_mask", valid_frame_mask),
                                         ("sample_weights", sample_weights)) if v is not None}
-        if ignore_pixel_mask is not None or valid_frame_mask is not None:
-            # unknown_void label values (255 / NaN / garbage) are never read by any loss: zero them where void
-            void = torch.zeros(targets.shape, dtype=torch.bool, device=targets.device)
-            if ignore_pixel_mask is not None:
-                ign_t = ignore_pixel_mask.to(device=targets.device) > 0.5
-                void = void | (ign_t.unsqueeze(2) if ign_t.dim() == targets.dim() - 1 else ign_t).expand_as(targets)
-            if valid_frame_mask is not None:
-                vf_t = valid_frame_mask.to(device=targets.device).reshape(targets.shape[0], targets.shape[1])
-                void = void | (vf_t <= 0.5).reshape(targets.shape[0], targets.shape[1], *([1] * (targets.dim() - 2)))
-            targets = torch.where(void, torch.zeros_like(targets), targets)
         with torch.amp.autocast("cuda", dtype=self.cfg.amp_dtype, enabled=self.device.type == "cuda"):
             t_out = self.teacher(frames, prompt_mask)
             if ignore_pixel_mask is not None:
@@ -1834,19 +1987,17 @@ class Phase7DistillHarness:
             if not (isinstance(s_s4, torch.Tensor) and isinstance(t_s4, torch.Tensor) and s_s4.shape == t_s4.shape):
                 s_s4 = s_out["occ_logits"]
                 t_s4 = s_out["occ_logits"].detach()     # KL(x || x) == 0 exactly: inert s4 term
-            if valid_frame_mask is None:
+            if not masked:
                 kd_sum, kd_terms = self.kd_fn(
                     s_out["mask_logits"], t_out["mask_logits"], s_out["occ_logits"], t_out["occ_logits"],
                     s_s4, t_s4, s_out["phase7_feat"], t_out["feat"], self.kd_weights,
                 )
             else:
-                if self._kd_fn_masked is None:
-                    self._kd_fn_masked = (torch.compile(phase7_kd_terms_masked, fullgraph=True, dynamic=False)
-                                          if self.cfg.compile_kd else phase7_kd_terms_masked)
-                kd_sum, kd_terms = self._kd_fn_masked(
+                kd_sum, kd_terms = self.kd_masked(
                     s_out["mask_logits"], t_out["mask_logits"], s_out["occ_logits"], t_out["occ_logits"],
-                    s_s4, t_s4, s_out["phase7_feat"], t_out["feat"], self.kd_weights,
-                    valid_frame_mask.reshape(frames.shape[0], frames.shape[1]),
+                    s_s4, t_s4, s_out["phase7_feat"], t_out["feat"],
+                    valid_frame_mask.reshape(frames.shape[0], frames.shape[1]) if valid_frame_mask is not None else None,
+                    ignore_pixel_mask, sample_weights,
                 )
             loss = float(self.cfg.w_gt) * loss_gt.float() + kd_sum
         loss.backward()
@@ -1857,6 +2008,19 @@ class Phase7DistillHarness:
             if isinstance(cs, torch.Tensor):
                 logs["clip_scale"] = cs.detach().clone()   # 0.0 => non-finite grads were guarded (step skipped)
         return logs
+
+    def kd_masked(self, s_mask: torch.Tensor, t_mask: torch.Tensor, s_occ: torch.Tensor, t_occ: torch.Tensor,
+                  s_s4: torch.Tensor, t_s4: torch.Tensor, s_feat: torch.Tensor, t_feat: torch.Tensor,
+                  frame_valid: torch.Tensor | None, ignore_pixel_mask: torch.Tensor | None,
+                  sample_weights: torch.Tensor | None) -> tuple[torch.Tensor, torch.Tensor]:
+        """Masked KD with batch-global denominators: the pure-tensor parts run as one fullgraph region
+        (`compile_kd`), the detached DDP denominator `all_reduce` (world_size > 1) and the division run outside it."""
+        if self._kd_fn_masked is None:
+            self._kd_fn_masked = (torch.compile(phase7_kd_terms_masked_parts, fullgraph=True, dynamic=False)
+                                  if self.cfg.compile_kd else phase7_kd_terms_masked_parts)
+        nums, dens = self._kd_fn_masked(s_mask, t_mask, s_occ, t_occ, s_s4, t_s4, s_feat, t_feat, self.kd_weights,
+                                        frame_valid, ignore_pixel_mask, sample_weights)
+        return phase7_kd_finalize(nums, phase7_kd_global_denoms(dens), self.kd_weights)
 
     def clip_and_step(self) -> None:
         """Optimizer step (+ post-step hooks).  NOTE: the production Walnut `okls` matrix optimizer
@@ -2005,6 +2169,11 @@ __all__ = [
     "Phase7FrozenTeacher",
     "Phase7DistillStudent",
     "phase7_kd_terms",
+    "phase7_kd_terms_masked",
+    "phase7_kd_terms_masked_parts",
+    "phase7_kd_global_denoms",
+    "phase7_kd_finalize",
+    "sanitize_void_masks",
     "Phase7DistillHarness",
     "init_single_rank_process_group",
     "wrap_student_ddp",

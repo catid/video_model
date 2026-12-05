@@ -2188,48 +2188,73 @@ def compute_qm_coarse_mask_loss(
     valid_frame_mask: torch.Tensor | None = None,
     sample_weights: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Lightweight FP32 BCE + Soft Dice auxiliary supervision on `qm_coarse_logits: [B, T, 1, Hp, Wp]`."""
+    """Lightweight FP32 BCE + Soft Dice auxiliary supervision on `qm_coarse_logits: [B, T, 1, Hp, Wp]`.
+
+    Legacy per-sample-mean semantics (the `qm_loss="legacy"` contract), G17-hardened:
+      * void pixels (non-finite / `> 1.5` / `< -0.5` targets, non-finite or `> 0.5` ignore entries) void their coarse
+        cell; void cells / frames are removed with `torch.where` (never `x * 0`: NaN / Inf can no longer leak into
+        the value or the gradient through `NaN * 0`);
+      * fully-void lanes (no valid cell) are excluded from the per-sample mean denominator (they used to dilute the
+        mean as zero-loss lanes); negative / non-finite `sample_weights` count as 0; an all-void batch gives 0.
+    Clean inputs (nothing void, finite weights) are bit-identical to the original implementation."""
     B, T, C, Hp, Wp = qm_coarse_logits.shape
     logits = qm_coarse_logits.float()
 
     tgt = target_masks.float()
     if tgt.ndim == 4:
         tgt = tgt.unsqueeze(2)
+    void_px = (~torch.isfinite(tgt)) | (tgt > 1.5) | (tgt < -0.5)
+    tgt = torch.where(void_px, torch.zeros_like(tgt), tgt)
     if tgt.shape[2] > C:
         tgt = tgt.amax(dim=2, keepdim=True)
+        void_px = void_px.any(dim=2, keepdim=True)
     if tgt.shape[-2:] != (Hp, Wp):
-        tgt = F.adaptive_avg_pool2d(tgt.reshape(B * T, C, tgt.shape[-2], tgt.shape[-1]), (Hp, Wp)).view(B, T, C, Hp, Wp)
+        H0, W0 = tgt.shape[-2], tgt.shape[-1]
+        tgt = F.adaptive_avg_pool2d(tgt.reshape(B * T, C, H0, W0), (Hp, Wp)).view(B, T, C, Hp, Wp)
+        void_c = F.adaptive_max_pool2d(void_px.float().reshape(B * T, C, H0, W0), (Hp, Wp)).view(B, T, C, Hp, Wp) > 0.5
+    else:
+        void_c = void_px
     tgt = tgt.clamp(0.0, 1.0)
 
-    valid = torch.ones((B, T, 1, Hp, Wp), device=logits.device, dtype=torch.float32)
+    valid_b = ~void_c
     if ignore_pixel_mask is not None:
         ign = ignore_pixel_mask.float()
         if ign.ndim == 4:
             ign = ign.unsqueeze(2)
-        if ign.shape[2] > 1:
-            ign = ign.amax(dim=2, keepdim=True)
-        if ign.shape[-2:] != (Hp, Wp):
-            ign = F.adaptive_max_pool2d(ign.reshape(B * T, 1, ign.shape[-2], ign.shape[-1]), (Hp, Wp)).view(B, T, 1, Hp, Wp)
-        valid = valid * (ign <= 0.5).float()
+        ign_v = ((~torch.isfinite(ign)) | (ign > 0.5)).float()
+        if ign_v.shape[2] > 1:
+            ign_v = ign_v.amax(dim=2, keepdim=True)
+        if ign_v.shape[-2:] != (Hp, Wp):
+            ign_v = F.adaptive_max_pool2d(ign_v.reshape(B * T, 1, ign_v.shape[-2], ign_v.shape[-1]), (Hp, Wp)).view(B, T, 1, Hp, Wp)
+        valid_b = valid_b & (ign_v <= 0.5)
     if valid_frame_mask is not None:
-        valid = valid * valid_frame_mask.float().view(B, T, 1, 1, 1)
+        vf = valid_frame_mask.float().view(B, T, 1, 1, 1)
+        valid_b = valid_b & torch.isfinite(vf) & (vf > 0.5)
+    valid = valid_b.float()
+    zero = torch.zeros_like(logits)
+    lg = torch.where(valid_b, logits, zero)
+    tg = torch.where(valid_b, tgt, zero)
 
     # Masked per-sample BCE
-    bce_map = F.binary_cross_entropy_with_logits(logits, tgt, reduction="none") * valid
-    bce_per = bce_map.sum(dim=(1, 2, 3, 4)) / valid.sum(dim=(1, 2, 3, 4)).clamp_min(1.0)
+    bce_map = torch.where(valid_b, F.binary_cross_entropy_with_logits(lg, tg, reduction="none"), zero)
+    n_valid = valid.sum(dim=(1, 2, 3, 4))
+    bce_per = bce_map.sum(dim=(1, 2, 3, 4)) / n_valid.clamp_min(1.0)
 
     # Masked per-sample Soft Dice
-    probs = torch.sigmoid(logits) * valid
-    tgt_v = tgt * valid
-    inter = (probs * tgt_v).sum(dim=(1, 2, 3, 4))
-    denom = probs.sum(dim=(1, 2, 3, 4)) + tgt_v.sum(dim=(1, 2, 3, 4))
+    probs = torch.where(valid_b, torch.sigmoid(lg), zero)
+    inter = (probs * tg).sum(dim=(1, 2, 3, 4))
+    denom = probs.sum(dim=(1, 2, 3, 4)) + tg.sum(dim=(1, 2, 3, 4))
     dice_per = 1.0 - (2.0 * inter + 1.0) / (denom + 1.0)
 
     loss_per = 0.5 * bce_per + 0.5 * dice_per
+    has = n_valid > 0
+    loss_per = torch.where(has, loss_per, torch.zeros_like(loss_per))
     if sample_weights is not None:
         sw = sample_weights.float().to(device=logits.device).view(B)
+        sw = torch.where(torch.isfinite(sw) & has, sw, torch.zeros_like(sw)).clamp_min(0.0)
         return (loss_per * sw).sum() / sw.sum().clamp_min(1e-6)
-    return loss_per.mean()
+    # all lanes valid -> exactly the legacy `mean`; otherwise the mean over lanes that carry any valid cell
+    return torch.where(has.all(), loss_per.mean(), loss_per.sum() / has.float().sum().clamp_min(1.0))
 
 
 _QM_DICT_MISSING = object()
