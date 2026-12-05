@@ -1754,4 +1754,16 @@
     - **🏆 vs Prior 4-Family Distilled Soup RAW WR (`79.6031%`, `#1747`)**: **`+0.2497 pp` HIGHER WITH ONE SINGLE MODEL!!**
   - **Trajectory**: `1h` (`step=3,356`) `78.9321%` (`MOSE 68.50%`) -> `2h` (`step=7,020`) `79.6997%` (`MOSE 70.0947%`, `flk5 0.07463`) -> `3h` FINAL (`step=10,864`, `swa_85`) **`79.8528%` (`MOSE 70.1012%`, `3-std 79.0802%`)**.
 
-_(Append `ripper_4g` `r78_w36p3`, `acorn_a` `r76` Fork D, & `cashew_a` `r79_w36p2` results below.)_
+### 🌋🏆 Wave-36 `W36-P2` BREAKTHROUGH (`+0.1726 pp` 5-ds, **`+0.6805 pp` MOSE**, **5/5 FLICKER REDUCTION `flk5 -0.00405`**, `0` Cost!) — `cashew_a` `r79_w36p2` (`#351`, `45m`, exact 2-key diff vs `#333`, `0` NaN, `comp_occ_gamma > 0` `150/150`!)
+- **Finding #213 — `cashew_a` (`server_2g`, `r79_w36p2_s1_384p_45m_vispre_occ015_zbias_server2g`, `45m = 2,700s`, isolated `wave36_worktree/`, exact 2-key diff vs `#333` `r72_w29_ctrl...server2g` [`seed=43`]: `loss.vis_pre_occ_weight: 0.0 -> 0.15` & `model.vis_pre_zero_bias: False -> True`, `last.ckpt` retained pending `@auditor` PASS)**:
+  - **Telemetry (Zero-Overhead Parity vs `#333`)**: `2,715` vs `2,728` stp (`8.03` vs `8.07 c/s`, `-0.48%`), `65.8G == 65.8G` VRAM, `recomp=0 == 0`, `dynamo=38 == 38`, `nan=0`, `win=raw` (`step=2,715`, `select_mix=69.0055%` vs `69.1060%`), `best.ckpt=555cc8733085e9a3` (`step=2,715`, `raw`, `max_abs_diff` vs `last.ckpt` `= 5.31e-8`, `ref_hw=[384,640]`), `co=+0.045294` (`150/150` consecutive `>0`!), **`vis_pre_mlp.2.bias = -0.00126`** (cleanly calibrated vs `+2.0` legacy bias!), `vpre` loss converged `0.2154 -> 0.0773`, `3×` `ema_soup_candidates` (`power_s015=775b0745ae74a017`, `power_s02=50d7d3ff7f9fb4e1`, `swa_90=b8ce681723fd9cd7`).
+  - **Exact Unrounded 5-Dataset Results vs `#333` (`67.5388% / 64.7250%`, `flk5=0.11540`, `Jdec5=0.13391`) — WINS 4/5 J&F, 5/5 FLICKER, & `Jdec5`!**:
+    - **`5-ds = 67.7114% (+0.1726 pp)` | `3-std = 64.8631% (+0.1381 pp)` | `flk5 = 0.11135 (-0.00405, 5/5 WINS!)` | `Jdec5 = 0.13247 (-0.00144)`**
+    - `D17 = 68.0761% (-0.3601 pp, flk=0.07669 [-0.00298], Jdec=0.19269 [-0.00410])`
+    - **`MOSE = 51.7782% (+0.6805 pp!! J +0.46, F +0.90, flk=0.18276 [-0.00048])`**
+    - **`YTVOS = 74.7349% (+0.0938 pp, flk=0.07954 [-0.00619], Jdec=0.09830 [-0.00568])`**
+    - **`AL-v1 = 72.8289% (+0.3614 pp, flk=0.09251 [-0.00798])`**
+    - **`AL-v2 = 71.1389% (+0.0875 pp, flk=0.12526 [-0.00259], Jdec=0.07186 [-0.00230])`**
+  - **Verdict**: **PROMOTE `W36-P2` (`vis_pre_occ_weight=0.15 + vis_pre_zero_bias=true`)!** Direct causal confirmation that fixing `@research-arch`'s inverted `0.259` AUROC `vis_pre_mlp` bug unlocks **`+0.68 pp` MOSE**, **`+0.36 pp` AL-v1**, and **all-5-dataset flicker reduction (`-0.00405`)** at `0` params / `0` VRAM / `0` graph-break cost!
+
+_(Append `ripper_4g` `r78_w36p3`, `acorn_a` `r76` Fork D, & `foureyes_4g` `r80_w36p1` results below.)_
