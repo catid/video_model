@@ -1,0 +1,342 @@
+diff --git a/b300_400m_scratch/src/second_opt/vos/attention_3d.py b/b300_400m_scratch/src/second_opt/vos/attention_3d.py
+--- a/b300_400m_scratch/src/second_opt/vos/attention_3d.py
++++ b/b300_400m_scratch/src/second_opt/vos/attention_3d.py
+@@ -1774,7 +1774,8 @@
+     capturing = bool(torch.cuda.is_current_stream_capturing())
+     amax_sink = _CUDNN_DEV_SCRATCH_CACHE.get(dev_idx)
+     if amax_sink is None:
+-        amax_sink = torch.empty((4,), device=device, dtype=torch.float32)
++        with torch.inference_mode(False):  # G18-C: never cache an inference tensor
++            amax_sink = torch.empty((4,), device=device, dtype=torch.float32)
+         if not capturing:
+             _CUDNN_DEV_SCRATCH_CACHE[dev_idx] = amax_sink
+     ws_buf = torch.empty((need,), device=device, dtype=torch.uint8)
+@@ -1788,11 +1789,12 @@
+         with _CUDNN_PLAN_LOCK:
+             t = _CUDNN_CONST_SCALARS_CACHE.get(dev_idx)
+             if t is None:
+-                t = torch.tensor(
+-                    [1.0 / float(FP8_E4M3_MAX), float(FP8_E4M3_MAX), 1.0],
+-                    device=device,
+-                    dtype=torch.float32,
+-                )
++                with torch.inference_mode(False):  # G18-C: never cache an inference tensor
++                    t = torch.tensor(
++                        [1.0 / float(FP8_E4M3_MAX), float(FP8_E4M3_MAX), 1.0],
++                        device=device,
++                        dtype=torch.float32,
++                    )
+                 _CUDNN_CONST_SCALARS_CACHE[dev_idx] = t
+     return t
+ 
+@@ -3104,7 +3106,8 @@
+     key = _s15_ring_key(ring)
+     ds = _S15_DS_RINGS.get(key)
+     if ds is None or ds.device != ring.device:
+-        ds = torch.zeros((S15_RING_SLOTS,), device=ring.device, dtype=torch.int32)
++        with torch.inference_mode(False):  # G18-C: never cache an inference tensor
++            ds = torch.zeros((S15_RING_SLOTS,), device=ring.device, dtype=torch.int32)
+         _S15_DS_RINGS[key] = ds
+         _s15_attach_ring_finalizer(ring, key)
+     return ds
+@@ -3138,7 +3141,8 @@
+ 
+ def create_s15_amax_ring(device: torch.device | str) -> torch.Tensor:
+     """Create a fresh `[4, 6]` `int32` delayed-amax ring for `S15` (`Q, K, V, dO`)."""
+-    ring = torch.zeros((S15_RING_NUM_SITES, S15_RING_SLOTS), device=device, dtype=torch.int32)
++    with torch.inference_mode(False):  # G18-C: never cache an inference tensor
++        ring = torch.zeros((S15_RING_NUM_SITES, S15_RING_SLOTS), device=device, dtype=torch.int32)
+     key = _s15_ring_key(ring)
+     old_fin = _S15_RING_FINALIZERS.pop(key, None)
+     if old_fin is not None:
+diff --git a/b300_400m_scratch/src/second_opt/vos/gmoe/gluon_tcgen05_moe.py b/b300_400m_scratch/src/second_opt/vos/gmoe/gluon_tcgen05_moe.py
+--- a/b300_400m_scratch/src/second_opt/vos/gmoe/gluon_tcgen05_moe.py
++++ b/b300_400m_scratch/src/second_opt/vos/gmoe/gluon_tcgen05_moe.py
+@@ -205,7 +205,8 @@
+     key = (dk[0], dk[1], stream_id)
+     o_buf = _LWR_WORKSPACE.get(key)
+     if o_buf is None or o_buf.numel() < need_o:
+-        o_buf = torch.empty((max(need_o, 1),), device=device, dtype=torch.bfloat16)
++        with torch.inference_mode(False):  # G18-C: never cache an inference tensor
++            o_buf = torch.empty((max(need_o, 1),), device=device, dtype=torch.bfloat16)
+         _LWR_WORKSPACE[key] = o_buf
+     return o_buf[:need_o].view(s, k, d), ready
+ 
+diff --git a/b300_400m_scratch/src/second_opt/vos/loss_kernels_q4.py b/b300_400m_scratch/src/second_opt/vos/loss_kernels_q4.py
+--- a/b300_400m_scratch/src/second_opt/vos/loss_kernels_q4.py
++++ b/b300_400m_scratch/src/second_opt/vos/loss_kernels_q4.py
+@@ -192,11 +192,12 @@
+     key = (device.type, device.index)
+     val = _DUMMY_CACHE.get(key)
+     if val is None:
+-        val = (
+-            torch.zeros((1,), dtype=torch.float32, device=device),
+-            torch.zeros((1,), dtype=torch.int32, device=device),
+-            torch.zeros((1,), dtype=torch.uint8, device=device),
+-        )
++        with torch.inference_mode(False):  # G18-C: never cache an inference tensor
++            val = (
++                torch.zeros((1,), dtype=torch.float32, device=device),
++                torch.zeros((1,), dtype=torch.int32, device=device),
++                torch.zeros((1,), dtype=torch.uint8, device=device),
++            )
+         if len(_DUMMY_CACHE) < _MAX_CACHE_ENTRIES:
+             _DUMMY_CACHE[key] = val
+     return val
+@@ -211,7 +212,8 @@
+     key = (shape, device.type, device.index)
+     t = _ONES_CACHE.get(key)
+     if t is None:
+-        t = torch.ones(shape, dtype=torch.float32, device=device)
++        with torch.inference_mode(False):  # G18-C: never cache an inference tensor
++            t = torch.ones(shape, dtype=torch.float32, device=device)
+         if len(_ONES_CACHE) < _MAX_CACHE_ENTRIES:
+             _ONES_CACHE[key] = t
+     return t
+@@ -235,7 +237,8 @@
+     if buf is not None:
+         _SCRATCH_CACHE.move_to_end(key)
+     else:
+-        buf = torch.empty(shape, dtype=dtype, device=device)
++        with torch.inference_mode(False):  # G18-C: never cache an inference tensor
++            buf = torch.empty(shape, dtype=dtype, device=device)
+         while len(_SCRATCH_CACHE) >= _MAX_SCRATCH_ENTRIES:
+             _SCRATCH_CACHE.popitem(last=False)
+         _SCRATCH_CACHE[key] = buf
+@@ -10794,7 +10797,8 @@
+         key = (bsz, t_len, h, w, device.type, device.index)
+         buf = self._zero_distractor_cache.get(key)
+         if buf is None:
+-            buf = torch.zeros((bsz, t_len, 1, h, w), dtype=torch.bool, device=device)
++            with torch.inference_mode(False):  # G18-C: never cache an inference tensor
++                buf = torch.zeros((bsz, t_len, 1, h, w), dtype=torch.bool, device=device)
+             if len(self._zero_distractor_cache) < _MAX_CACHE_ENTRIES:
+                 self._zero_distractor_cache[key] = buf
+         return buf
+diff --git a/b300_400m_scratch/src/second_opt/vos/metrics.py b/b300_400m_scratch/src/second_opt/vos/metrics.py
+--- a/b300_400m_scratch/src/second_opt/vos/metrics.py
++++ b/b300_400m_scratch/src/second_opt/vos/metrics.py
+@@ -49,7 +49,8 @@
+     kernel = _DISK_KERNEL_TORCH_CACHE.get(key)
+     if kernel is None:
+         k_np = _disk_kernel(r).astype(np.float32)
+-        kernel = torch.from_numpy(k_np).to(device=device, dtype=torch.float32).view(1, 1, 2 * r + 1, 2 * r + 1).contiguous()
++        with torch.inference_mode(False):  # G18-C: never cache an inference tensor
++            kernel = torch.from_numpy(k_np).to(device=device, dtype=torch.float32).view(1, 1, 2 * r + 1, 2 * r + 1).contiguous()
+         _DISK_KERNEL_TORCH_CACHE[key] = kernel
+     return kernel
+ 
+@@ -2572,7 +2573,8 @@
+         key = (device, value)
+         t = self._scalar_cache.get(key)
+         if t is None:
+-            t = torch.tensor(value, dtype=torch.float32, device=device)
++            with torch.inference_mode(False):  # G18-C: never cache an inference tensor
++                t = torch.tensor(value, dtype=torch.float32, device=device)
+             self._scalar_cache[key] = t
+         return t
+ 
+diff --git a/b300_400m_scratch/src/second_opt/vos/models.py b/b300_400m_scratch/src/second_opt/vos/models.py
+--- a/b300_400m_scratch/src/second_opt/vos/models.py
++++ b/b300_400m_scratch/src/second_opt/vos/models.py
+@@ -58,6 +58,22 @@
+     _HAS_TRITON as _ATTN_HAS_TRITON,
+ )
+ from second_opt.vos.hyena_nd import HyenaND3D
++
++
++def _no_inference_cache(x: Any) -> Any:
++    """G18-C: `x` with every inference tensor (also inside tuples) replaced by a normal clone.
++
++    A lazily-built cache entry first created under `torch.inference_mode()` would otherwise be an inference tensor and
++    break later grad-mode training ("Inference tensors cannot be saved for backward"). Eager-only: called inside the
++    `not torch.compiler.is_compiling()` cache branches, so Dynamo never traces it."""
++    if isinstance(x, torch.Tensor):
++        if x.is_inference():
++            with torch.inference_mode(False):
++                return x.clone()
++        return x
++    if isinstance(x, tuple):
++        return tuple(_no_inference_cache(v) for v in x)
++    return x
+ 
+ # Optional Gen 5 Triton correlation & convex upsample kernels (`src/second_opt/vos/corr_kernels.py`).
+ # Loaded lazily so `models.py` works identically with exact PyTorch fallbacks when unavailable.
+@@ -8991,9 +9007,11 @@
+         key = (T, HW, device.type, device.index)
+         mask = self._causal_mask_cache.get(key)
+         if mask is None:
+-            t_ids = torch.arange(T, device=device).repeat_interleave(HW)
+-            mask = (t_ids[:, None] >= t_ids[None, :]).view(1, 1, T * HW, T * HW)
+-            self._causal_mask_cache[key] = mask
++            with torch.inference_mode(False):  # G18-C: never cache an inference tensor
++                t_ids = torch.arange(T, device=device).repeat_interleave(HW)
++                mask = (t_ids[:, None] >= t_ids[None, :]).view(1, 1, T * HW, T * HW)
++            if not torch.compiler.is_compiling():  # G18-C: never cache an inference tensor
++                self._causal_mask_cache[key] = mask
+         return mask
+ 
+     def _apply_norm2_mlp_pair(
+@@ -10655,6 +10673,7 @@
+         yy, xx = torch.meshgrid(ys, xs, indexing="ij")
+         grid = torch.stack([yy, xx], dim=0).unsqueeze(0).contiguous()  # (1, 2, H8, W8)
+         if not torch.compiler.is_compiling():
++            grid = _no_inference_cache(grid)  # G18-C: never cache an inference tensor
+             self._grid_cache[(H8, W8, device.type, device.index)] = grid
+         return grid
+ 
+@@ -10838,6 +10857,7 @@
+         yy, xx = torch.meshgrid(ys, xs, indexing="ij")
+         pair = (xx.unsqueeze(0).contiguous(), yy.unsqueeze(0).contiguous())
+         if not torch.compiler.is_compiling():
++            pair = _no_inference_cache(pair)  # G18-C: never cache an inference tensor
+             self._grid_cache[(h, w, device.type, device.index)] = pair
+         return pair
+ 
+@@ -11779,6 +11799,7 @@
+             yy, xx = torch.meshgrid(ys, xs, indexing="ij")
+             base = torch.stack([xx, yy], dim=-1).unsqueeze(0).contiguous()  # (1, H8, W8, 2)
+             if not torch.compiler.is_compiling():
++                base = _no_inference_cache(base)  # G18-C: never cache an inference tensor
+                 self._grid_cache[key] = base
+         flow_nchw = u_flow_s16.detach().float().permute(0, 1, 4, 2, 3).reshape(B * T, 2, u_flow_s16.shape[2], u_flow_s16.shape[3])
+         flow_s8 = F.interpolate(flow_nchw, size=(H8, W8), mode="bilinear", align_corners=False)
+@@ -14431,6 +14452,7 @@
+         kv_cos = torch.cat([f_cos, f_cos], dim=0).contiguous()
+         kv_sin = torch.cat([f_sin, f_sin], dim=0).contiguous()
+         val = ((q_cos, q_sin), (kv_cos, kv_sin))
++        val = _no_inference_cache(val)  # G18-C: never cache an inference tensor
+         self._rope_cache[key] = val
+         return val
+ 
+@@ -14840,6 +14862,7 @@
+             kv_cos = torch.cat([kv_cos, ones], dim=0).contiguous()
+             kv_sin = torch.cat([kv_sin, zeros], dim=0).contiguous()
+         val = (q_rope, (kv_cos, kv_sin))
++        val = _no_inference_cache(val)  # G18-C: never cache an inference tensor
+         self._rope_cache[key] = val
+         return val
+ 
+@@ -16213,6 +16236,7 @@
+         yy, xx = torch.meshgrid(ys, xs, indexing="ij")
+         coords = torch.stack([yy, xx], dim=-1).reshape(1, 1, Hp * Wp, 2).contiguous()
+         if not torch.compiler.is_compiling():
++            coords = _no_inference_cache(coords)  # G18-C: never cache an inference tensor
+             self._coord_cache[(Hp, Wp, device.type, device.index)] = coords
+         return coords
+ 
+@@ -17091,6 +17115,7 @@
+         yy, xx = torch.meshgrid(ys, xs, indexing="ij")
+         coords = torch.stack([yy, xx], dim=-1).reshape(1, 1, Hp * Wp, 2).contiguous()
+         if not torch.compiler.is_compiling():
++            coords = _no_inference_cache(coords)  # G18-C: never cache an inference tensor
+             self._coord_cache[(Hp, Wp, device.type, device.index)] = coords
+         return coords
+ 
+@@ -19069,6 +19094,7 @@
+         yy, xx = torch.meshgrid(ys, xs, indexing="ij")
+         pair = (yy.contiguous(), xx.contiguous())
+         if not torch.compiler.is_compiling():
++            pair = _no_inference_cache(pair)  # G18-C: never cache an inference tensor
+             self._grid_cache[(Hp, Wp, device.type, device.index)] = pair
+         return pair
+ 
+@@ -19087,6 +19113,7 @@
+         tril = (idx.view(1, T) <= idx.view(T, 1)).float().unsqueeze(0).contiguous()  # (1, T, T)
+         pair = (in_prod, tril)
+         if not torch.compiler.is_compiling():
++            pair = _no_inference_cache(pair)  # G18-C: never cache an inference tensor
+             self._scan_mask_cache[(T, device.type, device.index)] = pair
+         return pair
+ 
+@@ -19265,6 +19292,7 @@
+         yy, xx = torch.meshgrid(ys, xs, indexing="ij")
+         grid = torch.stack([yy.reshape(-1), xx.reshape(-1)], dim=-1).contiguous()
+         if not torch.compiler.is_compiling():
++            grid = _no_inference_cache(grid)  # G18-C: never cache an inference tensor
+             self._ptr_grid_cache[(Hp, Wp, device.type, device.index)] = grid
+         return grid
+ 
+@@ -20912,6 +20940,7 @@
+         yy, xx = torch.meshgrid(ys, xs, indexing="ij")
+         pair = (yy.contiguous(), xx.contiguous())
+         if not torch.compiler.is_compiling():
++            pair = _no_inference_cache(pair)  # G18-C: never cache an inference tensor
+             self._grid_cache[(h, w, device.type, device.index)] = pair
+         return pair
+ 
+diff --git a/b300_400m_scratch/src/second_opt/vos/nvfp4_mlp.py b/b300_400m_scratch/src/second_opt/vos/nvfp4_mlp.py
+--- a/b300_400m_scratch/src/second_opt/vos/nvfp4_mlp.py
++++ b/b300_400m_scratch/src/second_opt/vos/nvfp4_mlp.py
+@@ -163,7 +163,8 @@
+ 
+ def create_nvfp4_amax_ring(device: torch.device | str) -> torch.Tensor:
+     """Allocate a fresh zeroed `[8, 6]` `int32` GPU `amax_ring` buffer (`192` bytes) with GC-safe tracking."""
+-    ring = torch.zeros((NVFP4_RING_NUM_SITES, NVFP4_RING_SLOTS), device=device, dtype=torch.int32)
++    with torch.inference_mode(False):  # G18-C: never cache an inference tensor
++        ring = torch.zeros((NVFP4_RING_NUM_SITES, NVFP4_RING_SLOTS), device=device, dtype=torch.int32)
+     key = _ring_key(ring)
+     old_fin = _RING_FINALIZERS.pop(key, None)
+     if old_fin is not None:
+@@ -204,7 +205,8 @@
+     dev_idx = 0 if device.index is None else int(device.index)
+     buf = _GPU_SR_SEED_BUFS.get(dev_idx)
+     if buf is None or buf.device != device:
+-        buf = torch.zeros((1,), device=device, dtype=torch.int32)
++        with torch.inference_mode(False):  # G18-C: never cache an inference tensor
++            buf = torch.zeros((1,), device=device, dtype=torch.int32)
+         _GPU_SR_SEED_BUFS[dev_idx] = buf
+     return buf
+ 
+diff --git a/b300_400m_scratch/src/second_opt/vos/nvfp4_qkv.py b/b300_400m_scratch/src/second_opt/vos/nvfp4_qkv.py
+--- a/b300_400m_scratch/src/second_opt/vos/nvfp4_qkv.py
++++ b/b300_400m_scratch/src/second_opt/vos/nvfp4_qkv.py
+@@ -161,7 +161,8 @@
+ 
+ def create_nvfp4_qkv_amax_ring(device: torch.device | str) -> torch.Tensor:
+     """Allocate a fresh zeroed `[16, 6]` `int32` GPU `amax_ring` (`384` bytes) with GC-safe seeding tracker."""
+-    ring = torch.zeros((NVFP4_QKV_RING_NUM_SITES, NVFP4_RING_SLOTS), device=device, dtype=torch.int32)
++    with torch.inference_mode(False):  # G18-C: never cache an inference tensor
++        ring = torch.zeros((NVFP4_QKV_RING_NUM_SITES, NVFP4_RING_SLOTS), device=device, dtype=torch.int32)
+     key = _ring_key(ring)
+     old_fin = _RING_FINALIZERS.pop(key, None)
+     if old_fin is not None:
+@@ -222,7 +223,8 @@
+     key = (device.index, dtype)
+     t = _EMPTY_SENTINELS.get(key)
+     if t is None:
+-        t = torch.empty((0,), device=device, dtype=dtype)
++        with torch.inference_mode(False):  # G18-C: never cache an inference tensor
++            t = torch.empty((0,), device=device, dtype=dtype)
+         _EMPTY_SENTINELS[key] = t
+     return t
+ 
+diff --git a/b300_400m_scratch/src/second_opt/vos/regional_compile.py b/b300_400m_scratch/src/second_opt/vos/regional_compile.py
+--- a/b300_400m_scratch/src/second_opt/vos/regional_compile.py
++++ b/b300_400m_scratch/src/second_opt/vos/regional_compile.py
+@@ -784,8 +784,10 @@
+         key = (bsz, t_len, h, w, device.type, device.index)
+         buf = self._zero_ignore_cache.get(key)
+         if buf is None:
+-            buf = torch.zeros((bsz, t_len, 1, h, w), dtype=torch.bool, device=device)
+-            self._zero_ignore_cache[key] = buf
++            with torch.inference_mode(False):  # G18-C: never cache an inference tensor
++                buf = torch.zeros((bsz, t_len, 1, h, w), dtype=torch.bool, device=device)
++            if not torch.compiler.is_compiling():  # G18-C: never cache an inference tensor
++                self._zero_ignore_cache[key] = buf
+         return buf
+ 
+     def _get_zero_distractor_mask(
+@@ -794,8 +796,10 @@
+         key = (bsz, t_len, h, w, device.type, device.index)
+         buf = self._zero_distractor_cache.get(key)
+         if buf is None:
+-            buf = torch.zeros((bsz, t_len, 1, h, w), dtype=torch.bool, device=device)
+-            self._zero_distractor_cache[key] = buf
++            with torch.inference_mode(False):  # G18-C: never cache an inference tensor
++                buf = torch.zeros((bsz, t_len, 1, h, w), dtype=torch.bool, device=device)
++            if not torch.compiler.is_compiling():  # G18-C: never cache an inference tensor
++                self._zero_distractor_cache[key] = buf
+         return buf
+ 
+     def _mask_loss_v1_core(
