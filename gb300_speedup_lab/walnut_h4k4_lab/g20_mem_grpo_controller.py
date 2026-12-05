@@ -18,6 +18,15 @@ Mem-GRPO trainer (offline over G19-A episode trajectories):
     zero-variance tie guard (A = 0.0 when std < eps); clipped surrogate + analytic Bernoulli KL to a frozen supervised
     reference policy `pi_ref`; token denominators made DDP-global (one detached all_reduce, floor BEFORE / world size).
 Online executor `run_controller_episode` drives the real 400M H4-K4 (G19-A `H4K4WindowModel`) with the controller.
+
+G21-A1 `p0_only` mode (`GRPOCfg.p0_only`, CLI `--p0-only`): P1 = spread and P2 = off are fixed (zero memory-write
+skipping -- Walnut's 593-object probe: skipping absent frames costs -0.80 pp -- and zero ROI zoom); only the causal P0
+presence gate is optimised, on the exact frame-level Walnut J&F of the executed output (no P1 proxy, no ROI cost), with
+the analytic Bernoulli KL to a calibrated (unweighted-BCE) supervised P0 `pi_ref`, and FRAME-level mean-centred group
+advantages (Dr. GRPO, no std division; exact credit: with P1 fixed the feature stream never depends on actions and the
+P0 output of frame t only changes r_t -- the episode-level advantage is kept for logging / tie guard); surrogate / KL /
+token counts run over the P0 head only (P1/P2 head rows get exactly zero gradient and stay bitwise untouched);
+`unknown_void_frames` (`apply_unknown_void`) are void -> exactly 0.0.
 """
 from __future__ import annotations
 
@@ -207,11 +216,49 @@ class GRPOCfg:
     seed: int = 0
     epochs: int = 1          # K inner updates per sampled group; K = 1 => ratio == 1 (REINFORCE with group-normalised
                              # advantages); K > 1 re-uses the sampled actions / old log-probs so the PPO clip binds
+                             # (the CLI / gates default to K = 2)
+    p0_only: bool = False    # G21-A1: P1 = spread (always write), P2 = off (never zoom); optimise ONLY the causal P0
+                             # presence gate on the exact frame-level Walnut J&F of the executed output (no P1 proxy,
+                             # no ROI cost); surrogate / KL / token count over the P0 head only (P1/P2 heads: 0 grad)
+
+
+def head_mask(cfg: GRPOCfg, device: torch.device | str = "cpu") -> torch.Tensor:
+    """[3] bool: which Bernoulli heads are optimised (all three, or P0 only under `p0_only`)."""
+    return torch.tensor([True, not cfg.p0_only, not cfg.p0_only], device=device)
+
+
+def apply_unknown_void(tab: EpisodeTable, unknown_void_frames: Any) -> EpisodeTable:
+    """Mark `unknown_void_frames` of ONE episode as void (`annotated = False` -> reward / advantage / KL / loss
+    contributions exactly 0.0).  Accepts the lab's frame-index list (clip frame indices, t = 0 is the prompt frame;
+    out-of-range ignored; G11 / G20-B1 convention) or a bool / float flag tensor over the T = T1 + 1 clip frames
+    (> 0.5 or non-finite = void, G20-A convention).  Integer tensors are ambiguous and rejected."""
+    if unknown_void_frames is None:
+        return tab
+    T1 = int(tab.annotated.shape[0])
+    if isinstance(unknown_void_frames, torch.Tensor):
+        v = unknown_void_frames
+        if not (v.dtype == torch.bool or v.is_floating_point()):
+            raise TypeError("unknown_void_frames: integer tensors are ambiguous; pass a frame-index list or bool / float flags")
+        if v.numel() != T1 + 1:
+            raise ValueError(f"unknown_void_frames flags: expected {T1 + 1} clip frames, got {v.numel()}")
+        vf = v.reshape(-1).to(torch.float64)
+        void = (~torch.isfinite(vf) | (vf > 0.5))[1:]
+    else:
+        void = torch.zeros(T1, dtype=torch.bool)
+        for t in unknown_void_frames:
+            t = int(t)
+            if 1 <= t <= T1:
+                void[t - 1] = True
+    return dataclasses.replace(tab, annotated=tab.annotated & ~void.to(tab.annotated.device))
 
 
 def frame_rewards(tab: EpisodeTable, a: torch.Tensor, cfg: GRPOCfg) -> torch.Tensor:
-    """a [G, T1, 3] {0,1} -> per-frame rewards [G, T1]; non-annotated frames are exactly 0.0 (`where`)."""
+    """a [G, T1, 3] {0,1} -> per-frame rewards [G, T1]; non-annotated frames are exactly 0.0 (`where`).
+    `p0_only`: r_t = exact Walnut J&F of the executed P0 output (base mask of the spread / no-zoom rollout, or empty)."""
     empty, write, zoom = a[..., 0] > 0.5, a[..., 1] > 0.5, a[..., 2] > 0.5
+    if cfg.p0_only:
+        r = torch.where(empty, tab.jf_empty, tab.jf_base)
+        return torch.where(tab.annotated, r, torch.zeros_like(r))
     use_zoom = zoom & tab.zoom_avail
     jf = torch.where(empty, tab.jf_empty, torch.where(use_zoom, tab.jf_zoom, tab.jf_base))
     hyg = torch.where(write, 2.0 * tab.gt_vis - 1.0, torch.zeros_like(jf))
@@ -226,9 +273,9 @@ def episode_rewards(tab: EpisodeTable, a: torch.Tensor, cfg: GRPOCfg) -> torch.T
 
 
 def group_advantage(R: torch.Tensor, eps: float) -> torch.Tensor:
-    """(R - mean) / (std + eps); exact 0.0 when std < eps (ties / all-void), never NaN."""
-    mu = R.mean()
-    sd = R.std(unbiased=False)
+    """(R - mean) / (std + eps) over the group (dim 0); exact 0.0 when std < eps (ties / all-void), never NaN."""
+    mu = R.mean(0, keepdim=True)
+    sd = R.std(0, unbiased=False, keepdim=True)
     tie = sd < eps
     return torch.where(tie, torch.zeros_like(R), (R - mu) / (sd + eps))
 
@@ -243,15 +290,22 @@ def bern_kl(lp: torch.Tensor, lq: torch.Tensor) -> torch.Tensor:
     return p * (F.logsigmoid(lp) - F.logsigmoid(lq)) + (1.0 - p) * (F.logsigmoid(-lp) - F.logsigmoid(-lq))
 
 
+def fix_p12(a: torch.Tensor) -> torch.Tensor:
+    """`p0_only`: P1 = spread (write = 1), P2 = off (zoom = 0); P0 untouched."""
+    return torch.stack([a[..., 0], torch.ones_like(a[..., 1]), torch.zeros_like(a[..., 2])], -1)
+
+
 def sample_actions(logits: torch.Tensor, tab: EpisodeTable, cfg: GRPOCfg, step: int, rank: int) -> torch.Tensor:
     p = torch.sigmoid(logits.detach()).to(torch.float64)                      # [T1, 3]
     us = torch.stack([_uniforms(cfg.seed, tab.key, step, rank, g, p.shape[0], p.device) for g in range(cfg.G)])
-    return (us < p.unsqueeze(0)).to(logits.dtype)                            # [G, T1, 3]
+    a = (us < p.unsqueeze(0)).to(logits.dtype)                                # [G, T1, 3]
+    return fix_p12(a) if cfg.p0_only else a
 
 
 def grpo_terms(pi: nn.Module, pi_ref: nn.Module, tab: EpisodeTable, cfg: GRPOCfg, step: int, rank: int,
                a: torch.Tensor | None = None, logp_old: torch.Tensor | None = None) -> dict[str, torch.Tensor]:
-    """Numerator pieces for one episode: surrogate sum, KL sum, token count (local), plus R / A for logging."""
+    """Numerator pieces for one episode: surrogate sum, KL sum, token count (local), plus R / A for logging.  Tokens =
+    annotated frames x optimised heads (`head_mask`; P0 only under `p0_only`), removed with `where` elsewhere."""
     lg, _ = pi(tab.feats.unsqueeze(0))
     lg = lg[0]                                                              # [T1, 3]
     with torch.no_grad():
@@ -261,11 +315,24 @@ def grpo_terms(pi: nn.Module, pi_ref: nn.Module, tab: EpisodeTable, cfg: GRPOCfg
         a = sample_actions(lg, tab, cfg, step, rank)
     R = episode_rewards(tab, a, cfg)                                        # [G]
     A = group_advantage(R, cfg.adv_eps).detach()
+    if cfg.p0_only:
+        # Frame-level group-relative advantage, exact here: with P1 = spread fixed the feature stream / GRU state never
+        # depends on past actions and the P0 output of frame t changes r_t only, so a_t's credit is r_t alone.
+        # Mean-centred only (A_gt = r_gt - mean_g r_t; "Dr. GRPO", no per-frame std division): dividing by the
+        # per-frame std would give a present frame's ~0.02 J&F stake the same unit weight as an absent frame's 1.0
+        # stake and collapse the gate to "never empty" (measured).  Exact 0.0 on ties (every void frame: all r == 0).
+        r_tok = frame_rewards(tab, a, cfg)                                   # [G, T1]
+        mu_t = r_tok.mean(0, keepdim=True)
+        A_tok = torch.where((r_tok == r_tok[:1]).all(0, keepdim=True), torch.zeros_like(r_tok), r_tok - mu_t).detach()
+        adv = A_tok.unsqueeze(-1)
+    else:
+        A_tok = None
+        adv = A.view(-1, 1, 1)
     logp = bern_logp(lg.unsqueeze(0).expand_as(a), a)                       # [G, T1, 3]
     old = logp.detach() if logp_old is None else logp_old
     ratio = torch.exp(logp - old)
-    surr = torch.minimum(ratio * A.view(-1, 1, 1), ratio.clamp(1 - cfg.clip_eps, 1 + cfg.clip_eps) * A.view(-1, 1, 1))
-    m = tab.annotated.view(1, -1, 1).expand_as(surr)
+    surr = torch.minimum(ratio * adv, ratio.clamp(1 - cfg.clip_eps, 1 + cfg.clip_eps) * adv)
+    m = (tab.annotated.view(1, -1, 1) & head_mask(cfg, lg.device).view(1, 1, -1)).expand_as(surr)
     zero = torch.zeros_like(surr)
     surr_sum = torch.where(m, surr, zero).sum()
     kl = bern_kl(lg, lr_).unsqueeze(0).expand_as(surr)
@@ -273,7 +340,7 @@ def grpo_terms(pi: nn.Module, pi_ref: nn.Module, tab: EpisodeTable, cfg: GRPOCfg
     n_tok = m.to(lg.dtype).sum().detach()
     clipped = ((ratio.detach() - 1.0).abs() > cfg.clip_eps) & m
     return {"surr_sum": surr_sum, "kl_sum": kl_sum, "n_tok": n_tok, "R": R.detach(), "A": A, "a": a,
-            "logp": logp.detach(), "n_clipped": clipped.to(lg.dtype).sum().detach()}
+            "A_tok": A_tok, "logp": logp.detach(), "n_clipped": clipped.to(lg.dtype).sum().detach()}
 
 
 def global_den(n_tok_local: torch.Tensor, ws: int, group: Any = None) -> torch.Tensor:
@@ -296,7 +363,7 @@ def grpo_loss(pi: nn.Module, pi_ref: nn.Module, tabs: Sequence[EpisodeTable], cf
     loss = (-surr + cfg.kl_beta * kl) / den
     return loss, {"R": torch.cat([x["R"] for x in terms]), "A": torch.cat([x["A"] for x in terms]), "n_tok": n,
                   "kl_mean": (kl / den).detach(), "den": den, "acts": [x["a"] for x in terms],
-                  "logps": [x["logp"] for x in terms],
+                  "logps": [x["logp"] for x in terms], "A_tok": [x["A_tok"] for x in terms],
                   "clip_frac": (torch.stack([x["n_clipped"] for x in terms]).sum() / n.clamp_min(1.0)).detach()}
 
 
@@ -312,7 +379,9 @@ def supervised_targets(tab: EpisodeTable, cfg: GRPOCfg) -> torch.Tensor:
 
 def pretrain_reference(tabs: Sequence[EpisodeTable], cfg: GRPOCfg, *, epochs: int = 15, use_pre_occ: bool = False,
                        device: torch.device | str = "cpu") -> MemGRPOController:
-    """Supervised (calibration-fold) init: P0 <- GT absence, P1 <- GT visibility, P2 <- profitable cached ROI."""
+    """Supervised (calibration-fold) init: P0 <- GT absence, P1 <- GT visibility, P2 <- profitable cached ROI.
+    `cfg.p0_only`: the CALIBRATED P0 reference of G21-A1 -- unweighted BCE on the P0 head only (sigmoid stays a
+    posterior; the P1/P2 rows keep their seeded init and are never trained)."""
     torch.manual_seed(cfg.seed)
     m = MemGRPOController(use_pre_occ=use_pre_occ).to(device)
     opt = torch.optim.Adam(m.parameters(), lr=3e-3)
@@ -325,6 +394,9 @@ def pretrain_reference(tabs: Sequence[EpisodeTable], cfg: GRPOCfg, *, epochs: in
         pos += y.sum(0).cpu()
         neg += (1.0 - y).sum(0).cpu()
     pw = torch.where((pos > 0) & (neg > 0), neg / pos.clamp_min(1.0), torch.ones_like(pos)).float().to(device)
+    if cfg.p0_only:
+        pw = torch.ones(N_ACT, dtype=torch.float32, device=device)
+    hm = head_mask(cfg, device)
     m.pos_weight = pw.tolist()  # type: ignore[attr-defined]
     order = list(range(len(tabs)))
     for e in range(epochs):
@@ -333,7 +405,7 @@ def pretrain_reference(tabs: Sequence[EpisodeTable], cfg: GRPOCfg, *, epochs: in
             t = tabs[i]
             lg, _ = m(t.feats.unsqueeze(0))
             y = supervised_targets(t, cfg)
-            w = t.annotated.to(lg.dtype).view(-1, 1).expand_as(y)
+            w = (t.annotated.view(-1, 1) & hm.view(1, -1)).to(lg.dtype).expand_as(y)
             if float(w.sum()) == 0:
                 continue
             ce = F.binary_cross_entropy_with_logits(lg[0], torch.where(w > 0, y, torch.zeros_like(y)), reduction="none",
@@ -346,12 +418,16 @@ def pretrain_reference(tabs: Sequence[EpisodeTable], cfg: GRPOCfg, *, epochs: in
 
 
 @torch.no_grad()
-def evaluate_greedy(pi: nn.Module, tabs: Sequence[EpisodeTable], cfg: GRPOCfg) -> dict[str, float]:
-    """Deterministic greedy policy (p >= 0.5) on held-out episodes: mean episode reward and executed J&F."""
+def evaluate_greedy(pi: nn.Module, tabs: Sequence[EpisodeTable], cfg: GRPOCfg, tau_p0: float = 0.5) -> dict[str, float]:
+    """Deterministic greedy policy (p >= 0.5; the P0 head uses `tau_p0`) on held-out episodes: mean episode reward and
+    executed J&F (`p0_only`: P1 = spread / P2 = off are forced, reward == executed J&F)."""
     Rs, jfs, zr, er, wr = [], [], [], [], []
     for t in tabs:
         lg, _ = pi(t.feats.unsqueeze(0))
-        a = (torch.sigmoid(lg[0]) >= 0.5).to(lg.dtype).unsqueeze(0)
+        pr = torch.sigmoid(lg[0])
+        a = torch.stack([pr[:, 0] >= tau_p0, pr[:, 1] >= 0.5, pr[:, 2] >= 0.5], -1).to(lg.dtype).unsqueeze(0)
+        if cfg.p0_only:
+            a = fix_p12(a)
         Rs.append(float(episode_rewards(t, a, cfg)[0]))
         c0 = GRPOCfg(**{**dataclasses.asdict(cfg), "roi_cost": 0.0, "w_mem": 0.0})
         jfs.append(float(episode_rewards(t, a, c0)[0]))
@@ -363,6 +439,40 @@ def evaluate_greedy(pi: nn.Module, tabs: Sequence[EpisodeTable], cfg: GRPOCfg) -
     return {"mean_reward": float(np.mean(Rs)), "mean_exec_JF": float(np.mean(jfs)), "zoom_rate": float(np.mean(zr)),
             "empty_rate": float(np.mean(er)), "write_rate": float(np.mean(wr)), "n": len(tabs),
             "per_episode_reward": {t.key: r for t, r in zip(tabs, Rs)}, "per_episode_exec_JF": {t.key: j for t, j in zip(tabs, jfs)}}
+
+
+@torch.no_grad()
+def evaluate_expected_p0(pi: nn.Module, tabs: Sequence[EpisodeTable]) -> dict[str, Any]:
+    """`p0_only` on-policy objective, exactly: per episode, the masked mean over annotated frames of
+    E[r_t] = p_t * JF_empty + (1 - p_t) * JF_base (p_t = sigmoid P0 logit; P1 = spread, P2 = off)."""
+    per = {}
+    for t in tabs:
+        lg, _ = pi(t.feats.unsqueeze(0))
+        p = torch.sigmoid(lg[0, :, 0]).double()
+        r = torch.where(t.annotated, p * t.jf_empty.double() + (1.0 - p) * t.jf_base.double(), torch.zeros_like(p))
+        per[t.key] = float(r.sum() / t.annotated.double().sum().clamp_min(1.0))
+    return {"mean_exec_JF": float(np.mean(list(per.values()))), "n": len(tabs), "per_episode_exec_JF": per,
+            "per_episode_reward": dict(per)}
+
+
+@torch.no_grad()
+def calibrate_p0_tau(pi: nn.Module, tabs: Sequence[EpisodeTable], cfg: GRPOCfg,
+                     grid: Sequence[float] = tuple(G19.TAU_GRID)) -> dict[str, float]:
+    """Operating point of the deterministic P0 gate (empty iff p_empty >= tau) chosen on CALIBRATION tables only:
+    maximise the mean executed J&F (== `evaluate_greedy(tau_p0=tau)` under `p0_only`; first maximiser in grid order)."""
+    g = torch.tensor([float(x) for x in grid], dtype=torch.float64)
+    tot = torch.zeros(len(grid), dtype=torch.float64)
+    for t in tabs:
+        lg, _ = pi(t.feats.unsqueeze(0))
+        p = torch.sigmoid(lg[0, :, 0]).cpu()
+        emp = p.view(1, -1) >= g.to(p.dtype).view(-1, 1)                      # [n_tau, T1]
+        jf = torch.where(emp, t.jf_empty.cpu().double().view(1, -1), t.jf_base.cpu().double().view(1, -1))
+        ann = t.annotated.cpu().view(1, -1)
+        tot += torch.where(ann, jf, torch.zeros_like(jf)).sum(1) / ann.double().sum().clamp_min(1.0)
+    vals = (tot / max(1, len(tabs))).tolist()
+    b = int(np.argmax(vals))
+    return {"tau_p0": float(grid[b]), "cal_mean_exec_JF": float(vals[b]),
+            "cal_mean_exec_JF_tau0p5": float(evaluate_greedy(pi, tabs, cfg, tau_p0=0.5)["mean_exec_JF"])}
 
 
 def delta_bootstrap(before: dict[str, Any], after: dict[str, Any], tabs: Sequence[EpisodeTable], *, B: int = 2000,
@@ -405,7 +515,8 @@ def train_grpo(pi: nn.Module, pi_ref: nn.Module, tabs: Sequence[EpisodeTable], c
             opt.step()
             if log is not None:
                 log.append({"step": s, "epoch": k, "loss": loss.detach(), "R_mean": info["R"].mean().detach(),
-                            "A": info["A"].detach(), "kl": info["kl_mean"], "den": info["den"], "clip_frac": info["clip_frac"]})
+                            "A": info["A"].detach(), "kl": info["kl_mean"], "den": info["den"], "clip_frac": info["clip_frac"],
+                            "A_tok_last": info["A_tok"][-1]})
     return opt
 
 
@@ -415,10 +526,11 @@ def train_grpo(pi: nn.Module, pi_ref: nn.Module, tabs: Sequence[EpisodeTable], c
 
 
 def run_controller_episode(model: Any, ep: G19.Episode, ctrl: MemGRPOController, *, W: int = 16, seed: int = 0,
-                           on_frame: Any = None, pre_occ_fn: Any = None) -> dict[str, Any]:
+                           on_frame: Any = None, pre_occ_fn: Any = None, p0_only: bool = False) -> dict[str, Any]:
     """Strictly causal streaming rollout executed by the controller: features of frame t (from frames <= t) ->
     h_t, logits_t -> sampled a_t (counter-based per-frame uniforms) -> P2 ROI pass (if zoom & a confident box exists),
-    P0 empty gate, P1 write of frame t into the bounded bank (<= W - 2, spread eviction, prompt pinned)."""
+    P0 empty gate, P1 write of frame t into the bounded bank (<= W - 2, spread eviction, prompt pinned).
+    `p0_only`: P1 = spread (every frame written) and P2 = off are forced; only the P0 gate acts."""
     S, cap = ep.S, W - 2
     prompt_u8 = ep.frame(0, (0.0, 0.0, 1.0, 1.0))
     pm = ep.prompt_mask
@@ -445,6 +557,8 @@ def run_controller_episode(model: Any, ep: G19.Episode, ctrl: MemGRPOController,
         with torch.no_grad():
             lg, h = ctrl.step(x, h)
         a = (_frame_uniform(seed, ep.key, t) < torch.sigmoid(lg[0]).double()).tolist()
+        if p0_only:
+            a = [a[0], True, False]
         out_logit = logit_c
         zoomed = False
         if a[2] and last_box is not None:
@@ -464,10 +578,11 @@ def run_controller_episode(model: Any, ep: G19.Episode, ctrl: MemGRPOController,
     return rec
 
 
-def controller_leak_check(model: Any, ep: G19.Episode, ctrl: MemGRPOController, t: int, *, W: int = 16, seed: int = 0) -> dict[str, Any]:
+def controller_leak_check(model: Any, ep: G19.Episode, ctrl: MemGRPOController, t: int, *, W: int = 16, seed: int = 0,
+                          p0_only: bool = False) -> dict[str, Any]:
     pert = G19.PerturbedEpisode(ep, t).as_episode()
-    a = run_controller_episode(model, ep, ctrl, W=W, seed=seed)
-    b = run_controller_episode(model, pert, ctrl, W=W, seed=seed)
+    a = run_controller_episode(model, ep, ctrl, W=W, seed=seed, p0_only=p0_only)
+    b = run_controller_episode(model, pert, ctrl, W=W, seed=seed, p0_only=p0_only)
     n = t
     same = {"h": all(torch.equal(x, y) for x, y in zip(a["h"][:n], b["h"][:n])),
             "logits": all(torch.equal(x, y) for x, y in zip(a["logits"][:n], b["logits"][:n])),
@@ -483,12 +598,12 @@ def controller_leak_check(model: Any, ep: G19.Episode, ctrl: MemGRPOController, 
 
 
 def controller_vram_check(model: Any, ep: G19.Episode, ctrl: MemGRPOController, dev: torch.device, *, W: int = 16,
-                          warm: int = 24, seed: int = 0) -> dict[str, Any]:
+                          warm: int = 24, seed: int = 0, p0_only: bool = False) -> dict[str, Any]:
     mem: list[tuple[int, int, int]] = []
-    run_controller_episode(model, ep, ctrl, W=W, seed=seed)
+    run_controller_episode(model, ep, ctrl, W=W, seed=seed, p0_only=p0_only)
     torch.cuda.synchronize(dev)
     t0 = time.perf_counter()
-    rec = run_controller_episode(model, ep, ctrl, W=W, seed=seed,
+    rec = run_controller_episode(model, ep, ctrl, W=W, seed=seed, p0_only=p0_only,
                                  on_frame=lambda t: mem.append((t, torch.cuda.memory_allocated(dev), torch.cuda.memory_reserved(dev))))
     torch.cuda.synchronize(dev)
     wall = time.perf_counter() - t0
@@ -510,7 +625,7 @@ def active_controller(seed: int = 0, use_pre_occ: bool = False) -> MemGRPOContro
     return c
 
 
-__all__ = ["delta_bootstrap", "EpisodeTable", "GRPOCfg", "MemGRPOController", "active_controller", "bern_kl", "build_table", "build_tables",
+__all__ = ["apply_unknown_void", "fix_p12", "head_mask", "delta_bootstrap", "EpisodeTable", "GRPOCfg", "MemGRPOController", "active_controller", "bern_kl", "build_table", "build_tables",
            "controller_leak_check", "controller_vram_check", "episode_rewards", "evaluate_greedy", "frame_features",
            "frame_rewards", "global_den", "grpo_loss", "grpo_terms", "group_advantage", "load_tables",
            "pretrain_reference", "run_controller_episode", "save_tables", "train_grpo"]
