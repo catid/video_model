@@ -1,0 +1,752 @@
+diff --git a/b300_400m_scratch/src/second_opt/vos/phase6_hygiene.py b/b300_400m_scratch/src/second_opt/vos/phase6_hygiene.py
+new file mode 100644
+--- /dev/null
++++ b/b300_400m_scratch/src/second_opt/vos/phase6_hygiene.py
+@@ -0,0 +1,521 @@
++"""Phase-6 mega-manifest hygiene & stability helpers (G19-B).
++
++- `ShardFDLRUPool` / `PreadFilePool`: thread-safe, fork-safe LRU pool of PINNED read-only FDs (default 512).
++- `compute_budget_scaled_domain_probs` / `budget_scale_clip_probs`: exact FP64 water-filling repeat cap
++  `p_d * total_budget_clips <= repeat_limit_d * eligible_rows_d`.
++- `resolve_gmoe_bias_freeze_frac`: GMoE route-bias freeze fraction aligned with the FP8->BF16 cooldown.
++- `nan_safe_zero_anchor`: exact-zero, NaN/Inf-safe DDP(static_graph=True) graph anchor.
++
++Byte-identical to the `G19-CORE` section of `gb300_speedup_lab/walnut_h4k4_lab/g19_phase6_hygiene_and_manifest.py`.
++"""
++
++from __future__ import annotations
++
++# ==== G19-CORE-BEGIN ====
++import math
++import os
++import threading
++import warnings
++import weakref
++from collections import OrderedDict
++from contextlib import contextmanager
++from typing import Any, Iterator, Mapping, Sequence
++
++import numpy as np
++import torch
++
++DEFAULT_MAX_OPEN_FDS: int = 512
++FD_POOL_WARN_DATASETS: int = 25
++GMOE_LEGACY_BIAS_FREEZE_FRAC: float = 0.90
++
++
++class G19BudgetInfeasibleWarning(RuntimeWarning):
++    """`sum_d repeat_limit_d * eligible_rows_d < total_budget_clips`: caps cannot all hold; `.report` has details."""
++
++    def __init__(self, message: str, report: dict[str, Any]) -> None:
++        super().__init__(message)
++        self.report = report
++
++
++class GMoEBiasFreezeMisalignmentWarning(RuntimeWarning):
++    """GMoE route biases freeze BEFORE the FP8 -> BF16 cooldown starts (dead-expert drift risk)."""
++
++
++class FDPoolCapacityWarning(RuntimeWarning):
++    """`max_open_fds < 512` with >= 25 datasets: expect LRU thrash / reopen churn."""
++
++
++class _FDEntry:
++    __slots__ = ("fd", "pins")
++
++    def __init__(self, fd: int) -> None:
++        self.fd = fd
++        self.pins = 0
++
++
++_LIVE_POOLS: "weakref.WeakSet[ShardFDLRUPool]" = weakref.WeakSet()
++
++
++def _after_fork_in_child() -> None:
++    for pool in list(_LIVE_POOLS):
++        try:
++            pool._reset_after_fork()
++        except Exception:  # noqa: BLE001 - never break a fork
++            pass
++
++
++if hasattr(os, "register_at_fork"):
++    os.register_at_fork(after_in_child=_after_fork_in_child)
++
++
++class ShardFDLRUPool:
++    """Thread-safe, fork-safe LRU pool of read-only file descriptors with pin/refcount semantics.
++
++    `acquire(path)` returns a PINNED fd (open or reused); `release(path, fd)` unpins it. Only unpinned descriptors are
++    ever closed (LRU eviction above `max_open_fds`, `discard`, `close_all`); a descriptor that is pinned while being
++    evicted / discarded / `close_all`-ed is retired and closed by its last `release`. The pool may therefore exceed
++    `max_open_fds` only transiently, by the number of concurrently pinned descriptors (`overflow_events`).
++    """
++
++    def __init__(self, max_open_fds: int = DEFAULT_MAX_OPEN_FDS, *, n_datasets: int | None = None,
++                 flags: int | None = None) -> None:
++        max_open_fds = int(max_open_fds)
++        if max_open_fds < 1:
++            raise ValueError(f"max_open_fds must be >= 1, got {max_open_fds}")
++        self.max_open_fds = max_open_fds
++        self._flags = (os.O_RDONLY | getattr(os, "O_CLOEXEC", 0)) if flags is None else int(flags)
++        self._lock = threading.Lock()
++        self._lru: "OrderedDict[str, _FDEntry]" = OrderedDict()
++        self._retired: dict[int, _FDEntry] = {}
++        self._pid = os.getpid()
++        self._stats = {"hits": 0, "misses": 0, "evictions": 0, "opens": 0, "closes": 0, "open_errors": 0,
++                       "peak_open": 0, "overflow_events": 0, "fork_resets": 0}
++        self._warned_capacity = False
++        _LIVE_POOLS.add(self)
++        if n_datasets is not None:
++            self.note_datasets(n_datasets)
++
++    # ------------------------------------------------------------------------------------------- bookkeeping
++    def note_datasets(self, n_datasets: int) -> None:
++        if (not self._warned_capacity and self.max_open_fds < DEFAULT_MAX_OPEN_FDS
++                and int(n_datasets) >= FD_POOL_WARN_DATASETS):
++            self._warned_capacity = True
++            warnings.warn(f"ShardFDLRUPool(max_open_fds={self.max_open_fds}) < {DEFAULT_MAX_OPEN_FDS} with "
++                          f"{int(n_datasets)} datasets: expect LRU eviction churn", FDPoolCapacityWarning, stacklevel=2)
++
++    def _n_open_locked(self) -> int:
++        return len(self._lru) + len(self._retired)
++
++    def _reset_after_fork(self) -> None:
++        """Child side of `fork()`: fresh lock (the parent's may have been held), close inherited descriptors."""
++        self._lock = threading.Lock()
++        fds = [e.fd for e in self._lru.values()] + [e.fd for e in self._retired.values()]
++        self._lru = OrderedDict()
++        self._retired = {}
++        self._pid = os.getpid()
++        self._stats["fork_resets"] += 1
++        for fd in fds:
++            try:
++                os.close(fd)
++            except OSError:
++                pass
++
++    def _check_pid_locked(self) -> list[int]:
++        if self._pid == os.getpid():
++            return []
++        fds = [e.fd for e in self._lru.values()] + [e.fd for e in self._retired.values()]
++        self._lru = OrderedDict()
++        self._retired = {}
++        self._pid = os.getpid()
++        self._stats["fork_resets"] += 1
++        return fds
++
++    def _evict_locked(self) -> list[int]:
++        to_close: list[int] = []
++        if self._n_open_locked() <= self.max_open_fds:
++            return to_close
++        for key in list(self._lru):
++            if self._n_open_locked() - len(to_close) <= self.max_open_fds:
++                break
++            e = self._lru[key]
++            if e.pins == 0:
++                del self._lru[key]
++                to_close.append(e.fd)
++                self._stats["evictions"] += 1
++        if self._n_open_locked() - len(to_close) > self.max_open_fds:
++            self._stats["overflow_events"] += 1
++        return to_close
++
++    def _close_fds(self, fds: list[int]) -> None:
++        for fd in fds:
++            try:
++                os.close(fd)
++            except OSError:
++                pass
++            self._stats["closes"] += 1
++
++    # --------------------------------------------------------------------------------------------- pin API
++    def acquire(self, path: Any) -> int:
++        key = os.fspath(path)
++        with self._lock:
++            stale = self._check_pid_locked()
++            e = self._lru.get(key)
++            if e is not None:
++                e.pins += 1
++                self._lru.move_to_end(key)
++                self._stats["hits"] += 1
++                hit_fd = e.fd
++            else:
++                hit_fd = -1
++                self._stats["misses"] += 1
++        self._close_fds(stale)
++        if hit_fd >= 0:
++            return hit_fd
++        try:
++            fd = os.open(key, self._flags)
++        except OSError:
++            with self._lock:
++                self._stats["open_errors"] += 1
++            raise
++        dup_close: list[int] = []
++        with self._lock:
++            stale = self._check_pid_locked()
++            e = self._lru.get(key)
++            if e is not None:                       # raced with another opener: keep theirs
++                e.pins += 1
++                self._lru.move_to_end(key)
++                dup_close.append(fd)
++                fd = e.fd
++            else:
++                e = _FDEntry(fd)
++                e.pins = 1
++                self._lru[key] = e
++                self._stats["opens"] += 1
++                dup_close += self._evict_locked()
++                self._stats["peak_open"] = max(self._stats["peak_open"], self._n_open_locked())
++        self._close_fds(stale + dup_close)
++        return fd
++
++    def release(self, path: Any, fd: int) -> None:
++        key = os.fspath(path)
++        to_close: list[int] = []
++        with self._lock:
++            e = self._lru.get(key)
++            if e is not None and e.fd == fd:
++                e.pins = max(0, e.pins - 1)
++                if e.pins == 0:
++                    to_close = self._evict_locked()
++            else:
++                r = self._retired.get(fd)
++                if r is not None:
++                    r.pins = max(0, r.pins - 1)
++                    if r.pins == 0:
++                        del self._retired[fd]
++                        to_close = [fd]
++        self._close_fds(to_close)
++
++    @contextmanager
++    def pinned(self, path: Any) -> Iterator[int]:
++        fd = self.acquire(path)
++        try:
++            yield fd
++        finally:
++            self.release(path, fd)
++
++    # ------------------------------------------------------------------------------------------ helpers
++    def pread(self, path: Any, n: int, offset: int) -> bytes:
++        with self.pinned(path) as fd:
++            return os.pread(fd, int(n), int(offset))
++
++    def read_exact(self, path: Any, n: int, offset: int) -> bytes:
++        """`pread` loop until `n` bytes (short reads) -- raises `EOFError` past end of file."""
++        n, offset = int(n), int(offset)
++        chunks: list[bytes] = []
++        with self.pinned(path) as fd:
++            got = 0
++            while got < n:
++                b = os.pread(fd, n - got, offset + got)
++                if not b:
++                    raise EOFError(f"{os.fspath(path)}: wanted {n} bytes at {offset}, got {got}")
++                chunks.append(b)
++                got += len(b)
++        return b"".join(chunks)
++
++    def fadvise(self, path: Any, offset: int, length: int, advice: int | None = None) -> bool:
++        if not hasattr(os, "posix_fadvise"):
++            return False
++        adv = getattr(os, "POSIX_FADV_WILLNEED", None) if advice is None else advice
++        if adv is None:
++            return False
++        try:
++            with self.pinned(path) as fd:
++                os.posix_fadvise(fd, int(offset), int(length), adv)
++            return True
++        except OSError:
++            return False
++
++    def discard(self, path: Any) -> None:
++        """Forget `path`: close now if unpinned, else retire (closed by the last release)."""
++        key = os.fspath(path)
++        to_close: list[int] = []
++        with self._lock:
++            e = self._lru.pop(key, None)
++            if e is not None:
++                if e.pins == 0:
++                    to_close.append(e.fd)
++                else:
++                    self._retired[e.fd] = e
++        self._close_fds(to_close)
++
++    def close_all(self) -> None:
++        to_close: list[int] = []
++        with self._lock:
++            for key in list(self._lru):
++                e = self._lru.pop(key)
++                if e.pins == 0:
++                    to_close.append(e.fd)
++                else:
++                    self._retired[e.fd] = e
++        self._close_fds(to_close)
++
++    def open_fds(self) -> int:
++        with self._lock:
++            return self._n_open_locked()
++
++    def stats(self) -> dict[str, int]:
++        with self._lock:
++            s = dict(self._stats)
++            s["open_fds"] = self._n_open_locked()
++            s["pinned"] = sum(1 for e in self._lru.values() if e.pins) + len(self._retired)
++            s["max_open_fds"] = self.max_open_fds
++            return s
++
++    def __del__(self) -> None:
++        try:
++            fds = [e.fd for e in self._lru.values()] + [e.fd for e in self._retired.values()]
++            if self._pid == os.getpid():
++                for fd in fds:
++                    try:
++                        os.close(fd)
++                    except OSError:
++                        pass
++        except Exception:  # noqa: BLE001 - interpreter teardown
++            pass
++
++
++class PreadFilePool(ShardFDLRUPool):
++    """`ShardFDLRUPool` for direct tar-wave mega-manifests (`pread` / `read_exact` at arbitrary offsets)."""
++
++
++_DEFAULT_POOL_LOCK = threading.Lock()
++_DEFAULT_POOL: list[ShardFDLRUPool | None] = [None]
++
++
++def get_default_shard_fd_pool() -> ShardFDLRUPool:
++    """Process-wide pool used by `VOSShardHandle` (`VOS_SHARD_MAX_OPEN_FDS` env overrides 512)."""
++    p = _DEFAULT_POOL[0]
++    if p is None:
++        with _DEFAULT_POOL_LOCK:
++            p = _DEFAULT_POOL[0]
++            if p is None:
++                n = int(os.environ.get("VOS_SHARD_MAX_OPEN_FDS", DEFAULT_MAX_OPEN_FDS) or DEFAULT_MAX_OPEN_FDS)
++                p = ShardFDLRUPool(max_open_fds=n)
++                _DEFAULT_POOL[0] = p
++    return p
++
++
++def set_default_shard_fd_pool(pool: ShardFDLRUPool | None) -> ShardFDLRUPool | None:
++    """Swap the process-wide pool (returns the previous one; the caller owns closing it)."""
++    with _DEFAULT_POOL_LOCK:
++        prev = _DEFAULT_POOL[0]
++        _DEFAULT_POOL[0] = pool
++    return prev
++
++
++def compute_budget_scaled_domain_probs(
++    base_probs: Mapping[str, float],
++    eligible_rows: Mapping[str, int],
++    total_budget_clips: float,
++    repeat_limit: float | Mapping[str, float] = 5.0,
++    *,
++    return_report: bool = False,
++) -> dict[str, float] | tuple[dict[str, float], dict[str, Any]]:
++    """Exact FP64 water-filling of domain probabilities under per-domain repeat caps.
++
++    `cap_d = repeat_limit_d * eligible_rows_d / total_budget_clips`; returns `p` with `sum(p) == 1` (FP64 rounding) and
++    `p_d <= cap_d` for every domain whenever `sum_d cap_d >= 1` (feasible). Water-filling: repeatedly lock every domain
++    whose proportional share `rem * b_d / sum_free b` exceeds its cap at exactly `cap_d`, redistribute the rest in
++    proportion to the base weights. Keys are processed in sorted order with `math.fsum`, so the result is independent of
++    dict order and bit-identical across ranks. Infeasible -> `p_d = cap_d / sum(cap)` + `G19BudgetInfeasibleWarning`.
++    `eligible_rows_d == 0` or `base_d <= 0` (or non-finite) -> `p_d = 0.0`.
++    """
++    budget = float(total_budget_clips)
++    if not math.isfinite(budget) or budget <= 0.0:
++        raise ValueError(f"total_budget_clips must be finite and > 0, got {total_budget_clips!r}")
++    keys = sorted({str(k) for k in base_probs} | {str(k) for k in eligible_rows})
++    bp = {str(k): v for k, v in base_probs.items()}
++    er = {str(k): v for k, v in eligible_rows.items()}
++
++    def _limit(k: str) -> float:
++        r = float(repeat_limit.get(k, 0.0)) if isinstance(repeat_limit, Mapping) else float(repeat_limit)
++        if not math.isfinite(r) or r < 0.0:
++            raise ValueError(f"repeat_limit for {k!r} must be finite and >= 0, got {r!r}")
++        return r
++
++    base: dict[str, float] = {}
++    caps: dict[str, float] = {}
++    for k in keys:
++        n = int(er.get(k, 0) or 0)
++        b = float(bp.get(k, 0.0) or 0.0)
++        if not math.isfinite(b) or b < 0.0:
++            b = 0.0
++        if n <= 0:
++            b = 0.0
++        base[k] = b
++        lim = _limit(k) * float(max(n, 0))
++        c = lim / budget
++        while c > 0.0 and c * budget > lim:      # strict in FP64: fl(cap * budget) <= repeat_limit * eligible_rows
++            c = math.nextafter(c, 0.0)
++        caps[k] = c
++    active = [k for k in keys if base[k] > 0.0]
++    out = {k: 0.0 for k in keys}
++    report: dict[str, Any] = {"total_budget_clips": budget, "feasible": True, "caps": dict(caps), "locked": [],
++                              "infeasible_mass": 0.0}
++    if not active:
++        return (out, report) if return_report else out
++    cap_sum = math.fsum(caps[k] for k in active)
++    if cap_sum < 1.0:
++        report["feasible"] = False
++        report["infeasible_mass"] = 1.0 - cap_sum
++        if cap_sum <= 0.0:
++            tot = math.fsum(base[k] for k in active)
++            for k in active:
++                out[k] = base[k] / tot
++        else:
++            for k in active:
++                out[k] = caps[k] / cap_sum
++        report["max_repeat_factor"] = (1.0 / cap_sum) if cap_sum > 0.0 else math.inf
++        warnings.warn(G19BudgetInfeasibleWarning(
++            f"budget-scaled repeat cap infeasible: sum(repeat_limit_d * eligible_rows_d) = {cap_sum * budget:.6g} < "
++            f"total_budget_clips = {budget:.6g}; using proportional cap normalisation (every domain exceeds its cap by "
++            f"x{report['max_repeat_factor']:.4g})", report), stacklevel=2)
++        return (out, report) if return_report else out
++    locked: dict[str, float] = {}
++    free = list(active)
++    while free:
++        rem = 1.0 - math.fsum(locked.values())
++        wsum = math.fsum(base[k] for k in free)
++        if rem <= 0.0 or wsum <= 0.0:
++            for k in free:
++                locked[k] = 0.0
++            break
++        viol = [k for k in free if rem * (base[k] / wsum) > caps[k]]
++        if viol:
++            for k in viol:
++                locked[k] = caps[k]
++            report["locked"] += viol
++            free = [k for k in free if k not in locked]
++            continue
++        for k in free:
++            locked[k] = rem * (base[k] / wsum)
++        break
++    out.update(locked)
++    return (out, report) if return_report else out
++
++
++def budget_scale_clip_probs(
++    probs: "np.ndarray | None",
++    dataset_ids: "np.ndarray",
++    dataset_names: Sequence[str],
++    total_budget_clips: float,
++    repeat_limit: float | Mapping[str, float] = 5.0,
++) -> tuple["np.ndarray", dict[str, Any]]:
++    """Per-clip probabilities with the budget-scaled per-domain repeat cap applied (`DistributedVOSLoader`).
++
++    Domain shares come from `probs` (natural `N_d / N` when `None`); eligible rows are the domain's rows with `p > 0`
++    (all rows when `None`). Each domain's clip probabilities are rescaled by `p_new_d / p_old_d` (within-domain
++    proportions preserved). When no cap binds (feasible, nothing locked) the input is returned UNCHANGED (also
++    `None`: the loader keeps its legacy permutation / no-replacement order); a binding cap yields explicit per-clip
++    probabilities, i.e. with-replacement sampling. Renormalisation is skipped when the FP64 sum is within 1e-12 of 1,
++    so capped domains keep `fl(p_d * B) <= r_d * n_d` at clip level too."""
++    ids = np.asarray(dataset_ids)
++    n = int(ids.shape[0])
++    shares: dict[str, float] = {}
++    elig: dict[str, int] = {}
++    masks: dict[str, np.ndarray] = {}
++    for ds_i, name in enumerate(dataset_names):
++        dm = ids == ds_i
++        masks[str(name)] = dm
++        if probs is None:
++            cnt = int(dm.sum())
++            shares[str(name)] = float(cnt) / float(max(1, n))
++            elig[str(name)] = cnt
++        else:
++            pd = np.asarray(probs, dtype=np.float64)[dm]
++            shares[str(name)] = math.fsum(pd.tolist())
++            elig[str(name)] = int((pd > 0.0).sum())
++    new, report = compute_budget_scaled_domain_probs(shares, elig, total_budget_clips, repeat_limit,
++                                                     return_report=True)
++    report["domain_probs"] = new
++    report["domain_shares_before"] = shares
++    report["eligible_rows"] = elig
++    report["applied"] = bool(report["locked"]) or not report["feasible"]
++    if not report["applied"]:
++        return probs, report
++    out = np.zeros(n, dtype=np.float64) if probs is None else np.asarray(probs, dtype=np.float64).copy()
++    for name in sorted(masks):
++        dm = masks[name]
++        if probs is None:
++            out[dm] = (new[name] / float(elig[name])) if elig[name] > 0 else 0.0
++        elif shares[name] > 0.0:
++            out[dm] = out[dm] * (new[name] / shares[name])
++    tot = math.fsum(out.tolist())
++    if tot > 0.0 and abs(tot - 1.0) > 1e-12:
++        out = out / tot
++    return out, report
++
++
++def resolve_gmoe_bias_freeze_frac(spec: float | str | None, fp8_bf16_cooldown_frac: float | None, *,
++                                  fp8_enabled: bool = True, warn: bool = True) -> float:
++    """GMoE route-bias freeze fraction: `None`/"legacy" -> 0.90, "auto" -> `1 - cooldown` (0.90 when cooldown is 0 or
++    FP8 is disabled),
++    or an explicit float in (0, 1]. Warns (`GMoEBiasFreezeMisalignmentWarning`) when FP8 is enabled, a BF16 cooldown is
++    configured and the freeze precedes it (`freeze < 1 - cooldown`)."""
++    c = float(fp8_bf16_cooldown_frac or 0.0)
++    if not math.isfinite(c) or c < 0.0 or c >= 1.0:
++        raise ValueError(f"fp8_bf16_cooldown_frac must be in [0, 1), got {fp8_bf16_cooldown_frac!r}")
++    s = "legacy" if spec is None else spec
++    if isinstance(s, str):
++        low = s.strip().lower()
++        if low in ("", "legacy"):
++            f = GMOE_LEGACY_BIAS_FREEZE_FRAC
++        elif low == "auto":                         # aligned with the cooldown; legacy when there is none
++            f = (1.0 - c) if (c > 0.0 and fp8_enabled) else GMOE_LEGACY_BIAS_FREEZE_FRAC
++        else:
++            f = float(low)
++    else:
++        f = float(s)
++    if not math.isfinite(f) or f <= 0.0 or f > 1.0:
++        raise ValueError(f"gmoe_bias_freeze_frac must be in (0, 1], 'legacy' or 'auto'; got {spec!r}")
++    if warn and fp8_enabled and c > 0.0 and f < (1.0 - c) - 1e-12:
++        warnings.warn(
++            f"GMoE route-bias freeze at progress {f:.4f} PRECEDES the FP8->BF16 cooldown at {1.0 - c:.4f} "
++            f"(--fp8-bf16-cooldown-frac {c:g}): biases stay frozen for {100.0 * ((1.0 - c) - f):.2f}% of the run while "
++            "FP8 is still active (dead-expert drift, g24b). Use --gmoe-bias-freeze-frac auto to align.",
++            GMoEBiasFreezeMisalignmentWarning, stacklevel=2)
++    return f
++
++
++def nan_safe_zero_anchor(t: torch.Tensor) -> torch.Tensor:
++    """Exact `+-0.0` scalar that keeps `t`'s producers in the autograd graph with exactly-zero grads.
++
++    Uses one element through `nan_to_num`, so a NaN/Inf anywhere in `t` can neither poison the loss (`0 * inf`) nor the
++    grads; no full-tensor reduction. Dynamo-safe (pure tensor ops, no data-dependent control flow)."""
++    if t.numel() == 0:
++        x = t.sum()
++    elif t.ndim == 0:
++        x = t
++    else:
++        x = t[(0,) * t.ndim]
++    return torch.nan_to_num(x.float(), nan=0.0, posinf=0.0, neginf=0.0) * 0.0
++# ==== G19-CORE-END ====
+diff --git a/b300_400m_scratch/src/second_opt/vos/data.py b/b300_400m_scratch/src/second_opt/vos/data.py
+--- a/b300_400m_scratch/src/second_opt/vos/data.py
++++ b/b300_400m_scratch/src/second_opt/vos/data.py
+@@ -39,6 +39,15 @@
+ import numpy as np
+ import torch
+ import torch.nn.functional as F
++
++# G19-B: Phase-6 pinned-FD LRU pool + budget-scaled per-domain repeat cap
++from second_opt.vos.phase6_hygiene import (  # noqa: F401 - re-exported for tar-wave mega-manifests
++    PreadFilePool,
++    ShardFDLRUPool,
++    budget_scale_clip_probs,
++    compute_budget_scaled_domain_probs,
++    get_default_shard_fd_pool,
++)
+ 
+ SHARD_FORMAT_VERSION = 1
+ _SIBLING_TR_SUFFIX_RE = re.compile(r":tr\d+(?::.*)?$")
+@@ -279,23 +288,12 @@
+         return False
+ 
+     def _ensure_fadvise_fds(self) -> None:
+-        """Lazily open read-only FDs for `os.posix_fadvise(POSIX_FADV_WILLNEED)` (`#808` §2 A4)."""
+-        if self._rgb_fd is not None and self._masks_fd is not None:
+-            return
+-        with self._lock:
+-            if self._rgb_fd is None:
+-                try:
+-                    self._rgb_fd = os.open(str(self.shard_dir / "rgb.bin"), os.O_RDONLY)
+-                except Exception:
+-                    self._rgb_fd = -1
+-            if self._masks_fd is None:
+-                try:
+-                    self._masks_fd = os.open(str(self.shard_dir / "masks.bin"), os.O_RDONLY)
+-                except Exception:
+-                    self._masks_fd = -1
++        """# G19-B: no per-shard persistent FDs: `posix_fadvise` borrows PINNED FDs from the process-wide LRU pool
++        (`get_default_shard_fd_pool()`, bounded by `max_open_fds`, eviction never closes a pinned FD)."""
++        return None
+ 
+     def close_fadvise_fds(self) -> None:
+-        """Close any lazily-opened `posix_fadvise` FDs while leaving mmaps intact."""
++        """Release this shard's pooled `posix_fadvise` FDs (pinned ones close on their last release); mmaps intact."""
+         with self._lock:
+             for attr in ("_rgb_fd", "_masks_fd"):
+                 fd = getattr(self, attr, None)
+@@ -305,6 +303,9 @@
+                     except Exception:
+                         pass
+                 setattr(self, attr, None)
++        pool = get_default_shard_fd_pool()  # G19-B: LRU pool
++        pool.discard(self.shard_dir / "rgb.bin")
++        pool.discard(self.shard_dir / "masks.bin")
+ 
+     def __del__(self) -> None:
+         try:
+@@ -319,13 +320,9 @@
+         m_row = self.t_len * self.height * self.packed_w
+         off_m = local_idx * m_row
+         if use_fadvise and hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_WILLNEED"):
+-            self._ensure_fadvise_fds()
+-            if self._masks_fd is not None and self._masks_fd >= 0:
+-                try:
+-                    os.posix_fadvise(self._masks_fd, off_m, m_row, os.POSIX_FADV_WILLNEED)
+-                    return
+-                except Exception:
+-                    pass
++            # G19-B: pinned FD from the LRU pool (0 persistent per-shard FDs, 0 EBADF under concurrent eviction)
++            if get_default_shard_fd_pool().fadvise(self.shard_dir / "masks.bin", off_m, m_row, os.POSIX_FADV_WILLNEED):
++                return
+         if not hasattr(mmap, "MADV_WILLNEED"):
+             return
+         if not self._opened:
+@@ -430,19 +427,9 @@
+         m_row = self.t_len * self.height * self.packed_w
+         off_m = local_idx * m_row
+         if use_fadvise and hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_WILLNEED"):
+-            self._ensure_fadvise_fds()
+-            did_r = False
+-            if self._rgb_fd is not None and self._rgb_fd >= 0:
+-                try:
+-                    os.posix_fadvise(self._rgb_fd, off_r, rgb_row, os.POSIX_FADV_WILLNEED)
+-                    did_r = True
+-                except Exception:
+-                    pass
+-            if self._masks_fd is not None and self._masks_fd >= 0:
+-                try:
+-                    os.posix_fadvise(self._masks_fd, off_m, m_row, os.POSIX_FADV_WILLNEED)
+-                except Exception:
+-                    pass
++            pool = get_default_shard_fd_pool()  # G19-B: pinned FDs from the LRU pool
++            did_r = pool.fadvise(self.shard_dir / "rgb.bin", off_r, rgb_row, os.POSIX_FADV_WILLNEED)
++            pool.fadvise(self.shard_dir / "masks.bin", off_m, m_row, os.POSIX_FADV_WILLNEED)
+             if did_r:
+                 return
+         if not hasattr(mmap, "MADV_WILLNEED"):
+@@ -946,6 +933,9 @@
+ 
+     def advise_clip(self, index: int, *, use_fadvise: bool = False) -> None:
+         """Non-blocking `POSIX_FADV_WILLNEED` / `MADV_WILLNEED` page-cache prefetch hint for clip `index`."""
++        if use_fadvise and not getattr(self, "_g19_pool_noted", False):  # G19-B: warn if pool < 512 with >= 25 sets
++            self._g19_pool_noted = True
++            get_default_shard_fd_pool().note_datasets(len(self.dataset_names))
+         s_idx = int(self.shard_ids[index])
+         loc_idx = int(self.local_ids[index])
+         self.shards[s_idx].advise_willneed(loc_idx, use_fadvise=use_fadvise)
+@@ -2921,6 +2911,8 @@
+         num_threads: int = 4,
+         worker_cpus: Sequence[int] | set[int] | None = None,
+         multi_obj_k: int = 1,
++        total_budget_clips: float | None = None,
++        domain_repeat_limit: float | dict[str, float] = 5.0,
+     ) -> None:
+         if batch_size <= 0:
+             raise ValueError(f"batch_size must be positive, got {batch_size}")
+@@ -3038,6 +3030,14 @@
+                 fs = float(inv_mult.sum())
+                 if fs > 0.0:
+                     self._probs = inv_mult / fs
++
++        # G19-B: budget-scaled per-domain repeat cap `p_d * total_budget_clips <= repeat_limit_d * eligible_rows_d`
++        # (exact FP64 sorted-key water-filling, rank-deterministic; legacy behaviour when `total_budget_clips is None`).
++        self._domain_budget_report: dict[str, Any] | None = None
++        if total_budget_clips is not None:
++            self._probs, self._domain_budget_report = budget_scale_clip_probs(
++                self._probs, dataset.dataset_ids, dataset.dataset_names, total_budget_clips, domain_repeat_limit
++            )
+ 
+         self._worker_cpus: set[int] | None = (
+             {int(c) for c in worker_cpus} if worker_cpus else None
+diff --git a/b300_400m_scratch/src/second_opt/vos/train_vos.py b/b300_400m_scratch/src/second_opt/vos/train_vos.py
+--- a/b300_400m_scratch/src/second_opt/vos/train_vos.py
++++ b/b300_400m_scratch/src/second_opt/vos/train_vos.py
+@@ -101,6 +101,10 @@
+     compute_v8_clean_balanced_weights,
+     compute_v9_mevis_lvis_longsav_balanced_weights,
+     compute_v9_sav_long_balanced_v2_weights,
++)
++from second_opt.vos.phase6_hygiene import (  # G19-B: GMoE freeze alignment + NaN-safe DDP head anchors
++    nan_safe_zero_anchor,
++    resolve_gmoe_bias_freeze_frac,
+ )
+ from second_opt.vos.fp8_linear import (
+     FP8Config,
+@@ -7462,6 +7466,29 @@
+         default=None,
+         help="Gen 12 GMoE-G4: Base proportional bias controller rate u_0 (coupled as u_0 * lr_scale(t), frozen at progress >= 0.90)",
+     )
++    p.add_argument(  # G19-B: GMoE route-bias freeze vs FP8->BF16 cooldown alignment
++        "--gmoe-bias-freeze-frac",
++        type=str,
++        default="legacy",
++        help=(
++            "GMoE route-bias freeze progress: 'legacy' (0.90, default), 'auto' (1 - --fp8-bf16-cooldown-frac, i.e. "
++            "freeze exactly when the BF16 cooldown starts), or a float in (0, 1]. Warns when the freeze precedes the "
++            "cooldown (e.g. 0.90 < 0.94 with cooldown 0.06: dead-expert drift)."
++        ),
++    )
++    p.add_argument(  # G19-B: budget-scaled per-domain repeat cap
++        "--total-budget-clips",
++        type=float,
++        default=None,
++        help="Total clips drawn by the run (steps x global batch); enables the per-domain repeat cap "
++        "p_d * budget <= --domain-repeat-limit * eligible_rows_d (default None = legacy sampling)",
++    )
++    p.add_argument(
++        "--domain-repeat-limit",
++        type=float,
++        default=5.0,
++        help="Max expected repeats per eligible clip of a domain under --total-budget-clips (default 5.0)",
++    )
+     p.add_argument(
+         "--gmoe-use-gluon-fc2-combine-tma",
+         action=argparse.BooleanOptionalAction,
+@@ -8187,6 +8214,10 @@
+                 loader_kw["worker_cpus"] = worker_cpus
+             if multi_obj_k > 1 and "multi_obj_k" in loader_sig:
+                 loader_kw["multi_obj_k"] = multi_obj_k
++            _g19_budget = getattr(args, "total_budget_clips", None)  # G19-B: per-domain repeat cap
++            if _g19_budget is not None and "total_budget_clips" in loader_sig:
++                loader_kw["total_budget_clips"] = float(_g19_budget)
++                loader_kw["domain_repeat_limit"] = float(getattr(args, "domain_repeat_limit", 5.0))
+             # Single persistent DataLoader at base `--micro-batch-size` (0 rebuilds, 0 FD leaks);
+             # larger per-stage `--prog-res-mbs` values stack cleanly on-GPU inside AsyncVOSBatchPrefetcher!
+             train_loader = DistributedVOSLoader(
+@@ -8493,6 +8524,10 @@
+         # Gen 4 Blackwell FP8/MXFP8 trunk conversion MUST occur BEFORE NVFP4/partition/DDP/EMA!
+         fp8_enabled = bool(getattr(args, "fp8_linear", False))
+         fp8_cooldown_frac = float(getattr(args, "fp8_bf16_cooldown_frac", 0.0))
++        # G19-B: resolved GMoE route-bias freeze (legacy 0.90; warns loudly when it precedes the BF16 cooldown)
++        gmoe_bias_freeze_frac = resolve_gmoe_bias_freeze_frac(
++            getattr(args, "gmoe_bias_freeze_frac", "legacy"), fp8_cooldown_frac, fp8_enabled=fp8_enabled
++        )
+         fp8_min_features = int(getattr(args, "fp8_min_features", 0) or 0)
+         eff_fp8_min_dim = (
+             max(int(model_cfg.min_matrix_dim), fp8_min_features)
+@@ -11373,11 +11408,14 @@
+                             )
+                         elif point_logits is not None and not use_pr_step:
+                             # Keep pointrend_head params attached to graph for DDP static_graph=True if pointrend_weight==0
+-                            loss = loss + 0.0 * point_logits.sum()
+-                        if unc_logits is not None and (unc_weight <= 0.0 or not criterion_accepts_iter_corr):
+-                            loss = loss + 0.0 * unc_logits.sum()
+-                        if pass1_s4 is not None and (pass1_aux_weight <= 0.0 or not criterion_accepts_iter_corr):
+-                            loss = loss + 0.0 * pass1_s4.sum()
++                            loss = loss + nan_safe_zero_anchor(point_logits)  # G19-B: NaN/Inf-safe (0 * inf != NaN)
++                        # G19-B: anchor iter_corr heads UNCONDITIONALLY (exact +-0.0 loss delta, exact grads): the criterion
++                        # can drop them internally (t_len <= 1, unc without pass1, disabled pass-1 term in the fused
++                        # S4 backward, MO `mo_obj_weight <= 0`), which DDP(static_graph=True) cannot tolerate.
++                        if unc_logits is not None:
++                            loss = loss + nan_safe_zero_anchor(unc_logits)
++                        if pass1_s4 is not None:
++                            loss = loss + nan_safe_zero_anchor(pass1_s4)
+                         q8_bias_s4 = out.get("q8_bias_s4")
+                         q8_bg_lse_s4 = out.get("q8_bg_lse_s4")
+                         if q8_bias_s4 is not None and q8_bg_lse_s4 is not None:
+@@ -11597,7 +11635,7 @@
+                 gmoe_packed_counts.mul_(_gmoe_all_ok)
+                 if gmoe_window_counts is not None:
+                     gmoe_window_counts.add_(gmoe_packed_counts)
+-                gmoe_freeze_bias = bool((progress >= 0.90) or (fp8_enabled and not fp8_active))
++                gmoe_freeze_bias = bool((progress >= gmoe_bias_freeze_frac) or (fp8_enabled and not fp8_active))  # G19-B:
+                 gmoe_eff_bias_rate = float(gmoe_base_bias_rate) * float(scale)
+                 assert update_route_biases is not None
+                 update_route_biases(
