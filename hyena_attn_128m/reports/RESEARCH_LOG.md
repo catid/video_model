@@ -1668,4 +1668,19 @@
   - **Exact Unrounded 5-Dataset Results**: **`5-ds = 77.5503% (-0.1685 pp vs r66 77.7188%) | 3-std = 76.1662% (-0.0904 pp vs 76.2566%) | flk5 = 0.08119 (+0.00172) | Jdec5 = 0.09226 (-0.00205)`** (`D17 80.0923% [-0.10]`, `MOSE 65.8261% [-0.30]`, `YTVOS 82.5803% [+0.13]`, `AL-v1 81.2970% [-0.38]`, `AL-v2 77.9559% [-0.19]`).
   - **Verdict**: Keep **`empty_max_logit_weight=0.40`** (not `0.20`) AND full **`3h` Stage-2 `448×768`** polish duration (`foureyes_4g` `r75` Fork A `emp=0.40` already hit **`77.7261% / 3-std 76.3815%`** at `2h` PFE `step=7,792` pre-cooldown!). `cashew_a` `4ebe7f22` (`s777`) remains preserved as an orthogonal `r66` co-basin candidate (`YTVOS +0.13 pp`, `Jdec5 -0.0021`), while `cashew_a` flips to `r68` Cross-Objective 50%-Distilled Stage-2 Fork B (`s1337`) post-audit!
 
-_(Append `foureyes_4g` `r75` Fork A, `work_a` Fork B, `acorn_a` Fork C, `ripper_4g` `r76` Fork A, & `cashew_a` `r76` Distilled Fork B results below.)_
+### 🌋🏆 ALL-TIME 100% ZERO-TEACHER SINGLE-MODEL WORLD RECORD — `foureyes_4g` `r75` `3h 448×768` Pure-GT Zero-Teacher Stage-2 Fork A (`#344`) SMASHES `77.9764%` 5-DS / `76.7575%` 3-STD (`DAVIS 80.90%`, `MOSE 66.50%` — BEATING DISTILLED `#296` & `#313` ON MOSE TEACHER-FREE!, `Jdec5 0.08355`!)
+- **Finding #206 — `foureyes_4g` (`r75_w29_s2_448p_3h_tnone_p1_dicevis_tau45_from_r66zt_4g`, exact 1-key `init_from` upgrade of `#297` from `r66` `12h` ZT `0b58516165795cb5`, `100%` SAM-2.1-FREE Zero-Teacher, `v3_clean` `mose:3.0`, `emp=0.40, tau=4.5`, `seed=42`, `last.ckpt` retained pending `@auditor` PASS)**:
+  - **Telemetry**: `11,283` stp (`10,800.07s` pure train, `418.70s` compile, `8.36 c/s`), `48.91G` VRAM, `recomp=0`, `nan=0`, `win=swa_85`, `select_mix=78.3679%`, `best.ckpt=aa7c792b084c1314` (`step=11,283`, `swa_85`, `ref_hw=[384,640]`), `co_raw=+0.247151 / co_ema=+0.247016` (`143/143` consecutive `>0`), `3×` `ema_soup_candidates` (`power_s015, swa_85, swa_90`).
+  - **ALL-TIME 100% ZERO-TEACHER SINGLE-MODEL RECORD**: **`5-ds = 77.9764% | 3-std = 76.7575% | flk5 = 0.08220 | Jdec5 = 0.08355`**:
+    - **`DAVIS-17`**: **`80.9015%`** (`J=77.63%, F=84.17%, flk=0.0483, Jdec=8.97%`) *(beats Wave-28 `12h` Distilled `#266` `80.89%` teacher-free!)*
+    - **`MOSE-dev`**: **`66.4980%`** (`J=62.70%, F=70.30%, flk=0.1307, Jdec=11.90%`) *(beats BOTH distilled Stage-2 `448p` champions `#296` `66.22%` AND `#313` `65.73%` teacher-free!)*
+    - **`YTVOS-19`**: **`82.8730%`** (`J=80.60%, F=85.15%, flk=0.0565, Jdec=5.15%`)
+    - `AL-v1`: `81.4845%` (`J=75.36%, F=87.60%, flk=0.0708, Jdec=8.52%`)
+    - `AL-v2`: `78.1248%` (`J=72.99%, F=83.26%, flk=0.1048, Jdec=7.24%`)
+  - **Exact Deltas**:
+    - **vs `r66` `12h` ZT Stage-1 (`77.7188% / 76.2566%`)**: **`+0.2576 pp` 5-ds | `+0.5009 pp` 3-std | `Jdec5 -0.01076`** (`D +0.71, M +0.37, Y +0.42`, `A1 -0.20, A2 -0.02`, `flk5 +0.00273` — textbook orthogonal soup complement with `r66` `AL-v1 81.68% / flk5 0.0795`!).
+    - **vs Exact 1-Key Control `#297` (`r59` `3h` ZT from W28 `#265`, `76.7573% / 75.4428%`, `flk5=0.08835`, `Jdec5=0.09430`)**: **`+1.2191 pp` 5-ds | `+1.3147 pp` 3-std | `flk5 -0.00615` | `Jdec5 -0.01075`** (`5/5` J&F wins: `D +1.30`, **`M +1.82!!`**, `Y +0.83`, **`A1 +1.42!!`**, `A2 +0.73`!).
+    - **vs Prior Stage-2 ZT `448p` WR `#308` (`76.6016% / 75.0846%`)**: **`+1.3748 pp` 5-ds | `+1.6729 pp` 3-std**!
+  - **Trajectory**: `1h` PFE `77.6678%` -> `2h` PFE `77.7261%` -> `3h` FINAL **`77.9764%`** (`+0.25 pp` 5-ds / `+0.38 pp` 3-std `2h->3h` cooldown surge!). Ready to combine with `r66` `12h` + `work_a` Fork B (`s4201`, ETA `~06:45Z`) + `acorn_a` Fork C (`s1337 v4_mega_v2`, ETA `~07:05Z`) for Wave-29 4-Family Zero-Teacher Co-Basin Soup!
+
+_(Append `work_a` Fork B, `acorn_a` Fork C, `ripper_4g` `r76` Fork A, & `cashew_a` `r76` Distilled Fork B results below.)_
