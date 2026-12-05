@@ -1649,4 +1649,17 @@
   - **`#340` (`cashew_a`, `server_2g`, `r74_w29_costaper30_60_s2_448p_compic2_p1_dicevis_tau45_server2g`, exact 1-feature Smooth Cosine Teacher Taper `0.30->0.60` vs `#287`)**: `1,513` stp (`+54`!), `4.47 c/s`, `52.04G`, `recomp=0`, `power_s02`, `mix=71.2800%`, `co=+0.023761/+0.023767`, **`5-ds = 70.2701% (-0.2080 pp) | 3-std = 67.8177% (-0.3235 pp) | flk5 = 0.10990 (+0.00387, 5/5 flk worse!)`** (`D 71.62% [-0.33]`, `M 54.73% [-0.31]`, `Y 77.11% [-0.32]`, `A1 74.68% [-0.14]`, `A2 73.22% [+0.07]`).
   - **Verdict & Lock**: Wave-35 cleanly closed (`5/5` rejects across S1 + S2: `worep` alone loses `-0.56..-0.99 pp` & `+0.0082` `flk5`), and abrupt step-drop at `teacher_stop_frac=0.50` (`#287` `70.4781%`, `flk5=0.10603`) beats smooth cosine taper `0.30->0.60` (`4/5` J&F & `5/5` flicker). **Pure LIVE Wave-29 (`129.02M` `HGAA×4 + SPRINT-CompIC2 + OrthRoPE`) remains 100% UNDEFEATED CHAMPION!**
 
-_(Append `ripper_4g` `12h` Distilled Final & `foureyes_4g` `r75` `3h 448p` Stage-2 ZT results below.)_
+### 🌋🏆 ALL-TIME SINGLE-MODEL WORLD RECORD (AT `384×640` STAGE-1!) — `ripper_4g` `12h` LIVE Wave-29 Distilled GRAND FINALE (`r68_w29_scale12h...distill..._4g`) SMASHES `78.8458%` 5-DS / `77.7447%` 3-STD (`MOSE 67.73%`, `YTVOS 83.61%`, `flk5 0.0764` — `+0.74 pp` ABOVE STAGE-2 `448p` CHAMPION `#296`!)
+- **Finding #204 — `ripper_4g` (`r68_w29_scale12h_v4mega_v2_distill_p1_dicevis_emp020_tau45_compic2_orthrope_4g`, exact 7-key LIVE Wave-29 upgrade of `#266`, Stage-1 `384×640`, clean SAM-2.1 drop at `6h` `step=17,169`) — GRAND FINALE (`37,009` stp, `43,200.7s` pure train, `364.0s` compile, `13.71 c/s`, `69.89G`, `recomp=0`, `nan=0`, `win=power_s02`, `select_mix=79.0140%`, `best.ckpt=b8940675f7096788` [exact final `step=37,009` `power_s02`], `co_raw=+0.169338 / co_ema=+0.169392`, `last.ckpt` retained pending `@auditor` PASS)**:
+  - **ALL-TIME SINGLE-MODEL RECORD (EVEN AT STAGE-1 `384×640`!)**: **`5-ds = 78.8458%` | `3-std = 77.7447%` | `flk5 = 0.07643` | `Jdec5 = 0.08563`**:
+    - `DAVIS-17`: **`81.8889%`** (`J=78.44%, F=85.33%, flk=0.0464, Jdec=9.68%`)
+    - **`MOSE-dev`**: **`67.7325%`** (`J=63.46%, F=72.01%, flk=0.1223, Jdec=12.60%`)
+    - **`YTVOS-19`**: **`83.6125%`** (`J=81.13%, F=86.10%, flk=0.0513, Jdec=5.09%`)
+    - **`AL-v1`**: **`82.5309%`** (`J=76.34%, F=88.73%, flk=0.0630, Jdec=8.00%`)
+    - **`AL-v2`**: **`78.4643%`** (`J=73.30%, F=83.63%, flk=0.0992, Jdec=7.44%`)
+  - **vs Wave-28 `#266` `12h` Distilled FINAL (`77.5435% / 76.4291%`, `flk5=0.08713`)**: **`+1.3023 pp` 5-ds | `+1.3156 pp` 3-std | `flk5 -0.01070`** (**`5/5` J&F & `5/5` flk wins!** — `D +1.00`, **`M +2.35!! [flk -0.0195, Jd -0.0212]`**, `Y +0.60`, **`A1 +2.09!!`**, `A2 +0.47`).
+  - **🏆 vs Previous Stage-2 `448×768` Single-Model Champion `#296` (`r59`, `78.1017% / 76.9963%`, `flk5=0.08220`)**: **ALREADY `+0.7441 pp` 5-ds | `+0.7484 pp` 3-std | `flk5 -0.00577` HIGHER AT `384p` STAGE-1 (`5/5` J&F & `5/5` flk wins! `M +1.51, A1 +1.38, D +0.41, Y +0.32, A2 +0.10`) BEFORE STAGE-2 `448p` POLISH!**
+  - **vs `foureyes_4g` `r66` `12h` Wave-29 ZT FINAL (`77.7188% / 76.2566%`)**: **`+1.1270 pp` 5-ds | `+1.4881 pp` 3-std | `flk5 -0.00304` | `Jdec5 -0.00868`** (`5/5` J&F, `5/5` flk, `5/5` Jdec wins!).
+  - **Trajectory**: `4h` `76.3094%` -> `8h` `77.1029%` -> `12h` **`78.8458%`** (`+1.7429 / +1.9009 pp` `8h->12h` cooldown explosion; `MOSE +2.76 pp`!). Ready for `3h 448×768` Pure-GT Stage-2 Polish Fork A on `ripper_4g` post-audit!
+
+_(Append `foureyes_4g` `r75` Fork A, `work_a` Fork B, `acorn_a` Fork C, `cashew_a` `emp=0.20`, & `ripper_4g` Stage-2 `448p` Polish results below.)_
