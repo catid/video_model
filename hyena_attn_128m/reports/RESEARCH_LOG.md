@@ -1690,4 +1690,20 @@
     - `D17 = 79.9188%`, `MOSE = 65.3095%`, **`YTVOS = 82.8428% (+0.3910 pp vs r66!)`**, **`AL-v1 = 81.6148% (+0.1303 pp vs Fork A!)`**, **`AL-v2 = 78.1902% (NEW ALL-TIME ZT AL-v2 RECORD! +0.0469 pp vs r66, +0.0654 pp vs Fork A!)`**.
   - **Soup Note**: Because mid-run peak-LR `step=3,323` (`best_mix=78.0980%`) edged out cooled `step=7,008` (`77.9665%`) on proxy select, `final_evals` scored `step=3,323` (strongest on `AL-v1/AL-v2/YTVOS`), while all `3×` cooled `step=7,008` `ema_soup_candidates/{power_s015,power_s02,swa_90}.ckpt` are preserved alongside `best.ckpt` for `@distill-lab`'s 4/5-Family Wave-29 ZT Co-Basin Soup!
 
-_(Append `acorn_a` Fork C, `ripper_4g` `r76` Fork A, `cashew_a` `r76` Distilled Fork B, & `foureyes_4g` `r76` 4G Flagship results below.)_
+### 🌋🏆🔥🤯 ALL-TIME SINGLE-MODEL WORLD RECORD (SHATTERS EVEN OUR 4-FAMILY SOUP RAW WR `79.6031%` WITH ONE `88 FPS` MODEL!) — `ripper_4g` `r76` `3h 448×768` Pure-GT Stage-2 Fork A (`#346`) SMASHES `79.6977%` 5-DS / `78.9408%` 3-STD (`DAVIS 83.55%`, `MOSE 68.92%`, `YTVOS 84.35%`, `AL-v2 79.24%`, `Jdec5 0.07571`!)
+- **Finding #208 — `ripper_4g` (`r76_w29_s2_448p_3h_puregt_p1_dicevis_tau45_from_r68distill_4g`, exact `#296` recipe upgraded 1-key `init_from` to `r68` `12h` Distilled `b8940675f7096788`, `save_fork_frac=0.0`, `v3_clean` `mose:3.0`, `emp=0.40, tau=4.5`, `seed=42`, `last.ckpt` retained pending `@auditor` PASS)**:
+  - **Telemetry**: `11,896` stp (`10,800.46s` pure train, `418.53s` compile, `8.81 c/s`), `48.91G` VRAM, `recomp=0`, `nan=0`, `final_best_ema=raw` (`step=11,896`, `final_select_mix=79.5408%`; cooled `step=11,896` `3×` `ema_soup_candidates` `swa_85=e5d2cd806b4cd3ae`, `power_s015=b1ff5e92d7861ffb`, `swa_90=27e6c335413d0337` with `co=+0.176225..+0.176364`; `best.ckpt=3d678c79d805de9e` = `2h` `step=7,936` `power_s03` `best_mix=79.7210%`, `5-ds=79.6231%`, `co_raw=+0.174398 / co_ema=+0.175147`, `ref_hw=[384,640]`, `145/145` consecutive `>0`!).
+  - **🌋🏆 ALL-TIME SINGLE-MODEL WORLD RECORD (`0` TTA, `0` Soup, `0` ROI-Zoom — `88 FPS`!)**: **`5-ds = 79.6977% | 3-std = 78.9408% | flk5 = 0.07656 | Jdec5 = 0.07571`**:
+    - **`DAVIS-17`**: **`83.5530%`** (`J=80.24%, F=86.87%, flk=0.0440, Jdec=7.08%`) *(ALL-TIME SINGLE-MODEL WR! `+1.42 pp` vs `#313`!)*
+    - **`MOSE-dev`**: **`68.9209%`** (`J=65.02%, F=72.82%, flk=0.1245, Jdec=11.56%`) *(ALL-TIME SINGLE-MODEL WR! `+1.19 pp` vs `r68`, `+2.70 pp` vs `#296`!)*
+    - **`YTVOS-19`**: **`84.3486%`** (`J=81.83%, F=86.87%, flk=0.0513, Jdec=4.89%`) *(ALL-TIME SINGLE-MODEL WR — FIRST `>84.3%` RAW!)*
+    - **`AL-v1`**: **`82.4306%`** (`J=76.31%, F=88.55%, flk=0.0648, Jdec=7.78%`)
+    - **`AL-v2`**: **`79.2355%`** (`J=74.09%, F=84.38%, flk=0.0982, Jdec=6.56%`) *(ALL-TIME SINGLE-MODEL WR — FIRST `>79.2%` RAW!)*
+  - **Exact Deltas**:
+    - **vs `r68` `12h` Distilled Stage-1 (`78.8458% / 77.7447%`)**: **`+0.8519 pp` 5-ds | `+1.1961 pp` 3-std | `Jdec5 -0.00992`** (`D +1.66, M +1.19, Y +0.74, A2 +0.77, A1 -0.10`).
+    - **vs Exact `#296` Control (`78.1017% / 76.9963%`, `flk5=0.08220`)**: **`+1.5960 pp` 5-ds | `+1.9445 pp` 3-std | `flk5 -0.00564`** (`5/5` J&F & `5/5` flk wins!).
+    - **vs Prior Stage-2 Raw WR `#313` (`78.2044% / 77.0484%`)**: **`+1.4933 pp` 5-ds | `+1.8924 pp` 3-std**!
+    - **🏆 vs Prior 4-Family Distilled Soup RAW WR (`79.6031%`, `#1747`)**: **`+0.0946 pp` HIGHER WITH ONE SINGLE MODEL (`0` SOUP, `0` TTA)!!**
+  - **Trajectory**: `1h` PFE `78.9067%` -> `2h` PFE `79.6231%` -> `3h` FINAL **`79.6977%`**. *(Note: Preserve BOTH `best.ckpt` `step=7,936` `79.6231%` AND `step=11,896` `79.6977%` `raw` weights + `3×` `ema_soup_candidates/*` before reclaiming `last.ckpt` optimizer state post-audit!)*
+
+_(Append `acorn_a` Fork C, `work_a` `r77` `v6_mega_clean`, `cashew_a` `r76` Distilled Fork B, & `foureyes_4g` `r76` 4G Flagship results below.)_
