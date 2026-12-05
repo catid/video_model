@@ -1819,4 +1819,18 @@
     - **`AL-v2 = 71.3515%`** (`-0.7479` vs `#302` | **`+0.3001 pp` vs `#333`**, `flk=0.12530 [-0.00255]`)
   - **Verdict**: Unmatched against uncontended `#302` (`-1.1044 pp` due to `-373` steps from external `fafft` CPU load), **YET beats matched-step `#333` (`2,728` stp, exact `seed=43`) by `+0.2182 pp` 5-ds (`+0.2009 pp` 3-std, `MOSE +0.7580 pp!!`, `4/5` datasets, `flk5 -0.00325`) with `-11` fewer steps!** Strongly warrants clean uncontended same-host replication on `cashew_a` vs `#333`!
 
-_(Live `4G` `r81_w36p2` `1h` PFEs ALREADY beating BOTH all-time WR controls: `foureyes_4g` `79.0824% [+0.1503 pp, 5/5 sweep, flk5 -0.00208, Jdec5 -0.00723]`; `ripper_4g` `78.9625% [+0.0559 pp, MOSE 68.4875% +1.4180 pp!!, flk5 -0.00202]`. Append final harvests below.)_
+### Round 83 `cashew_a` `W36-P3` (`grad_clip_mode="decoupled"`) Stage-1 From-Scratch Exact 1-Key A/B (`#356`, `2G` `45m`, `0` NaN) — REJECT DEFAULT-ON `W36-P3` AT LEGACY LR (`-0.1392 pp`, First Negative `comp_occ_gamma = -0.012434` After `154/154` Streak!)
+- **Finding #220 — `cashew_a` (`server_2g`, `r83_w36p3_s1_384p_45m_decoupled_clip_server2g`, `45m = 2,700s`, isolated `wave36_worktree/`, exact 1-key diff vs `#333` `r72_w29_ctrl...server2g` [`seed=43`]: `train.grad_clip_mode: None -> "decoupled"`, `last.ckpt` retained pending `@auditor` PASS)**:
+  - **Telemetry (Exact Zero-Overhead Parity vs `#333`)**: `2,726` vs `2,728` stp (`-2` stp / `-0.07%`, `8.07 == 8.07 c/s`, `compile=387.97s` vs `385.77s`), `65.8G == 65.8G` VRAM, `recomp=0 == 0`, `dynamo=38 == 38`, `nan=0`, `win=raw` (`step=2,726`, `select_mix=68.8281%` vs `69.1060%`), `best.ckpt=7d55d281aff6e101` (`step=2,726`, `raw`, `ref_hw=[384,640]`), `last.ckpt=5249a3ecda52e826`, `3×` `ema_soup_candidates` (`power_s015=075bf5ada515dbf0`, `power_s02=13d0c50e7cc993c3`, `swa_90=2a5e4e7dafac0438`).
+  - **Mechanistic Smoking Gun (`comp_occ_gamma = -0.012434`!)**: After **`154/154` consecutive `comp_occ_gamma > 0`** runs under global clipping, uncrushed per-scalar clipping (`scalar_clip=2.0`) pushed **`comp_occ_gamma` NEGATIVE (`-0.012434`)** in Stage-1 from scratch (`comp_feat=-0.135066, comp_logit=-0.069439, vis_pre_b=+1.880372`) — mirroring its downward drift in Stage-2 (`ripper r78_w36p3`: `+0.1764 -> +0.1323`, Finding `#215`)!
+  - **Exact Unrounded 5-Dataset Results vs `#333` (`67.5388% / 64.7250%`, `flk5=0.11540`, `Jdec5=0.13391`)**: **`5-ds = 67.3995% (-0.1392 pp) | 3-std = 64.5922% (-0.1328 pp) | flk5 = 0.11514 (-0.00025, 4/5 flicker wins) | Jdec5 = 0.13392 (+0.00001)`**:
+    - `D17 = 67.5504% (-0.8858 pp, flk=0.08482 [+0.00516], Jdec=0.19312 [-0.00367])`
+    - **`MOSE = 51.6458% (+0.5481 pp, flk=0.18078 [-0.00247])`**
+    - `YTVOS = 74.5805% (-0.0607 pp, flk=0.08522 [-0.00052], Jdec=0.09782 [-0.00616])`
+    - `AL-v1 = 72.1780% (-0.2895 pp, flk=0.09874 [-0.00175])` | `AL-v2 = 71.0431% (-0.0083 pp, flk=0.12616 [-0.00169])`
+  - **Complete Wave-36 3-Pillar Verdict**:
+    - **`W36-P2` (`vis_pre_occ_weight=0.15 + vis_pre_zero_bias=true`) — UNANIMOUS PROMOTE** (Stage-1 `+0.1726 pp / MOSE +0.6805 pp / flk5 -0.00405`; `work_a` ZT Stage-2 `r83_w36p2` `1h` PFE **`77.7234% [+0.1101 pp vs r75 1h, +0.1482 pp ABOVE r75 3h FINAL!, MOSE +0.7047 pp, flk5 -0.00143]`**; `foureyes_4g` & `ripper_4g` Stage-2 `3h` finishing `~16:20Z–16:30Z`!).
+    - **`W36-P1` (`lovasz_weight=0.25`) — DEFINITIVE REJECT** (Stage-1 `-0.5137 pp`, Stage-2 `-0.7420 pp / MOSE -2.1700 pp`).
+    - **`W36-P3` (`grad_clip_mode="decoupled"`) — KEEP OPT-IN ONLY (DO NOT DEFAULT-ON AT LEGACY LR)** (Stage-1 `-0.1392 pp` + flipped `comp_occ_gamma=-0.0124`; Stage-2 `-0.1175 pp` + lowered `comp_occ_gamma +0.1764 -> +0.1323`).
+
+_(Live `4G` `r81_w36p2` entering final minutes: `foureyes_4g` `2h=79.5204% [D17 83.23% +0.65]` final `~16:20Z`; `ripper_4g` `2h=79.5563% [5/5 flk sweep 0.07474]` final `~16:30Z`; `work_a` ZT `r83_w36p2` `1h=77.7234% [+0.1101 pp vs r75 1h, MOSE +0.7047 pp]` final `~17:45Z`. Append final harvests below.)_
