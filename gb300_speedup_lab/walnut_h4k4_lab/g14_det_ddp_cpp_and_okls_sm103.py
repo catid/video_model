@@ -440,15 +440,26 @@ def load_g14_ext() -> Any:
 
 
 class G14DetBF16ZClipCppHookState:
-    """Facade matching `ema_clip.DDPBF16ZClipCppHookState` (the attributes `FusedGPUZClip` / train_vos read)."""
+    """Facade matching `ema_clip.DDPBF16ZClipCppHookState` (the attributes `FusedGPUZClip` / train_vos read).
+
+    `decoupled_buckets=True` (G18-A, opt-in) swaps the C++ state for G18's decoupled 3-bucket state (separate
+    extension: G14's `KERNELS_SRC` / `HOST_SRC` and their `.so` are untouched): the hook then reduces the Muon/OKLS and
+    the AdamW/other norms into the two ZClips of a `G18DecoupledZClip` and clamps numel <= 16 scalars in place. The
+    default `False` path is the unchanged G14-A code."""
 
     is_cpp_hook = True
     is_g14_deterministic = True
 
-    def __init__(self, ext: Any, process_group: Any, *, expected_trainable_numel: int, zclip: Any = None, world_size: int = 0) -> None:
+    def __init__(self, ext: Any, process_group: Any, *, expected_trainable_numel: int, zclip: Any = None, world_size: int = 0,
+                 decoupled_buckets: bool = False) -> None:
         self._ext = ext
         self.process_group = process_group
         self._zclip = zclip
+        self.decoupled_buckets = bool(decoupled_buckets)
+        if self.decoupled_buckets:
+            self._cpp_state = _g18().new_cpp_state(process_group, expected_trainable_numel=int(expected_trainable_numel),
+                                                   world_size=int(world_size), zclip=zclip)
+            return
         self._cpp_state = ext.G14State(process_group=process_group, bucket_sq_buf=self._slots(zclip),
                                        expected_trainable_numel=int(expected_trainable_numel), world_size=int(world_size))
 
@@ -460,6 +471,10 @@ class G14DetBF16ZClipCppHookState:
     @property
     def uses_bucket_sq_buf(self) -> bool:
         # read by `FusedGPUZClip.finalize_from_hook_accum` on the main stream right before it sums the 64 slots
+        if self.decoupled_buckets:      # G18: both sides (each side's own fold also runs from `G18DecoupledZClip.clip`)
+            self._cpp_state.fold_overflow(0)
+            self._cpp_state.fold_overflow(1)
+            return True
         self._cpp_state.fold_overflow()
         return True
 
@@ -469,6 +484,10 @@ class G14DetBF16ZClipCppHookState:
 
     @zclip.setter
     def zclip(self, value: Any) -> None:
+        if self.decoupled_buckets:
+            _g18().bind_decoupled_zclip(self._cpp_state, value)
+            self._zclip = value
+            return
         self._zclip = value
         self._cpp_state.set_bucket_sq_buf(self._slots(value))
 
@@ -509,6 +528,11 @@ def _g13() -> Any:
     return g13
 
 
+def _g18() -> Any:
+    from gb300_speedup_lab.walnut_h4k4_lab import g18_decoupled_zclip_sm103 as g18
+    return g18
+
+
 _G13_MOD = "gb300_speedup_lab.walnut_h4k4_lab.g13_det_muon_zclip_sm103"
 
 
@@ -537,19 +561,29 @@ def _true_original(cur: Any) -> Any:
 
 
 def register_g14_det_cpp_bf16_zclip_comm_hook(ddp_model: Any, *, expected_trainable_numel: int, zclip: Any = None,
-                                              prefer_cpp: bool = True) -> Any:
+                                              prefer_cpp: bool = True, decoupled_buckets: bool = False) -> Any:
     """Drop-in for `ema_clip.register_bf16_zclip_comm_hook`: registers the C++ deterministic hook while G14 is active
     (delegates to the function it replaced when inactive / buried).
 
     Fail-loud by design: while active, `prefer_cpp` is ignored (the C++ deterministic hook is the only accepted path)
     and an extension build / registration failure RAISES instead of warning and falling back to a non-deterministic
-    hook like production does."""
+    hook like production does. `decoupled_buckets=True` (G18-A opt-in) registers G18's decoupled 3-bucket hook
+    instead (bind a `G18DecoupledZClip` via `zclip=` or the state's `zclip` setter); it requires G14 to be active."""
     if not _ACTIVE:
+        if decoupled_buckets:
+            raise RuntimeError("decoupled_buckets=True requires install_g14_det_ddp_cpp_and_okls() to be active")
         return _inactive_target()(
             ddp_model, expected_trainable_numel=expected_trainable_numel, zclip=zclip, prefer_cpp=prefer_cpp)
     ext = load_g14_ext()
-    st = G14DetBF16ZClipCppHookState(ext, ddp_model.process_group, expected_trainable_numel=expected_trainable_numel, zclip=zclip)
-    ext.register_hook(ddp_model.reducer, st._cpp_state)
+    if decoupled_buckets:
+        st = G14DetBF16ZClipCppHookState(ext, ddp_model.process_group, expected_trainable_numel=expected_trainable_numel,
+                                         zclip=zclip, decoupled_buckets=True)
+        _g18().register_hook(ddp_model, st._cpp_state)
+        _STATS["g18_decoupled_hooks_registered"] = _STATS.get("g18_decoupled_hooks_registered", 0) + 1
+    else:
+        st = G14DetBF16ZClipCppHookState(ext, ddp_model.process_group, expected_trainable_numel=expected_trainable_numel,
+                                         zclip=zclip)
+        ext.register_hook(ddp_model.reducer, st._cpp_state)
     g13 = _g13()
     logger_obj = getattr(ddp_model, "logger", None)
     if logger_obj is not None and hasattr(logger_obj, "_set_comm_hook_name"):

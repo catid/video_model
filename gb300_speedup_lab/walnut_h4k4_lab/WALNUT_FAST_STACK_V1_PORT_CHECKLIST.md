@@ -25,7 +25,7 @@ Copy all of these files, under `gb300_speedup_lab/walnut_h4k4_lab/`.
 | `g13_det_muon_zclip_sm103.py` | stack component (G17-A `reset_step` + CG inval) | `7f1c8047a996766ddca7f754f935ffc0ecf5ee6b4f64f5d124b8a8499a2dd0b3` |
 | `g13_kernel_opt_sm103.py` | stack component | `c77bafb58e010bd3e9c62592e321f39c1b2c7719423a175ee7ed3202aab0546b` |
 | `g13_gmoe_fc1_gluon_sm103.py` | stack component | `722f6bb56e9dd83d0ca9be30abde13a1c3a8edd31290eea178827ac07ebccb66` |
-| `g14_det_ddp_cpp_and_okls_sm103.py` | stack component (G17-A `module_local` + OKLS + `reset_step`) | `a3e03e5b9e0345117358485131f4ebeff09bab37975a8d09897b688152681020` |
+| `g14_det_ddp_cpp_and_okls_sm103.py` | stack component (G17-A `module_local`/OKLS/`reset_step` + G18-A opt-in `decoupled_buckets`) | `72b3133278660d43eba7faf0755721f2ab653761ed481b9d6a6b49b23567d5e8` |
 | `g14_opt_step_sm103.py` | stack component (G17-A halve-first + alias + `is_inference`) | `fdd1c48e35ccd57f82cccb4735a039b6adaee2f7681721b41758a8880ced713a` |
 | `g14_gmoe_bwd_sm103.py` | stack component | `da53fa2ed0a7d82f4004f3a85e1b8336099dbc4eb68fc30cbba89c7b40e9816f` |
 | `g14_gmoe_wgrad_gather_v2_sm103.py` | stack component (G17-A `cfg_valid` guard) | `7d8ec1e90b9ddbf089ebe571357b23a8f7e6e4a5f112a1560621b9190e61fbb3` |
