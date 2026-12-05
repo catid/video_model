@@ -743,26 +743,53 @@ _CHILD_ATTRS = ("matrix_opt", "aux_opt", "attn_opt", "mlp_opt", "aux_conv_opt", 
                 "expert_opt", "base_opt", "aux_adam_opt", "adam_opt")
 
 
-def optimizer_leaves(optimizer: Any) -> list[tuple[str, Any]]:
-    """(path, leaf) for every leaf optimizer, with the same child attributes as `fused_zclip.attach_clip_scale_to_optimizer`."""
-    leaves: list[tuple[str, Any]] = []
-    seen: set[int] = set()
+def _group_params(o: Any) -> list[torch.nn.Parameter]:
+    try:
+        groups = getattr(o, "param_groups", None) or []
+    except Exception:  # noqa: BLE001  (a container whose property raises has no own groups)
+        return []
+    return [p for g in groups if isinstance(g, dict) for p in g.get("params", []) if isinstance(p, torch.Tensor)]
 
-    def walk(o: Any, path: str) -> None:
-        if o is None or id(o) in seen:
-            return
-        seen.add(id(o))
+
+def optimizer_leaves_with_params(optimizer: Any) -> list[tuple[str, Any, list[torch.nn.Parameter]]]:
+    """`(path, optimizer, own_params)` for every optimizer that owns parameters, deduplicated by `id`:
+      * every leaf (no child optimizers; same child attributes as `fused_zclip.attach_clip_scale_to_optimizer`),
+        with all of its params;
+      * every STATEFUL PARENT, i.e. an optimizer that holds child optimizers AND params of its own that no
+        descendant owns, with just those own params. Pure containers (`HybridOptimizer`, `_CompositeAuxOptimizer`,
+        the attn/mlp matrix pair), whose `param_groups` only re-export their children's groups, own nothing and
+        are skipped.
+    Children come before their parent; a param owned by several optimizers is reported for the first one only."""
+    out: list[tuple[str, Any, list[torch.nn.Parameter]]] = []
+    seen_opt: set[int] = set()
+    claimed: set[int] = set()
+
+    def walk(o: Any, path: str) -> set[int]:
+        if o is None or id(o) in seen_opt:
+            return set()
+        seen_opt.add(id(o))
         kids = [(a, getattr(o, a, None)) for a in _CHILD_ATTRS]
         kids = [(a, k) for a, k in kids if k is not None and k is not o]
         kids += [(f"sub{i}", s) for i, s in enumerate(getattr(o, "sub_optimizers", []) or []) if s is not None and s is not o]
-        if kids:
-            for a, k in kids:
-                walk(k, f"{path}.{a}")
-        else:
-            leaves.append((path, o))
+        covered: set[int] = set()
+        for a, k in kids:
+            covered |= walk(k, f"{path}.{a}")
+        own: list[torch.nn.Parameter] = []
+        for p in _group_params(o):
+            if id(p) not in covered and id(p) not in claimed:
+                own.append(p)
+                claimed.add(id(p))
+        if own or not kids:
+            out.append((path, o, own))
+        return covered | {id(p) for p in own}
 
     walk(optimizer, "opt")
-    return leaves
+    return out
+
+
+def optimizer_leaves(optimizer: Any) -> list[tuple[str, Any]]:
+    """`(path, optimizer)` for every leaf AND every stateful parent (see `optimizer_leaves_with_params`)."""
+    return [(path, o) for path, o, _own in optimizer_leaves_with_params(optimizer)]
 
 
 def is_muon_leaf(leaf: Any) -> bool:
@@ -771,18 +798,62 @@ def is_muon_leaf(leaf: Any) -> bool:
     return isinstance(leaf, (MuonOptimizer, OKLSOptimizer))
 
 
-def classify_params(optimizer: Any, params: Iterable[torch.nn.Parameter]
+def _ddp_world(process_group: Any) -> int:
+    import torch.distributed as dist
+    if not (dist.is_available() and dist.is_initialized()):
+        return 1
+    return int(dist.get_world_size(process_group))
+
+
+def _collective_device(process_group: Any) -> torch.device:
+    import torch.distributed as dist
+    backend = str(dist.get_backend(process_group)).lower()
+    if "nccl" in backend and torch.cuda.is_available():
+        return torch.device("cuda", torch.cuda.current_device())
+    return torch.device("cpu")
+
+
+def classify_params(optimizer: Any, params: Iterable[torch.nn.Parameter], *, process_group: Any = None,
+                    sync_ranks: bool | None = None
                     ) -> tuple[list[torch.nn.Parameter], list[torch.nn.Parameter], list[torch.nn.Parameter]]:
-    """(bucket0 Muon/OKLS numel>16, bucket1 other numel>16, bucket2 numel<=16) in `params` order."""
-    muon_ids = {id(p) for _path, leaf in optimizer_leaves(optimizer) if is_muon_leaf(leaf)
-                for g in leaf.param_groups for p in g["params"]}
+    """(bucket0 Muon/OKLS numel>16, bucket1 other numel>16, bucket2 numel<=16) in `params` order.
+
+    ZeRO-1 (G21-A2, Astra-6.2): a sharded `MuonOptimizer` / `OKLSOptimizer` leaf only holds the matrices its rank
+    OWNS, so a purely local classification would put each rank's unowned matrices in bucket 1 and the buckets would
+    differ across ranks. Under an initialised process group with world_size > 1 (or `sync_ranks=True`), the local
+    0/1 Muon flags over the canonical ordered trainable `params` are combined with ONE `all_reduce(MAX)` at init, so
+    every rank gets the exact global union in bucket 0. The ranks' param lists are verified identical first
+    (count / numel / shape signature via `all_reduce` MAX vs MIN), and a mismatch raises on every rank. With
+    world_size 1 (or `sync_ranks=False`) the result is the purely local classification, as before."""
+    import torch.distributed as dist
+
+    plist = [p for p in params if p.requires_grad]
+    muon_ids = {id(p) for _path, leaf, own in optimizer_leaves_with_params(optimizer) if is_muon_leaf(leaf) for p in own}
+    flags = [1 if (p.numel() > SCALAR_MAX_NUMEL and id(p) in muon_ids) else 0 for p in plist]
+    ws = _ddp_world(process_group)
+    do_sync = (ws > 1) if sync_ranks is None else bool(sync_ranks)
+    if do_sync:
+        if ws <= 1:
+            raise RuntimeError("classify_params(sync_ranks=True) needs an initialised process group")
+        dev = _collective_device(process_group)
+        sig = [len(plist), sum(int(p.numel()) for p in plist),
+               sum((i + 1) * int(p.numel()) for i, p in enumerate(plist)) % (2 ** 61 - 1),
+               sum((i + 1) * (int(p.dim()) + 1) * (int(p.shape[0]) if p.dim() else 1) for i, p in enumerate(plist)) % (2 ** 61 - 1)]
+        smax = torch.tensor(sig, dtype=torch.int64, device=dev)
+        smin = smax.clone()
+        dist.all_reduce(smax, op=dist.ReduceOp.MAX, group=process_group)
+        dist.all_reduce(smin, op=dist.ReduceOp.MIN, group=process_group)
+        if not torch.equal(smax, smin):
+            raise RuntimeError(f"classify_params: the ranks' trainable param lists differ (signature max {smax.tolist()} "
+                               f"!= min {smin.tolist()}); the decoupled buckets would diverge across ranks")
+        f = torch.tensor(flags if flags else [0], dtype=torch.int32, device=dev)
+        dist.all_reduce(f, op=dist.ReduceOp.MAX, group=process_group)
+        flags = [int(x) for x in f.tolist()][: len(plist)]
     b0, b1, b2 = [], [], []
-    for p in params:
-        if not p.requires_grad:
-            continue
+    for p, fl in zip(plist, flags):
         if p.numel() <= SCALAR_MAX_NUMEL:
             b2.append(p)
-        elif id(p) in muon_ids:
+        elif fl:
             b0.append(p)
         else:
             b1.append(p)
@@ -883,7 +954,7 @@ class G18DecoupledZClip:
     `fork_state()` / `load_fork_state()`. The coupled `ema_clip.FusedGPUZClip` has no `last_step_skipped` either, so a
     trainer's `getattr(zclip, "last_step_skipped", False)` behaves the same for both."""
 
-    _FORK_ATTRS = ("_step", "_step_buf", "_mu", "_var")
+    _FORK_ATTRS = ("_step", "_step_buf", "_mu", "_var", "_total_norm_buf", "_clip_scale_buf")
 
     is_g18_decoupled = True
 
@@ -919,9 +990,10 @@ class G18DecoupledZClip:
 
     # -- construction / binding ---------------------------------------------------------------------------------
     @classmethod
-    def from_optimizer(cls, optimizer: Any, params: Iterable[torch.nn.Parameter], device: torch.device | str,
-                       **kw: Any) -> "G18DecoupledZClip":
-        b0, b1, b2 = classify_params(optimizer, params)
+    def from_optimizer(cls, optimizer: Any, params: Iterable[torch.nn.Parameter], device: torch.device | str, *,
+                       process_group: Any = None, sync_ranks: bool | None = None, **kw: Any) -> "G18DecoupledZClip":
+        """Buckets from `classify_params` (cross-rank Muon union under DDP / ZeRO-1, see there)."""
+        b0, b1, b2 = classify_params(optimizer, params, process_group=process_group, sync_ranks=sync_ranks)
         return cls(device, muon_params=b0, adamw_params=b1, scalar_params=b2, **kw)
 
     def attach(self, optimizer: Any) -> dict[str, Any]:
@@ -934,9 +1006,12 @@ class G18DecoupledZClip:
 
         mids = {id(p) for p in self.muon_params}
         rep: dict[str, Any] = {}
-        for path, leaf in optimizer_leaves(optimizer):
+        # parents BEFORE their children: upstream composite `set_fused_clip_scale` recurses into its children, so a
+        # stateful parent bound last could overwrite a Muon child's scale with the AdamW one; children bound after it
+        # always end up with their own bucket's scale
+        for path, leaf, own in reversed(list(optimizer_leaves_with_params(optimizer))):
             muon = is_muon_leaf(leaf)
-            lp = [p for g in leaf.param_groups for p in g["params"] if p.requires_grad]
+            lp = [p for p in own if p.requires_grad]
             wrong = [tuple(p.shape) for p in lp if (id(p) in mids) != (muon and p.numel() > SCALAR_MAX_NUMEL)]
             if wrong:
                 raise RuntimeError(f"{path}: params disagree with the bucket classification: {wrong[:4]}")
@@ -956,9 +1031,38 @@ class G18DecoupledZClip:
         self.muon.apply_scale = self.adamw.apply_scale = False
         return rep
 
+    # -- ProgRes stage switches ------------------------------------------------------------------------------------
+    @torch.no_grad()
+    def reset_stats(self, hook_state: Any = None) -> None:
+        """Fresh ZClip statistics for both buckets (G21-A2), e.g. at a `384^2 -> 512^2` or `T=8 -> T=16` ProgRes
+        switch: step / step_buf = 0, mu = 0, var = 0.25, clip_scale = 1, total norm / sq accumulators and the 64
+        hook slots = 0 -- exactly a fresh `ema_clip.FusedGPUZClip`, so the warm-up phase restarts. Every buffer is
+        reset IN PLACE (the optimizers' fused Pass-1 kernels hold the `clip_scale` tensors by identity). A
+        `decoupled_buckets=True` G14 hook state, if given, drops any partial per-bucket accumulation as well
+        (`reset_step`: private Bsq sums, counters, fold flags). Call it between steps (after `opt.step()`)."""
+        for z in (self.muon, self.adamw):
+            z._step = 0
+            z._step_buf.zero_()
+            z._mu.zero_()
+            z._var.fill_(0.25)
+            z._total_norm_buf.zero_()
+            z._clip_scale_buf.fill_(1.0)
+            z._total_sq_buf.zero_()
+            z._extra_sq_buf.zero_()
+            z._bucket_sq_buf.zero_()
+        self._total_norm_buf.zero_()
+        self.last_path = "none"
+        if hook_state is not None:
+            if not getattr(hook_state, "decoupled_buckets", False):
+                raise TypeError("reset_stats(hook_state=...) needs a decoupled_buckets=True G14 hook state")
+            hook_state._dirty_gpu_accum = False
+            hook_state.reset_step()
+
     # -- fork / rollback ------------------------------------------------------------------------------------------
     def fork_state(self) -> dict[str, dict[str, Any]]:
-        """Per-side ZClip EMA state (`_step`, `_step_buf`, `_mu`, `_var`) as CPU copies."""
+        """Per-side ZClip state (`_step`, `_step_buf`, `_mu`, `_var`, `_total_norm_buf`, `_clip_scale_buf`) as CPU
+        copies. `load_fork_state` restores them in place (states saved before G21-A2 without the last two keys
+        load as well)."""
         return {side: {a: (v.detach().cpu().clone() if isinstance(v, torch.Tensor) else v)
                        for a in self._FORK_ATTRS for v in (getattr(z, a),)}
                 for side, z in (("muon", self.muon), ("adamw", self.adamw))}
@@ -966,6 +1070,8 @@ class G18DecoupledZClip:
     def load_fork_state(self, st: dict[str, dict[str, Any]]) -> None:
         for side, z in (("muon", self.muon), ("adamw", self.adamw)):
             for a in self._FORK_ATTRS:
+                if a not in st[side]:
+                    continue
                 v = st[side][a]
                 if isinstance(v, torch.Tensor):
                     getattr(z, a).copy_(v.to(getattr(z, a).device))
@@ -1451,6 +1557,186 @@ def _n_collectives(cnt: dict[str, int] | None) -> int:
     return sum(v for k, v in (cnt or {}).items() if k.startswith("c10d::") or k.startswith("nccl:"))
 
 
+def build_zero1_walnut_optimizer(model: Any, rank: int, ws: int) -> tuple[Any, Any]:
+    """The production H4-K4 `hyb_norokls_normuon_v3` (`_build_h4k4_optimizer_and_loss` hyper-parameters) with REAL
+    ZeRO-1 sharding: `build_sharding_plan(matrix_params, rank, ws)` + `shard_optimizer=True` (each rank's OKLS /
+    NorMuon leaves hold only its owned matrices; `HybridOptimizer.step` all-gathers them). Native FP32 matrix
+    sync (`enable_optimizer_speedups`' BF16 pipelined sync deliberately keeps owner masters unrounded while remote
+    copies are BF16-rounded, i.e. replicas differ by design, so a bitwise cross-rank gate uses the FP32 path). The
+    GMoE expert weights are whole-tensor sharded too and upstream syncs them owner FP32 -> BF16 on this path
+    (`_CompositeAuxOptimizer`: `sync_parameters_async(comm_dtype=torch.bfloat16)`), which the gate checks exactly:
+    non-owner copy == bf16(owner master), bitwise (`_zero1_classify_state`)."""
+    from second_opt.distributed import build_sharding_plan
+    from second_opt.vos.models import partition_vos_model
+    from second_opt.vos.train_vos import create_vos_optimizer
+
+    part = partition_vos_model(model)
+    sharding = build_sharding_plan(part.matrix_params, rank, ws)
+    opt_kwargs: dict[str, Any] = {
+        "mlp_lr": 0.00105, "mlp_wd": 0.043, "mlp_ns_precond": "aol", "mlp_syrk_ns_mode": "auto", "aux_conv_lr": 0.001,
+        "aux_conv_wd": 0.02, "aux_conv_ns_precond": "aol", "aux_corr_lr_scale": 1.5, "nesterov_alpha": 0.5,
+        "sketch_seed": 42, "use_tma_syrk": True, "exact_cov_every": 1, "staggered_refresh": True, "refresh_freq": 20,
+        "stag_max_chunks": 8, "schur_min_block": 256, "split_pole_streams": True, "max_refresh_streams": 2,
+        "bg_staggered_refresh": True,
+    }
+    opt = create_vos_optimizer(name="hyb_norokls_normuon_v3", partition=part, sharding=sharding, lr=0.025, aux_lr=0.0011,
+                               weight_decay=0.004, embed_weight_decay=0.027, betas=(0.9, 0.95), eps=1e-8,
+                               shard_optimizer=ws > 1, kwargs=opt_kwargs)
+    return opt, sharding
+
+
+@torch.no_grad()
+def _reset_ec_zclip(z: Any) -> None:
+    """Coupled-arm twin of `G18DecoupledZClip.reset_stats` (fresh `ema_clip.FusedGPUZClip` statistics, in place)."""
+    z._step = 0
+    z._step_buf.zero_()
+    z._mu.zero_()
+    z._var.fill_(0.25)
+    z._total_norm_buf.zero_()
+    z._clip_scale_buf.fill_(1.0)
+    z._total_sq_buf.zero_()
+    z._extra_sq_buf.zero_()
+    z._bucket_sq_buf.zero_()
+
+
+def _zero1_stage(step: int, n: int) -> tuple[int, tuple[int, int, int]]:
+    """ProgRes schedule of the ZeRO-1 gate: 384^2 T=8 -> 512^2 T=8 -> 512^2 T=16 (stage index, (B, T, S))."""
+    s1, s2 = int(round(n * 0.4)), int(round(n * 0.73))
+    if step < s1:
+        return 0, (8, 8, 384)
+    if step < s2:
+        return 1, (8, 8, 512)
+    return 2, (4, 16, 512)
+
+
+def _host_ring_written_rows(*roots: Any) -> dict[int, int]:
+    """``{id(ring._cpu_ring): rows written so far}`` for every pinned scalar staging ring (`_PinnedRing` /
+    `_EventGuardedPinnedRing`: ``torch.empty`` host rows, a slot written only when its value changes, then copied to
+    the device tensor the kernels read). Rows never written are uninitialised pinned memory, not state, so the
+    cross-rank gate compares only the written rows (the device copies are compared in full anyway)."""
+    import types as _types
+
+    import torch.nn as nn
+
+    out: dict[int, int] = {}
+    seen: set[int] = set()
+
+    def walk(x: Any, d: int) -> None:
+        if d > 14 or id(x) in seen or x is None or isinstance(x, (torch.Tensor, str, bytes, int, float, bool)):
+            return
+        seen.add(id(x))
+        if isinstance(x, (nn.Module, type, _types.FunctionType, _types.MethodType, _types.ModuleType)):
+            return
+        ring = getattr(x, "_cpu_ring", None) if hasattr(x, "__dict__") else None
+        if isinstance(ring, torch.Tensor) and isinstance(getattr(x, "_slot", None), int) and ring.dim() >= 1:
+            out[id(ring)] = min(int(x._slot), int(ring.shape[0]))
+        if isinstance(x, dict):
+            vals: Iterable[Any] = list(x.values())
+        elif isinstance(x, (list, tuple, set)):
+            vals = list(x)
+        elif hasattr(x, "__dict__"):
+            vals = list(vars(x).values())
+        else:
+            return
+        for v in vals:
+            walk(v, d + 1)
+
+    for r in roots:
+        walk(r, 0)
+    return out
+
+
+def _zero1_classify_state(model: Any, opt: Any, sharding: Any, state: dict[str, torch.Tensor], names: Sequence[str],
+                          rank: int, ws: int, zc: Any = None) -> tuple[dict[str, str], dict[str, int]]:
+    """Class of every cross-rank-compared ZeRO-1 state tensor (identical on every rank, NCCL-safe):
+
+    * ``strict``     - must be bitwise identical on every rank (params, replicated optimizer state, ZClip);
+    * ``rank_local`` - reachable from an optimizer leaf whose own-param set differs across ranks (a sharded OKLS /
+      NorMuon / expert-AdamW leaf: flat buffers of the OWNED subset), unless its path names a param that the leaf holds
+      on every rank (that per-param state stays strict) or the same tensor is also reachable from a replicated leaf or
+      from the ZClip `zc` (shared hyper-parameter / step / `clip_scale` tensors stay strict);
+    * ``comm``       - transient send / recv staging reachable from a `ShardingPlan` (rank-ordered views by design).
+
+    Also returns ``{"param/<name>": owner_rank}`` for GMoE expert weights that upstream syncs FP32 -> BF16 (non-owner
+    copy == bf16(owner master)), empty when that sync runs in FP32."""
+    import types as _types
+
+    import torch.distributed as dist
+    import torch.nn as nn
+
+    from gb300_speedup_lab.walnut_h4k4_lab import test_g13_walnut_fast_stack_v1 as T13
+    from second_opt.distributed import ShardingPlan, SplitPhaseShardingPlan
+
+    pid = {id(p): n for n, p in model.named_parameters()}
+    leaves = list(optimizer_leaves_with_params(opt))
+    sig = {pth: sorted(pid.get(id(p), "?") for p in own) for pth, _lf, own in leaves}
+    all_sig: list[Any] = [None] * ws
+    dist.all_gather_object(all_sig, sig)
+    id_cls: dict[int, str] = {}
+    shared_ids: set[int] = set()                 # also reachable from a REPLICATED leaf or the ZClip -> stays strict
+    replicated_in_sharded: set[str] = set()
+    for pth, lf, _own in leaves:
+        sub = [t for sp, t in T13.collect_train_state(model, lf, None).items() if not sp.startswith("param/")]
+        if all(s.get(pth) == sig[pth] for s in all_sig):
+            shared_ids.update(id(t) for t in sub)
+            continue
+        replicated_in_sharded |= set(sig[pth]).intersection(*(set(s.get(pth, [])) for s in all_sig))
+        for t in sub:
+            id_cls[id(t)] = "rank_local"
+    if zc is not None:                           # e.g. the clip_scale buffers `attach` binds into every leaf
+        shared_ids.update(id(t) for sp, t in T13.collect_train_state(model, None, zc).items() if not sp.startswith("param/"))
+    for i in shared_ids:
+        if id_cls.get(i) == "rank_local":
+            del id_cls[i]
+    plans: list[Any] = []
+    seen: set[int] = set()
+
+    def find(x: Any, d: int) -> None:
+        if d > 14 or id(x) in seen or x is None or isinstance(x, (torch.Tensor, str, bytes, int, float, bool)):
+            return
+        seen.add(id(x))
+        if isinstance(x, ShardingPlan):
+            plans.append(x)
+        if isinstance(x, (nn.Module, type, _types.FunctionType, _types.MethodType, _types.ModuleType)):
+            return
+        if isinstance(x, dict):
+            vals: Iterable[Any] = list(x.values())
+        elif isinstance(x, (list, tuple, set)):
+            vals = list(x)
+        elif hasattr(x, "__dict__"):
+            vals = list(vars(x).values())
+        else:
+            return
+        for v in vals:
+            find(v, d + 1)
+
+    find(opt, 0)
+    find(sharding, 0)
+    for pl in plans:
+        for sp, t in T13.collect_train_state(model, pl, None).items():
+            if not sp.startswith("param/"):
+                id_cls[id(t)] = "comm"
+    bf16_owner: dict[str, int] = {}
+    gplan = getattr(sharding, "gmoe_expert_sharding", None)
+    exp_fp32 = isinstance(sharding, SplitPhaseShardingPlan) and sharding.default_comm_dtype == torch.float32
+    if gplan is not None and int(gplan.world_size) > 1 and not exp_fp32:
+        for spec in gplan.all_specs:
+            bf16_owner[f"param/{pid[id(spec.param)]}"] = int(gplan.owner_of[id(spec.param)])
+    mine: dict[str, str] = {}
+    for n in names:
+        c = "strict" if n in bf16_owner else id_cls.get(id(state[n]), "strict")
+        if c == "rank_local" and any(f"/{pn}/" in n + "/" for pn in replicated_in_sharded):
+            c = "strict"
+        mine[n] = c
+    allc: list[Any] = [None] * ws
+    dist.all_gather_object(allc, mine)
+    out: dict[str, str] = {}
+    for n in names:
+        cs = {m.get(n, "strict") for m in allc}
+        out[n] = "comm" if "comm" in cs else "rank_local" if "rank_local" in cs else "strict"
+    return out, bf16_owner
+
+
 def _gate_arm(arm: str, a: argparse.Namespace, dev: torch.device, rank: int, ws: int) -> dict[str, Any]:
     import gc
 
@@ -1470,6 +1756,10 @@ def _gate_arm(arm: str, a: argparse.Namespace, dev: torch.device, rank: int, ws:
     torch.manual_seed(0)
     base = _build_400m(dev)                      # walnut_fast_stack_v1 up to g14 (installs G13-A + G14-A)
     model, opt, crit, gmoe, h = base["model"], base["opt"], base["crit"], base["gmoe"], base["stack"]
+    zero1 = bool(getattr(a, "zero1", False))
+    sharding = None
+    if zero1:                                    # real ZeRO-1 sharded optimizer replaces the unsharded build
+        opt, sharding = build_zero1_walnut_optimizer(model, rank, ws)
     if not a.no_compile:
         from gb300_speedup_lab.compile_stem.regional_compile import apply_regional_compile
 
@@ -1480,10 +1770,29 @@ def _gate_arm(arm: str, a: argparse.Namespace, dev: torch.device, rank: int, ws:
     ddp = nn.parallel.DistributedDataParallel(model, device_ids=[dev.index], static_graph=True, broadcast_buffers=False)
     params = [p for p in model.parameters() if p.requires_grad]
     n_train = sum(p.numel() for p in params)
-    res: dict[str, Any] = {"arm": arm, "n_train": int(n_train), "regional_compile": not a.no_compile}
+    res: dict[str, Any] = {"arm": arm, "n_train": int(n_train), "regional_compile": not a.no_compile, "zero1": zero1}
+    if zero1:
+        names = {id(p): n for n, p in model.named_parameters()}
+        owned = sorted(names[id(sp.param)] for sp in sharding.owned_specs)
+        all_owned: list[Any] = [None] * ws
+        dist.all_gather_object(all_owned, owned)
+        union = set().union(*map(set, all_owned))
+        res["zero1_sharding"] = {"owned_per_rank": [len(x) for x in all_owned],
+                                 "disjoint": sum(len(x) for x in all_owned) == len(union),
+                                 "union_equals_matrix_params": union == {names[id(sp.param)] for r in sharding.specs_by_rank for sp in r},
+                                 "n_matrix_params": len(union)}
+        loc = sum(1 for _pth, lf, own in optimizer_leaves_with_params(opt) if is_muon_leaf(lf) for _p in own)
+        res["zero1_sharding"]["local_muon_leaf_params"] = int(loc)
     if arm == "decoupled":
         zc: Any = G18DecoupledZClip.from_optimizer(opt, params, dev, scalar_clip=a.scalar_clip)
         res["attach"] = zc.attach(opt)
+        if zero1:                                # the classification is the global union on every rank
+            loc_b0 = classify_params(opt, params, sync_ranks=False)[0]
+            ids = [i for i, p in enumerate(params) if any(p is q for q in zc.muon_params)]
+            all_ids: list[Any] = [None] * ws
+            dist.all_gather_object(all_ids, ids)
+            res["zero1_buckets"] = {"bucket0_identical_across_ranks": all(x == all_ids[0] for x in all_ids),
+                                    "bucket0_global": len(zc.muon_params), "bucket0_local_unsynced": len(loc_b0)}
         st = D.register_g14_det_cpp_bf16_zclip_comm_hook(ddp, expected_trainable_numel=n_train, decoupled_buckets=True)
         st.zclip = zc
         res["bucket_numel_py"] = {"muon": int(sum(p.numel() for p in zc.muon_params)),
@@ -1510,7 +1819,10 @@ def _gate_arm(arm: str, a: argparse.Namespace, dev: torch.device, rank: int, ws:
 
     def one_step(step: int) -> tuple[float, float, str]:
         kind = HARD_KINDS[step % len(HARD_KINDS)]
-        B, T, S = (4, 16, 512) if step % 4 == 3 else (8, 8, 512)
+        if zero1:
+            B, T, S = _zero1_stage(step, int(a.steps))[1]
+        else:
+            B, T, S = (4, 16, 512) if step % 4 == 3 else (8, 8, 512)
         b = make_hard_batch(kind, B, T, S, seed=1_000_003 * (rank + 1) + 7919 * step, dev=dev)   # per-rank data
         torch.cuda.synchronize()
         e0, e1 = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
@@ -1537,15 +1849,31 @@ def _gate_arm(arm: str, a: argparse.Namespace, dev: torch.device, rank: int, ws:
     rows: list[dict[str, Any]] = []
     t_loop = time.time()
     scalar_rows: list[dict[str, Any]] = []
+    resets: list[dict[str, Any]] = []
     for step in range(int(a.steps)):
+        if zero1 and step > 0 and _zero1_stage(step, int(a.steps))[0] != _zero1_stage(step - 1, int(a.steps))[0]:
+            # ProgRes stage switch: fresh ZClip statistics (between steps, after opt.step())
+            if arm == "decoupled":
+                zc.reset_stats(hook_state=st)
+                fresh = all(int(z._step) == 0 and float(z._var) == 0.25 and float(z._mu) == 0.0 and float(z._clip_scale_buf) == 1.0
+                            and float(z._bucket_sq_buf.abs().sum()) == 0.0 for z in (zc.muon, zc.adamw))
+            else:
+                _reset_ec_zclip(zc)
+                fresh = int(zc._step) == 0 and float(zc._var) == 0.25
+            resets.append({"before_step": step, "stage": _zero1_stage(step, int(a.steps))[1], "fresh_after_reset": bool(fresh)})
         if step == int(a.prof_step):
             box: dict[str, Any] = {}
             res["collectives_one_step"] = _count_collectives(lambda: box.setdefault("r", one_step(step)))
             ms, lv, path = box["r"]
         else:
             ms, lv, path = one_step(step)
+        if zero1:
+            _bts = _zero1_stage(step, int(a.steps))[1]
+            shape_tag = f"{_bts[0]}x{_bts[1]}x{_bts[2]}"
+        else:
+            shape_tag = "4x16x512" if step % 4 == 3 else "8x8x512"
         rows.append({"step": step, "ms": round(ms, 3), "loss": lv, "path": path, "profiled": step == int(a.prof_step),
-                     "shape": "4x16x512" if step % 4 == 3 else "8x8x512",
+                     "shape": shape_tag,
                      "buckets": int(st.buckets_accumulated), "fallback": bool(st.fallback_required)})
         if arm == "decoupled":
             with torch.no_grad():
@@ -1561,6 +1889,13 @@ def _gate_arm(arm: str, a: argparse.Namespace, dev: torch.device, rank: int, ws:
             print(f"[gate:{arm}] step {step} {ms:.1f} ms loss {lv:.4f} path {path} {scalar_rows[-1]}", flush=True)
     res["loop_s"] = round(time.time() - t_loop, 1)
     res["steps"] = rows
+    res["progres_resets"] = resets
+    if zero1:
+        med: dict[str, Any] = {}
+        for tag in sorted({r["shape"] for r in rows}):
+            v = sorted(r["ms"] for r in rows if r["shape"] == tag and not r["profiled"])[2:]   # drop each stage's compile steps
+            med[tag] = v[len(v) // 2] if v else None
+        res["step_ms_median_by_stage"] = med
     res["clip_trace"] = scalar_rows
     warm = [r["ms"] for r in rows if r["step"] >= 10 and r["shape"] == "8x8x512" and not r["profiled"]]
     warm16 = [r["ms"] for r in rows if r["step"] >= 10 and r["shape"] == "4x16x512" and not r["profiled"]]
@@ -1592,9 +1927,60 @@ def _gate_arm(arm: str, a: argparse.Namespace, dev: torch.device, rank: int, ws:
     alln: list[Any] = [None] * ws
     dist.all_gather_object(alln, names)
     res["same_tensor_set"] = all(x == names for x in alln)
+    if zero1:
+        # ZeRO-1: the sharded OKLS / NorMuon state of a matrix lives on its owner only -> compare every tensor that
+        # exists on ALL ranks (params, replicated optimizer state, zclip); the rank-local sharded state is reported
+        common = set(alln[0]).intersection(*map(set, alln[1:]))
+        # same NAME but rank-dependent SHAPE (e.g. flat optimizer buffers sized by the owned matrices) is rank-local
+        # too: a broadcast of mismatched sizes would hang NCCL, so compare only tensors whose (shape, dtype) agree
+        meta = {n: (tuple(state[n].shape), str(state[n].dtype)) for n in sorted(common)}
+        allm: list[Any] = [None] * ws
+        dist.all_gather_object(allm, meta)
+        same_meta = {n for n in common if all(m[n] == meta[n] for m in allm)}
+        res["zero1_rank_local_tensors"] = [len(set(x) - common) for x in alln]
+        res["zero1_shape_differs_tensors"] = len(common - same_meta)
+        res["zero1_shape_differs_examples"] = sorted(common - same_meta)[:8]
+        res["zero1_common_tensors"] = len(same_meta)
+        names = sorted(same_meta)
+        z1_cls, bf16_owner = _zero1_classify_state(model, opt, sharding, state, names, rank, ws, zc)
+        res["zero1_state_classes"] = {c: sum(v == c for v in z1_cls.values()) for c in ("strict", "rank_local", "comm")}
+        res["zero1_state_class_examples"] = {c: sorted(n for n, v in z1_cls.items() if v == c)[:6]
+                                             for c in ("rank_local", "comm")}
+        res["zero1_bf16_synced_params"] = len(bf16_owner)
+    else:
+        z1_cls, bf16_owner = {}, {}
     bad_p, bad_s, bad_z, nan_t, cpu_t, rings, maxdiff = [], [], [], [], [], [], 0.0
+    loc_diff: list[str] = []
+    ring_ids = _host_ring_written_rows(opt, zc)
+    my_rows = {n: ring_ids[id(state[n])] for n in names if id(state[n]) in ring_ids and state[n].is_floating_point()}
+    all_rows: list[Any] = [None] * ws
+    dist.all_gather_object(all_rows, my_rows)
+    ring_cmp: list[str] = []
     for n in names:
+        cls = z1_cls.get(n, "strict")
+        if cls == "comm":                        # transient sharding send / recv staging views (rank-ordered by design)
+            continue
         t = state[n].detach()
+        if any(n in r for r in all_rows):        # pinned scalar staging ring: compare the WRITTEN rows only
+            ks = [r.get(n, -1) for r in all_rows]
+            if len(set(ks)) != 1:                # different write counts = the scalars diverged across ranks
+                (loc_diff if cls == "rank_local" else bad_s).append(n)
+                continue
+            if ks[0] == 0:
+                continue
+            t = t[: ks[0]]
+            ring_cmp.append(n)
+        if n in bf16_owner:                      # ZeRO-1 GMoE expert param: upstream syncs owner FP32 -> BF16 copies
+            own_r = bf16_owner[n]
+            ref = t.clone()
+            dist.broadcast(ref, own_r)
+            want = ref if (rank == own_r or t.dtype == torch.bfloat16) else ref.to(torch.bfloat16).to(t.dtype)
+            if not torch.equal(T13._bits(want), T13._bits(t)):
+                bad_p.append(n)
+                maxdiff = max(maxdiff, float(torch.nan_to_num((want.double() - t.double()).abs(), nan=float("inf")).max()))
+            if bool(torch.isnan(t).any()):
+                nan_t.append(n)
+            continue
         if not t.is_cuda:                      # host-side state (compared on the GPU: NCCL broadcasts CUDA tensors only)
             if n.endswith("cpu_ring") and not t.is_floating_point():
                 rings.append(n)                # pinned staging rings of per-process device ADDRESSES: rank-local, not state
@@ -1604,6 +1990,9 @@ def _gate_arm(arm: str, a: argparse.Namespace, dev: torch.device, rank: int, ws:
         ref = t.clone()
         dist.broadcast(ref, 0)
         if not torch.equal(T13._bits(ref), T13._bits(t)):
+            if cls == "rank_local":              # sharded leaf state of the OWNED subset: differs across ranks by design
+                loc_diff.append(n)
+                continue
             (bad_p if n.startswith("param/") else bad_z if n.startswith("zclip") else bad_s).append(n)
             if t.is_floating_point():
                 d = (ref.double() - t.double()).abs()
@@ -1617,7 +2006,12 @@ def _gate_arm(arm: str, a: argparse.Namespace, dev: torch.device, rank: int, ws:
                 "mismatch_examples": (bad_p + bad_s + bad_z)[:12], "max_abs_diff": maxdiff,
                 "n_nan_tensors": len(nan_t), "nan_examples": nan_t[:8], "n_host_tensors": len(cpu_t),
                 "host_tensor_examples": cpu_t[:8], "n_address_rings_excluded": len(rings),
-                "address_ring_examples": rings[:8]})
+                "address_ring_examples": rings[:8], "n_scalar_rings_written_rows_compared": len(ring_cmp)})
+    if zero1:
+        res["zero1_rank_local_same_shape_differ"] = len(loc_diff)
+        res["zero1_rank_local_equal_anyway"] = sum(v == "rank_local" for v in z1_cls.values()) - len(loc_diff)
+        res["zero1_rank_local_differ_examples"] = loc_diff[:8]
+        res["mismatch_all"] = (bad_p + bad_s + bad_z)[:300]
     res["g14_status_stats"] = D.g14_status()["stats"]
     # teardown (DDP cannot unregister a hook: drop every reference, then uninstall the stack)
     h.uninstall()
@@ -1676,12 +2070,33 @@ def run_ddp2node(a: argparse.Namespace) -> dict[str, Any]:
                                     "coupled": [c["step_ms_median_4x16"] for c in cou]}
             if dec[0]["step_ms_median_8x8"] is not None and cou[0]["step_ms_median_8x8"] is not None:
                 gate["overhead_ms_8x8_rank0"] = round(dec[0]["step_ms_median_8x8"] - cou[0]["step_ms_median_8x8"], 3)
+        zero1_ok = True
+        if getattr(a, "zero1", False) and all(dec):
+            gate["zero1_buckets_identical"] = all(d["zero1_buckets"]["bucket0_identical_across_ranks"] for d in dec)
+            gate["zero1_local_unsynced_bucket0"] = [d["zero1_buckets"]["bucket0_local_unsynced"] for d in dec]
+            gate["zero1_global_bucket0"] = [d["zero1_buckets"]["bucket0_global"] for d in dec]
+            gate["zero1_sharding"] = [d["zero1_sharding"] for d in dec]
+            gate["zero1_rank_local_tensors"] = [d["zero1_rank_local_tensors"] for d in dec]
+            gate["progres_resets"] = [d["progres_resets"] for d in dec]
+            gate["zero1_state_classes"] = [d.get("zero1_state_classes") for d in dec]
+            gate["zero1_bf16_synced_params"] = [d.get("zero1_bf16_synced_params") for d in dec]
+            gate["zero1_rank_local_same_shape_differ"] = [d.get("zero1_rank_local_same_shape_differ") for d in dec]
+            gate["zero1_rank_local_equal_anyway"] = [d.get("zero1_rank_local_equal_anyway") for d in dec]
+            gate["step_ms_by_stage"] = {"decoupled": [d.get("step_ms_median_by_stage") for d in dec],
+                                        "coupled": [c.get("step_ms_median_by_stage") for c in cou] if all(cou) else None}
+            zero1_ok = bool(gate["zero1_buckets_identical"]
+                            and all(z["disjoint"] and z["union_equals_matrix_params"] for z in gate["zero1_sharding"])
+                            and all(len(r) == 2 and all(x["fresh_after_reset"] for x in r) for r in gate["progres_resets"])
+                            and all(c is not None and c["strict"] >= d["n_params"]
+                                    for c, d in zip(gate["zero1_state_classes"], dec))
+                            and (not all(cou) or gate.get("coupled_bit_mismatches") == 0))
         gate["pass"] = bool(all(dec) and gate.get("decoupled_bit_mismatches") == 0
                             and gate.get("decoupled_max_abs_diff") == 0.0 and gate.get("decoupled_nan") == 0
                             and gate.get("decoupled_all_hook_steps") and gate.get("decoupled_plans_ok")
-                            and gate.get("verify_ok") and all(x == 0 for x in gate.get("extra_collectives", [0])))
+                            and gate.get("verify_ok") and all(x == 0 for x in gate.get("extra_collectives", [0]))
+                            and zero1_ok)
         rec["gate"] = gate
-        write_json("ddp2node", {**rec, "args": vars(a)}, a.json)
+        write_json("ddp2node_zero1" if getattr(a, "zero1", False) else "ddp2node", {**rec, "args": vars(a)}, a.json)
         print("G18_2NODE " + json.dumps(gate, default=str), flush=True)
     return rec
 
@@ -1716,6 +2131,7 @@ def main() -> None:
     ap.add_argument("--scalar-clip", type=float, default=DEFAULT_SCALAR_CLIP)
     ap.add_argument("--no-compile", action="store_true")
     ap.add_argument("--arms", default="decoupled,coupled")
+    ap.add_argument("--zero1", action="store_true", help="ddp2node: real ZeRO-1 sharded optimizer + ProgRes reset_stats switches")
     ap.add_argument("--prof-step", type=int, default=45)
     ap.add_argument("--json", default=OUT_JSON)
     a = ap.parse_args()

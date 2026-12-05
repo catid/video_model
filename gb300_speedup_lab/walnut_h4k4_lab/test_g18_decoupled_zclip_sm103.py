@@ -311,6 +311,212 @@ def test_cpu_g14_default_source_untouched_and_optin_guards():
     RESULTS["g14_default_src"] = {"src_hash": D.g14_src_hash(), "kernels_host_identical_to_HEAD": True}
 
 
+# ---------------------------------------------------------------------------------------------------------------
+# G21-A2: ZeRO-1 cross-rank Muon union, stateful parents, reset_stats
+# ---------------------------------------------------------------------------------------------------------------
+
+
+def _zero1_model(seed: int = 0) -> list[nn.Parameter]:
+    g = torch.Generator().manual_seed(seed)
+    shapes = [(8, 8), (16, 8), (8, 4, 3, 3), (12, 12), (6, 10), (20, 4), (32,), (24,), (16,), (), (4,)]
+    return [nn.Parameter(torch.randn(s, generator=g)) for s in shapes]
+
+
+def _zero1_tree(params: list[nn.Parameter], owned: list[int]) -> Any:
+    from second_opt.optimizers.common import CautiousAdamW
+    from second_opt.optimizers.muon import NorMuonOptimizer
+    from second_opt.optimizers.okls import OKLSOptimizer
+    mats = [params[i] for i in owned]
+    attn = [p for p in mats if p.dim() == 2 and p.shape[0] == p.shape[1]]
+    mlp = [p for p in mats if all(p is not q for q in attn)]
+    return types.SimpleNamespace(
+        matrix_opt=types.SimpleNamespace(attn_opt=_fake_leaf(OKLSOptimizer, attn), mlp_opt=_fake_leaf(NorMuonOptimizer, mlp)),
+        aux_opt=types.SimpleNamespace(aux_adam_opt=_fake_leaf(CautiousAdamW, params[6:])))
+
+
+def _zero1_worker(rank: int, ws: int, port: int, path: str) -> None:
+    import torch.distributed as dist
+
+    os.environ.update(MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port))
+    dist.init_process_group("gloo", rank=rank, world_size=ws)
+    params = _zero1_model()
+    owned = [0, 1, 2, 3] if rank == 0 else [4, 5]                  # asymmetric ZeRO-1 shards (rank 0: 4, rank 1: 2)
+    tree = _zero1_tree(params, owned)
+    idx = lambda ps: [next(i for i, q in enumerate(params) if q is p) for p in ps]  # noqa: E731
+    out: dict[str, Any] = {}
+    b0u, b1u, b2u = G.classify_params(tree, params, sync_ranks=False)            # pre-G21 behaviour (local only)
+    out["unsynced"] = (idx(b0u), idx(b1u), idx(b2u))
+    b0, b1, b2 = G.classify_params(tree, params)                                  # auto: world_size 2 -> global union
+    out["synced"] = (idx(b0), idx(b1), idx(b2))
+    pg = dist.new_group([0, 1])
+    out["synced_group"] = tuple(map(idx, G.classify_params(tree, params, process_group=pg)))
+    z = G.G18DecoupledZClip.from_optimizer(tree, params, "cpu")
+    out["zclip_b0"] = idx(z.muon_params)
+    bad = params if rank == 0 else params + [nn.Parameter(torch.zeros(5))]    # param lists differ -> fail loud
+    try:
+        G.classify_params(tree, bad)
+        out["mismatch_raised"] = False
+    except RuntimeError as e:
+        out["mismatch_raised"] = "differ" in str(e)
+    torch.save(out, path + f".rank{rank}")
+    dist.destroy_process_group()
+
+
+def test_cpu_zero1_global_muon_union_gloo():
+    """(a) asymmetric ZeRO-1 shards: the local classification diverges across ranks; the all_reduce(MAX) union gives
+    bit-identical buckets on every rank (default group and an explicit process group); mismatched param lists raise
+    on every rank; world_size 1 keeps the local classification."""
+    import tempfile
+
+    import torch.multiprocessing as mp
+
+    SCRATCH.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=str(SCRATCH)) as td:
+        path = os.path.join(td, "z1")
+        s_ = socket.socket()
+        s_.bind(("127.0.0.1", 0))
+        port = s_.getsockname()[1]
+        s_.close()
+        mp.start_processes(_zero1_worker, args=(2, port, path), nprocs=2, join=True, start_method="spawn")
+        outs = [torch.load(path + f".rank{r}", weights_only=False) for r in range(2)]
+    assert outs[0]["unsynced"][0] == [0, 1, 2, 3] and outs[1]["unsynced"][0] == [4, 5], [o["unsynced"] for o in outs]
+    assert outs[0]["unsynced"] != outs[1]["unsynced"]                       # the pre-G21 divergence, reproduced
+    for o in outs:
+        assert o["synced"] == ([0, 1, 2, 3, 4, 5], [6, 7], [8, 9, 10]), o["synced"]   # (16,) is a numel-16 scalar
+        assert o["synced_group"] == o["synced"] and o["zclip_b0"] == [0, 1, 2, 3, 4, 5] and o["mismatch_raised"]
+    params = _zero1_model()
+    loc = G.classify_params(_zero1_tree(params, [0, 1, 2, 3]), params)        # no process group: local, unchanged
+    assert [next(i for i, q in enumerate(params) if q is p) for p in loc[0]] == [0, 1, 2, 3]
+    try:
+        G.classify_params(_zero1_tree(params, [0]), params, sync_ranks=True)
+    except RuntimeError as e:
+        assert "process group" in str(e)
+    else:
+        raise AssertionError("sync_ranks=True without a process group accepted")
+    RESULTS["zero1_union"] = {"unsynced_rank0": outs[0]["unsynced"][0], "unsynced_rank1": outs[1]["unsynced"][0],
+                              "synced_bucket0": outs[0]["synced"][0], "mismatch_raises_on_all_ranks": True}
+
+
+def test_cpu_stateful_parent_with_children():
+    """(b) a stateful parent optimizer that also holds child optimizers keeps ITS OWN params (bucket 0 + attach), the
+    children are kept too, pure re-exporting containers own nothing; the pre-G21 leaf-only walk dropped the parent."""
+    from second_opt.optimizers.common import CautiousAdamW
+    from second_opt.optimizers.muon import NorMuonOptimizer
+
+    params = _zero1_model(1)
+    child = _fake_leaf(CautiousAdamW, params[6:])
+    parent = _fake_leaf(NorMuonOptimizer, params[:3])
+    parent.__dict__["aux_opt"] = child                                     # e.g. a Muon with an internal AdamW child
+    other = _fake_leaf(NorMuonOptimizer, params[3:6])
+
+    class _Container:                                                      # HybridOptimizer-style re-export
+        def __init__(self, m: Any, a: Any) -> None:
+            self.matrix_opt, self.aux_opt = m, a
+
+        @property
+        def param_groups(self) -> list:
+            return list(self.matrix_opt.param_groups) + list(self.aux_opt.param_groups)
+
+    tree = _Container(types.SimpleNamespace(attn_opt=parent, mlp_opt=other), child)
+    got = G.optimizer_leaves_with_params(tree)
+    kinds = {path: (type(o).__name__, [next(i for i, q in enumerate(params) if q is p) for p in own]) for path, o, own in got}
+    assert any(v[1] == [0, 1, 2] and "NorMuon" in v[0] for v in kinds.values()), kinds          # the stateful parent
+    assert any(v[1] == [6, 7, 8, 9, 10] for v in kinds.values()) and any(v[1] == [3, 4, 5] for v in kinds.values()), kinds
+    assert not any(isinstance(o, _Container) for _p, o, _own in got) and len(got) == 3, kinds
+    b0, b1, b2 = G.classify_params(tree, params)
+    assert [next(i for i, q in enumerate(params) if q is p) for p in b0] == [0, 1, 2, 3, 4, 5]
+
+    def old_leaves(o: Any, seen: set[int] | None = None) -> list[Any]:                       # pre-G21 walker
+        seen = set() if seen is None else seen
+        if o is None or id(o) in seen:
+            return []
+        seen.add(id(o))
+        kids = [getattr(o, a, None) for a in G._CHILD_ATTRS]
+        kids = [k for k in kids if k is not None and k is not o]
+        return [x for k in kids for x in old_leaves(k, seen)] if kids else [o]
+    old_ids = {id(p) for lf in old_leaves(tree) if G.is_muon_leaf(lf) for g in lf.param_groups for p in g["params"]}
+    assert not any(id(p) in old_ids for p in params[:3])                  # the parent's matrices were lost
+    bound: dict[str, Any] = {}
+    for path, o, _own in got:
+        o.__dict__["set_fused_clip_scale"] = (lambda path_: lambda sc: bound.__setitem__(path_, sc))(path)
+    z = G.G18DecoupledZClip("cpu", muon_params=b0, adamw_params=b1, scalar_params=b2)
+    rep = z.attach(tree)
+    assert len(rep) == 3 and len(bound) == 3
+    for path, o, _own in got:
+        want = z.muon.clip_scale if G.is_muon_leaf(o) else z.adamw.clip_scale
+        assert bound[path] is want, path
+    # G21-A2 audit P3: a stateful AdamW parent whose `set_fused_clip_scale` RECURSES into a Muon child (upstream
+    # composite style) must not overwrite the child's Muon scale -> attach binds parents before their children
+    mchild = _fake_leaf(NorMuonOptimizer, params[:3])
+    apar = _fake_leaf(CautiousAdamW, params[6:])
+    apar.__dict__["aux_opt"] = mchild
+    slot: dict[str, Any] = {}
+    mchild.__dict__["set_fused_clip_scale"] = lambda sc: slot.__setitem__("child", sc)
+
+    def par_set(sc: Any) -> None:
+        slot["parent"] = sc
+        mchild.set_fused_clip_scale(sc)
+
+    apar.__dict__["set_fused_clip_scale"] = par_set
+    sub = params[:3] + params[6:]
+    c0, c1, c2 = G.classify_params(apar, sub)
+    z2 = G.G18DecoupledZClip("cpu", muon_params=c0, adamw_params=c1, scalar_params=c2)
+    z2.attach(apar)
+    assert slot["child"] is z2.muon.clip_scale and slot["parent"] is z2.adamw.clip_scale, slot
+    RESULTS["stateful_parent"] = {"yielded": sorted(kinds), "old_walker_dropped_parent": True}
+
+
+def test_cpu_reset_stats_and_fork_parity():
+    """(c) reset_stats() == a fresh ZClip pair bitwise (in place: the clip_scale buffers keep their identity);
+    fork_state() / load_fork_state() round trip after a reset resumes bit-identically to an uninterrupted run."""
+    def mk(seed: int) -> tuple[Any, list]:
+        torch.manual_seed(seed)
+        m, w, s_ = nn.Parameter(torch.zeros(6, 6)), nn.Parameter(torch.zeros(20)), nn.Parameter(torch.zeros(()))
+        return G.G18DecoupledZClip("cpu", muon_params=[m], adamw_params=[w], scalar_params=[s_], scalar_clip=0.5), [m, w, s_]
+
+    def feed(ps: list, k: int) -> None:
+        g = torch.Generator().manual_seed(1000 + k)
+        for p in ps:
+            p.grad = torch.randn(p.shape, generator=g) * (3.0 if k % 7 == 3 else 0.3)
+
+    za, pa = mk(0)
+    zb, pb = mk(0)
+    for k in range(25):
+        for z, ps in ((za, pa), (zb, pb)):
+            feed(ps, k)
+            z.clip()
+    ids = [id(za.muon.clip_scale), id(za.adamw.clip_scale), id(za.muon._mu), id(za.adamw._var)]
+    snap = za.fork_state()
+    za.reset_stats()
+    fresh, _ = mk(1)
+    fs_ = fresh.fork_state()
+    rs = za.fork_state()
+    for side in ("muon", "adamw"):
+        for k_ in G.G18DecoupledZClip._FORK_ATTRS:
+            a_, b_ = rs[side][k_], fs_[side][k_]
+            assert (bitwise_equal(a_, b_) if isinstance(a_, torch.Tensor) else a_ == b_), (side, k_)
+        assert float(getattr(za, side)._bucket_sq_buf.abs().sum()) == 0.0
+    assert ids == [id(za.muon.clip_scale), id(za.adamw.clip_scale), id(za.muon._mu), id(za.adamw._var)]
+    za.load_fork_state(snap)                                               # roll back to the pre-reset state
+    for k in range(25, 32):
+        for z, ps in ((za, pa), (zb, pb)):
+            feed(ps, k)
+            z.clip()
+        for side in ("muon", "adamw"):
+            for k_ in G.G18DecoupledZClip._FORK_ATTRS:
+                a_, b_ = getattr(getattr(za, side), k_), getattr(getattr(zb, side), k_)
+                assert (bitwise_equal(a_, b_) if isinstance(a_, torch.Tensor) else a_ == b_), (k, side, k_)
+    old = {side: {k_: v for k_, v in snap[side].items() if k_ in ("_step", "_step_buf", "_mu", "_var")} for side in snap}
+    za.load_fork_state(old)                                                # pre-G21 fork payloads still load
+    try:
+        za.reset_stats(hook_state=types.SimpleNamespace(decoupled_buckets=False))
+    except TypeError:
+        pass
+    else:
+        raise AssertionError("a coupled hook state was accepted by reset_stats")
+    RESULTS["reset_stats_fork"] = {"fresh_equal_bitwise": True, "buffer_identity_kept": True, "resume_bitwise": True}
+
+
 def test_cpu_hygiene():
     # tokens assembled at runtime so this test never matches its own source
     bad = ["subquadratic" + "_ops_torch", "tvm" + "_ffi", "import " + "warp", "qu" + "ack", "nvSub" + "quadratic",
@@ -774,6 +980,41 @@ def test_gpu_nonfinite_scalar_skips_step_and_fallback_paths():
         torch.cuda.empty_cache()
     RESULTS["nonfinite_and_fallback"] = out
     print("nonfinite / fallback", out)
+
+
+def test_gpu_reset_stats_with_decoupled_hook():
+    """G21-A2: after `reset_stats(hook_state=st)` the decoupled ZClip pair (hook path) evolves bit-identically to a
+    FRESH pair registered on a lock-step replica (same grads), for several steps across the warm-up."""
+    _need_cuda()
+    dev = torch.device("cuda", torch.cuda.current_device())
+    torch.backends.cuda.matmul.allow_tf32 = True
+    with _PG():
+        A = _toy_arm("dec", 12, 1024, 4, dev, clip=0.05)
+        C = _toy_arm("dec", 12, 1024, 4, dev, clip=0.05)
+        g = torch.Generator(device=dev).manual_seed(21)
+        xs = [torch.randn(256, 1024, device=dev, generator=g) for _ in range(30)]
+        for step in range(24):
+            _step(A, xs[step])
+            _zero_grads(A)
+        A["zc"].reset_stats(hook_state=A["st"])
+        torch.cuda.synchronize()
+        assert A["st"].buckets_accumulated == 0 and not A["st"]._dirty_gpu_accum
+        rows = []
+        for step in range(24, 30):
+            for arm in (A, C):
+                _step(arm, xs[step])
+            torch.cuda.synchronize()
+            assert A["zc"].last_path == "hook" and C["zc"].last_path == "hook"
+            for side in ("muon", "adamw"):
+                for k in ("_mu", "_var", "_clip_scale_buf", "_total_norm_buf", "_step_buf"):
+                    assert bitwise_equal(getattr(getattr(A["zc"], side), k), getattr(getattr(C["zc"], side), k)), (step, side, k)
+                assert getattr(A["zc"], side)._step == getattr(C["zc"], side)._step
+            rows.append({"step": step, "muon_scale": float(A["zc"].muon.clip_scale), "adamw_scale": float(A["zc"].adamw.clip_scale)})
+            for arm in (A, C):
+                _zero_grads(arm)
+        del A, C
+        torch.cuda.empty_cache()
+    RESULTS["reset_stats_hook"] = {"steps_compared": len(rows), "bitwise_vs_fresh": True, "rows": rows}
 
 
 def test_gpu_hook_overhead_vs_g14():
