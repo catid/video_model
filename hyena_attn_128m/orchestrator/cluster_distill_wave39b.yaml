@@ -1,0 +1,349 @@
+# 6-Host / 16-GPU Hardware-Matched 2-GPU Slot Inventory for Fixed-Budget VOS Distillation.
+# Strictly /home-only storage: ZERO writes to /tmp, /var/tmp, or /scratch.
+# Intra-node DDP ONLY per slot (distinct MASTER_PORT per slot so dual 2-GPU jobs coexist cleanly
+# on foureyes and ripper with zero port or GPU contention).
+
+defaults:
+  user: catid
+  repo_root: /home/catid/distill_vos_env/wave39b_train_worktree
+  edge_video_root: /home/catid/edge_video
+  multidim_root: /home/catid/multidim
+  nvsubq_dir: /home/catid/multidim/nvSubquadratic
+  env_root: /home/catid/distill_vos_env
+  data_root: /home/catid/edge_video_env/data
+  autolabel_data_root: /home/catid/distill_vos_env/data
+  multidim_env_sh: /home/catid/multidim_env/env.sh
+  venv_python: /home/catid/multidim_env/venv/bin/python
+  venv_torchrun: /home/catid/multidim_env/venv/bin/torchrun
+  cuda_cache_path: /home/catid/multidim_env/cache/nv_compute
+  cuda_cache_maxsize: "4294967296"  # 4 GiB pre-warmed Blackwell sm_120 PTX cache
+  cuda_home: /usr/local/cuda-13.4   # Never cuda-13.5 (cuDNN NVRTC CCCL regression)
+  runs_dir: /home/catid/distill_vos_env/runs
+  logs_dir: /home/catid/distill_vos_env/logs
+  reports_dir: /home/catid/distill_vos/reports
+  tmux_prefix: dv_
+  ssh_connect_timeout: 8
+  gpu_idle_mem_mb_threshold: 500
+  stale_heartbeat_minutes: 15
+  omp_num_threads: 4                # Prevents CPU oversubscription on dual-slot 4-GPU hosts
+  default_time_budget_sec: 1800     # Default 30-min wall-clock budget for architecture sweeps
+  train_module: src.train_distill
+
+hosts:
+  foureyes:
+    ssh_host: foureyes
+    local: true
+    gpus: 4
+    gpu_model: "RTX PRO 6000 Blackwell Max-Q"
+    vram_gb: 96
+    cpu_threads: 128
+    nic_mbps: 10000
+    cuda_home: /usr/local/cuda-13.4
+    hf_sync_mode: direct
+
+  ripper:
+    ssh_host: ripper
+    local: false
+    gpus: 4
+    gpu_model: "RTX PRO 6000 Blackwell Max-Q"
+    vram_gb: 96
+    cpu_threads: 128
+    nic_mbps: 100  # 100 Mbps NIC — intra-node DDP ONLY; download HF teacher directly on ripper!
+    cuda_home: /usr/local/cuda-13.4
+    hf_sync_mode: direct
+
+  work:
+    ssh_host: work
+    local: false
+    gpus: 2
+    gpu_model: "RTX PRO 6000 Blackwell Workstation"
+    vram_gb: 96
+    cpu_threads: 128
+    nic_mbps: 2500
+    cuda_home: /usr/local/cuda-13.4
+    hf_sync_mode: direct
+
+  loki:
+    ssh_host: loki
+    local: false
+    gpus: 2
+    gpu_model: "RTX PRO 6000 Blackwell Max-Q"
+    vram_gb: 96
+    cpu_threads: 128
+    nic_mbps: 10000
+    cuda_home: /usr/local/cuda-13.4
+    hf_sync_mode: direct
+
+  acorn:
+    ssh_host: acorn.stratabaremetal.com
+    local: false
+    gpus: 2
+    gpu_model: "RTX PRO 6000 Blackwell Server Edition"
+    vram_gb: 96
+    cpu_threads: 64
+    nic_mbps: 10000
+    wan_from_controller_mbps: 7  # ~0.9 MB/s WAN from foureyes -> download HF teacher directly on acorn!
+    cuda_home: /usr/local/cuda-13.4
+    hf_sync_mode: direct
+    nccl_env:
+      NCCL_IB_DISABLE: "1"
+      NCCL_SOCKET_IFNAME: "bond-data"
+
+  cashew:
+    ssh_host: cashew.stratabaremetal.com
+    local: false
+    gpus: 2
+    gpu_model: "RTX PRO 6000 Blackwell Server Edition"
+    vram_gb: 96
+    cpu_threads: 64
+    nic_mbps: 10000
+    wan_from_controller_mbps: 7
+    cuda_home: /usr/local/cuda-13.4
+    hf_sync_mode: lan_from
+    hf_sync_source_host: acorn
+    hf_sync_lan_target: cashew  # acorn -> cashew 444 MB/s LAN rsync!
+    nccl_env:
+      NCCL_IB_DISABLE: "1"
+      NCCL_SOCKET_IFNAME: "bond-data"
+
+# Zero-confounder hardware-matched tiers for strictly fair wall-clock comparisons.
+hardware_tiers:
+  maxq_2g:
+    description: "2x RTX PRO 6000 Blackwell Max-Q (96 GB/GPU)"
+    num_gpus: 2
+    slots: [foureyes_a, foureyes_b, ripper_a, ripper_b, loki_a]
+  server_2g:
+    description: "2x RTX PRO 6000 Blackwell Server Edition (96 GB/GPU)"
+    num_gpus: 2
+    slots: [acorn_a, cashew_a]
+  ws_2g:
+    description: "2x RTX PRO 6000 Blackwell Workstation (96 GB/GPU)"
+    num_gpus: 2
+    slots: [work_a]
+  maxq_4g:
+    description: "4x RTX PRO 6000 Blackwell Max-Q (96 GB/GPU, full-node champion runs)"
+    num_gpus: 4
+    slots: [foureyes_4g, ripper_4g]
+
+# 8 canonical 2-GPU slots (+ 2 optional 4-GPU full-node slots).
+# Distinct master_port values guarantee two 2-GPU DDP jobs coexist cleanly on foureyes & ripper.
+slots:
+  foureyes_a:
+    host: foureyes
+    gpus: "0,1"
+    tier: maxq_2g
+    master_port: 29510
+    canonical_2g: true
+
+  foureyes_b:
+    host: foureyes
+    gpus: "2,3"
+    tier: maxq_2g
+    master_port: 29520
+    canonical_2g: true
+
+  ripper_a:
+    host: ripper
+    gpus: "0,1"
+    tier: maxq_2g
+    master_port: 29510
+    canonical_2g: true
+
+  ripper_b:
+    host: ripper
+    gpus: "2,3"
+    tier: maxq_2g
+    master_port: 29520
+    canonical_2g: true
+
+  loki_a:
+    host: loki
+    gpus: "0,1"
+    tier: maxq_2g
+    master_port: 29510
+    canonical_2g: true
+
+  acorn_a:
+    host: acorn
+    gpus: "0,1"
+    tier: server_2g
+    master_port: 29510
+    canonical_2g: true
+
+  cashew_a:
+    host: cashew
+    gpus: "0,1"
+    tier: server_2g
+    master_port: 29510
+    canonical_2g: true
+
+  work_a:
+    host: work
+    gpus: "0,1"
+    tier: ws_2g
+    master_port: 29510
+    canonical_2g: true
+
+  foureyes_4g:
+    host: foureyes
+    gpus: "0,1,2,3"
+    tier: maxq_4g
+    master_port: 29530
+    canonical_2g: false
+
+  ripper_4g:
+    host: ripper
+    gpus: "0,1,2,3"
+    tier: maxq_4g
+    master_port: 29530
+    canonical_2g: false
+
+# Canonical ~128M Video-Native HyenaND + Full Attention Hybrid VOS Student Architectures (#172).
+architectures:
+  vid_hhaa_2d1d_pyr_128m:
+    family: "4-stage video pyramid (S1-2 2D+1D-T HyenaND, S3-4 Causal ST Full Attn)"
+    target_params_m: 128.0
+  vid_ha_interleaved_st_128m:
+    family: "4-stage video pyramid (1:1 (H_st-A_st)xN interleaved)"
+    target_params_m: 128.0
+  vid_hhha_st_heavy_128m:
+    family: "4-stage video pyramid (3:1 (H_st-H_st-H_st-A_st)xN subquadratic-heavy)"
+    target_params_m: 128.0
+  vid_hhaa_3d_native_128m:
+    family: "4-stage video pyramid (S1-2 native joint 3D HyenaND, S3-4 Causal ST Attn)"
+    target_params_m: 128.0
+  vid_hhaa_wide_shallow_128m:
+    family: "4-stage wide-shallow video pyramid (2D+1D-T HyenaND + Causal ST Attn)"
+    target_params_m: 128.0
+  vid_vit5_ha_3d_iso_128m:
+    family: "Isotropic Video ViT-5 (HA) p=1x16x16 (3D RoPE + 4 regs) + SimpleFPN"
+    target_params_m: 128.0
+  # Wave-6 ~128M Video-Native Breakthrough Architectures (#264).
+  vid_vit5_hhha_3d_iso_128m:
+    family: "Isotropic Video ViT-5 (3:1 HHHAx4) p=1x16x16 (3D RoPE + 4 regs) + SimpleFPN"
+    target_params_m: 128.0
+  vid_vit5_convstem_hhha_128m:
+    family: "Multi-scale 1/4+1/8 Conv/Hyena stem + Isotropic ViT-5 (3:1 HHHAx4) + HybridStemFPN"
+    target_params_m: 128.0
+  vid_vit5_resformer_hhha_128m:
+    family: "ConvStem + ViT-5 HHHA + Value-Residual (ResFormer) + FiLM SIREN + Hyena QK-Norm"
+    target_params_m: 128.0
+  vid_hhha_memv2_128m:
+    family: "4-stage 3:1 HHHA pyramid + MemAttn-v2 (multi-horizon spatial + 16 obj pointers + occ gate)"
+    target_params_m: 128.0
+  # Wave-7 ~128M Video-Native Synthesis Architectures (#283).
+  vid_vit5_hhha_memv2_128m:
+    family: "Isotropic ViT-5 (3:1 HHHAx4) + SimpleFPN + MemAttn-v2 (multi-horizon + 16 obj pointers)"
+    target_params_m: 128.0
+  vid_vit5_hhha_multitap_memv2_128m:
+    family: "Isotropic ViT-5 (3:1 HHHAx4) + 4-Tap {3,7,11,15} MultiTapSimpleFPN + MemAttn-v2"
+    target_params_m: 128.0
+  # Wave-11 ~128M Structural Breakthrough Architectures (#325).
+  vid_hhha_v2_rope_128m:
+    family: "4-stage 3:1 HHHA V2 pyramid (+45% s16 capacity, SwiGLU, 3D RoPE + QK-RMSNorm on A_st & H_st)"
+    target_params_m: 128.0
+  vid_vit5_s8_hhha_128m:
+    family: "Native s4+s8 HyenaND skips + HybridStemFPNNeck + 768ch 4-reg 3D-RoPE ViT-5 (3:1 HHHAx4)"
+    target_params_m: 128.0
+  vid_vit5_hhha_wide_iso_128m:
+    family: "Wide Isotropic Video ViT-5 (D=896, L=12, 3x HHHA, 3D RoPE + 4 regs) + SimpleFPN"
+    target_params_m: 128.0
+  # Wave-12 ~128M AnchorCorrS16 & Tri-Hybrid (H-G-H-A) Architectures (#351/#356).
+  vid_hhha_corr16_128m:
+    family: "4-stage 3:1 HHHA pyramid + AnchorCorrS16 (dual-softmax Frame-to-Anchor + Frame-to-Prev s16 corr)"
+    target_params_m: 128.0
+  vid_vit5_s8_corr16_128m:
+    family: "Native s4+s8 HyenaND skips + ViT-5 (3:1 HHHAx4) + AnchorCorrS16 (s16 dense correspondence)"
+    target_params_m: 128.0
+  vid_hgha_trihybrid_128m:
+    family: "4-stage Tri-Hybrid (H-G-H-A: HyenaND + Causal Frame-Chunk GatedDeltaNet + FullAttn) pyramid"
+    target_params_m: 128.0
+  vid_hgha_corr16_128m:
+    family: "4-stage Tri-Hybrid (H-G-H-A) pyramid + AnchorCorrS16 (full ~128M CorrGDN2-v2 combo)"
+    target_params_m: 128.0
+  # Wave-13 ~128M Fusion & Iterative Correspondence Architectures (#375/#377).
+  vid_vit5_s8_hgha_corr16_128m:
+    family: "Native s4+s8 HyenaND + ViT-5 Tri-Hybrid (H-G-H-A x4 w/ GDN2 reg readout) + AnchorCorrS16"
+    target_params_m: 128.0
+  vid_vit5_s8_itercorr_128m:
+    family: "Native s4+s8 HyenaND + ViT-5 (HHHAx4) + AnchorCorrS16 + IterCorr2PassMaskDecoder"
+    target_params_m: 128.0
+  vid_vit5_s8_hgha_itercorr_128m:
+    family: "Native s4+s8 HyenaND + ViT-5 Tri-Hybrid (H-G-H-A x4) + AnchorCorrS16 + IterCorr2PassMaskDecoder"
+    target_params_m: 128.0
+  # Wave-14 ~128M MFBankCorr16 (t_prev_vis + 7x7 Local4DCorr) & SPRINT AsymKV Architectures (#393/#399).
+  vid_vit5_s8_mfcorr16_128m:
+    family: "Native s4+s8 HyenaND + ViT-5 (HHHAx4) + MFBankCorr16 (t_prev_vis + 7x7 Local4DCorr) + IterCorr2Pass"
+    target_params_m: 128.0
+  vid_vit5_s8_sprint_mfcorr16_128m:
+    family: "Native s4+s8 HyenaND + SPRINT 2H:2G:4A (Prompt-Pinned AsymKV) + MFBankCorr16 + IterCorr2Pass"
+    target_params_m: 128.0
+  vid_hgha_mfcorr16_128m:
+    family: "4-stage Multi-Width Tri-Hybrid (H-G-H-A) pyramid + MFBankCorr16 (t_prev_vis + 7x7 Local4DCorr) + IterCorr2Pass"
+    target_params_m: 128.0
+  # Wave-15 ~128M DiscMFBankCorr16 (Online Ridge-LDA + MIRAS-Yaad Hard-Neg Huber) & UncIterCorr2Pass Architectures (#427/#431).
+  vid_vit5_s8_discmf_128m:
+    family: "Native s4+s8 HyenaND + ViT-5 (HHHAx4) + DiscMFBankCorr16 (Ridge-LDA/Yaad + s8 warp) + UncIterCorr2Pass"
+    target_params_m: 128.0
+  vid_vit5_s8_sprint_discmf_128m:
+    family: "Native s4+s8 HyenaND + SPRINT 2H:2G:4A (Prompt-Pinned AsymKV) + DiscMFBankCorr16 + UncIterCorr2Pass"
+    target_params_m: 128.0
+  vid_hgha_discmf_128m:
+    family: "4-stage Multi-Width Tri-Hybrid (H-G-H-A) pyramid + DiscMFBankCorr16 (Ridge-LDA/Yaad + s8 warp) + UncIterCorr2Pass"
+    target_params_m: 128.0
+  # Wave-16 ~128M SAM-2.1 ObjPtrBank (M=16) + Masked K-Object ObjCrossAttn Architectures (#453/#456).
+  vid_vit5_s8_sprint_objptr_128m:
+    family: "Native s4+s8 HyenaND + SPRINT 2H:2G:4A (AsymKV) + DiscMF + ObjPtrBank(M=16) + ObjCrossAttn + UncIter"
+    target_params_m: 128.0
+  vid_hgha_objptr_128m:
+    family: "4-stage Multi-Width Tri-Hybrid (H-G-H-A) pyramid + DiscMF + ObjPtrBank(M=16) + ObjCrossAttn + UncIter"
+    target_params_m: 128.0
+  # Wave-17 ~128M SAM-2.1 MemQualityHead (pred_iou + pred_occ + 4-bank quality gating) Architectures (#477/#483).
+  vid_vit5_s8_sprint_memiou_128m:
+    family: "Native s4+s8 HyenaND + SPRINT 2H:2G:4A (AsymKV) + DiscMF + ObjPtr + ObjCross + MemQualityHead(4-bank)"
+    target_params_m: 128.0
+  vid_hgha_memiou_128m:
+    family: "4-stage Multi-Width Tri-Hybrid (H-G-H-A) pyramid + DiscMF + ObjPtr + ObjCross + MemQualityHead(4-bank)"
+    target_params_m: 128.0
+  # Wave-18 ~128M SAM-2.1 3-Mask Ambiguity Head & 20-Block SPRINT-Deep (+ train_fifo_size) Architectures (#508/#509).
+  vid_vit5_s8_sprint_multimask_128m:
+    family: "Native s4+s8 HyenaND + SPRINT 2H:2G:4A (AsymKV) + DiscMF + ObjPtr + ObjCross + MemQualityHead + 3-Mask WTA"
+    target_params_m: 128.0
+  vid_vit5_s8_sprint_deep_memiou_128m:
+    family: "Native s4+s8 HyenaND + 20-Block SPRINT-Deep (D=640, 5x H-G-A-A AsymKV) + DiscMF + ObjPtr + MemQualityHead"
+    target_params_m: 128.0
+  # Wave-19 ~128M PS4x-GN Edge-Aware PixelShuffle-4x + Non-Negative MemQualityV2 + QualityRankedFIFO Architectures (#525/#530).
+  vid_vit5_s8_sprint_ps4_memv3_128m:
+    family: "Native s4+s8 HyenaND + SPRINT 2H:2G:4A (AsymKV) + DiscMF + ObjPtr + MemQualityV2 + QualityRankedFIFO + PS4x-GN"
+    target_params_m: 128.0
+  vid_hgha_ps4_memv3_128m:
+    family: "4-stage Multi-Width Tri-Hybrid (H-G-H-A) pyramid + DiscMF + ObjPtr + MemQualityV2 + QualityRankedFIFO + PS4x-GN"
+    target_params_m: 128.0
+  # Wave-20 ~128M LocalCorrS8 (O(HWx25) stride-8 5x5 4D Corr) + CompMemEnc (Competitor-Aware Memory) Architectures (#547/#553).
+  vid_vit5_s8_sprint_s8corr_128m:
+    family: "Native s4+s8 HyenaND + SPRINT 2H:2G:4A + DiscMF + ObjPtr + MemQualityV2 + PS4x-GN + LocalCorrS8 + CompMemEnc"
+    target_params_m: 128.0
+  vid_hgha_s8corr_128m:
+    family: "4-stage Multi-Width Tri-Hybrid (H-G-H-A) pyramid + DiscMF + ObjPtr + MemQualityV2 + PS4x-GN + LocalCorrS8 + CompMemEnc"
+    target_params_m: 128.0
+  # Wave-21 ~128M MultiScaleLocalCorrS8 (d=1+d=2) + TopDownSkipFiLM & S8-Heavy (3H+1G @ s8) Architectures (#571/#573).
+  vid_vit5_s8_sprint_ms8film_128m:
+    family: "Native s4+s8 HyenaND + SPRINT 2H:2G:4A + DiscMF + ObjPtr + MemQualityV2 + PS4x + MultiScaleCorrS8(d=1+2) + TopDownSkipFiLM + CompMemEnc"
+    target_params_m: 128.0
+  vid_vit5_s8heavy_sprint_128m:
+    family: "4.28x Richer s8 Front-End (3H+1G @ c8=384) + SPRINT 2H:2G:4A (mlp=3.125) + DiscMF + ObjPtr + MemQualityV2 + PS4x + LocalCorrS8 + CompMemEnc"
+    target_params_m: 128.0
+  # Wave-22 ~128M Multi-Frame s8 Key->Value Memory Readout (M=3 age-dilated 5x5 + exact logsumexp + PS4xMemS8) (#662).
+  vid_vit5_s8_sprint_mems8_128m:
+    family: "Native s4+s8 HyenaND + SPRINT 2H:2G:4A + DiscMF + ObjPtr + MemQualityV2 + PS4xMemS8 + LocalCorrS8 + MultiFrameLocalCorrS8(M=3) + CompMemEnc"
+    target_params_m: 128.0
+  # Wave-24 ~128M Unbundled CompMemEnc & NoPE Positive/Negative ReID Pointer Bank Architectures (#698/#704).
+  vid_vit5_s8_sprint_compmem_only_128m:
+    family: "Native s4+s8 HyenaND + SPRINT 2H:2G:4A + DiscMF + ObjPtr + MemQualityV2 + PS4x-GN + Unbundled CompMemEnc (no LocalCorrS8)"
+    target_params_m: 128.0
+  vid_vit5_s8_sprint_reidptr_128m:
+    family: "Native s4+s8 HyenaND + SPRINT 2H:2G:4A + DiscMF + NoPE ReIDObjPtrBank(M_pos=4,M_neg=4) + MemQualityV2 + PS4x-GN + LocalCorrS8 + CompMemEnc"
+    target_params_m: 128.0
+
+# Optional built-in wave templates (external wave manifests can also be passed via --manifest).
+waves: {}
