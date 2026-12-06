@@ -1,0 +1,502 @@
+diff --git a/b300_400m_scratch/src/second_opt/vos/fork_parity.py b/b300_400m_scratch/src/second_opt/vos/fork_parity.py
+new file mode 100644
+index 0000000..0b1d989
+--- /dev/null
++++ b/b300_400m_scratch/src/second_opt/vos/fork_parity.py
+@@ -0,0 +1,365 @@
++"""G22-B2 fork parity (upstream): criterion Lovasz seed + optimizer-internal tensors in the fork payload,
++and the state-neutral DDP(static_graph=True) resume warm-up. Shipped byte-identically from
++`gb300_speedup_lab/walnut_h4k4_lab/g22_upstream_fork_parity.py` (G22-CORE section)."""
++
++from __future__ import annotations
++
++# ==== G22-CORE-BEGIN ====
++import re
++import types
++from typing import Any, Callable, Sequence
++
++import torch
++import torch.nn as nn
++
++FORK_PARITY_VERSION: int = 1
++# integer tables that hold per-process device / host ADDRESSES or offsets into them: never part of fork state
++_ADDRESS_MARKERS: tuple[str, ...] = ("ptr", "addr", "off", "ring")
++_SKIP_ATTRS: frozenset[str] = frozenset({"state", "param_groups", "param_groups_ref", "_model", "model", "defaults"})
++# Lazily created, write-before-read scratch / staging that a freshly built optimizer only allocates on its first step
++# (rebuilt bitwise there): the ONLY paths allowed to be absent at restore time. Anything else missing is reported as
++# `missing_unexpected` (a new real-state field would fail loudly).
++LAZY_SCRATCH_PATTERNS: tuple[str, ...] = (
++    r"\._sync_plans/", r"\._bf16_sync_plan\.", r"\._fast_plan\.", r"_scalars?_ring\.", r"\._wave2_aol_d_buf$",
++    r"\._norms_buf$", r"\._v_mean_buf$", r"\.stag_bg_", r"\._grad_scalers/",
++)
++
++
++def is_lazy_scratch_path(path: str) -> bool:
++    return any(re.search(p, path) for p in LAZY_SCRATCH_PATTERNS)
++
++
++# ------------------------------------------------------------------------------------------ Fix 1: Lovasz seed
++def lovasz_seed_owners(criterion: Any) -> list[tuple[str, Any]]:
++    """Every object inside `criterion` carrying the per-call Lovasz seed (`_py_lov_seed` + `_buf_lov_seed`)."""
++    out: list[tuple[str, Any]] = []
++    seen: set[int] = set()
++
++    def walk(x: Any, path: str, depth: int) -> None:
++        if depth > 3 or x is None or id(x) in seen or isinstance(x, (torch.Tensor, str, bytes, int, float, bool)):
++            return
++        seen.add(id(x))
++        if hasattr(x, "_py_lov_seed") and isinstance(getattr(x, "_buf_lov_seed", None), torch.Tensor):
++            out.append((path, x))
++        if isinstance(x, nn.Module):
++            for n, m in x.named_children():
++                walk(m, f"{path}.{n}", depth + 1)
++        if hasattr(x, "__dict__"):
++            for k, v in list(vars(x).items()):
++                if not isinstance(v, (nn.Module, type, types.ModuleType)) and hasattr(v, "__dict__"):
++                    walk(v, f"{path}.{k}", depth + 1)
++
++    walk(criterion, "criterion", 0)
++    return out
++
++
++def criterion_fork_state(criterion: Any) -> dict[str, Any] | None:
++    """Versioned, CPU-staged criterion fork payload (None when the criterion has no Lovasz seed)."""
++    owners = lovasz_seed_owners(criterion)
++    if not owners:
++        return None
++    return {"version": FORK_PARITY_VERSION,
++            "lovasz": {p: {"py": int(o._py_lov_seed), "buf": o._buf_lov_seed.detach().to("cpu", copy=True)}
++                       for p, o in owners}}
++
++
++def load_criterion_fork_state(criterion: Any, st: dict[str, Any] | None) -> dict[str, Any]:
++    """Restore the Lovasz seed(s); a legacy payload (None / no `lovasz` key) keeps the fresh seed (reported)."""
++    if not isinstance(st, dict) or not isinstance(st.get("lovasz"), dict):
++        return {"legacy": True, "restored": 0, "missing": []}
++    saved = st["lovasz"]
++    n, seen = 0, set()
++    with torch.no_grad():
++        for p, o in lovasz_seed_owners(criterion):
++            if p in saved:
++                o._py_lov_seed = int(saved[p]["py"])
++                o._buf_lov_seed.copy_(saved[p]["buf"].to(o._buf_lov_seed.device))
++                n += 1
++                seen.add(p)
++    return {"legacy": False, "restored": n, "missing": sorted(set(saved) - seen)}
++
++
++# ---------------------------------------------------------------------------------- Fix 3: optimizer internals
++def _is_address_table(path: str, t: torch.Tensor) -> bool:
++    """Integer tables of per-process addresses: by name (`ptr` / `addr` / `off` / `ring`) OR by value (any |v| >= 2**40,
++    which no counter / seed / index reaches but every device / pinned-host address does)."""
++    if t.is_floating_point() or t.is_complex():
++        return False
++    if any(m in path.lower() for m in _ADDRESS_MARKERS):
++        return True
++    if t.dtype == torch.uint64:
++        return True                                  # conservative: never restore raw 64-bit unsigned tables
++    if t.dtype == torch.int64 and t.numel() > 0:
++        return bool(t.detach().abs().max().item() >= 2 ** 40)
++    return False
++
++
++def _state_tensor_ids(root: Any) -> set[int]:
++    """ids of every tensor inside any `state` dict reachable from the optimizer (carried by `state_dict()`)."""
++    ids: set[int] = set()
++    seen: set[int] = set()
++
++    def add(x: Any, depth: int) -> None:
++        if depth > 4:
++            return
++        if isinstance(x, torch.Tensor):
++            ids.add(id(x))
++        elif isinstance(x, dict):
++            for v in x.values():
++                add(v, depth + 1)
++        elif isinstance(x, (list, tuple)):
++            for v in x:
++                add(v, depth + 1)
++
++    def walk(x: Any, depth: int) -> None:
++        if depth > 14 or id(x) in seen or isinstance(x, (torch.Tensor, nn.Module, type, types.ModuleType, str, bytes)):
++            return
++        seen.add(id(x))
++        st = getattr(x, "state", None)
++        if isinstance(st, dict):
++            add(st, 0)
++        for pg in getattr(x, "param_groups", None) or []:
++            if isinstance(pg, dict):
++                for p in pg.get("params", []):
++                    if isinstance(p, torch.Tensor):
++                        ids.add(id(p))
++        if isinstance(x, dict):
++            for v in x.values():
++                walk(v, depth + 1)
++        elif isinstance(x, (list, tuple)):
++            for v in x:
++                walk(v, depth + 1)
++        elif hasattr(x, "__dict__"):
++            for k, v in vars(x).items():
++                if k not in _SKIP_ATTRS:
++                    walk(v, depth + 1)
++
++    walk(root, 0)
++    return ids
++
++
++def optimizer_internal_tensors(optimizer: Any, *, exclude_ids: set[int] | None = None) -> dict[str, torch.Tensor]:
++    """path -> tensor for every optimizer tensor that is not per-parameter state / a parameter / an address table.
++    Paths: `opt` root, `.attr` for attributes, `/key` for dict keys and list indices (stable across rebuilds)."""
++    skip = set(exclude_ids or ()) | _state_tensor_ids(optimizer)
++    out: dict[str, torch.Tensor] = {}
++    seen: set[int] = set()
++
++    def walk(x: Any, path: str, depth: int) -> None:
++        if depth > 14 or id(x) in seen:
++            return
++        if isinstance(x, torch.Tensor):
++            seen.add(id(x))
++            if id(x) not in skip and not _is_address_table(path, x):
++                out[path] = x
++            return
++        if isinstance(x, (nn.Module, type, types.FunctionType, types.MethodType, types.ModuleType, str, bytes,
++                          int, float, bool)) or x is None:
++            return
++        seen.add(id(x))
++        if isinstance(x, dict):
++            for k, v in list(x.items()):
++                walk(v, f"{path}/{k}", depth + 1)
++        elif isinstance(x, (list, tuple)):
++            for i, v in enumerate(x):
++                walk(v, f"{path}/{i}", depth + 1)
++        elif hasattr(x, "__dict__"):
++            for k, v in list(vars(x).items()):
++                if k not in _SKIP_ATTRS:
++                    walk(v, f"{path}.{k}", depth + 1)
++
++    walk(optimizer, "opt", 0)
++    return out
++
++
++def optimizer_internal_fork_state(optimizer: Any) -> dict[str, Any]:
++    """Versioned, CPU-staged payload of every optimizer-internal tensor (see `optimizer_internal_tensors`)."""
++    return {"version": FORK_PARITY_VERSION,
++            "tensors": {k: v.detach().to("cpu", copy=True) for k, v in optimizer_internal_tensors(optimizer).items()}}
++
++
++def _resolve_container(root: Any, path: str) -> Any:
++    cur = root
++    for tk in re.findall(r"[./][^./]+", path[len("opt"):]):
++        sep, key = tk[0], tk[1:]
++        if sep == ".":
++            cur = getattr(cur, key, None)
++        elif isinstance(cur, dict):
++            hit = [k for k in cur if str(k) == key]
++            cur = cur[hit[0]] if hit else None
++        elif isinstance(cur, (list, tuple)) and key.isdigit() and int(key) < len(cur):
++            cur = cur[int(key)]
++        else:
++            cur = None
++        if cur is None:
++            return None
++    return cur
++
++
++def load_optimizer_internal_fork_state(optimizer: Any, st: dict[str, Any] | None) -> dict[str, Any]:
++    """In-place restore by path (same shape / dtype; copied only where the value differs) + recreation of lazily-created
++    per-device dict entries (`.../<attr>/cuda:N`). Legacy payload (None / no `tensors`) -> no-op report."""
++    if not isinstance(st, dict) or not isinstance(st.get("tensors"), dict):
++        return {"legacy": True, "n_saved": 0, "n_restored": 0, "restored": [], "created": [], "n_missing": 0,
++                "missing": [], "shape_mismatch": [], "n_missing_lazy_scratch": 0, "missing_unexpected": []}
++    cur = optimizer_internal_tensors(optimizer)
++    restored, created, missing, shape_mismatch = [], [], [], []
++    with torch.no_grad():
++        for k, v in st["tensors"].items():
++            t = cur.get(k)
++            if t is None:
++                parent, _, key = k.rpartition("/")
++                d = _resolve_container(optimizer, parent) if parent else None
++                if isinstance(d, dict) and key.startswith("cuda") and not any(str(kk) == key for kk in d):
++                    d[torch.device(key)] = v.to(torch.device(key)).clone()
++                    created.append(k)
++                else:
++                    missing.append(k)
++                continue
++            if tuple(t.shape) != tuple(v.shape) or t.dtype != v.dtype:
++                shape_mismatch.append(k)
++                continue
++            vv = v.to(t.device)
++            same = torch.equal(t.view(-1).view(torch.uint8), vv.reshape(-1).contiguous().view(torch.uint8)) \
++                if t.is_contiguous() and t.numel() else torch.equal(t, vv)
++            if not same:
++                t.copy_(vv)
++                restored.append(k)
++    unstable = [k for k in missing if re.search(r"/\d{9,}(/|\.|$)|/\(", k)]   # id()- / tuple-keyed dict paths
++    unexpected = [k for k in missing if not is_lazy_scratch_path(k)]
++    return {"legacy": False, "n_saved": len(st["tensors"]), "n_restored": len(restored), "restored": restored,
++            "created": created, "n_missing": len(missing), "missing": missing, "shape_mismatch": shape_mismatch,
++            "n_missing_unstable_key": len(unstable), "missing_unstable_key": unstable[:40],
++            "n_missing_lazy_scratch": len(missing) - len(unexpected), "missing_unexpected": unexpected}
++
++
++# ------------------------------------------------------------------------- Fix 2: state-neutral DDP warm-up
++class StateSnapshot:
++    """Bit-exact snapshot of everything a forward + backward can touch outside params / grads / optimizer: every
++    non-parameter tensor in a module's `__dict__` or buffers (NVFP4 / S15 delayed-amax rings, FP8 histories, criterion
++    buffers, ...), NVFP4 global SR / seeded-ring state, S15 FP8 SDPA global state (`attention_3d` dS side tables +
++    seeded mask, via upstream `export_s15_state` / `restore_s15_state`; rings first created during the passes are
++    reset to fresh), CPU + CUDA default RNG, extra `torch.Generator`s, and the criterion's host-side Lovasz
++    counter(s). `restore()` copies everything back in place (tensor identity kept)."""
++
++    def __init__(self, modules: Sequence[nn.Module], *, criterion: Any = None,
++                 generators: Sequence[torch.Generator] = ()) -> None:
++        self.tensors: list[tuple[torch.Tensor, torch.Tensor]] = []
++        seen: set[int] = set()
++        roots = [m for m in modules if isinstance(m, nn.Module)]
++        if isinstance(criterion, nn.Module):
++            roots.append(criterion)
++        for root in roots:
++            pids = {id(p) for p in root.parameters()}
++            for mod in root.modules():
++                items = list(vars(mod).items()) + [(n, b) for n, b in mod.named_buffers(recurse=False)]
++                for _k, v in items:
++                    if isinstance(v, torch.Tensor) and id(v) not in pids and id(v) not in seen:
++                        seen.add(id(v))
++                        self.tensors.append((v, v.detach().clone()))
++        self.nv = None
++        try:
++            from second_opt.vos import nvfp4_mlp as _nv  # noqa: PLC0415
++
++            self.nv = _nv
++            self.nv_mask = dict(getattr(_nv, "_RING_SEEDED_MASK", {}))
++            self.nv_seeds = {k: v.clone() for k, v in getattr(_nv, "_GPU_SR_SEED_BUFS", {}).items()}
++            self.nv_ctr = getattr(_nv, "_SR_STEP_COUNTER", None)
++            self.nv_rank_seeded = getattr(_nv, "_SR_RANK_SEEDED", None)
++        except Exception:  # noqa: BLE001 - NVFP4 module optional
++            self.nv = None
++        # S15 FP8 SDPA delayed scaling lives in `attention_3d` module globals (`_S15_DS_RINGS` dS side tables and the
++        # `_S15_RING_SEEDED_MASK` host dict) next to the per-module amax rings: upstream's own export / restore pair.
++        self.a3d, self.s15 = None, []
++        try:
++            from second_opt.vos import attention_3d as _a3d  # noqa: PLC0415
++
++            if callable(getattr(_a3d, "export_s15_state", None)) and callable(getattr(_a3d, "restore_s15_state", None)):
++                self.a3d = _a3d
++                self.s15 = [(m, _a3d.export_s15_state(m)) for m in roots]
++        except Exception:  # noqa: BLE001 - S15 module optional
++            self.a3d, self.s15 = None, []
++        self.rng_cpu = torch.get_rng_state()
++        self.rng_cuda = torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None
++        self.gens = [(g, g.get_state()) for g in generators if g is not None]
++        self.lov = [(o, int(o._py_lov_seed)) for _p, o in lovasz_seed_owners(criterion)] if criterion is not None else []
++
++    def restore(self) -> None:
++        with torch.no_grad():
++            for t, c in self.tensors:
++                t.copy_(c)
++        if self.nv is not None:
++            m = getattr(self.nv, "_RING_SEEDED_MASK", None)
++            if isinstance(m, dict):
++                m.clear()
++                m.update(self.nv_mask)
++            bufs = getattr(self.nv, "_GPU_SR_SEED_BUFS", {})
++            for k, v in self.nv_seeds.items():
++                if k in bufs:
++                    bufs[k].copy_(v)
++            if self.nv_ctr is not None:
++                self.nv._SR_STEP_COUNTER = self.nv_ctr
++            if self.nv_rank_seeded is not None:
++                self.nv._SR_RANK_SEEDED = self.nv_rank_seeded
++        if self.a3d is not None:
++            a3d = self.a3d
++            for m, st in self.s15:
++                a3d.restore_s15_state(m, st)
++                saved = set((st or {}).get("modules", {}) or {})
++                for name, mod in m.named_modules():        # rings first created during the passes -> fresh again
++                    orig = mod
++                    while hasattr(orig, "_orig_mod"):
++                        orig = orig._orig_mod
++                    ring = getattr(orig, "_s15_fp8_sdpa_amax_ring", None)
++                    if isinstance(ring, torch.Tensor) and a3d._canonical_s15_module_name(name) not in saved:
++                        with torch.no_grad():
++                            ring.zero_()
++                        key = a3d._s15_ring_key(ring)
++                        a3d._S15_RING_SEEDED_MASK.pop(key, None)
++                        ds = a3d._S15_DS_RINGS.get(key)
++                        if isinstance(ds, torch.Tensor):
++                            with torch.no_grad():
++                                ds.zero_()
++        torch.set_rng_state(self.rng_cpu)
++        if self.rng_cuda is not None:
++            torch.cuda.set_rng_state_all(self.rng_cuda)
++        for g, s in self.gens:
++            g.set_state(s)
++        for o, v in self.lov:
++            o._py_lov_seed = v
++
++
++def reset_hook_accumulators(zclip: Any = None, hook_state: Any = None) -> None:
++    """Drop any partial DDP-hook ZClip accumulation (FusedGPUZClip `_bucket_sq_buf` slots; G18 decoupled pair)."""
++    for z in (zclip, getattr(zclip, "muon", None), getattr(zclip, "adamw", None)):
++        buf = getattr(z, "_bucket_sq_buf", None) if z is not None else None
++        if isinstance(buf, torch.Tensor):
++            buf.zero_()
++    if hook_state is not None:
++        if hasattr(hook_state, "_dirty_gpu_accum"):
++            hook_state._dirty_gpu_accum = False
++        hook_state.reset_step()
++
++
++def ddp_static_graph_resume_warmup(fwd_bwd: Callable[[], Any], *, modules: Sequence[nn.Module], optimizer: Any,
++                                   criterion: Any = None, zclip: Any = None, hook_state: Any = None,
++                                   generators: Sequence[torch.Generator] = (), iters: int = 2) -> dict[str, Any]:
++    """`iters` state-neutral passes of the caller's training forward + backward through `DDP(static_graph=True)`
++    (call BEFORE the first resumed optimizer step, on the first real batch): advances DDP past its delayed-all-reduce
++    iterations so the first resumed step uses the steady-state bucket layout, then restores every touched state."""
++    snap = StateSnapshot(modules, criterion=criterion, generators=generators)
++    buckets: list[int] = []
++    for _ in range(int(iters)):
++        optimizer.zero_grad(set_to_none=True)
++        reset_hook_accumulators(zclip, hook_state)
++        fwd_bwd()
++        if torch.cuda.is_available():
++            torch.cuda.synchronize()
++        buckets.append(int(getattr(hook_state, "buckets_accumulated", -1)) if hook_state is not None else -1)
++        optimizer.zero_grad(set_to_none=True)
++        reset_hook_accumulators(zclip, hook_state)
++    snap.restore()
++    if torch.cuda.is_available():
++        torch.cuda.synchronize()
++    return {"iters": int(iters), "hook_buckets_per_iter": buckets}
++# ==== G22-CORE-END ====
+diff --git a/b300_400m_scratch/src/second_opt/vos/train_vos.py b/b300_400m_scratch/src/second_opt/vos/train_vos.py
+index 48ab937..06b9993 100644
+--- a/b300_400m_scratch/src/second_opt/vos/train_vos.py
++++ b/b300_400m_scratch/src/second_opt/vos/train_vos.py
+@@ -135,6 +135,13 @@ from second_opt.vos.metrics import (
+     compute_vos_frame_jf_packed_sweeps,
+     compute_vos_frame_jf_torch,
+ )
++# G22-B2: fork-parity helpers (criterion Lovasz seed, optimizer internals, DDP static_graph resume warm-up)
++from second_opt.vos.fork_parity import StateSnapshot as _G22StateSnapshot
++from second_opt.vos.fork_parity import criterion_fork_state as _criterion_fork_state
++from second_opt.vos.fork_parity import load_criterion_fork_state as _load_criterion_fork_state
++from second_opt.vos.fork_parity import load_optimizer_internal_fork_state as _load_optimizer_internal_fork_state
++from second_opt.vos.fork_parity import optimizer_internal_fork_state as _optimizer_internal_fork_state
++from second_opt.vos.fork_parity import reset_hook_accumulators as _g22_reset_hook_accumulators
+ from second_opt.vos.models import (
+     VOS_PRESETS,
+     VOSModelConfig,
+@@ -7829,6 +7836,15 @@ def build_vos_arg_parser() -> argparse.ArgumentParser:
+             "at fork_step+1 on the SAME total_steps / LR schedule; data/aug/seed/prog-res CLI flags may differ"
+         ),
+     )
++    p.add_argument(
++        "--resume-ddp-warmup-iters",
++        type=int,
++        default=2,
++        help=(
++            "G22-B2: state-neutral DDP(static_graph=True) warm-up passes replayed on the first resumed step "
++            "(DDP runs its first 2 iterations with one delayed-all-reduce bucket; 0 disables)"
++        ),
++    )
+     p.add_argument("--seed", type=int, default=42)
+     return p
+ 
+@@ -10554,6 +10570,9 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
+                     "nvfp4_state": nvfp4_payload,
+                     "synthetic_loader_state": synth_loader_payload,
+                     "t16_adapter_state": t16_adapter_payload,
++                    # G22-B2: criterion Lovasz seed + optimizer-internal tensors (versioned, CPU-staged)
++                    "criterion": _criterion_fork_state(criterion),
++                    "optimizer_internals": _optimizer_internal_fork_state(optimizer),
+                 },
+                 fork_dir / f"rank{int(ctx.rank)}.pt",
+             )
+@@ -10591,6 +10610,9 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
+             opt_loaded, opt_fresh = _load_optimizer_fork_state(optimizer, rank_blob.get("optimizer") or {})
+             n_ema = _load_ema_fork_state(ema, rank_blob.get("ema"))
+             _load_zclip_fork_state(zclip, rank_blob.get("zclip"))
++            # G22-B2: legacy forks (no keys) keep the fresh state; reported in resume_fork_meta
++            g22_opt_int = _load_optimizer_internal_fork_state(optimizer, rank_blob.get("optimizer_internals"))
++            g22_crit = _load_criterion_fork_state(criterion, rank_blob.get("criterion"))
+             s15_restored = _load_s15_fork_state(raw_model, rank_blob.get("s15_state"))
+             nvfp4_restored = _load_nvfp4_fork_state(raw_model, rank_blob.get("nvfp4_state"))
+             rng_restored = False
+@@ -10618,6 +10640,10 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
+             resume_fork_meta["nvfp4_restored"] = bool(nvfp4_restored)
+             resume_fork_meta["synthetic_loader_restored"] = bool(synth_loader_restored)
+             resume_fork_meta["t16_adapter_restored"] = bool(t16_adapter_restored)
++            resume_fork_meta["optimizer_internals_restored"] = {
++                k: g22_opt_int[k] for k in ("legacy", "n_saved", "n_restored", "n_missing")
++            }
++            resume_fork_meta["criterion_restored"] = g22_crit
+ 
+             # Continue at fork_step+1 on the SAME total_steps / cosWSD LR schedule; self-calib is frozen.
+             # CARBON P1-2: advance stage, prefetcher target_hw/augs, and cur_okls_rf BEFORE warmup_prefetcher_pre_barrier!
+@@ -10736,7 +10762,24 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
+ 
+         if self_calib is not None and resume_fork_meta is None and total_steps > 0 and total_steps <= self_calib.check1_step:
+             total_steps = max(total_steps, 200)
++        # G22-B2: replay the first resumed step `--resume-ddp-warmup-iters` times state-neutrally (same cached
++        # batches; params / grads / optimizer / ZClip / EMA / RNG / criterion untouched) so DDP(static_graph=True)
++        # leaves its delayed-all-reduce iterations before the first real resumed step.
++        g22_warm_left = (
++            max(0, int(getattr(args, "resume_ddp_warmup_iters", 2)))
++            if (resume_fork_path and total_steps > 0 and ctx.is_distributed and eff_static_graph)
++            else 0
++        )
++        g22_warm_snap: Any = None
++        g22_batch_cache: dict[int, Any] = {}
++        g22_warm_buckets: list[int] = []
+         while step <= total_steps:
++            if g22_warm_left > 0 and g22_warm_snap is None:
++                g22_warm_snap = _G22StateSnapshot(
++                    [unwrap_vos_model(raw_model)],
++                    criterion=criterion,
++                    generators=[g for g in (t16_interleave_gen, mono_t16_gen) if g is not None],
++                )
+             # Gen 9 A2 (`#808` §2): Cap CPU launch queue depth via lightweight 2-slot CUDA event ring
+             if _step_done_ring and step > launch_depth_cap:
+                 _step_done_ring[(step - 1 - launch_depth_cap) % len(_step_done_ring)].synchronize()
+@@ -11176,7 +11219,9 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
+                 zero_gmoe_step_counts(gmoe_layers, gmoe_packed_counts)
+             for micro_step in range(ga_int):
+                 t_d0 = time.perf_counter()
+-                if use_cuda:
++                if micro_step in g22_batch_cache:  # G22-B2: warm-up replay / first real resumed step
++                    batch = g22_batch_cache[micro_step]
++                elif use_cuda:
+                     d0, d1 = _data_ev_ring[ev_slot][micro_step]
+                     d0.record()
+                     if use_t16_this_step:
+@@ -11204,6 +11249,8 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
+                         batch = mono_t16_to_t8_prefetcher.next_batch()
+                     else:
+                         batch = prefetcher.next_batch()
++                if g22_warm_left > 0:
++                    g22_batch_cache[micro_step] = batch
+                 cpu_data_ms += (time.perf_counter() - t_d0) * 1000.0
+ 
+                 # Pre-aug resize already ran on `_copy_stream`; only resize on main stream as fallback (e.g. synthetic)
+@@ -11446,6 +11493,20 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
+                     else:
+                         cpu_bwd_ms += (time.perf_counter() - tb0) * 1000.0
+             assert loss_accum is not None
++            if g22_warm_left > 0:  # G22-B2: state-neutral warm-up pass -> restore and replay this step
++                g22_warm_buckets.append(
++                    int(getattr(ddp_hook_state, "buckets_accumulated", -1)) if ddp_hook_state is not None else -1
++                )
++                g22_warm_left -= 1
++                optimizer.zero_grad(set_to_none=True)
++                _g22_reset_hook_accumulators(zclip, ddp_hook_state)
++                g22_warm_snap.restore()
++                if g22_warm_left == 0:
++                    g22_warm_snap = None
++                    if ctx.is_main:
++                        print(f"[fork] G22-B2 DDP static_graph resume warm-up: hook buckets {g22_warm_buckets}", flush=True)
++                continue
++            g22_batch_cache.clear()
+ 
+             # Gen 9 A1 (`#808` §2): F1c post-Step-1 `.backward()` split-core pinning (`cpu0=main, cpu1=autograd, cpu2=prefetch`)
+             if (not f1c_pinned) and pinned_cpus:
