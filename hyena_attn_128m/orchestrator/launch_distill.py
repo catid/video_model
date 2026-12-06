@@ -6,6 +6,7 @@ import argparse
 import base64
 import concurrent.futures
 import json
+import os
 import shlex
 import subprocess
 import sys
@@ -51,12 +52,61 @@ def run_host_cmd(
     cmd: str,
     *,
     timeout: int = 30,
+    input_text: str | None = None,
 ) -> subprocess.CompletedProcess:
     """Execute a shell command locally or remotely via non-interactive SSH."""
     if is_local_host(host_name, host_cfg):
-        return subprocess.run(["bash", "-lc", cmd], capture_output=True, text=True, timeout=timeout)
+        return subprocess.run(
+            ["bash", "-lc", cmd],
+            input=input_text,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
     ssh_cmd = build_ssh_cmd(host_cfg["ssh_host"], cmd, timeout=min(timeout, 12))
-    return subprocess.run(ssh_cmd, capture_output=True, text=True, env=ssh_env(), timeout=timeout)
+    return subprocess.run(
+        ssh_cmd,
+        input=input_text,
+        capture_output=True,
+        text=True,
+        env=ssh_env(),
+        timeout=timeout,
+    )
+
+
+def _write_remote_file_atomic(
+    host_name: str,
+    host_cfg: dict[str, Any],
+    target_path: str,
+    content: str,
+    *,
+    mode: int = 0o700,
+    timeout: int = 15,
+) -> None:
+    """Atomically write ``content`` to ``target_path`` on local or remote host via stdin."""
+    if is_local_host(host_name, host_cfg):
+        dst = Path(target_path)
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        tmp = dst.parent / f".{dst.name}.tmp.{os.getpid()}"
+        tmp.write_text(content, encoding="utf-8")
+        os.chmod(tmp, mode)
+        os.replace(tmp, dst)
+        return
+    py_script = (
+        "import os, pathlib, sys; "
+        "p = pathlib.Path(sys.argv[1]); "
+        "p.parent.mkdir(parents=True, exist_ok=True); "
+        "t = p.parent / f'.{p.name}.tmp.{os.getpid()}'; "
+        "t.write_text(sys.stdin.read(), encoding='utf-8'); "
+        f"os.chmod(t, {int(mode)}); "
+        "os.replace(t, p)"
+    )
+    cmd = f"python3 -c {shlex.quote(py_script)} {shlex.quote(target_path)}"
+    res = run_host_cmd(host_name, host_cfg, cmd, timeout=timeout, input_text=content)
+    if res.returncode != 0:
+        raise SystemExit(
+            f"Failed to stage launch script {target_path!r} on {host_name!r}: {res.stderr.strip()}"
+        )
 
 
 def build_rsync_cmd(
@@ -841,7 +891,12 @@ def _execute_single_launch(
         no_resume=no_resume,
         final_full_eval=final_full_eval,
     )
-    tmux_cmd = f"tmux new-session -d -s {shlex.quote(session_name)} {shlex.quote('bash -lc ' + shlex.quote(inner_cmd))}"
+    launch_script_path = f"{run_dir}/launch_cmd.sh"
+    launch_script_body = "#!/usr/bin/env bash\n" + inner_cmd + "\n"
+    tmux_cmd = (
+        f"tmux new-session -d -s {shlex.quote(session_name)} "
+        f"{shlex.quote('bash -l ' + shlex.quote(launch_script_path))}"
+    )
 
     rsync_cmd = None
     if not is_local_host(host_name, host_cfg) and not no_sync:
@@ -866,8 +921,10 @@ def _execute_single_launch(
         "tmux_session": session_name,
         "run_dir": run_dir,
         "log_path": log_path,
+        "launch_script": launch_script_path,
         "rsync_command": " ".join(shlex.quote(x) for x in rsync_cmd) if rsync_cmd else None,
         "tmux_command": tmux_cmd,
+        "inner_command": inner_cmd,
         "env": env,
     }
     if dry_run:
@@ -907,6 +964,8 @@ def _execute_single_launch(
         res = subprocess.run(rsync_cmd, capture_output=True, text=True, env=ssh_env(), timeout=120)
         if res.returncode != 0:
             raise SystemExit(f"rsync failed on {host_name}: {res.stderr.strip()}")
+
+    _write_remote_file_atomic(host_name, host_cfg, launch_script_path, launch_script_body)
 
     res = run_host_cmd(host_name, host_cfg, tmux_cmd, timeout=30)
     if res.returncode != 0:

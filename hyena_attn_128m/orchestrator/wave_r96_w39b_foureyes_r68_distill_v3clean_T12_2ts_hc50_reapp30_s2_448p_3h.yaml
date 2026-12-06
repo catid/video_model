@@ -1,0 +1,137 @@
+# Round 96 — foureyes_4g 4G 3h 448x768 Exact Wave-39B Upgrade of 79.88% ALL-TIME SINGLE WR r81 (r68 + v3_clean + mose:3.0 + Online SAM-2.1 tstop=0.50 + T=12 + two_timescale + hc50 + reapp30 + vs35) (#2475)
+# Runs strictly in isolated /home/catid/distill_vos_env/wave39b_train_worktree/ (dual-signed-off #2439+#2440, 5/5 chain=82ca5841825962d6, --no-sync) — LIVE & wave37_worktree 100% untouched!
+# Natively co-basin & retention-policy soupable with ripper_4g r96_w39b and cashew_a r95_w39b (ALL r68_distill_12h + two_timescale(nk=2,g=4) + window_t=8)!
+
+waves:
+  round96_w39b_foureyes_r68_distill_v3clean_T12_2ts_hc50_reapp30_s2_448p_3h:
+    - run_id: r96_w39b_r68_s2_448p_3h_distill_v3clean_mose3_tstop50_T12_2ts_hc50_reapp30_vs35_s4201_4g
+      group: r96_w39b_foureyes_r68_distill_T12_4g
+      slot: foureyes_4g
+      arch: vid_vit5_s8_sprint_compic2_orthrope_128m
+      config: configs/vid_vit5_s8_sprint_compic2_128m.yaml
+      train_manifest: /home/catid/distill_vos_env/data/manifests/train_distill_v3_clean_clips.json
+      time_budget_sec: 10800
+      val_every_sec: 3600
+      seed: 4201
+      ema_mode: fast_multi_swa85
+      final_full_eval: true
+      overrides:
+        data:
+          dataset_weights: null
+          crop_h: 448
+          crop_w: 768
+          clip_len: 12
+          source_weights: mose:3.0
+          temporal_stride_mix: true
+          tiny_zoom_prob: 0.2
+          scale_jitter_prob: 0.25
+          prompt_part_drop_prob: 0.1
+          lookalike_paste_prob: 0.05
+          camera_affine_prob: 0.0
+          copy_paste_prob: 0.0
+          video_photo_aug_prob: 0.0
+          grayscale_prob: 0.0
+          temporal_color_drift_prob: 0.0
+          video_degrade_prob: 0.0
+          var_stride_prob: 0.35
+          prompt_mask_jitter_prob: 0.0
+          occluder_sweep_prob: 0.0
+          copy_paste_max_pastes: 1
+          copy_paste_peer_scale_prob: 0.0
+          adaptive_source_aug: false
+          temporal_boomerang_prob: 0.0
+          hard_competitor_prob: 0.50
+          reappearance_window_prob: 0.30
+          reapp_min_gap: 1
+          reapp_min_post: 3
+        model:
+          arch: vid_vit5_s8_sprint_compic2_128m
+          rope_orthogonal: true
+          drop_path_rate: 0.05
+          window_t: 8
+          train_fifo_size: 0
+          ref_hw: null
+          vis_pre_zero_bias: true
+          mem_retention_policy: two_timescale
+          mem_retention_num_key: 2
+          mem_retention_min_gap: 4
+        teacher:
+          enabled: true
+          model_id: facebook/sam2.1-hiera-large
+          teacher_hw:
+            - 448
+            - 768
+          features_only: true
+          compile_mode: default
+        consistency:
+          weight: 0.0
+        loss:
+          gt_weight: 1.5
+          feat_weight: 2.5
+          feat_schedule: cosine
+          feat_min_ratio: 0.2
+          logit_weight: 0.0
+          stage1_frac: 0.0
+          stage1_logit_weight: 0.0
+          affinity_weight: 0.25
+          empty_max_logit_weight: 0.4
+          iou_head_weight: 0.5
+          occ_head_weight: 0.25
+          distractor_margin_weight: 0.2
+          hard_frame_mine_alpha: 0.0
+          tversky_beta: 0.5
+          teacher_stop_frac: 0.5
+          teacher_decay_mode: step
+          empty_softcap_tau: 4.5
+          ohem_visible_only: true
+          dice_visible_only: true
+          ddp_sync_loss_denom: true
+          occ_head_focal_gamma_neg: 0.5
+          occ_iou_alpha: 0.5
+          vis_pre_occ_weight: 0.15
+        train:
+          seed: 4201
+          init_from: /home/catid/distill_vos_env/init_ckpts/r68_distill_12h_best.ckpt
+          init_strict: true
+          freeze_backbone_frac: 0.0
+          backbone_lr_scale: 0.5
+          save_fork_frac: 0.0
+          optimizer: muon
+          lr: 0.0001667
+          muon_lr: 0.0003
+          weight_decay: 0.01
+          muon_weight_decay: 0.01
+          muon_include_conv1x1: true
+          muon_precond: none
+          muon_nesterov_alpha: 1.0
+          muon_scale_mode: spectral
+          adamw_cautious: true
+          lr_schedule: wsd
+          wsd_decay_frac: 0.4
+          wsd_decay_type: cosine
+          min_lr_ratio: 0.01
+          batch_size: 2
+          grad_accum: 1
+          stage1_batch_size: 2
+          stage1_grad_accum: 1
+          tbptt_chunk_len: 0
+          channels_last: true
+          compile_mode: default
+          compile_scope: regional
+        ddp:
+          static_graph: false
+          use_no_sync: true
+        ema:
+          enabled: true
+          save_soup_candidates: true
+        eval:
+          hmm_bayes: false
+          tta_hflip: false
+          tta_scales: "1.0"
+          roi_zoom_v3: false
+          pad16: false
+          select_metric: mix
+          select_proxy_manifest: /home/catid/distill_vos_env/data/manifests/val_select_proxy.json
+          select_proxy_data_root: /home/catid/distill_vos_env/data
+          periodic_full_eval_every_sec: 0.0
+          cache_val_items: true

@@ -21,6 +21,7 @@ from orchestrator.env_distill import (
     resolve_slot,
 )
 from orchestrator.launch_distill import (
+    _execute_single_launch,
     build_distill_runner_command,
     build_parser,
     parse_dot_overrides,
@@ -295,5 +296,27 @@ def test_per_run_extra_env_override_and_home_guard() -> None:
             host_cfg=sw["host_cfg"],
             extra_env={"TMPDIR": "/tmp/nope"},
         )
+
+
+def test_tmux_command_uses_staged_launch_script_for_large_overrides() -> None:
+    cfg = load_distill_config(CLUSTER_DISTILL_YAML)
+    sr = resolve_slot(cfg, "ripper_4g")
+    big_weights = {f"dataset_{i:02d}": round(0.05 + 0.01 * i, 3) for i in range(60)}
+    plan = _execute_single_launch(
+        cfg,
+        run_id="r96_large_overlay_regression",
+        slot_info=sr,
+        master_port=sr["master_port"],
+        time_budget_sec=10800,
+        config_overrides={"data": {"source_weights": big_weights}},
+        dry_run=True,
+        no_sync=True,
+    )
+    assert plan["launch_script"].endswith("/r96_large_overlay_regression/launch_cmd.sh")
+    assert len(plan["tmux_command"]) < 512
+    assert "launch_cmd.sh" in plan["tmux_command"]
+    assert len(plan["inner_command"]) > 4000
+    assert "effective_config.yaml" in plan["inner_command"]
+
 
 
