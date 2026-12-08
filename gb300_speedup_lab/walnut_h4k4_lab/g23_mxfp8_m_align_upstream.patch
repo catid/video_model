@@ -1,0 +1,69 @@
+diff --git a/b300_400m_scratch/src/second_opt/vos/synthetic_t16.py b/b300_400m_scratch/src/second_opt/vos/synthetic_t16.py
+index 1af1b6c..033e569 100644
+--- a/b300_400m_scratch/src/second_opt/vos/synthetic_t16.py
++++ b/b300_400m_scratch/src/second_opt/vos/synthetic_t16.py
+@@ -2210,19 +2210,38 @@ def validate_mxfp8_t16_geometry(
+     patch_size: int = 16,
+     n_prefix: int = 8,
+     fp8_enabled: bool = True,
++    strict_m_align: bool = False,
+ ) -> dict[str, int]:
+-    """Assert Blackwell MXFP8 32-row alignment (`M % 32 == 0`) for Stage-4 `T > 8` (`#668` / `#676`)."""
++    """Report the Blackwell MXFP8 / NVFP4 token-row geometry for Stage-4 `T > 8` (`#668` / `#676`, G23-A).
++
++    Every MXFP8 / NVFP4 GEMM path zero-pads the token rows in-kernel (`R_pad = pad32(M)` MXFP8 linear / QKV / FA3D
++    quantizers, `pad64(M)` NVFP4 MLP column quantization, `cdiv(R_pad, 128)` tcgen05 scale tiles) and the padded zero
++    rows contribute exactly 0.0 to `y[:M]`, `dx[:M]` and `dw` (a block's E8M0 scale is `RCEIL(amax / 448)`; zeros never
++    change `amax`), so `M % 32 != 0` (e.g. `1024^2 T=16 mbs=2`: `M = 131,088`) no longer forces Pure-BF16 linears.
++    `strict_m_align=True` restores the legacy hard guard."""
+     mbs = int(micro_batch_size)
+     sz = int(img_size)
++    if mbs < 1 or int(t_len) < 1 or sz % int(patch_size) != 0:
++        raise ValueError(f"Invalid T=16 geometry: mbs={mbs} img_size={sz} t_len={t_len} patch_size={patch_size}")
+     hp = sz // int(patch_size)
+     l_tok = int(t_len) * (hp * hp) + int(n_prefix)
+     m_tot = mbs * l_tok
+-    if fp8_enabled and (m_tot % 32) != 0:
++    m_pad32 = (m_tot + 31) // 32 * 32
++    if fp8_enabled and strict_m_align and (m_tot % 32) != 0:
+         raise ValueError(
+             f"MXFP8 alignment violation at {sz}^2 T={t_len} mbs={mbs} n_prefix={n_prefix}: "
+             f"M={m_tot} (M % 32 == {m_tot % 32} != 0). Use micro_batch_size=4 (or a multiple of 4)!"
+         )
+-    return {"mbs": mbs, "img_size": sz, "t_len": int(t_len), "L_tokens": l_tok, "M_total": m_tot}
++    return {
++        "mbs": mbs,
++        "img_size": sz,
++        "t_len": int(t_len),
++        "L_tokens": l_tok,
++        "M_total": m_tot,
++        "M_pad32": m_pad32,
++        "pad_rows_32": m_pad32 - m_tot,
++        "padded_m_path": int(bool(fp8_enabled) and m_pad32 != m_tot),
++    }
+ 
+ 
+ class SyntheticT16BatchAdapter:
+diff --git a/b300_400m_scratch/tests/test_vos_data_and_metrics.py b/b300_400m_scratch/tests/test_vos_data_and_metrics.py
+index 37caa1e..0f53572 100644
+--- a/b300_400m_scratch/tests/test_vos_data_and_metrics.py
++++ b/b300_400m_scratch/tests/test_vos_data_and_metrics.py
+@@ -2410,11 +2410,15 @@ def test_gen7_synthetic_t16_rules_triton_parity_and_hybrid_adapter(tmp_path: Pat
+         + capped.p_clean_long
+     ) == pytest.approx(1.0, abs=1e-6)
+ 
+-    # 2. MXFP8 32-row alignment validator for Stage-4 T=16
++    # 2. MXFP8 token-row geometry for Stage-4 T=16 (G23-A: in-kernel zero-row padding, no hard M % 32 guard)
++    pad_geom = validate_mxfp8_t16_geometry(micro_batch_size=2, img_size=512, t_len=16, fp8_enabled=True)
++    assert pad_geom["M_total"] % 32 == 16 and pad_geom["pad_rows_32"] == 16 and pad_geom["padded_m_path"] == 1
++    g1024 = validate_mxfp8_t16_geometry(micro_batch_size=2, img_size=1024, t_len=16, fp8_enabled=True)
++    assert g1024["M_total"] == 131088 and g1024["M_pad32"] == 131104
+     with pytest.raises(ValueError, match="MXFP8 alignment violation"):
+-        validate_mxfp8_t16_geometry(micro_batch_size=2, img_size=512, t_len=16, fp8_enabled=True)
++        validate_mxfp8_t16_geometry(micro_batch_size=2, img_size=512, t_len=16, fp8_enabled=True, strict_m_align=True)
+     ok_geom = validate_mxfp8_t16_geometry(micro_batch_size=4, img_size=512, t_len=16, fp8_enabled=True)
+-    assert ok_geom["M_total"] % 32 == 0 and ok_geom["L_tokens"] == 16 * 1024 + 8
++    assert ok_geom["M_total"] % 32 == 0 and ok_geom["L_tokens"] == 16 * 1024 + 8 and ok_geom["padded_m_path"] == 0
+ 
+     # 3. Synthesize T=16 on CPU & CUDA (Triton vs PyTorch ref parity, bit-exact t=0, binary targets, 1->0->1 gaps)
+     def _make_t8_batch(dev: torch.device, seed: int = 12) -> VOSBatch:
