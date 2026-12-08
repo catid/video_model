@@ -1,6 +1,6 @@
 # Fixed-Budget ~128M HyenaND + Full Attention VOS Distillation Report
 
-_Generated: 2026-12-08 03:39 UTC_
+_Generated: 2026-12-08 04:12 UTC_
 
 > [!WARNING]
 > **DATA-LEAK WARNING (2026-11-30, FINAL COMPLETE AUDIT — `reports/LEAKAGE_AUDIT_REPORT.md`): R<=21 `MOSE-dev` (`111/150` tainted) and `YTVOS-19-dev` (`37/200` same-video) are affected by train/val footage overlap.**
@@ -92,7 +92,7 @@ _Teacher Ceilings (`facebook/sam2.1-hiera-large`, `1024×1024`): DAVIS-17 **91.0
 
 | Run ID | Arch | Slot | Pure / Total Time | Steps | Best DAVIS-17 J&F (EMA) | % Teacher | 5-ds Mean | Final DAVIS / MOSE / YTVOS / AL-v1 / AL-v2 | Flicker | VRAM | Status |
 |---|---|---|---:|---:|---|---:|---:|---|---:|---:|---|
-| `r102_w42b_r68_s2_448p_3h_distill_v3clean_mose3_tstop50_T8_hc0_vpmg_s4201_4g` | `vid_vit5_s8_sprint_compic2_orthrope_128m` | `foureyes_4g` | 165.8m / 183.5m | 10100 | **82.39%** `power_s03` | 90.5% | — | — | 0.0446 | 51.7G | running |
+| `r102_w42b_r68_s2_448p_3h_distill_v3clean_mose3_tstop50_T8_hc0_vpmg_s4201_4g` | `vid_vit5_s8_sprint_compic2_orthrope_128m` | `foureyes_4g` | 180.0m / 197.8m | 11016 | **83.04%** `power_s015` | 91.2% | **79.73%** | 83.04% / 69.58% / 84.18% / 82.67% / 79.19% | 0.0453 | 51.7G | done |
 
 ### Group `r102_w42b_work_r68_v8mega_T8_hc0_l2sp005_vpmg_ws2g` — Hardware Tier `ws_2g`
 
@@ -100,23 +100,29 @@ _Teacher Ceilings (`facebook/sam2.1-hiera-large`, `1024×1024`): DAVIS-17 **91.0
 |---|---|---|---:|---:|---|---:|---:|---|---:|---:|---|
 | `r102_w42b_r68_s2_448p_3h_puregt_v8mega_clean_T8_hc0_l2sp005_vpmg_al35_s999_2g` | `vid_vit5_s8_sprint_compic2_orthrope_128m` | `work_a` | 180.0m / 202.6m | 7205 | **83.15%** `raw` | 91.3% | **79.32%** | 82.33% / 68.42% / 84.19% / 82.73% / 78.95% | 0.0444 | 50.0G | done |
 
+### Group `r103_w42_acorn_r90_zt_T12_2ts_reapp0_server2g` — Hardware Tier `server_2g`
+
+| Run ID | Arch | Slot | Pure / Total Time | Steps | Best DAVIS-17 J&F (EMA) | % Teacher | 5-ds Mean | Final DAVIS / MOSE / YTVOS / AL-v1 / AL-v2 | Flicker | VRAM | Status |
+|---|---|---|---:|---:|---|---:|---:|---|---:|---:|---|
+| `r103_w42_r90_s2_448p_3h_zt_v4mega_v2_emw015_vp005_T12_2ts_vs35_reapp0_hc0_s777_server2g` | `vid_vit5_s8_sprint_compic2_orthrope_128m` | `acorn_a` | 20.5m / 29.0m | 475 | — | — | — | — | — | 71.6G | running |
+
 ### Group `r103_w42_ripper_r68_4p5h_distill_v9mega_T12_2ts_4g` — Hardware Tier `maxq_4g`
 
 | Run ID | Arch | Slot | Pure / Total Time | Steps | Best DAVIS-17 J&F (EMA) | % Teacher | 5-ds Mean | Final DAVIS / MOSE / YTVOS / AL-v1 / AL-v2 | Flicker | VRAM | Status |
 |---|---|---|---:|---:|---|---:|---:|---|---:|---:|---|
-| `r103_w42_r68_s2_448p_4p5h_distill_v9mega_clean_mose45_tstop50_T12_2ts_vs35_reapp0_hc0_al35_s1337_4g` | `vid_vit5_s8_sprint_compic2_orthrope_128m` | `ripper_4g` | 33.3m / 41.3m | 1275 | — | — | — | — | — | 75.7G | running |
+| `r103_w42_r68_s2_448p_4p5h_distill_v9mega_clean_mose45_tstop50_T12_2ts_vs35_reapp0_hc0_al35_s1337_4g` | `vid_vit5_s8_sprint_compic2_orthrope_128m` | `ripper_4g` | 60.8m / 74.3m | 2325 | **82.15%** `power_s03` | 90.2% | — | — | 0.0429 | 75.7G | running |
 
 ### Group `r103_w42_work_r68_v9mega_mose45_l2sp005_ws2g` — Hardware Tier `ws_2g`
 
 | Run ID | Arch | Slot | Pure / Total Time | Steps | Best DAVIS-17 J&F (EMA) | % Teacher | 5-ds Mean | Final DAVIS / MOSE / YTVOS / AL-v1 / AL-v2 | Flicker | VRAM | Status |
 |---|---|---|---:|---:|---|---:|---:|---|---:|---:|---|
-| `r103_w42_r68_s2_448p_3h_puregt_v9mega_clean_mose45_T8_hc0_l2sp005_al35_s999_2g` | `vid_vit5_s8_sprint_compic2_orthrope_128m` | `work_a` | 46.9m / 53.6m | 1925 | — | — | — | — | — | 49.6G | running |
+| `r103_w42_r68_s2_448p_3h_puregt_v9mega_clean_mose45_T8_hc0_l2sp005_al35_s999_2g` | `vid_vit5_s8_sprint_compic2_orthrope_128m` | `work_a` | 71.3m / 86.2m | 2925 | **82.54%** `power_s03` | 90.6% | — | — | 0.0437 | 49.6G | running |
 
 ### Group `r103_w42b_cashew_r68_v4mega_T12_2ts_tsb0_server2g` — Hardware Tier `server_2g`
 
 | Run ID | Arch | Slot | Pure / Total Time | Steps | Best DAVIS-17 J&F (EMA) | % Teacher | 5-ds Mean | Final DAVIS / MOSE / YTVOS / AL-v1 / AL-v2 | Flicker | VRAM | Status |
 |---|---|---|---:|---:|---|---:|---:|---|---:|---:|---|
-| `r103_w42b_r68_s2_448p_3h_puregt_v4mega_v2_T12_2ts_vs35_reapp0_hc0_tsb0_s777_server2g` | `vid_vit5_s8_sprint_compic2_orthrope_128m` | `cashew_a` | 11.3m / 19.8m | 250 | — | — | — | — | — | 74.5G | running |
+| `r103_w42b_r68_s2_448p_3h_puregt_v4mega_v2_T12_2ts_vs35_reapp0_hc0_tsb0_s777_server2g` | `vid_vit5_s8_sprint_compic2_orthrope_128m` | `cashew_a` | 44.2m / 52.9m | 1000 | — | — | — | — | — | 74.7G | running |
 
 ### Group `r10_champ_maxq4g` — Hardware Tier `maxq_4g`
 
@@ -1898,9 +1904,11 @@ _Teacher Ceilings (`facebook/sam2.1-hiera-large`, `1024×1024`): DAVIS-17 **91.0
 | `r101_w41b_r90_s2_448p_3h_zt_v4mega_v2_emw015_vp005_T8_hc0_l2sp005_s1337_server2g` | `power_s015`: 80.99%, `power_s02`: 80.92%, `power_s03`: 80.87%, `raw`: 81.01%, `swa_85`: 80.91%, `swa_90`: 80.99% |
 | `r101_w41b_r90_s2_448p_3h_zt_v8mega_clean_mose45_lr15e5_wsd65_emw030_vp010_l2sp005_T8_hc0_s4201_4g` | `power_s015`: 80.22%, `power_s02`: 80.22%, `power_s03`: 80.21%, `raw`: 80.22%, `swa_85`: 80.18%, `swa_90`: 80.21% |
 | `r102_w42_r68_s2_448p_3h_puregt_v4mega_v2_T12_2ts_vs35_reapp0_hc0_l2sp005_s777_server2g` | `power_s015`: 82.15%, `power_s02`: 82.19%, `power_s03`: 82.24%, `raw`: 82.26%, `swa_85`: 82.29%, `swa_90`: 82.13% |
-| `r102_w42b_r68_s2_448p_3h_distill_v3clean_mose3_tstop50_T8_hc0_vpmg_s4201_4g` | `power_s015`: 82.24%, `power_s02`: 82.28%, `power_s03`: 82.30%, `raw`: 81.45%, `swa_85`: 81.42%, `swa_90`: 81.42% |
+| `r102_w42b_r68_s2_448p_3h_distill_v3clean_mose3_tstop50_T8_hc0_vpmg_s4201_4g` | `power_s015`: 83.04%, `power_s02`: 83.04%, `power_s03`: 83.01%, `raw`: 83.01%, `swa_85`: 82.60%, `swa_90`: 82.56% |
 | `r102_w42b_r68_s2_448p_3h_puregt_v8mega_clean_T8_hc0_l2sp005_vpmg_al35_s999_2g` | `power_s015`: 82.33%, `power_s02`: 82.29%, `power_s03`: 82.30%, `raw`: 82.29%, `swa_85`: 82.26%, `swa_90`: 82.32% |
 | `r102_w42b_r90_s2_448p_3h_zt_v4mega_v2_emw015_vp005_T8_hc0_vpmg_s1337_server2g` | `power_s015`: 81.38%, `power_s02`: 81.34%, `power_s03`: 81.37%, `raw`: 81.27%, `swa_85`: 81.43%, `swa_90`: 81.26% |
+| `r103_w42_r68_s2_448p_3h_puregt_v9mega_clean_mose45_T8_hc0_l2sp005_al35_s999_2g` | `power_s015`: 81.96%, `power_s02`: 81.97%, `power_s03`: 82.54%, `raw`: 82.52%, `swa_85`: 82.48%, `swa_90`: 82.48% |
+| `r103_w42_r68_s2_448p_4p5h_distill_v9mega_clean_mose45_tstop50_T12_2ts_vs35_reapp0_hc0_al35_s1337_4g` | `power_s015`: 82.12%, `power_s02`: 82.14%, `power_s03`: 82.15%, `raw`: 81.21%, `swa_85`: 81.21%, `swa_90`: 81.21% |
 | `r10_champ_hhha_4g` | `power_s015`: 61.71%, `power_s02`: 61.59%, `power_s03`: 61.52%, `raw`: 61.37%, `swa_85`: 60.59%, `swa_90`: 61.17% |
 | `r10_champ_vit5_hhha_4g` | `power_s015`: 58.10%, `power_s02`: 58.18%, `power_s03`: 57.87%, `raw`: 57.63%, `swa_85`: 57.49%, `swa_90`: 57.24% |
 | `r10_hhha_hyper_srv` | `power_s015`: 60.23%, `power_s02`: 60.27%, `power_s03`: 60.23%, `raw`: 60.20%, `swa_85`: 60.27%, `swa_90`: 60.23% |
@@ -2341,6 +2349,8 @@ _Teacher Ceilings (`facebook/sam2.1-hiera-large`, `1024×1024`): DAVIS-17 **91.0
 - **`r102_w42b_r68_s2_448p_3h_distill_v3clean_mose3_tstop50_T8_hc0_vpmg_s4201_4g`** (`vid_vit5_s8_sprint_compic2_orthrope_128m`, `foureyes_4g`): `60.0m/s3479`: 82.39%, `120.0m/s7158`: 82.30%
 - **`r102_w42b_r68_s2_448p_3h_puregt_v8mega_clean_T8_hc0_l2sp005_vpmg_al35_s999_2g`** (`vid_vit5_s8_sprint_compic2_orthrope_128m`, `work_a`): `60.0m/s2309`: 83.15%, `120.0m/s4759`: 83.08%
 - **`r102_w42b_r90_s2_448p_3h_zt_v4mega_v2_emw015_vp005_T8_hc0_vpmg_s1337_server2g`** (`vid_vit5_s8_sprint_compic2_orthrope_128m`, `cashew_a`): `60.0m/s2041`: 81.34%, `120.0m/s4127`: 80.23%
+- **`r103_w42_r68_s2_448p_3h_puregt_v9mega_clean_mose45_T8_hc0_l2sp005_al35_s999_2g`** (`vid_vit5_s8_sprint_compic2_orthrope_128m`, `work_a`): `60.0m/s2463`: 82.52%
+- **`r103_w42_r68_s2_448p_4p5h_distill_v9mega_clean_mose45_tstop50_T12_2ts_vs35_reapp0_hc0_al35_s1337_4g`** (`vid_vit5_s8_sprint_compic2_orthrope_128m`, `ripper_4g`): `60.0m/s2295`: 82.14%
 - **`r10_champ_hhha_4g`** (`vid_hhha_st_heavy_128m`, `foureyes_4g`): `25.0m/s1086`: 60.13%, `50.0m/s2166`: 58.36%
 - **`r10_champ_vit5_hhha_4g`** (`vid_vit5_hhha_3d_iso_128m`, `ripper_4g`): `25.0m/s1283`: 49.77%, `50.0m/s2557`: 52.49%
 - **`r10_hhha_hyper_srv`** (`vid_hhha_st_heavy_128m`, `acorn_a`): `15.0m/s842`: 42.06%, `30.0m/s1687`: 56.65%
