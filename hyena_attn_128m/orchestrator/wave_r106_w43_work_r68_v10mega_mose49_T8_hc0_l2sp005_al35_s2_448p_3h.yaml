@@ -1,0 +1,142 @@
+# Round 106 — work_a 2G 3h 448x768 FIRST-EVER 89-Dataset train_v10_mega_clean.json (0bb890c3..., 39,248 clips incl. +1,766 exact 3D-GT Kubric W1/W2 + GSO+HDRI Long, MEVA W2..4, DTTD, HouseCat6D, Aerial T11..15, #2814-scrubbed!) LITERAL 1-MANIFEST UPGRADE Over #1 All-Time 2G WR #421 work_a r103_w42 (79.4321%, D17 82.98%) (#2925)
+# Runs strictly in isolated work:/home/catid/distill_vos_env/wave43_worktree/ (5/5 synced bit-exact, py_count=97, py_chain=8d6fca63a90102f0, --no-sync, cluster_distill_wave43.yaml)!
+# Exact programmatic diff vs #421 (rc_work_421.json):
+#   - data.train_manifest: train_v9_mega_clean.json -> /home/catid/distill_vos_env/manifests/train_v10_mega_clean.json (sha256: 0bb890c37855d32967936a1e01e5e66e06d6c9f3771129234ae0216635e751a5)
+#   - data.source_weights: exact #2919 calibrated v10 recommended_source_weights_cli (al_v2:0.35 + mose:4.9 -> CORE 70.84%, MOSE 36.83%, AL-v2 14.76%, PA 15.19%, PB 7.21%, PC-3D 6.76%)
+#   - explicit Wave-42/43 OFF defaults (use_asym_v_rmsnorm=false, use_vis_pre_mem_gate=false, train_split_bank_occ_slot=-1, use_dual_ring_corr_s8=false, use_compic2_msctx=false, use_occ_gated_sensory=false)
+#   - EVERYTHING ELSE BIT-EXACT TO #421: init_from=r68_distill_12h_best.ckpt, init_strict=true (129,018,866 LIVE-W29), 448x768, bs=2, ga=2, T=8, fifo, var_stride_prob=0.0, hc=0.0, reapp=0.0, l2sp_weight=0.05, vis_pre_occ_weight=0.15, empty_max_logit_weight=0.40, vis_pre_zero_bias=true (W36-P2 reset +1.8514->0.0), teacher=none, seed=999, 3h!
+
+waves:
+  round106_w43_work_r68_v10mega_mose49_T8_hc0_l2sp005_al35_s2_448p_3h:
+    - run_id: r106_w43_r68_s2_448p_3h_puregt_v10mega_clean_mose49_T8_hc0_l2sp005_al35_s999_2g
+      group: r106_w43_work_r68_v10mega_mose49_l2sp005_ws2g
+      slot: work_a
+      arch: vid_vit5_s8_sprint_compic2_orthrope_128m
+      config: configs/vid_vit5_s8_sprint_compic2_128m.yaml
+      teacher: none
+      train_manifest: /home/catid/distill_vos_env/manifests/train_v10_mega_clean.json
+      time_budget_sec: 10800
+      val_every_sec: 3600
+      seed: 999
+      ema_mode: fast_multi_swa85
+      final_full_eval: true
+      overrides:
+        data:
+          dataset_weights: null
+          crop_h: 448
+          crop_w: 768
+          clip_len: 8
+          source_weights: "autolabel_v2:0.35,mose:4.9,ytvos:1.12,davis:1.15,pillar_c_synth:3.5,pillar_c_kubric_movi_f:1.5,pillar_c_gso_hdri_long:4.5,pillar_b_pilot50_v2:0.65,pillar_b_wave1_v2:0.65,pillar_b_wave2_v2:0.65,pillar_b_wave3a_v2:0.95,pillar_b_wave3bc_v2:0.95,pillar_b_wave4:1.42,pillar_b_aerial_small:2.3,pillar_a_aot:1.04,pillar_a_pandaset:0.25,pillar_a_bdd100k_mot:0.28,pillar_a_lvos:0.82,pillar_a_bop_real:1.45,pillar_a_bop_tless:1.45,pillar_a_mvtd:1.05,pillar_a_wetlandbirds:1.55,pillar_a_pigtrack:2.8,pillar_a_gorilla_spac:3.0,pillar_a_xsvid_v2:1.25,pillar_a_dancetrack:5.0,pillar_a_gimbaled_uav:3.55,pillar_a_animaltrack:6.0,pillar_a_kabr:2.25,pillar_a_mobdrone:2.9,pillar_a_mmla_wilds:4.5,pillar_a_baboonland:4.45,pillar_a_imuppet:5.0,pillar_a_auth_sheep:6.5,pillar_a_fishtrack23:2.25,pillar_a_bambi:2.25,pillar_a_m3ot_rgb:5.0,pillar_a_dut_anti_uav:3.55,pillar_a_3dzef:5.0,pillar_a_digi4eco:6.5,pillar_a_crowdtrack:4.5,pillar_a_mmla_mpala:3.0,pillar_a_umd_maritime:2.8,pillar_a_dpjait:4.2,pillar_a_mc_marmo:1.45,pillar_a_3dpop:2.2,pillar_a_mivot:5.0,pillar_a_evhw:1.2,pillar_a_aghri:2.8,pillar_a_icaerus_sheep:7.0,pillar_a_subpipe:8.0,pillar_a_melipona:7.0,pillar_a_spreader:4.5,pillar_a_boreas:4.2,pillar_a_meva:0.9,pillar_a_dttd:1.4,pillar_a_housecat6d:2.2"
+          temporal_stride_mix: true
+          tiny_zoom_prob: 0.20
+          scale_jitter_prob: 0.25
+          prompt_part_drop_prob: 0.10
+          lookalike_paste_prob: 0.05
+          camera_affine_prob: 0.0
+          copy_paste_prob: 0.0
+          video_photo_aug_prob: 0.0
+          grayscale_prob: 0.0
+          temporal_color_drift_prob: 0.0
+          video_degrade_prob: 0.0
+          var_stride_prob: 0.0
+          prompt_mask_jitter_prob: 0.0
+          occluder_sweep_prob: 0.0
+          copy_paste_max_pastes: 1
+          copy_paste_peer_scale_prob: 0.0
+          adaptive_source_aug: false
+          temporal_boomerang_prob: 0.0
+          hard_competitor_prob: 0.0
+          reappearance_window_prob: 0.0
+        model:
+          arch: vid_vit5_s8_sprint_compic2_128m
+          rope_orthogonal: true
+          drop_path_rate: 0.05
+          window_t: 8
+          train_fifo_size: 0
+          ref_hw: null
+          vis_pre_zero_bias: true
+          mem_retention_policy: fifo
+          use_asym_v_rmsnorm: false
+          use_vis_pre_mem_gate: false
+          train_split_bank_occ_slot: -1
+          use_dual_ring_corr_s8: false
+          use_compic2_msctx: false
+          use_occ_gated_sensory: false
+        teacher:
+          enabled: false
+          model_id: none
+        consistency:
+          weight: 0.0
+        loss:
+          gt_weight: 1.5
+          feat_weight: 0.0
+          feat_schedule: cosine
+          feat_min_ratio: 0.20
+          logit_weight: 0.0
+          stage1_frac: 0.0
+          stage1_feat_weight: 0.0
+          stage1_logit_weight: 0.0
+          stage1_affinity_weight: 0.0
+          affinity_weight: 0.0
+          empty_max_logit_weight: 0.40
+          empty_softcap_tau: 4.5
+          ohem_visible_only: true
+          dice_visible_only: true
+          ddp_sync_loss_denom: true
+          iou_head_weight: 0.50
+          occ_head_weight: 0.25
+          occ_head_focal_gamma_neg: 0.5
+          occ_iou_alpha: 0.5
+          vis_pre_occ_weight: 0.15
+          distractor_margin_weight: 0.20
+          hard_frame_mine_alpha: 0.0
+          tversky_beta: 0.50
+          teacher_stop_frac: 0.0
+          teacher_decay_mode: step
+        train:
+          seed: 999
+          init_from: /home/catid/distill_vos_env/init_ckpts/r68_distill_12h_best.ckpt
+          init_strict: true
+          l2sp_weight: 0.05
+          freeze_backbone_frac: 0.0
+          backbone_lr_scale: 0.5
+          save_fork_frac: 0.0
+          optimizer: muon
+          lr: 1.667e-4
+          muon_lr: 3.0e-4
+          weight_decay: 0.01
+          muon_weight_decay: 0.01
+          muon_include_conv1x1: true
+          muon_precond: none
+          muon_nesterov_alpha: 1.0
+          muon_scale_mode: spectral
+          adamw_cautious: true
+          lr_schedule: wsd
+          wsd_decay_frac: 0.40
+          wsd_decay_type: cosine
+          min_lr_ratio: 0.01
+          batch_size: 2
+          grad_accum: 2
+          stage1_batch_size: 2
+          stage1_grad_accum: 2
+          tbptt_chunk_len: 0
+          channels_last: true
+          compile_mode: default
+          compile_scope: regional
+        ddp:
+          static_graph: false
+          use_no_sync: true
+        ema:
+          enabled: true
+          save_soup_candidates: true
+        eval:
+          hmm_bayes: false
+          tta_hflip: false
+          tta_scales: "1.0"
+          roi_zoom_v3: false
+          pad16: false
+          select_metric: mix
+          select_proxy_manifest: /home/catid/distill_vos_env/data/manifests/val_select_proxy.json
+          select_proxy_data_root: /home/catid/distill_vos_env/data
+          periodic_full_eval_every_sec: 0.0
+          cache_val_items: true
