@@ -2902,6 +2902,19 @@ def patch_hybrid_overlap_wave6(optimizer: Any) -> bool:
                         tracked_lists.append(lst)
                 if tracked_lists:
                     can_overlap_ema = all_params_local_in_sharding(sh, tracked_lists)
+                    # Round-3 Fix L1 (#2865/#2866/#2867): On plain `ShardingPlan` (or partial wrappers),
+                    # `aux_conv_sharding` / `gmoe_expert_sharding` may live only on `self_h.aux_opt`, leaving
+                    # remote conv/expert shadows replicated in EMA (`common.py:3507`). Verify every active
+                    # child sharding plan owns all EMA-tracked params before overlapping EMA ahead of `.wait()`.
+                    if can_overlap_ema and self_h.aux_opt is not None:
+                        for sub_attr in ("aux_conv_sharding", "gmoe_expert_sharding"):
+                            sub_sh = getattr(self_h.aux_opt, sub_attr, None)
+                            if sub_sh is not None and int(getattr(sub_sh, "world_size", 1)) > 1:
+                                if int(getattr(sub_sh, "rank", sh.rank)) != int(
+                                    sh.rank
+                                ) or not all_params_local_in_sharding(sub_sh, tracked_lists):
+                                    can_overlap_ema = False
+                                    break
 
         def _ema_progress_spec(ema_obj: Any) -> tuple[str, tuple[Any, ...]]:
             """Resolve exact `ema.update` signature, filling intervening defaults for positional-only `progress` (#1117 [P2] #3)."""
@@ -3133,6 +3146,7 @@ def patch_hybrid_overlap_wave6(optimizer: Any) -> bool:
         want_ev = bool(self_h.profile_timings)
         mat_evs: tuple[torch.cuda.Event, torch.cuda.Event] | None = None
         pack_evs: tuple[torch.cuda.Event, torch.cuda.Event] | None = None
+        gmoe_pack_evs: tuple[torch.cuda.Event, torch.cuda.Event] | None = None
         aux_evs: tuple[torch.cuda.Event, torch.cuda.Event] | None = None
         ema_evs: tuple[torch.cuda.Event, torch.cuda.Event] | None = None
         early_wait_evs: tuple[torch.cuda.Event, torch.cuda.Event] | None = None
@@ -3167,23 +3181,52 @@ def patch_hybrid_overlap_wave6(optimizer: Any) -> bool:
                 standalone_split_opt = self_h.matrix_opt
 
         has_composite = (mlp_opt is not None) and (attn_opt is not None)
-        use_dual = bool(self_h._dual_stream_enabled and has_composite)
+        # Round-3 Fix L1 (#2865/#2866/#2867): Gate `use_dual` on `(is_split or not do_sync)` so unsplit
+        # DDP (`is_split=False, do_sync=True`) uses rank-uniform `#1 full -> #2 aux_conv -> #3 gmoe_experts`
+        # even if `has_composite` varies across ranks, while keeping full dual-stream overlap on `world=1`
+        # / `no_sync` and split-phase DDP (`#1 mlp -> #2 attn -> #3 aux_conv -> #4 gmoe_experts`).
+        use_dual = bool(self_h._dual_stream_enabled and has_composite and (is_split or not do_sync))
+
+        post_conv_opt = getattr(self_h.aux_opt, "post_aux_conv_opt", None) if has_post_aux else None
+        launch_aux_conv_sync = (
+            getattr(self_h.aux_opt, "_launch_aux_conv_sync_async", None) if has_post_aux else None
+        )
+        launch_gmoe_exp_sync = (
+            getattr(self_h.aux_opt, "_launch_gmoe_expert_sync_async", None) if has_post_aux else None
+        )
+        can_split_post_gmoe = bool(
+            has_post_aux and callable(launch_aux_conv_sync) and callable(launch_gmoe_exp_sync)
+        )
+        aux_gmoe_sh = getattr(self_h.aux_opt, "gmoe_expert_sharding", None) if has_post_aux else None
+        sh_gmoe_sh = getattr(self_h.sharding, "gmoe_expert_sharding", None)
+        has_gmoe_exp_sync = bool(
+            do_sync
+            and (
+                (aux_gmoe_sh is not None and int(getattr(aux_gmoe_sh, "world_size", 1)) > 1)
+                or (sh_gmoe_sh is not None and int(getattr(sh_gmoe_sh, "world_size", 1)) > 1)
+                or bool(getattr(self_h.sharding, "has_gmoe_experts", False))
+            )
+        )
+        defer_mock_post_to_step3 = bool(
+            has_post_aux and not can_split_post_gmoe and has_gmoe_exp_sync
+        )
 
         post_aux_handle = None
+        gmoe_exp_handle = None
         mlp_handle = None
         attn_handle = None
         full_handle = None
         mlp_waited = False
         attn_waited = False
         post_aux_waited = False
+        gmoe_exp_waited = False
         full_waited = False
         side_launched = False
         mlp_ag_recorded = False
 
         # Step 1: Launch matrix_opt (+ post_aux_conv_opt & NCCL collectives in exact W3-4c order:
-        #   Split:   #1 "mlp" -> #2 "attn" -> #3 "aux_conv"
-        #   Unsplit: single-stream #1 "full" -> #2 "aux_conv" (matching `train.py:841`);
-        #            dual-stream   #1 "aux_conv" -> #2 "full" (matching `train.py:680,715`))
+        #   Split:   #1 "mlp" -> #2 "attn" -> #3 "aux_conv" (-> Step-3 #4 "gmoe_experts")
+        #   Unsplit: #1 "full" -> #2 "aux_conv" (-> Step-3 #3 "gmoe_experts", matching `train.py:841`))
         # FIRST so GPU SMs saturate immediately while Python runs disjoint Phase-1 aux_opt!
         # #1257 [P1] #6: Wrap launch & join in try/except so any mid-step exception ALWAYS awaits
         # already-issued handles and joins launched streams back onto `main_stream` before re-raising!
@@ -3253,8 +3296,20 @@ def patch_hybrid_overlap_wave6(optimizer: Any) -> bool:
                             pack_evs = (p0, p1)
 
                 # 3. Side stream (second half, overlapped with AG #1+#2 & aux_opt): post_aux_conv_opt + Collective #3 ("aux_conv"!)
+                # Round-3 Fix L1 (#2865/#2866/#2867): Run ONLY `post_aux_conv_opt` + `"aux_conv"` AG in Step 1;
+                # defer `_launch_gmoe_expert_sync_async` to Step 3 AFTER Step-2 `step_pre_trunk` updates owned experts!
                 with torch.cuda.stream(side_stream):
-                    if has_post_aux:
+                    if can_split_post_gmoe:
+                        assert launch_aux_conv_sync is not None
+                        if post_conv_opt is not None:
+                            with torch.no_grad():
+                                post_conv_opt.step()
+                                post_aux_handle = launch_aux_conv_sync(
+                                    conv_opt=post_conv_opt,
+                                    sharding=self_h.sharding if do_sync else None,
+                                    do_sync=do_sync,
+                                )
+                    elif has_post_aux and not defer_mock_post_to_step3:
                         post_aux_handle = self_h.aux_opt.step_post_trunk_async(  # type: ignore[union-attr]
                             sharding=self_h.sharding if do_sync else None,
                             do_sync=do_sync,
@@ -3341,7 +3396,17 @@ def patch_hybrid_overlap_wave6(optimizer: Any) -> bool:
                                 p1.record(opt_stream)
                                 pack_evs = (p0, p1)
                     # W3-4c: Consistent single-stream collective order (`#1 mlp -> #2 attn -> #3 aux_conv` or `#1 full -> #2 aux_conv`)
-                    if has_post_aux:
+                    if can_split_post_gmoe:
+                        assert launch_aux_conv_sync is not None
+                        if post_conv_opt is not None:
+                            with torch.no_grad():
+                                post_conv_opt.step()
+                                post_aux_handle = launch_aux_conv_sync(
+                                    conv_opt=post_conv_opt,
+                                    sharding=self_h.sharding if do_sync else None,
+                                    do_sync=do_sync,
+                                )
+                    elif has_post_aux and not defer_mock_post_to_step3:
                         post_aux_handle = self_h.aux_opt.step_post_trunk_async(  # type: ignore[union-attr]
                             sharding=self_h.sharding if do_sync else None,
                             do_sync=do_sync,
@@ -3369,7 +3434,7 @@ def patch_hybrid_overlap_wave6(optimizer: Any) -> bool:
             self_h._ev_aux_done.record(main_stream)
 
             # Step 3: W3-4d early mlp+attn unpack on opt_stream (overlaps side_stream post_aux & main_stream aux_opt!),
-            # then join side_stream + main_stream -> non-split sync / EMA / remaining waits -> join main_stream
+            # then join side_stream + main_stream -> non-split sync / GMoE expert sync / EMA / remaining waits -> join main_stream
             with torch.cuda.stream(opt_stream):
                 if use_dual:
                     if mlp_handle is not None or attn_handle is not None:
@@ -3409,6 +3474,36 @@ def patch_hybrid_overlap_wave6(optimizer: Any) -> bool:
                         p1.record(opt_stream)
                         pack_evs = (p0, p1)
 
+                # Round-3 Fix L1 (#2865/#2866/#2867/#2881): Launch `"gmoe_experts"` BF16 pack + AG AFTER
+                # `opt_stream.wait_event(_ev_aux_done)` so step-`t` owner FP32 `CautiousAdamW` expert
+                # updates have 100% completed, while overlapping the expert AG behind local EMA below!
+                if can_split_post_gmoe:
+                    assert launch_gmoe_exp_sync is not None
+                    gp0 = torch.cuda.Event(enable_timing=True) if (want_ev and has_gmoe_exp_sync) else None
+                    if gp0 is not None:
+                        gp0.record(opt_stream)
+                    with torch.no_grad():
+                        gmoe_exp_handle = launch_gmoe_exp_sync(
+                            sharding=self_h.sharding if do_sync else None,
+                            do_sync=do_sync,
+                        )
+                    if gp0 is not None and gmoe_exp_handle is not None:
+                        gp1 = torch.cuda.Event(enable_timing=True)
+                        gp1.record(opt_stream)
+                        gmoe_pack_evs = (gp0, gp1)
+                elif defer_mock_post_to_step3:
+                    gp0 = torch.cuda.Event(enable_timing=True) if want_ev else None
+                    if gp0 is not None:
+                        gp0.record(opt_stream)
+                    post_aux_handle = self_h.aux_opt.step_post_trunk_async(  # type: ignore[union-attr]
+                        sharding=self_h.sharding if do_sync else None,
+                        do_sync=do_sync,
+                    )
+                    if gp0 is not None and post_aux_handle is not None:
+                        gp1 = torch.cuda.Event(enable_timing=True)
+                        gp1.record(opt_stream)
+                        gmoe_pack_evs = (gp0, gp1)
+
                 if run_ema_here and (can_overlap_ema or not do_sync):
                     if want_ev:
                         e0 = torch.cuda.Event(enable_timing=True)
@@ -3423,11 +3518,13 @@ def patch_hybrid_overlap_wave6(optimizer: Any) -> bool:
                 rem_attn = None if (use_dual or attn_waited) else attn_handle
                 rem_post = None if post_aux_waited else post_aux_handle
                 rem_full = None if full_waited else full_handle
+                rem_gmoe = None if gmoe_exp_waited else gmoe_exp_handle
                 if (
                     rem_mlp is not None
                     or rem_attn is not None
                     or rem_post is not None
                     or rem_full is not None
+                    or rem_gmoe is not None
                 ):
                     if want_ev:
                         w0 = torch.cuda.Event(enable_timing=True)
@@ -3445,6 +3542,9 @@ def patch_hybrid_overlap_wave6(optimizer: Any) -> bool:
                     if rem_full is not None:
                         rem_full.wait()
                         full_waited = True
+                    if rem_gmoe is not None:
+                        rem_gmoe.wait()
+                        gmoe_exp_waited = True
                     if want_ev:
                         w1.record(opt_stream)
                         wait_evs = (w0, w1)
@@ -3464,14 +3564,14 @@ def patch_hybrid_overlap_wave6(optimizer: Any) -> bool:
             self_h._trunk_pending = True
             self_h.wait_trunk_ready(zero_matrix_grads=False)
         except BaseException:
-            # #1257 [P1] #6 + #1271/#1272 [P2]: Guard each handle `.wait()` individually and guarantee
-            # `opt_stream -> main_stream` rejoin in `finally:` even if an earlier handle raises!
+            # #1257 [P1] #6 + #1271/#1272 [P2] + #2881 [P2]: Guard each handle `.wait()` against
+            # `BaseException` (incl. `KeyboardInterrupt`) and guarantee `opt_stream -> main_stream` rejoin!
             try:
                 if side_launched and self_h._side_stream is not None and self_h._ev_mlp_done is not None:
                     try:
                         self_h._ev_mlp_done.record(self_h._side_stream)
                         opt_stream.wait_event(self_h._ev_mlp_done)
-                    except Exception:
+                    except BaseException:
                         pass
                 with torch.cuda.stream(opt_stream):
                     if mlp_handle is not None and not mlp_waited:
@@ -3480,31 +3580,37 @@ def patch_hybrid_overlap_wave6(optimizer: Any) -> bool:
                                 opt_stream.wait_event(self_h._ev_start)
                             mlp_handle.wait()
                             mlp_waited = True
-                        except Exception:
+                        except BaseException:
                             pass
                     if attn_handle is not None and not attn_waited:
                         try:
                             attn_handle.wait()
                             attn_waited = True
-                        except Exception:
+                        except BaseException:
                             pass
                     if post_aux_handle is not None and not post_aux_waited:
                         try:
                             post_aux_handle.wait()
                             post_aux_waited = True
-                        except Exception:
+                        except BaseException:
                             pass
                     if full_handle is not None and not full_waited:
                         try:
                             full_handle.wait()
                             full_waited = True
-                        except Exception:
+                        except BaseException:
+                            pass
+                    if gmoe_exp_handle is not None and not gmoe_exp_waited:
+                        try:
+                            gmoe_exp_handle.wait()
+                            gmoe_exp_waited = True
+                        except BaseException:
                             pass
             finally:
                 try:
                     self_h._ev_trunk_ready.record(opt_stream)
                     main_stream.wait_event(self_h._ev_trunk_ready)
-                except Exception:
+                except BaseException:
                     pass
                 self_h._trunk_pending = False
             raise
@@ -3545,6 +3651,8 @@ def patch_hybrid_overlap_wave6(optimizer: Any) -> bool:
 
             if pack_evs is not None:
                 out["sync_ms"] += _elapsed_ms(pack_evs)
+            if gmoe_pack_evs is not None:
+                out["sync_ms"] += _elapsed_ms(gmoe_pack_evs)
             if early_wait_evs is not None:
                 out["sync_ms"] += _elapsed_ms(early_wait_evs)
             if wait_evs is not None:

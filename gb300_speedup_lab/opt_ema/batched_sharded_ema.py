@@ -253,28 +253,40 @@ def _walk_sharding_chain(sharding: Any) -> list[Any]:
     return chain
 
 
-def resolve_sharding_ownership(sharding: Any) -> tuple[dict[int, int], dict[int, int], Any]:
-    """Cycle-safe root->wrapper walk resolving `(effective_owner_of, aux_owner_map, aux_sh)`.
+def _resolve_sharding_ownership_full(
+    sharding: Any,
+) -> tuple[dict[int, int], dict[int, int], Any, dict[int, int], Any]:
+    """Cycle-safe root->wrapper walk resolving `(owner_of, aux_owner_map, aux_sh, gmoe_owner_map, gmoe_sh)`.
 
-    Precedence (#1117 [P1] #4, #1173 [P1] #5):
+    Precedence (#1117 [P1] #4, #1173 [P1] #5, #2881 [P1] #1/#2):
       - Walks arbitrarily deep `base_plan` chains with cycle protection.
       - Outer wrappers ALWAYS override deeper `base_plan` entries on conflict (and forwarding
         `@property` attributes on wrappers never re-apply `base_plan` maps on top of wrapper `owner_of`).
-      - Within each wrapper level: specs < explicit `owner_of` < `aux_conv_sharding` < explicit `aux_conv_owner_of`.
-      - `aux_sh` is the outermost non-None `aux_conv_sharding` along the chain.
+      - Within each wrapper level:
+        `specs < explicit owner_of < gmoe_expert_sharding < explicit gmoe_expert_owner_of < aux_conv_sharding < explicit aux_conv_owner_of`.
+      - `aux_sh` / `gmoe_sh` are the outermost non-None `aux_conv_sharding` / `gmoe_expert_sharding` along the chain.
     """
     chain = _walk_sharding_chain(sharding)
     n_chain = len(chain)
 
     aux_sh: Any = None
+    gmoe_sh: Any = None
     for idx, cur_p in enumerate(chain):
-        cand = _local_plan_attr(cur_p, "aux_conv_sharding", is_wrapper=(idx < n_chain - 1))
-        if cand is not None:
-            aux_sh = cand
+        is_w = idx < n_chain - 1
+        if aux_sh is None:
+            cand_aux = _local_plan_attr(cur_p, "aux_conv_sharding", is_wrapper=is_w)
+            if cand_aux is not None:
+                aux_sh = cand_aux
+        if gmoe_sh is None:
+            cand_gmoe = _local_plan_attr(cur_p, "gmoe_expert_sharding", is_wrapper=is_w)
+            if cand_gmoe is not None:
+                gmoe_sh = cand_gmoe
+        if aux_sh is not None and gmoe_sh is not None:
             break
 
     owner_of: dict[int, int] = {}
     aux_owner_map: dict[int, int] = {}
+    gmoe_owner_map: dict[int, int] = {}
     for idx in range(n_chain - 1, -1, -1):
         cur_p = chain[idx]
         is_wrap = idx < n_chain - 1
@@ -295,6 +307,37 @@ def resolve_sharding_ownership(sharding: Any) -> tuple[dict[int, int], dict[int,
         if isinstance(cur_own, dict):
             for pid, rk in cur_own.items():
                 owner_of[pid] = int(rk)
+
+        cur_gmoe_sh = _local_plan_attr(cur_p, "gmoe_expert_sharding", is_wrapper=is_wrap)
+        if cur_gmoe_sh is not None:
+            gmoe_sbr = getattr(cur_gmoe_sh, "specs_by_rank", None)
+            if gmoe_sbr is not None:
+                for r_idx, specs in enumerate(gmoe_sbr):
+                    for sp in specs:
+                        owner_of[id(sp.param)] = r_idx
+                        gmoe_owner_map[id(sp.param)] = r_idx
+            else:
+                my_rk = int(getattr(cur_gmoe_sh, "rank", getattr(cur_p, "rank", 0)))
+                remote_rk = 1 if my_rk == 0 else 0
+                for sp in getattr(cur_gmoe_sh, "all_specs", ()):
+                    owner_of.setdefault(id(sp.param), remote_rk)
+                    gmoe_owner_map.setdefault(id(sp.param), remote_rk)
+                for sp in getattr(cur_gmoe_sh, "owned_specs", ()):
+                    owner_of[id(sp.param)] = my_rk
+                    gmoe_owner_map[id(sp.param)] = my_rk
+            gmoe_own = getattr(cur_gmoe_sh, "owner_of", None)
+            if isinstance(gmoe_own, dict):
+                for pid, rk in gmoe_own.items():
+                    irk = int(rk)
+                    owner_of[pid] = irk
+                    gmoe_owner_map[pid] = irk
+
+        cur_gmoe_map = _local_plan_attr(cur_p, "gmoe_expert_owner_of", is_wrapper=is_wrap)
+        if isinstance(cur_gmoe_map, dict):
+            for pid, rk in cur_gmoe_map.items():
+                irk = int(rk)
+                owner_of[pid] = irk
+                gmoe_owner_map[pid] = irk
 
         cur_aux_sh = _local_plan_attr(cur_p, "aux_conv_sharding", is_wrapper=is_wrap)
         if cur_aux_sh is not None:
@@ -327,7 +370,38 @@ def resolve_sharding_ownership(sharding: Any) -> tuple[dict[int, int], dict[int,
                 owner_of[pid] = irk
                 aux_owner_map[pid] = irk
 
+    return owner_of, aux_owner_map, aux_sh, gmoe_owner_map, gmoe_sh
+
+
+def resolve_sharding_ownership(sharding: Any) -> tuple[dict[int, int], dict[int, int], Any]:
+    """Cycle-safe root->wrapper walk resolving `(effective_owner_of, aux_owner_map, aux_sh)`."""
+    owner_of, aux_owner_map, aux_sh, _gmoe_map, _gmoe_sh = _resolve_sharding_ownership_full(sharding)
     return owner_of, aux_owner_map, aux_sh
+
+
+def _plan_dict_covers_specs(plan: Any, own: Any, *, is_wrapper: bool) -> bool:
+    """Return True iff `own` is a `dict` covering every spec declared directly on `plan` (#2881 [P1] #2)."""
+    sbr = _local_plan_attr(plan, "specs_by_rank", is_wrapper=is_wrapper)
+    if sbr is not None:
+        has_any = any(bool(specs) for specs in sbr)
+        if not has_any:
+            return True
+        if not isinstance(own, dict):
+            return False
+        for specs in sbr:
+            for sp in specs:
+                if id(sp.param) not in own:
+                    return False
+        return True
+    if not is_wrapper:
+        all_sp = getattr(plan, "all_specs", ())
+        if all_sp:
+            if not isinstance(own, dict):
+                return False
+            for sp in all_sp:
+                if id(sp.param) not in own:
+                    return False
+    return True
 
 
 def all_params_local_in_sharding(sharding: Any, tracked_lists: Sequence[Any]) -> bool:
@@ -345,21 +419,28 @@ def all_params_local_in_sharding(sharding: Any, tracked_lists: Sequence[Any]) ->
         aux_sh = _local_plan_attr(cur_p, "aux_conv_sharding", is_wrapper=is_wrap)
         if aux_sh is not None:
             aux_own = getattr(aux_sh, "owner_of", None)
-            if isinstance(aux_own, dict):
-                if aux_own:
-                    lookup_dicts.append(aux_own)
-            elif getattr(aux_sh, "specs_by_rank", None) is not None or getattr(aux_sh, "all_specs", ()):
+            if not _plan_dict_covers_specs(aux_sh, aux_own, is_wrapper=False):
                 need_full_fallback = True
                 break
+            if isinstance(aux_own, dict) and aux_own:
+                lookup_dicts.append(aux_own)
+        go = _local_plan_attr(cur_p, "gmoe_expert_owner_of", is_wrapper=is_wrap)
+        if isinstance(go, dict) and go:
+            lookup_dicts.append(go)
+        gmoe_sh = _local_plan_attr(cur_p, "gmoe_expert_sharding", is_wrapper=is_wrap)
+        if gmoe_sh is not None:
+            gmoe_own = getattr(gmoe_sh, "owner_of", None)
+            if not _plan_dict_covers_specs(gmoe_sh, gmoe_own, is_wrapper=False):
+                need_full_fallback = True
+                break
+            if isinstance(gmoe_own, dict) and gmoe_own:
+                lookup_dicts.append(gmoe_own)
         own = _local_plan_attr(cur_p, "owner_of", is_wrapper=is_wrap)
-        if isinstance(own, dict):
-            if own:
-                lookup_dicts.append(own)
-        elif not is_wrap and (
-            getattr(cur_p, "specs_by_rank", None) is not None or getattr(cur_p, "all_specs", ())
-        ):
+        if not _plan_dict_covers_specs(cur_p, own, is_wrapper=is_wrap):
             need_full_fallback = True
             break
+        if isinstance(own, dict) and own:
+            lookup_dicts.append(own)
     if need_full_fallback:
         owner_of, _, _ = resolve_sharding_ownership(sharding)
         _get = owner_of.get
@@ -431,6 +512,24 @@ def _collect_plan_gathered_owners(
             _record_gathered_owner(out, pid, src_rk, cls_name)
 
 
+def _plan_natively_syncs_gmoe(sharding: Any, gmoe_sh: Any) -> bool:
+    """Return True iff `sharding.sync_parameters()` already gathers `gmoe_sh` without double-gathering (#2881 [P1] #1)."""
+    if gmoe_sh is None or int(getattr(gmoe_sh, "world_size", 1)) <= 1:
+        return True
+    if "sync_parameters" in getattr(sharding, "__dict__", {}):
+        return False
+    if bool(getattr(sharding, "has_gmoe_experts", False)):
+        return getattr(sharding, "gmoe_expert_sharding", None) is gmoe_sh
+    from second_opt.distributed import ShardingPlan as _UpShardingPlan
+    from second_opt.distributed import SplitPhaseShardingPlan as _UpSplitPlan
+
+    if isinstance(sharding, _UpShardingPlan) and not isinstance(sharding, _UpSplitPlan):
+        return getattr(sharding, "gmoe_expert_sharding", None) is gmoe_sh
+    if bool(getattr(type(sharding), "_sync_parameters_covers_gmoe_expert_sharding", False)):
+        return getattr(sharding, "gmoe_expert_sharding", None) is gmoe_sh
+    return False
+
+
 def validate_aux_gather_coverage(
     sharding: Any,
     all_params: Iterable[Any],
@@ -439,13 +538,12 @@ def validate_aux_gather_coverage(
     sync_aux_separately_even_if_has_aux_conv: bool = False,
     cls_name: str = "ShardedEMA",
 ) -> tuple[dict[int, int], dict[int, int], Any, dict[int, int]]:
-    """Validate symmetric multi-rank gather coverage & source-bucket rank for EVERY `aux_conv_owner_of` param.
+    """Validate symmetric multi-rank gather coverage & source-bucket rank for EVERY sharded aux/GMoE param.
 
-    Closes `#1173 [P1] #1/#2`, `#1208 [P1] #1` (rejects conflicting duplicate gather source buckets),
-    and `#1213 [P1] #1` (matches exact aux-gather sources executed by callers: `aux_sh` when present for
-    separate-aux callers, or `_phase_specs["aux_conv"]` when `has_aux_conv` handles aux gather directly).
+    Closes `#1173 [P1] #1/#2`, `#1208 [P1] #1`, `#1213 [P1] #1`, and `#2881 [P1] #1` (extends exact
+    symmetric gather-coverage & source-bucket validation to `gmoe_expert_owner_of` / `gmoe_expert_sharding`).
     """
-    owner_of, aux_owner_map, aux_sh = resolve_sharding_ownership(sharding)
+    owner_of, aux_owner_map, aux_sh, gmoe_owner_map, gmoe_sh = _resolve_sharding_ownership_full(sharding)
     has_aux_conv = bool(getattr(sharding, "has_aux_conv", False))
     need_aux_sync = bool(
         aux_sh is not None
@@ -454,9 +552,18 @@ def validate_aux_gather_coverage(
     )
     use_phase_aux = bool(has_aux_conv and not need_aux_sync)
 
+    has_gmoe_exp = bool(getattr(sharding, "has_gmoe_experts", False))
+    need_gmoe_sync = bool(
+        gmoe_sh is not None
+        and gmoe_sh is not sharding
+        and gmoe_sh is not aux_sh
+        and (sync_aux_separately_even_if_has_aux_conv or not has_gmoe_exp)
+    )
+    use_phase_gmoe = bool(has_gmoe_exp and not need_gmoe_sync)
+
     gathered_owner_by_pid: dict[int, int] = {}
     _collect_plan_gathered_owners(sharding, gathered_owner_by_pid, cls_name=cls_name)
-    # #1173 [P1] #1 & #1213 [P1] #1: Credit `_phase_specs["aux_conv"]` iff the caller actually gathers it!
+    # #1173 [P1] #1 & #1213 [P1] #1: Credit `_phase_specs["aux_conv"]` / `["gmoe_experts"]` iff actually gathered!
     if use_phase_aux:
         phase_specs = getattr(sharding, "_phase_specs", None)
         if isinstance(phase_specs, dict) and "aux_conv" in phase_specs:
@@ -465,25 +572,37 @@ def validate_aux_gather_coverage(
                     _record_gathered_owner(gathered_owner_by_pid, id(sp.param), r_idx, cls_name)
     if need_aux_sync and aux_sh is not None:
         _collect_plan_gathered_owners(aux_sh, gathered_owner_by_pid, cls_name=cls_name)
+    if use_phase_gmoe:
+        phase_specs = getattr(sharding, "_phase_specs", None)
+        if isinstance(phase_specs, dict) and "gmoe_experts" in phase_specs:
+            for r_idx, specs in enumerate(phase_specs["gmoe_experts"]):
+                for sp in specs:
+                    _record_gathered_owner(gathered_owner_by_pid, id(sp.param), r_idx, cls_name)
+    if need_gmoe_sync and gmoe_sh is not None:
+        _collect_plan_gathered_owners(gmoe_sh, gathered_owner_by_pid, cls_name=cls_name)
 
-    if aux_owner_map and not allow_custom_gather:
+    if (aux_owner_map or gmoe_owner_map) and not allow_custom_gather:
         for p in all_params:
             pid = id(p)
-            if pid not in aux_owner_map:
+            in_aux = pid in aux_owner_map
+            in_gmoe = pid in gmoe_owner_map
+            if not (in_aux or in_gmoe):
                 continue
             expected_owner = owner_of.get(pid)
             if expected_owner is None:
                 continue
-            # #1173 [P1] #2: Validate on EVERY rank (including owner rank!) to eliminate DDP deadlock,
+            role_lbl = "aux_conv_owner_of" if in_aux else "gmoe_expert_owner_of"
+            plan_lbl = "aux_conv_sharding" if in_aux else "gmoe_expert_sharding"
+            # #1173 [P1] #2 + #2881 [P1] #1: Validate on EVERY rank (including owner rank!) to eliminate DDP deadlock,
             # AND verify that the gathered spec's source bucket rank matches `expected_owner`!
             if pid not in gathered_owner_by_pid:
                 raise RuntimeError(
-                    f"{cls_name}: aux_conv_owner_of parameter (owner rank {expected_owner}) has no matching "
-                    f"gather spec in sharding or aux_conv_sharding (would leave weights stale or deadlock DDP)."
+                    f"{cls_name}: {role_lbl} parameter (owner rank {expected_owner}) has no matching "
+                    f"gather spec in sharding or {plan_lbl} (would leave weights stale or deadlock DDP)."
                 )
             if gathered_owner_by_pid[pid] != expected_owner:
                 raise RuntimeError(
-                    f"{cls_name}: aux_conv_owner_of parameter has effective owner rank {expected_owner}, "
+                    f"{cls_name}: {role_lbl} parameter has effective owner rank {expected_owner}, "
                     f"but gather spec is placed in source bucket rank {gathered_owner_by_pid[pid]}."
                 )
 
@@ -1040,20 +1159,29 @@ class ShardedPowerModelEMA:
 
     @torch.no_grad()
     def _sync_sharded_params_fp32(self) -> None:
-        """Reconstruct non-owned matrix parameters in exact FP32 across all ranks."""
+        """Reconstruct non-owned matrix, aux_conv, & GMoE expert parameters in exact FP32 across all ranks."""
         if not self.shard_ema or self.sharding is None:
             return
         aux_sh = self._validate_reconstructible_sharding()
+        _, _, _, _, gmoe_sh = _resolve_sharding_ownership_full(self.sharding)
         need_aux_sync = bool(
             aux_sh is not None
             and aux_sh is not self.sharding
             and not bool(getattr(self.sharding, "has_aux_conv", False))
         )
+        need_gmoe_callback = bool(
+            gmoe_sh is not None
+            and gmoe_sh is not self.sharding
+            and gmoe_sh is not aux_sh
+            and int(getattr(gmoe_sh, "world_size", self.sharding.world_size)) > 1
+        )
         if self._all_gather_fn is not None:
             self._all_gather_fn(self.sharding)
-            # #1088 [P2]: Custom all_gather_fn callback MUST also reconstruct attached aux_conv_sharding!
+            # #1088 [P2] + #2881 [P1] #1: Custom all_gather_fn callback MUST also reconstruct attached aux/GMoE plans!
             if need_aux_sync:
                 self._all_gather_fn(aux_sh)
+            if need_gmoe_callback:
+                self._all_gather_fn(gmoe_sh)
             return
         if self.sharding.world_size <= 1:
             return
@@ -1065,6 +1193,12 @@ class ShardedPowerModelEMA:
             return
         # Support both standard ShardingPlan (always FP32) and BF16-capable sharding plans
         def _sync_plan(plan: Any) -> None:
+            if (
+                plan is not self.sharding
+                and getattr(plan, "_all_gather_op", None) is None
+                and getattr(self.sharding, "_all_gather_op", None) is not None
+            ):
+                plan._all_gather_op = getattr(self.sharding, "_all_gather_op")
             sync_fn = plan.sync_parameters
             sig = inspect.signature(sync_fn).parameters
             if "comm_dtype" in sig:
@@ -1076,6 +1210,11 @@ class ShardedPowerModelEMA:
         # #1029 note: Also sync attached `aux_conv_sharding` on plain ShardingPlans (mirroring HexaPowerEMASWA)!
         if need_aux_sync:
             _sync_plan(aux_sh)
+        # #2881 [P1] #1: Sync `gmoe_sh` whenever `self.sharding.sync_parameters` did not already cover it
+        # (zero double-gather on `second_opt.distributed.ShardingPlan:470` / `SplitPhaseShardingPlan:964`
+        # or `pipelined_bf16_allgather.SplitPhaseShardingPlan:924`).
+        if need_gmoe_callback and not _plan_natively_syncs_gmoe(self.sharding, gmoe_sh):
+            _sync_plan(gmoe_sh)
 
     def _invalidate_model_eval_cache(
         self, invalidate_cache_fn: Callable[[], None] | None
@@ -1176,6 +1315,7 @@ def mock_all_gather_models_fp32(
         _, owner_plan = rank_models_and_plans[owner_rank]
         owner_specs = owner_plan.specs_by_rank[owner_rank]
         owner_aux = getattr(owner_plan, "aux_conv_sharding", None)
+        owner_gmoe = getattr(owner_plan, "gmoe_expert_sharding", None)
         for dst_rank in range(world_size):
             if dst_rank == owner_rank:
                 continue
@@ -1198,6 +1338,17 @@ def mock_all_gather_models_fp32(
                         f"and rank {dst_rank} ({len(d_aux_specs)})"
                     )
                 for src_spec, dst_spec in zip(o_aux_specs, d_aux_specs):
+                    dst_spec.param.data.copy_(src_spec.param.data)
+            dst_gmoe = getattr(dst_plan, "gmoe_expert_sharding", None)
+            if owner_gmoe is not None and dst_gmoe is not None and dst_gmoe is not dst_aux:
+                o_gmoe_specs = owner_gmoe.specs_by_rank[owner_rank]
+                d_gmoe_specs = dst_gmoe.specs_by_rank[owner_rank]
+                if len(o_gmoe_specs) != len(d_gmoe_specs):
+                    raise ValueError(
+                        f"GMoE ShardingPlan mismatch between rank {owner_rank} ({len(o_gmoe_specs)}) "
+                        f"and rank {dst_rank} ({len(d_gmoe_specs)})"
+                    )
+                for src_spec, dst_spec in zip(o_gmoe_specs, d_gmoe_specs):
                     dst_spec.param.data.copy_(src_spec.param.data)
 
 

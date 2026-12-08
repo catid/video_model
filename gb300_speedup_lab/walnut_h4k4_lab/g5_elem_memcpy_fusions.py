@@ -406,7 +406,11 @@ _ROUTER_KNOWN_NAMES = frozenset({
 def router_logits_mirrorable(mod: nn.Module) -> bool:
     fn = getattr(type(mod), "_router_logits", None)
     code = getattr(fn, "__code__", None)
-    return code is not None and set(code.co_names) <= _ROUTER_KNOWN_NAMES
+    return (
+        code is not None
+        and "scale_g" in code.co_names
+        and (set(code.co_names) | set(code.co_freevars)) <= _ROUTER_KNOWN_NAMES
+    )
 
 
 def _fused_router_gemm_fn() -> Any | None:

@@ -59,6 +59,7 @@ from second_opt.vos.ema_clip import (
 )
 
 from gb300_speedup_lab.opt_ema.batched_sharded_ema import (
+    _resolve_sharding_ownership_full,
     resolve_sharding_ownership,
     validate_aux_gather_coverage,
 )
@@ -1661,11 +1662,12 @@ class HexaPowerEMASWA:
         return aux_sh
 
     def _reconstruct_sharded_matrices_(self) -> None:
-        """All-gather FP32 owned matrix & sharded aux_conv slices across ZeRO-1 ranks (#988, #1112, #1213 [P1] #1)."""
+        """All-gather FP32 owned matrix, sharded aux_conv, & GMoE expert slices across ZeRO-1 ranks (#988, #1112, #1213, #2881)."""
         if not self.is_sharded:
             return
         assert self.sharding is not None
         aux_sh = self._resolve_aux_sharding_and_validate_()
+        _, _, _, _, gmoe_sh = _resolve_sharding_ownership_full(self.sharding)
         self._gather_single_sharding_plan_(self.sharding)
         if aux_sh is not None and aux_sh is not self.sharding:
             self._gather_single_sharding_plan_(aux_sh)
@@ -1674,6 +1676,16 @@ class HexaPowerEMASWA:
             if isinstance(phase_specs, dict) and "aux_conv" in phase_specs:
                 self._gather_specs_by_rank_(
                     phase_specs["aux_conv"],
+                    int(self.sharding.world_size),
+                    int(self.sharding.rank),
+                )
+        if gmoe_sh is not None and gmoe_sh is not self.sharding and gmoe_sh is not aux_sh:
+            self._gather_single_sharding_plan_(gmoe_sh)
+        elif bool(getattr(self.sharding, "has_gmoe_experts", False)):
+            phase_specs = getattr(self.sharding, "_phase_specs", None)
+            if isinstance(phase_specs, dict) and "gmoe_experts" in phase_specs:
+                self._gather_specs_by_rank_(
+                    phase_specs["gmoe_experts"],
                     int(self.sharding.world_size),
                     int(self.sharding.rank),
                 )

@@ -735,6 +735,8 @@ class SplitPhaseShardingPlan:
       - `get_send_buf_and_offsets(phase, params, comm_dtype=torch.bfloat16)` for fused apply kernels!
     """
 
+    _sync_parameters_covers_gmoe_expert_sharding = True
+
     def __init__(
         self,
         base_plan: ShardingPlan,
@@ -751,6 +753,8 @@ class SplitPhaseShardingPlan:
         self.owner_of = base_plan.owner_of
         self._aux_conv_owner_of: dict[int, int] | None = None
         self._aux_conv_sharding: Any = None
+        self._gmoe_expert_owner_of: dict[int, int] | None = None
+        self._gmoe_expert_sharding: Any = None
         self.default_comm_dtype = default_comm_dtype
         self._route_fn = route_fn
         self._all_gather_op = all_gather_op
@@ -830,6 +834,52 @@ class SplitPhaseShardingPlan:
     @aux_conv_sharding.setter
     def aux_conv_sharding(self, val: Any) -> None:
         self._aux_conv_sharding = val
+
+    @property
+    def gmoe_expert_owner_of(self) -> dict[int, int] | None:
+        if self._gmoe_expert_owner_of is not None:
+            return self._gmoe_expert_owner_of
+        seen: set[int] = {id(self)}
+        cur: Any = self.base_plan
+        while cur is not None and id(cur) not in seen:
+            seen.add(id(cur))
+            d = getattr(cur, "__dict__", None)
+            if isinstance(d, dict):
+                if "_gmoe_expert_owner_of" in d and d["_gmoe_expert_owner_of"] is not None:
+                    return d["_gmoe_expert_owner_of"]
+                if "gmoe_expert_owner_of" in d and d["gmoe_expert_owner_of"] is not None:
+                    return d["gmoe_expert_owner_of"]
+            if not isinstance(cur, SplitPhaseShardingPlan):
+                return getattr(cur, "gmoe_expert_owner_of", None)
+            cur = getattr(cur, "base_plan", None)
+        return None
+
+    @gmoe_expert_owner_of.setter
+    def gmoe_expert_owner_of(self, val: dict[int, int] | None) -> None:
+        self._gmoe_expert_owner_of = val
+
+    @property
+    def gmoe_expert_sharding(self) -> Any:
+        if self._gmoe_expert_sharding is not None:
+            return self._gmoe_expert_sharding
+        seen: set[int] = {id(self)}
+        cur: Any = self.base_plan
+        while cur is not None and id(cur) not in seen:
+            seen.add(id(cur))
+            d = getattr(cur, "__dict__", None)
+            if isinstance(d, dict):
+                if "_gmoe_expert_sharding" in d and d["_gmoe_expert_sharding"] is not None:
+                    return d["_gmoe_expert_sharding"]
+                if "gmoe_expert_sharding" in d and d["gmoe_expert_sharding"] is not None:
+                    return d["gmoe_expert_sharding"]
+            if not isinstance(cur, SplitPhaseShardingPlan):
+                return getattr(cur, "gmoe_expert_sharding", None)
+            cur = getattr(cur, "base_plan", None)
+        return None
+
+    @gmoe_expert_sharding.setter
+    def gmoe_expert_sharding(self, val: Any) -> None:
+        self._gmoe_expert_sharding = val
 
     @property
     def owned_specs(self) -> list[MatrixParamSpec]:
@@ -929,6 +979,15 @@ class SplitPhaseShardingPlan:
     ) -> None:
         """Full synchronous parameter sync (defaults to exact FP32 for eval / EMA / checkpoint)."""
         self.sync_parameters_async(group=group, comm_dtype=comm_dtype, already_packed=False).wait()
+        gmoe_sh = self.gmoe_expert_sharding
+        if gmoe_sh is not None and gmoe_sh is not self and int(getattr(gmoe_sh, "world_size", 1)) > 1:
+            if getattr(gmoe_sh, "_all_gather_op", None) is None and self._all_gather_op is not None:
+                gmoe_sh._all_gather_op = self._all_gather_op
+            sync_fn = gmoe_sh.sync_parameters
+            if "comm_dtype" in inspect.signature(sync_fn).parameters:
+                sync_fn(group=group, comm_dtype=comm_dtype)
+            else:
+                sync_fn(group=group)
 
 
 def attach_fused_sendbuf_to_muon(

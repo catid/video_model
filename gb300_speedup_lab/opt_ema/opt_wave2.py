@@ -96,6 +96,8 @@ from second_opt.optimizers.muon import (
 )
 
 from gb300_speedup_lab.opt_ema.batched_sharded_ema import (
+    _plan_natively_syncs_gmoe,
+    _resolve_sharding_ownership_full,
     resolve_sharding_ownership,
     validate_aux_gather_coverage,
 )
@@ -2484,6 +2486,7 @@ class LateTailSWA:
         # aux_conv_owner_of params so swap_out ALWAYS restores every param sync_parameters can touch!)
         backup_params = list(self._tracked_params)
         aux_sh: Any = None
+        gmoe_sh: Any = None
         if self.shard_swa and self.sharding is not None:
             tracked_ids = {id(p) for p in backup_params}
             spec_ids: set[int] = set()
@@ -2492,9 +2495,9 @@ class LateTailSWA:
                 if id(spec.param) not in tracked_ids:
                     backup_params.append(spec.param)
                     tracked_ids.add(id(spec.param))
-            # #1088/#1117/#1173 [P1] #1/#2/#4/#5: Cycle-safe root->wrapper walk (wrapper wins!),
-            # include native `SplitPhaseShardingPlan(has_aux_conv=True)` aux phase specs, and validate
-            # EVERY sharded aux param's gather coverage & source bucket rank symmetrically across ALL ranks!
+            # #1088/#1117/#1173 [P1] #1/#2/#4/#5 + #2881 [P1] #1: Cycle-safe root->wrapper walk (wrapper wins!),
+            # include native `SplitPhaseShardingPlan(has_aux_conv/has_gmoe_experts)` phase specs, and validate
+            # EVERY sharded aux & GMoE param's gather coverage & source bucket rank symmetrically across ALL ranks!
             model_params = list(self.model.parameters())
             has_custom_sync = "sync_parameters" in getattr(self.sharding, "__dict__", {})
             _owner_of, aux_owner_map, aux_sh, _gathered = validate_aux_gather_coverage(
@@ -2504,23 +2507,26 @@ class LateTailSWA:
                 sync_aux_separately_even_if_has_aux_conv=False,
                 cls_name="LateTailSWA.swap_in",
             )
-            if aux_sh is not None and hasattr(aux_sh, "all_specs"):
-                for spec in aux_sh.all_specs:
-                    if id(spec.param) not in tracked_ids:
-                        backup_params.append(spec.param)
-                        tracked_ids.add(id(spec.param))
-            if bool(getattr(self.sharding, "has_aux_conv", False)):
-                phase_specs = getattr(self.sharding, "_phase_specs", None)
-                if isinstance(phase_specs, dict) and "aux_conv" in phase_specs:
-                    for specs_r in phase_specs["aux_conv"]:
-                        for spec in specs_r:
-                            if id(spec.param) not in tracked_ids:
-                                backup_params.append(spec.param)
-                                tracked_ids.add(id(spec.param))
-            if aux_owner_map:
+            _, _, _, gmoe_owner_map, gmoe_sh = _resolve_sharding_ownership_full(self.sharding)
+            for sub_sh in (aux_sh, gmoe_sh):
+                if sub_sh is not None and hasattr(sub_sh, "all_specs"):
+                    for spec in sub_sh.all_specs:
+                        if id(spec.param) not in tracked_ids:
+                            backup_params.append(spec.param)
+                            tracked_ids.add(id(spec.param))
+            for has_ph, ph_key in (("has_aux_conv", "aux_conv"), ("has_gmoe_experts", "gmoe_experts")):
+                if bool(getattr(self.sharding, has_ph, False)):
+                    phase_specs = getattr(self.sharding, "_phase_specs", None)
+                    if isinstance(phase_specs, dict) and ph_key in phase_specs:
+                        for specs_r in phase_specs[ph_key]:
+                            for spec in specs_r:
+                                if id(spec.param) not in tracked_ids:
+                                    backup_params.append(spec.param)
+                                    tracked_ids.add(id(spec.param))
+            if aux_owner_map or gmoe_owner_map:
                 for p in model_params:
                     pid = id(p)
-                    if pid in aux_owner_map and pid not in tracked_ids:
+                    if (pid in aux_owner_map or pid in gmoe_owner_map) and pid not in tracked_ids:
                         backup_params.append(p)
                         tracked_ids.add(pid)
 
@@ -2545,6 +2551,14 @@ class LateTailSWA:
                     and not bool(getattr(self.sharding, "has_aux_conv", False))
                 ):
                     aux_sh.sync_parameters()
+                if (
+                    gmoe_sh is not None
+                    and gmoe_sh is not self.sharding
+                    and gmoe_sh is not aux_sh
+                    and int(getattr(gmoe_sh, "world_size", 1)) > 1
+                    and not _plan_natively_syncs_gmoe(self.sharding, gmoe_sh)
+                ):
+                    gmoe_sh.sync_parameters()
 
             self._invalidate_model_eval_caches()
         except BaseException:

@@ -253,18 +253,23 @@ _ROUTER_TAG = "_g12_orig_router_logits"
 
 
 def _prev_honors_per_group(prev: Any) -> bool:
-    """Only replace a router that itself implements `per_group_norm` (G5 / G8-B2 mirrors of Walnut's method, or a
-    class method that reads the flag); e.g. the ae84b63 class method ignores it, and so must the drop-in."""
+    """Only replace a router that itself implements Walnut StabV1 `per_group_norm` (G5 / G8-B2 mirrors of Walnut's
+    method, or an exact Walnut StabV1 method reading `per_group_norm` + `scale_g` using only `g5._ROUTER_KNOWN_NAMES`);
+    e.g. ae84b63 ignores `per_group_norm`, and `Patch-GMoE-StabV2` uses unit-RMS + groupwise rsqrt softcap."""
     f = getattr(prev, "__func__", prev)
     code = getattr(f, "__code__", None)
     if code is None:
         return False
-    if "per_group_norm" in code.co_names:
-        return True
     try:
         from gb300_speedup_lab.walnut_h4k4_lab import g5_elem_memcpy_fusions as g5
         from gb300_speedup_lab.walnut_h4k4_lab import g8_trunk_bw_fusions as b2
-        return f in (g5._g5_router_logits, b2._g8b2_router_logits)
+        if f in (g5._g5_router_logits, b2._g8b2_router_logits):
+            return True
+        return (
+            "per_group_norm" in code.co_names
+            and "scale_g" in code.co_names
+            and (set(code.co_names) | set(code.co_freevars)) <= g5._ROUTER_KNOWN_NAMES
+        )
     except Exception:  # pragma: no cover
         return False
 
