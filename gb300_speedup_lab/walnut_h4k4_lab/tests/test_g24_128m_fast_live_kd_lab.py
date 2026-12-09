@@ -338,6 +338,8 @@ def test_bench_json_gates_if_present() -> None:
         assert G.g24_iso_gate(r)["pass"], (k, G.g24_iso_gate(r))
         assert r["files_sha256"]["g24_128m_fast_live_kd_lab.py"] == sha
     for k, r in d.items():
+        if k.startswith("student_resume_gpu_parity"):
+            assert r["pass"] and r["files_sha256"]["g24_128m_fast_live_kd_lab.py"] == sha, k
         if k.startswith("bench_") and r.get("status") == "ok":
             assert r["files_sha256"]["g24_128m_fast_live_kd_lab.py"] == sha
             assert r["kd_step"]["finite"] and r["student_only"]["finite"]
@@ -466,3 +468,196 @@ def test_teacher_factory_matches_g20_builder_interface() -> None:
         assert kw in have, kw
     with pytest.raises(ValueError):
         f(torch.device("cpu"), t_len=8)
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# G25-C: student-side geometry (bug-hunter #2928 P2) -- 128M student resumed at 2x resolution and 2x T
+# ---------------------------------------------------------------------------------------------------------------
+def _student_mixers(model: nn.Module, T: int, H: int, W: int) -> tuple[torch.Tensor, torch.Tensor]:
+    from second_opt.vos.attention_3d import FlashAttention3D
+    from second_opt.vos.hyena_nd import HyenaND3D
+
+    g20 = G._lab("g20_phase9_live_kd_bridge")
+    r = g20._raw(model)
+    hy = next(b.mixer for b in r.blocks if isinstance(b.mixer, HyenaND3D))
+    fa = next(b.mixer for b in r.blocks if isinstance(b.mixer, FlashAttention3D))
+    C = int(r.config.d_model)
+    g = torch.Generator().manual_seed(0)
+    x5 = torch.randn(1, T, H, W, C, generator=g)
+    x3 = torch.randn(1, T * H * W, C, generator=g)
+    with torch.no_grad():
+        yh = hy(x5)
+        ya = fa(x3, grid_thw=(T, H, W))
+    return yh, (ya[0] if isinstance(ya, tuple) else ya)
+
+
+@pytest.fixture(scope="module")
+def _student_donor() -> tuple[nn.Module, Path, Path]:
+    pytest.importorskip("second_opt.vos.models")
+    g20 = G._lab("g20_phase9_live_kd_bridge")
+    p7 = G._lab("phase7_128m_online_distill")
+    torch.manual_seed(0)
+    donor = p7.build_phase7_student_128m("cpu", img_size=128, t_len=8, with_qm=True, sm103_stack="none",
+                                         extra_model_kwargs={"hyena_backend": "pytorch"}).eval()
+    G.CACHE.mkdir(parents=True, exist_ok=True)
+    full = G.CACHE / "cpu_test_student_donor_cfg.pt"
+    raw = G.CACHE / "cpu_test_student_donor_raw.pt"
+    torch.save(g20.student_ckpt_payload(donor), full)             # what G20 --save-student now writes
+    torch.save({"student": donor.state_dict()}, raw)                # legacy G20 payload (no model_config)
+    yield donor, full, raw
+    full.unlink(missing_ok=True)
+    raw.unlink(missing_ok=True)
+
+
+def test_student_reload_parity_512_8_to_1024_16_analogue(_student_donor: tuple) -> None:
+    """The real 128M student preset (2H:2G:4A + QM-K2): a 128^2 / T=8 donor resumed by `build_student_128m` for a
+    256^2 / T=16 run (the 512:8 -> 1024:16 resume, scaled to CPU): HyenaND3D and FA3D outputs at T=16 on the 16x16 grid
+    are BITWISE the donor's, via (a) the checkpoint `model_config` and (b) a legacy raw payload + explicit G24-C pins.
+    The old path (built at the runtime geometry, strict load) passes `strict=True` but drifts (negative control)."""
+    g20 = G._lab("g20_phase9_live_kd_bridge")
+    p7 = G._lab("phase7_128m_online_distill")
+    donor, full, raw = _student_donor
+    ref_h, ref_a = _student_mixers(donor, 16, 16, 16)
+    a, ainfo = g20.build_student_128m(torch.device("cpu"), img=256, t_len=16, ckpt=str(full), sm103_stack="none",
+                                      hyena_backend="pytorch")
+    assert ainfo["source"] == "ckpt_model_config" and (ainfo["built_img_size"], ainfo["built_t_len"]) == (128, 8)
+    assert ainfo["geometry"] == g20.teacher_geometry(donor)
+    ah, aa = _student_mixers(a.eval(), 16, 16, 16)
+    assert torch.equal(ah, ref_h) and torch.equal(aa, ref_a)
+    b, binfo = g20.build_student_128m(torch.device("cpu"), img=256, t_len=16, ckpt=str(raw), rope_ref_hw=(8, 8),
+                                      hyena_base_l_cache=(8, 8, 8), sm103_stack="none", hyena_backend="pytorch")
+    assert binfo["source"] == "runtime" and "g24c_pins" in binfo
+    assert binfo["geometry"]["geometry_buffers_sha256"] == ainfo["geometry"]["geometry_buffers_sha256"]
+    bh, ba = _student_mixers(b.eval(), 16, 16, 16)
+    assert torch.equal(bh, ref_h) and torch.equal(ba, ref_a)
+    torch.manual_seed(0)
+    naive = p7.build_phase7_student_128m("cpu", img_size=256, t_len=16, with_qm=True, sm103_stack="none",
+                                         extra_model_kwargs={"hyena_backend": "pytorch"}).eval()
+    naive.load_state_dict(torch.load(raw, weights_only=True)["student"], strict=True)     # passes silently ...
+    nh, na = _student_mixers(naive, 16, 16, 16)
+    assert (nh - ref_h).norm() / ref_h.norm() > 0.05 and (na - ref_a).norm() / ref_a.norm() > 0.05   # ... yet drifts
+
+
+def test_student_builder_defaults_and_preset_guard(_student_donor: tuple, monkeypatch: pytest.MonkeyPatch) -> None:
+    g20 = G._lab("g20_phase9_live_kd_bridge")
+    _donor, full, _raw = _student_donor
+    _m, info = g20.build_student_128m(torch.device("cpu"), img=256, t_len=16, ckpt=None, sm103_stack="none",
+                                      hyena_backend="pytorch", load=False)
+    assert info["source"] == "runtime" and info["geometry"]["t_len"] == 16 and info["geometry"]["img_size"] == 256
+    blob = torch.load(full, weights_only=True)
+    blob["model_preset"] = "corrgdn2_some_other_preset"
+    bad = G.CACHE / "cpu_test_student_bad_preset.pt"
+    torch.save(blob, bad)
+    try:
+        with pytest.raises(ValueError, match="not the 128M student preset"):
+            g20.build_student_128m(torch.device("cpu"), img=256, t_len=16, ckpt=str(bad), sm103_stack="none")
+    finally:
+        bad.unlink(missing_ok=True)
+
+
+def test_bridges_route_student_geometry_and_save_payload() -> None:
+    """G20LiveKDBridge builds the student through `build_student_128m` (default t_len = longest G20 stage, never 8),
+    G24 `make_bridge` passes max(Ts) + the pins, and `--save-student` writes `model_config`."""
+    import inspect
+
+    g20 = G._lab("g20_phase9_live_kd_bridge")
+    src = inspect.getsource(g20.G20LiveKDBridge.__init__)
+    assert "build_student_128m(" in src and "t_len=8" not in src
+    assert "max(t for t, _ in G20_CONFIGS)" in src
+    assert "student_ckpt_payload(" in inspect.getsource(g20.run_train)
+    msrc = inspect.getsource(G.make_bridge)
+    for kw in ("student_t_len=int(max(int(t) for t in Ts))", "student_rope_ref_hw=student_rope_ref_hw",
+               "student_hyena_base_l_cache=student_hyena_base_l_cache"):
+        assert kw in msrc, kw
+
+
+def test_student_pinned_save_rebuild_round_trip_is_bitwise(_student_donor: tuple) -> None:
+    """bug-hunter #2959 P3: a student resumed from a legacy raw payload WITH G24-C pins, saved by
+    `student_ckpt_payload` (which must export the pins), and rebuilt WITHOUT any pin arguments stays bitwise the
+    original donor (two-stage resume chain)."""
+    g20 = G._lab("g20_phase9_live_kd_bridge")
+    donor, _full, raw = _student_donor
+    ref_h, ref_a = _student_mixers(donor, 16, 16, 16)
+    pinned, pinfo = g20.build_student_128m(torch.device("cpu"), img=256, t_len=16, ckpt=str(raw), rope_ref_hw=(8, 8),
+                                           hyena_base_l_cache=(8, 8, 8), sm103_stack="none", hyena_backend="pytorch")
+    payload = g20.student_ckpt_payload(pinned)
+    assert tuple(payload["model_config"]["rope_ref_hw"]) == (8, 8)
+    assert tuple(payload["model_config"]["hyena_base_l_cache"]) == (8, 8, 8)
+    stage2 = G.CACHE / "cpu_test_student_stage2.pt"
+    torch.save(payload, stage2)
+    try:
+        again, ainfo = g20.build_student_128m(torch.device("cpu"), img=256, t_len=16, ckpt=str(stage2),
+                                              sm103_stack="none", hyena_backend="pytorch")
+        assert ainfo["source"] == "ckpt_model_config" and "g24c_pins" in ainfo
+        assert ainfo["geometry"]["geometry_buffers_sha256"] == pinfo["geometry"]["geometry_buffers_sha256"]
+        ah, aa = _student_mixers(again.eval(), 16, 16, 16)
+        assert torch.equal(ah, ref_h) and torch.equal(aa, ref_a)
+    finally:
+        stage2.unlink(missing_ok=True)
+
+
+def test_student_stack_owned_precision_fields_follow_the_requested_stack(_student_donor: tuple,
+                                                                        monkeypatch: pytest.MonkeyPatch) -> None:
+    """carbon #2961 P2: `use_fp8_sdpa` / Gluon-NVFP4 fields come from the REQUESTED `sm103_stack`, never from the
+    checkpoint `model_config` (BF16 <-> NVFP4 resume)."""
+    g20 = G._lab("g20_phase9_live_kd_bridge")
+    p7 = G._lab("phase7_128m_online_distill")
+    from second_opt.vos.attention_3d import FlashAttention3D
+
+    donor, full, _raw = _student_donor
+    blob = torch.load(full, weights_only=True)
+    for fp8 in (False, True):
+        mc = dict(blob["model_config"])
+        mc.update({"use_fp8_sdpa": fp8, "use_gluon_nvfp4_fwd": fp8, "use_gluon_nvfp4_bwd": fp8,
+                   "nvfp4_save_hpre_fp8": fp8})
+        path = G.CACHE / f"cpu_test_student_stack_{int(fp8)}.pt"
+        torch.save({**blob, "model_config": mc}, path)
+        try:
+            seen: dict = {}
+            real = p7.build_phase7_student_128m
+
+            def spy(*a: object, **k: object) -> nn.Module:
+                seen.update(k)
+                return real(*a, **{**k, "sm103_stack": "none"})       # CPU: record, then build without the stack
+
+            monkeypatch.setattr(p7, "build_phase7_student_128m", spy)
+            for stack in ("nvfp4", "bf16"):
+                seen.clear()
+                g20.build_student_128m(torch.device("cpu"), img=256, t_len=16, ckpt=str(path), sm103_stack=stack,
+                                       hyena_backend="pytorch")
+                emk = seen.get("extra_model_kwargs") or {}
+                assert seen["sm103_stack"] == stack
+                assert not (set(emk) & set(g20._STACK_OWNED_CONFIG_KEYS)), (fp8, stack, emk)
+            monkeypatch.setattr(p7, "build_phase7_student_128m", real)
+            # real CPU build ("none" == pure BF16 request): an FP8-SDPA checkpoint must come back with BF16 SDPA
+            m, _ = g20.build_student_128m(torch.device("cpu"), img=256, t_len=16, ckpt=str(path), sm103_stack="none",
+                                          hyena_backend="pytorch")
+            fa = [x for x in g20._raw(m).modules() if isinstance(x, FlashAttention3D)]
+            assert fa and not any(bool(getattr(x, "use_fp8_sdpa", False)) for x in fa)
+        finally:
+            path.unlink(missing_ok=True)
+
+
+def test_teacher_builder_applies_g24c_geometry_from_model_config() -> None:
+    """carbon #2961 P3: a teacher checkpoint whose `model_config` carries G24-C U1/U2 fields (decoupled temporal
+    omega + RoPE ref) is rebuilt bitwise on an UNPATCHED upstream tree (the fields are pinned, not dropped)."""
+    pytest.importorskip("second_opt.vos.models")
+    g20 = G._lab("g20_phase9_live_kd_bridge")
+    g24c = G._lab("g24_u2_hyena_temporal_decouple")
+    donor, path = _donor_ckpt(16, 64)
+    try:
+        g24c.decouple_hyena_temporal_omega(donor, base_l_cache=(16, 4, 4), rope_ref_hw=(4, 4),
+                                           rescale_fresh_init=False)
+        payload = {"model_preset": _DEBUG_PRESET, "model_config": donor.config.to_dict(),
+                   "ema_state_dict": donor.state_dict()}
+        assert payload["model_config"].get("hyena_temporal_decouple") is True
+        torch.save(payload, path)
+        ref_h, ref_a = _mixer_outputs(donor, 16, 8, 8)
+        t, info = g20.build_teacher_base_model(torch.device("cpu"), img=128, t_len=8, ckpt=str(path),
+                                               hyena_backend="pytorch")
+        assert "g24c_pins" in info
+        assert info["geometry"]["geometry_buffers_sha256"] == g20.teacher_geometry(donor)["geometry_buffers_sha256"]
+        th, ta = _mixer_outputs(t, 16, 8, 8)
+        assert torch.equal(th, ref_h) and torch.equal(ta, ref_a)
+    finally:
+        path.unlink(missing_ok=True)

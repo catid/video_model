@@ -1,9 +1,10 @@
 """G24-B: plug-and-play 512^2 / 1024^2 live-KD lab -- the G23-C fast frozen 400M `H4-K4` teacher feeding the G20-B1
 128M `SPRINT-VOS v2 + QM-K2` online student.
 
-Zero edits to `b300_400m_scratch/` or `hyena_attn_128m/`. G23-C and G23-B are imported read-only. G20-B1 gets ONE
-review fix (carbon #2911 / bug-hunter #2912, coordinator #2913): its teacher builder now rebuilds the trained
-construction geometry (`build_teacher_base_model`), which both bridges share. No proprietary deps. Scratch lives under `/home/catid/gb300_runs/alf_128m/cache/tmp_g24b/`.
+Zero edits to `b300_400m_scratch/` or `hyena_attn_128m/`. G23-C and G23-B are imported read-only. G20-B1 carries the
+review fixes (carbon #2911 / bug-hunter #2912 / coordinator #2913; G25-C bug-hunter #2928): its teacher AND student
+builders rebuild the trained construction geometry (`build_teacher_base_model`, `build_student_128m`), shared by
+both bridges. No proprietary deps. Scratch lives under `/home/catid/gb300_runs/alf_128m/cache/tmp_g24b/`.
 
 1. `G24FastTeacher` (a `G20InferenceTeacher`):
    * Built by `build_fast_teacher_400m`, which follows G20-B1's `build_teacher_400m`: G18-C guards before the first
@@ -439,7 +440,8 @@ def make_teacher_factory(spec: FastTeacherSpec, Ts: Sequence[int], built: dict[s
 def make_bridge(dev: torch.device, *, img: int, Ts: Sequence[int], teacher_spec: str = "inf_mxfp8_fp8sdpa_compile",
                 student_stack: str = "nvfp4", compile_student: bool = True, teacher_ckpt: str | None = None,
                 student_ckpt: str | None = None, student_g23b: bool = False, k_mem: int = 16,
-                teacher_rope_ref_hw: Sequence[int] | None = None) -> Any:
+                teacher_rope_ref_hw: Sequence[int] | None = None, student_rope_ref_hw: Sequence[int] | None = None,
+                student_hyena_base_l_cache: Sequence[int] | None = None) -> Any:
     """`G20LiveKDBridge` with the fast teacher (module docstring, section 2)."""
     g20 = _lab("g20_phase9_live_kd_bridge")
     spec = FAST_TEACHERS[teacher_spec]
@@ -450,7 +452,9 @@ def make_bridge(dev: torch.device, *, img: int, Ts: Sequence[int], teacher_spec:
     with _swap_attr(g20, "build_teacher_400m", factory):
         br = Base(dev, img=img, teacher_ckpt=teacher_ckpt, student_ckpt=student_ckpt, compile_student=compile_student,
                   teacher_cuda_graph=cg, student_stack=student_stack, k_mem=k_mem,
-                  teacher_t_len=int(max(int(t) for t in Ts)), teacher_rope_ref_hw=teacher_rope_ref_hw)
+                  teacher_t_len=int(max(int(t) for t in Ts)), teacher_rope_ref_hw=teacher_rope_ref_hw,
+                  student_t_len=int(max(int(t) for t in Ts)), student_rope_ref_hw=student_rope_ref_hw,
+                  student_hyena_base_l_cache=student_hyena_base_l_cache)
     if br.teacher is not built.get("teacher"):
         raise RuntimeError("fast-teacher factory was not used by G20LiveKDBridge")
     br.info["g24"] = {"teacher_spec": asdict(spec), "Ts": list(Ts)}
@@ -631,7 +635,9 @@ def run_bench(a: argparse.Namespace) -> dict[str, Any]:
         with p7.tf32_enabled():
             t0 = time.time()
             br = make_bridge(dev, img=S, Ts=(T,), teacher_spec=a.teacher, student_g23b=a.student_g23b,
-                             teacher_ckpt=a.teacher_ckpt, teacher_rope_ref_hw=a.teacher_rope_ref_hw)
+                             teacher_ckpt=a.teacher_ckpt, teacher_rope_ref_hw=a.teacher_rope_ref_hw,
+                             student_ckpt=a.student_ckpt, student_rope_ref_hw=a.student_rope_ref_hw,
+                             student_hyena_base_l_cache=a.student_hyena_base_l_cache)
             rec["build_s"] = round(time.time() - t0, 1)
             rec["info"] = _jsonable(br.info)
             bat = g20.make_batch(T, mbs, S, dev, 7)
@@ -1013,6 +1019,9 @@ def main(argv: Sequence[str] | None = None) -> None:
     p.add_argument("--student-g23b", action="store_true")
     p.add_argument("--teacher-ckpt", default=None)
     p.add_argument("--teacher-rope-ref-hw", type=int, nargs=2, default=None)
+    p.add_argument("--student-ckpt", default=None)
+    p.add_argument("--student-rope-ref-hw", type=int, nargs=2, default=None)
+    p.add_argument("--student-hyena-base-l-cache", type=int, nargs=3, default=None)
     p.add_argument("--warmup", type=int, default=5)
     p.add_argument("--steps", type=int, default=6)
     p.add_argument("--stream-reps", type=int, default=3)

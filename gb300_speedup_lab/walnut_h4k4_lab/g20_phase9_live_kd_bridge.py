@@ -15,7 +15,8 @@ Teacher (`G20InferenceTeacher`)
   - Outputs are cloned OUTSIDE inference mode, so the student's autograd may save them.
   - `--teacher-ckpt` is loaded (strict) before any patching.
 Student (`G20StudentUnit`, the DDP unit)
-  `build_phase7_student_128m(with_qm=True, sm103_stack=nvfp4)` + regional compile + the fullgraph QM region (as
+  `build_student_128m` (`build_phase7_student_128m(with_qm=True, sm103_stack=nvfp4)` at the trained geometry: the
+  checkpoint's `model_config` when present, else the longest stage T; G24-C U1/U2 pins on request) + regional compile + the fullgraph QM region (as
   `build_phase7_distill_harness`), plus two learned `D_s -> D_t` projections of the decoder's trunk taps (mid trunk
   tap `taps[0]`, decoder-input tap `taps[-1]`). `--student-ckpt` is loaded (strict) before compile.
   Optimizers: the Walnut G3 optimizer + CautiousAdamW on the projections. The production
@@ -632,6 +633,11 @@ def build_teacher_base_model(dev: torch.device, *, img: int, t_len: int, ckpt: s
             model = build_walnut_h4k4_model(WalnutH4K4Config(img_size=int(img), t_len=int(t_len)), device=dev,
                                             extra_kwargs={"layer_pattern": tuple(layer_pattern)})
             info["source"] = "preset"
+    if mcfg is not None and any(mcfg.get(k) is not None for k in _G24C_GEOMETRY_KEYS):
+        # G24-C U1/U2 fields in `model_config` (dropped above on an unpatched upstream `VOSModelConfig`): pin them
+        # exactly as `build_student_128m` does (carbon #2961 P3); an explicit `rope_ref_hw` still wins below.
+        g24c = _lab("g24_u2_hyena_temporal_decouple")
+        info["g24c_pins"] = _jsonable(g24c.apply_checkpoint_coordinate_geometry(model, {"model_config": mcfg}))
     ref = rope_ref_hw if rope_ref_hw is not None else ((mcfg or {}).get("rope_ref_hw") or None)
     if ref is not None:
         info["rope_ref_hw_pinned"] = [int(ref[0]), int(ref[1])]
@@ -640,6 +646,79 @@ def build_teacher_base_model(dev: torch.device, *, img: int, t_len: int, ckpt: s
         info["load"] = load_state_dict_flexible(model, ckpt, prefer_ema=True, hash_file=_is_rank0())
     info["geometry"] = teacher_geometry(model)
     return model, info
+
+
+_G24C_GEOMETRY_KEYS = ("rope_ref_hw", "hyena_base_l_cache", "hyena_base_omega_0_max", "hyena_temporal_decouple")
+# precision / kernel-path fields owned by the REQUESTED `sm103_stack` (carbon #2961 P2): never copied from a
+# checkpoint's `model_config`, so a BF16 checkpoint resumed under nvfp4 gets FP8-SDPA and vice versa.
+_STACK_OWNED_CONFIG_KEYS = ("use_fp8_sdpa", "use_gluon_nvfp4_fwd", "use_gluon_nvfp4_bwd", "nvfp4_save_hpre_fp8")
+
+
+def build_student_128m(dev: torch.device, *, img: int, t_len: int, ckpt: str | None = None,
+                       rope_ref_hw: Sequence[int] | None = None, hyena_base_l_cache: Sequence[int] | None = None,
+                       with_qm: bool = True, sm103_stack: str = "nvfp4", hyena_backend: str | None = None,
+                       load: bool = True, seed: int = 0) -> tuple[nn.Module, dict[str, Any]]:
+    """The 128M SPRINT-VOS v2 + QM-K2 student with its TRAINED construction geometry (G25-C, bug-hunter #2928 P2; the
+    student-side twin of `build_teacher_base_model`).
+    * `ckpt` with `model_config` (train_vos checkpoints, and G20 `--save-student` since G25-C): built by
+      `build_phase7_student_128m` at the checkpoint's own `img_size` / `t_len` with every other `VOSModelConfig` field
+      from `model_config`, except the precision fields owned by the requested `sm103_stack`
+      (`_STACK_OWNED_CONFIG_KEYS`). `t_len`, `img_size` and every non-persistent HyenaND3D coordinate / omega buffer and RoPE
+      grid therefore match the trained student; `strict=True` cannot catch these.
+    * No checkpoint, or a raw state dict: built at the runtime `img` with the given `t_len` (callers pass the longest
+      stage T, never a silent 8).
+    * G24-C U1/U2 pins (`apply_checkpoint_coordinate_geometry`, patched or unpatched upstream) are applied when an
+      explicit override is given (`rope_ref_hw`, `hyena_base_l_cache`: e.g. a raw state dict from a known 512^2 T=8
+      donor resumed at 1024^2 T=16) or when `model_config` carries the G24-C geometry fields.
+    The global RNG is seeded with `seed` before construction (G20's own student-init determinism, unchanged); the
+    weights are then loaded strictly (raw weights preferred, as G20)."""
+    import dataclasses
+
+    from second_opt.vos.models import VOSModelConfig
+
+    from gb300_speedup_lab.alf_128m.alf_module import SLIMB_IC2_128M_BASE_PRESET
+
+    p7 = _lab("phase7_128m_online_distill")
+    preset, mcfg = read_ckpt_model_config(ckpt) if ckpt else (None, None)
+    info: dict[str, Any] = {}
+    emk: dict[str, Any] = {}
+    if mcfg is not None:
+        if preset and str(preset) != SLIMB_IC2_128M_BASE_PRESET:
+            raise ValueError(f"student checkpoint preset {preset!r} is not the 128M student preset "
+                             f"{SLIMB_IC2_128M_BASE_PRESET!r}")
+        valid = {f.name for f in dataclasses.fields(VOSModelConfig)}
+        emk = {k: (tuple(v) if isinstance(v, list) else v) for k, v in mcfg.items()
+               if k in valid and k not in ("preset_name", "hyena_backend", "grad_checkpoint", "img_size", "t_len")
+               and k not in _STACK_OWNED_CONFIG_KEYS}
+        img_b, t_b = int(mcfg.get("img_size", img)), int(mcfg.get("t_len", t_len))
+        info["source"] = "ckpt_model_config"
+    else:
+        img_b, t_b = int(img), int(t_len)
+        info["source"] = "runtime"
+    if hyena_backend is not None:
+        emk["hyena_backend"] = str(hyena_backend)
+    info["built_img_size"], info["built_t_len"] = img_b, t_b
+    torch.manual_seed(int(seed))
+    model = p7.build_phase7_student_128m(dev, img_size=img_b, t_len=t_b, with_qm=with_qm, sm103_stack=sm103_stack,
+                                         extra_model_kwargs=emk or None)
+    cfg_pins = mcfg is not None and any(mcfg.get(k) is not None for k in _G24C_GEOMETRY_KEYS)
+    if rope_ref_hw is not None or hyena_base_l_cache is not None or cfg_pins:
+        g24c = _lab("g24_u2_hyena_temporal_decouple")
+        info["g24c_pins"] = _jsonable(g24c.apply_checkpoint_coordinate_geometry(
+            model, {"model_config": mcfg} if mcfg is not None else None,
+            rope_ref_hw=tuple(int(x) for x in rope_ref_hw) if rope_ref_hw is not None else None,
+            hyena_base_l_cache=tuple(int(x) for x in hyena_base_l_cache) if hyena_base_l_cache is not None else None))
+    if ckpt and load:
+        info["load"] = load_state_dict_flexible(model, ckpt, prefer_ema=False, hash_file=_is_rank0())
+    info["geometry"] = teacher_geometry(model)
+    return model, info
+
+
+def student_ckpt_payload(student: nn.Module) -> dict[str, Any]:
+    """`--save-student` payload WITH `model_preset` / `model_config`, so a later resume at another T or resolution
+    rebuilds the trained geometry (`build_student_128m`)."""
+    cfg = _raw(student).config
+    return {"student": student.state_dict(), "model_preset": str(cfg.preset_name), "model_config": cfg.to_dict()}
 
 
 def build_teacher_400m(dev: torch.device, *, img: int = 512, ckpt: str | None = None, fast_stack: bool = True,
@@ -726,7 +805,9 @@ class G20LiveKDBridge:
                  teacher_ckpt: str | None = None, student_ckpt: str | None = None, compile_student: bool = True,
                  teacher_cuda_graph: bool = True, teacher_fast_stack: bool = True, student_stack: str = "nvfp4",
                  k_mem: int = 16, teacher_t_len: int | None = None,
-                 teacher_rope_ref_hw: Sequence[int] | None = None) -> None:
+                 teacher_rope_ref_hw: Sequence[int] | None = None, student_t_len: int | None = None,
+                 student_rope_ref_hw: Sequence[int] | None = None,
+                 student_hyena_base_l_cache: Sequence[int] | None = None) -> None:
         import torch.distributed as dist
 
         p7 = _lab("phase7_128m_online_distill")
@@ -744,16 +825,18 @@ class G20LiveKDBridge:
                                                                 cuda_graph=teacher_cuda_graph, t_len=teacher_t_len,
                                                                 rope_ref_hw=teacher_rope_ref_hw)
         # (b) student
-        torch.manual_seed(0)
-        stu = p7.build_phase7_student_128m(dev, img_size=img, t_len=8, with_qm=True, sm103_stack=student_stack)
+        stl = int(student_t_len) if student_t_len is not None else max(t for t, _ in G20_CONFIGS)
+        stu, s_base = build_student_128m(dev, img=img, t_len=stl, ckpt=student_ckpt, rope_ref_hw=student_rope_ref_hw,
+                                         hyena_base_l_cache=student_hyena_base_l_cache, with_qm=True,
+                                         sm103_stack=student_stack, seed=0)
         if student_ckpt:
-            self.info["student_ckpt"] = load_state_dict_flexible(stu, student_ckpt, prefer_ema=False, hash_file=_is_rank0())
+            self.info["student_ckpt"] = s_base.get("load")
         qm = _raw(stu).qm_refiner
         self.info["student"] = {"params": int(sum(p.numel() for p in stu.parameters())),
                                 "d_model": int(_raw(stu).config.d_model), "qm_num_queries": int(qm.num_queries),
                                 "qm_n_fg": int(qm.n_fg), "qm_n_bg": int(qm.n_bg),
                                 "qm_carry": str(getattr(qm, "carry_mode", "?")), "k_mem_stream": self.k_mem,
-                                "stack": student_stack}
+                                "stack": student_stack, "base": _jsonable(s_base)}
         self.raw_student = stu
         if compile_student:
             from gb300_speedup_lab.compile_stem.regional_compile import apply_regional_compile
@@ -1224,7 +1307,7 @@ def run_train(a: argparse.Namespace) -> dict[str, Any]:
             kw = {k: bat[k] for k in ("ignore_pixel_mask", "valid_frame_mask", "unknown_void_frames", "sample_weights")}
             losses.append(float(br.step(bat["frames"], bat["prompt_mask"], bat["targets"], **kw)["loss"]))
         if a.save_student and br.rank == 0:
-            torch.save({"student": br.raw_student.state_dict()}, a.save_student)
+            torch.save(student_ckpt_payload(br.raw_student), a.save_student)
     return {"losses": losses, "info": _jsonable(br.info)}
 
 
