@@ -3,7 +3,8 @@
 student (16 queries = 8 FG + 8 BG, convex carry, streamed with K_mem = 16) in ONE process, 512^2 T=8 / T=16.
 
 Teacher (`G20InferenceTeacher`)
-  `build_walnut_h4k4_model(HHAAHHAA)` + Walnut GMoE semantics, then the `prod` base (dense-trunk stack in its eval
+  `build_teacher_base_model` (the trained construction geometry: rebuilt from the checkpoint's `model_config` when
+  present, else the H4-K4 `HHAAHHAA` preset at the longest stage T; optional RoPE reference pin) + Walnut GMoE semantics, then the `prod` base (dense-trunk stack in its eval
   configuration + G1 fusions, as `test_g13_walnut_fast_stack_v1.build_prod_base_400m` / `prepare_fast_teacher`), then
   `walnut_fast_stack_v1` up to rung g14, then regional `fullgraph=True` compile.
   - `eval()` forever and `requires_grad_(False)`. Every forward runs under `torch.inference_mode()` with BF16 autocast.
@@ -548,9 +549,105 @@ def load_state_dict_flexible(model: nn.Module, path: str | os.PathLike, *, stric
     return rep
 
 
+def _rope_modules(model: nn.Module) -> list[nn.Module]:
+    out, seen = [], set()
+    for m in model.modules():
+        if callable(getattr(m, "set_fov_norm_rope", None)) and id(m) not in seen:
+            seen.add(id(m))
+            out.append(m)
+    return out
+
+
+def apply_rope_ref_hw(model: nn.Module, ref_hw: Sequence[int]) -> int:
+    """Pin the FOV-normalised RoPE reference grid on every attention module (e.g. a 512 -> 1024 fork donor's (32, 32),
+    until G24-C U1 persists `rope_ref_hw` in `model_config`)."""
+    mods = _rope_modules(model)
+    for m in mods:
+        m.set_fov_norm_rope(True, ref_hw=(int(ref_hw[0]), int(ref_hw[1])))
+    return len(mods)
+
+
+def teacher_geometry(model: nn.Module) -> dict[str, Any]:
+    """Construction geometry that `state_dict` does NOT carry (so `strict=True` cannot check it): config `t_len` /
+    `img_size` / `fov_norm_rope`, a digest of every non-persistent Hyena coordinate / omega buffer, and every
+    attention module's RoPE reference grid."""
+    cfg = getattr(model, "config", None)
+    h = hashlib.sha256()
+    n_buf = 0
+    for name, mod in model.named_modules():
+        nonpersistent = set(getattr(mod, "_non_persistent_buffers_set", set()))
+        for bn, b in mod.named_buffers(recurse=False):
+            if bn in nonpersistent and isinstance(b, torch.Tensor) and ("coord" in bn or "omega" in bn):
+                h.update(f"{name}.{bn}".encode())
+                h.update(b.detach().float().cpu().contiguous().numpy().tobytes())
+                n_buf += 1
+    refs = sorted({tuple(int(x) for x in m._rope_ref_hw) for m in _rope_modules(model)
+                   if getattr(m, "_rope_ref_hw", None) is not None})
+    return {"t_len": int(getattr(cfg, "t_len", -1)), "img_size": int(getattr(cfg, "img_size", -1)),
+            "fov_norm_rope": bool(getattr(cfg, "fov_norm_rope", False)), "n_geometry_buffers": n_buf,
+            "geometry_buffers_sha256": h.hexdigest()[:16], "rope_ref_hw": [list(r) for r in refs]}
+
+
+def read_ckpt_model_config(ckpt: str | os.PathLike) -> tuple[str | None, dict[str, Any] | None]:
+    """(`model_preset`, `model_config`) of a train_vos checkpoint (`weights_only`, mmap); (None, None) if absent."""
+    payload = torch.load(str(ckpt), map_location="cpu", weights_only=True, mmap=True)
+    if not isinstance(payload, dict):
+        return None, None
+    mcfg = payload.get("model_config")
+    mcfg = dict(mcfg) if isinstance(mcfg, dict) else None
+    preset = payload.get("model_preset") or (mcfg or {}).get("preset_name")
+    return (str(preset) if preset else None), mcfg
+
+
+def build_teacher_base_model(dev: torch.device, *, img: int, t_len: int, ckpt: str | None = None,
+                             rope_ref_hw: Sequence[int] | None = None, hyena_backend: str = "auto",
+                             load: bool = True, layer_pattern: str = "HHAAHHAA") -> tuple[nn.Module, dict[str, Any]]:
+    """The teacher network with its TRAINED construction geometry (G24-B review, carbon #2911 P1 / bug-hunter #2912).
+    * Checkpoint with `model_config` (every train_vos checkpoint): rebuilt exactly as upstream
+      `eval_vos_streaming.load_streaming_model` does (`build_vos_model(preset, **model_config)`). `t_len`,
+      `img_size`, `fov_norm_rope` and every non-persistent Hyena coordinate / omega buffer then match the trained
+      model; `strict=True` cannot catch a mismatch there because none of it is in `state_dict`.
+    * No checkpoint, or a raw state dict: the H4-K4 preset at `img` with the given `t_len` (callers pass the longest
+      stage T, never a silent 8).
+    * `rope_ref_hw` (else `model_config["rope_ref_hw"]` when present) pins the RoPE reference grid. Without either,
+      the grid is the donor's own `img_size // 16`, because the model is built at the donor's `img_size`.
+    The weights are then loaded strictly (EMA preferred)."""
+    import dataclasses
+
+    from second_opt.vos.models import VOSModelConfig, build_vos_model
+
+    from gb300_speedup_lab.walnut_h4k4_lab.stack_435353a_on_h4k4 import WalnutH4K4Config, build_walnut_h4k4_model
+
+    preset, mcfg = read_ckpt_model_config(ckpt) if ckpt else (None, None)
+    info: dict[str, Any] = {}
+    with torch.random.fork_rng(devices=[dev] if dev.type == "cuda" else []):
+        torch.manual_seed(0)
+        if mcfg is not None and preset:
+            valid = {f.name for f in dataclasses.fields(VOSModelConfig)}
+            ov = {k: (tuple(v) if isinstance(v, list) else v) for k, v in mcfg.items()
+                  if k in valid and k not in ("preset_name", "hyena_backend", "grad_checkpoint")}
+            model = build_vos_model(preset, hyena_backend=hyena_backend, grad_checkpoint=False, **ov).to(dev)
+            info["source"], info["preset"] = "ckpt_model_config", preset
+        else:
+            model = build_walnut_h4k4_model(WalnutH4K4Config(img_size=int(img), t_len=int(t_len)), device=dev,
+                                            extra_kwargs={"layer_pattern": tuple(layer_pattern)})
+            info["source"] = "preset"
+    ref = rope_ref_hw if rope_ref_hw is not None else ((mcfg or {}).get("rope_ref_hw") or None)
+    if ref is not None:
+        info["rope_ref_hw_pinned"] = [int(ref[0]), int(ref[1])]
+        info["n_rope_modules_pinned"] = apply_rope_ref_hw(model, ref)
+    if ckpt and load:
+        info["load"] = load_state_dict_flexible(model, ckpt, prefer_ema=True, hash_file=_is_rank0())
+    info["geometry"] = teacher_geometry(model)
+    return model, info
+
+
 def build_teacher_400m(dev: torch.device, *, img: int = 512, ckpt: str | None = None, fast_stack: bool = True,
-                       compile_regions: bool = True, cuda_graph: bool = True) -> tuple[G20InferenceTeacher, dict[str, Any]]:
-    """Frozen 400M H4-K4 teacher (prod base + walnut_fast_stack_v1 g14 + regional compile) under the G18-C guards."""
+                       compile_regions: bool = True, cuda_graph: bool = True, t_len: int | None = None,
+                       rope_ref_hw: Sequence[int] | None = None) -> tuple[G20InferenceTeacher, dict[str, Any]]:
+    """Frozen 400M H4-K4 teacher (prod base + walnut_fast_stack_v1 g14 + regional compile) under the G18-C guards.
+    Geometry: `build_teacher_base_model` (checkpoint `model_config` when present, else `t_len` defaulting to the
+    longest `G20_CONFIGS` stage, plus the optional RoPE reference pin)."""
     T13 = _lab("test_g13_walnut_fast_stack_v1")
     g18c = _lab("g18_inference_mode_cache_fixes")
     from second_opt.vos.gmoe import layers as _gl
@@ -558,9 +655,7 @@ def build_teacher_400m(dev: torch.device, *, img: int = 512, ckpt: str | None = 
     from gb300_speedup_lab.walnut_h4k4_lab import hyena_a_to_h_and_seam_fusions as g1
     from gb300_speedup_lab.walnut_h4k4_lab.stack_435353a_on_h4k4 import (
         H4K4DenseTrunkStackConfig,
-        WalnutH4K4Config,
         apply_walnut_h4k4_dense_trunk_stack,
-        build_walnut_h4k4_model,
     )
 
     info: dict[str, Any] = {}
@@ -570,17 +665,16 @@ def build_teacher_400m(dev: torch.device, *, img: int = 512, ckpt: str | None = 
     info["g18c_guards"] = {"wrapped": len(rep_.get("wrapped", [])), "native": len(rep_.get("native", [])),
                            "installed": bool(g18c.g18_guards_installed())}
     T13._install_walnut_gmoe_semantics()
-    torch.manual_seed(0)
-    model = build_walnut_h4k4_model(WalnutH4K4Config(img_size=img, t_len=8), device=dev,
-                                    extra_kwargs={"layer_pattern": tuple("HHAAHHAA")})
+    tl = int(t_len) if t_len is not None else max(t for t, _ in G20_CONFIGS)
+    model, info["base"] = build_teacher_base_model(dev, img=img, t_len=tl, ckpt=ckpt, rope_ref_hw=rope_ref_hw)
+    if ckpt:
+        info["teacher_ckpt"] = info["base"].get("load")
     for m in model.modules():
         if isinstance(m, _gl.VideoGroupedMoE):
             m.per_group_norm, m.router_logit_scale, m.router_logit_softcap, m.strict_fp32_router = True, 1.0, 3.5, False
             m.router_z_loss_coef = 0.0                       # aux-only; the teacher drops aux losses
         if isinstance(m, _gl.RoutedExperts):
             m.use_gluon_fc2_combine_tma = True
-    if ckpt:
-        info["teacher_ckpt"] = load_state_dict_flexible(model, ckpt, prefer_ema=True, hash_file=_is_rank0())
     model.requires_grad_(False)
     model.eval()
     apply_walnut_h4k4_dense_trunk_stack(model, H4K4DenseTrunkStackConfig(
@@ -631,7 +725,8 @@ class G20LiveKDBridge:
     def __init__(self, dev: torch.device, *, img: int = 512, cfg: G20KDConfig | None = None,
                  teacher_ckpt: str | None = None, student_ckpt: str | None = None, compile_student: bool = True,
                  teacher_cuda_graph: bool = True, teacher_fast_stack: bool = True, student_stack: str = "nvfp4",
-                 k_mem: int = 16) -> None:
+                 k_mem: int = 16, teacher_t_len: int | None = None,
+                 teacher_rope_ref_hw: Sequence[int] | None = None) -> None:
         import torch.distributed as dist
 
         p7 = _lab("phase7_128m_online_distill")
@@ -646,7 +741,8 @@ class G20LiveKDBridge:
         # (a) teacher FIRST: its fast stack installs G13-A + G14-A before any student optimizer / DDP / hook exists
         self.teacher, self.info["teacher"] = build_teacher_400m(dev, img=img, ckpt=teacher_ckpt,
                                                                 fast_stack=teacher_fast_stack,
-                                                                cuda_graph=teacher_cuda_graph)
+                                                                cuda_graph=teacher_cuda_graph, t_len=teacher_t_len,
+                                                                rope_ref_hw=teacher_rope_ref_hw)
         # (b) student
         torch.manual_seed(0)
         stu = p7.build_phase7_student_128m(dev, img_size=img, t_len=8, with_qm=True, sm103_stack=student_stack)
