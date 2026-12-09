@@ -14,6 +14,7 @@ GPU modes (run under `flock -E 98 -w 3600 /tmp/gb300_gpu1.lock`):
   spills   ptxas 0/0/0 B (-O3 and -O3 -lineinfo --regAllocOptLevel=2), divergent barriers, atomics, SMEM per kernel
   traj     same-seed loss trajectory of a fresh trainer with G24 off / on (--g24 0|1)
   gradcos  same weights / batch: per-group parameter-gradient cosine G24 vs nvsubq (+ rerun floor)
+  mixer_profile  G25-A pilot 2: kernel/category profile of one real Hyena mixer fwd+bwd (G24 on), x calls/step
 """
 from __future__ import annotations
 
@@ -271,6 +272,10 @@ def test_eligibility_rules() -> None:
             self.shape, self.dtype, self.is_cuda = shape, dtype, cuda
             self.device = torch.device("cpu")          # matches the CPU kernel / shortcut tensors below
             self._c = contig
+            self._ptr = 0
+
+        def data_ptr(self):
+            return self._ptr
 
         def dim(self):
             return len(self.shape)
@@ -295,6 +300,9 @@ def test_eligibility_rules() -> None:
         assert not M.eligible(ok, torch.zeros(4, 256, 127, 127), sc, 63, 63, 128)                  # FiLM per-sample
         assert M.eligible(ok, k, sc, 64, 63, 128) and not M.eligible(ok, k, sc, 65, 63, 128)          # aliasing bound
         assert M.eligible(ok, k, torch.zeros(0), 63, 63, 128)
+        mis = _Fake((2, 16, 2048, 64, 64))
+        mis._ptr = 2                                     # metadata-only gate: alignment is fixed inside the op
+        assert M.eligible(mis, k, sc, 63, 63, 128) and M.eligible(ok, k, torch.zeros(2049)[1:], 63, 63, 128)
         M._device_ok = lambda dev: False
         assert not M.eligible(ok, k, sc, 63, 63, 128)
     finally:
@@ -332,6 +340,48 @@ def test_patcher_refcount_and_buried() -> None:
     finally:
         hnd.nvsubq_fused_fftconv2d_btchw = base
         M._STATE.update(refs=0, orig=None, buried=False)
+
+
+def test_eligible_metadata_only_and_aligned_helper() -> None:
+    import inspect
+
+    assert "data_ptr" not in inspect.getsource(M.eligible)           # Dynamo-traceable (#2967 P2)
+    base = torch.arange(200, dtype=torch.float32)
+    v = base[1:129]                                                 # 4-byte offset view
+    assert v.data_ptr() % 16 != 0
+    a = M._aligned(v)
+    assert a.data_ptr() % 16 == 0 and torch.equal(a, v)
+    t = torch.arange(64, dtype=torch.float32)
+    assert M._aligned(t) is t                                       # aligned contiguous: no copy
+    nc = torch.arange(128.).reshape(8, 16).t()
+    assert M._aligned(nc).is_contiguous() and torch.equal(M._aligned(nc), nc)
+    assert M._aligned(torch.empty(0)).numel() == 0
+
+
+def test_dropin_fullgraph_trace_cpu_fallthrough() -> None:
+    """`g24_tc_fftconv2d_btchw` (eligibility + fall-through) traces under fullgraph with no graph break."""
+    from torch._dynamo.utils import counters
+
+    seen = []
+
+    def fake_orig(z, k, s, ch, cw, fs):
+        seen.append(1)
+        return z * 2.0
+
+    old = M._STATE["orig"]
+    M._STATE["orig"] = fake_orig
+    try:
+        torch._dynamo.reset()
+        counters.clear()
+        f = torch.compile(lambda z, k, s: M.g24_tc_fftconv2d_btchw(z, k, s, 63, 63, 128), backend="eager", fullgraph=True)
+        z = torch.randn(1, 1, 2, 64, 64)
+        out = f(z, torch.randn(1, 1, 127, 127), torch.randn(2))
+        out2 = f(z, torch.randn(1, 1, 127, 127), torch.randn(2))
+        assert torch.equal(out, z * 2.0) and torch.equal(out2, z * 2.0)
+        assert sum(counters["graph_break"].values()) == 0
+    finally:
+        M._STATE["orig"] = old
+        torch._dynamo.reset()
 
 
 def test_register_fake_shapes() -> None:
@@ -438,8 +488,7 @@ def parity(a: Any) -> dict[str, Any]:
                                        "dk": _plane_worst(out[tag][2], out["ref"][2], 2),
                                        "dsc": _plane_worst(out[tag][3].reshape(-1, 1), out["ref"][3].reshape(-1, 1), 1)}
         r["finite"] = all(bool(torch.isfinite(t).all()) for t in out["tc"])
-        r["zero_plane_exact"] = bool(float((out["tc"][0][0, 0, 1].float() - out["ref"][0][0, 0, 1].float()).abs().max()) == 0.0) \
-            if sc.numel() == 0 else None
+        r["zero_plane_exact"] = bool(float(out["tc"][0][0, 0, 1].float().abs().max()) == 0.0)   # x plane 0 -> y plane exactly 0
         res[name] = r
         print("[g24] parity", name, json.dumps({t: {k2: round(v["rel_l2"], 6) for k2, v in r[t].items()} for t in ("tc", "nvsubq")}),
               "plane_worst tc", json.dumps({k2: round(v, 5) for k2, v in r["tc_plane_worst"].items()}),
@@ -452,7 +501,9 @@ def parity(a: Any) -> dict[str, Any]:
     for tag in ("tc", "nvsubq"):
         res[f"worst_rel_l2_{tag}"] = {nm: max(res[c][tag][nm]["rel_l2"] for c in names) for nm in ("y", "dx", "dk", "dsc")}
         res[f"worst_plane_rel_l2_{tag}"] = {nm: max(res[c][tag + "_plane_worst"][nm] for c in names) for nm in ("y", "dx", "dk", "dsc")}
-    res["pass_lt_0p005"] = all(v < 5e-3 for v in res["worst_rel_l2_tc"].values()) and all(res[c]["finite"] for c in names)
+    res["pass_lt_0p005"] = (all(v < 5e-3 for v in res["worst_rel_l2_tc"].values())
+                            and all(v < 5e-3 for v in res["worst_plane_rel_l2_tc"].values())
+                            and all(res[c]["finite"] and res[c]["zero_plane_exact"] for c in names))
     print("[g24] parity worst tc", res["worst_rel_l2_tc"], "plane", res["worst_plane_rel_l2_tc"], "| nvsubq", res["worst_rel_l2_nvsubq"],
           "plane", res["worst_plane_rel_l2_nvsubq"], "pass", res["pass_lt_0p005"], flush=True)
     return res
@@ -567,6 +618,83 @@ def mixer(a: Any) -> dict[str, Any]:
     return res
 
 
+def _kcat(name: str) -> str:
+    n = name.lower()
+    for cat, keys in (("g24_tc_fft", ("_g24_", "fft2", "fft_c2c", "fft_r2c", "fft_c2r", "vector_fft", "regular_fft")),
+                      ("gemm", ("nvjet", "gemm", "cutlass", "sm100_xmma", "sm90_xmma", "xmma_")),
+                      ("dwconv_short_temporal", ("dw1d", "dw2d", "dwconv", "conv1d", "conv_t")), ("q3_pre_post_gate", ("_q3_",)),
+                      ("norm", ("rmsnorm", "rms_norm", "layer_norm")), ("reduce", ("reduce",)),
+                      ("elementwise_copy", ("elementwise", "copy", "fill", "cat", "index"))):
+        if any(k in n for k in keys):
+            return cat
+    return "other"
+
+
+def mixer_profile(a: Any) -> dict[str, Any]:
+    """Pilot 2 (G25-A): CUDA-kernel profile of ONE real Hyena mixer fwd+bwd at 1024:16 with G24-A1 on (the mixers
+    run eagerly outside the regional-compile regions in production, so this is the production kernel mix);
+    per-category / per-kernel ms per call and x(calls per step)."""
+    from torch.profiler import ProfilerActivity, profile
+
+    tr, G23 = _trainer(a, ga=1, ema=False, compile_regions=False)
+    sys.path.insert(0, str(_HERE))
+    import test_g23_1024_hotspot_fusions_sm103 as T23  # noqa: E402
+
+    dev = tr.dev
+    hy = [b.mixer for b in tr.model.blocks if "Hyena" in type(getattr(b.mixer, "_orig_mod", b.mixer)).__name__]
+    calls_per_step = len(hy) * 2                                  # ga = 2 in production
+    mix = hy[0]
+    args, kwargs = T23._capture_call(tr, mix, 77)
+    M.patch_g24_hyena64_tc_fft()
+    try:
+        def run():
+            x = args[0].detach().clone().requires_grad_(True)
+            mix.zero_grad(set_to_none=True)
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                y = mix(x, *args[1:], **kwargs)
+            y = y[0] if isinstance(y, tuple) else y
+            y.backward(torch.ones_like(y) * 1e-3)
+
+        for _ in range(3):
+            run()
+        torch.cuda.synchronize()
+        ev = [torch.cuda.Event(enable_timing=True) for _ in range(2)]
+        ev[0].record()
+        for _ in range(5):
+            run()
+        ev[1].record()
+        torch.cuda.synchronize()
+        wall = ev[0].elapsed_time(ev[1]) / 5
+        with profile(activities=[ProfilerActivity.CUDA, ProfilerActivity.CPU]) as prof:
+            run()
+            torch.cuda.synchronize()
+    finally:
+        M.unpatch_g24_hyena64_tc_fft()
+    agg: dict[str, list[float]] = {}
+    for e in prof.events():
+        if e.device_type == torch.autograd.DeviceType.CUDA and not e.name.startswith(("DistributedDataParallel.", "Optimizer.", "## ")):
+            v = agg.setdefault(e.name, [0.0, 0])
+            v[0] += (getattr(e, "device_time_total", None) or e.cuda_time_total) / 1000.0
+            v[1] += 1
+    rows = sorted(({"kernel": k[:140], "ms_per_call": round(v[0], 4), "count": v[1], "cat": _kcat(k)} for k, v in agg.items()),
+                  key=lambda r: -r["ms_per_call"])
+    cats: dict[str, float] = {}
+    for r in rows:
+        cats[r["cat"]] = cats.get(r["cat"], 0.0) + r["ms_per_call"]
+    total = sum(cats.values())
+    res = {"calls_per_step": calls_per_step, "wall_ms_per_call_fwd_bwd": round(wall, 3), "kernel_ms_per_call": round(total, 3),
+           "categories_ms_per_call": {k: round(v, 3) for k, v in sorted(cats.items(), key=lambda kv: -kv[1])},
+           "categories_ms_per_step": {k: round(v * calls_per_step, 2) for k, v in sorted(cats.items(), key=lambda kv: -kv[1])},
+           "non_fft_ms_per_step": round((total - cats.get("g24_tc_fft", 0.0)) * calls_per_step, 2),
+           "top_kernels": rows[:40]}
+    res["candidates_ge_10ms_per_step"] = [r for r in rows if r["cat"] != "g24_tc_fft" and r["ms_per_call"] * calls_per_step >= 10.0]
+    print("[g24] mixer_profile", json.dumps({k: res[k] for k in ("wall_ms_per_call_fwd_bwd", "kernel_ms_per_call", "categories_ms_per_step",
+                                                                "non_fft_ms_per_step")}), flush=True)
+    for r in rows[:25]:
+        print("   ", round(r["ms_per_call"] * calls_per_step, 2), "ms/step", r["count"], r["cat"], r["kernel"][:110], flush=True)
+    return res
+
+
 def ab(a: Any) -> dict[str, Any]:
     tr, G23 = _trainer(a, ga=a.ga)
     for i in range(int(a.warmup)):
@@ -630,8 +758,23 @@ def gate(a: Any) -> dict[str, Any]:
     xr, kr, sr = (t.detach().clone().requires_grad_(True) for t in (x, k, sc))
     M.g24_hyena64_conv(xr, kr, sr, 63, 63).float().square().sum().backward()
     r["op_compile_fullgraph_grad_match"] = {n: _rel(p.grad, q.grad)["rel_l2"] for n, p, q in (("x", xx, xr), ("k", kk, kr), ("sc", ss, sr))}
+    # the patched drop-in entry point itself (eligible() + custom op) under fullgraph, twice (no recompile)
+    M.patch_g24_hyena64_tc_fft()
+    try:
+        torch._dynamo.reset()
+        counters.clear()
+        fd = torch.compile(lambda u, v, w: M.g24_tc_fftconv2d_btchw(u, v, w, 63, 63, 128).float().square().sum(), fullgraph=True)
+        xd, kd, sd = (t.detach().clone().requires_grad_(True) for t in (x, k, sc))
+        fd(xd, kd, sd).backward()
+        fd(xd.detach().clone().requires_grad_(True), kd, sd)
+        r["dropin_compile_fullgraph"] = {"graph_breaks": int(sum(counters["graph_break"].values())),
+                                         "frames_compiled": int(counters["stats"].get("unique_graphs", 0)),
+                                         "grad_vs_eager_rel_l2": {n: _rel(p.grad, q.grad)["rel_l2"] for n, p, q in (("x", xd, xr), ("k", kd, kr), ("sc", sd, sr))}}
+    finally:
+        M.unpatch_g24_hyena64_tc_fft()
     r["pass"] = r["graph_breaks"] == 0 and r["losses_finite"] and r["ddp_static_graph"] and r["g24_tc_calls"] > 0 and \
-        max(r["op_compile_fullgraph_grad_match"].values()) < 1e-5
+        max(r["op_compile_fullgraph_grad_match"].values()) < 1e-5 and r["dropin_compile_fullgraph"]["graph_breaks"] == 0 and \
+        r["dropin_compile_fullgraph"]["frames_compiled"] == 1 and max(r["dropin_compile_fullgraph"]["grad_vs_eager_rel_l2"].values()) < 1e-5
     print("[g24] gate", json.dumps(r), flush=True)
     return r
 
@@ -677,7 +820,7 @@ def spills(a: Any) -> dict[str, Any]:
 
 
 def spills_inner() -> None:
-    for (BT, C, ck) in ((2, 2048, 256), (1, 64, 32)):
+    for (BT, C, ck) in ((32, 2048, 256), (2, 2048, 256), (1, 64, 32)):          # BT=32 = production BTS=8
         x, k, sc = _mk(BT, C, ck)
         xx, kk, ss = (t.detach().clone().requires_grad_(True) for t in (x, k, sc))
         M.g24_hyena64_conv(xx, kk, ss, 63, 63).float().sum().backward()
@@ -767,7 +910,7 @@ def cpu_pytest(a: Any) -> dict[str, Any]:
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
-    ap.add_argument("mode", choices=("parity", "micro", "mixer", "ab", "gate", "spills", "spills_inner", "traj", "gradcos", "cpu_pytest"))
+    ap.add_argument("mode", choices=("parity", "micro", "mixer", "ab", "gate", "spills", "spills_inner", "traj", "gradcos", "mixer_profile", "cpu_pytest"))
     ap.add_argument("--g24", type=int, default=1)
     ap.add_argument("--json", default=None)
     ap.add_argument("--key", default=None)
@@ -785,7 +928,7 @@ if __name__ == "__main__":
         sys.exit(0)
     try:
         r = {"parity": parity, "micro": micro, "mixer": mixer, "ab": ab, "gate": gate, "spills": spills,
-             "traj": traj, "gradcos": gradcos, "cpu_pytest": cpu_pytest}[a.mode](a)
+             "traj": traj, "gradcos": gradcos, "mixer_profile": mixer_profile, "cpu_pytest": cpu_pytest}[a.mode](a)
     except BaseException:
         traceback.print_exc()
         raise

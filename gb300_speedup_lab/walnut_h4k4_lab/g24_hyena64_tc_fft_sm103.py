@@ -24,7 +24,7 @@ Re(IFFT2) is exactly the wanted correlation).
 Every channel pair is scaled by a power of two (max |.| in (0.5, 1]) before the FP16 cast and unscaled in FP32, so tiny
 gradients (dy ~ 1e-7) never hit FP16 subnormals and large activations never overflow.
 Ineligible calls (H, W != 64, FiLM per-sample filters, an odd group size, FP32 inputs, non sm_100-class GPUs or
-< 160 KiB opt-in SMEM) fall through to the previous implementation unchanged.
+< 176 KiB opt-in SMEM) fall through to the previous implementation unchanged.
 """
 from __future__ import annotations
 
@@ -51,7 +51,7 @@ HW = 64
 # tuned on GB300 (pilot, [2, 16, 2048, 64, 64]): see the G24-A1 bench JSON
 FWD_CFG = {"KB": 32, "num_warps": 4, "num_stages": 2}
 DK_CFG = {"KWB": 64, "NSPLIT": 4, "num_warps": 8, "num_stages": 3}
-MIN_OPTIN_SMEM = 160 * 1024          # conv ~112 KiB, dK ~152 KiB dynamic SMEM (sm_100 / sm_103 class GPUs only)
+MIN_OPTIN_SMEM = 176 * 1024          # conv 112 KiB, dK 168 KiB dynamic SMEM (sm_100 / sm_103 class GPUs only; #2946)
 
 
 def files_sha256() -> dict[str, str]:
@@ -187,7 +187,8 @@ def _g24_conv_kernel(in_ptr, out_ptr, aux_ptr, dsc_ptr, kf_ptr, sg_ptr, sc_ptr, 
 def _g24_dk_kernel(x_ptr, g_ptr, acc_ptr, b1_ptr, ct_ptr, sit_ptr, C, GS, CK, BT, BTS, KWB: tl.constexpr):
     """acc[s, grp, ri, kh, kw-block] = sum_{bt in split s, pairs of grp} G * conj(X) (unitary-DFT spectra).
     Per iteration the x pair and the dy pair are stacked along M for the w-stage (M = 128) and along N for the
-    h-stage (N = 2 KWB); each channel is power-of-two scaled into FP16 (see below).  kw-block is the fastest grid axis so the
+    h-stage (N = 2 KWB); the four planes are loaded as plain vectorised tiles (G25-A: no pointer-select gather);
+    each channel is power-of-two scaled into FP16 (see below).  kw-block is the fastest grid axis so the
     programs sharing one (x, dy) pair run together (L2 reuse)."""
     jb = tl.program_id(0)
     grp = tl.program_id(1)
@@ -197,9 +198,7 @@ def _g24_dk_kernel(x_ptr, g_ptr, acc_ptr, b1_ptr, ct_ptr, sit_ptr, C, GS, CK, BT
     r64 = tl.arange(0, 64)
     r128 = tl.arange(0, 128)
     rkw = tl.arange(0, KWB)
-    # rows 0..63 <- x plane h, rows 64..127 <- dy plane h (pointer select), cols w
-    off_hw = (r128 % 64)[:, None] * 64 + r64[None, :]
-    is_g = (r128 >= 64)[:, None]
+    o64 = r64[:, None] * 64 + r64[None, :]                                               # one [64 h, 64 w] plane
     boff = r64[:, None] * 128 + (jb * KWB + rkw)[None, :]
     c_b = tl.load(b1_ptr + boff)                                                         # [64 w, KWB]  cos
     si_b = tl.load(b1_ptr + 64 * 128 + boff)                                             # [64 w, KWB]  sin
@@ -215,19 +214,19 @@ def _g24_dk_kernel(x_ptr, g_ptr, acc_ptr, b1_ptr, ct_ptr, sit_ptr, C, GS, CK, BT
         c0 = grp * GS + 2 * (it % npair)
         ok = bt < BT
         base = (bt * C + c0).to(tl.int64) * 4096
-        pa = tl.where(is_g, g_ptr, x_ptr) + base + off_hw
-        a = tl.load(pa, mask=ok, other=0.0).to(tl.float32)                              # [128 (src, h), 64 w]
-        b = tl.load(pa + 4096, mask=ok, other=0.0).to(tl.float32)
+        # four plain (vectorised) plane loads: x_a, x_b, dy_a, dy_b
+        xa = tl.load(x_ptr + base + o64, mask=ok, other=0.0).to(tl.float32)
+        xb = tl.load(x_ptr + base + 4096 + o64, mask=ok, other=0.0).to(tl.float32)
+        ga = tl.load(g_ptr + base + o64, mask=ok, other=0.0).to(tl.float32)
+        gb = tl.load(g_ptr + base + 4096 + o64, mask=ok, other=0.0).to(tl.float32)
         # Per-channel, per-source power-of-two scales with a common product per channel (s_x,c * s_g,c = 2^-(Ex+Eg)
         # for both channels, so G_c conj(X_c) stays exactly weighted); each channel's (x, dy) exponents are balanced
         # by a reciprocal geometric shift d_c, and a channel with an all-zero x or dy (zero dK contribution) is
         # dropped so its magnitude can never swamp its partner in FP16.
-        ra = tl.max(tl.abs(a), axis=1)                                                  # [128] row amax, channel a
-        rb = tl.max(tl.abs(b), axis=1)
-        am_xa = tl.max(tl.where(r128 < 64, ra, 0.0))
-        am_ga = tl.max(tl.where(r128 >= 64, ra, 0.0))
-        am_xb = tl.max(tl.where(r128 < 64, rb, 0.0))
-        am_gb = tl.max(tl.where(r128 >= 64, rb, 0.0))
+        am_xa = tl.max(tl.abs(xa))
+        am_xb = tl.max(tl.abs(xb))
+        am_ga = tl.max(tl.abs(ga))
+        am_gb = tl.max(tl.abs(gb))
         act_a = (am_xa > 0) & (am_ga > 0)
         act_b = (am_xb > 0) & (am_gb > 0)
         e_xa = tl.ceil(tl.log2(tl.maximum(am_xa, 1e-38)))
@@ -245,8 +244,9 @@ def _g24_dk_kernel(x_ptr, g_ptr, acc_ptr, b1_ptr, ct_ptr, sit_ptr, C, GS, CK, BT
         s_ga = tl.where(act_a, tl.exp2(d_a - e_tg), 0.0)
         s_xb = tl.where(act_b, tl.exp2(-(d_b + e_tx)), 0.0)
         s_gb = tl.where(act_b, tl.exp2(d_b - e_tg), 0.0)
-        a16 = (a * tl.where(r128 < 64, s_xa, s_ga)[:, None]).to(tl.float16)
-        b16 = (b * tl.where(r128 < 64, s_xb, s_gb)[:, None]).to(tl.float16)
+        # stack (x, dy) along M: rows (src, h)
+        a16 = tl.reshape(tl.permute(tl.join((xa * s_xa).to(tl.float16), (ga * s_ga).to(tl.float16)), (2, 0, 1)), (128, 64))
+        b16 = tl.reshape(tl.permute(tl.join((xb * s_xb).to(tl.float16), (gb * s_gb).to(tl.float16)), (2, 0, 1)), (128, 64))
         wr = tl.dot(a16, c_b)
         wr = tl.dot(b16, si_b, wr)                                                      # [128 (src, h), KWB]
         wi = tl.dot(b16, c_b)
@@ -276,6 +276,16 @@ def _g24_dk_kernel(x_ptr, g_ptr, acc_ptr, b1_ptr, ct_ptr, sit_ptr, C, GS, CK, BT
 LAST_COMPILED: dict[str, Any] = {}
 
 
+def _aligned(t: torch.Tensor) -> torch.Tensor:
+    """16-byte aligned contiguous view of t (a fresh copy only for a misaligned / non-contiguous view), so only the
+    ptxas-verified aligned kernel specialisations are ever launched (#2948 P3).  Runs inside the custom-op bodies,
+    which Dynamo treats as opaque, so `eligible()` stays metadata-only and fullgraph-traceable (#2967 P2)."""
+    if t.numel() == 0:
+        return t
+    t = t.contiguous()
+    return t if t.data_ptr() % 16 == 0 else t.clone(memory_format=torch.contiguous_format)
+
+
 def _check(x: torch.Tensor, ck: int) -> tuple[int, int, int, int]:
     B, T, C, H, W = x.shape
     if (H, W) != (HW, HW) or not x.is_contiguous() or C % ck != 0 or (C // ck) % 2 != 0:
@@ -286,12 +296,14 @@ def _check(x: torch.Tensor, ck: int) -> tuple[int, int, int, int]:
 def conv_launch(inp: torch.Tensor, kfh: torch.Tensor, sg: torch.Tensor, shortcut: torch.Tensor, *, conj: bool,
                 aux: torch.Tensor | None = None, cfg: dict[str, int] | None = None) -> tuple[torch.Tensor, torch.Tensor | None]:
     cfg = {**FWD_CFG, **(cfg or {})}
+    inp = _aligned(inp)
+    aux = _aligned(aux) if aux is not None else None
     B, T, C, gs = _check(inp, int(kfh.shape[0]))
     m = dft_mats(inp.device)
     out = torch.empty_like(inp)
     has_sc = shortcut.numel() > 0
     if has_sc:
-        shortcut = shortcut.reshape(-1).contiguous()
+        shortcut = _aligned(shortcut.reshape(-1))
     dsc = torch.empty((B * T, C), device=inp.device, dtype=torch.float32) if aux is not None else None
     LAST_COMPILED["conv"] = _g24_conv_kernel[(B * T * C // 2,)](
         inp, out, aux if aux is not None else inp, dsc if dsc is not None else sg, kfh, sg, shortcut if has_sc else sg,
@@ -304,6 +316,7 @@ def conv_launch(inp: torch.Tensor, kfh: torch.Tensor, sg: torch.Tensor, shortcut
 def dk_launch(x: torch.Tensor, dy: torch.Tensor, ck: int, cfg: dict[str, int] | None = None) -> torch.Tensor:
     """-> complex64 [C_k, 128, 128] = sum G * conj(X) over (b, t, channels of the group) (unitary spectra)."""
     cfg = {**DK_CFG, **(cfg or {})}
+    x, dy = _aligned(x), _aligned(dy)
     B, T, C, gs = _check(x, ck)
     bt = B * T
     nsplit = max(1, min(int(cfg["NSPLIT"]), bt))
@@ -473,9 +486,11 @@ def g24_tc_fftconv2d_btchw(z: torch.Tensor, kern_hw: torch.Tensor, shortcut: tor
     """Drop-in for `nvsubq_fused_fftconv2d_btchw` (same signature / semantics; ineligible calls fall through)."""
     passthrough = _STATE["buried"] and _STATE["refs"] == 0
     if (not passthrough) and eligible(z, kern_hw, shortcut, int(crop_h), int(crop_w), int(fft_size)):
-        G24_STATS["tc"] += 1
+        if not torch.compiler.is_compiling():          # eager-only telemetry (no guard / recompile under compile)
+            G24_STATS["tc"] += 1
         return g24_hyena64_conv(z, kern_hw, shortcut, int(crop_h), int(crop_w))
-    G24_STATS["fallback"] += 1
+    if not torch.compiler.is_compiling():
+        G24_STATS["fallback"] += 1
     orig = _STATE["orig"] or _upstream_conv()
     return orig(z, kern_hw, shortcut, crop_h, crop_w, fft_size)
 
