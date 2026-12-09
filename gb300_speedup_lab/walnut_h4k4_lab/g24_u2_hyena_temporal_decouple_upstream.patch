@@ -1,0 +1,1595 @@
+diff --git a/b300_400m_scratch/src/second_opt/vos/attention_3d.py b/b300_400m_scratch/src/second_opt/vos/attention_3d.py
+index f29c7cb..e5a1313 100644
+--- a/b300_400m_scratch/src/second_opt/vos/attention_3d.py
++++ b/b300_400m_scratch/src/second_opt/vos/attention_3d.py
+@@ -6949,7 +6949,7 @@ class _RoPECacheMixin:
+         if hasattr(self, "_asym_rope_tables"):
+             self._asym_rope_tables.clear()
+         if (
+-            getattr(self, "use_3d_rope", False)
++            (getattr(self, "use_3d_rope", False) or getattr(self, "use_2d_rope", False))
+             and getattr(self, "_default_grid_thw", None) is not None
+             and hasattr(self, "_default_rope_cos")
+         ):
+diff --git a/b300_400m_scratch/src/second_opt/vos/data.py b/b300_400m_scratch/src/second_opt/vos/data.py
+index 8cd7c70..6673070 100644
+--- a/b300_400m_scratch/src/second_opt/vos/data.py
++++ b/b300_400m_scratch/src/second_opt/vos/data.py
+@@ -3632,6 +3632,11 @@ class AsyncVOSBatchPrefetcher:
+             )
+             self._gpu_stage_free.append(idx)
+ 
++    @property
++    def clip_t(self) -> int:
++        """Effective output temporal horizon (`T`) yielded by `next_batch()`."""
++        return int(self._slot_t_len)
++
+     @property
+     def batch_size(self) -> int:
+         with self._aug_lock:
+diff --git a/b300_400m_scratch/src/second_opt/vos/hyena_nd.py b/b300_400m_scratch/src/second_opt/vos/hyena_nd.py
+index 4c639df..3489fa0 100644
+--- a/b300_400m_scratch/src/second_opt/vos/hyena_nd.py
++++ b/b300_400m_scratch/src/second_opt/vos/hyena_nd.py
+@@ -10858,6 +10858,64 @@ class BlockDiagonalLearnableOmegaSIREN3D(nn.Module):
+         else:
+             self.film_mlp = None
+ 
++    def set_base_geometry(
++        self,
++        l_cache: tuple[int, int, int],
++        *,
++        omega_0_min: float | None = None,
++        omega_0_max: float | None = None,
++        rescale_fresh_init: bool = False,
++    ) -> None:
++        """Update non-persistent SIREN coordinate axes & omega_0_const (0 state_dict keys added)."""
++        if len(l_cache) != 3 or any(int(L) < 1 for L in l_cache) or max(int(L) for L in l_cache) < 2:
++            raise ValueError(f"l_cache must be 3 ints >= 1 with max >= 2, got {l_cache}")
++        val_min: float | None = None
++        if omega_0_min is not None:
++            val_min = float(omega_0_min)
++            if not (math.isfinite(val_min) and val_min > 0.0):
++                raise ValueError(f"omega_0_min must be finite and > 0, got {omega_0_min!r}")
++        val_max: float | None = None
++        if omega_0_max is not None:
++            val_max = float(omega_0_max)
++            if not (math.isfinite(val_max) and val_max > 0.0):
++                raise ValueError(f"omega_0_max must be finite and > 0, got {omega_0_max!r}")
++        old_l_cache = self.l_cache
++        new_l_cache = (int(l_cache[0]), int(l_cache[1]), int(l_cache[2]))
++        dev = self.coord_t.device
++        with torch.inference_mode(False), torch.no_grad():
++            self.l_cache = new_l_cache
++            for ax, L in zip(("coord_t", "coord_h", "coord_w"), new_l_cache):
++                coords_1d = (
++                    torch.zeros(1, dtype=torch.float32, device=dev)
++                    if L == 1
++                    else torch.linspace(-1.0, 1.0, 2 * L - 1, dtype=torch.float32, device=dev)
++                )
++                self.register_buffer(ax, coords_1d, persistent=False)
++            self.coord_step_t = 1.0 / max(new_l_cache[0] - 1, 1)
++            self.coord_step_h = 1.0 / max(new_l_cache[1] - 1, 1)
++            self.coord_step_w = 1.0 / max(new_l_cache[2] - 1, 1)
++            if val_min is not None:
++                self.omega_0_min = val_min
++            if val_max is not None:
++                self.omega_0_max = val_max
++                self.omega_const_val = 2.0 * math.pi * self.omega_0_max
++                self.omega_0_const.fill_(self.omega_const_val)
++                if self.apply_lr_scale:
++                    lr_s = 1.0 / self.omega_const_val
++                    self.pos_linear.weight._lr_scale = lr_s  # type: ignore[attr-defined]
++                    self.pos_linear.bias._lr_scale = lr_s  # type: ignore[attr-defined]
++            if rescale_fresh_init:
++                omega_blk = torch.linspace(
++                    self.omega_0_min, self.omega_0_max, self.num_blocks, dtype=torch.float32, device=dev
++                )
++                scale_init = (omega_blk / self.omega_0_max).repeat_interleave(self.hidden_dim // self.num_blocks)
++                self.omega_0_scale.copy_(
++                    scale_init.clamp(self.omega_scale_min, self.omega_scale_max).to(dtype=self.omega_0_scale.dtype)
++                )
++                if new_l_cache != old_l_cache:
++                    ratio = math.sqrt(float(math.prod(old_l_cache)) / float(math.prod(new_l_cache)))
++                    self.out_linear.weight.mul_(ratio)
++
+     @staticmethod
+     def _block_mask(out_d: int, in_d: int, num_blocks: int, off_scale: float) -> torch.Tensor:
+         mask = torch.full((out_d, in_d), float(off_scale), dtype=torch.float32)
+@@ -10985,6 +11043,8 @@ class TemporalKernel1D(nn.Module):
+         self.hidden_dim = int(hidden_dim)
+         self.num_layers = max(int(num_layers), 1)
+         self.num_blocks = math.gcd(int(num_blocks), math.gcd(self.hidden_dim, self.out_dim))
++        self.local_omega_0_min = float(omega_0_min)
++        self.local_omega_0_max = float(omega_0_max)
+         self.omega_0_max = float(shared_omega_0_max if shared_omega_0_max is not None else omega_0_max)
+         self.omega_scale_min = float(omega_scale_min)
+         self.omega_scale_max = float(omega_scale_max)
+@@ -11090,6 +11150,68 @@ class TemporalKernel1D(nn.Module):
+         self.shortcut_t = nn.Parameter(torch.ones(self.d_model))
+         self.shortcut_t._no_weight_decay = True  # type: ignore[attr-defined]
+ 
++    def set_base_geometry(
++        self,
++        l_cache_t: int,
++        *,
++        shared_omega_0_max: float | None = None,
++        local_omega_0_min: float | None = None,
++        local_omega_0_max: float | None = None,
++        rescale_fresh_init: bool = False,
++    ) -> None:
++        """Update non-persistent 1D temporal coordinate axis, min_std, & omega_0_const (0 state_dict keys)."""
++        val_shared: float | None = None
++        if shared_omega_0_max is not None:
++            val_shared = float(shared_omega_0_max)
++            if not (math.isfinite(val_shared) and val_shared > 0.0):
++                raise ValueError(f"shared_omega_0_max must be finite and > 0, got {shared_omega_0_max!r}")
++        val_lmin: float | None = None
++        if local_omega_0_min is not None:
++            val_lmin = float(local_omega_0_min)
++            if not (math.isfinite(val_lmin) and val_lmin > 0.0):
++                raise ValueError(f"local_omega_0_min must be finite and > 0, got {local_omega_0_min!r}")
++        val_lmax: float | None = None
++        if local_omega_0_max is not None:
++            val_lmax = float(local_omega_0_max)
++            if not (math.isfinite(val_lmax) and val_lmax > 0.0):
++                raise ValueError(f"local_omega_0_max must be finite and > 0, got {local_omega_0_max!r}")
++        old_lt = self.l_cache_t
++        new_lt = max(int(l_cache_t), 1)
++        dev = self.coord_t.device
++        with torch.inference_mode(False), torch.no_grad():
++            self.l_cache_t = new_lt
++            coords_1d = (
++                torch.zeros(1, dtype=torch.float32, device=dev)
++                if new_lt == 1
++                else torch.linspace(-1.0, 1.0, 2 * new_lt - 1, dtype=torch.float32, device=dev)
++            )
++            self.register_buffer("coord_t", coords_1d, persistent=False)
++            self.coord_step = 1.0 / max(new_lt - 1, 1)
++            max_kt = max(2 * new_lt - 1, 3)
++            min_step = 2.0 / (max_kt - 1)
++            self.min_std = min_step * math.sqrt(-1.0 / (2.0 * math.log(0.1)))
++            if val_lmin is not None:
++                self.local_omega_0_min = val_lmin
++            if val_lmax is not None:
++                self.local_omega_0_max = val_lmax
++            self.omega_0_max = float(val_shared if val_shared is not None else self.local_omega_0_max)
++            self.omega_const_val = 2.0 * math.pi * self.omega_0_max
++            self.omega_0_const.fill_(self.omega_const_val)
++            if self.apply_lr_scale:
++                lr_s = 1.0 / self.omega_const_val
++                self.pos_linear.weight._lr_scale = lr_s  # type: ignore[attr-defined]
++                self.pos_linear.bias._lr_scale = lr_s  # type: ignore[attr-defined]
++            if rescale_fresh_init:
++                omega_blk = torch.linspace(
++                    self.local_omega_0_min, self.local_omega_0_max, self.num_blocks, dtype=torch.float32, device=dev
++                )
++                scale_init = (omega_blk / self.omega_0_max).repeat_interleave(self.hidden_dim // self.num_blocks)
++                self.omega_0_scale.copy_(
++                    scale_init.clamp(self.omega_scale_min, self.omega_scale_max).to(dtype=self.omega_0_scale.dtype)
++                )
++                if new_lt != old_lt:
++                    self.out_linear.weight.mul_(math.sqrt(float(max(old_lt, 1)) / float(max(new_lt, 1))))
++
+     def coords_for_T(self, T: int) -> torch.Tensor:
+         LT = self.l_cache_t
+         if T <= LT:
+@@ -11162,6 +11284,7 @@ class BlockAlignedGaussianMask3D(nn.Module):
+     ) -> None:
+         super().__init__()
+         self.num_channels = int(num_channels)
++        self._min_atten_step = float(min_atten_step)
+         min_step = 2.0 / (max_kernel_size - 1)
+         self.min_std = min_step * math.sqrt(-1.0 / (2.0 * math.log(min_atten_step)))
+         self.max_std = 1.0 * math.sqrt(-1.0 / (2.0 * math.log(max_atten_limit)))
+@@ -11176,6 +11299,11 @@ class BlockAlignedGaussianMask3D(nn.Module):
+         self.std_param = nn.Parameter(torch.stack(ramps, dim=0))  # [3, C]
+         self.std_param._no_weight_decay = True  # type: ignore[attr-defined]
+ 
++    def set_max_kernel_size(self, max_kernel_size: int) -> None:
++        """Update Gaussian min_std clamp bound for new base spatial kernel size (0 state_dict keys)."""
++        min_step = 2.0 / max(int(max_kernel_size) - 1, 1)
++        self.min_std = min_step * math.sqrt(-1.0 / (2.0 * math.log(self._min_atten_step)))
++
+     def _clamped_std(self) -> torch.Tensor:
+         # Pure functional inward-recovery clamp (torch.compile / DDP / CUDA-graph safe; zero dead boundary trap)
+         return clamp_with_inward_grad(self.std_param, self.min_std, self.max_std)
+@@ -11251,6 +11379,9 @@ class HyenaND3D(nn.Module):
+         temporal_kernel_num_layers: int = 2,
+         out_linear_lr_scale: float = 1.0,
+         allow_reduced_precision: bool = True,
++        base_l_cache: tuple[int, int, int] | None = None,
++        temporal_decouple: bool = False,
++        temporal_omega_0_max: float | None = None,
+     ) -> None:
+         super().__init__()
+         if backend not in ("auto", "triton", "pytorch"):
+@@ -11265,10 +11396,22 @@ class HyenaND3D(nn.Module):
+                 f"Unsupported short_conv_mode={short_conv_mode!r}; "
+                 "choose '3d', 'separable', 'spatial_2d', or 'none'"
+             )
++        if omega_0_min is not None and not (math.isfinite(float(omega_0_min)) and float(omega_0_min) > 0.0):
++            raise ValueError(f"omega_0_min must be finite and > 0, got {omega_0_min!r}")
++        if omega_0_max is not None and not (math.isfinite(float(omega_0_max)) and float(omega_0_max) > 0.0):
++            raise ValueError(f"omega_0_max must be finite and > 0, got {omega_0_max!r}")
++        if temporal_omega_0_max is not None and not (
++            math.isfinite(float(temporal_omega_0_max)) and float(temporal_omega_0_max) > 0.0
++        ):
++            raise ValueError(f"temporal_omega_0_max must be finite and > 0, got {temporal_omega_0_max!r}")
+         self.d_model = int(d_model)
+         self.d_in = self.d_model if d_in is None else int(d_in)
+         self.use_out_proj = bool(use_out_proj)
+-        self.l_cache = (int(l_cache[0]), int(l_cache[1]), int(l_cache[2]))
++        self._construction_l_cache = (int(l_cache[0]), int(l_cache[1]), int(l_cache[2]))
++        eff_base = base_l_cache if base_l_cache is not None else l_cache
++        self.l_cache = (int(eff_base[0]), int(eff_base[1]), int(eff_base[2]))
++        self.base_l_cache = self.l_cache
++        self.temporal_decouple = bool(temporal_decouple)
+         self.film_mode = film_mode
+         self.spatial_temporal_mode = spatial_temporal_mode
+         self.causal_temporal = bool(causal_temporal or spatial_temporal_mode == "2d_plus_1d_causal")
+@@ -11395,6 +11538,11 @@ class HyenaND3D(nn.Module):
+         if is_factorized:
+             t_max_k = max(2 * self.l_cache[0] - 1, 3)
+             t_scale = t_max_k / 29.0
++            eff_shared_omega: float | None = (
++                float(temporal_omega_0_max)
++                if temporal_omega_0_max is not None
++                else (None if self.temporal_decouple else self.kernel_gen.omega_0_max)
++            )
+             self.temporal_kernel = TemporalKernel1D(
+                 d_model=self.d_model,
+                 out_dim=self.kernel_channels,
+@@ -11404,7 +11552,7 @@ class HyenaND3D(nn.Module):
+                 num_blocks=num_blocks,
+                 omega_0_min=max(0.5, 1.0 * t_scale),
+                 omega_0_max=max(3.0, 12.0 * t_scale),
+-                shared_omega_0_max=self.kernel_gen.omega_0_max,
++                shared_omega_0_max=eff_shared_omega,
+                 off_block_scale=off_block_scale,
+                 init_extent_t=init_extent[0],
+                 film_cond_dim=self.d_in if film_mode != "none" else None,
+@@ -11429,6 +11577,64 @@ class HyenaND3D(nn.Module):
+         """Clear cached eval-mode SIREN/mask/FFT filters (call after weight/EMA swaps)."""
+         self._eval_filter_cache.clear()
+ 
++    def set_base_geometry(
++        self,
++        base_l_cache: tuple[int, int, int],
++        *,
++        temporal_decouple: bool | None = None,
++        spatial_omega_0_max: float | None = None,
++        temporal_omega_0_max: float | None = None,
++        rescale_fresh_init: bool = False,
++    ) -> None:
++        """Update immutable SIREN/Gaussian construction geometry & temporal omega coupling (0 state_dict keys)."""
++        new_base = (int(base_l_cache[0]), int(base_l_cache[1]), int(base_l_cache[2]))
++        if len(new_base) != 3 or any(v < 1 for v in new_base) or max(new_base) < 2:
++            raise ValueError(f"base_l_cache must be 3 ints >= 1 with max >= 2, got {base_l_cache}")
++        if spatial_omega_0_max is not None and not (
++            math.isfinite(float(spatial_omega_0_max)) and float(spatial_omega_0_max) > 0.0
++        ):
++            raise ValueError(f"spatial_omega_0_max must be finite and > 0, got {spatial_omega_0_max!r}")
++        if temporal_omega_0_max is not None and not (
++            math.isfinite(float(temporal_omega_0_max)) and float(temporal_omega_0_max) > 0.0
++        ):
++            raise ValueError(f"temporal_omega_0_max must be finite and > 0, got {temporal_omega_0_max!r}")
++        is_factorized = self.spatial_temporal_mode != "3d"
++        spatial_l_cache = (1, new_base[1], new_base[2]) if is_factorized else new_base
++        max_k = 2 * max(new_base[1], new_base[2]) - 1
++        dim_factor = 1.0 if is_factorized else math.sqrt(3.0 / 2.0)
++        m_scale = (max_k / 29.0) * dim_factor
++        sp_max = float(spatial_omega_0_max) if spatial_omega_0_max is not None else (12.0 * m_scale)
++        sp_min = sp_max / 12.0
++        self.kernel_gen.set_base_geometry(
++            spatial_l_cache,
++            omega_0_min=sp_min,
++            omega_0_max=sp_max,
++            rescale_fresh_init=rescale_fresh_init,
++        )
++        self.mask.set_max_kernel_size(2 * max(spatial_l_cache) - 1)
++        if temporal_decouple is not None:
++            self.temporal_decouple = bool(temporal_decouple)
++        if self.temporal_kernel is not None:
++            t_max_k = max(2 * new_base[0] - 1, 3)
++            t_scale = t_max_k / 29.0
++            t_min = max(0.5, 1.0 * t_scale)
++            t_max = max(3.0, 12.0 * t_scale)
++            eff_shared = (
++                float(temporal_omega_0_max)
++                if temporal_omega_0_max is not None
++                else (None if self.temporal_decouple else self.kernel_gen.omega_0_max)
++            )
++            self.temporal_kernel.set_base_geometry(
++                new_base[0],
++                shared_omega_0_max=eff_shared,
++                local_omega_0_min=t_min,
++                local_omega_0_max=t_max,
++                rescale_fresh_init=rescale_fresh_init,
++            )
++        self.l_cache = new_base
++        self.base_l_cache = new_base
++        self.clear_eval_filter_cache()
++
+     def train(self, mode: bool = True) -> HyenaND3D:
+         if mode and self._eval_filter_cache:
+             self._eval_filter_cache.clear()
+@@ -12280,6 +12486,11 @@ class HyenaND3D(nn.Module):
+             )
+ 
+         siren_lr_scale = 1.0 / (2.0 * math.pi * self.kernel_gen.omega_0_max) if self.kernel_gen.apply_lr_scale else 1.0
++        temporal_siren_lr_scale = (
++            1.0 / (2.0 * math.pi * self.temporal_kernel.omega_0_max)
++            if (self.temporal_kernel is not None and self.temporal_kernel.apply_lr_scale)
++            else None
++        )
+         return {
+             "matrix_params": matrix_params,
+             "aux_siren_pos": aux_siren_pos,
+@@ -12287,11 +12498,41 @@ class HyenaND3D(nn.Module):
+             "aux_film_wd": aux_film_wd,
+             "aux_decay": aux_decay,
+             "siren_pos_lr_scale": siren_lr_scale,
++            "temporal_siren_pos_lr_scale": temporal_siren_lr_scale,
+             "film_weight_decay": self.kernel_gen.film_weight_decay,
+             "out_linear_lr_scale": self.out_linear_lr_scale,
+         }
+ 
+ 
++def set_hyena_base_geometry(
++    model: nn.Module,
++    base_l_cache: tuple[int, int, int],
++    *,
++    temporal_decouple: bool | None = None,
++    spatial_omega_0_max: float | None = None,
++    temporal_omega_0_max: float | None = None,
++    rescale_fresh_init: bool = False,
++) -> int:
++    """Update base SIREN/Gaussian geometry & temporal omega coupling across all `HyenaND3D` modules in `model`."""
++    count = 0
++    seen: set[int] = set()
++    for mod in model.modules():
++        orig = getattr(mod, "_orig_mod", mod)
++        if id(orig) in seen:
++            continue
++        seen.add(id(orig))
++        if isinstance(orig, HyenaND3D):
++            orig.set_base_geometry(
++                base_l_cache,
++                temporal_decouple=temporal_decouple,
++                spatial_omega_0_max=spatial_omega_0_max,
++                temporal_omega_0_max=temporal_omega_0_max,
++                rescale_fresh_init=rescale_fresh_init,
++            )
++            count += 1
++    return count
++
++
+ def invalidate_eval_filter_cache(model: nn.Module) -> int:
+     """Clear eval-mode static SIREN+mask+FFT filter caches across all `HyenaND3D` modules in `model`.
+ 
+@@ -12323,6 +12564,7 @@ __all__ = [
+     "hyena_q3_post_fft_mxfp8_wo",
+     "hyena_q3_pre_fft",
+     "invalidate_eval_filter_cache",
++    "set_hyena_base_geometry",
+     "triton_crop_cast_add_shortcut_safe",
+     "triton_crop_cast_safe",
+     "triton_hyena_fftconv2d_640",
+diff --git a/b300_400m_scratch/src/second_opt/vos/models.py b/b300_400m_scratch/src/second_opt/vos/models.py
+index e396086..e3e7220 100644
+--- a/b300_400m_scratch/src/second_opt/vos/models.py
++++ b/b300_400m_scratch/src/second_opt/vos/models.py
+@@ -223,6 +223,10 @@ class VOSModelConfig:
+     temporal_rope: bool = True
+     rope_mode: Literal["auto", "3d", "2d_spatial", "none"] = "auto"
+     fov_norm_rope: bool = False
++    rope_ref_hw: tuple[int, int] | None = None
++    hyena_base_l_cache: tuple[int, int, int] | None = None
++    hyena_base_omega_0_max: float | None = None
++    hyena_temporal_decouple: bool = False
+     num_registers: int = 0
+     spatial_temporal_mode: Literal["3d", "2d_plus_1d_bidir", "2d_plus_1d_causal"] = "3d"
+     kernel_groups: int = 0
+@@ -8777,6 +8781,10 @@ class VOSHybridBlock(nn.Module):
+         temporal_rope: bool = True,
+         rope_mode: Literal["auto", "3d", "2d_spatial", "none"] = "auto",
+         fov_norm_rope: bool = False,
++        rope_ref_hw: tuple[int, int] | None = None,
++        hyena_base_l_cache: tuple[int, int, int] | None = None,
++        hyena_base_omega_0_max: float | None = None,
++        hyena_temporal_decouple: bool = False,
+         kernel_hidden_dim: int = 64,
+         kernel_num_layers: int = 3,
+         num_blocks: int = 8,
+@@ -8831,6 +8839,19 @@ class VOSHybridBlock(nn.Module):
+                 hyena_extra["short_conv_mode"] = short_conv_mode
+             if "out_linear_lr_scale" in hyena_sig:
+                 hyena_extra["out_linear_lr_scale"] = float(out_linear_lr_scale)
++            if "base_l_cache" in hyena_sig and hyena_base_l_cache is not None:
++                hyena_extra["base_l_cache"] = (
++                    int(hyena_base_l_cache[0]),
++                    int(hyena_base_l_cache[1]),
++                    int(hyena_base_l_cache[2]),
++                )
++            if "temporal_decouple" in hyena_sig and bool(hyena_temporal_decouple):
++                hyena_extra["temporal_decouple"] = True
++            if hyena_base_omega_0_max is not None:
++                if "omega_0_max" in hyena_sig:
++                    hyena_extra["omega_0_max"] = float(hyena_base_omega_0_max)
++                if "omega_0_min" in hyena_sig:
++                    hyena_extra["omega_0_min"] = float(hyena_base_omega_0_max) / 12.0
+             self.mixer: nn.Module = HyenaND3D(
+                 d_model=d_model,
+                 l_cache=l_cache,
+@@ -8847,6 +8868,11 @@ class VOSHybridBlock(nn.Module):
+                 **hyena_extra,
+             )
+         elif kind == "A":
++            eff_rope_ref = (
++                (int(rope_ref_hw[0]), int(rope_ref_hw[1]))
++                if rope_ref_hw is not None
++                else (int(l_cache[1]), int(l_cache[2]))
++            )
+             eff_rope_mode = rope_mode
+             if eff_rope_mode == "auto":
+                 if not use_3d_rope:
+@@ -8865,12 +8891,12 @@ class VOSHybridBlock(nn.Module):
+                 fa_extra["temporal_rope"] = eff_rope_mode == "3d"
+             if "fov_norm_rope" in fa_sig:
+                 fa_extra["fov_norm_rope"] = bool(fov_norm_rope)
+-            if "rope_ref_hw" in fa_sig and fov_norm_rope:
+-                fa_extra["rope_ref_hw"] = (int(l_cache[1]), int(l_cache[2]))
+-            if "ref_hw" in fa_sig and fov_norm_rope:
+-                fa_extra["ref_hw"] = (int(l_cache[1]), int(l_cache[2]))
+-            if "fov_ref_hw" in fa_sig and fov_norm_rope:
+-                fa_extra["fov_ref_hw"] = (int(l_cache[1]), int(l_cache[2]))
++            if "rope_ref_hw" in fa_sig and (fov_norm_rope or rope_ref_hw is not None):
++                fa_extra["rope_ref_hw"] = eff_rope_ref
++            if "ref_hw" in fa_sig and (fov_norm_rope or rope_ref_hw is not None):
++                fa_extra["ref_hw"] = eff_rope_ref
++            if "fov_ref_hw" in fa_sig and (fov_norm_rope or rope_ref_hw is not None):
++                fa_extra["fov_ref_hw"] = eff_rope_ref
+             if "asym_kv_pool" in fa_sig:
+                 fa_extra["asym_kv_pool"] = bool(asym_kv_pool)
+             if "asym_kv_min_hw" in fa_sig:
+@@ -8897,6 +8923,11 @@ class VOSHybridBlock(nn.Module):
+         elif kind == "G":
+             from second_opt.vos.gdn2 import FrameChunkGatedDeltaNet2
+ 
++            eff_rope_ref = (
++                (int(rope_ref_hw[0]), int(rope_ref_hw[1]))
++                if rope_ref_hw is not None
++                else (int(l_cache[1]), int(l_cache[2]))
++            )
+             eff_rope_g = rope_mode
+             if eff_rope_g == "auto":
+                 eff_rope_g = "none" if not use_3d_rope else ("2d_spatial" if not temporal_rope else "3d")
+@@ -8912,8 +8943,8 @@ class VOSHybridBlock(nn.Module):
+                 gdn_kw["default_grid_thw"] = l_cache
+             if "fov_norm_rope" in gdn_sig:
+                 gdn_kw["fov_norm_rope"] = bool(fov_norm_rope)
+-            if "rope_ref_hw" in gdn_sig and fov_norm_rope:
+-                gdn_kw["rope_ref_hw"] = (int(l_cache[1]), int(l_cache[2]))
++            if "rope_ref_hw" in gdn_sig and (fov_norm_rope or rope_ref_hw is not None):
++                gdn_kw["rope_ref_hw"] = eff_rope_ref
+             if "rms_norm_eps" in gdn_sig:
+                 gdn_kw["rms_norm_eps"] = rms_norm_eps
+             if "backend" in gdn_sig:
+@@ -8938,6 +8969,11 @@ class VOSHybridBlock(nn.Module):
+         elif kind == "Y":
+             from second_opt.vos.yaad_ettt import YaadETTTMemoryBlock
+ 
++            eff_rope_ref = (
++                (int(rope_ref_hw[0]), int(rope_ref_hw[1]))
++                if rope_ref_hw is not None
++                else (int(l_cache[1]), int(l_cache[2]))
++            )
+             eff_rope_y = rope_mode
+             if eff_rope_y == "auto":
+                 eff_rope_y = "none" if not use_3d_rope else ("2d_spatial" if not temporal_rope else "3d")
+@@ -8958,8 +8994,8 @@ class VOSHybridBlock(nn.Module):
+                 "rms_norm_eps": rms_norm_eps,
+                 "backend": hyena_backend,
+             }
+-            if "rope_ref_hw" in yaad_sig and fov_norm_rope:
+-                yaad_kw["rope_ref_hw"] = (int(l_cache[1]), int(l_cache[2]))
++            if "rope_ref_hw" in yaad_sig and (fov_norm_rope or rope_ref_hw is not None):
++                yaad_kw["rope_ref_hw"] = eff_rope_ref
+             yaad_kw = {k: v for k, v in yaad_kw.items() if k in yaad_sig}
+             self.mixer = YaadETTTMemoryBlock(**yaad_kw)
+             self._gdn2_accepts_vis = False
+@@ -12833,6 +12869,10 @@ class IsoHyenaFPN(BaseVOSModel):
+                     temporal_rope=config.temporal_rope,
+                     rope_mode=config.rope_mode,
+                     fov_norm_rope=config.fov_norm_rope,
++                    rope_ref_hw=config.rope_ref_hw,
++                    hyena_base_l_cache=config.hyena_base_l_cache,
++                    hyena_base_omega_0_max=config.hyena_base_omega_0_max,
++                    hyena_temporal_decouple=config.hyena_temporal_decouple,
+                     kernel_hidden_dim=config.kernel_hidden_dim,
+                     kernel_num_layers=config.kernel_num_layers,
+                     num_blocks=config.num_blocks,
+@@ -16396,6 +16436,10 @@ class CorrHyena4D(BaseVOSModel):
+                     temporal_rope=config.temporal_rope,
+                     rope_mode=config.rope_mode,
+                     fov_norm_rope=config.fov_norm_rope,
++                    rope_ref_hw=config.rope_ref_hw,
++                    hyena_base_l_cache=config.hyena_base_l_cache,
++                    hyena_base_omega_0_max=config.hyena_base_omega_0_max,
++                    hyena_temporal_decouple=config.hyena_temporal_decouple,
+                     kernel_hidden_dim=config.kernel_hidden_dim,
+                     kernel_num_layers=config.kernel_num_layers,
+                     num_blocks=config.num_blocks,
+@@ -17586,6 +17630,10 @@ class CorrHyena4DV2(BaseVOSModel):
+                     temporal_rope=config.temporal_rope,
+                     rope_mode=config.rope_mode,
+                     fov_norm_rope=config.fov_norm_rope,
++                    rope_ref_hw=config.rope_ref_hw,
++                    hyena_base_l_cache=config.hyena_base_l_cache,
++                    hyena_base_omega_0_max=config.hyena_base_omega_0_max,
++                    hyena_temporal_decouple=config.hyena_temporal_decouple,
+                     kernel_hidden_dim=config.kernel_hidden_dim,
+                     kernel_num_layers=config.kernel_num_layers,
+                     num_blocks=config.num_blocks,
+@@ -21246,6 +21294,10 @@ class CorrHyena4DV3(BaseVOSModel):
+                     temporal_rope=config.temporal_rope,
+                     rope_mode=config.rope_mode,
+                     fov_norm_rope=config.fov_norm_rope,
++                    rope_ref_hw=config.rope_ref_hw,
++                    hyena_base_l_cache=config.hyena_base_l_cache,
++                    hyena_base_omega_0_max=config.hyena_base_omega_0_max,
++                    hyena_temporal_decouple=config.hyena_temporal_decouple,
+                     kernel_hidden_dim=config.kernel_hidden_dim,
+                     kernel_num_layers=config.kernel_num_layers,
+                     num_blocks=config.num_blocks,
+@@ -23970,6 +24022,243 @@ class CorrDeltaGridV4(BaseVOSModel):
+ # =============================================================================
+ 
+ 
++_RECOGNIZED_MODEL_CONFIG_KEYS: frozenset[str] = frozenset(
++    {
++        "family",
++        "preset",
++        "preset_name",
++        "img_size",
++        "t_len",
++        "patch_size",
++        "d_model",
++        "n_layers",
++        "layer_pattern",
++        "fov_norm_rope",
++        "rope_ref_hw",
++        "hyena_base_l_cache",
++        "hyena_base_omega_0_max",
++        "hyena_temporal_decouple",
++    }
++)
++
++
++def infer_checkpoint_coordinate_kwargs(
++    ckpt_or_model_config: Mapping[str, Any] | None,
++    *,
++    default_patch_size: int = 16,
++) -> dict[str, Any]:
++    """Infer exact birth RoPE & Hyena SIREN geometry from a legacy or G24-C checkpoint/fork dict."""
++    from collections.abc import Mapping as _Mapping
++
++    if not isinstance(ckpt_or_model_config, _Mapping) or not ckpt_or_model_config:
++        return {}
++    if "model_config" in ckpt_or_model_config:
++        raw_mc = ckpt_or_model_config.get("model_config")
++        if not isinstance(raw_mc, _Mapping) or not raw_mc:
++            return {}
++        cfg_map: Mapping[str, Any] = raw_mc
++    else:
++        if any(isinstance(v, torch.Tensor) for v in ckpt_or_model_config.values()):
++            return {}
++        cfg_map = ckpt_or_model_config
++    if not cfg_map or not (set(cfg_map.keys()) & _RECOGNIZED_MODEL_CONFIG_KEYS):
++        return {}
++    patch_sz = max(1, int(cfg_map.get("patch_size", default_patch_size) or default_patch_size))
++    donor_img = int(cfg_map.get("img_size", 512) or 512)
++    donor_t = int(cfg_map.get("t_len", 8) or 8)
++    donor_hw = (max(2, donor_img // patch_sz), max(2, donor_img // patch_sz))
++    donor_l_cache = (max(2, donor_t), donor_hw[0], donor_hw[1])
++    fov_on = bool(cfg_map.get("fov_norm_rope", False))
++    raw_ref = cfg_map.get("rope_ref_hw")
++    rope_ref_hw: tuple[int, int] | None = (
++        (int(raw_ref[0]), int(raw_ref[1]))
++        if (isinstance(raw_ref, (list, tuple)) and len(raw_ref) == 2)
++        else (donor_hw if fov_on else None)
++    )
++    raw_base = cfg_map.get("hyena_base_l_cache")
++    hyena_base: tuple[int, int, int] = (
++        (int(raw_base[0]), int(raw_base[1]), int(raw_base[2]))
++        if (isinstance(raw_base, (list, tuple)) and len(raw_base) == 3)
++        else donor_l_cache
++    )
++    raw_omega = cfg_map.get("hyena_base_omega_0_max")
++    hyena_omega: float | None = None
++    if raw_omega is not None:
++        hyena_omega = float(raw_omega)
++        if not (math.isfinite(hyena_omega) and hyena_omega > 0.0):
++            raise ValueError(f"hyena_base_omega_0_max must be finite and > 0, got {raw_omega!r}")
++    # Legacy A1/A5/A6/F_v3 checkpoints lack `hyena_temporal_decouple` and were trained with
++    # `shared_omega_0_max = spatial_omega_0_max`; default missing key strictly to False (0.0 drift!).
++    if "hyena_temporal_decouple" in cfg_map and cfg_map["hyena_temporal_decouple"] is not None:
++        temporal_decouple = bool(cfg_map["hyena_temporal_decouple"])
++    else:
++        temporal_decouple = False
++    return {
++        "fov_norm_rope": fov_on,
++        "rope_ref_hw": rope_ref_hw,
++        "hyena_base_l_cache": hyena_base,
++        "hyena_base_omega_0_max": hyena_omega,
++        "hyena_temporal_decouple": temporal_decouple,
++    }
++
++
++def apply_checkpoint_coordinate_geometry(
++    model: nn.Module,
++    ckpt_or_model_config: Mapping[str, Any] | None = None,
++    *,
++    fov_norm_rope: bool | None = None,
++    rope_ref_hw: tuple[int, int] | None = None,
++    hyena_base_l_cache: tuple[int, int, int] | None = None,
++    hyena_base_omega_0_max: float | None = None,
++    hyena_temporal_decouple: bool | None = None,
++    rescale_fresh_init: bool = False,
++) -> dict[str, Any]:
++    """Synchronize RoPE `rope_ref_hw` (U1) and Hyena SIREN `base_l_cache` / `temporal_decouple` (U2) in-place."""
++    from second_opt.vos.attention_3d import _RoPECacheMixin
++    from second_opt.vos.hyena_nd import set_hyena_base_geometry as _unused_set_hyena  # noqa: F401
++
++    if hyena_base_omega_0_max is not None:
++        _w_chk = float(hyena_base_omega_0_max)
++        if not (math.isfinite(_w_chk) and _w_chk > 0.0):
++            raise ValueError(f"hyena_base_omega_0_max must be finite and > 0, got {hyena_base_omega_0_max!r}")
++    inferred = infer_checkpoint_coordinate_kwargs(ckpt_or_model_config)
++    vos = unwrap_vos_model(model)
++    cfg = vos.config
++    cur_hp = max(2, int(cfg.img_size) // max(1, int(cfg.patch_size)))
++    cur_wp = cur_hp
++    cur_model_t = max(2, int(cfg.t_len))
++    eff_fov = bool(fov_norm_rope) if fov_norm_rope is not None else bool(inferred.get("fov_norm_rope", cfg.fov_norm_rope))
++    eff_ref = (
++        (int(rope_ref_hw[0]), int(rope_ref_hw[1]))
++        if rope_ref_hw is not None
++        else inferred.get("rope_ref_hw", cfg.rope_ref_hw)
++    )
++    if eff_fov and eff_ref is None:
++        eff_ref = (cur_hp, cur_wp)
++    eff_base_raw = (
++        hyena_base_l_cache
++        if hyena_base_l_cache is not None
++        else inferred.get("hyena_base_l_cache", cfg.hyena_base_l_cache)
++    )
++    eff_base: tuple[int, int, int] = (
++        (int(eff_base_raw[0]), int(eff_base_raw[1]), int(eff_base_raw[2]))
++        if eff_base_raw is not None
++        else (cur_model_t, cur_hp, cur_wp)
++    )
++    if len(eff_base) != 3 or any(v < 1 for v in eff_base) or max(eff_base) < 2:
++        raise ValueError(f"hyena_base_l_cache must be 3 ints >= 1 with max >= 2, got {eff_base}")
++    eff_omega_raw = (
++        hyena_base_omega_0_max
++        if hyena_base_omega_0_max is not None
++        else inferred.get("hyena_base_omega_0_max", cfg.hyena_base_omega_0_max)
++    )
++    eff_omega: float | None = None
++    if eff_omega_raw is not None:
++        eff_omega = float(eff_omega_raw)
++        if not (math.isfinite(eff_omega) and eff_omega > 0.0):
++            raise ValueError(f"hyena_base_omega_0_max must be finite and > 0, got {eff_omega_raw!r}")
++    eff_decouple = (
++        bool(hyena_temporal_decouple)
++        if hyena_temporal_decouple is not None
++        else bool(inferred.get("hyena_temporal_decouple", cfg.hyena_temporal_decouple))
++    )
++    # Only Family 5 (`DeltaGridHyena`, `family == "delta_grid"`) uses a fixed `delta_grid_size x delta_grid_size`
++    # trunk grid independent of `img_size`; `delta_grid_v2` / `corr_delta_v3` / `corr_delta_v4` scale `hl = hp // 2`!
++    is_fixed_delta_grid = cfg.family == "delta_grid"
++    fixed_delta_hw = (max(2, int(cfg.delta_grid_size)), max(2, int(cfg.delta_grid_size)))
++
++    def _map_block_hw(orig_hw: tuple[int, int], target_hw: tuple[int, int]) -> tuple[int, int]:
++        if is_fixed_delta_grid and orig_hw == fixed_delta_hw:
++            return fixed_delta_hw
++        return (
++            max(2, round(float(target_hw[0]) * float(orig_hw[0]) / float(cur_hp))),
++            max(2, round(float(target_hw[1]) * float(orig_hw[1]) / float(cur_wp))),
++        )
++
++    def _map_block_t(orig_t: int, target_t: int) -> int:
++        # Preserve fixed per-frame 2D spatial encoders (`StreamHyenaMem` `l_cache_t=2`) & non-clip-T sub-modules!
++        if cfg.family == "stream_mem" or int(orig_t) != cur_model_t:
++            return int(orig_t)
++        return int(target_t)
++
++    n_rope = 0
++    n_hyena = 0
++    seen: set[int] = set()
++    for mod in vos.modules():
++        orig = getattr(mod, "_orig_mod", mod)
++        if id(orig) in seen:
++            continue
++        seen.add(id(orig))
++        if isinstance(orig, _RoPECacheMixin):
++            if not hasattr(orig, "_construction_grid_thw"):
++                orig._construction_grid_thw = getattr(orig, "_default_grid_thw", None)  # type: ignore[attr-defined]
++            dgrid = getattr(orig, "_construction_grid_thw", getattr(orig, "_default_grid_thw", None))
++            mod_ref: tuple[int, int] | None = None
++            if eff_ref is not None:
++                mod_ref = (
++                    _map_block_hw((int(dgrid[1]), int(dgrid[2])), eff_ref)
++                    if dgrid is not None
++                    else eff_ref
++                )
++            cur_mod_fov = bool(getattr(orig, "_fov_norm_rope", False))
++            cur_mod_ref = getattr(orig, "_rope_ref_hw", None)
++            if cur_mod_fov != eff_fov or (mod_ref is not None and cur_mod_ref != mod_ref):
++                orig.set_fov_norm_rope(eff_fov, ref_hw=mod_ref)
++            n_rope += 1
++        elif isinstance(orig, HyenaND3D):
++            if not hasattr(orig, "_construction_l_cache"):
++                orig._construction_l_cache = (int(orig.l_cache[0]), int(orig.l_cache[1]), int(orig.l_cache[2]))  # type: ignore[attr-defined]
++            c_lc = orig._construction_l_cache
++            mod_bt = _map_block_t(int(c_lc[0]), int(eff_base[0]))
++            mod_bhw = _map_block_hw((int(c_lc[1]), int(c_lc[2])), (eff_base[1], eff_base[2]))
++            mod_base = (mod_bt, mod_bhw[0], mod_bhw[1])
++            mod_omega = eff_omega if mod_bhw == (eff_base[1], eff_base[2]) else None
++            is_fact = orig.spatial_temporal_mode != "3d"
++            auto_sp_max = (
++                12.0
++                * ((2 * max(mod_base[1], mod_base[2]) - 1) / 29.0)
++                * (1.0 if is_fact else math.sqrt(3.0 / 2.0))
++            )
++            expected_sp_max = float(mod_omega) if mod_omega is not None else auto_sp_max
++            need_omega = abs(float(orig.kernel_gen.omega_0_max) - expected_sp_max) > 1e-9
++            if (
++                tuple(getattr(orig, "base_l_cache", orig.l_cache)) != mod_base
++                or bool(getattr(orig, "temporal_decouple", False)) != eff_decouple
++                or need_omega
++            ):
++                orig.set_base_geometry(
++                    mod_base,
++                    temporal_decouple=eff_decouple,
++                    spatial_omega_0_max=mod_omega,
++                    rescale_fresh_init=rescale_fresh_init,
++                )
++            n_hyena += 1
++
++    resolved_omega: float | None = eff_omega
++    if resolved_omega is None:
++        for mod in vos.modules():
++            orig = getattr(mod, "_orig_mod", mod)
++            if isinstance(orig, HyenaND3D) and (int(orig.l_cache[1]), int(orig.l_cache[2])) == (eff_base[1], eff_base[2]):
++                resolved_omega = float(orig.kernel_gen.omega_0_max)
++                break
++
++    cfg.fov_norm_rope = eff_fov
++    cfg.rope_ref_hw = eff_ref
++    cfg.hyena_base_l_cache = eff_base
++    cfg.hyena_base_omega_0_max = eff_omega
++    cfg.hyena_temporal_decouple = eff_decouple
++    return {
++        "fov_norm_rope": cfg.fov_norm_rope,
++        "rope_ref_hw": cfg.rope_ref_hw,
++        "hyena_base_l_cache": cfg.hyena_base_l_cache,
++        "hyena_base_omega_0_max": cfg.hyena_base_omega_0_max,
++        "resolved_spatial_omega_0_max": resolved_omega,
++        "hyena_temporal_decouple": cfg.hyena_temporal_decouple,
++        "n_rope_modules": n_rope,
++        "n_hyena_modules": n_hyena,
++    }
++
++
+ def build_vos_model(
+     preset: str,
+     *,
+@@ -24013,37 +24302,76 @@ def build_vos_model(
+         spec["corr_bidir_adj"] = bool(spec.pop("bidir_adj"))
+     if "use_drm" in spec and "use_cutie_drm" not in overrides:
+         spec["use_cutie_drm"] = bool(spec.pop("use_drm"))
++    if spec.get("rope_ref_hw") is not None:
++        _rr = spec["rope_ref_hw"]
++        spec["rope_ref_hw"] = (int(_rr[0]), int(_rr[1]))
++    if spec.get("hyena_base_l_cache") is not None:
++        _hb = spec["hyena_base_l_cache"]
++        spec["hyena_base_l_cache"] = (int(_hb[0]), int(_hb[1]), int(_hb[2]))
++    if spec.get("hyena_base_omega_0_max") is not None:
++        _hw_val = float(spec["hyena_base_omega_0_max"])
++        if not (math.isfinite(_hw_val) and _hw_val > 0.0):
++            raise ValueError(f"hyena_base_omega_0_max must be finite and > 0, got {spec['hyena_base_omega_0_max']!r}")
++        spec["hyena_base_omega_0_max"] = _hw_val
+     cfg = VOSModelConfig(**spec)
++    has_explicit_g24c_override = (
++        cfg.rope_ref_hw is not None
++        or cfg.hyena_base_l_cache is not None
++        or cfg.hyena_base_omega_0_max is not None
++        or bool(cfg.hyena_temporal_decouple)
++    )
+ 
+     if cfg.family == "iso_fpn":
+-        return IsoHyenaFPN(cfg)
+-    if cfg.family == "pyra_unetr":
+-        return PyraHyenaUNETR(cfg)
+-    if cfg.family == "stream_mem":
+-        return StreamHyenaMem(cfg)
+-    if cfg.family == "hyena_eomt":
+-        return HyenaEoMT(cfg)
+-    if cfg.family == "delta_grid":
+-        return DeltaGridHyena(cfg)
+-    if cfg.family == "hymba_parallel":
+-        return HymbaVOSParallel(cfg)
+-    if cfg.family == "dual_scale":
+-        return DualScaleHyenaFA(cfg)
+-    if cfg.family == "corr_4d":
+-        return CorrHyena4D(cfg)
+-    if cfg.family == "delta_grid_v2":
+-        return DeltaGridHyenaV2(cfg)
+-    if cfg.family == "corr_4d_v2":
+-        return CorrHyena4DV2(cfg)
+-    if cfg.family == "corr_hymba_4d":
+-        return CorrHymba4D(cfg)
+-    if cfg.family == "corr_delta_v3":
+-        return CorrDeltaGridV3(cfg)
+-    if cfg.family in ("corr_4d_v3", "corr_gdn2_v3"):
+-        return CorrHyena4DV3(cfg)
+-    if cfg.family == "corr_delta_v4":
+-        return CorrDeltaGridV4(cfg)
+-    raise ValueError(f"Unknown VOS model family {cfg.family!r}")
++        model: BaseVOSModel = IsoHyenaFPN(cfg)
++    elif cfg.family == "pyra_unetr":
++        model = PyraHyenaUNETR(cfg)
++    elif cfg.family == "stream_mem":
++        model = StreamHyenaMem(cfg)
++    elif cfg.family == "hyena_eomt":
++        model = HyenaEoMT(cfg)
++    elif cfg.family == "delta_grid":
++        model = DeltaGridHyena(cfg)
++    elif cfg.family == "hymba_parallel":
++        model = HymbaVOSParallel(cfg)
++    elif cfg.family == "dual_scale":
++        model = DualScaleHyenaFA(cfg)
++    elif cfg.family == "corr_4d":
++        model = CorrHyena4D(cfg)
++    elif cfg.family == "delta_grid_v2":
++        model = DeltaGridHyenaV2(cfg)
++    elif cfg.family == "corr_4d_v2":
++        model = CorrHyena4DV2(cfg)
++    elif cfg.family == "corr_hymba_4d":
++        model = CorrHymba4D(cfg)
++    elif cfg.family == "corr_delta_v3":
++        model = CorrDeltaGridV3(cfg)
++    elif cfg.family in ("corr_4d_v3", "corr_gdn2_v3"):
++        model = CorrHyena4DV3(cfg)
++    elif cfg.family == "corr_delta_v4":
++        model = CorrDeltaGridV4(cfg)
++    else:
++        raise ValueError(f"Unknown VOS model family {cfg.family!r}")
++
++    if has_explicit_g24c_override:
++        apply_checkpoint_coordinate_geometry(
++            model,
++            None,
++            fov_norm_rope=cfg.fov_norm_rope,
++            rope_ref_hw=cfg.rope_ref_hw,
++            hyena_base_l_cache=cfg.hyena_base_l_cache,
++            hyena_base_omega_0_max=cfg.hyena_base_omega_0_max,
++            hyena_temporal_decouple=cfg.hyena_temporal_decouple,
++            rescale_fresh_init=True,
++        )
++    else:
++        # Stock build fast-path: mutate 0 modules/buffers/parameters across all 14 VOS families
++        # (including `StreamHyenaMem` `l_cache_t=2`), while recording birth coordinate metadata on `cfg`!
++        _birth_hp = max(2, int(cfg.img_size) // max(1, int(cfg.patch_size)))
++        if cfg.fov_norm_rope and cfg.rope_ref_hw is None:
++            cfg.rope_ref_hw = (_birth_hp, _birth_hp)
++        if cfg.hyena_base_l_cache is None:
++            cfg.hyena_base_l_cache = (max(2, int(cfg.t_len)), _birth_hp, _birth_hp)
++    return model
+ 
+ 
+ def unwrap_vos_model(model: nn.Module) -> BaseVOSModel:
+@@ -24439,7 +24767,9 @@ __all__ = [
+     "VOSModelConfig",
+     "VOSParameterPartition",
+     "VOS_PRESETS",
++    "apply_checkpoint_coordinate_geometry",
+     "build_vos_model",
++    "infer_checkpoint_coordinate_kwargs",
+     "partition_vos_model",
+     "unwrap_vos_model",
+ ]
+diff --git a/b300_400m_scratch/src/second_opt/vos/synthetic_t16.py b/b300_400m_scratch/src/second_opt/vos/synthetic_t16.py
+index 1af1b6c..173a9b2 100644
+--- a/b300_400m_scratch/src/second_opt/vos/synthetic_t16.py
++++ b/b300_400m_scratch/src/second_opt/vos/synthetic_t16.py
+@@ -481,37 +481,52 @@ if _HAS_TRITON:
+                 occ_f = tl.where(is_m0, occ0, tl.where(is_m2, occ2, zero_i32))
+                 cross_f = tl.where(is_m0, cr0, tl.where(is_m1, cr1, zero_i32))
+             else:
+-                # Generalized horizon (e.g. T=12)
++                # Generalized horizon (e.g. T=12, T=24, T=32) — U8 bounded ping-pong (zero frame-7 clamps!)
++                pp_pa = tl.maximum(one_i32, 2 * (T_in_i32 - 1))
++                pp_pb = tl.maximum(one_i32, 2 * (T_b_i32 - 1))
++
+                 in_g1 = (t >= g_pre) & (t < g_pre + g_gap1)
+                 in_mid = (t >= g_pre + g_gap1) & (t < g_g2s)
+                 in_g2 = (t >= g_g2s) & (t < g_g2e)
+                 in_tail = t >= g_g2e
+-                sa0 = tl.where(
++                mid_pos0 = g_pre + (t - g_pre - g_gap1)
++                pos0_raw = tl.where(
+                     t < g_pre, t,
+                     tl.where(
+                         in_g1, g_pre - 1,
+                         tl.where(
+-                            in_mid, g_pre + (t - g_pre - g_gap1),
+-                            tl.where(in_g2, g_pre + g_mid - 1, T_in_i32 - 1 - (t - g_g2e)),
++                            in_mid, mid_pos0,
++                            tl.where(in_g2, g_pre + g_mid - 1, (T_in_i32 - 1) + (t - g_g2e)),
+                         ),
+                     ),
+                 )
+-                sb0 = tl.where(in_g1, t - g_pre, tl.where(in_g2, g_gap1 + (t - g_g2s), zero_i32))
+-                op0 = tl.where(in_g1 | in_g2, tl.full((), 2, tl.int32), tl.where(in_tail, one_i32, zero_i32))
++                c0_a = pos0_raw % pp_pa
++                sa0 = tl.where(c0_a < T_in_i32, c0_a, 2 * (T_in_i32 - 1) - c0_a)
++                pos0_b = tl.where(in_g1, t - g_pre, tl.where(in_g2, g_gap1 + (t - g_g2s), zero_i32))
++                c0_b = pos0_b % pp_pb
++                sb0 = tl.where(c0_b < T_b_i32, c0_b, 2 * (T_b_i32 - 1) - c0_b)
++                dr0 = ((t < g_pre) & (t >= T_in_i32)) | (in_mid & (mid_pos0 >= T_in_i32)) | in_tail
++                op0 = tl.where(in_g1 | in_g2, tl.full((), 2, tl.int32), tl.where(dr0, one_i32, zero_i32))
+                 occ0 = tl.where(in_g1 | in_g2, one_i32, zero_i32)
+ 
+-                sa13 = tl.where(t < g_nfwd, t, T_in_i32 - 1 - ((t - g_nfwd) % T_in_i32))
++                c13_a = t % pp_pa
++                sa13 = tl.where(c13_a < T_in_i32, c13_a, 2 * (T_in_i32 - 1) - c13_a)
+                 in_cr = (t >= g_clo) & (t < g_chi)
+-                sb1 = tl.where(in_cr, t - g_clo, zero_i32)
++                c1_b = tl.where(in_cr, t - g_clo, zero_i32) % pp_pb
++                sb1 = tl.where(c1_b < T_b_i32, c1_b, 2 * (T_b_i32 - 1) - c1_b)
+                 op1 = tl.where(in_cr, tl.full((), 5, tl.int32), tl.where(t >= g_nfwd, one_i32, zero_i32))
+                 cu_den = tl.maximum(tl.full((), g_chi - g_clo - 1, tl.float32), 1.0)
+                 cu1 = tl.where(in_cr, -1.0 + 2.0 * (t - g_clo).to(tl.float32) / cu_den, zero_f32)
+                 cr1 = tl.where(in_cr, one_i32, zero_i32)
+ 
+                 in_cut = (t >= g_cutpre) & (t < g_cute)
+-                sa2 = tl.where(t < g_cutpre, t, tl.where(in_cut, zero_i32, (T_in_i32 // 2) + (t - g_cute)))
+-                sb2 = tl.where(in_cut, t - g_cutpre, zero_i32)
+-                op2 = tl.where(in_cut, tl.full((), 2, tl.int32), tl.where(t >= g_cute, one_i32, zero_i32))
++                pos2_raw = tl.where(t < g_cutpre, t, tl.where(in_cut, zero_i32, (T_in_i32 // 2) + (t - g_cute)))
++                c2_a = pos2_raw % pp_pa
++                sa2 = tl.where(c2_a < T_in_i32, c2_a, 2 * (T_in_i32 - 1) - c2_a)
++                c2_b = tl.where(in_cut, t - g_cutpre, zero_i32) % pp_pb
++                sb2 = tl.where(c2_b < T_b_i32, c2_b, 2 * (T_b_i32 - 1) - c2_b)
++                dr2 = ((t < g_cutpre) & (t >= T_in_i32)) | (t >= g_cute)
++                op2 = tl.where(in_cut, tl.full((), 2, tl.int32), tl.where(dr2, one_i32, zero_i32))
+                 occ2 = tl.where(in_cut, one_i32, zero_i32)
+ 
+                 op3 = tl.where(t >= g_nfwd, one_i32, zero_i32)
+@@ -1635,11 +1650,22 @@ def _synthesize_pytorch_ref(
+     p0, p1, p2, _p3 = cfg.normalized_mode_probs()
+     p_cut, p_pan, _p_sw = cfg.normalized_gap_style_probs()
+     B, T_in, C, H, W = batch_a.frames.shape
++    T_b = int(donor.frames.shape[1])
+     dev = batch_a.frames.device
+ 
++    def _pp_idx(pos: int, length: int) -> int:
++        if length <= 1:
++            return 0
++        period = max(1, 2 * (length - 1))
++        c = int(pos) % period
++        return c if c < length else (2 * (length - 1) - c)
++
+     def _idx(vals: Sequence[int]) -> torch.Tensor:
+         return _get_cached_time_idx(dev, T_in, vals)
+ 
++    def _idx_b(vals: Sequence[int]) -> torch.Tensor:
++        return _get_cached_time_idx(dev, T_b, [_pp_idx(int(v), T_b) for v in vals])
++
+     f_a_rev = batch_a.frames.flip(1)
+     m_a_rev = batch_a.target_masks.flip(1)
+     ign_a_rev = batch_a.ignore_pixel_mask.flip(1) if batch_a.ignore_pixel_mask is not None else None
+@@ -1871,6 +1897,28 @@ def _synthesize_pytorch_ref(
+         else:
+             dist_m0 = dist_m1 = dist_m2 = dist_m3 = None
+     else:
++        def _gather_a_or_drift(
++            raw_tensor: torch.Tensor,
++            drift_tensor: torch.Tensor,
++            raw_positions: Sequence[int],
++            *,
++            force_drift: bool = False,
++        ) -> torch.Tensor:
++            if len(raw_positions) == 0:
++                return raw_tensor[:, :0]
++            use_d = [bool(force_drift or (int(p) >= T_in)) for p in raw_positions]
++            pp_vals = [_pp_idx(int(p), T_in) for p in raw_positions]
++            if not any(use_d):
++                return raw_tensor.index_select(1, _idx(pp_vals))
++            if all(use_d):
++                return drift_tensor.index_select(1, _drift_idx(pp_vals))
++            r_sel = raw_tensor.index_select(1, _idx(pp_vals))
++            d_sel = drift_tensor.index_select(1, _drift_idx(pp_vals))
++            mask = torch.tensor(use_d, device=dev, dtype=torch.bool).view(
++                1, len(use_d), *([1] * (raw_tensor.ndim - 2))
++            )
++            return torch.where(mask, d_sel, r_sel)
++
+         gap1 = max(2, eff_t // 6)
+         gap2 = max(1, eff_t // 8)
+         pre = max(2, eff_t // 4)
+@@ -1878,59 +1926,81 @@ def _synthesize_pytorch_ref(
+         tail = max(1, eff_t - pre - gap1 - mid - gap2)
+         if pre + gap1 + mid + gap2 + tail > eff_t:
+             mid = max(1, eff_t - pre - gap1 - gap2 - tail)
+-        idx_pre = _idx(list(range(pre)))
+-        idx_mid = _idx([min(T_in - 1, pre + k) for k in range(mid)])
+-        idx_tail = _drift_idx([max(0, T_in - 1 - k) for k in range(tail)])
++        pre_pos = list(range(pre))
++        mid_pos = [pre + k for k in range(mid)]
++        tail_pos = [(T_in - 1) + k for k in range(tail)]
++        idx_g1_b = _idx_b(list(range(gap1)))
++        idx_g2_b = _idx_b([gap1 + k for k in range(gap2)])
+         f_m0 = torch.cat(
+-            [batch_a.frames.index_select(1, idx_pre), donor.frames.index_select(1, _idx(list(range(gap1)))), batch_a.frames.index_select(1, idx_mid), donor.frames.index_select(1, _idx([gap1 + k for k in range(gap2)])), f_drift.index_select(1, idx_tail)],
++            [
++                _gather_a_or_drift(batch_a.frames, f_drift, pre_pos),
++                donor.frames.index_select(1, idx_g1_b),
++                _gather_a_or_drift(batch_a.frames, f_drift, mid_pos),
++                donor.frames.index_select(1, idx_g2_b),
++                _gather_a_or_drift(batch_a.frames, f_drift, tail_pos, force_drift=True),
++            ],
+             dim=1,
+         )[:, :eff_t]
+         m_m0 = torch.cat(
+-            [batch_a.target_masks.index_select(1, idx_pre), torch.zeros((B, gap1, 1, H, W), device=dev, dtype=batch_a.target_masks.dtype), batch_a.target_masks.index_select(1, idx_mid), torch.zeros((B, gap2, 1, H, W), device=dev, dtype=batch_a.target_masks.dtype), m_drift.index_select(1, idx_tail)],
++            [
++                _gather_a_or_drift(batch_a.target_masks, m_drift, pre_pos),
++                torch.zeros((B, gap1, 1, H, W), device=dev, dtype=batch_a.target_masks.dtype),
++                _gather_a_or_drift(batch_a.target_masks, m_drift, mid_pos),
++                torch.zeros((B, gap2, 1, H, W), device=dev, dtype=batch_a.target_masks.dtype),
++                _gather_a_or_drift(batch_a.target_masks, m_drift, tail_pos, force_drift=True),
++            ],
++            dim=1,
++        )[:, :eff_t]
++        v_m0 = torch.cat(
++            [
++                batch_a.valid_frame_mask.index_select(1, _idx([_pp_idx(p, T_in) for p in pre_pos])),
++                torch.ones((B, gap1), device=dev, dtype=torch.bool),
++                batch_a.valid_frame_mask.index_select(1, _idx([_pp_idx(p, T_in) for p in mid_pos])),
++                torch.ones((B, gap2), device=dev, dtype=torch.bool),
++                batch_a.valid_frame_mask.index_select(1, _idx([_pp_idx(p, T_in) for p in tail_pos])),
++            ],
+             dim=1,
+         )[:, :eff_t]
+-        v_m0 = torch.ones((B, eff_t), device=dev, dtype=torch.bool)
+-        v_m0[:, :pre] = batch_a.valid_frame_mask.index_select(1, idx_pre)
+         occ_m0 = torch.zeros((B, eff_t), device=dev, dtype=torch.bool)
+         occ_m0[:, pre : pre + gap1] = True
+         occ_m0[:, pre + gap1 + mid : min(eff_t, pre + gap1 + mid + gap2)] = True
+         cross_m0 = torch.zeros((B, eff_t), device=dev, dtype=torch.bool)
+         cov_m0 = occ_m0.to(torch.float32)
+ 
+-        n_fwd = min(T_in, eff_t)
+-        n_bwd = eff_t - n_fwd
+-        idx_fwd = _idx(list(range(n_fwd)))
+-        idx_bwd = _drift_idx([max(0, T_in - 1 - (k % T_in)) for k in range(n_bwd)])
+-        f_m3 = torch.cat([batch_a.frames.index_select(1, idx_fwd), f_drift.index_select(1, idx_bwd)], dim=1) if n_bwd > 0 else batch_a.frames.index_select(1, idx_fwd)
+-        m_m3 = torch.cat([batch_a.target_masks.index_select(1, idx_fwd), m_drift.index_select(1, idx_bwd)], dim=1) if n_bwd > 0 else batch_a.target_masks.index_select(1, idx_fwd)
+-        v_m3 = torch.ones((B, eff_t), device=dev, dtype=torch.bool)
+-        v_m3[:, :n_fwd] = batch_a.valid_frame_mask.index_select(1, idx_fwd)
++        m3_pos = list(range(eff_t))
++        f_m3 = _gather_a_or_drift(batch_a.frames, f_drift, m3_pos)
++        m_m3 = _gather_a_or_drift(batch_a.target_masks, m_drift, m3_pos)
++        v_m3 = batch_a.valid_frame_mask.index_select(1, _idx([_pp_idx(p, T_in) for p in m3_pos]))
+         occ_m3 = torch.zeros((B, eff_t), device=dev, dtype=torch.bool)
+         cross_m3 = torch.zeros((B, eff_t), device=dev, dtype=torch.bool)
+         cov_m3 = torch.zeros((B, eff_t), device=dev, dtype=torch.float32)
+ 
+         if has_ign:
+             assert ign_a is not None and ign_zero_1 is not None and ign_d_eff is not None
+-            ign_m3 = (
+-                torch.cat([ign_a.index_select(1, idx_fwd), ign_d_eff.index_select(1, idx_bwd)], dim=1)
+-                if n_bwd > 0
+-                else ign_a.index_select(1, idx_fwd)
+-            )[:, :eff_t]
++            ign_m3 = _gather_a_or_drift(ign_a, ign_d_eff, m3_pos)[:, :eff_t]
+             ign_m0 = torch.cat(
+-                [ign_a.index_select(1, idx_pre), ign_zero_1.expand(B, gap1, 1, H, W), ign_a.index_select(1, idx_mid), ign_zero_1.expand(B, gap2, 1, H, W), ign_d_eff.index_select(1, idx_tail)],
++                [
++                    _gather_a_or_drift(ign_a, ign_d_eff, pre_pos),
++                    ign_zero_1.expand(B, gap1, 1, H, W),
++                    _gather_a_or_drift(ign_a, ign_d_eff, mid_pos),
++                    ign_zero_1.expand(B, gap2, 1, H, W),
++                    _gather_a_or_drift(ign_a, ign_d_eff, tail_pos, force_drift=True),
++                ],
+                 dim=1,
+             )[:, :eff_t]
+         else:
+             ign_m0 = ign_m3 = None
+         if has_dist:
+             assert dist_a is not None and dist_zero_1 is not None and dist_d_eff is not None
+-            dist_m3 = (
+-                torch.cat([dist_a.index_select(1, idx_fwd), dist_d_eff.index_select(1, idx_bwd)], dim=1)
+-                if n_bwd > 0
+-                else dist_a.index_select(1, idx_fwd)
+-            )[:, :eff_t]
++            dist_m3 = _gather_a_or_drift(dist_a, dist_d_eff, m3_pos)[:, :eff_t]
+             dist_m0 = torch.cat(
+-                [dist_a.index_select(1, idx_pre), dist_zero_1.expand(B, gap1, 1, H, W), dist_a.index_select(1, idx_mid), dist_zero_1.expand(B, gap2, 1, H, W), dist_d_eff.index_select(1, idx_tail)],
++                [
++                    _gather_a_or_drift(dist_a, dist_d_eff, pre_pos),
++                    dist_zero_1.expand(B, gap1, 1, H, W),
++                    _gather_a_or_drift(dist_a, dist_d_eff, mid_pos),
++                    dist_zero_1.expand(B, gap2, 1, H, W),
++                    _gather_a_or_drift(dist_a, dist_d_eff, tail_pos, force_drift=True),
++                ],
+                 dim=1,
+             )[:, :eff_t]
+         else:
+@@ -1939,8 +2009,9 @@ def _synthesize_pytorch_ref(
+         c_lo = max(1, eff_t // 3)
+         c_hi = min(eff_t, c_lo + max(2, eff_t // 3))
+         c_k = c_hi - c_lo
++        idx_cr_b = _idx_b(list(range(c_k)))
+         sw_f, sw_m, sw_cov, sw_ign, sw_dist = _sweep_donor_crossing(
+-            f_m3[:, c_lo:c_hi], m_m3[:, c_lo:c_hi], donor.frames.index_select(1, _idx(list(range(c_k)))), donor.target_masks.index_select(1, _idx(list(range(c_k)))),
++            f_m3[:, c_lo:c_hi], m_m3[:, c_lo:c_hi], donor.frames.index_select(1, idx_cr_b), donor.target_masks.index_select(1, idx_cr_b),
+             ignore=ign_m3[:, c_lo:c_hi] if ign_m3 is not None else None,
+             distractor=dist_m3[:, c_lo:c_hi] if dist_m3 is not None else None,
+             max_shift=cfg.crossing_max_shift, center_on_target=True, generator=generator,
+@@ -1955,16 +2026,38 @@ def _synthesize_pytorch_ref(
+         cov_m1 = torch.zeros((B, eff_t), device=dev, dtype=torch.float32)
+         cov_m1[:, c_lo:c_hi] = sw_cov
+ 
+-        cut_len = max(2, eff_t // 4)
+         cut_pre = max(2, eff_t // 2)
+-        cut_post = max(1, eff_t - cut_pre - cut_len)
+-        idx_cp = _idx(list(range(cut_pre)))
+-        idx_cr = _drift_idx([min(T_in - 1, (T_in // 2) + k) for k in range(cut_post)])
+-        f_m2 = torch.cat([batch_a.frames.index_select(1, idx_cp), donor.frames.index_select(1, _idx(list(range(cut_len)))), f_drift.index_select(1, idx_cr)], dim=1)[:, :eff_t]
+-        m_m2 = torch.cat([batch_a.target_masks.index_select(1, idx_cp), torch.zeros((B, cut_len, 1, H, W), device=dev, dtype=batch_a.target_masks.dtype), m_drift.index_select(1, idx_cr)], dim=1)[:, :eff_t]
+-        v_m2 = torch.ones((B, eff_t), device=dev, dtype=torch.bool)
++        cut_end = min(eff_t, cut_pre + max(2, eff_t // 4))
++        cut_len = cut_end - cut_pre
++        cut_post = max(0, eff_t - cut_end)
++        cp_pos = list(range(cut_pre))
++        cr_pos = [(T_in // 2) + k for k in range(cut_post)]
++        idx_cut_b = _idx_b(list(range(cut_len)))
++        f_m2 = torch.cat(
++            [
++                _gather_a_or_drift(batch_a.frames, f_drift, cp_pos),
++                donor.frames.index_select(1, idx_cut_b),
++                _gather_a_or_drift(batch_a.frames, f_drift, cr_pos, force_drift=True),
++            ],
++            dim=1,
++        )[:, :eff_t]
++        m_m2 = torch.cat(
++            [
++                _gather_a_or_drift(batch_a.target_masks, m_drift, cp_pos),
++                torch.zeros((B, cut_len, 1, H, W), device=dev, dtype=batch_a.target_masks.dtype),
++                _gather_a_or_drift(batch_a.target_masks, m_drift, cr_pos, force_drift=True),
++            ],
++            dim=1,
++        )[:, :eff_t]
++        v_m2_parts = [
++            batch_a.valid_frame_mask.index_select(1, _idx([_pp_idx(p, T_in) for p in cp_pos])),
++            torch.ones((B, cut_len), device=dev, dtype=torch.bool),
++        ]
++        if cut_post > 0:
++            v_m2_parts.append(batch_a.valid_frame_mask.index_select(1, _idx([_pp_idx(p, T_in) for p in cr_pos])))
++        v_m2 = torch.cat(v_m2_parts, dim=1)[:, :eff_t]
+         occ_m2 = torch.zeros((B, eff_t), device=dev, dtype=torch.bool)
+-        occ_m2[:, cut_pre : min(eff_t, cut_pre + cut_len)] = True
++        occ_m2[:, cut_pre:cut_end] = True
+         cross_m2 = torch.zeros((B, eff_t), device=dev, dtype=torch.bool)
+         cov_m2 = occ_m2.to(torch.float32)
+ 
+@@ -1972,14 +2065,28 @@ def _synthesize_pytorch_ref(
+             assert ign_a is not None and ign_zero_1 is not None and ign_d_eff is not None
+             assert ign_m3 is not None and sw_ign is not None
+             ign_m1 = torch.cat([ign_m3[:, :c_lo], sw_ign, ign_m3[:, c_hi:]], dim=1)
+-            ign_m2 = torch.cat([ign_a.index_select(1, idx_cp), ign_zero_1.expand(B, cut_len, 1, H, W), ign_d_eff.index_select(1, idx_cr)], dim=1)[:, :eff_t]
++            ign_m2 = torch.cat(
++                [
++                    _gather_a_or_drift(ign_a, ign_d_eff, cp_pos),
++                    ign_zero_1.expand(B, cut_len, 1, H, W),
++                    _gather_a_or_drift(ign_a, ign_d_eff, cr_pos, force_drift=True),
++                ],
++                dim=1,
++            )[:, :eff_t]
+         else:
+             ign_m1 = ign_m2 = None
+         if has_dist:
+             assert dist_a is not None and dist_zero_1 is not None and dist_d_eff is not None
+             assert dist_m3 is not None and sw_dist is not None
+             dist_m1 = torch.cat([dist_m3[:, :c_lo], sw_dist, dist_m3[:, c_hi:]], dim=1)
+-            dist_m2 = torch.cat([dist_a.index_select(1, idx_cp), dist_zero_1.expand(B, cut_len, 1, H, W), dist_d_eff.index_select(1, idx_cr)], dim=1)[:, :eff_t]
++            dist_m2 = torch.cat(
++                [
++                    _gather_a_or_drift(dist_a, dist_d_eff, cp_pos),
++                    dist_zero_1.expand(B, cut_len, 1, H, W),
++                    _gather_a_or_drift(dist_a, dist_d_eff, cr_pos, force_drift=True),
++                ],
++                dim=1,
++            )[:, :eff_t]
+         else:
+             dist_m1 = dist_m2 = None
+ 
+@@ -2257,6 +2364,27 @@ class SyntheticT16BatchAdapter:
+         self._seed = int(seed) + 10007 * int(rank)
+         self._gen_by_dev: dict[tuple[str, int | None], torch.Generator] = {}
+         self._mix_gen = torch.Generator(device="cpu").manual_seed(self._seed + 31337)
++        self._inferred_real_clip_t: int | None = None
++        self._peeked_real_batch: VOSBatch | None = None
++
++    def _probe_real_clip_t(self) -> int | None:
++        """Probe static native temporal horizon of `real_t16_prefetcher` without consuming a batch."""
++        pref = self.real_t16_prefetcher
++        if pref is None:
++            return None
++        for attr in ("clip_t", "_slot_t_len", "_target_t_len", "t_len"):
++            val = getattr(pref, attr, None)
++            if isinstance(val, int) and val > 0:
++                return int(val)
++        loader = getattr(pref, "loader", None)
++        for obj in (loader, getattr(loader, "dataset", None)):
++            if obj is None:
++                continue
++            for attr in ("clip_t", "t_len"):
++                val = getattr(obj, attr, None)
++                if isinstance(val, int) and val > 0:
++                    return int(val)
++        return self._inferred_real_clip_t
+ 
+     def _get_generator(self, device: torch.device) -> torch.Generator:
+         key = (device.type, device.index)
+@@ -2268,9 +2396,10 @@ class SyntheticT16BatchAdapter:
+         return g
+ 
+     def state_dict(self) -> dict[str, Any]:
+-        """Export rank-local `SyntheticT16BatchAdapter` RNG state (`weights_only=True`-safe, `[GB-P1-8]`)."""
++        """Export rank-local `SyntheticT16BatchAdapter` RNG & horizon state (`weights_only=True`-safe, `[GB-P1-8]`)."""
+         return {
+             "seed": int(self._seed),
++            "inferred_real_clip_t": int(self._inferred_real_clip_t) if self._inferred_real_clip_t is not None else None,
+             "mix_gen": self._mix_gen.get_state().to(device="cpu", dtype=torch.uint8, copy=True),
+             "gen_by_dev": {
+                 f"{dev_type}:{'' if dev_idx is None else int(dev_idx)}": g.get_state().to(
+@@ -2281,9 +2410,13 @@ class SyntheticT16BatchAdapter:
+         }
+ 
+     def load_state_dict(self, state: dict[str, Any] | None) -> bool:
+-        """Restore rank-local `SyntheticT16BatchAdapter` RNG state (`[GB-P1-8]`)."""
++        """Restore rank-local `SyntheticT16BatchAdapter` RNG & horizon state (`[GB-P1-8]`)."""
+         if not isinstance(state, dict) or not state:
+             return False
++        if "inferred_real_clip_t" in state:
++            raw_inf = state.get("inferred_real_clip_t")
++            self._inferred_real_clip_t = int(raw_inf) if (isinstance(raw_inf, int) and raw_inf > 0) else None
++        self._peeked_real_batch = None
+         mix_st = state.get("mix_gen")
+         if isinstance(mix_st, torch.Tensor):
+             self._mix_gen.set_state(mix_st.to(device="cpu", dtype=torch.uint8))
+@@ -2310,7 +2443,27 @@ class SyntheticT16BatchAdapter:
+         target_t: int = 16,
+         resize_fn: Any | None = None,
+     ) -> VOSBatch:
+-        if self.real_t16_mix_prob < 1.0 and (
++        tt = int(target_t)
++        native_real_t = self._probe_real_clip_t()
++        if self.real_t16_prefetcher is not None and self.real_t16_mix_prob > 0.0 and native_real_t is None:
++            # Opaque custom prefetcher without static `.clip_t`/`.t_len`: deterministically peek 1 batch
++            # across ALL DDP ranks BEFORE drawing rank-local `_mix_gen` so consumption & cache stay uniform!
++            peek_rb: VOSBatch = self.real_t16_prefetcher.next_batch()
++            native_real_t = int(peek_rb.frames.shape[1])
++            self._inferred_real_clip_t = native_real_t
++            self._peeked_real_batch = peek_rb if native_real_t >= tt else None
++        real_eligible = (
++            self.real_t16_prefetcher is not None
++            and self.real_t16_mix_prob > 0.0
++            and native_real_t is not None
++            and int(native_real_t) >= tt
++        )
++        if t8_prefetcher is None and (not real_eligible or self.real_t16_mix_prob < 1.0):
++            raise ValueError(
++                f"SyntheticT16BatchAdapter requires a non-None t8_prefetcher when real_t16_mix_prob={self.real_t16_mix_prob} < 1.0 "
++                f"or real_t16_prefetcher horizon (T={native_real_t}) < target_t={tt}."
++            )
++        if (not real_eligible or self.real_t16_mix_prob < 1.0) and (
+             int(getattr(t8_prefetcher, "multi_obj_k", 1) or 1) > 1
+             or int(getattr(self.real_t16_prefetcher, "multi_obj_k", 1) or 1) > 1
+         ):
+@@ -2319,7 +2472,7 @@ class SyntheticT16BatchAdapter:
+                 "(would drop K>1 masks and desync DDP ranks)."
+             )
+         use_real = False
+-        if self.real_t16_prefetcher is not None and self.real_t16_mix_prob > 0.0:
++        if real_eligible:
+             if self.real_t16_mix_prob >= 1.0:
+                 use_real = True
+             else:
+@@ -2328,45 +2481,63 @@ class SyntheticT16BatchAdapter:
+ 
+         if use_real:
+             assert self.real_t16_prefetcher is not None
+-            rb: VOSBatch = self.real_t16_prefetcher.next_batch()
+-            if rb.frames.shape[1] > int(target_t):
+-                tt = int(target_t)
+-                rb = VOSBatch(
+-                    frames=rb.frames[:, :tt].contiguous(),
+-                    prompt_mask=rb.prompt_mask,
+-                    target_masks=rb.target_masks[:, :tt].contiguous(),
+-                    valid_frame_mask=rb.valid_frame_mask[:, :tt].contiguous(),
+-                    present_mask=rb.present_mask[:, :tt].contiguous(),
+-                    ignore_pixel_mask=(
+-                        rb.ignore_pixel_mask[:, :tt].contiguous()
+-                        if rb.ignore_pixel_mask is not None
+-                        else None
+-                    ),
+-                    sample_weights=rb.sample_weights,
+-                    dataset_ids=rb.dataset_ids,
+-                    is_pad=rb.is_pad,
+-                    distractor_mask=(
+-                        rb.distractor_mask[:, :tt].contiguous()
+-                        if rb.distractor_mask is not None
+-                        else None
+-                    ),
+-                    prompt_masks_k=rb.prompt_masks_k,
+-                    target_masks_k=(
+-                        rb.target_masks_k[:, :tt].contiguous()
+-                        if rb.target_masks_k is not None
+-                        else None
+-                    ),
+-                    valid_objects=rb.valid_objects,
+-                    present_masks_k=(
+-                        rb.present_masks_k[:, :tt].contiguous()
+-                        if rb.present_masks_k is not None
+-                        else None
+-                    ),
+-                )
+-            if resize_fn is not None and (rb.frames.shape[-1] != int(target_hw) or rb.frames.shape[-2] != int(target_hw)):
+-                rb = resize_fn(rb, int(target_hw))
+-            return rb
++            if self._peeked_real_batch is not None:
++                rb: VOSBatch = self._peeked_real_batch
++                self._peeked_real_batch = None
++            else:
++                rb = self.real_t16_prefetcher.next_batch()
++            rb_t = int(rb.frames.shape[1])
++            self._inferred_real_clip_t = rb_t
++            if rb_t < tt:
++                if t8_prefetcher is None:
++                    raise ValueError(
++                        f"SyntheticT16BatchAdapter real_t16_prefetcher yielded T={rb_t} < target_t={tt} "
++                        "with no t8_prefetcher fallback."
++                    )
++                use_real = False
++            else:
++                if rb_t > tt:
++                    rb = VOSBatch(
++                        frames=rb.frames[:, :tt].contiguous(),
++                        prompt_mask=rb.prompt_mask,
++                        target_masks=rb.target_masks[:, :tt].contiguous(),
++                        valid_frame_mask=rb.valid_frame_mask[:, :tt].contiguous(),
++                        present_mask=rb.present_mask[:, :tt].contiguous(),
++                        ignore_pixel_mask=(
++                            rb.ignore_pixel_mask[:, :tt].contiguous()
++                            if rb.ignore_pixel_mask is not None
++                            else None
++                        ),
++                        sample_weights=rb.sample_weights,
++                        dataset_ids=rb.dataset_ids,
++                        is_pad=rb.is_pad,
++                        distractor_mask=(
++                            rb.distractor_mask[:, :tt].contiguous()
++                            if rb.distractor_mask is not None
++                            else None
++                        ),
++                        prompt_masks_k=rb.prompt_masks_k,
++                        target_masks_k=(
++                            rb.target_masks_k[:, :tt].contiguous()
++                            if rb.target_masks_k is not None
++                            else None
++                        ),
++                        valid_objects=rb.valid_objects,
++                        present_masks_k=(
++                            rb.present_masks_k[:, :tt].contiguous()
++                            if rb.present_masks_k is not None
++                            else None
++                        ),
++                    )
++                if resize_fn is not None and (rb.frames.shape[-1] != int(target_hw) or rb.frames.shape[-2] != int(target_hw)):
++                    rb = resize_fn(rb, int(target_hw))
++                if int(rb.frames.shape[1]) != tt:
++                    raise RuntimeError(
++                        f"SyntheticT16BatchAdapter horizon mismatch on real branch: got T={int(rb.frames.shape[1])}, expected {tt}"
++                    )
++                return rb
+ 
++        assert t8_prefetcher is not None
+         batch_a: VOSBatch = t8_prefetcher.next_batch()
+         if resize_fn is not None and (batch_a.frames.shape[-1] != int(target_hw) or batch_a.frames.shape[-2] != int(target_hw)):
+             batch_a = resize_fn(batch_a, int(target_hw))
+@@ -2380,11 +2551,15 @@ class SyntheticT16BatchAdapter:
+             batch_a,
+             batch_b,
+             config=self.config,
+-            target_t=int(target_t),
++            target_t=tt,
+             return_metadata=False,
+             generator=gen,
+         )
+         assert isinstance(out, VOSBatch)
++        if int(out.frames.shape[1]) != tt:
++            raise RuntimeError(
++                f"SyntheticT16BatchAdapter horizon mismatch on synthetic branch: got T={int(out.frames.shape[1])}, expected {tt}"
++            )
+         return out
+ 
+ 
+diff --git a/b300_400m_scratch/src/second_opt/vos/train_vos.py b/b300_400m_scratch/src/second_opt/vos/train_vos.py
+index 48ab937..b3adf53 100644
+--- a/b300_400m_scratch/src/second_opt/vos/train_vos.py
++++ b/b300_400m_scratch/src/second_opt/vos/train_vos.py
+@@ -6982,6 +6982,30 @@ def build_vos_arg_parser() -> argparse.ArgumentParser:
+         default=None,
+         help="Enable FOV-normalized spatial RoPE across resolutions (default: auto-enabled when ProgRes is active)",
+     )
++    p.add_argument(
++        "--rope-ref-hw",
++        type=str,
++        default="",
++        help="G24-C U1: Explicit spatial RoPE reference grid 'H,W' or 'HW' (e.g. '32,32'; empty inherits fork/birth grid)",
++    )
++    p.add_argument(
++        "--hyena-base-l-cache",
++        type=str,
++        default="",
++        help="G24-C U2: Immutable Hyena SIREN construction geometry 'T,H,W' (e.g. '16,32,32'; empty inherits fork/birth grid)",
++    )
++    p.add_argument(
++        "--hyena-base-omega-0-max",
++        type=float,
++        default=None,
++        help="G24-C U2: Optional explicit spatial Hyena SIREN omega_0_max override (None = auto from hyena_base_l_cache)",
++    )
++    p.add_argument(
++        "--hyena-temporal-decouple",
++        action=argparse.BooleanOptionalAction,
++        default=None,
++        help="G24-C U2: Decouple TemporalKernel1D omega_0_max from spatial HxW (None = inherit ckpt or False for legacy parity)",
++    )
+ 
+     # Synthetic smoke test mode (zero disk dependency)
+     p.add_argument("--synthetic-smoke", action="store_true", default=False)
+@@ -8370,8 +8394,86 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
+             extra_model_kwargs["film_mode"] = args.film_mode
+         if "drop_path_rate" not in extra_model_kwargs and float(getattr(args, "drop_path", 0.0)) > 0.0:
+             extra_model_kwargs["drop_path_rate"] = float(args.drop_path)
+-        if "fov_norm_rope" not in extra_model_kwargs and use_fov_norm_rope:
++        _user_kw_has_fov = "fov_norm_rope" in extra_model_kwargs
++        if fov_norm_flag is not None:
++            # Explicit CLI `--fov-norm-rope` / `--no-fov-norm-rope` strictly overrides `--model-kwargs`, donor, & ProgRes!
++            extra_model_kwargs["fov_norm_rope"] = bool(fov_norm_flag)
++        elif not _user_kw_has_fov and use_fov_norm_rope:
+             extra_model_kwargs["fov_norm_rope"] = True
++        # G24-C (U1 + U2): Resolve donor RoPE & Hyena SIREN coordinate geometry BEFORE model/compile/DDP/optimizer build!
++        from second_opt.vos.models import infer_checkpoint_coordinate_kwargs as _infer_ckpt_coord_kw
++
++        _donor_ckpt_cfg: dict[str, Any] | None = None
++        _early_fork_str = str(getattr(args, "resume_from_fork", "") or "").strip()
++        _early_eval_str = str(getattr(args, "eval_only_checkpoint", "") or "").strip()
++        if _early_fork_str and not _early_eval_str:
++            _ef_dir = _resolve_fork_dir(_early_fork_str)
++            _ef_meta_json = _ef_dir / "fork_meta.json"
++            if _ef_meta_json.is_file():
++                try:
++                    with open(_ef_meta_json) as _f_em:
++                        _em_obj = json.load(_f_em)
++                    if isinstance(_em_obj.get("model_config"), dict) and bool(_em_obj["model_config"]):
++                        _donor_ckpt_cfg = _em_obj["model_config"]
++                except Exception:
++                    _donor_ckpt_cfg = None
++            if _donor_ckpt_cfg is None:
++                try:
++                    _ef_blob = torch.load(_ef_dir / "model.pt", map_location="meta", weights_only=True)
++                except Exception:
++                    _ef_blob = torch.load(_ef_dir / "model.pt", map_location="cpu", weights_only=True)
++                if (
++                    isinstance(_ef_blob, dict)
++                    and isinstance(_ef_blob.get("model_config"), dict)
++                    and bool(_ef_blob["model_config"])
++                ):
++                    _donor_ckpt_cfg = dict(_ef_blob["model_config"])
++                del _ef_blob
++        elif _early_eval_str:
++            _ee_p = Path(_early_eval_str).expanduser()
++            try:
++                _ee_blob = torch.load(_ee_p, map_location="meta", weights_only=True)
++            except Exception:
++                _ee_blob = torch.load(_ee_p, map_location="cpu", weights_only=True)
++            if (
++                isinstance(_ee_blob, dict)
++                and isinstance(_ee_blob.get("model_config"), dict)
++                and bool(_ee_blob["model_config"])
++            ):
++                _donor_ckpt_cfg = dict(_ee_blob["model_config"])
++            del _ee_blob
++        if _donor_ckpt_cfg is not None:
++            _inferred_coord = _infer_ckpt_coord_kw(_donor_ckpt_cfg)
++            if fov_norm_flag is None and not _user_kw_has_fov and "fov_norm_rope" in _inferred_coord:
++                extra_model_kwargs["fov_norm_rope"] = bool(_inferred_coord["fov_norm_rope"])
++            for _ck_k in ("rope_ref_hw", "hyena_base_l_cache", "hyena_base_omega_0_max", "hyena_temporal_decouple"):
++                if _ck_k in model_cfg_fields and _ck_k not in extra_model_kwargs and _inferred_coord.get(_ck_k) is not None:
++                    extra_model_kwargs[_ck_k] = _inferred_coord[_ck_k]
++        _cli_rope_ref = str(getattr(args, "rope_ref_hw", "") or "").strip()
++        if _cli_rope_ref and "rope_ref_hw" in model_cfg_fields:
++            _rr_parts = [int(x.strip()) for x in _cli_rope_ref.split(",") if x.strip()]
++            if len(_rr_parts) == 1:
++                _rr_parts = [_rr_parts[0], _rr_parts[0]]
++            if len(_rr_parts) != 2 or any(v < 2 for v in _rr_parts):
++                raise ValueError(f"--rope-ref-hw expects 'H,W' or 'HW' >= 2, got {_cli_rope_ref!r}")
++            extra_model_kwargs["rope_ref_hw"] = (_rr_parts[0], _rr_parts[1])
++        _cli_hyena_base = str(getattr(args, "hyena_base_l_cache", "") or "").strip()
++        if _cli_hyena_base and "hyena_base_l_cache" in model_cfg_fields:
++            _hb_parts = [int(x.strip()) for x in _cli_hyena_base.split(",") if x.strip()]
++            if len(_hb_parts) != 3 or any(v < 1 for v in _hb_parts) or max(_hb_parts) < 2:
++                raise ValueError(f"--hyena-base-l-cache expects 'T,H,W' with max>=2, got {_cli_hyena_base!r}")
++            extra_model_kwargs["hyena_base_l_cache"] = (_hb_parts[0], _hb_parts[1], _hb_parts[2])
++        _cli_hyena_omega = getattr(args, "hyena_base_omega_0_max", None)
++        if _cli_hyena_omega is not None:
++            _cli_w_val = float(_cli_hyena_omega)
++            if not (math.isfinite(_cli_w_val) and _cli_w_val > 0.0):
++                raise ValueError(f"--hyena-base-omega-0-max must be finite and > 0, got {_cli_hyena_omega!r}")
++            if "hyena_base_omega_0_max" in model_cfg_fields:
++                extra_model_kwargs["hyena_base_omega_0_max"] = _cli_w_val
++        _cli_hyena_dec = getattr(args, "hyena_temporal_decouple", None)
++        if _cli_hyena_dec is not None and "hyena_temporal_decouple" in model_cfg_fields:
++            extra_model_kwargs["hyena_temporal_decouple"] = bool(_cli_hyena_dec)
++        use_fov_norm_rope = bool(extra_model_kwargs.get("fov_norm_rope", use_fov_norm_rope))
+         if "occ_detach_trunk" not in extra_model_kwargs and bool(getattr(args, "occ_detach_trunk", False)):
+             extra_model_kwargs["occ_detach_trunk"] = True
+         req_fp8_sdpa = bool(getattr(args, "fp8_sdpa", False))
+@@ -8412,6 +8514,7 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
+             grad_checkpoint=bool(args.grad_checkpoint),
+             **extra_model_kwargs,
+         ).to(ctx.device)
++        use_fov_norm_rope = bool(unwrap_vos_model(raw_model).config.fov_norm_rope)
+         broadcast_model_state(raw_model, src=0)
+ 
+         # Gen 12 GMoE-G4 (`#1182`): discover VideoGroupedMoE layers, apply defensive CLI overrides & alloc packed counts
+@@ -10421,6 +10524,15 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
+         if eval_only_ckpt:
+             ckpt_p = Path(eval_only_ckpt).expanduser()
+             ckpt_obj = torch.load(ckpt_p, map_location="cpu", weights_only=True)
++            if (
++                isinstance(ckpt_obj, dict)
++                and isinstance(ckpt_obj.get("model_config"), dict)
++                and bool(ckpt_obj["model_config"])
++                and _donor_ckpt_cfg is None
++            ):
++                from second_opt.vos.models import apply_checkpoint_coordinate_geometry as _apply_ckpt_coord
++
++                _apply_ckpt_coord(raw_model, ckpt_obj)
+             sd_load = ckpt_obj.get("ema_state_dict") or ckpt_obj.get("model_state_dict") or ckpt_obj
+             unwrap_vos_model(raw_model).load_state_dict(sd_load, strict=True)
+             broadcast_model_state(raw_model, src=0)
+@@ -10510,6 +10622,13 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
+                     if self_calib is not None
+                     else None
+                 ),
++                "rope_ref_hw": list(model_cfg.rope_ref_hw) if model_cfg.rope_ref_hw is not None else None,
++                "hyena_base_l_cache": (
++                    list(model_cfg.hyena_base_l_cache) if model_cfg.hyena_base_l_cache is not None else None
++                ),
++                "hyena_base_omega_0_max": model_cfg.hyena_base_omega_0_max,
++                "hyena_temporal_decouple": bool(model_cfg.hyena_temporal_decouple),
++                "model_config": _to_cpu_tree(model_cfg.to_dict()),
+             }
+             if ctx.is_main:
+                 torch.save(
