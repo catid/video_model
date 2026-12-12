@@ -1403,18 +1403,23 @@ def _ic2pm_iter_corr_2pass_forward(
     B: int,
     T: int,
     ring_proto_fn: Any | None = None,
+    query_only_last_n: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Upstream `DecoderIterCorr2Pass.forward` (`fast_v2=True`; bb0530a or b6a1e0c, auto-detected) with the proto section fused.
 
-    Non-`fast_v2` modules (and disabled patches) defer to the previously bound forward (upstream / Gen 9 / wave-6).
+    Non-`fast_v2` modules (and disabled patches / eval suffix-only mode) defer to the previously bound forward (upstream / Gen 9 / wave-6).
     """
+    use_suffix = (query_only_last_n is not None) and (0 < int(query_only_last_n) < T)
     if (
-        not getattr(self, "fast_v2", False)
+        use_suffix
+        or not getattr(self, "fast_v2", False)
         or not _IC2PM_ENABLED
         or getattr(self, "_ic2pm_disabled", False)
         or getattr(self, "adj_s8_conv", None) is None
     ):
         extra: dict[str, Any] = {"ring_proto_fn": ring_proto_fn} if ring_proto_fn is not None else {}
+        if query_only_last_n is not None:
+            extra["query_only_last_n"] = query_only_last_n
         return self._orig_ic2pm_forward(f4_1, prompt_mask, occ_logits, B=B, T=T, **extra)
 
     from second_opt.vos.models import (

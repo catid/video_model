@@ -4389,6 +4389,9 @@ def _g1_corrgdn2_forward(
     return_aux: bool = False,
     valid_objects: torch.Tensor | None = None,
     id_perm: torch.Tensor | None = None,
+    query_only_last_n: int | None = None,
+    cached_rgb_stem: Any = None,
+    return_occ_diag: bool = False,
 ) -> dict[str, Any]:
     """Patched `CorrHyena4DV3.forward` enabling seamless `A -> H` `defer_out` & zero-`SliceBackward0` trunk seams."""
     use_g1 = bool(getattr(self, "_g1_a_to_h_enabled", True))
@@ -4396,6 +4399,9 @@ def _g1_corrgdn2_forward(
         (not use_g1)
         or (self.sprint_fusion is not None)
         or (self.attn_res is not None)
+        or (query_only_last_n is not None)
+        or (cached_rgb_stem is not None)
+        or bool(return_occ_diag)
     ):
         bm = self.__dict__.get("_g1_bm_corrgdn2_forward", None)
         if isinstance(bm, _G1BoundMethod):
@@ -4405,6 +4411,9 @@ def _g1_corrgdn2_forward(
                 return_aux=return_aux,
                 valid_objects=valid_objects,
                 id_perm=id_perm,
+                query_only_last_n=query_only_last_n,
+                cached_rgb_stem=cached_rgb_stem,
+                return_occ_diag=return_occ_diag,
             )
         return _so_models.CorrHyena4DV3.forward(
             self,
@@ -4413,6 +4422,9 @@ def _g1_corrgdn2_forward(
             return_aux=return_aux,
             valid_objects=valid_objects,
             id_perm=id_perm,
+            query_only_last_n=query_only_last_n,
+            cached_rgb_stem=cached_rgb_stem,
+            return_occ_diag=return_occ_diag,
         )
 
     B, T = frames_rgb.shape[0], frames_rgb.shape[1]
