@@ -3665,3 +3665,23 @@ _(Live Fleet — Host 1 `acorn` upgrading & rebooting onto `7.0.0-48-generic` af
   - **Exact Unrounded Final `5`-DS (`step=6,311`, `raw`, `1×`)**: **`5-DS = 78.3678%` (`0.78367771`) | `3-STD = 77.5354%` | `fin_sel = 77.8324%` (`raw`) | `flk5 = 0.08031` | `Jdec5 = 0.08538` | `fps5 = 26.24`** (`D17 81.6514%`, `MOSE 67.4993%`, `YT 83.4556%`, `AL1 81.5842%`, `AL2 77.6484%`).
   - **Exact Unrounded Deltas**: vs `#488` ZT S1 (`77.8474%`): **`+0.5204 pp 5/5 SWEEP`** (`3-STD +0.6319, D17 +0.4677, MOSE +0.3873, YT +1.0406, AL1 +0.3143, AL2 +0.3918, flk5 -0.00132, Jdec5 -0.00088`); vs same-host `#494` (`78.3192%`, `mose:2.8 L2-SP=0 s2026`): **`+0.0485 pp (4/5)`** (`3-STD +0.1501, D17 +0.0655, MOSE +0.2747, YT +0.1102, AL1 +0.0795, flk5 -0.00148`); vs `#487` (`#443 T=8` `78.2887%`): **`+0.0791 pp`** (`3-STD +0.1499, YT +0.7071, AL1 +0.1314, flk5 -0.00018`); vs same-host `#489` (`r90 T=8` `77.5101%`): **`+0.8577 pp (4/5)`** (`3-STD +1.4281, MOSE +2.0278!!`); vs `4G` WR `#492` (`78.5697%`): `-0.2020 pp` (`D17 +0.0721, flk5 -0.00083`).
   - **Checkpoints & Gates (`5/5 strict=True`, `129,019,634`, `1,547t`, `nonfin=0`, `best.step==last.step==6,311`, `best.model==last.model: 0.0`, `best.ema_model==last.model: 0.0` [exact `raw` winner stored in `best.ckpt`!], `8× .v_norm [1.106, 1.350, 1.559]`, `4× .gdn_v_norm [0.809, 1.012, 1.411]`, `vis_pre_b=-0.045712`)**: `best.ckpt=deb40192090166f7` (`raw` donor for `27b_zt_gen4_w47a`!), `last.ckpt=2a34a95587cdb572` (`4.12G`), `metrics.jsonl=b4eac6c4580ad0be`, `manifest=1def5b96a03d272f`, `power_s015=8a41fa383927d26d`, `power_s03=41264e35b6db9efa`, `swa_90=885b784dc6bd5d27`.
+
+### Finding #376 — `acorn_a #499` (`R141`, FIRST LIVE Wave-50 `3h 2G` Gen-4 `#476` S2 `mose:3.5 al55 tstop50 T=8 L2-SP=0.05 s1337`): `5-DS 79.0246%` (`+0.1716 3/5 > #476`), NEW `#1 YT 83.7847%` (`+0.7436 > #497`), `compile -15.28s`, `ssr=0`, `5/5 strict=True` (`2026-12-12`)
+- **Run**: `acorn:/home/catid/distill_vos_env/runs/r141_w50_r120vnorm47a_s2_448p_3h_distill_v4mega_v2_mose35_al55_tstop50_T8_hc0_l2sp005_s1337_server2g` (`EC=0`, `step=6,101`, `48,808` clips, `power_s03`, `1×`, `Wave-47A` `129,019,634` params, `Wave-50` worktree + `wave50_tier1_nvsubq`).
+- **Final `5-DS` (`1×`)**: **`5-DS 79.0246%` (`0.79024621`) | `3-STD 77.8900%` | `fin_sel 79.2270%` (`power_s03`) | `D17 82.1744%` | `MOSE 67.7109%` | `YT 83.7847%` | `AL1 82.5071%` | `AL2 78.9460%` | `flk5 0.07847` | `Jdec5 0.08319` | `fps5 25.96`**.
+- **Deltas (unrounded)**:
+  - vs `#476` S1 parent (`78.8530%`): **`+0.1716 pp (3/5)`** (`3-STD +0.1511, D17 -0.0951, MOSE -0.3783, YT +0.9267, AL1 +0.1510, AL2 +0.2537`).
+  - vs same-host `#497` (`R138`, pre-Wave-50 `s777`, `79.2444%`): **`-0.2198 pp (1/5)`** (`3-STD -0.2106, D17 -0.6058, MOSE -0.7696, YT +0.7436, AL1 -0.2737, AL2 -0.1934`).
+  - vs `#493` (`R134`, `79.2285%`): `-0.2039 pp (1/5)` (`YT +0.6952`).
+- **Live Wave-50 Throughput/System A/B vs Same-Host `#497`**: `steps=6,101` vs `6,107` (`-0.10%`), `steady_c/s=4.52` vs `4.52`, `vram=52.81G` vs `52.79G`, **`compile=515.15s` vs `530.43s` (`-15.28s`)**, `pure=10,801.10s`, `wall=12,643.40s`, `incl_eval=14,246.61s`, `dyn=48`, **`ssr=0`, `s2o=0`, `nan=0`**.
+- **Integrity**: `5/5` ckpts (`best.ckpt`, `last.ckpt`, `power_s015.ckpt`, `power_s03.ckpt`, `swa_90.ckpt`) `Wave-47A strict=True` (`step=6,101`, `1,547t`, `129,019,634` params, `nonfin=0`). `last.ckpt` retained pending `@auditor` PASS.
+- **9/9 SHA-256s**:
+  - `summary.json`: `5848a498489e6dc9dd8c25d6a9fe014ebd16377c83af7d89f1de4ada3b878bbd`
+  - `resolved_config.json`: `7be0958003665ad7d0c65b7e6afa26b62b848f2457a2b5d40f0c7aaa5dd49ba1`
+  - `metrics.jsonl`: `00ee683c4c4a2db3d2e721d88ac5ba6c2929460f1c5b679aa7da102000b01289`
+  - `best.ckpt`: `7d30f11ebc6312c30d17792c1052aba3bb6028542e0f37fabb1cbe76be1e0c1e`
+  - `last.ckpt`: `677cd76eddff224f2d6e79cc389a56c3350680ec0feaccbdec2de6da5130af2d`
+  - `ema_soup_candidates/manifest.json`: `3d888253f40501051185086948bb0efac7389afe5a241d71e89fea7e2ab5aa8a`
+  - `ema_soup_candidates/power_s015.ckpt`: `bbd5fa3472377380e9363205df74a9935826a9cb914fccadb7c8a20f695e4ecb`
+  - `ema_soup_candidates/power_s03.ckpt`: `c9d4e82dcd3e3d55a845c3180695d773c1b0f5eaaa67aa044a049dbbdc46374e`
+  - `ema_soup_candidates/swa_90.ckpt`: `df0faeeb7618f700ac21790c7f611b76e7556bb37a4387c4ba67630c39ba87ec`
