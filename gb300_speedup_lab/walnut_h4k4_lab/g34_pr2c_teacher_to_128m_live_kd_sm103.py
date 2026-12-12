@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import inspect
 import json
 import re
 import statistics
@@ -73,11 +74,54 @@ def _validate(s, o, m, p, a, bank, valid):
         raise ValueError("all inputs must be strided tensors on one device")
 
 
+def _local_terms(d, tail, skew):
+    # Taylor-expand softplus(t+d) - softplus(t) - sigmoid(t)*d through
+    # d**5 and differentiate the same polynomial. For |d| <= 1/8 the
+    # leading quadratic survives even when the two log partitions round alike.
+    v = tail * (1. - tail)
+    c3 = skew / 6.
+    c4 = (1. - 6. * v) / 24.
+    c5 = skew * (1. - 12. * v) / 120.
+    loss = v * d * d * (.5 + d * (c3 + d * (c4 + d * c5)))
+    slope = v * d * (1. + d * (3. * c3 + d * (4. * c4 + d * 5. * c5)))
+    return loss, slope
+
+
+_local_terms_kernel = triton.jit(_local_terms)
+
+
+def _tail_terms(x):
+    # Keep exp(-|x|/2) factored until after multiplication by large logits.
+    # root is sqrt(p*(1-p)), still normal when the tail is subnormal.
+    half = torch.exp(-.5 * x.abs())
+    root = half / (1. + half * half)
+    return half, root, half * root
+
+
+def _near_terms(s, t, tail):
+    d = s - t
+    near = d.abs() <= .125
+    skew = torch.where(t >= 0, 2. * tail - 1., 1. - 2. * tail)
+    return near, *_local_terms(torch.where(near, d, 0.), tail, skew)
+
+
 def _kl(s, t):
-    # Subtract teacher entropy from cross-entropy. Combining the large
-    # teacher terms first preserves log(2) at s=0 even for t=1e8.
-    p = torch.sigmoid(t)
-    return (F.softplus(s) - p * s) - (F.softplus(t) - p * t)
+    # Work in the less likely class so sigmoid(t) rounding to one cannot
+    # erase its contribution. Choose the right derivative at s == 0.
+    x = torch.where(s >= 0, s, -s)
+    y = t.abs()
+    half, root, tail = _tail_terms(t)
+    same = (s >= 0) == (t >= 0)
+    linear = torch.where(same, (half * (x - y)) * root, (1. - tail) * x - tail * y)
+    near, local, _ = _near_terms(s, t, tail)
+    return torch.where(near, local, linear + (torch.log1p(torch.exp(-x)) - torch.log1p(half * half)))
+
+
+def _slope(s, t):
+    px, py = _tail_terms(s)[2], _tail_terms(t)[2]
+    delta = torch.where((s >= 0) == (t >= 0), py, 1. - py) - px
+    near, _, local = _near_terms(s, t, py)
+    return torch.where(near, local, torch.where(s >= 0, delta, -delta))
 
 
 def _reference(s, o, m, p, a, bank, valid, *, slopes=True):
@@ -86,36 +130,54 @@ def _reference(s, o, m, p, a, bank, valid, *, slopes=True):
     s, m, bank = (torch.where(pixel, x.float(), 0.) for x in (s, m, bank))
     o, p, a = (torch.where(valid, x.float(), 0.) for x in (o, p, a))
     up = F.interpolate(bank.flatten(0, 1), size=s.shape[-2:], mode="nearest").reshape_as(s)
-    py = m.detach().sigmoid()
-    w_bank = 0.25 * 4.0 * py * (1.0 - py)
-    mask = (_kl(s, m) + w_bank * _kl(s, up)).mean((-1, -2))
-    presence = 0.05 * (_kl(o, p) + _kl(o, a))
+    root = _tail_terms(m.detach())[1]
+    # Both pixel and query sums can exceed FP32 even for a finite FP32 mean.
+    mask = (_kl(s, m) + root * (root * _kl(s, up))).mean((-1, -2), dtype=torch.float64)
+    presence = 0.05 * _kl(o, p) + 0.05 * _kl(o, a)
     loss = (mask + presence).sum()
     if not slopes:
         return loss
-    px = s.sigmoid()
-    ds = (px - py) + w_bank * (px - up.sigmoid())
-    do = 0.05 * ((o.sigmoid() - p.sigmoid()) + (o.sigmoid() - a.sigmoid()))
+    ds = _slope(s, m) + root * (root * _slope(s, up))
+    do = 0.05 * (_slope(o, p) + _slope(o, a))
     return loss, ds.contiguous(), do.contiguous()
 
 
 @triton.jit
+def _tail_and_log1p(x):
+    # Compensated log1p for the Triton interpreter as well as CUDA.
+    # Recover the rounding error in 1 + e, including when it rounds to 1.
+    half = tl.exp(-.5 * tl.abs(x))
+    e = half * half
+    u = 1. + e
+    correction = (e - (u - 1.)) / u
+    root = half / u
+    return half, root, half * root, tl.log(u) + correction
+
+
+@triton.jit
+def _kl_slope(x, y, px, sx, half, root, py, sy):
+    same = (x >= 0.) == (y >= 0.)
+    linear = tl.where(same, (half * (tl.abs(x) - tl.abs(y))) * root, (1. - py) * tl.abs(x) - py * tl.abs(y))
+    delta = tl.where(same, py, 1. - py) - px
+    d = x - y
+    near = tl.abs(d) <= .125
+    skew = tl.where(y >= 0., 2. * py - 1., 1. - 2. * py)
+    local, slope = _local_terms_kernel(tl.where(near, d, 0.), py, skew)
+    return tl.where(near, local, linear + (sx - sy)), tl.where(near, slope, tl.where(x >= 0., delta, -delta))
+
+
+@triton.jit
 def _pair(x, y, z, bank: tl.constexpr):
-    # Shared log partition and derivative for two independent teacher labels.
-    sx = tl.maximum(x, 0.) + tl.log(1. + tl.exp(-tl.abs(x)))
-    sy = tl.maximum(y, 0.) + tl.log(1. + tl.exp(-tl.abs(y)))
-    sz = tl.maximum(z, 0.) + tl.log(1. + tl.exp(-tl.abs(z)))
-    px = tl.sigmoid(x)
-    py = tl.sigmoid(y)
-    pz = tl.sigmoid(z)
+    # Share the student's tail probability and log partition across labels.
+    _, _, px, sx = _tail_and_log1p(x)
+    hy, ry, py, sy = _tail_and_log1p(y)
+    hz, rz, pz, sz = _tail_and_log1p(z)
+    kl_y, dy = _kl_slope(x, y, px, sx, hy, ry, py, sy)
+    kl_z, dz = _kl_slope(x, z, px, sx, hz, rz, pz, sz)
     if bank:
-        weight = 0.25 * 4.0 * py * (1.0 - py)
+        return kl_y + ry * (ry * kl_z), dy + ry * (ry * dz)
     else:
-        weight = 1.0
-    kl_y = (sx - py * x) - (sy - py * y)
-    kl_z = (sx - pz * x) - (sz - pz * z)
-    loss = kl_y + weight * kl_z
-    return loss, (px - py) + weight * (px - pz)
+        return 0.05 * kl_y + 0.05 * kl_z, 0.05 * (dy + dz)
 
 
 @triton.jit(do_not_specialize=["HW", "W", "BH", "BW", "SY", "SX"],
@@ -136,15 +198,16 @@ def _transfer(S, O, M, P, A, Bank, Valid, Part, DS, DO, HW, W, BH, BW, SY, SX, B
     z = tl.load(Bank + b, mask, 0.).to(tl.float32)
     loss, dx = _pair(x, y, z, bank=True)
     tl.store(DS + off, dx, i < HW)
-    total = tl.sum(loss, 0) / HW
+    # A scaled FP32 reduction can still round a finite mean to infinity.
+    total = tl.sum(loss.to(tl.float64) * (1.0 / HW), 0)
     # One warp owns one tile. Tile zero also owns this track's presence.
     if tile == 0:
         occ = tl.where(keep, tl.load(O + row), 0.)
         base = tl.where(keep, tl.load(P + row), 0.)
         aux = tl.where(keep, tl.load(A + row), 0.)
         pres, dp = _pair(occ, base, aux, bank=False)
-        tl.store(DO + row, 0.05 * dp)
-        total += 0.05 * pres
+        tl.store(DO + row, dp)
+        total += pres.to(tl.float64)
     tl.store(Part + row * tl.num_programs(0) + tile, total)
 
 
@@ -152,7 +215,7 @@ def _launch(s, o, m, p, a, bank, valid):
     h, w = s.shape[-2:]
     bh, bw = bank.shape[-2:]
     tiles = triton.cdiv(h * w, _BLOCK)
-    parts = s.new_empty((o.numel(), tiles), dtype=torch.float32)
+    parts = s.new_empty((o.numel(), tiles), dtype=torch.float64)
     ds, do = s.new_empty(s.shape, dtype=torch.float32), o.new_empty(o.shape, dtype=torch.float32)
     _transfer[(tiles, o.numel())](s, o, m, p, a, bank, valid, parts, ds, do,
                                  h * w, w, bh, bw, bh / h, bw / w, _BLOCK, num_warps=1)
@@ -162,7 +225,7 @@ def _launch(s, o, m, p, a, bank, valid):
 @torch.library.custom_op("g34_pr2c::transfer", mutates_args=())
 def transfer(s: Tensor, o: Tensor, m: Tensor, p: Tensor, a: Tensor, bank: Tensor,
              valid: Tensor) -> tuple[Tensor, Tensor, Tensor]:
-    """Sum of per-query losses and unscaled FP32 slopes. Only s and o receive gradients."""
+    """FP64 sum of per-query losses and unscaled FP32 slopes. Only s and o receive gradients."""
     _validate(s, o, m, p, a, bank, valid)
     if s.is_cuda and torch.cuda.get_device_capability(s.device) == (10, 3):
         with torch.cuda.device(s.device):
@@ -174,7 +237,8 @@ def transfer(s: Tensor, o: Tensor, m: Tensor, p: Tensor, a: Tensor, bank: Tensor
 @transfer.register_fake
 def _fake(s, o, m, p, a, bank, valid):
     _validate(s, o, m, p, a, bank, valid)
-    return tuple(s.new_empty(shape, dtype=torch.float32) for shape in ((), s.shape, o.shape))
+    return (s.new_empty((), dtype=torch.float64), s.new_empty(s.shape, dtype=torch.float32),
+            o.new_empty(o.shape, dtype=torch.float32))
 
 
 def _setup(ctx, inputs, output):
@@ -211,7 +275,7 @@ def live_kd_loss(mask: Tensor, occ: Tensor, targets: Targets, valid: Tensor | No
     else:
         _validate(*args)
         numerator = _reference(*args, slopes=False)
-    return numerator / valid.sum().clamp_min(1)
+    return (numerator / valid.sum().clamp_min(1)).float()
 
 
 def audit_sm103a():
@@ -230,7 +294,7 @@ def _audit(scratch):
     for student in ("*bf16", "*fp32"):
         for teacher in ("*bf16", "*fp32"):
             types = [student, "*fp32", teacher, "*fp32", "*fp32", "*fp32", "*i1",
-                     "*fp32", "*fp32", "*fp32"] + ["i32"] * 4 + ["fp32", "fp32", "constexpr"]
+                     "*fp64", "*fp32", "*fp32"] + ["i32"] * 4 + ["fp32", "fp32", "constexpr"]
             source = ASTSource(_transfer, signature=dict(zip(_transfer.arg_names, types, strict=True)),
                                constexprs={"BLOCK": _BLOCK})
             ptx = triton.compile(source, target=GPUTarget("cuda", 103, 32), options={"num_warps": 1}).asm["ptx"]
@@ -271,6 +335,12 @@ def _adapt_teacher_qkv(module, stack):
     module._forward_from_qkv = forward
 
 
+def _validity_mask(mask, name, device):
+    if mask.is_floating_point() and not torch.isfinite(mask).all():
+        raise ValueError(f"{name} must contain only finite values")
+    return mask.to(device=device, dtype=torch.bool)
+
+
 def _prepare_chunk(frames, prompt, valid_frame_mask, valid_objects):
     """Validate before either forward and keep padding out of temporal mixing."""
     if frames.ndim != 5 or frames.shape[1] < 2 or frames.shape[2] != 3:
@@ -287,11 +357,11 @@ def _prepare_chunk(frames, prompt, valid_frame_mask, valid_objects):
     if valid_frame_mask is not None:
         if valid_frame_mask.shape != (b, t):
             raise ValueError("valid_frame_mask must be [B,T]")
-        valid &= valid_frame_mask.to(device=frames.device, dtype=torch.bool)[:, :, None]
+        valid &= _validity_mask(valid_frame_mask, "valid_frame_mask", frames.device)[:, :, None]
     if valid_objects is not None:
         if valid_objects.shape != (b, k):
             raise ValueError("valid_objects must be [B,K]")
-        valid_objects = valid_objects.to(device=frames.device, dtype=torch.bool)
+        valid_objects = _validity_mask(valid_objects, "valid_objects", frames.device)
         valid &= valid_objects[:, None, :]
     # Even a zero loss gradient can multiply a NaN saved by a convolution.
     # Keep the same autograd/DDP graph for batches with no valid rows.
@@ -300,35 +370,71 @@ def _prepare_chunk(frames, prompt, valid_frame_mask, valid_objects):
     return frames, prompt, valid_objects, valid
 
 
+def _purge_recovered_negatives(old, new):
+    # PR-2C predates the U-FV3-59 purge. On PR-2D the native writer has
+    # already invalidated these slots. Match its default max_anchor_sim_cap.
+    if old is None or new.mode != ARMS["a1d"]:
+        return
+    recovered = torch.cat((new.prompt_valid & ~old.prompt_valid, new.part_valid & ~old.part_valid), dim=1)
+    anchors = torch.cat((new.prompt_proto, new.immutable_part_protos), dim=1)
+    for valid, protos, fields in (
+        (new.drm_valid, new.drm_protos, (new.drm_strength, new.drm_age)),
+        (new.prov_neg_valid, new.prov_neg_protos, (new.prov_neg_count, new.prov_neg_age, new.prov_neg_centroid)),
+    ):
+        collision = (protos @ anchors.transpose(1, 2)) > 0.80
+        purge = valid & (collision & recovered[:, None, :]).any(dim=-1)
+        valid &= ~purge
+        for field in (protos, *fields):
+            field.masked_fill_(purge if field.ndim == 2 else purge[..., None], 0)
+
+
 def _write_bank(config, out, state, valid):
     from second_opt.vos.models import _update_objbank_output
 
+    def write(writer, incoming, count):
+        with torch.amp.autocast(device_type=writer["mask_logits"].device.type, enabled=False):
+            _update_objbank_output(config, writer, incoming, count)
+            new = writer["objbank_next_state"]
+            _purge_recovered_negatives(incoming, new)
+            return new
+
     occ = out["occ_logits"]
     t = occ.shape[1]
+    # Match PR-2D eligibility without changing the teacher's KD targets or
+    # treating a bad observation as padding that stops the track clock.
+    eligible = torch.isfinite(out["mask_logits"]).all((-2, -1))
     if valid is None:
-        _update_objbank_output(config, out, state, t - 1)
-        return out["objbank_next_state"]
+        return write(dict(out, occ_logits=occ.masked_fill(~eligible, torch.nan)), state, t - 1)
 
     # PR-2C skips admissions for NaN occupancy, but ages DRM and advances
     # timestamps before checking eligibility. Commit only active rows over
     # each run of constant validity, so gaps never affect later admissions.
-    masked_occ = occ.masked_fill(~valid, torch.nan)
+    masked_occ = occ.masked_fill(~(valid & eligible), torch.nan)
+    # A pinned prompt can seed missing anchors without advancing query time.
+    # If the entire batch lacks queries, a single zero-query write also
+    # gives fully padded rows a detached empty or cloned state.
+    has_query = valid[:, 1:].any(dim=1)
+    prompt_only = (valid[:, 0] & ~has_query).reshape(-1)
     changes = (valid[:, 2:] != valid[:, 1:-1]).any(dim=(0, 2))
-    stops = (changes.cpu().nonzero().flatten() + 2).tolist()
+    boundaries = torch.cat((prompt_only.any().view(1), changes, has_query.any().view(1)))
+    stops = (boundaries.cpu().nonzero().flatten() + 1).tolist()
     start = 1
-    for stop in [*stops, t]:
-        active = valid[:, start].reshape(-1)
+    for stop in stops or [1]:
+        active = prompt_only if stop == 1 else valid[:, start].reshape(-1)
         mid = out["objbank_aux"]["mid"].copy()
         for key in ("writer_tok", "admit_prob", "s_pos_map"):
             mid[key] = mid[key][:, :stop]
         # Padded rows must also stay cold on the first chunk.
-        mid["live_prompt_valid"] = mid["live_prompt_valid"] & active[:, None]
+        for key in ("live_prompt_valid", "live_part_valid"):
+            mid[key] = mid[key] & active[:, None]
         writer = dict(mask_logits=out["mask_logits"][:, :stop], occ_logits=masked_occ[:, :stop],
                       objbank_aux={"mid": mid})
         if out.get("pred_iou") is not None:
             writer["pred_iou"] = out["pred_iou"][:, :stop]
-        _update_objbank_output(config, writer, state, stop - start)
-        new = writer["objbank_next_state"]
+        new = write(writer, state, stop - start)
+        if stop == 1:
+            state = new
+            continue
         if state is None:
             new.global_frame_step.masked_fill_(~active, 0)
         else:
@@ -392,6 +498,96 @@ class _TeacherCall:
             self.active.reset(token)
 
 
+def _requires_single_object(model):
+    return getattr(model, "anchor_tok", None) is not None and getattr(model, "id_bank", None) is None
+
+
+def _validate_student(raw, *, fast):
+    from second_opt.vos.gdn2 import FrameChunkGatedDeltaNet2
+    from second_opt.vos.hier_rec_mem_triton import S8RecMemBlock
+    from second_opt.vos.hyena_nd import HyenaND3D
+    from second_opt.vos.models import (
+        AdjacentFrameCostVolume, CutieDRMSlotModule, DecoderIterCorr2Pass,
+        MidTrunkDualCorrBlockV3, S8WindowFusionV2, SelfBootstrappedMultiFrameBank,
+    )
+
+    cfg = raw.config
+    if not cfg.causal_temporal or cfg.objbank_mode != "none":
+        raise ValueError("student must be strict causal and have no object bank")
+    if (cfg.use_sprint_vos or getattr(raw, "sprint_fusion", None) is not None) and (
+        cfg.num_registers > 0 or cfg.delta_num_anchors > 0
+        or getattr(raw, "registers", None) is not None or getattr(raw, "anchor_tok", None) is not None
+    ):
+        raise ValueError("causal student with use_sprint_vos requires zero prefix registers and anchors")
+    for flag in ("corr_bidir_adj", "use_s8_win_fusion", "use_s8_recmem", "use_cutie_drm"):
+        if getattr(cfg, flag):
+            raise ValueError(f"causal student requires {flag}=False")
+    if any(kind not in ("A", "G", "H") for kind in cfg.layer_pattern) or (
+        tuple(cfg.layer_pattern) != tuple(block.kind for block in raw.blocks)
+    ):
+        raise ValueError("causal student layer_pattern must match the A/G/H blocks")
+    if any(not block.causal_temporal for block in raw.blocks):
+        raise ValueError("noncausal student block")
+    if not fast:
+        # G29 guards the fast path. Eager PR-2C can mistake a packed
+        # residual for a full grid of equal length and gather future values.
+        for block in raw.blocks:
+            mixer = block.mixer
+            if (block.kind == "A" and block.use_value_resid and mixer.asym_kv_pool
+                    and mixer.asym_kv_topk_k > 0 and mixer.asym_kv_v0_resid_mode != "off"
+                    and "v0_layout" not in inspect.signature(mixer.build_v0_asym_topk).parameters):
+                raise ValueError(f"causal eager Top-K {mixer.asym_kv_v0_resid_mode} requires packed v0_layout support")
+    if not cfg.mfbank_causal_best:
+        raise ValueError("MFBank student requires mfbank_causal_best=True")
+
+    # External models may have changed their config since construction.
+    for mod in raw.modules():
+        if isinstance(mod, AdjacentFrameCostVolume) and mod.bidir:
+            raise ValueError("causal student requires corr_bidir_adj=False on all cost volumes")
+        if isinstance(mod, S8WindowFusionV2):
+            raise ValueError("causal student requires use_s8_win_fusion=False")
+        if isinstance(mod, S8RecMemBlock):
+            raise ValueError("causal student requires use_s8_recmem=False")
+        if isinstance(mod, CutieDRMSlotModule):
+            raise ValueError("causal student requires use_cutie_drm=False")
+        if isinstance(mod, MidTrunkDualCorrBlockV3) and not mod.causal_temporal:
+            raise ValueError("MFBank midpoint requires causal_temporal=True")
+        if isinstance(mod, SelfBootstrappedMultiFrameBank) and not (mod.causal_temporal and mod.causal_best):
+            raise ValueError("MFBank requires causal_temporal=True and causal_best=True")
+        if isinstance(mod, FrameChunkGatedDeltaNet2) and mod.bidirectional:
+            raise ValueError("GDN2 student requires bidirectional=False")
+        if isinstance(mod, HyenaND3D) and (
+            not mod.causal_temporal or mod.spatial_temporal_mode == "3d" or cfg.spatial_temporal_mode == "3d"
+        ):
+            raise ValueError("student requires separable causal Hyena (spatial_temporal_mode cannot be 3d)")
+        if isinstance(mod, DecoderIterCorr2Pass) and not (cfg.ic2_causal_proto and mod.ic2_causal_proto):
+            raise ValueError("IC2 student requires ic2_causal_proto=True on both config and decoder")
+
+
+def _validate_disjoint(teacher, student):
+    # A DLPack slice can start a new storage inside another allocation.
+    # Sweep half-open byte intervals, allowing aliases within each model.
+    intervals = {}
+    teacher_ids = set()
+    error = "teacher and student must have disjoint weights and buffers"
+    for owner, model in enumerate((teacher, student)):
+        for tensor in (*model.parameters(), *model.buffers()):
+            if owner == 0:
+                teacher_ids.add(id(tensor))
+            elif id(tensor) in teacher_ids:
+                raise ValueError(error)
+            storage = tensor.untyped_storage()
+            start, size = storage.data_ptr(), storage.nbytes()
+            if start and size:
+                intervals.setdefault(tensor.device, []).append((start, start + size, owner))
+    for ranges in intervals.values():
+        ends = [0, 0]
+        for start, stop, owner in sorted(ranges):
+            if start < ends[1 - owner]:
+                raise ValueError(error)
+            ends[owner] = max(ends[owner], stop)
+
+
 class LiveKDBridge:
     """Own the G29 handles, never the optimizer or an implicit sequence cache.
 
@@ -408,16 +604,10 @@ class LiveKDBridge:
         self.mode = normalize_objbank_mode(teacher.config.objbank_mode)
         if self.mode not in ARMS.values():
             raise ValueError("expected A1b or A1d teacher")
-        if not raw.config.causal_temporal or raw.config.objbank_mode != "none":
-            raise ValueError("student must be strict causal and have no object bank")
-        if any(not block.causal_temporal for block in raw.blocks):
-            raise ValueError("noncausal student block")
-        for mod in raw.modules():
-            if isinstance(mod, DecoderIterCorr2Pass) and not (raw.config.ic2_causal_proto and mod.ic2_causal_proto):
-                raise ValueError("IC2 student requires ic2_causal_proto=True on both config and decoder")
-        if set(teacher.parameters()).intersection(raw.parameters()):
-            raise ValueError("teacher and student must have disjoint weights")
-        self._single_object = getattr(raw, "anchor_tok", None) is not None and getattr(raw, "id_bank", None) is None
+        _validate_student(raw, fast=fast)
+        _validate_disjoint(teacher, raw)
+        self._single_object = _requires_single_object(raw)
+        self._teacher_single_object = _requires_single_object(teacher)
         self.student, self.teacher = student, teacher
         self.fast = fast
         self._lock = threading.RLock()
@@ -463,7 +653,7 @@ class LiveKDBridge:
         self.close()
 
     def teacher_chunk(self, frames, prompt, state=None, *, valid_objects=None, valid_frame_mask=None):
-        """Perform a single read-before-write PR-2C forward, excluding the pinned prompt from writes."""
+        """Read once, then seed missing anchors and advance time only for valid queries."""
         with self._lock, torch.no_grad():
             inputs = _prepare_chunk(frames, prompt, valid_frame_mask, valid_objects)
             return self._teacher_chunk(*inputs, state)
@@ -472,6 +662,8 @@ class LiveKDBridge:
     def _teacher_chunk(self, frames, prompt, valid_objects, valid, state):
         if self._closed:
             raise RuntimeError("closed bridge")
+        if self._teacher_single_object and prompt.shape[1] != 1:
+            raise ValueError("teacher prompt anchors without a multi-object ID bank require K=1")
         kwargs = dict(objbank_state=state, update_objbank_state=False)
         if self.fast:
             raw = self._call.run(self.runner, frames, prompt, valid_objects, kwargs)
@@ -502,13 +694,14 @@ class LiveKDBridge:
 
 
 def build_student(device, *, size=512, t_len=16):
-    """128M SlimB+IC2 with causal Hyena, GDN2, attention and online QM-K2."""
+    """128M SlimB+IC2 with online QM-K2 and no unstreamable prefix tokens."""
     from gb300_speedup_lab.walnut_h4k4_lab.phase7_128m_online_distill import build_phase7_student_128m
 
     return build_phase7_student_128m(
         device, img_size=size, t_len=t_len, with_qm=True,
         extra_model_kwargs=dict(hyena_backend="triton" if torch.device(device).type == "cuda" else "pytorch",
-                                mfbank_causal_best=True, ic2_causal_proto=True))
+                                mfbank_causal_best=True, ic2_causal_proto=True,
+                                num_registers=0, delta_num_anchors=0))
 
 
 def online_student(student, *, capacity=16):
@@ -518,7 +711,7 @@ def online_student(student, *, capacity=16):
 
     cuda = next(student.parameters()).is_cuda
     return G28B2SlimB128MStreamEngine(student, G28B2StreamConfig(
-        k_mem=capacity, prefix_mode="off", cuda_graph=cuda, compile_regions=cuda))
+        k_mem=capacity, prefix_mode="reject", cuda_graph=cuda, compile_regions=cuda))
 
 
 def build_teacher(arm, device):
@@ -622,7 +815,7 @@ def benchmark(path=BENCH_JSON, *, iterations=5):
         raise ValueError("iterations must be positive")
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 3):
         raise RuntimeError("--bench requires a GB300 (sm_103)")
-    report = dict(version="v3", stale_sections=[], gpu=torch.cuda.get_device_name(),
+    report = dict(version="v7", stale_sections=[], gpu=torch.cuda.get_device_name(),
                   torch=torch.__version__, triton=triton.__version__, audit=audit_sm103a(),
                   workload="seeded synthetic weights and videos, BF16 AMP, teacher + student + KD + backward + SGD",
                   warmup_steps=2, iterations=iterations, comparisons={})

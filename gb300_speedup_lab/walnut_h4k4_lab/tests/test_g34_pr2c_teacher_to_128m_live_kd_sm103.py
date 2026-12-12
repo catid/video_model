@@ -1,5 +1,6 @@
 """G34 CPU, offline sm_103a and optional native CUDA checks."""
 import importlib.util
+import inspect
 import json
 import math
 import os
@@ -90,7 +91,7 @@ def test_bank_margin_is_gated_by_teacher_mask_uncertainty(fused):
     assert dm is None and db is None
     x = s.detach()[:, 1]
     p = x.sigmoid()
-    weight = p * (1 - p)
+    weight = p * (-x).sigmoid()
     torch.testing.assert_close(loss, (weight * (x / 2).cosh().log()).mean())
     torch.testing.assert_close(ds[:, 1], weight * (p - 0.5) / x.numel())
     assert ds[:, 1, ..., [0, -1]].abs().max() < 1e-8
@@ -126,6 +127,77 @@ def test_extreme_teacher_logits_preserve_kl(fused):
     expected = -p.sign() / 2
     torch.testing.assert_close(ds, expected[..., None, None] * s.new_tensor([1., 1., .25]) / 6)
     torch.testing.assert_close(do, expected * .05)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("fused", [False, True])
+def test_confident_logits_preserve_kl_and_slopes(device, fused):
+    # Positive FP32 sigmoid saturates here. Both signs must still agree
+    # with Bernoulli KL and its gradient computed independently in FP64.
+    o = torch.tensor([0., 20., -20., 18., -18.], device=device).view(1, 5, 1).requires_grad_()
+    p = o.detach().new_tensor([0., 18., -18., 40., -40.]).view_as(o)
+    s = o.detach()[..., None, None].requires_grad_()
+    m = p[..., None, None]
+    loss = g.live_kd_loss(s, o, g.Targets(m, p, p, torch.zeros_like(m)), fused=fused)
+    ds, do = torch.autograd.grad(loss, (s, o))
+
+    x, y = o.detach().double()[:, 1:], p.double()[:, 1:]
+    logp = torch.nn.functional.logsigmoid
+    pos, neg = y.sigmoid(), (-y).sigmoid()
+    kl = pos * (logp(y) - logp(x)) + neg * (logp(-y) - logp(-x))
+    weight = pos * neg
+    expected = (1.1 * kl + weight * (x / 2).cosh().log()).mean()
+    slope = torch.where(x > 0, neg - (-x).sigmoid(), x.sigmoid() - pos)
+    mask_grad = (slope + weight * (x.sigmoid() - .5)) / x.numel()
+    torch.testing.assert_close(loss, expected.float(), rtol=2e-5, atol=0.)
+    torch.testing.assert_close(ds[:, 1:, :, 0, 0], mask_grad.float(), rtol=2e-5, atol=0.)
+    torch.testing.assert_close(do[:, 1:], (.1 * slope / x.numel()).float(), rtol=2e-5, atol=0.)
+
+
+@pytest.mark.parametrize("fused", [False, True])
+@pytest.mark.parametrize("student,teacher,margin", [
+    (.3, .2999, .2999), (-.3, -.2999, -.2999), (1e38, 90., 0.), (-1e38, -90., 0.), (1e38, 110., 0.),
+])
+def test_fp32_kl_cancellation_and_tiny_teacher_tail(fused, student, teacher, margin):
+    # One query isolates the small KL. A zero bank margin at huge s also
+    # tests whether a tiny uncertainty weight survives multiplication.
+    s = torch.full((1, 2, 1, 1, 1), student, requires_grad=True)
+    m = torch.full_like(s, teacher)
+    bank = torch.full_like(s, margin)
+    o = torch.zeros(1, 2, 1)
+    loss = g.live_kd_loss(s, o, g.Targets(m, o, o, bank), fused=fused)
+    ds, = torch.autograd.grad(loss, s)
+
+    x, y, z = (v.detach().double().flatten()[-1] for v in (s, m, bank))
+    logp = torch.nn.functional.logsigmoid
+
+    def kl(t):
+        return t.sigmoid() * (logp(t) - logp(x)) + (-t).sigmoid() * (logp(-t) - logp(-x))
+
+    weight = y.sigmoid() * (-y).sigmoid()
+    expected = kl(y) + weight * kl(z)
+    sign = x.sign()
+    tail = (-sign * x).sigmoid()
+    slope = sign * (((-sign * y).sigmoid() - tail) + weight * ((-sign * z).sigmoid() - tail))
+    assert 0. < loss < torch.inf
+    torch.testing.assert_close(loss, expected.float(), rtol=2e-5, atol=0.)
+    torch.testing.assert_close(ds.flatten()[-1], slope.float(), rtol=2e-5, atol=0.)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("fused", [False, True])
+def test_fp32_large_finite_pixel_query_and_presence_means(device, fused):
+    # Each of the pixel sum, query sum and unweighted presence pair
+    # exceeds FP32 range. The normalized objective and slopes are finite.
+    s = torch.full((1, 5, 1, 16, 18), 1e38, device=device, requires_grad=True)
+    o = torch.full((1, 5, 1), 2e38, device=device, requires_grad=True)
+    m, p = torch.full_like(s, -90.), torch.full_like(o, -90.)
+    loss = g.live_kd_loss(s, o, g.Targets(m, p, p, torch.zeros_like(m)), fused=fused)
+    torch.testing.assert_close(loss, s.new_tensor(1.2e38))
+    ds, do = torch.autograd.grad(loss, (s, o))
+    assert not ds[:, 0].count_nonzero() and not do[:, 0].count_nonzero()
+    torch.testing.assert_close(ds[:, 1:], torch.full_like(ds[:, 1:], 1. / (4 * 16 * 18)))
+    torch.testing.assert_close(do[:, 1:], torch.full_like(do[:, 1:], .1 / 4))
 
 
 @pytest.mark.parametrize("device", DEVICES)
@@ -179,17 +251,48 @@ p = torch.tensor([1e8, -1e8]).view_as(o)
 m = p[..., None, None].contiguous()
 args = (torch.zeros_like(m), o, m, p, p, m, valid)
 torch.testing.assert_close(g._launch(*args), g._reference(*args), atol=2e-6, rtol=2e-5)
+o = torch.tensor([20., -20.]).view_as(o)
+p = torch.tensor([18., -18.]).view_as(o)
+s, m = o[..., None, None], p[..., None, None]
+args = (s, o, m, p, p, torch.zeros_like(m), valid)
+torch.testing.assert_close(g._launch(*args), g._reference(*args), atol=0., rtol=2e-5)
+for x, y, z in ((.3, .2999, .2999), (1e38, 90., 0.), (1e38, 110., 0.)):
+    o = torch.tensor([x, -x]).view_as(o)
+    p = torch.tensor([y, -y]).view_as(o)
+    bank = torch.tensor([z, -z]).view_as(m)
+    args = (o[..., None, None], o, p[..., None, None], p, p, bank, valid)
+    actual = g._launch(*args)
+    assert 0. < actual[0] < torch.inf
+    torch.testing.assert_close(actual, g._reference(*args), atol=0., rtol=2e-5)
+
+s = torch.full((1, 4, 1, 16, 18), 1e38)
+o = torch.full((1, 4, 1), 2e38)
+m, p = torch.full_like(s, -90.), torch.full_like(o, -90.)
+args = (s, o, m, p, p, torch.zeros_like(m), torch.ones_like(o, dtype=torch.bool))
+loss, ds, do = g._launch(*args)
+torch.testing.assert_close(loss, loss.new_tensor(4.8e38), atol=0., rtol=2e-5)
+torch.testing.assert_close(ds, torch.ones_like(ds))
+torch.testing.assert_close(do, torch.full_like(do, .1))
+
+# Even after scaling, a 9x9 FP32 reduction rounds up to infinity.
+limit = torch.finfo(torch.float32).max
+s = torch.full((1, 2, 1, 9, 9), limit)
+o = torch.zeros(1, 2, 1)
+m = torch.full_like(s, -90.)
+loss, _, _ = g._launch(s, o, m, o, o, m, torch.tensor([[[False], [True]]]))
+assert loss.float().item() == limit
 """
     subprocess.run([sys.executable, "-B", "-c", program], check=True,
                    env=dict(os.environ, TRITON_INTERPRET="1", PYTHONDONTWRITEBYTECODE="1", CUDA_VISIBLE_DEVICES=""))
 
 
-def tiny(mode):
+def tiny(mode, *, pattern="AAAA", spatial_temporal_mode="3d", **kwargs):
     cfg = VOSModelConfig(family="corr_4d_v3", t_len=4, img_size=64, d_model=64, n_layers=4,
-                         layer_pattern=("A",) * 4, d_ff=128, head_dim=32, dec_dim=64, stem_c2=16,
+                         layer_pattern=tuple(pattern), d_ff=128, head_dim=32, dec_dim=64, stem_c2=16,
                          stem_c4=32, corr_feat_dim=32, corr_mid_dim=32, corr_radius=1,
                          corr_mid_requery=True, objbank_mode=mode, objbank_dim=16, objbank_num_parts=2,
-                         causal_temporal=mode == "none", hyena_backend="pytorch")
+                         causal_temporal=mode == "none", hyena_backend="pytorch",
+                         spatial_temporal_mode=spatial_temporal_mode, **kwargs)
     model = CorrHyena4DV3(cfg)
     with torch.no_grad():
         for name, p in model.named_parameters():
@@ -304,6 +407,117 @@ def test_masked_queries_and_padded_tracks_preserve_bank(fast):
             torch.testing.assert_close(getattr(skipped, name), old)
 
 
+def bank_observations():
+    # Every query would admit a positive matching the prompt.
+    basis = torch.eye(16)
+    mid = dict(live_prompt_proto=basis[0].view(1, 1, -1), live_prompt_valid=torch.ones(1, 1, dtype=torch.bool),
+               live_part_protos=basis[1:3].unsqueeze(0), live_part_valid=torch.ones(1, 2, dtype=torch.bool),
+               writer_tok=basis[0].expand(1, 4, 2, 2, -1), admit_prob=torch.ones(1, 4),
+               s_pos_map=torch.zeros(1, 4, 2, 2))
+    return dict(mask_logits=torch.zeros(1, 4, 1, 4, 4), occ_logits=torch.full((1, 4, 1), 10.),
+                objbank_aux={"mid": mid})
+
+
+@requires_bank
+@pytest.mark.parametrize("masked", [False, True])
+def test_query_writes_purge_recovered_negatives_in_fp32(masked):
+    cfg = tiny("pos_drm_presence").config
+    out = bank_observations()
+    mid = out["objbank_aux"]["mid"]
+    mid["live_part_valid"][0, 0] = False
+    cold = g._write_bank(cfg, out, None, None)
+    mid["live_part_valid"][0, 0] = True
+    # Both similarities round to the same BF16 value as the 0.80 cap.
+    sims = torch.tensor([.8001, .7999])
+    for prefix in ("drm", "prov_neg"):
+        getattr(cold, prefix + "_valid")[0, :2] = True
+        protos = getattr(cold, prefix + "_protos")
+        protos[0, :2, 1] = sims
+        protos[0, :2, 3] = (1 - sims.square()).sqrt()
+    cold.drm_strength[0, :2] = 1.
+    cold.prov_neg_count[0, :2] = 1
+    valid = torch.tensor([[[True], [False], [True], [True]]]) if masked else None
+    with torch.amp.autocast("cpu", dtype=torch.bfloat16):
+        new = g._write_bank(cfg, out, cold, valid)
+    assert new.part_valid.all() and not cold.part_valid[0, 0]
+    for prefix in ("drm", "prov_neg"):
+        assert getattr(new, prefix + "_valid")[0, :2].tolist() == [False, True]
+        assert not getattr(new, prefix + "_protos")[0, 0].count_nonzero()
+
+
+@requires_bank
+@pytest.mark.parametrize("masked", [False, True])
+def test_infinite_mask_pixels_skip_admission_but_advance_time(masked):
+    out = bank_observations()
+    out["mask_logits"][0, 1, 0, 0, 0] = torch.inf
+    out["mask_logits"][0, 2, 0, -1, -1] = -torch.inf
+    valid = torch.ones_like(out["occ_logits"], dtype=torch.bool) if masked else None
+    state = g._write_bank(tiny("pos_bank").config, out, None, valid)
+    assert state.global_frame_step.item() == 3
+    assert state.recent_step[state.recent_valid].tolist() == [3]
+    assert state.long_step[state.long_valid].tolist() == [3]
+    assert (out["occ_logits"] == 10.).all()
+
+
+@requires_bank
+@pytest.mark.parametrize("fast", [False, True])
+def test_prompt_only_seeds_and_recovers_parts_without_aging(fast):
+    teacher = tiny("pos_drm_presence")
+    frames = torch.randn(1, 4, 3, 64, 64)
+    prompt = torch.ones(1, 2, 64, 64)
+    valid = torch.tensor([[1, 0, 0, 0]])
+    basis = torch.eye(16)
+
+    def scripted_anchors(module, args, out):
+        mid = out["objbank_aux"]["mid"]
+        mid["live_prompt_proto"] = basis[0].expand(2, 1, -1)
+        mid["live_part_protos"] = basis[1:3].expand(2, -1, -1)
+        mid["live_prompt_valid"] = torch.ones(2, 1, dtype=torch.bool)
+        mid["live_part_valid"] = torch.ones(2, 2, dtype=torch.bool)
+
+    with teacher.register_forward_hook(scripted_anchors), g.LiveKDBridge(teacher, tiny("none"), fast=fast) as bridge:
+        result = bridge(frames, prompt, valid_frame_mask=valid)
+        cold = result.next_state
+        assert result.loss.item() == 0. and not cold.global_frame_step.any()
+        assert cold.prompt_valid.all() and cold.part_valid.all()
+        torch.testing.assert_close(cold.prompt_proto[:, 0], basis[0].expand(2, -1))
+
+        cold.global_frame_step.fill_(7)
+        cold.occ_streak.fill_(3)
+        cold.part_valid[:, 0] = False
+        cold.immutable_part_protos[:, 0] = cold.slow_part_protos[:, 0] = 0.
+        # Slot zero collides with the missing part. Slot one is unrelated.
+        for prefix in ("drm", "prov_neg"):
+            getattr(cold, prefix + "_valid")[:, :2] = True
+            getattr(cold, prefix + "_protos")[:, :2] = basis[[1, 3]]
+            getattr(cold, prefix + "_age")[:, :2] = 4
+        cold.drm_strength[:, :2] = .75
+        cold.prov_neg_count[:, :2] = 2
+        cold.prov_neg_centroid[:, :2] = .5
+        before = {k: v.clone() for k, v in vars(cold).items() if isinstance(v, torch.Tensor)}
+        _, new = bridge.teacher_chunk(frames, prompt, cold, valid_frame_mask=valid,
+                                      valid_objects=torch.tensor([[True, False]]))
+        assert new.part_valid[:, 0].tolist() == [True, False]
+        for parts in (new.immutable_part_protos, new.slow_part_protos):
+            torch.testing.assert_close(parts[0, 0], basis[1])
+        for name, old in before.items():
+            torch.testing.assert_close(getattr(cold, name), old)
+            value = getattr(new, name)
+            torch.testing.assert_close(value[1], old[1])
+            if name.startswith(("drm_", "prov_neg_")):
+                assert not value[0, 0].count_nonzero()
+                torch.testing.assert_close(value[0, 1:], old[0, 1:])
+            elif name not in ("part_valid", "immutable_part_protos", "slow_part_protos"):
+                torch.testing.assert_close(value, old)
+
+        # A second track can advance normally in the same batch.
+        _, mixed = bridge.teacher_chunk(frames.expand(2, -1, -1, -1, -1), prompt.transpose(0, 1), cold,
+                                        valid_frame_mask=torch.tensor([[1, 0, 0, 0], [1, 0, 1, 1]]))
+        assert mixed.global_frame_step.tolist() == [7, 9]
+        for name in before:
+            torch.testing.assert_close(getattr(mixed, name)[0], getattr(new, name)[0])
+
+
 @requires_bank
 @pytest.mark.parametrize("fast", [False, True])
 def test_bridge_normalizes_masks_and_rejects_wrong_axes(fast):
@@ -332,6 +546,12 @@ def test_bridge_normalizes_masks_and_rejects_wrong_axes(fast):
                         call(frames, prompt, valid_frame_mask=bad)
                 with pytest.raises(ValueError, match="valid_objects"):
                     call(frames, prompt, valid_objects=objects.flatten())
+                for name, mask in (("valid_frame_mask", valid), ("valid_objects", objects.float())):
+                    for value in (torch.nan, torch.inf, -torch.inf):
+                        bad = mask.clone()
+                        bad[0, 1] = value
+                        with pytest.raises(ValueError, match=f"{name}.*finite"):
+                            call(frames, prompt, **{name: bad})
 
 
 @requires_bank
@@ -365,6 +585,132 @@ def test_nan_padding_and_empty_batches_have_finite_student_gradients(fast):
 
 
 @requires_bank
+@pytest.mark.parametrize("fast", [False, True])
+def test_reject_noncausal_student_mixers_before_install(fast):
+    teacher = tiny("pos_bank")
+    student = tiny("none", pattern="AHAG", spatial_temporal_mode="2d_plus_1d_causal")
+    student.blocks[-1].mixer.bidirectional = True
+    with pytest.raises(ValueError, match="GDN2.*bidirectional"):
+        g.LiveKDBridge(teacher, student, fast=fast)
+    student.blocks[-1].mixer.bidirectional = False
+    student.blocks[1].mixer.causal_temporal = False
+    with pytest.raises(ValueError, match="causal Hyena"):
+        g.LiveKDBridge(teacher, student, fast=fast)
+    student = tiny("none", pattern="AHAG", spatial_temporal_mode="3d")
+    with pytest.raises(ValueError, match="Hyena.*3d"):
+        g.LiveKDBridge(teacher, student, fast=fast)
+    assert teacher.training and all(p.requires_grad for p in teacher.parameters())
+
+
+@requires_bank
+@pytest.mark.parametrize("fast", [False, True])
+@pytest.mark.parametrize("flag", ["corr_bidir_adj", "use_s8_win_fusion", "use_s8_recmem", "use_cutie_drm", "layer_pattern"])
+def test_reject_future_frame_paths_before_install(fast, flag):
+    teacher = tiny("pos_bank")
+    options = {"pattern": "AYAA"} if flag == "layer_pattern" else {flag: True}
+    student = tiny("none", **options)
+    # Also reject the live module if its config was reset after construction.
+    for value in (getattr(student.config, flag), tuple("AAAA") if flag == "layer_pattern" else False):
+        setattr(student.config, flag, value)
+        with pytest.raises(ValueError, match=flag):
+            g.LiveKDBridge(teacher, student, fast=fast)
+        assert teacher.training and all(p.requires_grad for p in teacher.parameters())
+
+
+@requires_bank
+@pytest.mark.parametrize("fast", [False, True])
+@pytest.mark.parametrize("prefix", ["num_registers", "delta_num_anchors"])
+def test_reject_sprint_prefix_before_install(fast, prefix):
+    teacher = tiny("pos_bank")
+    student = tiny("none", use_sprint_vos=True, **{prefix: 4})
+    for reset in (False, True):
+        if reset:
+            student.config.use_sprint_vos = False
+            setattr(student.config, prefix, 0)
+        with pytest.raises(ValueError, match="use_sprint_vos.*prefix"):
+            g.LiveKDBridge(teacher, student, fast=fast)
+        assert teacher.training and all(p.requires_grad for p in teacher.parameters())
+    with g.LiveKDBridge(teacher, tiny("none", use_sprint_vos=True), fast=fast):
+        pass
+
+
+@requires_bank
+def test_eager_packed_topk_value_residual_requires_layout():
+    # Both attention layers follow the midpoint. For a 4x4 grid, 4 pooled
+    # tokens + 12 salient tokens have the same length as the full grid.
+    student = tiny("none", pattern="HHAA", spatial_temporal_mode="2d_plus_1d_causal",
+                   use_value_resid=True, asym_kv_pool=True, asym_kv_min_hw=1,
+                   asym_kv_topk_k=12, asym_kv_v0_resid_mode="exact_gather")
+    teacher = tiny("pos_bank")
+    mixer = student.blocks[-1].mixer
+    assert student.blocks[-1].use_value_resid and mixer.asym_kv_topk_k == 12
+    if "v0_layout" in inspect.signature(mixer.build_v0_asym_topk).parameters:
+        with g.LiveKDBridge(teacher, student, fast=False):
+            frames = torch.randn(1, 4, 3, 64, 64)
+            assert g._future_leak(student, frames, torch.ones(1, 1, 64, 64)) == 0.
+    else:
+        for k in (12, 0):
+            student.config.asym_kv_topk_k = k
+            with pytest.raises(ValueError, match="Top-K.*exact_gather"):
+                g.LiveKDBridge(teacher, student, fast=False)
+            assert teacher.training and all(p.requires_grad for p in teacher.parameters())
+
+
+@requires_bank
+@pytest.mark.parametrize("fast", [False, True])
+def test_reject_disabled_mfbank_causality_before_install(fast):
+    teacher, student = tiny("pos_bank"), tiny("none", use_mf_bank=True)
+    mid = student.mid_corr_block
+    for obj, flag in ((student.config, "mfbank_causal_best"), (mid, "causal_temporal"),
+                      (mid.mf_bank, "causal_best"), (mid.mf_bank, "causal_temporal")):
+        assert getattr(obj, flag)
+        setattr(obj, flag, False)
+        with pytest.raises(ValueError, match=flag):
+            g.LiveKDBridge(teacher, student, fast=fast)
+        assert teacher.training and all(p.requires_grad for p in teacher.parameters())
+        setattr(obj, flag, True)
+
+
+@requires_bank
+@pytest.mark.parametrize("fast", [False, True])
+def test_reject_shared_teacher_parameters_and_storage(fast):
+    teacher, student = tiny("pos_bank"), tiny("none")
+    weight = next(p for p in teacher.parameters() if p.numel() > 1 and p.is_contiguous())
+    view = torch.nn.Parameter(weight.detach().view(-1)[1:])
+    assert view.data_ptr() != weight.data_ptr()
+    offset = torch.nn.Parameter(torch.from_dlpack(view.detach()))
+    assert offset.untyped_storage().data_ptr() != weight.untyped_storage().data_ptr()
+    for alias in (weight, torch.nn.Parameter(weight.detach()), view, offset):
+        student.alias = alias
+        with pytest.raises(ValueError, match="disjoint weights"):
+            g.LiveKDBridge(teacher, student, fast=fast)
+        assert teacher.training and weight.requires_grad
+
+
+@pytest.mark.parametrize("teacher_buffer,student_buffer", [(False, False), (False, True), (True, False), (True, True)])
+def test_offset_dlpack_storage_overlap(teacher_buffer, student_buffer):
+    # Independent storages with different pointers into the same allocation.
+    backing = torch.arange(16, dtype=torch.float32)
+
+    def model(view, buffer):
+        module = torch.nn.Module()
+        alias = torch.from_dlpack(view)
+        if buffer:
+            module.register_buffer("alias", alias, persistent=False)
+        else:
+            module.alias = torch.nn.Parameter(alias)
+        return module
+
+    teacher = model(backing[4:12], teacher_buffer)
+    for start in (0, 8):
+        student = model(backing[start:start + 8], student_buffer)
+        assert teacher.alias.untyped_storage().data_ptr() != student.alias.untyped_storage().data_ptr()
+        with pytest.raises(ValueError, match="disjoint weights"):
+            g._validate_disjoint(teacher, student)
+    g._validate_disjoint(teacher, model(backing[12:], student_buffer))
+
+
+@requires_bank
 def test_external_phase7_student_requires_causal_ic2():
     from gb300_speedup_lab.walnut_h4k4_lab.phase7_128m_online_distill import build_phase7_student_128m
 
@@ -381,24 +727,52 @@ def test_external_phase7_student_requires_causal_ic2():
 
 
 @requires_bank
+@pytest.mark.parametrize("fast", [False, True])
+def test_external_prompt_anchors_require_single_object(fast):
+    student = tiny("none", delta_num_anchors=4)
+    with g.LiveKDBridge(tiny("pos_bank"), student, fast=fast) as bridge:
+        with pytest.raises(ValueError, match="K=1"):
+            bridge(torch.randn(1, 4, 3, 64, 64), torch.ones(1, 2, 64, 64))
+    with pytest.raises(ValueError, match="anchor_tok"):
+        g.online_student(student.eval())
+
+
+@requires_bank
+@pytest.mark.parametrize("fast", [False, True])
+def test_teacher_prompt_anchors_require_single_object_before_forward(fast):
+    teacher = tiny("pos_bank", delta_num_anchors=4)
+    frames = torch.randn(1, 4, 3, 64, 64)
+    prompt = torch.ones(1, 2, 64, 64)
+
+    def unexpected_forward(*args):
+        pytest.fail("anchor geometry must be checked before the teacher forward")
+
+    with g.LiveKDBridge(teacher, tiny("none"), fast=fast) as bridge:
+        with teacher.register_forward_pre_hook(unexpected_forward):
+            for call in (bridge, bridge.teacher_chunk):
+                with pytest.raises(ValueError, match="teacher.*K=1"):
+                    call(frames, prompt)
+        targets, _ = bridge.teacher_chunk(frames, prompt[:, 0])
+        assert targets.mask.shape[:3] == (1, 4, 1)
+
+
+@requires_bank
 def test_real_128m_zero_future_leak_and_bounded_stream():
     torch.manual_seed(73)
     student = g.build_student("cpu", size=64, t_len=4)
     assert 125_000_000 < sum(p.numel() for p in student.parameters()) < 132_000_000
+    assert student.config.num_registers == student.config.delta_num_anchors == 0
+    assert student.registers is None and student.anchor_tok is None
     x = torch.randn(1, 4, 3, 64, 64, requires_grad=True)
     prompt = (x.detach()[:, 0, :1] > 0).float()
     teacher = tiny("pos_drm_presence")
     with g.LiveKDBridge(teacher, student, fast=False) as bridge:
         assert g._future_leak(student, x, prompt) == 0.
-        with pytest.raises(ValueError, match="K=1"):
-            bridge(x, prompt.expand(-1, 2, -1, -1))
     with g.LiveKDBridge(teacher, student) as bridge:
         report = bridge.guard.report
         assert report["staircase_blocks"] == 4 and report["use_fp8_staircase"]
         assert (report["causal_gdn2_patched"], report["causal_mfbank_patched"], report["causal_ic2_patched"]) == (2, 1, 1)
         assert g._future_leak(student, x, prompt) == 0.
-        with pytest.raises(ValueError, match="K=1"):
-            bridge(x, prompt.expand(-1, 2, -1, -1))
         result = bridge(x, prompt)
         for cut in (1, 2, 3):
             y = x.detach().clone()
@@ -415,14 +789,19 @@ def test_real_128m_zero_future_leak_and_bounded_stream():
         assert any(p.grad is not None and p.grad.abs().max() > 0 for p in student.parameters())
         assert all(p.grad is None for p in teacher.parameters())
         student.zero_grad(set_to_none=True)
-    with closing(g.online_student(student.eval(), capacity=3)) as online:
-        online.reset(x[:, 0], prompt)
+    with closing(g.online_student(student.eval(), capacity=4)) as online:
+        outputs = [online.reset(x[:, 0], prompt)]
         for i in range(1, 8):
             out = online.step(x[:, 1 + (i-1) % 3])
             assert torch.isfinite(out["mask_logits"]).all()
-            if i == 3:
+            if i <= 3:
+                outputs.append(out)
+            if i == 4:
                 full = online.state_breakdown()
         assert online.state_breakdown() == full and full["fa3d_kv"] > 0
+        for name in ("mask_logits", "occ_logits"):
+            streamed = torch.cat([out[name] for out in outputs], dim=1)
+            torch.testing.assert_close(streamed, getattr(result, name), atol=1e-5, rtol=1e-5)
 
 
 @requires_bank
@@ -491,7 +870,7 @@ def test_benchmark_matrix(monkeypatch, tmp_path):
     path = tmp_path / "report.json"
     report = g.benchmark(path, iterations=3)
     assert report == json.loads(path.read_text())
-    assert report["version"] == "v3" and report["stale_sections"] == []
+    assert report["version"] == "v7" and report["stale_sections"] == []
     assert calls == [(arm, s, b, a, fast, 3) for arm in ("a1b", "a1d")
                      for s, b, a in ((512, 4, 1), (1024, 2, 2)) for fast in (False, True)]
     for row in report["comparisons"].values():
