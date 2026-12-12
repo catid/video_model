@@ -3786,3 +3786,19 @@ _(Live Fleet — Host 1 `acorn` upgrading & rebooting onto `7.0.0-48-generic` af
   - `ema_soup_candidates/power_s015.ckpt`: `778c178ea70bcadc8648e21316165997712d86d30c9add2f709afe8f32205a3f`
   - `ema_soup_candidates/power_s02.ckpt`: `b92b31c737858aba36ffa7c5c17109f62cca76fb040bd6bf1dac5c127c78c019`
   - `ema_soup_candidates/swa_90.ckpt`: `a6eac6db1eb678bb11ebcec7a00da84f3652bf6240a73ed0314fc92772a16977`
+
+### Finding #382 — `foureyes_4g #500` (`R140`, `12h 4G` Gen-5 Wave-50 Distilled Foundation `v4_mega_v2 Wave-47A s2026`): NEW ALL-TIME `#1` S1 FOUNDATION WR `5-DS 78.9139%` (`+0.0609 3/5 > #476`), `MOSE 68.5639%` (`+0.4747`), `YT 83.3562%` (`+0.4982`), `35,405` stp (`13.11 c/s`), `compile 350.11s`, `ssr=0`, `5/5 strict=True` (`2026-12-12`)
+- **Run**: `foureyes:/home/catid/distill_vos_env/runs/r140_w50_vnorm_47a_s1_384p_12h_distill_v4mega_v2_s2026_4g` (`EC=0`, `step=35,405`, `566,480` clips, `swa_85`, `1×`, `Wave-47A` `129,019,634` params, `Wave-50` worktree + `wave50_tier1_nvsubq`).
+- **Final `5-DS` (`1×`, `384p` S1)**: **`5-DS 78.9139%` (`0.78913874`) | `3-STD 77.8377%` (`0.77837675`) | `fin_sel 78.9350%` (`swa_85`) | `D17 81.5929%` | `MOSE 68.5639%` | `YT 83.3562%` | `AL1 82.3363%` | `AL2 78.7201%` | `flk5 0.07706` | `Jdec5 0.08813` | `fps5 64.78`**.
+- **Deltas vs `#476` Gen-4 S1 WR (`78.8530%`)**: **`+0.0609 pp (3/5)`** (`3-STD +0.0988, D17 -0.6766, MOSE +0.4747, YT +0.4982, AL1 -0.0198, AL2 +0.0278`).
+- **System & Integrity**: `steps=35,405`, `clips=566,480`, `steady_c/s=13.11`, `vram=70.03G`, **`compile=350.11s`**, `pure=43,200.54s`, `wall=45,292.91s`, `incl_eval=46,094.43s`, `dyn=40, ssr=0, s2o=0, nan=0`; `5/5` ckpts (`best.ckpt`, `last.ckpt`, `power_s015.ckpt`, `swa_85.ckpt`, `swa_90.ckpt`) `Wave-47A strict=True` (`step=35,405`, `1,547t`, `129,019,634` params, `nonfin=0`). `last.ckpt` retained pending `@auditor` PASS.
+- **9/9 SHA-256s**:
+  - `summary.json`: `32bafc8f6c90be749eaf73912289eab454e8bfaf7ec7d5b2985e1872262a03ba`
+  - `resolved_config.json`: `7542f5e06ee9ecb47fbeea2ba2e8aaee5e3e43f882cefb7b2c9391e924e4851b`
+  - `metrics.jsonl`: `6d96a68a66155f325b4ad70513bfe7a899098f6843fa12ac70098c90983dffc3`
+  - `best.ckpt`: `860decd6d60bd18729e7da93e4b63257ef0f0d5761ceca633af4f67af9d02ce0`
+  - `last.ckpt`: `ccc887da12fdd6f28a96fe3e7f58c8db328b05f11a9d5dd61a319c6502eac9f9`
+  - `ema_soup_candidates/manifest.json`: `d3481ace8114e21394b9af4b4d739da20eed7cf21583fbb6436ec93fc5d837d0`
+  - `ema_soup_candidates/power_s015.ckpt`: `9709b372d8456939f91152388007942c2587557887eff176769bcb050fd054e7`
+  - `ema_soup_candidates/swa_90.ckpt`: `337ddaf2ebfea23ad553aeb08bf6b8c60fa8cf5f43d86c4b87bfb6c419d99949`
+  - `ema_soup_candidates/swa_85.ckpt`: `fea46fdbecf8843ae340b06823e4448c2f954dc9456de97e8332ec8bb8793874`
