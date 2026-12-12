@@ -4381,12 +4381,25 @@ def _g1_blk_forward_flat_registers(
     )
 
 
+def _g1_mid_outputs(result: Any) -> tuple[dict[str, Any], Any]:
+    """Accept the native mapping or a wrapper returning (mapping, bank output)."""
+    if isinstance(result, tuple):
+        mid, *extra = result
+        if len(extra) > 1 or not isinstance(mid, dict):
+            raise TypeError("Expected (midpoint outputs, optional object-bank output)")
+        return mid, mid.get("objbank_mid_out", extra[0] if extra else None)
+    return result, result.get("objbank_mid_out")
+
+
 def _g1_corrgdn2_forward(
     self: Any,
     frames_rgb: torch.Tensor,
     prompt_mask: torch.Tensor,
     *,
     return_aux: bool = False,
+    objbank_state: Any | None = None,
+    update_objbank_state: bool = False,
+    objbank_update_last_n: int | None = None,
     valid_objects: torch.Tensor | None = None,
     id_perm: torch.Tensor | None = None,
     query_only_last_n: int | None = None,
@@ -4404,21 +4417,13 @@ def _g1_corrgdn2_forward(
         or bool(return_occ_diag)
     ):
         bm = self.__dict__.get("_g1_bm_corrgdn2_forward", None)
-        if isinstance(bm, _G1BoundMethod):
-            return bm.orig_callable(
-                frames_rgb,
-                prompt_mask,
-                return_aux=return_aux,
-                valid_objects=valid_objects,
-                id_perm=id_perm,
-                query_only_last_n=query_only_last_n,
-                cached_rgb_stem=cached_rgb_stem,
-                return_occ_diag=return_occ_diag,
-            )
-        return _so_models.CorrHyena4DV3.forward(
-            self,
+        original = bm.orig_callable if isinstance(bm, _G1BoundMethod) else _so_models.CorrHyena4DV3.forward.__get__(self)
+        return original(
             frames_rgb,
             prompt_mask,
+            objbank_state=objbank_state,
+            update_objbank_state=update_objbank_state,
+            objbank_update_last_n=objbank_update_last_n,
             return_aux=return_aux,
             valid_objects=valid_objects,
             id_perm=id_perm,
@@ -4466,6 +4471,7 @@ def _g1_corrgdn2_forward(
     mid_pred_occ: torch.Tensor | None = None
     mid_write_scale: torch.Tensor | None = None
     mid_qual_ok: torch.Tensor | None = None
+    objbank_mid_out = None
     id_emb_mid: torch.Tensor | None = id_embs["mid"] if id_embs is not None else None
     id_emb_dec: torch.Tensor | None = id_embs["dec"] if id_embs is not None else None
 
@@ -4560,6 +4566,8 @@ def _g1_corrgdn2_forward(
                 id_emb_dec=id_emb_dec.detach() if id_emb_dec is not None else None,
                 mid_readout_k=mid_readout_k.detach() if mid_readout_k is not None else None,
                 s8_write_scale=mid_write_scale.detach() if mid_write_scale is not None else None,
+                objbank_mid_out=objbank_mid_out,
+                objbank_state=objbank_state,
                 s8_qual_ok=mid_qual_ok,
             )
             return out_r["mask_logits"].detach()
@@ -4844,7 +4852,9 @@ def _g1_corrgdn2_forward(
                         return_corr_aux=return_aux,
                         valid_objects=eff_valid,
                         id_emb_mid=id_emb_mid,
+                        objbank_state=objbank_state,
                     )
+                    mid_out, objbank_mid_out = _g1_mid_outputs(mid_out)
                     dx_mid_acc = mid_out["delta_x"]
                     u_flow_s16 = mid_out["u_flow"]
                     occ_stats_mid = mid_out["occ_stats"]
@@ -4966,7 +4976,9 @@ def _g1_corrgdn2_forward(
                         return_corr_aux=return_aux,
                         valid_objects=eff_valid,
                         id_emb_mid=id_emb_mid,
+                        objbank_state=objbank_state,
                     )
+                    mid_out, objbank_mid_out = _g1_mid_outputs(mid_out)
                     x = x + mid_out["delta_x"]
                     u_flow_s16 = mid_out["u_flow"]
                     occ_stats_mid = mid_out["occ_stats"]
@@ -5023,6 +5035,7 @@ def _g1_corrgdn2_forward(
             .permute(0, 2, 1, 3, 4)
             .contiguous()
         )
+    self._last_mid_tap = taps[0].detach() if taps and not self.training else None
     out = self.decoder(
         taps,
         f_s2,
@@ -5043,6 +5056,8 @@ def _g1_corrgdn2_forward(
         id_emb_dec=id_emb_dec,
         mid_readout_k=mid_readout_k,
         s8_write_scale=mid_write_scale,
+        objbank_mid_out=objbank_mid_out,
+        objbank_state=objbank_state,
         s8_qual_ok=mid_qual_ok,
     )
     # Verbatim HEAD tail (`models.py:23350-23388`): recycle DDP zero-touch + roi/pointrend via `_f2/_f4/_sobel_mag`.
@@ -5052,7 +5067,7 @@ def _g1_corrgdn2_forward(
         for p_rc in self.recycle_conv.parameters():
             z_rec = z_rec + p_rc.sum()
         out["mask_logits"] = out["mask_logits"] + (0.0 * z_rec).to(dtype=out["mask_logits"].dtype)
-    if mid_pred_iou is not None:
+    if mid_pred_iou is not None and "pred_iou" not in out:
         out["pred_iou"] = mid_pred_iou.permute(0, 2, 1).contiguous()  # [B, T, K]
     if mid_pred_occ is not None:
         out["pred_occ"] = mid_pred_occ.permute(0, 2, 1).contiguous()  # [B, T, K]
@@ -5081,6 +5096,9 @@ def _g1_corrgdn2_forward(
                 out["point_coords"] = pr_out["point_coords"]
                 if "point_valid" in pr_out:
                     out["point_valid"] = pr_out["point_valid"]
+
+    if update_objbank_state and str(getattr(self.config, "objbank_mode", "none")) != "none":
+        _so_models._update_objbank_output(self.config, out, objbank_state, objbank_update_last_n)
 
     if return_aux and corr_aux_list:
         out["corr_aux"] = corr_aux_list

@@ -185,9 +185,14 @@ class HybridOptimizer:
         sharding: ShardingPlan | None,
         shard_optimizer: bool,
         handles_own_sync: bool = False,
+        *,
+        graft_opt: torch.optim.Optimizer | None = None,
+        donor_update_enabled: bool = True,
     ) -> None:
         self.matrix_opt = matrix_opt
         self.aux_opt = aux_opt
+        self.graft_opt = graft_opt
+        self.donor_update_enabled: bool = bool(donor_update_enabled)
         self.partition = partition
         self.sharding = sharding
         self.shard_optimizer = shard_optimizer
@@ -206,6 +211,10 @@ class HybridOptimizer:
 
         self._refresh_param_groups()
 
+    def set_donor_update_enabled(self, enabled: bool) -> None:
+        """Toggle DDP-safe Phase-1 donor freeze mask (skips donor weight/moment/WD updates when False)."""
+        self.donor_update_enabled = bool(enabled)
+
     @property
     def param_groups(self) -> list[dict[str, Any]]:
         """Dynamically return live child `param_groups` dicts (never orphaned across `load_state_dict`)."""
@@ -218,21 +227,28 @@ class HybridOptimizer:
             for g in self.aux_opt.param_groups:
                 g.setdefault("base_lr", float(g["lr"]))
                 groups.append(g)
+        if self.graft_opt is not None:
+            for g in self.graft_opt.param_groups:
+                g.setdefault("base_lr", float(g["lr"]))
+                groups.append(g)
         return groups
 
     def _refresh_param_groups(self) -> list[dict[str, Any]]:
         """Refresh child wrappers and ensure `base_lr` is populated on every live group dict."""
-        for sub in (self.matrix_opt, self.aux_opt):
+        for sub in (self.matrix_opt, self.aux_opt, self.graft_opt):
             fn = getattr(sub, "_refresh_param_groups", None)
             if callable(fn):
                 fn()
         return self.param_groups
 
     def state_dict(self) -> dict[str, Any]:
-        return {
+        sd: dict[str, Any] = {
             "matrix_opt": self.matrix_opt.state_dict() if self.matrix_opt is not None else None,
             "aux_opt": self.aux_opt.state_dict() if self.aux_opt is not None else None,
         }
+        if self.graft_opt is not None:
+            sd["graft_opt"] = self.graft_opt.state_dict()
+        return sd
 
     def load_state_dict(self, state_dict: dict[str, Any]) -> None:
         self.wait_trunk_ready(zero_matrix_grads=False)
@@ -240,6 +256,8 @@ class HybridOptimizer:
             _load_state_dict_preserving_groups(self.matrix_opt, state_dict["matrix_opt"])
         if self.aux_opt is not None and state_dict.get("aux_opt") is not None:
             _load_state_dict_preserving_groups(self.aux_opt, state_dict["aux_opt"])
+        if self.graft_opt is not None and state_dict.get("graft_opt") is not None:
+            _load_state_dict_preserving_groups(self.graft_opt, state_dict["graft_opt"])
         self._refresh_param_groups()
 
     def set_profile_timings(self, enabled: bool) -> None:
@@ -255,7 +273,7 @@ class HybridOptimizer:
         """Forward precision-switch refresh hooks (e.g. MXFP8 -> BF16 cooldown) to all sub-opts."""
         self.wait_trunk_ready(zero_matrix_grads=False)
         refreshed = 0
-        for sub in (self.matrix_opt, self.aux_opt):
+        for sub in (self.matrix_opt, self.aux_opt, self.graft_opt):
             if sub is None:
                 continue
             fn = getattr(sub, "on_precision_switch", None) or getattr(sub, "request_refresh", None)
@@ -269,7 +287,7 @@ class HybridOptimizer:
 
     def set_fused_clip_scale(self, clip_scale: torch.Tensor | None) -> None:
         """Bind or clear a static 0-D GPU `clip_scale` buffer across sub-optimizers."""
-        for sub in (self.matrix_opt, self.aux_opt):
+        for sub in (self.matrix_opt, self.aux_opt, self.graft_opt):
             if sub is None:
                 continue
             fn = getattr(sub, "set_fused_clip_scale", None)
@@ -298,13 +316,15 @@ class HybridOptimizer:
                 z_post(set_to_none=set_to_none)
 
     def zero_grad_aux_only(self, set_to_none: bool = True) -> None:
-        """Zero ONLY Phase-1 auxiliary gradients (safe while deferred trunk + post_aux_conv are in flight)."""
+        """Zero ONLY Phase-1 auxiliary + graft gradients (safe while deferred trunk + post_aux_conv are in flight)."""
         if self.aux_opt is not None:
             z_pre = getattr(self.aux_opt, "zero_grad_pre_trunk_only", None)
             if callable(z_pre):
                 z_pre(set_to_none=set_to_none)
             else:
                 self.aux_opt.zero_grad(set_to_none=set_to_none)
+        if self.graft_opt is not None:
+            self.graft_opt.zero_grad(set_to_none=set_to_none)
 
     def wait_trunk_ready(self, *, zero_matrix_grads: bool = False) -> None:
         """Idempotently join deferred trunk optimizer (`opt_stream`) onto `current_stream`."""
@@ -350,6 +370,8 @@ class HybridOptimizer:
             self.matrix_opt.close()
         if self.aux_opt is not None and hasattr(self.aux_opt, "close"):
             self.aux_opt.close()
+        if self.graft_opt is not None and hasattr(self.graft_opt, "close"):
+            self.graft_opt.close()
 
     def step_async(
         self,
@@ -382,6 +404,11 @@ class HybridOptimizer:
         if self._trunk_pending:
             self.wait_trunk_ready(zero_matrix_grads=False)
 
+        # A rejected graft must never advance donor moments or EMA, even in phase 2.
+        if self.graft_opt is not None and getattr(self.graft_opt, "should_skip", lambda: False)():
+            self.graft_opt.record_skip()
+            return lambda: {k: 0.0 for k in TIMING_KEYS}
+
         use_cuda = torch.cuda.is_available()
         cuda_dev = (
             next(
@@ -410,8 +437,10 @@ class HybridOptimizer:
                     pass
             ema.update(ema_step)
 
+        donor_en = bool(self.donor_update_enabled)
+
         def _run_aux_step() -> None:
-            if self.aux_opt is None:
+            if not donor_en or self.aux_opt is None:
                 return
             step_sync_fn = getattr(self.aux_opt, "step_with_sync", None)
             if callable(step_sync_fn):
@@ -419,11 +448,15 @@ class HybridOptimizer:
             else:
                 self.aux_opt.step()
 
+        def _run_graft_step() -> None:
+            if self.graft_opt is not None:
+                self.graft_opt.step()
+
         if not use_cuda or cuda_dev is None:
             timings: dict[str, float] = {k: 0.0 for k in TIMING_KEYS}
             custom_breakdown: dict[str, float] | None = None
 
-            if self.matrix_opt is not None:
+            if donor_en and self.matrix_opt is not None:
                 t0 = time.perf_counter()
                 ret = self.matrix_opt.step()
                 mat_ms = (time.perf_counter() - t0) * 1000.0
@@ -440,11 +473,11 @@ class HybridOptimizer:
                 else:
                     timings["apply_ms"] = mat_ms
 
-            do_aux = self.aux_opt is not None and (
+            do_aux = donor_en and self.aux_opt is not None and (
                 custom_breakdown is None or "aux_ms" not in custom_breakdown
             )
             sync_handle = None
-            if do_sync and self.sharding is not None:
+            if donor_en and do_sync and self.sharding is not None:
                 ts0 = time.perf_counter()
                 sync_handle = self.sharding.sync_parameters_async()
                 timings["sync_ms"] += (time.perf_counter() - ts0) * 1000.0
@@ -452,6 +485,10 @@ class HybridOptimizer:
                 ta0 = time.perf_counter()
                 _run_aux_step()
                 timings["aux_ms"] = (time.perf_counter() - ta0) * 1000.0
+            if self.graft_opt is not None:
+                tg0 = time.perf_counter()
+                _run_graft_step()
+                timings["aux_ms"] += (time.perf_counter() - tg0) * 1000.0
             if can_overlap_ema:
                 te0 = time.perf_counter()
                 _invoke_ema()
@@ -488,7 +525,8 @@ class HybridOptimizer:
             and has_composite
         )
         can_defer = bool(
-            defer_trunk_wait
+            donor_en
+            and defer_trunk_wait
             and self.matrix_opt is not None
             and not self.handles_own_sync
             and float(ema_prox_gamma) <= 0.0
@@ -502,7 +540,7 @@ class HybridOptimizer:
 
         # Legacy self-syncing optimizer path (e.g. K-FAC handles_own_sync=True)
         if self.handles_own_sync:
-            if self.matrix_opt is not None:
+            if donor_en and self.matrix_opt is not None:
                 if want_ev:
                     m0 = torch.cuda.Event(enable_timing=True)
                     m1 = torch.cuda.Event(enable_timing=True)
@@ -514,15 +552,17 @@ class HybridOptimizer:
                 if isinstance(ret, dict):
                     custom_breakdown_cuda = ret
 
-            do_aux = self.aux_opt is not None and (
+            do_aux = donor_en and self.aux_opt is not None and (
                 custom_breakdown_cuda is None or "aux_ms" not in custom_breakdown_cuda
             )
-            if do_aux and self.aux_opt is not None:
+            if (do_aux and self.aux_opt is not None) or (self.graft_opt is not None):
                 if want_ev:
                     a0 = torch.cuda.Event(enable_timing=True)
                     a1 = torch.cuda.Event(enable_timing=True)
                     a0.record()
-                _run_aux_step()
+                if do_aux and self.aux_opt is not None:
+                    _run_aux_step()
+                _run_graft_step()
                 if want_ev:
                     a1.record()
                     aux_evs = (a0, a1)
@@ -554,20 +594,21 @@ class HybridOptimizer:
             self._ev_zclip_done.record(main_stream)
 
             # Phase 1 (Pre-Stem on main_stream || high-prio aux_side_stream):
-            # When W3-1c split is active & matrix_opt is present, runs ONLY CautiousAdamW ||
-            # replicated pre_aux_conv_opt (15 tiny params, ZERO NCCL collectives on main_stream!).
-            if self.aux_opt is not None:
+            # Runs Phase-1 aux (when donor_en) + replicated graft_opt strictly BEFORE _ev_aux_done & EMA!
+            if (donor_en and self.aux_opt is not None) or (self.graft_opt is not None):
                 if want_ev:
                     a0 = torch.cuda.Event(enable_timing=True)
                     a1 = torch.cuda.Event(enable_timing=True)
                     a0.record(main_stream)
-                if has_post_aux and self.matrix_opt is not None:
-                    self.aux_opt.step_pre_trunk(  # type: ignore[union-attr]
-                        sharding=self.sharding if do_sync else None,
-                        do_sync=do_sync,
-                    )
-                else:
-                    _run_aux_step()
+                if donor_en and self.aux_opt is not None:
+                    if has_post_aux and self.matrix_opt is not None:
+                        self.aux_opt.step_pre_trunk(  # type: ignore[union-attr]
+                            sharding=self.sharding if do_sync else None,
+                            do_sync=do_sync,
+                        )
+                    else:
+                        _run_aux_step()
+                _run_graft_step()
                 if want_ev:
                     a1.record(main_stream)
                     aux_evs = (a0, a1)
@@ -578,7 +619,7 @@ class HybridOptimizer:
             #   runs on 100% uncontested B300 SMs (~0.30 ms exposed!), then Phase 2 hides completely
             #   behind Step t+1 `stem`!
             # - Deterministic NCCL order across all ranks: #1 post_aux_conv AG -> #2 MLP AG -> #3 Attn AG.
-            if self.matrix_opt is not None:
+            if donor_en and self.matrix_opt is not None:
                 phase2_start_ev = self._ev_aux_done if can_defer else self._ev_zclip_done
 
                 use_dual = bool(self._dual_stream_enabled and has_composite)

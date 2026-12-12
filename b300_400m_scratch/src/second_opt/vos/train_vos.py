@@ -142,6 +142,7 @@ try:
     from second_opt.vos.ema_clip import register_bf16_zclip_comm_hook
 except ImportError:  # pragma: no cover
     register_bf16_zclip_comm_hook = None  # type: ignore[assignment]
+from second_opt.vos import graft_harness as _graft
 from second_opt.vos import metrics as _vos_metrics
 from second_opt.vos.metrics import (
     GTBoundaryCache,
@@ -275,6 +276,8 @@ def create_vos_optimizer(
     eps: float,
     shard_optimizer: bool,
     kwargs: dict[str, Any],
+    graft_lr: float | None = None,
+    graft_weight_decay: float | None = None,
 ) -> ManagedOptimizer:
     """Create any registered optimizer while enforcing the exact 4-group HyenaND aux AdamW split.
 
@@ -338,7 +341,7 @@ def create_vos_optimizer(
             if aux_groups
             else None
         )
-        opt = HybridOptimizer(
+        opt: ManagedOptimizer = HybridOptimizer(
             matrix_opt=matrix_opt,
             aux_opt=aux_opt,
             partition=partition,
@@ -346,23 +349,41 @@ def create_vos_optimizer(
             shard_optimizer=shard_optimizer,
             handles_own_sync=False,
         )
-        for g in opt.param_groups:
-            g.setdefault("base_lr", float(g["lr"]))
-        return opt
+    else:
+        opt = create_optimizer(
+            name=name,
+            partition=partition,
+            sharding=sharding,
+            lr=lr,
+            aux_lr=aux_lr,
+            weight_decay=weight_decay,
+            embed_weight_decay=embed_weight_decay,
+            betas=betas,
+            eps=eps,
+            shard_optimizer=shard_optimizer,
+            kwargs=kwargs,
+        )
 
-    return create_optimizer(
-        name=name,
-        partition=partition,
-        sharding=sharding,
-        lr=lr,
-        aux_lr=aux_lr,
-        weight_decay=weight_decay,
-        embed_weight_decay=embed_weight_decay,
-        betas=betas,
-        eps=eps,
-        shard_optimizer=shard_optimizer,
-        kwargs=kwargs,
-    )
+    if getattr(partition, "graft_groups", None):
+        if not isinstance(opt, HybridOptimizer):
+            raise ValueError("Object-bank parameters require a HybridOptimizer")
+        eff_graft_lr = float(graft_lr) if graft_lr is not None else float(kwargs.get("graft_lr", aux_lr))
+        eff_graft_wd = (
+            float(graft_weight_decay)
+            if graft_weight_decay is not None
+            else float(kwargs.get("graft_weight_decay", 0.02))
+        )
+        opt.graft_opt = _graft.build_replicated_graft_optimizer(
+            partition,
+            lr=eff_graft_lr,
+            weight_decay=eff_graft_wd,
+            betas=betas,
+            eps=eps,
+        )
+        opt._refresh_param_groups()
+    for g in opt.param_groups:
+        g.setdefault("base_lr", float(g["lr"]))
+    return opt
 
 
 # =============================================================================
@@ -2272,6 +2293,7 @@ _FORK_FORMAT_VERSION = 1
 _FORK_CHILD_ATTRS: tuple[str, ...] = (
     "matrix_opt",
     "aux_opt",
+    "graft_opt",
     "post_aux_conv_opt",
     "attn_opt",
     "mlp_opt",
@@ -2346,6 +2368,7 @@ class _GMoEBufferShadow:
         self.keep_live_route_bias: bool = bool(keep_live_route_bias)
         self.keep_live_only_when_frozen: bool = bool(keep_live_only_when_frozen)
         self._route_bias_frozen: bool = False
+        self._route_bias_permanently_frozen: bool = False
         self.buffers: list[torch.Tensor] = []
         self._is_route_bias: list[bool] = []
         for layer in gmoe_layers:
@@ -2366,9 +2389,15 @@ class _GMoEBufferShadow:
         cur_swa = getattr(ema, "swa_counts", {}) or {}
         self._last_swa_counts: dict[str, int] = {str(k): int(cur_swa.get(k, 0)) for k in self.swa_shadows.keys()}
 
-    def set_route_bias_frozen(self, frozen: bool = True) -> None:
-        if frozen:
+    def set_route_bias_frozen(self, frozen: bool = True, *, permanent: bool = False) -> None:
+        if permanent and frozen:
+            self._route_bias_permanently_frozen = True
             self._route_bias_frozen = True
+            return
+        if self._route_bias_permanently_frozen:
+            self._route_bias_frozen = True
+            return
+        self._route_bias_frozen = bool(frozen)
 
     def should_keep_live_route_bias(self) -> bool:
         if not self.keep_live_route_bias:
@@ -2963,7 +2992,16 @@ def _refresh_optimizer_param_groups(optimizer: Any) -> None:
             else:
                 sources = [
                     getattr(node, a, None)
-                    for a in ("matrix_opt", "aux_opt", "attn_opt", "mlp_opt", "inner", "optimizer", "_optimizer")
+                    for a in (
+                        "matrix_opt",
+                        "aux_opt",
+                        "graft_opt",
+                        "attn_opt",
+                        "mlp_opt",
+                        "inner",
+                        "optimizer",
+                        "_optimizer",
+                    )
                 ]
             for src in sources:
                 if src is None:
@@ -11538,6 +11576,7 @@ def build_vos_arg_parser() -> argparse.ArgumentParser:
             "time_budget_s (budget_hit) breaks out of the training loop (default: False)"
         ),
     )
+    _graft.add_graft_arguments(p)
     from second_opt.vos.self_kd import add_self_kd_cli_args
 
     add_self_kd_cli_args(p)
@@ -11827,6 +11866,8 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
             pinned_resume_fork_ready = True
             _pre_err: str | None = None
             try:
+                if args.fork_allow_graft or args.chunk_carry_frac:
+                    _graft.validate_generation_paths(pinned_resume_fork_manifest)
                 _pre_man, _pre_model_p, fork_meta_p, _pre_rank_p = _resolve_fork_manifest_and_paths(
                     fork_dir_pre,
                     int(ctx.rank),
@@ -12928,6 +12969,15 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                     extra_model_kwargs.setdefault("mem_corrupt_noise_std", mem_corrupt_noise_std)
                 if "mem_corrupt_fp_blob_prob" in model_cfg_fields:
                     extra_model_kwargs.setdefault("mem_corrupt_fp_blob_prob", mem_corrupt_fp_blob_prob)
+        _objbank_mode_cli = str(extra_model_kwargs.get("objbank_mode", args.objbank_mode))
+        if args.objbank_mode != "none" and _objbank_mode_cli != args.objbank_mode:
+            raise ValueError("Conflicting objbank_mode in --model-kwargs and --objbank-mode")
+        if args.fork_allow_graft and (not resume_fork_path_pre or not args.fork_reset_ema):
+            raise ValueError("Additive grafts require --resume-from-fork and fresh --fork-reset-ema shadows")
+        if _objbank_mode_cli and _objbank_mode_cli.lower() != "none" and "objbank_mode" in model_cfg_fields:
+            extra_model_kwargs["objbank_mode"] = _objbank_mode_cli
+            if "objbank_dim" in model_cfg_fields:
+                extra_model_kwargs.setdefault("objbank_dim", int(getattr(args, "objbank_dim", 128)))
         if float(getattr(args, "vis_pre_occ_weight", 0.0) or 0.0) > 0.0 and not bool(
             getattr(args, "vis_pre_head", False) or extra_model_kwargs.get("vis_pre_head", False)
         ):
@@ -13620,10 +13670,12 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
             getattr(raw_model, "pointrend_head", None),
             getattr(getattr(raw_model, "decoder", None), "iter_corr", None),
             getattr(getattr(raw_model, "decoder", None), "s4_occ_iou_head", None),
+            getattr(getattr(raw_model, "decoder", None), "objbank_dec", None),
             getattr(raw_model, "qm_refiner", None),
             getattr(getattr(raw_model, "mid_corr_block", None), "obj_dist_q8", None),
             getattr(getattr(raw_model, "mid_corr_block", None), "mem_quality", None),
             getattr(getattr(raw_model, "mid_corr_block", None), "vis_pre_head", None),
+            getattr(getattr(raw_model, "mid_corr_block", None), "objbank_mid", None),
         )
         _static_head_anchor_seen: set[int] = set()
         _static_head_anchor_params_list: list[torch.Tensor] = []
@@ -13728,6 +13780,8 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
             eps=float(args.eps),
             shard_optimizer=shard_opt,
             kwargs=opt_kwargs,
+            graft_lr=float(getattr(args, "graft_lr", 3e-4)),
+            graft_weight_decay=float(getattr(args, "graft_weight_decay", 0.02)),
         )
         if g3_qm_cfg_dict is not None or g5_alf_slim_cfg_dict is not None:
             from second_opt.vos.sm103_speedups.query_mask_k2_sm103 import (
@@ -17007,12 +17061,20 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                     if (t16_adapter is not None and hasattr(t16_adapter, "state_dict"))
                     else None
                 )
+                opt_id_manifest = _graft.build_optimizer_identity_manifest(
+                    optimizer,
+                    raw_model,
+                    sharding=sharding,
+                    rank=int(ctx.rank),
+                    world_size=int(ctx.world_size),
+                ).to_dict()
                 return {
                     "fork_gen_id": _gen_id,
                     "rank": int(ctx.rank),
                     "world_size": int(ctx.world_size),
                     "fork_step": int(fork_step),
                     "optimizer": _optimizer_fork_state(optimizer),
+                    "optimizer_identity_manifest": opt_id_manifest,
                     "ema": _ema_fork_state(ema),
                     "edm2_archive": (edm2_archive.state_dict() if edm2_archive is not None else None),
                     "zclip": _zclip_fork_state(zclip),
@@ -17117,11 +17179,39 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
             if getattr(ctx, "is_distributed", False):
                 _fork_sync_errors(ctx, _val_err, "resume validation")
             with _ForkSyncPhase(ctx, "resume model and optimizer restore"):
-                unwrap_vos_model(raw_model).load_state_dict(model_blob["model_state_dict"], strict=True)
-                del model_blob
+                fork_allow_graft_req = bool(getattr(args, "fork_allow_graft", False))
                 raw_opt_leaves = rank_blob.get("optimizer")
                 if raw_opt_leaves is None:
                     raw_opt_leaves = {}
+                if fork_allow_graft_req or args.chunk_carry_frac:
+                    cur_opt_manifest = _graft.build_optimizer_identity_manifest(
+                        optimizer,
+                        raw_model,
+                        sharding=sharding,
+                        rank=int(ctx.rank),
+                        world_size=int(ctx.world_size),
+                    )
+                    _graft.validate_donor_optimizer_state_dict(
+                        optimizer,
+                        raw_opt_leaves,
+                        allow_fresh_leaves=("graft_opt",),
+                        donor_manifest=rank_blob.get("optimizer_identity_manifest"),
+                        current_manifest=cur_opt_manifest,
+                        legacy_rank_blob=rank_blob,
+                    )
+                if fork_allow_graft_req:
+                    graft_load_rep = _graft.additive_load_donor_model(
+                        unwrap_vos_model(raw_model), model_blob["model_state_dict"]
+                    )
+                    if ctx.is_main:
+                        print(
+                            f"[fork-graft] additive donor load verified: loaded={graft_load_rep['loaded_donor_count']}, "
+                            f"new_graft_keys={graft_load_rep['missing_graft_count']}, unexpected=0",
+                            flush=True,
+                        )
+                else:
+                    unwrap_vos_model(raw_model).load_state_dict(model_blob["model_state_dict"], strict=True)
+                del model_blob
                 opt_loaded, opt_fresh = _load_optimizer_fork_state(optimizer, raw_opt_leaves)
             _assert_uniform_fork_optimizer_leaves(ctx, opt_loaded, opt_fresh)
             with _ForkSyncPhase(ctx, "resume state restore"):
@@ -18208,6 +18298,16 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
             )
         # WS3: Resolve post-fork start_step strictly AFTER --resume-from-fork / --fork-retarget-total-steps.
         self_kd_start_step = int(fork_step_r)
+        graft_sched_ctrl = _graft.make_graft_schedule(args, fork_step_r, total_steps, gmoe_bias_frozen_latched)
+        chunk_stream = None
+        if args.chunk_carry_frac:
+            if real_t16_prefetcher is None or multi_obj_k != 1 or rgb_norm_mode != "minus1_1":
+                raise ValueError("Sequential carry requires real T16 data, K=1 and minus1_1 RGB")
+            chunk_stream = _graft.SequentialTrainingChunks(
+                real_t16_prefetcher.loader.dataset, rank=ctx.rank, seed=args.seed, mode=_objbank_mode_cli,
+                fraction=args.chunk_carry_frac, chunks=args.chunk_carry_len, quota_pool=t16_lw_quota_pool,
+            )
+        objbank_writer_aux_w = float(getattr(args, "objbank_writer_aux_weight", 0.10) or 0.0)
         while step <= total_steps:
             # Gen 9 A2 (`#808` §2): Cap CPU launch queue depth via lightweight 2-slot CUDA event ring
             if _step_done_ring and step > launch_depth_cap:
@@ -18301,8 +18401,8 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                         flush=True,
                     )
 
-            # WS4 P0-2: Unconditionally zero `aux_router` LR once GMoE `route_bias` freezes (lockstep with
-            # `update_route_biases(freeze=True)`, never gated on `cur_stage_lr_mult != 1.0`).
+            # WS4 P0-2 + PR-2 Split Temporary vs Permanent Router Freeze:
+            # Separates reversible Phase-1 `temporary_graft_freeze` from one-way `permanent_cooldown_freeze`!
             gmoe_freeze_bias_step = False
             if has_gmoe:
                 gmoe_freeze_bias_step = _should_freeze_gmoe_bias(
@@ -18314,12 +18414,23 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                     explicit_freeze_frac=gmoe_bias_freeze_explicit,
                     suppress_fp8_cooldown=bool(is_short_calib_probe),
                 )
-                if gmoe_freeze_bias_step:
-                    gmoe_bias_frozen_latched = True
+            if graft_sched_ctrl is not None:
+                graft_step_info = graft_sched_ctrl.apply_to_optimizer(
+                    optimizer,
+                    step,
+                    stage_lr_mult=cur_stage_lr_mult,
+                    external_cooldown_freeze=bool(gmoe_freeze_bias_step),
+                    gmoe_buf_shadow=gmoe_buf_shadow,
+                )
+                gmoe_bias_frozen_latched = graft_step_info["permanent_cooldown_freeze"]
+                gmoe_freeze_bias_step = graft_step_info["freeze_router_now"]
+                cur_lr = float(optimizer.param_groups[0]["lr"])
+            elif has_gmoe:
+                gmoe_bias_frozen_latched |= gmoe_freeze_bias_step
                 if gmoe_bias_frozen_latched:
                     _apply_gmoe_router_freeze_lr(optimizer, True)
                     if gmoe_buf_shadow is not None:
-                        gmoe_buf_shadow.set_route_bias_frozen(True)
+                        gmoe_buf_shadow.set_route_bias_frozen(True, permanent=True)
 
             # Optional Gen 7 SPRINT-VOS -> 100% dense cooldown switch (`#668`, W3-4 & DDP safe!)
             if (
@@ -18617,6 +18728,8 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
             if use_t16_this_step and t16_t8_interleave_prob > 0.0:
                 if float(torch.rand((), generator=t16_interleave_gen).item()) < t16_t8_interleave_prob:
                     use_t16_this_step = False
+            carry_eligible = chunk_stream is not None and use_t16_this_step and cur_target_t == chunk_stream.t
+            carry_step = carry_eligible and chunk_stream.begin_step(step)
             use_mono_t16_t8_this_step = bool(
                 (not use_t16_this_step)
                 and mono_t16_to_t8_prefetcher is not None
@@ -18707,27 +18820,19 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                 if use_cuda:
                     d0, d1 = _data_ev_ring[ev_slot][micro_step]
                     d0.record()
-                    if use_t16_this_step:
-                        batch = t16_adapter.next_batch(  # type: ignore[union-attr]
-                            t16_synth_src_pf,
-                            target_hw=cur_target_hw,
-                            target_t=cur_target_t,
-                            resize_fn=resize_vos_batch_gpu,
-                        )
-                    else:
-                        batch = _draw_t8_batch()
+                carry_kwargs = {}
+                if carry_step:
+                    batch, carry_kwargs = chunk_stream.draw(micro_step, cur_target_mbs, ctx.device)
+                elif use_t16_this_step:
+                    batch = t16_adapter.next_batch(
+                        t16_synth_src_pf, target_hw=cur_target_hw, target_t=cur_target_t,
+                        resize_fn=resize_vos_batch_gpu,
+                    )
+                else:
+                    batch = _draw_t8_batch()
+                if use_cuda:
                     d1.record()
                     data_evs.append((d0, d1))
-                else:
-                    if use_t16_this_step:
-                        batch = t16_adapter.next_batch(  # type: ignore[union-attr]
-                            t16_synth_src_pf,
-                            target_hw=cur_target_hw,
-                            target_t=cur_target_t,
-                            resize_fn=resize_vos_batch_gpu,
-                        )
-                    else:
-                        batch = _draw_t8_batch()
                 cpu_data_ms += (time.perf_counter() - t_d0) * 1000.0
 
                 # Pre-aug resize already ran on `_copy_stream`; only resize on main stream as fallback (e.g. synthetic)
@@ -18796,7 +18901,7 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                     _gmoe_aux_loss_micro: torch.Tensor | None = None
                     _gmoe_zloss_micro: torch.Tensor | None = None
                     with amp_ctx_factory():
-                        model_extra: dict[str, Any] = {}
+                        model_extra: dict[str, Any] = carry_kwargs
                         if use_mo_step and model_accepts_valid_objects and batch.valid_objects is not None:
                             model_extra["valid_objects"] = batch.valid_objects
                         _skd_cap_ctx = (
@@ -18821,6 +18926,8 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                                     return_aux=(use_aux_sup or use_corr_aux or use_proto_loss),
                                     **model_extra,
                                 )
+                            if carry_step:
+                                chunk_stream.stage(micro_step, prompt_in, out)
                             if _skd_s_holder is not None:
                                 self_kd_s_feat = _skd_s_holder[0]
                         if has_gmoe:
@@ -19067,6 +19174,22 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                                 )
                         if _gmoe_aux_loss_micro is not None:
                             loss = loss + _gmoe_aux_loss_micro.to(dtype=loss.dtype)
+                        if objbank_writer_aux_w > 0.0 and out.get("objbank_aux") is not None:
+                            from second_opt.vos.object_bank_v1 import compute_objbank_writer_aux_loss
+
+                            _ob_aux_loss, _ob_aux_m = compute_objbank_writer_aux_loss(
+                                out.get("objbank_aux"),
+                                mask_logits=out["mask_logits"],
+                                target_masks=target_masks_in,
+                                distractor_mask=batch.distractor_mask,
+                                valid_frame_mask=batch.valid_frame_mask,
+                                supervise_frame_mask=sup_fm,
+                                ignore_pixel_mask=batch.ignore_pixel_mask,
+                                unknown_void_frames=getattr(batch, "unknown_void_frames", None),
+                                valid_objects=(eff_valid_loss if use_mo_step else None),
+                            )
+                            loss = loss + (objbank_writer_aux_w * _ob_aux_loss).to(dtype=loss.dtype)
+                            del _ob_aux_m
                         if use_self_kd_step and self_kd_t_out is not None:
                             _skd_loss, _skd_m = compute_self_kd_loss(
                                 out["mask_logits"],
@@ -19267,13 +19390,23 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                 # F4 (`#670`) + Gen 9 A4 (`#808`): pre-capture W3-1a timed CG on step == 4 & profile on flush steps!
                 optimizer.set_profile_timings(profile_opt_this_step)  # type: ignore[attr-defined]
 
+            graft_opt = getattr(optimizer, "graft_opt", None)
+            _step_nonfinite = (graft_opt is not None or chunk_stream is not None) and _graft.skip_training_step(
+                graft_opt, raw_model, loss_accum, grad_norm_slot, clip_scale_slot, zclip, zclip_pass1_fused,
+                distributed=ctx.is_distributed,
+            )
+
             opt_evs: tuple[torch.cuda.Event, torch.cuda.Event] | None = None
             cpu_opt_ms = 0.0
             ema_updated_in_opt = False
             ema_step, ema_progress_step, ema_progress_done = _compute_ema_step_and_progress(
                 step, total_steps, ema_step_offset
             )
-            if use_cuda:
+            if _step_nonfinite:
+                if graft_opt is not None:
+                    graft_opt.record_skip()
+                opt_resolver = lambda: {k: 0.0 for k in TIMING_KEYS}
+            elif use_cuda:
                 o0, o1 = _opt_ev_ring[ev_slot]
                 o0.record()
                 if has_step_async:
@@ -19301,6 +19434,8 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                 cpu_opt_ms = (time.perf_counter() - to0) * 1000.0
                 opt_resolver = lambda r=_ret: r  # type: ignore[misc]
 
+            if carry_eligible:
+                chunk_stream.finish_step(_step_nonfinite)
             update_rms_t: torch.Tensor | None = None
             if w_before is not None and sample_matrix_param is not None:
                 with torch.no_grad():
@@ -19327,9 +19462,7 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                 gmoe_packed_counts.mul_(_gmoe_all_ok)
                 if gmoe_window_counts is not None:
                     gmoe_window_counts.add_(gmoe_packed_counts)
-                gmoe_freeze_bias = bool(gmoe_bias_frozen_latched or gmoe_freeze_bias_step)
-                if gmoe_freeze_bias and gmoe_buf_shadow is not None:
-                    gmoe_buf_shadow.set_route_bias_frozen(True)
+                gmoe_freeze_bias = bool(_step_nonfinite or gmoe_bias_frozen_latched or gmoe_freeze_bias_step)
                 gmoe_eff_bias_rate = float(gmoe_base_bias_rate) * float(scale)
                 assert update_route_biases is not None
                 update_route_biases(
@@ -19341,10 +19474,10 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
 
             ema_evs: tuple[torch.cuda.Event, torch.cuda.Event] | None = None
             cpu_ema_ms = 0.0
-            if ema is not None and not ema_updated_in_opt:
+            if ema is not None and not ema_updated_in_opt and not _step_nonfinite:
                 def _apply_ema_prox_and_update() -> None:
                     # Gen 6: Optional final-15% cooldown fast-weight pull toward fastest EMA shadow
-                    if ema_prox_gamma > 0.0 and ema_progress_step >= 0.85 and ema_step > 1 and ema.decays:
+                    if getattr(optimizer, "donor_update_enabled", True) and ema_prox_gamma > 0.0 and ema_progress_step >= 0.85 and ema_step > 1 and ema.decays:
                         w_pull = min(0.05, max(0.0, ema_prox_gamma * (1.0 - float(scale))))
                         if w_pull > 0.0:
                             if hasattr(ema, "apply_ema_prox_"):
@@ -19375,9 +19508,9 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                     te0 = time.perf_counter()
                     _apply_ema_prox_and_update()
                     cpu_ema_ms = (time.perf_counter() - te0) * 1000.0
-            if gmoe_buf_shadow is not None:
+            if gmoe_buf_shadow is not None and not _step_nonfinite:
                 gmoe_buf_shadow.sync_step(ema_step)
-            if edm2_archive is not None:
+            if edm2_archive is not None and not _step_nonfinite:
                 edm2_archive.maybe_capture(
                     progress=ema_progress_done,
                     step=ema_step,

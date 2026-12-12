@@ -492,6 +492,15 @@ class VOSModelConfig:
     vis_pre_proj_dim: int = 64
     vis_pre_hidden: int = 32
     vis_pre_zero_bias: bool = True
+    # PR-2 Phase-0 Revised T-Bank-1 (`A1a..A1d`) & Decoder CompIC2 (`A2`) Object-Bank (default "none" = bit-exact stock)
+    objbank_mode: str = "none"
+    objbank_dim: int = 128
+    objbank_num_parts: int = 4
+    objbank_recent_slots: int = 6
+    objbank_long_slots: int = 8
+    objbank_prov_neg_slots: int = 6
+    objbank_drm_slots: int = 8
+    objbank_part_ema_rate: float = 0.03
     # Patch-P6C opt-in features (all default False -> 100% backward-compatible)
     use_v_rmsnorm: bool = False
     vis_pre_into_mfbank: bool = False
@@ -12630,6 +12639,8 @@ class SimpleFPNSkipDecoder(nn.Module):
         use_s8_recmem: bool = False,
         s8_glm_heads: int = 4,
         s8_glm_head_dim: int = 16,
+        objbank_mode: str = "none",
+        objbank_dim: int = 128,
         use_multi_obj_idbank: bool = False,
         use_s4_occ_iou_head: bool = False,
         s4_occ_scale_norm: bool = False,
@@ -12844,6 +12855,19 @@ class SimpleFPNSkipDecoder(nn.Module):
         self.s4_occ_iou_head: S4OccIoUHead | None = (
             S4OccIoUHead(d4=d4, hidden=64, scale_norm=self.s4_occ_scale_norm) if self.use_s4_occ_iou_head else None
         )
+        self.objbank_mode: str = str(objbank_mode or "none")
+        self.objbank_dec: nn.Module | None = None
+        if self.objbank_mode != "none":
+            from second_opt.vos.object_bank_v1 import build_decoder_object_bank, uses_decoder_objbank
+
+            if uses_decoder_objbank(self.objbank_mode):
+                self.objbank_dec = build_decoder_object_bank(
+                    d_model=d_model,
+                    dec_dim=dec_dim,
+                    d4=d4,
+                    mode=self.objbank_mode,
+                    d_bank=int(objbank_dim),
+                )
 
     @torch.no_grad()
     def load_from_legacy_decoder(self, legacy: "SimpleFPNSkipDecoder") -> None:
@@ -12895,6 +12919,8 @@ class SimpleFPNSkipDecoder(nn.Module):
         q8_state: torch.Tensor | None = None,
         q8_readout_fn: Any | None = None,
         aux0_override: torch.Tensor | None = None,
+        objbank_mid_out: dict[str, Any] | None = None,
+        objbank_state: Any | None = None,
         return_feats: bool = False,
         valid_objects: torch.Tensor | None = None,
         id_emb_dec: torch.Tensor | None = None,
@@ -13236,6 +13262,26 @@ class SimpleFPNSkipDecoder(nn.Module):
             )
             occ_logits = occ_logits + delta_occ_s4.view(BK, T_out, 1).to(dtype=occ_logits.dtype)
 
+        objbank_dec_out: dict[str, Any] | None = None
+        if self.objbank_dec is not None:
+            objbank_dec_out = self.objbank_dec(
+                taps=taps,
+                f8=f8,
+                f4=f4,
+                logits_full=logits_full,
+                occ_logits=occ_logits,
+                prompt_mask=pm_bk,
+                B=B,
+                K=K,
+                T=T,
+                out_hw=out_hw,
+                objbank_mid_out=objbank_mid_out,
+                bank_state=objbank_state,
+                valid_objects=valid_objects,
+            )
+            logits_full = objbank_dec_out["logits_full"]
+            occ_logits = objbank_dec_out["occ_logits"]
+
         if is_mo and K > 1:
             obj_logits = logits_full.view(B, K, T_out, out_hw[0], out_hw[1]).permute(0, 2, 1, 3, 4).contiguous()
             occ_out = occ_logits.view(B, K, T_out).permute(0, 2, 1).contiguous()  # (B, T_out, K)
@@ -13290,6 +13336,8 @@ class SimpleFPNSkipDecoder(nn.Module):
                 if (is_mo and K > 1)
                 else unc_logits
             )
+        if objbank_mid_out is not None or objbank_dec_out is not None:
+            out["objbank_aux"] = {"mid": objbank_mid_out, "dec": objbank_dec_out}
         if q8_bias_s4 is not None:
             out["q8_bias_s4"] = q8_bias_s4
         if q8_bg_lse_s4 is not None:
@@ -13379,6 +13427,8 @@ class SimpleFPNSkipDecoderV2(SimpleFPNSkipDecoder):
         use_s8_recmem: bool = False,
         s8_glm_heads: int = 4,
         s8_glm_head_dim: int = 16,
+        objbank_mode: str = "none",
+        objbank_dim: int = 128,
         use_multi_obj_idbank: bool = False,
         use_s4_occ_iou_head: bool = False,
         s4_occ_scale_norm: bool = False,
@@ -13424,6 +13474,8 @@ class SimpleFPNSkipDecoderV2(SimpleFPNSkipDecoder):
             use_s8_recmem=use_s8_recmem,
             s8_glm_heads=s8_glm_heads,
             s8_glm_head_dim=s8_glm_head_dim,
+            objbank_mode=objbank_mode,
+            objbank_dim=objbank_dim,
             use_multi_obj_idbank=use_multi_obj_idbank,
             use_s4_occ_iou_head=use_s4_occ_iou_head,
             s4_occ_scale_norm=s4_occ_scale_norm,
@@ -20866,6 +20918,8 @@ class MidTrunkDualCorrBlockV3(nn.Module):
         mem_corrupt_prob: float = 0.0,
         mem_corrupt_noise_std: float = 1.0,
         mem_corrupt_fp_blob_prob: float = 0.25,
+        objbank_mode: str = "none",
+        objbank_kwargs: dict[str, Any] | None = None,
     ) -> None:
         super().__init__()
         self.d_in = int(d_in)
@@ -21037,6 +21091,18 @@ class MidTrunkDualCorrBlockV3(nn.Module):
             else None
         )
         self.vis_pre_head: nn.Module | None = None  # G20-A: set by owning model when `vis_pre_head=True`
+        self.objbank_mode: str = str(objbank_mode or "none")
+        self.objbank_mid: nn.Module | None = None
+        if self.objbank_mode != "none":
+            from second_opt.vos.object_bank_v1 import build_mid_object_bank, uses_mid_objbank
+
+            if uses_mid_objbank(self.objbank_mode):
+                self.objbank_mid = build_mid_object_bank(
+                    d_in=d_in,
+                    mode=self.objbank_mode,
+                    **(objbank_kwargs or {}),
+                )
+        self._last_mid_delta_x: torch.Tensor | None = None
 
     def forward(
         self,
@@ -21047,6 +21113,7 @@ class MidTrunkDualCorrBlockV3(nn.Module):
         return_corr_aux: bool = False,
         valid_objects: torch.Tensor | None = None,
         id_emb_mid: torch.Tensor | None = None,
+        objbank_state: Any | None = None,
     ) -> dict[str, Any]:
         """Return dict with `delta_x`, `u_flow`, `occ_stats`, `corr_aux`, `mid_mask_logits`, `log_g`, `conf`, `occ_logit_mid`, `salience_map`, `dist_margin`, `q8_state`, plus Gen 10A `mid_readout_k`, `delta_prefix`, `pred_iou`, `pred_occ`, `write_scale`, `qual_ok`, `qual_logit`."""
         B, T, Hp, Wp, D = x.shape
@@ -21163,6 +21230,19 @@ class MidTrunkDualCorrBlockV3(nn.Module):
         else:
             mid_normed = self.mid_out_norm(torch.cat(feats, dim=-1))
         delta_x_bk = torch.tanh(self.gamma_mid.to(dtype=x.dtype)) * self.mid_proj_back(mid_normed)  # [BK, T, Hp, Wp, D]
+
+        objbank_mid_out: dict[str, Any] | None = None
+        if self.objbank_mid is not None:
+            objbank_mid_out = self.objbank_mid(
+                x_norm_bk,
+                pm_bk,
+                p_mid=p_mid,
+                conf=conf,
+                log_g=log_g,
+                bank_state=objbank_state,
+                valid_objects=valid_objects,
+            )
+            delta_x_bk = delta_x_bk + objbank_mid_out["delta_x_bk"]
 
         p_mid_k = p_mid.view(B, K, T, Hp, Wp)
         mid_readout_k: torch.Tensor | None = None
@@ -21317,6 +21397,7 @@ class MidTrunkDualCorrBlockV3(nn.Module):
                 delta_x = dx_k[:, 0]
         else:
             delta_x = delta_x_bk
+        self._last_mid_delta_x = None if self.training else delta_x.detach()
 
         # Compute [B, T, Hp, Wp] shared-trunk salience map for deep AsymKV-v2 blocks (detached!)
         if K > 1:
@@ -21362,6 +21443,8 @@ class MidTrunkDualCorrBlockV3(nn.Module):
             "qual_ok": qual_ok,
             "qual_logit": qual_logit,
         }
+        if objbank_mid_out is not None:
+            out_dict["objbank_mid_out"] = objbank_mid_out
         if pre_occ_early is not None:
             out_dict["pre_occ_logits"] = pre_occ_early
             self._pre_occ_last = pre_occ_early
@@ -22077,6 +22160,32 @@ class MVANetROIRefiner(nn.Module):
         return coarse_logits + torch.tanh(self.gamma_roi.to(dtype=coarse_logits.dtype)) * occ_gate * delta_full
 
 
+def _update_objbank_output(
+    config: VOSModelConfig, out: dict[str, Any], objbank_state: Any, objbank_update_last_n: int | None,
+) -> None:
+    """Shared by eager and G1 forwards, before any query-only output trimming."""
+    from second_opt.vos.object_bank_v1 import update_object_bank_post_chunk
+
+    obj_aux = out.get("objbank_aux") or {}
+    out["objbank_next_state"] = update_object_bank_post_chunk(
+        mode=str(config.objbank_mode),
+        incoming_state=objbank_state,
+        objbank_update_last_n=objbank_update_last_n,
+        mid_out=obj_aux.get("mid"),
+        dec_out=obj_aux.get("dec"),
+        mask_logits=out["mask_logits"],
+        occ_logits=out["occ_logits"],
+        pred_iou=out.get("pred_iou"),
+        d_bank=int(getattr(config, "objbank_dim", 128)),
+        num_parts=int(getattr(config, "objbank_num_parts", 4)),
+        recent_slots=int(getattr(config, "objbank_recent_slots", 6)),
+        long_slots=int(getattr(config, "objbank_long_slots", 8)),
+        prov_neg_slots=int(getattr(config, "objbank_prov_neg_slots", 6)),
+        drm_slots=int(getattr(config, "objbank_drm_slots", 8)),
+        part_ema_rate=float(getattr(config, "objbank_part_ema_rate", 0.03)),
+    )
+
+
 class CorrHyena4DV3(BaseVOSModel):
     """Gen 6 Flagship (`family="corr_4d_v3"` & `"corr_gdn2_v3"`): `2048x8` (`n_prefix=8` 100% MXFP8, `nos8` default)
     with `SelfBootstrappedMultiFrameBank` + `SAMURAIMotionGate` + `CutieDRMSlotModule (d_q=256)` + BF16 Sobel
@@ -22202,9 +22311,20 @@ class CorrHyena4DV3(BaseVOSModel):
                 mem_corrupt_prob=float(getattr(config, "mem_corrupt_prob", 0.0)),
                 mem_corrupt_noise_std=float(getattr(config, "mem_corrupt_noise_std", 1.0)),
                 mem_corrupt_fp_blob_prob=float(getattr(config, "mem_corrupt_fp_blob_prob", 0.25)),
+                objbank_mode=str(getattr(config, "objbank_mode", "none")),
+                objbank_kwargs={
+                    "d_bank": int(getattr(config, "objbank_dim", 128)),
+                    "num_parts": int(getattr(config, "objbank_num_parts", 4)),
+                    "recent_slots": int(getattr(config, "objbank_recent_slots", 6)),
+                    "long_slots": int(getattr(config, "objbank_long_slots", 8)),
+                    "prov_neg_slots": int(getattr(config, "objbank_prov_neg_slots", 6)),
+                    "drm_slots": int(getattr(config, "objbank_drm_slots", 8)),
+                    "part_ema_rate": float(getattr(config, "objbank_part_ema_rate", 0.03)),
+                },
             )
         else:
             self.mid_corr_block = None
+        self._last_mid_tap: torch.Tensor | None = None
         # G20-A: opt-in pre-memory visibility head; RNG-isolated init (other params' init unchanged);
         # model forward hook publishes `out["pre_occ_logits"]` for any forward body.
         if (bool(getattr(config, "vis_pre_head", False)) or bool(getattr(config, "vis_pre_into_mfbank", False))) and self.mid_corr_block is not None:
@@ -22432,6 +22552,8 @@ class CorrHyena4DV3(BaseVOSModel):
             use_s8_recmem=bool(config.use_s8_recmem),
             s8_glm_heads=int(config.s8_glm_heads),
             s8_glm_head_dim=int(config.s8_glm_head_dim),
+            objbank_mode=str(getattr(config, "objbank_mode", "none")),
+            objbank_dim=int(getattr(config, "objbank_dim", 128)),
             use_multi_obj_idbank=bool(config.use_multi_obj_idbank),
             use_s4_occ_iou_head=bool(config.use_s4_occ_iou_head),
             s4_occ_scale_norm=bool(config.s4_occ_scale_norm),
@@ -23008,6 +23130,9 @@ class CorrHyena4DV3(BaseVOSModel):
         prompt_mask: torch.Tensor,
         *,
         return_aux: bool = False,
+        objbank_state: Any | None = None,
+        update_objbank_state: bool = False,
+        objbank_update_last_n: int | None = None,
         valid_objects: torch.Tensor | None = None,
         id_perm: torch.Tensor | None = None,
         query_only_last_n: int | None = None,
@@ -23030,6 +23155,7 @@ class CorrHyena4DV3(BaseVOSModel):
             and (not return_aux)
             and (query_only_last_n is not None)
             and (0 < int(query_only_last_n) < T)
+            and self.config.objbank_mode == "none"
             and (K_obj == 1)
             and (self.id_bank is None)
             and (self.roi_refiner is None)
@@ -23084,6 +23210,7 @@ class CorrHyena4DV3(BaseVOSModel):
         mid_pred_occ: torch.Tensor | None = None
         mid_write_scale: torch.Tensor | None = None
         mid_qual_ok: torch.Tensor | None = None
+        objbank_mid_out = None
         id_emb_mid: torch.Tensor | None = id_embs["mid"] if id_embs is not None else None
         id_emb_dec: torch.Tensor | None = id_embs["dec"] if id_embs is not None else None
 
@@ -23218,6 +23345,8 @@ class CorrHyena4DV3(BaseVOSModel):
                     mid_readout_k=mid_readout_k.detach() if mid_readout_k is not None else None,
                     s8_write_scale=mid_write_scale.detach() if mid_write_scale is not None else None,
                     s8_qual_ok=mid_qual_ok,
+                    objbank_mid_out=objbank_mid_out,
+                    objbank_state=objbank_state,
                 )
                 return out_r["mask_logits"].detach()
 
@@ -23245,7 +23374,9 @@ class CorrHyena4DV3(BaseVOSModel):
                         return_corr_aux=return_aux,
                         valid_objects=eff_valid,
                         id_emb_mid=id_emb_mid,
+                        objbank_state=objbank_state,
                     )
+                    objbank_mid_out = mid_out0.get("objbank_mid_out")
                     x = x + mid_out0["delta_x"]
                     u_flow_s16 = mid_out0["u_flow"]
                     occ_stats_mid = mid_out0["occ_stats"]
@@ -23345,7 +23476,9 @@ class CorrHyena4DV3(BaseVOSModel):
                             return_corr_aux=return_aux,
                             valid_objects=eff_valid,
                             id_emb_mid=id_emb_mid,
+                            objbank_state=objbank_state,
                         )
+                        objbank_mid_out = mid_out.get("objbank_mid_out")
                         dx_corr = mid_out["delta_x"]
                         x_cur = x_cur + dx_corr
                         dx_mid_tot = dx_corr
@@ -23653,7 +23786,7 @@ class CorrHyena4DV3(BaseVOSModel):
                 nonlocal u_flow_s16, occ_stats_mid, mid_mask_logits, drm_slots
                 nonlocal mid_vis_gate, mid_occ_logit, mid_salience_map, mid_dist_margin
                 nonlocal mid_q8_state, mid_readout_k, mid_pred_iou, mid_pred_occ
-                nonlocal mid_write_scale, mid_qual_ok
+                nonlocal mid_write_scale, mid_qual_ok, objbank_mid_out
                 log_g_ar: torch.Tensor | None = None
                 dx_mid_tot: torch.Tensor | None = None
                 x_cur_mid = h_mid_5d
@@ -23665,7 +23798,9 @@ class CorrHyena4DV3(BaseVOSModel):
                         return_corr_aux=return_aux,
                         valid_objects=eff_valid,
                         id_emb_mid=id_emb_mid,
+                        objbank_state=objbank_state,
                     )
+                    objbank_mid_out = mid_out.get("objbank_mid_out")
                     dx_corr = mid_out["delta_x"]
                     x_cur_mid = x_cur_mid + dx_corr
                     dx_mid_tot = dx_corr
@@ -23903,6 +24038,8 @@ class CorrHyena4DV3(BaseVOSModel):
                         mid_readout_k=mid_readout_k.detach() if mid_readout_k is not None else None,
                         s8_write_scale=mid_write_scale.detach() if mid_write_scale is not None else None,
                         s8_qual_ok=mid_qual_ok,
+                        objbank_mid_out=objbank_mid_out,
+                        objbank_state=objbank_state,
                     )
                     return out_r["mask_logits"].detach()
 
@@ -24363,7 +24500,9 @@ class CorrHyena4DV3(BaseVOSModel):
                             return_corr_aux=return_aux,
                             valid_objects=eff_valid,
                             id_emb_mid=id_emb_mid,
+                            objbank_state=objbank_state,
                         )
+                        objbank_mid_out = mid_out.get("objbank_mid_out")
                         dx_mid_acc = mid_out["delta_x"]
                         u_flow_s16 = mid_out["u_flow"]
                         occ_stats_mid = mid_out["occ_stats"]
@@ -24493,7 +24632,9 @@ class CorrHyena4DV3(BaseVOSModel):
                             return_corr_aux=return_aux,
                             valid_objects=eff_valid,
                             id_emb_mid=id_emb_mid,
+                            objbank_state=objbank_state,
                         )
+                        objbank_mid_out = mid_out.get("objbank_mid_out")
                         x = x + mid_out["delta_x"]
                         if x_dense_highway_d is not None:
                             x_dense_highway_d = x_dense_highway_d + mid_out["delta_x"]
@@ -24566,6 +24707,7 @@ class CorrHyena4DV3(BaseVOSModel):
         aux0_eff = mid_mask_logits
         if aux0_eff is not None and K_obj > 1 and aux0_eff.shape[0] == B * K_obj:
             aux0_eff = aux0_eff.view(B, K_obj, T, aux0_eff.shape[-2], aux0_eff.shape[-1]).permute(0, 2, 1, 3, 4).contiguous()
+        self._last_mid_tap = taps[0].detach() if taps and not self.training else None
         out = self.decoder(
             taps,
             f_s2,
@@ -24585,6 +24727,8 @@ class CorrHyena4DV3(BaseVOSModel):
             valid_objects=eff_valid,
             id_emb_dec=id_emb_dec,
             mid_readout_k=mid_readout_k,
+            objbank_mid_out=objbank_mid_out,
+            objbank_state=objbank_state,
             s8_write_scale=mid_write_scale,
             s8_qual_ok=mid_qual_ok,
             query_only_last_n=eff_query_last_n,
@@ -24651,6 +24795,10 @@ class CorrHyena4DV3(BaseVOSModel):
                 out["in_anchor_dust"] = occ_stats_in.detach().float()[:, _t_sl, 7:8]
             if occ_stats_mid is not None and int(occ_stats_mid.shape[-1]) >= 8:
                 out["mid_anchor_dust"] = occ_stats_mid.detach().float()[:, _t_sl, 7:8]
+
+        # The bank writer needs logits aligned with the full chunk of writer features.
+        if update_objbank_state and str(getattr(self.config, "objbank_mode", "none")) != "none":
+            _update_objbank_output(self.config, out, objbank_state, objbank_update_last_n)
 
         if (
             query_only_last_n is not None
@@ -25384,9 +25532,17 @@ def unwrap_vos_model(model: nn.Module) -> BaseVOSModel:
 
 @dataclass
 class VOSParameterPartition(ParameterPartition):
-    """ParameterPartition with explicit 4-group HyenaND aux tracking metadata."""
+    """ParameterPartition with explicit 4-group HyenaND aux tracking + replicated graft metadata."""
 
     vos_aux_groups: dict[str, list[tuple[str, nn.Parameter]]] = field(default_factory=dict)
+    graft_groups: dict[str, list[tuple[str, nn.Parameter]]] = field(default_factory=dict)
+
+    @property
+    def graft_tensors(self) -> list[nn.Parameter]:
+        out: list[nn.Parameter] = []
+        for entries in self.graft_groups.values():
+            out.extend(p for _, p in entries)
+        return out
 
     def build_vos_aux_param_groups(
         self,
@@ -25430,12 +25586,17 @@ def partition_vos_model(model: nn.Module) -> VOSParameterPartition:
     aux_decay: list[tuple[str, nn.Parameter]] = []
     aux_router: list[tuple[str, nn.Parameter]] = []
     aux_experts: list[tuple[str, nn.Parameter]] = []
+    graft_decay: list[tuple[str, nn.Parameter]] = []
+    graft_no_wd: list[tuple[str, nn.Parameter]] = []
     seen_ids: set[int] = set()
     frozen_ids: set[int] = set()
 
     def _claim(p: nn.Parameter) -> bool:
         pid = id(p)
-        if pid in seen_ids:
+        if not p.requires_grad:
+            frozen_ids.add(pid)
+            return False
+        if pid in seen_ids or pid in frozen_ids:
             return False
         seen_ids.add(pid)
         return True
@@ -25654,6 +25815,17 @@ def partition_vos_model(model: nn.Module) -> VOSParameterPartition:
         is_bias = local_n == "bias" or clean_name.endswith(".bias")
         is_dw = isinstance(owner, (nn.Conv2d, nn.Conv3d)) and owner.groups > 1
 
+        # Device conversion can replace Parameters and discard their Python tags.
+        if getattr(owner, "_graft_module", False) or getattr(p, "_graft_param", False):
+            p._graft_param = True
+            p._no_muon = True
+            if is_bias or p.ndim <= 1 or isinstance(owner, norm_types) or is_dw or bool(getattr(p, "_no_weight_decay", False)):
+                p._no_weight_decay = True  # type: ignore[attr-defined]
+                graft_no_wd.append((clean_name, p))
+            else:
+                graft_decay.append((clean_name, p))
+            continue
+
         if getattr(p, "_lr_scale", None) is not None:
             p._no_weight_decay = True  # type: ignore[attr-defined]
             aux_siren_pos.append((clean_name, p))
@@ -25688,12 +25860,18 @@ def partition_vos_model(model: nn.Module) -> VOSParameterPartition:
         vos_aux_groups["aux_router"] = aux_router
     if aux_experts:
         vos_aux_groups["aux_experts"] = aux_experts
+    graft_groups: dict[str, list[tuple[str, nn.Parameter]]] = {}
+    if graft_decay:
+        graft_groups["graft_decay"] = graft_decay
+    if graft_no_wd:
+        graft_groups["graft_no_wd"] = graft_no_wd
 
     return VOSParameterPartition(
         matrix_params=matrix_params,
         embedding_params=embedding_params,
         norm_params=norm_params,
         vos_aux_groups=vos_aux_groups,
+        graft_groups=graft_groups,
     )
 
 

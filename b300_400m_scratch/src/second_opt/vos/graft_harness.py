@@ -1,0 +1,2105 @@
+"""PR-2 Phase-0 Hardened Fast-Grafting Infrastructure (`graft_harness.py`).
+
+Resolves Astra-6.3 Track-3 Phase-0 blockers for grafting Object-Bank modules onto
+converged `Flagship v3` (`CorrHyena4DV3` `H4-K4`) fork checkpoints:
+  1. Exact `fork_manifest.json` + `gens/g*/{model.pt, fork_meta.json, rank0..7.pt}`
+     validator & additive model loader (`missing == declared_new_keys`,
+     `unexpected == empty`, `donor[k].shape == live[k].shape`), honoring the true
+     donor geometry (`56` 2D matrices, `347,078,656` matrix params, `964.64M` total).
+  2. Ordered Optimizer Identity Manifest validating `(leaf_path, optimizer_class,
+     group_idx, ordered_canonical_names, shapes, dtypes, rank_ownership)` across all
+     6 donor leaves (`matrix_opt.attn_opt`, `matrix_opt.mlp_opt`,
+     `aux_opt.post_aux_conv_opt`, `aux_opt.sub0`, `aux_opt.sub1`, `aux_opt.sub3`),
+     paired with a replicated `GraftAdamW` (`graft_opt`) integrated across the full
+     `HybridOptimizer` + `train_vos.py` lifecycle (strictly BEFORE EMA update).
+  3. DDP-safe explicit per-phase donor optimizer update mask (`donor_update_enabled`)
+     keeping all eventually-trainable params registered in DDP with `requires_grad=True`
+     (`0` `partition_vos_model` `frozen_overlap`, `0` missing DDP reducer hooks).
+  4. Split reversible `temporary_graft_freeze` vs irreversible `permanent_cooldown_freeze`
+     GMoE router freeze state machine.
+  5. Transactional, `detach().clone()`-isolated `SequentialChunkCarryManager` keyed
+     strictly by `(video_id, obj_id, aug_id, rank, stream_idx)` with original prompt
+     preservation, non-finite step rollback, activation-checkpoint replay safety,
+     and `MatchedSequentialChunkSampler` for `A0` donor control parity.
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+from dataclasses import asdict, dataclass, field, is_dataclass
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import threading
+from typing import Any, Callable, Iterable, Iterator, Mapping, Sequence
+
+import torch
+import torch.distributed as dist
+import torch.nn as nn
+
+# Exact production `Flagship v3` (`F_v3` step 170,900 / `B1_v3` step 179,817) donor invariants
+DONOR_EXPECTED_2D_MATRICES: int = 56
+DONOR_EXPECTED_MATRIX_NUMEL: int = 347_078_656
+DONOR_EXPECTED_TOTAL_NUMEL: int = 964_641_807
+DONOR_EXPECTED_OWNED_PER_RANK_8GPU: tuple[int, ...] = (7, 7, 7, 7, 7, 7, 7, 7)
+
+CANONICAL_HYB_DONOR_LEAVES: tuple[str, ...] = (
+    "matrix_opt.attn_opt",
+    "matrix_opt.mlp_opt",
+    "aux_opt.post_aux_conv_opt",
+    "aux_opt.sub0",
+    "aux_opt.sub1",
+    "aux_opt.sub3",
+)
+
+_OPTIMIZER_WALK_ATTRS: tuple[str, ...] = (
+    "matrix_opt",
+    "aux_opt",
+    "graft_opt",
+    "post_aux_conv_opt",
+    "attn_opt",
+    "mlp_opt",
+    "inner",
+    "optimizer",
+    "_optimizer",
+)
+
+_NORM_MODULE_TYPES: tuple[type[nn.Module], ...] = (
+    nn.LayerNorm,
+    nn.GroupNorm,
+    nn.BatchNorm1d,
+    nn.BatchNorm2d,
+    nn.BatchNorm3d,
+)
+
+
+def add_graft_arguments(p: argparse.ArgumentParser) -> None:
+    # PR-2 Phase-0 Fast-Grafting Harness & Revised T-Bank-1 (`A1a..A1d`) / Decoder CompIC2 (`A2`) Object-Bank
+    p.add_argument(
+        "--objbank-mode",
+        type=str,
+        default="none",
+        choices=("none", "prompt_parts", "pos_bank", "pos_provisional_drm", "pos_drm_presence", "decoder_compic2"),
+        help="PR-2 Object-Bank ablation switch (none=A0, prompt_parts=A1a, pos_bank=A1b, pos_provisional_drm=A1c, pos_drm_presence=A1d, decoder_compic2=A2)",
+    )
+    p.add_argument("--objbank-dim", type=int, default=128, help="Object-Bank descriptor bottleneck width (default: 128)")
+    p.add_argument(
+        "--objbank-writer-aux-weight",
+        type=float,
+        default=0.10,
+        help="Current-chunk writer contrastive/margin/admission/presence auxiliary loss weight (default: 0.10)",
+    )
+    p.add_argument(
+        "--fork-allow-graft",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Enable exact additive donor load + optimizer identity validation + 3-phase graft schedule on --resume-from-fork",
+    )
+    p.add_argument("--graft-lr", type=float, default=3e-4, help="Peak LR for replicated GraftAdamW (default: 3e-4)")
+    p.add_argument("--graft-weight-decay", type=float, default=0.02, help="Weight decay for graft_decay group (default: 0.02)")
+    p.add_argument(
+        "--graft-phase1-freeze-steps",
+        type=int,
+        default=1500,
+        help="Phase-1 DDP-safe frozen-donor graft warmup steps (default: 1500)",
+    )
+    p.add_argument(
+        "--graft-cooldown-steps",
+        type=int,
+        default=3500,
+        help="Phase-3 joint cosine cooldown steps with permanent router freeze (default: 3500)",
+    )
+    p.add_argument(
+        "--graft-donor-lr-scale",
+        type=float,
+        default=0.15,
+        help="Relative per-group donor base_lr multiplier during Phase-2 co-adaptation (default: 0.15)",
+    )
+    p.add_argument(
+        "--graft-donor-router-lr-scale",
+        type=float,
+        default=0.05,
+        help="Relative GMoE aux_router base_lr multiplier during Phase-2 co-adaptation (default: 0.05)",
+    )
+    p.add_argument(
+        "--chunk-carry-frac",
+        type=float,
+        default=0.0,
+        help="Fraction of eligible T16 steps using matched sequential chunks (default: 0.0)",
+    )
+    p.add_argument(
+        "--chunk-carry-len",
+        type=int,
+        default=3,
+        help="Number of sequential T=16 chunks per carry episode (default: 3)",
+    )
+
+
+def canonicalize_state_key(raw_key: str) -> str:
+    """Strip DDP `module.` and `torch.compile` `_orig_mod` segments from a parameter/buffer name."""
+    parts = [seg for seg in str(raw_key).split(".") if seg and seg != "_orig_mod"]
+    while parts and parts[0] == "module":
+        parts = parts[1:]
+    return ".".join(parts)
+
+
+def unwrap_raw_module(model: nn.Module) -> nn.Module:
+    """Unwrap DDP (`module`) and `torch.compile` (`_orig_mod`) wrappers without importing `models.py`."""
+    cur: nn.Module = model
+    while hasattr(cur, "module") or hasattr(cur, "_orig_mod"):
+        if hasattr(cur, "module") and isinstance(getattr(cur, "module"), nn.Module):
+            cur = getattr(cur, "module")
+        elif hasattr(cur, "_orig_mod") and isinstance(getattr(cur, "_orig_mod"), nn.Module):
+            cur = getattr(cur, "_orig_mod")
+        else:
+            break
+    return cur
+
+
+def tag_graft_module(module: nn.Module) -> nn.Module:
+    """Tag `module` and all of its parameters/buffers as grafted (`_graft_param = True`, `_no_muon = True`).
+
+    1D tensors, biases, and normalization parameters are automatically tagged `_no_weight_decay = True`
+    so `build_graft_param_groups` splits `graft_decay` vs `graft_no_wd` deterministically.
+    """
+    module._graft_module = True  # type: ignore[attr-defined]
+    for sub in module.modules():
+        sub._graft_module = True  # type: ignore[attr-defined]
+        is_norm = isinstance(sub, _NORM_MODULE_TYPES) or type(sub).__name__ in ("RMSNorm", "RMSNorm2D")
+        is_dw_conv = isinstance(sub, (nn.Conv2d, nn.Conv3d)) and sub.groups > 1
+        for local_name, p in sub.named_parameters(recurse=False):
+            p._graft_param = True  # type: ignore[attr-defined]
+            p._no_muon = True  # type: ignore[attr-defined]
+            if is_norm or is_dw_conv or local_name == "bias" or local_name.endswith("_bias") or p.ndim <= 1:
+                p._no_weight_decay = True  # type: ignore[attr-defined]
+        for _buf_name, buf in sub.named_buffers(recurse=False):
+            if isinstance(buf, torch.Tensor):
+                try:
+                    buf._graft_buffer = True  # type: ignore[attr-defined]
+                except AttributeError:
+                    pass
+    return module
+
+
+def collect_declared_graft_state_keys(model: nn.Module) -> set[str]:
+    """Collect the exact set of `state_dict()` keys belonging to grafted modules, params, and buffers."""
+    raw = unwrap_raw_module(model)
+    live_sd_keys = set(raw.state_dict().keys())
+    declared: set[str] = set()
+
+    graft_mod_prefixes: list[str] = []
+    for mod_name, mod in raw.named_modules():
+        orig = getattr(mod, "_orig_mod", mod)
+        if bool(getattr(mod, "_graft_module", False)) or bool(getattr(orig, "_graft_module", False)):
+            canon = canonicalize_state_key(mod_name)
+            graft_mod_prefixes.append(canon)
+
+    for key in live_sd_keys:
+        canon_k = canonicalize_state_key(key)
+        for pref in graft_mod_prefixes:
+            if not pref or canon_k == pref or canon_k.startswith(f"{pref}."):
+                declared.add(key)
+                break
+
+    for p_name, p in raw.named_parameters():
+        if bool(getattr(p, "_graft_param", False)):
+            canon_p = canonicalize_state_key(p_name)
+            if canon_p in live_sd_keys:
+                declared.add(canon_p)
+            elif p_name in live_sd_keys:
+                declared.add(p_name)
+
+    for b_name, b in raw.named_buffers():
+        if bool(getattr(b, "_graft_buffer", False)):
+            canon_b = canonicalize_state_key(b_name)
+            if canon_b in live_sd_keys:
+                declared.add(canon_b)
+            elif b_name in live_sd_keys:
+                declared.add(b_name)
+
+    return declared
+
+
+# =============================================================================
+# 1. Exact Fork-Manifest Validator & Additive Donor Loader
+# =============================================================================
+
+
+@dataclass(frozen=True)
+class ForkManifestInfo:
+    """Validated generation-pinned fork checkpoint layout (`fork_manifest.json` + `gens/g*/...`)."""
+
+    fork_dir: Path
+    manifest_version: int
+    fork_gen_id: str
+    fork_step: int
+    world_size: int
+    gen_dir: Path
+    model_path: Path
+    meta_path: Path
+    rank_paths: tuple[Path, ...]
+    fork_meta: dict[str, Any]
+
+
+def _validate_safe_relative_fork_path(
+    fork_dir: Path,
+    rel_str: str,
+    label: str,
+    *,
+    reject_symlinks: bool = True,
+) -> Path:
+    if not isinstance(rel_str, str) or not rel_str.strip():
+        raise ValueError(f"Empty or non-string fork manifest path for {label}: {rel_str!r}")
+    rel_p = Path(rel_str)
+    if rel_p.is_absolute() or ".." in rel_p.parts:
+        raise ValueError(f"Unsafe fork manifest path for {label} (escapes fork_dir): {rel_str!r}")
+    if reject_symlinks:
+        cur = fork_dir
+        for part in rel_p.parts:
+            cur = cur / part
+            if cur.is_symlink():
+                raise ValueError(f"Refusing symlink inside fork checkpoint for {label}: {cur}")
+    full = (fork_dir / rel_p).resolve()
+    root_resolved = fork_dir.resolve()
+    try:
+        full.relative_to(root_resolved)
+    except ValueError as exc:
+        raise ValueError(f"Fork manifest path for {label} resolves outside {fork_dir}: {rel_str!r}") from exc
+    if not full.is_file():
+        raise FileNotFoundError(f"Missing {label} file referenced by fork_manifest.json: {full}")
+    return full
+
+
+def validate_generation_paths(man: Mapping[str, Any] | None) -> None:
+    """Check the pinned v1 generation and the exact positional shard list."""
+    if not man or man.get("manifest_version") != 1:
+        raise ValueError("Grafting requires a v1 fork_manifest.json")
+    gen = man.get("fork_gen_id")
+    if not isinstance(gen, str) or not gen.startswith("g") or Path(gen).name != gen:
+        raise ValueError("Invalid fork generation ID")
+    base = f"gens/{gen}"
+    size = man.get("world_size")
+    if type(size) is not int or size < 1 or type(man.get("fork_step")) is not int:
+        raise ValueError("Invalid fork world_size or fork_step")
+    if (man.get("gen_dir") != base or man.get("model_file") != f"{base}/model.pt"
+            or man.get("meta_file") != f"{base}/fork_meta.json"
+            or man.get("rank_files") != [f"{base}/rank{i}.pt" for i in range(size)]):
+        raise ValueError("Inconsistent fork generation paths or rank order")
+
+
+def read_and_validate_fork_manifest(
+    fork_dir_or_file: str | os.PathLike[str],
+    *,
+    expected_world_size: int | None = None,
+    reject_symlinks: bool = True,
+) -> ForkManifestInfo:
+    """Read and validate actual `fork_manifest.json` + `gens/g*/{model.pt, fork_meta.json, rank0..7.pt}`."""
+    p = Path(fork_dir_or_file).expanduser()
+    if p.is_file() and p.name == "fork_manifest.json":
+        fork_dir = p.parent
+    else:
+        fork_dir = p
+    if not fork_dir.is_dir():
+        raise FileNotFoundError(f"Fork directory does not exist: {fork_dir}")
+
+    manifest_path = fork_dir / "fork_manifest.json"
+    if reject_symlinks and manifest_path.is_symlink():
+        raise ValueError(f"Refusing symlink fork_manifest.json: {manifest_path}")
+    if not manifest_path.is_file():
+        raise FileNotFoundError(f"Missing fork_manifest.json in {fork_dir}")
+
+    with open(manifest_path, "r", encoding="utf-8") as f:
+        man = json.load(f)
+    if not isinstance(man, dict):
+        raise ValueError(f"Invalid fork_manifest.json root type: {type(man).__name__}")
+
+    ver = int(man.get("manifest_version", -1))
+    if ver != 1:
+        raise ValueError(f"Unsupported fork_manifest.json version: {ver!r} (expected 1)")
+
+    gen_id = man.get("fork_gen_id")
+    validate_generation_paths(man)
+
+    fork_step = int(man["fork_step"])
+    world_size = int(man["world_size"])
+    if world_size < 1:
+        raise ValueError(f"Invalid world_size={world_size} in fork_manifest.json")
+    if expected_world_size is not None and world_size != int(expected_world_size):
+        raise ValueError(
+            f"Fork world_size mismatch: manifest={world_size} vs expected={expected_world_size}"
+        )
+
+    model_path = _validate_safe_relative_fork_path(
+        fork_dir, man.get("model_file", ""), "model_file", reject_symlinks=reject_symlinks
+    )
+    meta_path = _validate_safe_relative_fork_path(
+        fork_dir, man.get("meta_file", ""), "meta_file", reject_symlinks=reject_symlinks
+    )
+    raw_ranks = man.get("rank_files")
+    if not isinstance(raw_ranks, list) or len(raw_ranks) != world_size:
+        raise ValueError(
+            f"fork_manifest.json rank_files count mismatch: got "
+            f"{len(raw_ranks) if isinstance(raw_ranks, list) else type(raw_ranks).__name__}, "
+            f"expected {world_size}"
+        )
+    rank_paths = tuple(
+        _validate_safe_relative_fork_path(
+            fork_dir, rel_r, f"rank_files[{idx}]", reject_symlinks=reject_symlinks
+        )
+        for idx, rel_r in enumerate(raw_ranks)
+    )
+
+    gen_dir = model_path.parent
+
+    with open(meta_path, "r", encoding="utf-8") as f:
+        meta = json.load(f)
+    if not isinstance(meta, dict):
+        raise ValueError(f"Invalid fork_meta.json root type: {type(meta).__name__}")
+    if str(meta.get("fork_gen_id", "")) != gen_id:
+        raise ValueError(
+            f"Generation mismatch between fork_manifest.json ({gen_id!r}) and "
+            f"fork_meta.json ({meta.get('fork_gen_id')!r})"
+        )
+    if int(meta.get("fork_step", -1)) != fork_step:
+        raise ValueError(
+            f"Step mismatch between fork_manifest.json ({fork_step}) and "
+            f"fork_meta.json ({meta.get('fork_step')})"
+        )
+    if int(meta.get("world_size", -1)) != world_size:
+        raise ValueError(
+            f"World-size mismatch between fork_manifest.json ({world_size}) and "
+            f"fork_meta.json ({meta.get('world_size')})"
+        )
+
+    return ForkManifestInfo(
+        fork_dir=fork_dir,
+        manifest_version=ver,
+        fork_gen_id=gen_id,
+        fork_step=fork_step,
+        world_size=world_size,
+        gen_dir=gen_dir,
+        model_path=model_path,
+        meta_path=meta_path,
+        rank_paths=rank_paths,
+        fork_meta=meta,
+    )
+
+
+def load_fork_blobs_cpu(
+    fork_dir_or_file: str | os.PathLike[str],
+    *,
+    rank: int = 0,
+    expected_world_size: int | None = None,
+    weights_only: bool = False,
+) -> tuple[ForkManifestInfo, dict[str, Any], dict[str, Any]]:
+    """Load `(manifest_info, model_blob, rank_blob)` strictly onto CPU (`CUDA_VISIBLE_DEVICES=""` safe)."""
+    info = read_and_validate_fork_manifest(
+        fork_dir_or_file, expected_world_size=expected_world_size
+    )
+    if not (0 <= int(rank) < info.world_size):
+        raise ValueError(f"Rank {rank} out of bounds for fork world_size={info.world_size}")
+
+    model_blob = torch.load(info.model_path, map_location="cpu", weights_only=weights_only)
+    rank_blob = torch.load(info.rank_paths[int(rank)], map_location="cpu", weights_only=weights_only)
+    if not isinstance(model_blob, dict) or "model_state_dict" not in model_blob:
+        raise ValueError(f"Malformed fork model.pt at {info.model_path}")
+    if not isinstance(rank_blob, dict):
+        raise ValueError(f"Malformed fork rank{rank}.pt at {info.rank_paths[int(rank)]}")
+
+    meta = model_blob.get("meta")
+    if (not isinstance(meta, dict) or rank_blob.get("world_size") != info.world_size
+            or any(meta.get(k) != info.fork_meta.get(k)
+                   for k in ("format_version", "fork_gen_id", "fork_step", "world_size", "model_preset"))):
+        raise ValueError("Inconsistent model metadata or rank world_size")
+    if str(model_blob.get("fork_gen_id", "")) != info.fork_gen_id:
+        raise ValueError(
+            f"model.pt fork_gen_id mismatch: {model_blob.get('fork_gen_id')!r} vs {info.fork_gen_id!r}"
+        )
+    if str(rank_blob.get("fork_gen_id", "")) != info.fork_gen_id:
+        raise ValueError(
+            f"rank{rank}.pt fork_gen_id mismatch: {rank_blob.get('fork_gen_id')!r} vs {info.fork_gen_id!r}"
+        )
+    if int(rank_blob.get("rank", -1)) != int(rank):
+        raise ValueError(f"rank{rank}.pt rank mismatch: got {rank_blob.get('rank')}")
+    if int(rank_blob.get("fork_step", -1)) != info.fork_step:
+        raise ValueError(
+            f"rank{rank}.pt fork_step mismatch: got {rank_blob.get('fork_step')} vs {info.fork_step}"
+        )
+    return info, model_blob, rank_blob
+
+
+def additive_load_donor_model(
+    live_model: nn.Module,
+    donor_state_dict: Mapping[str, torch.Tensor],
+    *,
+    declared_new_keys: Iterable[str] | None = None,
+    allowed_graft_prefixes: Sequence[str] | None = None,
+) -> dict[str, Any]:
+    """Load `donor_state_dict` into `live_model` enforcing Astra-6.3 T3 §4.11.B exact membership & shape contract.
+
+    Contract enforced BEFORE any weight mutation:
+      1. `unexpected == set(donor_state_dict) - set(live_state) == empty`
+      2. `missing == set(live_state) - set(donor_state_dict) == set(declared_new_keys)`
+      3. `tuple(donor_state_dict[k].shape) == tuple(live_state[k].shape)` for EVERY `k in donor_state_dict`
+    """
+    raw = unwrap_raw_module(live_model)
+    live_state = raw.state_dict()
+    live_keys = set(live_state.keys())
+    # Nested torch.compile wrappers may differ between the donor and child.
+    key_map = {canonicalize_state_key(k): k for k in live_keys}
+    mapped = {key_map.get(canonicalize_state_key(k), k): v for k, v in donor_state_dict.items()}
+    if len(key_map) != len(live_keys) or len(mapped) != len(donor_state_dict):
+        raise ValueError("Ambiguous canonical model state keys")
+    donor_state_dict = mapped
+    donor_keys = set(mapped)
+
+    declared = (
+        {str(k) for k in declared_new_keys}
+        if declared_new_keys is not None
+        else collect_declared_graft_state_keys(raw)
+    )
+
+    if allowed_graft_prefixes is not None:
+        prefs = tuple(str(p) for p in allowed_graft_prefixes if str(p))
+        disallowed = sorted(
+            k for k in declared if not any(k == pf or k.startswith(pf) for pf in prefs)
+        )
+        if disallowed:
+            raise ValueError(
+                f"Declared graft keys outside allowed_graft_prefixes={prefs}: {disallowed}"
+            )
+
+    unexpected = donor_keys - live_keys
+    if unexpected:
+        raise ValueError(
+            f"Additive donor load rejected {len(unexpected)} unexpected donor key(s): "
+            f"{sorted(unexpected)[:20]}"
+        )
+
+    missing = live_keys - donor_keys
+    if missing != declared:
+        undeclared_missing = sorted(missing - declared)
+        collided_declared = sorted(declared - missing)
+        raise ValueError(
+            f"Additive donor load key-membership mismatch: "
+            f"undeclared_missing={undeclared_missing[:20]}, "
+            f"declared_present_in_donor={collided_declared[:20]}"
+        )
+
+    shape_mismatches: list[str] = []
+    for k in sorted(donor_keys):
+        d_t = donor_state_dict[k]
+        l_t = live_state[k]
+        if not isinstance(d_t, torch.Tensor):
+            raise TypeError(f"Donor state entry {k!r} is not a Tensor: {type(d_t).__name__}")
+        if tuple(d_t.shape) != tuple(l_t.shape):
+            shape_mismatches.append(f"{k}: donor={tuple(d_t.shape)} != live={tuple(l_t.shape)}")
+    if shape_mismatches:
+        raise ValueError(
+            f"Additive donor load rejected {len(shape_mismatches)} shape mismatch(es): "
+            f"{shape_mismatches[:20]}"
+        )
+
+    inc = raw.load_state_dict(dict(donor_state_dict), strict=False)
+    if set(inc.unexpected_keys) or set(inc.missing_keys) != declared:
+        raise RuntimeError(
+            f"Post-load invariant violation: missing={inc.missing_keys}, unexpected={inc.unexpected_keys}"
+        )
+
+    return {
+        "loaded_donor_count": len(donor_keys),
+        "missing_graft_count": len(declared),
+        "missing_graft_keys": sorted(declared),
+        "unexpected_keys": [],
+    }
+
+
+def validate_donor_matrix_partition(
+    partition: Any,
+    sharding: Any | None = None,
+    *,
+    expected_num_matrices: int = DONOR_EXPECTED_2D_MATRICES,
+    expected_matrix_numel: int = DONOR_EXPECTED_MATRIX_NUMEL,
+    expected_owned_per_rank: Sequence[int] | None = DONOR_EXPECTED_OWNED_PER_RANK_8GPU,
+) -> dict[str, Any]:
+    """Validate donor 2D matrix partition (`56` 2D mats, `347.08M` params, `[7]*8` ZeRO-1 shards)."""
+    n_mats = len(partition.matrix_params)
+    mat_numel = sum(int(spec.param.numel()) for spec in partition.matrix_params)
+    if n_mats != int(expected_num_matrices):
+        raise ValueError(
+            f"Donor 2D matrix count mismatch: got {n_mats}, expected {expected_num_matrices}"
+        )
+    if mat_numel != int(expected_matrix_numel):
+        raise ValueError(
+            f"Donor 2D matrix numel mismatch: got {mat_numel}, expected {expected_matrix_numel}"
+        )
+    owned_counts: tuple[int, ...] | None = None
+    if sharding is not None and hasattr(sharding, "specs_by_rank"):
+        owned_counts = tuple(len(specs) for specs in sharding.specs_by_rank)
+        if expected_owned_per_rank is not None and owned_counts != tuple(expected_owned_per_rank):
+            raise ValueError(
+                f"Donor ZeRO-1 owned matrices/rank mismatch: got {owned_counts}, "
+                f"expected {tuple(expected_owned_per_rank)}"
+            )
+    return {
+        "num_2d_matrices": n_mats,
+        "matrix_2d_numel": mat_numel,
+        "owned_matrices_per_rank": owned_counts,
+    }
+
+
+# =============================================================================
+# 2. Ordered Optimizer Identity Manifest & Replicated `GraftAdamW` (`graft_opt`)
+# =============================================================================
+
+
+def iter_named_optimizer_leaves(optimizer: Any) -> list[tuple[str, torch.optim.Optimizer]]:
+    """Deterministic DFS returning `(leaf_path, torch.optim.Optimizer)` including `graft_opt`."""
+    out: list[tuple[str, torch.optim.Optimizer]] = []
+    visited: set[int] = set()
+
+    def _walk(node: Any, path: str) -> None:
+        if node is None or id(node) in visited:
+            return
+        visited.add(id(node))
+        if isinstance(node, torch.optim.Optimizer):
+            out.append((path or "root", node))
+        for attr in _OPTIMIZER_WALK_ATTRS:
+            child = getattr(node, attr, None)
+            if child is not None and child is not node:
+                _walk(child, f"{path}.{attr}" if path else attr)
+        subs = getattr(node, "sub_optimizers", None)
+        if not isinstance(subs, (list, tuple)):
+            subs = getattr(node, "optimizers", None)
+        if isinstance(subs, (list, tuple)):
+            for i, child in enumerate(subs):
+                _walk(child, f"{path}.sub{i}" if path else f"sub{i}")
+
+    _walk(optimizer, "")
+    return out
+
+
+@dataclass(frozen=True)
+class OptimizerGroupIdentity:
+    """Exact positional parameter identity record for one `(leaf_path, group_idx)`."""
+
+    leaf_path: str
+    optimizer_class: str
+    group_idx: int
+    group_name: str
+    ordered_canonical_names: tuple[str, ...]
+    shapes: tuple[tuple[int, ...], ...]
+    dtypes: tuple[str, ...]
+    rank_ownership: tuple[str, ...]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "leaf_path": self.leaf_path,
+            "optimizer_class": self.optimizer_class,
+            "group_idx": self.group_idx,
+            "group_name": self.group_name,
+            "ordered_canonical_names": list(self.ordered_canonical_names),
+            "shapes": [list(s) for s in self.shapes],
+            "dtypes": list(self.dtypes),
+            "rank_ownership": list(self.rank_ownership),
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> "OptimizerGroupIdentity":
+        return cls(
+            leaf_path=str(data["leaf_path"]),
+            optimizer_class=str(data["optimizer_class"]),
+            group_idx=int(data["group_idx"]),
+            group_name=str(data.get("group_name", "")),
+            ordered_canonical_names=tuple(str(x) for x in data["ordered_canonical_names"]),
+            shapes=tuple(tuple(int(d) for d in s) for s in data["shapes"]),
+            dtypes=tuple(str(x) for x in data["dtypes"]),
+            rank_ownership=tuple(str(x) for x in data["rank_ownership"]),
+        )
+
+
+@dataclass(frozen=True)
+class OptimizerIdentityManifest:
+    """Complete rank-local ordered optimizer identity manifest across all leaves & groups."""
+
+    rank: int
+    world_size: int
+    leaf_paths: tuple[str, ...]
+    groups: tuple[OptimizerGroupIdentity, ...]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "format_version": 1,
+            "rank": self.rank,
+            "world_size": self.world_size,
+            "leaf_paths": list(self.leaf_paths),
+            "groups": [g.to_dict() for g in self.groups],
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> "OptimizerIdentityManifest":
+        if data.get("format_version") != 1:
+            raise ValueError("Unsupported optimizer identity manifest")
+        return cls(
+            rank=int(data["rank"]),
+            world_size=int(data["world_size"]),
+            leaf_paths=tuple(str(x) for x in data["leaf_paths"]),
+            groups=tuple(OptimizerGroupIdentity.from_dict(g) for g in data["groups"]),
+        )
+
+    def groups_by_leaf(self) -> dict[str, list[OptimizerGroupIdentity]]:
+        by_leaf: dict[str, list[OptimizerGroupIdentity]] = {}
+        for g in self.groups:
+            by_leaf.setdefault(g.leaf_path, []).append(g)
+        for lst in by_leaf.values():
+            lst.sort(key=lambda item: item.group_idx)
+        return by_leaf
+
+
+def _build_param_ownership_lookup(
+    model: nn.Module,
+    optimizer: Any,
+    sharding: Any | None,
+    rank: int,
+    world_size: int,
+) -> tuple[dict[int, str], dict[int, str]]:
+    raw = unwrap_raw_module(model)
+    id_to_name: dict[int, str] = {}
+    for p_name, p in raw.named_parameters():
+        id_to_name[id(p)] = canonicalize_state_key(p_name)
+
+    id_to_owner: dict[int, str] = {}
+    plans: list[Any] = []
+    if sharding is not None:
+        plans.append(sharding)
+    opt_sh = getattr(optimizer, "sharding", None)
+    if opt_sh is not None and opt_sh is not sharding:
+        plans.append(opt_sh)
+    aux_opt = getattr(optimizer, "aux_opt", None)
+    for attr in ("aux_conv_sharding", "gmoe_expert_sharding"):
+        sub_sh = getattr(aux_opt, attr, None) if aux_opt is not None else None
+        if sub_sh is not None:
+            plans.append(sub_sh)
+    post_conv = getattr(aux_opt, "post_aux_conv_opt", None) if aux_opt is not None else None
+    if post_conv is not None and getattr(post_conv, "_aux_conv_sharding", None) is not None:
+        plans.append(getattr(post_conv, "_aux_conv_sharding"))
+
+    for pl in plans:
+        specs_by_rank = getattr(pl, "specs_by_rank", None)
+        if isinstance(specs_by_rank, (list, tuple)):
+            for r_idx, specs in enumerate(specs_by_rank):
+                for sp in specs:
+                    p_obj = getattr(sp, "param", None)
+                    if isinstance(p_obj, torch.Tensor):
+                        id_to_owner[id(p_obj)] = f"rank:{r_idx}/{world_size}"
+
+    return id_to_name, id_to_owner
+
+
+def build_optimizer_identity_manifest(
+    optimizer: Any,
+    model: nn.Module,
+    *,
+    sharding: Any | None = None,
+    rank: int = 0,
+    world_size: int = 1,
+) -> OptimizerIdentityManifest:
+    """Build exact positional `(leaf_path, group_idx, ordered_canonical_names, shapes, dtypes, rank_ownership)`."""
+    id_to_name, id_to_owner = _build_param_ownership_lookup(
+        model, optimizer, sharding, int(rank), int(world_size)
+    )
+    leaves = iter_named_optimizer_leaves(optimizer)
+    leaf_paths = tuple(path for path, _ in leaves)
+    group_records: list[OptimizerGroupIdentity] = []
+
+    for leaf_path, leaf_opt in leaves:
+        opt_cls = type(leaf_opt).__name__
+        leaf_sh = getattr(leaf_opt, "_aux_conv_sharding", None)
+        if leaf_sh is not None and isinstance(getattr(leaf_sh, "specs_by_rank", None), (list, tuple)):
+            for r_idx, specs in enumerate(leaf_sh.specs_by_rank):
+                for sp in specs:
+                    if isinstance(getattr(sp, "param", None), torch.Tensor):
+                        id_to_owner[id(sp.param)] = f"rank:{r_idx}/{world_size}"
+
+        for g_idx, grp in enumerate(leaf_opt.param_groups):
+            names: list[str] = []
+            shapes: list[tuple[int, ...]] = []
+            dtypes: list[str] = []
+            owners: list[str] = []
+
+            for pos_i, p in enumerate(grp.get("params", ())):
+                parent_p = getattr(p, "_gmoe_parent_param", None)
+                slice_rng = getattr(p, "_gmoe_slice_range", None)
+                if isinstance(parent_p, torch.Tensor) and slice_rng is not None:
+                    base_name = id_to_name.get(id(parent_p), f"<unnamed_parent_{pos_i}>")
+                    canon_name = f"{base_name}[{int(slice_rng[0])}:{int(slice_rng[1])}]"
+                    owner = f"slice_rank:{int(rank)}/{int(world_size)}[{int(slice_rng[0])}:{int(slice_rng[1])}]"
+                else:
+                    canon_name = id_to_name.get(id(p), f"<unnamed_{leaf_path}_g{g_idx}_p{pos_i}>")
+                    if leaf_path == "graft_opt" or bool(grp.get("is_graft", False)):
+                        owner = f"replicated:0..{max(0, int(world_size) - 1)}"
+                    else:
+                        owner = id_to_owner.get(
+                            id(p),
+                            f"replicated:0..{max(0, int(world_size) - 1)}"
+                            if int(world_size) > 1
+                            else "rank:0/1",
+                        )
+                names.append(canon_name)
+                shapes.append(tuple(int(d) for d in p.shape))
+                dtypes.append(str(p.dtype).replace("torch.", ""))
+                owners.append(owner)
+
+            group_records.append(
+                OptimizerGroupIdentity(
+                    leaf_path=leaf_path,
+                    optimizer_class=opt_cls,
+                    group_idx=g_idx,
+                    group_name=str(grp.get("group_name", "")),
+                    ordered_canonical_names=tuple(names),
+                    shapes=tuple(shapes),
+                    dtypes=tuple(dtypes),
+                    rank_ownership=tuple(owners),
+                )
+            )
+
+    return OptimizerIdentityManifest(
+        rank=int(rank),
+        world_size=int(world_size),
+        leaf_paths=leaf_paths,
+        groups=tuple(group_records),
+    )
+
+
+def validate_optimizer_identity_manifest(
+    donor_manifest: OptimizerIdentityManifest | Mapping[str, Any],
+    current_manifest: OptimizerIdentityManifest | Mapping[str, Any],
+    *,
+    allow_fresh_leaves: Sequence[str] = ("graft_opt",),
+    require_canonical_6_leaves: bool = False,
+) -> dict[str, Any]:
+    """Validate that EVERY donor leaf/group preserves 100% identical ordered names, shapes, dtypes & ownership."""
+    donor = (
+        OptimizerIdentityManifest.from_dict(donor_manifest)
+        if isinstance(donor_manifest, Mapping)
+        else donor_manifest
+    )
+    current = (
+        OptimizerIdentityManifest.from_dict(current_manifest)
+        if isinstance(current_manifest, Mapping)
+        else current_manifest
+    )
+
+    if donor.rank != current.rank or donor.world_size != current.world_size:
+        raise ValueError(
+            f"Optimizer manifest rank/world_size mismatch: donor=({donor.rank}/{donor.world_size}) "
+            f"vs current=({current.rank}/{current.world_size})"
+        )
+
+    if tuple(k for k in current.leaf_paths if k in donor.leaf_paths) != donor.leaf_paths:
+        raise ValueError("Inconsistent donor optimizer leaf order")
+    for manifest in (donor, current):
+        paths = tuple(dict.fromkeys(g.leaf_path for g in manifest.groups))
+        if paths != manifest.leaf_paths or not 0 <= manifest.rank < manifest.world_size:
+            raise ValueError("Inconsistent optimizer leaf order or rank")
+        for path in manifest.leaf_paths:
+            groups = [g for g in manifest.groups if g.leaf_path == path]
+            if [g.group_idx for g in groups] != list(range(len(groups))):
+                raise ValueError("Invalid optimizer group indices")
+            for g in groups:
+                if (not (len(g.shapes) == len(g.dtypes) == len(g.rank_ownership) == len(g.ordered_canonical_names))
+                        or any(n.startswith("<unnamed") for n in g.ordered_canonical_names)):
+                    raise ValueError("Incomplete optimizer parameter identity")
+    donor_by_leaf = donor.groups_by_leaf()
+    cur_by_leaf = current.groups_by_leaf()
+    donor_leaves = set(donor_by_leaf.keys())
+    cur_leaves = set(cur_by_leaf.keys())
+
+    if require_canonical_6_leaves:
+        if donor.leaf_paths != CANONICAL_HYB_DONOR_LEAVES:
+            raise ValueError("Expected exactly the six canonical donor optimizer leaves")
+
+    missing_donor_leaves = donor_leaves - cur_leaves
+    if missing_donor_leaves:
+        raise ValueError(
+            f"Current optimizer is missing donor optimizer leaves: {sorted(missing_donor_leaves)}"
+        )
+
+    fresh_leaves = cur_leaves - donor_leaves
+    allowed_fresh = set(str(x) for x in allow_fresh_leaves)
+    unapproved_fresh = fresh_leaves - allowed_fresh
+    if unapproved_fresh:
+        raise ValueError(
+            f"Current optimizer introduced unapproved fresh leaves {sorted(unapproved_fresh)} "
+            f"(allowed={sorted(allowed_fresh)})"
+        )
+
+    for leaf_path in sorted(donor_leaves):
+        d_groups = donor_by_leaf[leaf_path]
+        c_groups = cur_by_leaf[leaf_path]
+        if len(d_groups) != len(c_groups):
+            raise ValueError(
+                f"Group count mismatch on donor leaf {leaf_path!r}: "
+                f"donor={len(d_groups)} vs current={len(c_groups)}"
+            )
+        for dg, cg in zip(d_groups, c_groups):
+            if (dg.group_idx, dg.group_name) != (cg.group_idx, cg.group_name):
+                raise ValueError(f"Optimizer group identity mismatch on {leaf_path!r}")
+            if dg.optimizer_class != cg.optimizer_class:
+                raise ValueError(
+                    f"Optimizer implementation mismatch on {leaf_path!r}[{dg.group_idx}]: "
+                    f"donor={dg.optimizer_class!r} vs current={cg.optimizer_class!r}"
+                )
+            if dg.ordered_canonical_names != cg.ordered_canonical_names:
+                raise ValueError(
+                    f"Positional parameter order/name misalignment on {leaf_path!r}[{dg.group_idx}] "
+                    f"({dg.group_name!r}): donor={dg.ordered_canonical_names[:8]} "
+                    f"vs current={cg.ordered_canonical_names[:8]}"
+                )
+            if dg.shapes != cg.shapes:
+                raise ValueError(
+                    f"Parameter shape mismatch on {leaf_path!r}[{dg.group_idx}]: "
+                    f"donor={dg.shapes[:8]} vs current={cg.shapes[:8]}"
+                )
+            if dg.dtypes != cg.dtypes:
+                raise ValueError(
+                    f"Parameter dtype mismatch on {leaf_path!r}[{dg.group_idx}]: "
+                    f"donor={dg.dtypes[:8]} vs current={cg.dtypes[:8]}"
+                )
+            if dg.rank_ownership != cg.rank_ownership:
+                raise ValueError(
+                    f"Rank ownership mismatch on {leaf_path!r}[{dg.group_idx}]: "
+                    f"donor={dg.rank_ownership[:8]} vs current={cg.rank_ownership[:8]}"
+                )
+
+    return {
+        "validated_donor_leaves": sorted(donor_leaves),
+        "fresh_leaves": sorted(fresh_leaves),
+        "num_donor_groups": sum(len(donor_by_leaf[k]) for k in donor_leaves),
+    }
+
+
+# Reconstructed from the ungrafted production preset and real ZeRO-1 partition.
+# These v1 forks store positional IDs only. Pin the independent ordered topology
+# for each rank and also check every saved group, ID and moment below.
+_LEGACY_GENERATIONS = {"g170900_eb6080853581": 170900, "g179817_30b7a22887bd": 179817}
+_LEGACY_LAYOUT_SHA256 = (
+    "ce2b8fc5f74c000ba8f4c12466e9c24baa60e5d46e750851cf0cb0afb5b7b59f",
+    "2ce8f4cef00c42a44cf502bddf2bbd729ead97000fc524cc06e63495a9596a16",
+    "0be42f7b5fe813ad4121ae5e86296c23e7ec86fe657be0a8610aa2519cd4e243",
+    "0fc5708bb8fe52bbe3c04cedb4a4e9e36ddaa61863737b0f759fedc0ec312cdf",
+    "b9ed7c08c090b51c902a646079ac0b736a8d58230ff321e142c9e28eb303f9d4",
+    "b103192b4e7f9ea01763ed58150223e6134138619f4caba3f43b2aaa70d0c251",
+    "cc2887e3da1a88fc16fe34e1fd8942247707e982e3fa5533748eb00a046a007b",
+    "3835af3a9eb489ff2c6f1ba9b107a6d3d6d2b6f93ccca60f1d32b2b90ba3368a",
+)
+
+
+def validate_donor_optimizer_state_dict(
+    optimizer: Any,
+    saved_leaves_sd: Mapping[str, Any],
+    *,
+    allow_fresh_leaves: Sequence[str] = ("graft_opt",),
+    donor_manifest: OptimizerIdentityManifest | Mapping[str, Any] | None = None,
+    current_manifest: OptimizerIdentityManifest | Mapping[str, Any],
+    legacy_rank_blob: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Fail closed for unknown unnamed forks, including shape-compatible layouts."""
+    current = (OptimizerIdentityManifest.from_dict(current_manifest)
+               if isinstance(current_manifest, Mapping) else current_manifest)
+    legacy = donor_manifest is None
+    if legacy:
+        blob = legacy_rank_blob or {}
+        gen = blob.get("fork_gen_id")
+        if (gen not in _LEGACY_GENERATIONS or blob.get("fork_step") != _LEGACY_GENERATIONS[gen]
+                or blob.get("rank") != current.rank or blob.get("world_size") != current.world_size
+                or current.world_size != 8 or not 0 <= current.rank < 8
+                or set(saved_leaves_sd) != set(CANONICAL_HYB_DONOR_LEAVES)):
+            raise ValueError("Missing optimizer identity manifest for unverified fork")
+        donor_manifest = OptimizerIdentityManifest(
+            current.rank, current.world_size, CANONICAL_HYB_DONOR_LEAVES,
+            tuple(g for g in current.groups if g.leaf_path != "graft_opt"),
+        )
+        encoded = json.dumps(donor_manifest.to_dict(), sort_keys=True, separators=(",", ":")).encode()
+        if hashlib.sha256(encoded).hexdigest() != _LEGACY_LAYOUT_SHA256[current.rank]:
+            raise ValueError("Legacy donor optimizer layout mismatch")
+    elif isinstance(donor_manifest, Mapping):
+        donor_manifest = OptimizerIdentityManifest.from_dict(donor_manifest)
+    if set(donor_manifest.leaf_paths) != set(saved_leaves_sd):
+        raise ValueError("Optimizer identity manifest does not cover saved leaves")
+    validate_optimizer_identity_manifest(donor_manifest, current, allow_fresh_leaves=allow_fresh_leaves)
+
+    live_leaves = dict(iter_named_optimizer_leaves(optimizer))
+    saved_keys = set(saved_leaves_sd.keys())
+    live_keys = set(live_leaves.keys())
+
+    unused_saved = saved_keys - live_keys
+    if unused_saved:
+        raise ValueError(
+            f"Saved fork contains donor optimizer leaves absent from live optimizer: {sorted(unused_saved)}"
+        )
+
+    fresh = live_keys - saved_keys
+    allowed_fresh = set(str(x) for x in allow_fresh_leaves)
+    bad_fresh = fresh - allowed_fresh
+    if bad_fresh:
+        raise ValueError(
+            f"Live optimizer has unexpected missing fork state for leaves {sorted(bad_fresh)} "
+            f"(allowed fresh={sorted(allowed_fresh)})"
+        )
+
+    moment_keys = ("exp_avg", "exp_avg_sq", "max_exp_avg_sq", "momentum_buffer", "buf")
+    for path in sorted(saved_keys):
+        sd = saved_leaves_sd[path]
+        if not isinstance(sd, Mapping) or "param_groups" not in sd or "state" not in sd:
+            raise ValueError(f"Malformed saved optimizer state_dict for leaf {path!r}")
+        live_opt = live_leaves[path]
+        saved_groups = sd["param_groups"]
+        live_groups = live_opt.param_groups
+        if len(saved_groups) != len(live_groups):
+            raise ValueError(
+                f"Optimizer leaf {path!r} group count mismatch: "
+                f"saved={len(saved_groups)} vs live={len(live_groups)}"
+            )
+        state_map = sd["state"]
+        ids = [pid for group in saved_groups for pid in group["params"]]
+        if ids != list(range(len(ids))) or set(state_map) - set(ids):
+            raise ValueError(f"Optimizer parameter ID order mismatch on {path!r}")
+        for g_idx, (sg, lg) in enumerate(zip(saved_groups, live_groups)):
+            if sg.get("group_name") != lg.get("group_name"):
+                raise ValueError(f"Saved group name mismatch on {path!r}[{g_idx}]")
+            s_pids = sg.get("params", ())
+            l_params = lg.get("params", ())
+            if len(s_pids) != len(l_params):
+                raise ValueError(
+                    f"Optimizer leaf {path!r} group[{g_idx}] param count mismatch: "
+                    f"saved={len(s_pids)} vs live={len(l_params)}"
+                )
+            for pos_i, (pid, p_live) in enumerate(zip(s_pids, l_params)):
+                st_entry = state_map.get(pid)
+                if st_entry is None and not legacy:
+                    continue
+                if not isinstance(st_entry, Mapping) or (legacy and not any(
+                    isinstance(st_entry.get(k), torch.Tensor) for k in ("exp_avg", "momentum_buffer")
+                )):
+                    raise ValueError(f"Missing optimizer state on {path!r} parameter {pid}")
+                for mk in moment_keys:
+                    m_t = st_entry.get(mk)
+                    expected = tuple(p_live.shape)
+                    if mk == "momentum_buffer" and type(live_opt).__name__ == "NorMuonOptimizer" and p_live.ndim > 2:
+                        expected = (p_live.shape[0], math.prod(p_live.shape[1:]))
+                    if isinstance(m_t, torch.Tensor) and tuple(m_t.shape) != expected:
+                        raise ValueError(
+                            f"Optimizer leaf {path!r} group[{g_idx}] param[{pos_i}] moment {mk!r} "
+                            f"shape mismatch: saved={tuple(m_t.shape)} vs expected={expected}"
+                        )
+
+    return {
+        "loaded_leaves": sorted(saved_keys),
+        "fresh_leaves": sorted(fresh),
+    }
+
+
+class GraftAdamW(torch.optim.AdamW):
+    """Replicated `graft_opt` AdamW optimizer with full `HybridOptimizer` & non-finite skip integration.
+
+    Being a direct `torch.optim.Optimizer` subclass guarantees `_iter_stateful_optimizer_leaves`
+    discovers it at canonical leaf path `"graft_opt"` (`0` `.optimizer` nesting ambiguity).
+    """
+
+    def __init__(
+        self,
+        params: Iterable[Any],
+        lr: float = 3e-4,
+        betas: tuple[float, float] = (0.9, 0.95),
+        eps: float = 1e-8,
+        weight_decay: float = 0.02,
+        *,
+        skip_on_nonfinite: bool = True,
+    ) -> None:
+        super().__init__(
+            params,
+            lr=float(lr),
+            betas=(float(betas[0]), float(betas[1])),
+            eps=float(eps),
+            weight_decay=float(weight_decay),
+            fused=False,
+        )
+        self.skip_on_nonfinite: bool = bool(skip_on_nonfinite)
+        self._fused_clip_scale: torch.Tensor | None = None
+        self._skip_next_step: bool = False
+        self.last_step_skipped: bool = False
+        self.skipped_steps: int = 0
+        self.completed_steps: int = 0
+        for g in self.param_groups:
+            g.setdefault("base_lr", float(g["lr"]))
+            g.setdefault("is_graft", True)
+            g.setdefault("is_aux", False)
+
+    def _refresh_param_groups(self) -> list[dict[str, Any]]:
+        for g in self.param_groups:
+            g.setdefault("base_lr", float(g["lr"]))
+            g.setdefault("is_graft", True)
+            g.setdefault("is_aux", False)
+        return self.param_groups
+
+    def set_fused_clip_scale(self, clip_scale: torch.Tensor | None) -> None:
+        self._fused_clip_scale = clip_scale
+
+    def set_skip_next_step(self, skip: bool = True) -> None:
+        self._skip_next_step = bool(skip)
+
+    def on_precision_switch(self, *_args: Any, **_kwargs: Any) -> int:
+        return 0
+
+    def close(self) -> None:
+        self._fused_clip_scale = None
+
+    def load_state_dict(self, state_dict: dict[str, Any]) -> None:
+        """Restore moments while preserving live `param_groups` dict identities in-place."""
+        old_pg_list = self.param_groups
+        old_groups = list(old_pg_list)
+        hp_before = [{k: v for k, v in g.items() if k != "params"} for g in old_groups]
+        super().load_state_dict(state_dict)
+        if len(old_groups) == len(self.param_groups):
+            for old_g, new_g, hp in zip(old_groups, self.param_groups, hp_before):
+                if old_g is not new_g:
+                    old_g.clear()
+                    old_g.update(new_g)
+                old_g.update(hp)
+                old_g.setdefault("base_lr", float(old_g["lr"]))
+                old_g.setdefault("is_graft", True)
+            old_pg_list[:] = old_groups
+            self.param_groups = old_pg_list
+        else:
+            self._refresh_param_groups()
+
+        for group in self.param_groups:
+            for p in group["params"]:
+                st = self.state.get(p)
+                if not st:
+                    continue
+                for k in ("exp_avg", "exp_avg_sq", "max_exp_avg_sq"):
+                    buf = st.get(k)
+                    if isinstance(buf, torch.Tensor):
+                        st[k] = buf.detach().to(device=p.device, dtype=p.dtype).clone()
+                if "step" in st and isinstance(st["step"], torch.Tensor):
+                    st["step"] = st["step"].detach().to(device="cpu", dtype=torch.float32).clone()
+
+    def should_skip(self) -> bool:
+        if self._skip_next_step:
+            return True
+        checks = []
+        if self._fused_clip_scale is not None:
+            scale = self._fused_clip_scale.detach().reshape(())
+            checks.append(torch.isfinite(scale) & (scale > 0))
+        if self.skip_on_nonfinite:
+            checks.extend(torch.isfinite(p.grad).all() for g in self.param_groups
+                          for p in g["params"] if p.grad is not None)
+        return bool(checks) and not bool(torch.stack(checks).all().item())
+
+    def record_skip(self) -> None:
+        self._skip_next_step = False
+        self.last_step_skipped = True
+        self.skipped_steps += 1
+
+    @torch.no_grad()
+    def step(self, closure: Callable[[], float] | None = None) -> float | None:  # type: ignore[override]
+        loss: float | None = None
+        if closure is not None:
+            with torch.enable_grad():
+                loss = float(closure())
+
+        if self.should_skip():
+            self.record_skip()
+            return loss
+
+        active = [p for g in self.param_groups for p in g["params"] if p.grad is not None]
+        if not active:
+            self.last_step_skipped = False
+            return loss
+        scale = self._fused_clip_scale
+        # Use temporary gradients so DDP bucket views are never scaled in place.
+        original = [(p, p.grad) for p in active] if scale is not None else []
+        try:
+            for p, grad in original:
+                p.grad = grad * scale
+            super().step()
+        finally:
+            for p, grad in original:
+                p.grad = grad
+        self.last_step_skipped = False
+        self.completed_steps += 1
+        return loss
+
+
+def skip_training_step(graft_opt: GraftAdamW | None, raw_model: nn.Module, loss_accum: torch.Tensor,
+                       grad_norm_slot: torch.Tensor | None, clip_scale_slot: torch.Tensor | None,
+                       zclip: Any, zclip_pass1_fused: bool, *, distributed: bool) -> bool:
+    # All ranks decide before any optimizer, EMA or carry mutation.
+    ok = torch.isfinite(loss_accum.reshape(()))
+    if grad_norm_slot is not None:
+        ok = ok & torch.isfinite(grad_norm_slot)
+    else:
+        finite_grads = [torch.isfinite(p.grad).all() for p in raw_model.parameters() if p.grad is not None]
+        if finite_grads:
+            ok = ok & torch.stack(finite_grads).all()
+    if clip_scale_slot is not None:
+        ok = ok & torch.isfinite(clip_scale_slot) & (clip_scale_slot > 0)
+    if graft_opt is not None:
+        if getattr(zclip, "is_g18_decoupled", False):
+            clip_scale_slot = zclip.adamw.clip_scale
+        graft_opt.set_fused_clip_scale(clip_scale_slot if zclip_pass1_fused else None)
+        if graft_opt.should_skip():
+            ok.zero_()
+    if getattr(zclip, "last_step_skipped", False):
+        ok.zero_()
+    bad = (~ok).to(torch.int32)
+    if distributed:
+        dist.all_reduce(bad, op=dist.ReduceOp.MAX)
+    return bool(bad.item())
+
+
+def build_graft_param_groups(
+    partition: Any,
+    *,
+    lr: float = 3e-4,
+    weight_decay: float = 0.02,
+) -> list[dict[str, Any]]:
+    """Build deterministic `graft_decay` & `graft_no_wd` AdamW parameter groups from `partition.graft_groups`."""
+    graft_map: Mapping[str, Sequence[tuple[str, nn.Parameter]]] = (
+        getattr(partition, "graft_groups", None) or {}
+    )
+    decay_entries = list(graft_map.get("graft_decay", ()))
+    no_wd_entries = list(graft_map.get("graft_no_wd", ()))
+
+    groups: list[dict[str, Any]] = []
+    if decay_entries:
+        groups.append(
+            {
+                "params": [p for _, p in decay_entries],
+                "param_names": [n for n, _ in decay_entries],
+                "lr": float(lr),
+                "base_lr": float(lr),
+                "weight_decay": float(weight_decay),
+                "group_name": "graft_decay",
+                "is_graft": True,
+                "is_aux": False,
+            }
+        )
+    if no_wd_entries:
+        groups.append(
+            {
+                "params": [p for _, p in no_wd_entries],
+                "param_names": [n for n, _ in no_wd_entries],
+                "lr": float(lr),
+                "base_lr": float(lr),
+                "weight_decay": 0.0,
+                "group_name": "graft_no_wd",
+                "is_graft": True,
+                "is_aux": False,
+            }
+        )
+    return groups
+
+
+def build_replicated_graft_optimizer(
+    partition: Any,
+    *,
+    lr: float = 3e-4,
+    weight_decay: float = 0.02,
+    betas: tuple[float, float] = (0.9, 0.95),
+    eps: float = 1e-8,
+    skip_on_nonfinite: bool = True,
+) -> GraftAdamW | None:
+    """Instantiate replicated `GraftAdamW` if `partition` contains grafted parameters, else `None`."""
+    groups = build_graft_param_groups(partition, lr=lr, weight_decay=weight_decay)
+    if not groups:
+        return None
+    return GraftAdamW(
+        groups,
+        lr=lr,
+        betas=betas,
+        eps=eps,
+        weight_decay=weight_decay,
+        skip_on_nonfinite=skip_on_nonfinite,
+    )
+
+
+# =============================================================================
+# 3 & 4. DDP-Safe Phase Freeze Mask, Independent Schedules & Split Router Freeze
+# =============================================================================
+
+
+@dataclass
+class RouterFreezeStateMachine:
+    """Separates reversible `temporary_graft_freeze` from one-way `permanent_cooldown_freeze`.
+
+    Fixes `train_vos.py:17979` where setting `gmoe_bias_frozen_latched = True` during Phase-1
+    graft warmup would permanently kill GMoE router & `route_bias` adaptation in Phase 2!
+    """
+
+    temporary_graft_freeze: bool = False
+    permanent_cooldown_freeze: bool = False
+
+    @property
+    def freeze_now(self) -> bool:
+        return bool(self.temporary_graft_freeze or self.permanent_cooldown_freeze)
+
+    def set_temporary_graft_freeze(self, active: bool) -> bool:
+        self.temporary_graft_freeze = bool(active)
+        return self.freeze_now
+
+    def latch_permanent_cooldown_freeze(self) -> bool:
+        self.permanent_cooldown_freeze = True
+        return True
+
+    def update(self, *, temporary_graft_freeze: bool, cooldown_freeze_trigger: bool) -> bool:
+        self.temporary_graft_freeze = bool(temporary_graft_freeze)
+        if cooldown_freeze_trigger:
+            self.permanent_cooldown_freeze = True
+        return self.freeze_now
+
+    def state_dict(self) -> dict[str, bool]:
+        return {
+            "temporary_graft_freeze": bool(self.temporary_graft_freeze),
+            "permanent_cooldown_freeze": bool(self.permanent_cooldown_freeze),
+        }
+
+    def load_state_dict(self, state: Mapping[str, Any]) -> None:
+        self.temporary_graft_freeze = bool(state.get("temporary_graft_freeze", False))
+        if bool(state.get("permanent_cooldown_freeze", False)):
+            self.permanent_cooldown_freeze = True
+
+
+@dataclass(frozen=True)
+class GraftPhaseScheduleConfig:
+    """3-Phase GMoE-safe fast-grafting schedule preserving relative per-group donor `base_lr` ratios."""
+
+    fork_step: int = 0
+    added_steps: int = 18_000
+    phase1_freeze_steps: int = 1_500
+    cooldown_steps: int = 3_500
+    donor_lr_scale: float = 0.15
+    donor_router_lr_scale: float = 0.05
+    graft_min_lr_ratio: float = 1.0 / 30.0
+    donor_min_lr_ratio: float = 1.0 / 30.0
+
+    def __post_init__(self) -> None:
+        if self.added_steps < 1:
+            raise ValueError(f"added_steps must be >= 1, got {self.added_steps}")
+        if self.phase1_freeze_steps < 0 or self.cooldown_steps < 0:
+            raise ValueError("phase1_freeze_steps and cooldown_steps must be >= 0")
+        if self.phase1_freeze_steps + self.cooldown_steps > self.added_steps:
+            raise ValueError(
+                f"phase1_freeze_steps ({self.phase1_freeze_steps}) + cooldown_steps "
+                f"({self.cooldown_steps}) exceeds added_steps ({self.added_steps})"
+            )
+
+
+def make_graft_schedule(args: argparse.Namespace, fork_step: int, total_steps: int,
+                        permanent_freeze: bool) -> GraftScheduleController | None:
+    if not args.fork_allow_graft or total_steps <= fork_step:
+        return None
+    return GraftScheduleController(
+        GraftPhaseScheduleConfig(
+            fork_step=fork_step,
+            added_steps=total_steps - fork_step,
+            phase1_freeze_steps=args.graft_phase1_freeze_steps,
+            cooldown_steps=args.graft_cooldown_steps,
+            donor_lr_scale=args.graft_donor_lr_scale,
+            donor_router_lr_scale=args.graft_donor_router_lr_scale,
+            graft_min_lr_ratio=args.min_lr_ratio,
+            donor_min_lr_ratio=args.min_lr_ratio,
+        ),
+        router_freeze=RouterFreezeStateMachine(permanent_cooldown_freeze=permanent_freeze),
+    )
+
+
+class GraftScheduleController:
+    """Drives DDP-safe `donor_update_enabled`, `RouterFreezeStateMachine`, and differential LRs."""
+
+    def __init__(
+        self,
+        config: GraftPhaseScheduleConfig,
+        *,
+        router_freeze: RouterFreezeStateMachine | None = None,
+    ) -> None:
+        self.config = config
+        self.router_freeze = router_freeze if router_freeze is not None else RouterFreezeStateMachine()
+
+    def compute_step_factors(self, global_step: int, *, external_cooldown_freeze: bool = False) -> dict[str, Any]:
+        cfg = self.config
+        local_step = max(1, int(global_step) - int(cfg.fork_step))
+        cd_start = cfg.added_steps - cfg.cooldown_steps
+
+        in_phase1 = cfg.phase1_freeze_steps > 0 and local_step <= cfg.phase1_freeze_steps
+        in_phase3 = cfg.cooldown_steps > 0 and local_step > cd_start
+
+        if in_phase1:
+            phase = "phase1_frozen_warmup"
+            donor_update_enabled = False
+            graft_mult = float(local_step) / float(max(1, cfg.phase1_freeze_steps))
+            donor_mult = 0.0
+            router_mult = 0.0
+        elif not in_phase3:
+            phase = "phase2_coadapt"
+            donor_update_enabled = True
+            graft_mult = 1.0
+            donor_mult = float(cfg.donor_lr_scale)
+            router_mult = float(cfg.donor_router_lr_scale)
+        else:
+            phase = "phase3_cooldown"
+            donor_update_enabled = True
+            cd_pos = min(1.0, max(0.0, float(local_step - cd_start) / float(max(1, cfg.cooldown_steps))))
+            cos_w = 0.5 * (1.0 + math.cos(math.pi * cd_pos))
+            graft_mult = float(cfg.graft_min_lr_ratio) + (1.0 - float(cfg.graft_min_lr_ratio)) * cos_w
+            donor_decay = float(cfg.donor_min_lr_ratio) + (1.0 - float(cfg.donor_min_lr_ratio)) * cos_w
+            donor_mult = float(cfg.donor_lr_scale) * donor_decay
+            router_mult = 0.0
+
+        freeze_router_now = self.router_freeze.update(
+            temporary_graft_freeze=in_phase1,
+            cooldown_freeze_trigger=bool(in_phase3 or external_cooldown_freeze),
+        )
+        if freeze_router_now:
+            router_mult = 0.0
+
+        return {
+            "phase": phase,
+            "local_step": local_step,
+            "donor_update_enabled": donor_update_enabled,
+            "graft_lr_mult": graft_mult,
+            "donor_lr_mult": donor_mult,
+            "router_lr_mult": router_mult,
+            "freeze_router_now": freeze_router_now,
+            "temporary_graft_freeze": self.router_freeze.temporary_graft_freeze,
+            "permanent_cooldown_freeze": self.router_freeze.permanent_cooldown_freeze,
+        }
+
+    def apply_to_optimizer(
+        self,
+        optimizer: Any,
+        global_step: int,
+        *,
+        stage_lr_mult: float = 1.0,
+        external_cooldown_freeze: bool = False,
+        gmoe_buf_shadow: Any | None = None,
+    ) -> dict[str, Any]:
+        """Apply DDP-safe phase freeze mask + independent graft/donor relative group LRs in-place."""
+        info = self.compute_step_factors(global_step, external_cooldown_freeze=external_cooldown_freeze)
+        donor_en = bool(info["donor_update_enabled"])
+        set_donor_fn = getattr(optimizer, "set_donor_update_enabled", None)
+        if callable(set_donor_fn):
+            set_donor_fn(donor_en)
+        elif hasattr(optimizer, "donor_update_enabled"):
+            optimizer.donor_update_enabled = donor_en
+
+        for pg in getattr(optimizer, "param_groups", ()) or ():
+            base_lr = float(pg.setdefault("base_lr", float(pg["lr"])))
+            g_name = str(pg.get("group_name", ""))
+            is_graft = bool(pg.get("is_graft", False)) or g_name.startswith("graft_")
+            if is_graft:
+                pg["lr"] = base_lr * float(info["graft_lr_mult"])
+            elif g_name == "aux_router":
+                # Never multiply `aux_router` by `stage_lr_mult` (`#1178` §1.2)
+                pg["lr"] = base_lr * float(info["router_lr_mult"])
+            else:
+                pg["lr"] = base_lr * float(info["donor_lr_mult"]) * float(stage_lr_mult)
+
+        if gmoe_buf_shadow is not None and hasattr(gmoe_buf_shadow, "set_route_bias_frozen"):
+            try:
+                gmoe_buf_shadow.set_route_bias_frozen(
+                    bool(info["freeze_router_now"]),
+                    permanent=bool(info["permanent_cooldown_freeze"]),
+                )
+            except TypeError:
+                if bool(info["permanent_cooldown_freeze"]):
+                    gmoe_buf_shadow.set_route_bias_frozen(True)
+
+        return info
+
+
+# =============================================================================
+# 5. Sequential Chunk-Carry Manager & Matched Sequential Sampler (`A0` Parity)
+# =============================================================================
+
+
+@dataclass(frozen=True)
+class ChunkStreamKey:
+    """Strict 5-tuple recurrent carry key preventing cross-video/object/aug/rank/stream aliasing."""
+
+    video_id: str
+    obj_id: int
+    aug_id: int
+    rank: int
+    stream_idx: int
+
+    def to_tuple(self) -> tuple[str, int, int, int, int]:
+        return (str(self.video_id), int(self.obj_id), int(self.aug_id), int(self.rank), int(self.stream_idx))
+
+    @classmethod
+    def from_tuple(cls, tup: Sequence[Any]) -> "ChunkStreamKey":
+        return cls(
+            video_id=str(tup[0]),
+            obj_id=int(tup[1]),
+            aug_id=int(tup[2]),
+            rank=int(tup[3]),
+            stream_idx=int(tup[4]),
+        )
+
+
+def clone_detached_tree(obj: Any) -> Any:
+    """Recursively `.detach().clone()` all Tensor leaves so carried storage NEVER aliases autograd buffers."""
+    if isinstance(obj, torch.Tensor):
+        return obj.detach().clone()
+    if isinstance(obj, dict):
+        return {k: clone_detached_tree(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [clone_detached_tree(v) for v in obj]
+    if isinstance(obj, tuple):
+        return tuple(clone_detached_tree(v) for v in obj)
+    if is_dataclass(obj) and not isinstance(obj, type):
+        cls = type(obj)
+        fields_dict = {f.name: clone_detached_tree(getattr(obj, f.name)) for f in obj.__dataclass_fields__.values()}
+        return cls(**fields_dict)
+    return obj
+
+
+def collect_tensor_storage_ptrs(obj: Any) -> set[int]:
+    """Return all underlying `untyped_storage().data_ptr()` addresses in `obj` (for aliasing assertions)."""
+    ptrs: set[int] = set()
+
+    def _visit(x: Any) -> None:
+        if isinstance(x, torch.Tensor):
+            ptrs.add(int(x.untyped_storage().data_ptr()))
+        elif isinstance(x, Mapping):
+            for v in x.values():
+                _visit(v)
+        elif isinstance(x, (list, tuple)):
+            for v in x:
+                _visit(v)
+        elif is_dataclass(x) and not isinstance(x, type):
+            for f in x.__dataclass_fields__.values():
+                _visit(getattr(x, f.name))
+
+    _visit(obj)
+    return ptrs
+
+
+_REPLAY_TLS = threading.local()
+
+
+def is_checkpoint_or_aux_replay_active() -> bool:
+    """Return `True` inside activation-checkpoint backward recomputation or explicit `replay_guard()`."""
+    return int(getattr(_REPLAY_TLS, "depth", 0)) > 0 or torch._C._current_graph_task_id() >= 0
+
+
+@contextlib.contextmanager
+def suppress_carry_staging_guard() -> Iterator[None]:
+    """Explicitly suppress recurrent carry staging during auxiliary `no_grad` passes or replay."""
+    _REPLAY_TLS.depth = int(getattr(_REPLAY_TLS, "depth", 0)) + 1
+    try:
+        yield
+    finally:
+        _REPLAY_TLS.depth = max(0, int(getattr(_REPLAY_TLS, "depth", 1)) - 1)
+
+
+@dataclass
+class CarriedStreamEntry:
+    """Rank-local committed recurrent stream entry."""
+
+    key: ChunkStreamKey
+    orig_prompt_mask: torch.Tensor
+    bank_state: Any | None
+    chunk_idx: int
+    last_timestamp: int
+    updated_at_step: int
+
+
+class SequentialChunkCarryManager:
+    """Transactional rank-local sequential chunk-carry store (`A0` prompt-carry + `A1/A2` state-carry).
+
+    Invariants enforced:
+      - Keyed strictly by `ChunkStreamKey(video_id, obj_id, aug_id, rank, stream_idx)`.
+      - Preserves chunk-0 `orig_prompt_mask` across all continuation chunks (`0` artificial re-prompting).
+      - Every tensor stored AND every tensor returned is `.detach().clone()`d (`0` autograd storage aliasing).
+      - Two-phase `stage_outgoing` -> `commit_step` / `rollback_step` discards updates on non-finite steps.
+      - Per-`(step_id, micro_step, key)` idempotency + `suppress_carry_staging_guard()` prevents
+        activation-checkpoint recomputation or auxiliary `no_grad` passes from committing state twice.
+    """
+
+    def __init__(
+        self,
+        *,
+        rank: int = 0,
+        carry_state_enabled: bool = True,
+        preserve_original_prompt: bool = True,
+        max_streams: int = 256,
+    ) -> None:
+        self.rank: int = int(rank)
+        self.carry_state_enabled: bool = bool(carry_state_enabled)
+        self.preserve_original_prompt: bool = bool(preserve_original_prompt)
+        self.max_streams: int = max(1, int(max_streams))
+
+        self._committed: dict[ChunkStreamKey, CarriedStreamEntry] = {}
+        self._staged: dict[ChunkStreamKey, CarriedStreamEntry] = {}
+        self._staged_tokens: set[tuple[int, int, ChunkStreamKey]] = set()
+        self._active_step_id: int = 0
+        self.num_commits: int = 0
+        self.num_rollbacks: int = 0
+        self.num_replays_ignored: int = 0
+
+    @contextlib.contextmanager
+    def replay_guard(self) -> Iterator[None]:
+        with suppress_carry_staging_guard():
+            yield
+
+    def begin_step(self, step_id: int) -> None:
+        self._active_step_id = int(step_id)
+        self._staged.clear()
+        self._staged_tokens.clear()
+
+    def reset_stream(self, key: ChunkStreamKey) -> None:
+        self._committed.pop(key, None)
+        self._staged.pop(key, None)
+
+    def clear(self) -> None:
+        self._committed.clear()
+        self._staged.clear()
+        self._staged_tokens.clear()
+
+    def _validate_key_rank(self, key: ChunkStreamKey) -> None:
+        if int(key.rank) != self.rank:
+            raise ValueError(
+                f"Cross-rank carry access forbidden: key.rank={key.rank} != manager.rank={self.rank}"
+            )
+
+    def lookup_incoming(
+        self,
+        key: ChunkStreamKey,
+        *,
+        current_prompt_mask: torch.Tensor,
+        first_frame_timestamp: int | None = None,
+        force_new_episode: bool = False,
+    ) -> tuple[torch.Tensor, Any | None, bool]:
+        """Return `(effective_prompt_mask, cloned_incoming_bank_state, is_continuation)`."""
+        self._validate_key_rank(key)
+        entry = None if force_new_episode else self._committed.get(key)
+
+        if (
+            entry is not None
+            and first_frame_timestamp is not None
+            and int(first_frame_timestamp) <= int(entry.last_timestamp)
+        ):
+            # Non-monotonic timestamp indicates a new episode / wrapped video cursor -> reset cleanly!
+            entry = None
+
+        if entry is None:
+            return current_prompt_mask.detach().clone(), None, False
+
+        eff_prompt = (
+            entry.orig_prompt_mask.detach().clone().to(
+                device=current_prompt_mask.device, dtype=current_prompt_mask.dtype
+            )
+            if self.preserve_original_prompt
+            else current_prompt_mask.detach().clone()
+        )
+        carried_state = (
+            clone_detached_tree(entry.bank_state)
+            if (self.carry_state_enabled and entry.bank_state is not None)
+            else None
+        )
+        return eff_prompt, carried_state, True
+
+    def stage_outgoing(
+        self,
+        key: ChunkStreamKey,
+        next_bank_state: Any | None,
+        *,
+        prompt_mask: torch.Tensor,
+        frame_timestamps: Sequence[int] | torch.Tensor | None = None,
+        step_id: int | None = None,
+        micro_step: int = 0,
+        is_new_episode: bool = False,
+    ) -> bool:
+        """Stage a detached+cloned carry update for `key`. Returns `False` if suppressed as a replay."""
+        self._validate_key_rank(key)
+        if is_checkpoint_or_aux_replay_active():
+            self.num_replays_ignored += 1
+            return False
+
+        eff_step = self._active_step_id if step_id is None else int(step_id)
+        dedup_token = (eff_step, int(micro_step), key)
+        if dedup_token in self._staged_tokens:
+            # Activation checkpoint backward recomputation re-ran forward for the same (step, micro_step, key)!
+            self.num_replays_ignored += 1
+            return False
+
+        prev = None if is_new_episode else (self._staged.get(key) or self._committed.get(key))
+        if frame_timestamps is not None:
+            if isinstance(frame_timestamps, torch.Tensor):
+                ts_list = [int(v) for v in frame_timestamps.detach().reshape(-1).cpu().tolist()]
+            else:
+                ts_list = [int(v) for v in frame_timestamps]
+            if len(ts_list) >= 2 and any(ts_list[i] <= ts_list[i - 1] for i in range(1, len(ts_list))):
+                raise ValueError(f"Non-causal intra-chunk frame_timestamps: {ts_list}")
+            first_ts = ts_list[0] if ts_list else 0
+            last_ts = ts_list[-1] if ts_list else 0
+        else:
+            first_ts = 0 if prev is None else (prev.last_timestamp + 1)
+            last_ts = first_ts
+
+        if prev is not None and first_ts <= prev.last_timestamp:
+            prev = None
+
+        orig_prompt = (
+            prev.orig_prompt_mask.detach().clone()
+            if (prev is not None and self.preserve_original_prompt)
+            else prompt_mask.detach().clone()
+        )
+        cloned_state = (
+            clone_detached_tree(next_bank_state)
+            if (self.carry_state_enabled and next_bank_state is not None)
+            else None
+        )
+        next_chunk_idx = 0 if prev is None else (prev.chunk_idx + 1)
+
+        self._staged_tokens.add(dedup_token)
+        self._staged[key] = CarriedStreamEntry(
+            key=key,
+            orig_prompt_mask=orig_prompt,
+            bank_state=cloned_state,
+            chunk_idx=next_chunk_idx,
+            last_timestamp=int(last_ts),
+            updated_at_step=eff_step,
+        )
+        return True
+
+    def commit_step(self) -> int:
+        """Atomically promote staged carry entries into `_committed` after a valid finite step."""
+        n = len(self._staged)
+        for k, entry in self._staged.items():
+            self._committed[k] = entry
+        self._staged.clear()
+        self._staged_tokens.clear()
+
+        while len(self._committed) > self.max_streams:
+            oldest_key = min(self._committed, key=lambda kk: self._committed[kk].updated_at_step)
+            self._committed.pop(oldest_key, None)
+
+        self.num_commits += 1
+        return n
+
+    def rollback_step(self) -> int:
+        """Discard all staged carry updates on a skipped/non-finite optimization step."""
+        n = len(self._staged)
+        self._staged.clear()
+        self._staged_tokens.clear()
+        self.num_rollbacks += 1
+        return n
+
+    def state_dict(self) -> dict[str, Any]:
+        entries = []
+        for k, ent in self._committed.items():
+            entries.append(
+                {
+                    "key": k.to_tuple(),
+                    "orig_prompt_mask": ent.orig_prompt_mask.detach().cpu().clone(),
+                    "bank_state": clone_detached_tree(ent.bank_state),
+                    "chunk_idx": int(ent.chunk_idx),
+                    "last_timestamp": int(ent.last_timestamp),
+                    "updated_at_step": int(ent.updated_at_step),
+                }
+            )
+        return {
+            "rank": self.rank,
+            "carry_state_enabled": self.carry_state_enabled,
+            "preserve_original_prompt": self.preserve_original_prompt,
+            "num_commits": self.num_commits,
+            "num_rollbacks": self.num_rollbacks,
+            "entries": entries,
+        }
+
+    def load_state_dict(self, state: Mapping[str, Any]) -> None:
+        if int(state.get("rank", self.rank)) != self.rank:
+            raise ValueError(
+                f"Carry manager rank mismatch: saved={state.get('rank')} vs current={self.rank}"
+            )
+        self.clear()
+        self.num_commits = int(state.get("num_commits", 0))
+        self.num_rollbacks = int(state.get("num_rollbacks", 0))
+        for raw_ent in state.get("entries", ()):
+            key = ChunkStreamKey.from_tuple(raw_ent["key"])
+            self._validate_key_rank(key)
+            self._committed[key] = CarriedStreamEntry(
+                key=key,
+                orig_prompt_mask=raw_ent["orig_prompt_mask"].detach().clone(),
+                bank_state=clone_detached_tree(raw_ent.get("bank_state")),
+                chunk_idx=int(raw_ent["chunk_idx"]),
+                last_timestamp=int(raw_ent["last_timestamp"]),
+                updated_at_step=int(raw_ent["updated_at_step"]),
+            )
+
+
+@dataclass(frozen=True)
+class VideoObjectRecord:
+    """Metadata record for deterministic multi-chunk sequential sampling."""
+
+    video_id: str
+    obj_id: int
+    num_frames: int
+
+
+@dataclass(frozen=True)
+class StreamChunkAssignment:
+    """Single batch-slot chunk assignment emitted identically for `A0` and `A1a..A2`."""
+
+    key: ChunkStreamKey
+    chunk_idx: int
+    num_chunks: int
+    frame_indices: tuple[int, ...]
+    is_continuation: bool
+
+
+class MatchedSequentialChunkSampler:
+    """Deterministic sequential multi-chunk sampler providing exact data-order parity for `A0` vs `A1..A2`.
+
+    Partitions `round(batch_size * carry_frac)` microbatch stream slots per rank into `num_chunks`-step
+    monotonically advancing spread windows over the same `(video_id, obj_id, aug_id)` episode, while
+    remaining slots draw fresh single-chunk clips (`num_chunks = 1`). Because sampling depends ONLY on
+    `(seed, rank, step)`, `A0` (`objbank_mode="none"`) and `A1a..A2` consume the exact same clips in
+    the exact same order.
+    """
+
+    def __init__(
+        self,
+        records: Sequence[VideoObjectRecord],
+        *,
+        rank: int = 0,
+        batch_size: int = 2,
+        t_len: int = 16,
+        num_chunks: int = 3,
+        carry_frac: float = 0.5,
+        seed: int = 303,
+    ) -> None:
+        if not records:
+            raise ValueError("MatchedSequentialChunkSampler requires at least one VideoObjectRecord")
+        if batch_size < 1 or t_len < 2 or num_chunks < 1:
+            raise ValueError(f"Invalid sampler geometry: B={batch_size}, T={t_len}, chunks={num_chunks}")
+        self.records: tuple[VideoObjectRecord, ...] = tuple(records)
+        self.rank: int = int(rank)
+        self.batch_size: int = int(batch_size)
+        self.t_len: int = int(t_len)
+        self.num_chunks: int = int(num_chunks)
+        self.carry_slots: int = min(
+            self.batch_size, max(0, int(round(float(self.batch_size) * float(carry_frac))))
+        )
+        if not 0.0 <= carry_frac <= 1.0:
+            raise ValueError("carry_frac must be in [0, 1]")
+        self._long_records = tuple(r for r in self.records if r.num_frames >= num_chunks * t_len)
+        if self.carry_slots and not self._long_records:
+            raise ValueError("No recording is long enough for sequential carry")
+        if any(r.num_frames < t_len for r in self.records):
+            raise ValueError("Recording shorter than one chunk")
+        self.seed: int = int(seed)
+
+        self._cursor: int = 0
+        self._active_episodes: dict[int, tuple[VideoObjectRecord, int, int, tuple[tuple[int, ...], ...]]] = {}
+
+    def _draw_episode(
+        self, slot_idx: int, episode_counter: int, multi_chunk: bool
+    ) -> tuple[VideoObjectRecord, int, tuple[tuple[int, ...], ...]]:
+        gen = torch.Generator(device="cpu")
+        mix_seed = (
+            (self.seed * 1_000_003)
+            ^ (self.rank * 97_531)
+            ^ (slot_idx * 7_919)
+            ^ (episode_counter * 104_729)
+        ) & 0x7FFF_FFFF_FFFF_FFFF
+        gen.manual_seed(int(mix_seed))
+
+        pool = self._long_records if multi_chunk else self.records
+        rec = pool[int(torch.randint(0, len(pool), (1,), generator=gen).item())]
+        aug_id = int(torch.randint(1, 1_000_000, (1,), generator=gen).item())
+
+        n_c = self.num_chunks if multi_chunk else 1
+        total_f = int(rec.num_frames)
+        # Divide `[0 .. total_f - 1]` into `n_c` disjoint strictly increasing causal windows
+        span_per_chunk = total_f // n_c
+        chunks: list[tuple[int, ...]] = []
+        for c_i in range(n_c):
+            lo = c_i * span_per_chunk
+            hi = (total_f - 1) if (c_i == n_c - 1) else ((c_i + 1) * span_per_chunk - 1)
+            pts = torch.linspace(float(lo), float(hi), steps=self.t_len).round().to(torch.int64).tolist()
+            # Enforce strict monotonicity
+            fixed: list[int] = []
+            for p_idx, val in enumerate(pts):
+                v_i = int(val)
+                if fixed and v_i <= fixed[-1]:
+                    v_i = fixed[-1] + 1
+                fixed.append(v_i)
+            chunks.append(tuple(fixed))
+        return rec, aug_id, tuple(chunks)
+
+    def next_batch_assignments(self) -> list[StreamChunkAssignment]:
+        """Advance one step and return `batch_size` deterministic `StreamChunkAssignment`s."""
+        step_idx = self._cursor
+        self._cursor += 1
+        out: list[StreamChunkAssignment] = []
+
+        for slot in range(self.batch_size):
+            is_carry_slot = slot < self.carry_slots and self.num_chunks > 1
+            ep = self._active_episodes.get(slot)
+            if ep is None:
+                rec, aug_id, chunks = self._draw_episode(slot, step_idx, is_carry_slot)
+                c_idx = 0
+            else:
+                rec, aug_id, prev_c_idx, chunks = ep
+                c_idx = prev_c_idx + 1
+                if c_idx >= len(chunks):
+                    rec, aug_id, chunks = self._draw_episode(slot, step_idx, is_carry_slot)
+                    c_idx = 0
+
+            if len(chunks) > 1 and c_idx + 1 < len(chunks):
+                self._active_episodes[slot] = (rec, aug_id, c_idx, chunks)
+            else:
+                self._active_episodes.pop(slot, None)
+
+            key = ChunkStreamKey(
+                video_id=rec.video_id,
+                obj_id=rec.obj_id,
+                aug_id=aug_id,
+                rank=self.rank,
+                stream_idx=slot,
+            )
+            out.append(
+                StreamChunkAssignment(
+                    key=key,
+                    chunk_idx=c_idx,
+                    num_chunks=len(chunks),
+                    frame_indices=chunks[c_idx],
+                    is_continuation=(c_idx > 0),
+                )
+            )
+        return out
+
+    def state_dict(self) -> dict[str, Any]:
+        return {
+            "cursor": self._cursor,
+            "active_episodes": {
+                int(k): {
+                    "record": asdict(v[0]),
+                    "aug_id": int(v[1]),
+                    "c_idx": int(v[2]),
+                    "chunks": [list(ch) for ch in v[3]],
+                }
+                for k, v in self._active_episodes.items()
+            },
+        }
+
+    def load_state_dict(self, state: Mapping[str, Any]) -> None:
+        self._cursor = int(state["cursor"])
+        self._active_episodes.clear()
+        for k_raw, ep_raw in state.get("active_episodes", {}).items():
+            rec = VideoObjectRecord(**ep_raw["record"])
+            chunks = tuple(tuple(int(x) for x in ch) for ch in ep_raw["chunks"])
+            self._active_episodes[int(k_raw)] = (
+                rec,
+                int(ep_raw["aug_id"]),
+                int(ep_raw["c_idx"]),
+                chunks,
+            )
+
+
+def _map_bank_rows(states: Sequence[Any], combine: Callable[[list[torch.Tensor]], torch.Tensor]) -> Any:
+    """Split/stack tensor fields of ObjectBankState in stream order."""
+    first = states[0]
+    if first is None:
+        if any(x is not None for x in states):
+            raise RuntimeError("Mixed fresh and continuing bank rows")
+        return None
+    return type(first)(**{
+        k: combine([getattr(x, k) for x in states]) if isinstance(v, torch.Tensor) else v
+        for k, v in vars(first).items()
+    })
+
+
+class SequentialTrainingChunks:
+    """Matched K=1 T16 batches from the trainer's quarantined long-recording index.
+
+    A whole microbatch advances together. The same original RGB and mask occupy
+    prompt slot zero throughout an episode. Only query timestamps advance.
+    """
+
+    def __init__(self, dataset: Any, *, rank: int, seed: int, mode: str, fraction: float,
+                 chunks: int, quota_pool: Any = None) -> None:
+        if not 0 < fraction <= 1 or chunks < 2:
+            raise ValueError("Sequential carry needs 0 < fraction <= 1 and at least two chunks")
+        self.t = int(dataset.t_len)
+        self.chunks = chunks
+        self.rank = rank
+        self.seed = seed
+        self.fraction = fraction
+        self.quota_pool = quota_pool
+        self.manager = SequentialChunkCarryManager(rank=rank, carry_state_enabled=mode != "none")
+        length = self.t * chunks
+        self.source = dataset.get_long_window_sampler(min_frames=length, t_out=length)
+        self.entries = {
+            e.record_id: e for e in self.source.entries
+            if e.length - e.prompt_idx >= length and e.prompt_idx >= 0
+            and (quota_pool is None or quota_pool.can_consume_domain(e.dataset_name))
+        }
+        self.records = [
+            VideoObjectRecord(json.dumps([e.dataset_name, e.recording_key, e.video, e.track_id]),
+                              e.record_id, e.length - e.prompt_idx)
+            for e in self.entries.values()
+        ]
+        if not self.records:
+            raise ValueError(f"No eligible recordings with {length} ordered observations")
+        self.samplers: dict[int, MatchedSequentialChunkSampler] = {}
+        self.cursor = 0
+        self.pending: dict[int, tuple[Any, ...]] = {}
+
+    def begin_step(self, step: int) -> bool:
+        self.manager.begin_step(step)
+        self.pending.clear()
+        # Use the requested fraction of eligible steps, independently of model RNG.
+        return int((self.cursor + 1) * self.fraction) > int(self.cursor * self.fraction)
+
+    def draw(self, micro: int, batch_size: int, device: torch.device) -> tuple[Any, dict[str, Any]]:
+        import numpy as np
+        from second_opt.vos.data import VOSBatch, unpack_bitmasks_torch
+
+        if micro not in self.samplers:
+            self.samplers[micro] = MatchedSequentialChunkSampler(
+                self.records, rank=self.rank, seed=self.seed + 7919 * micro, batch_size=batch_size,
+                t_len=self.t, num_chunks=self.chunks, carry_frac=1.0,
+            )
+        sampler = self.samplers[micro]
+        if sampler.batch_size != batch_size:
+            raise ValueError("Carry episode batch geometry changed")
+        snapshot = sampler.state_dict()
+        assignments = sampler.next_batch_assignments()
+        ds = self.source.source_dataset
+        b, t, h, w = batch_size, self.t, ds.height, ds.width
+        rgb = np.empty((b, t, h, w, 3), dtype=np.uint8)
+        masks = np.zeros((b, t, h, ds.packed_w), dtype=np.uint8)
+        ignore = np.zeros_like(masks)
+        distractor = np.zeros_like(masks)
+        valid = np.empty((b, t), dtype=np.uint8)
+        present = np.empty_like(valid)
+        weights, domains, rows = [], [], []
+        for i, assignment in enumerate(assignments):
+            a = assignment
+            e = self.entries[a.key.obj_id]
+            idx = np.asarray(a.frame_indices, dtype=np.int64) + e.prompt_idx
+            idx[0] = e.prompt_idx
+            if self.quota_pool is not None and not self.quota_pool.try_consume_domain(e.dataset_name):
+                raise RuntimeError(f"Sequential carry domain quota exhausted for {e.dataset_name}")
+            has_ig, has_dist, weight, domain = self.source.read_entry_window_into(
+                e, idx, rgb[i], masks[i], valid[i], present[i], ignore[i], distractor_out=distractor[i]
+            )
+            if not has_ig:
+                ignore[i].fill(0)
+            if not has_dist:
+                distractor[i].fill(0)
+            weights.append(weight)
+            domains.append(domain)
+            key = ChunkStreamKey(a.key.video_id, a.key.obj_id, a.key.aug_id, self.rank, micro * b + i)
+            rows.append((key, e.frame_timestamps[idx[1:]].tolist(), a.chunk_idx))
+        def unpack(x: Any) -> torch.Tensor:
+            return unpack_bitmasks_torch(torch.as_tensor(x, device=device), width=w).unsqueeze(2)
+
+        targets = unpack(masks)
+        prompts, states = [], []
+        for i, (key, times, chunk) in enumerate(rows):
+            prompt, state, cont = self.manager.lookup_incoming(
+                key, current_prompt_mask=targets[i, 0], first_frame_timestamp=times[0],
+                force_new_episode=chunk == 0,
+            )
+            if cont != (chunk > 0):
+                raise RuntimeError("Missing sequential predecessor")
+            prompts.append(prompt)
+            states.append(state)
+        batch = VOSBatch(
+            frames=torch.as_tensor(rgb, device=device).permute(0, 1, 4, 2, 3).float().div_(127.5).sub_(1),
+            prompt_mask=torch.stack(prompts), target_masks=targets,
+            valid_frame_mask=torch.as_tensor(valid, device=device, dtype=torch.bool),
+            present_mask=torch.as_tensor(present, device=device, dtype=torch.bool),
+            ignore_pixel_mask=unpack(ignore).bool(), distractor_mask=unpack(distractor).bool(),
+            sample_weights=torch.tensor(weights, device=device), dataset_ids=torch.tensor(domains, device=device),
+            is_long_window=torch.ones(b, device=device, dtype=torch.bool),
+        )
+        self.pending[micro] = (snapshot, rows)
+        kwargs = {}
+        if self.manager.carry_state_enabled:
+            kwargs = dict(objbank_state=_map_bank_rows(states, torch.cat), update_objbank_state=True)
+        return batch, kwargs
+
+    def stage(self, micro: int, prompt: torch.Tensor, out: Mapping[str, Any]) -> None:
+        state = out.get("objbank_next_state")
+        if self.manager.carry_state_enabled and state is None:
+            raise RuntimeError("Missing post-chunk bank state")
+        for i, (key, times, chunk) in enumerate(self.pending[micro][1]):
+            row = _map_bank_rows([state], lambda xs: xs[0][i:i+1])
+            self.manager.stage_outgoing(key, row, prompt_mask=prompt[i], frame_timestamps=times,
+                                        micro_step=micro, is_new_episode=chunk == 0)
+
+    def finish_step(self, skipped: bool) -> None:
+        if skipped:
+            self.manager.rollback_step()
+            for micro, (snapshot, _) in self.pending.items():
+                self.samplers[micro].load_state_dict(snapshot)
+        else:
+            self.manager.commit_step()
+            self.cursor += 1
+            for _, rows in self.pending.values():
+                for key, _, chunk in rows:
+                    if chunk + 1 == self.chunks:
+                        self.manager.reset_stream(key)
+        self.pending.clear()
+
+
+__all__ = [
+    "CANONICAL_HYB_DONOR_LEAVES",
+    "ChunkStreamKey",
+    "SequentialTrainingChunks",
+    "CarriedStreamEntry",
+    "DONOR_EXPECTED_2D_MATRICES",
+    "DONOR_EXPECTED_MATRIX_NUMEL",
+    "DONOR_EXPECTED_OWNED_PER_RANK_8GPU",
+    "DONOR_EXPECTED_TOTAL_NUMEL",
+    "ForkManifestInfo",
+    "GraftAdamW",
+    "GraftPhaseScheduleConfig",
+    "GraftScheduleController",
+    "MatchedSequentialChunkSampler",
+    "OptimizerGroupIdentity",
+    "OptimizerIdentityManifest",
+    "RouterFreezeStateMachine",
+    "SequentialChunkCarryManager",
+    "StreamChunkAssignment",
+    "VideoObjectRecord",
+    "additive_load_donor_model",
+    "build_graft_param_groups",
+    "build_optimizer_identity_manifest",
+    "build_replicated_graft_optimizer",
+    "canonicalize_state_key",
+    "clone_detached_tree",
+    "collect_declared_graft_state_keys",
+    "collect_tensor_storage_ptrs",
+    "is_checkpoint_or_aux_replay_active",
+    "iter_named_optimizer_leaves",
+    "load_fork_blobs_cpu",
+    "read_and_validate_fork_manifest",
+    "suppress_carry_staging_guard",
+    "tag_graft_module",
+    "unwrap_raw_module",
+    "validate_donor_matrix_partition",
+    "validate_donor_optimizer_state_dict",
+    "validate_optimizer_identity_manifest",
+]

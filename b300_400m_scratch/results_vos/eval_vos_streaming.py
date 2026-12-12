@@ -2230,6 +2230,11 @@ class SlidingWindowConfig:
     use_device_frame_ring: bool = True
     frame_ring_capacity: int = 128
     stem_cache_capacity: int = 64
+    objbank_persistent: bool = True
+
+
+def _objbank_mode(model: nn.Module) -> str:
+    return str(getattr(getattr(model, "config", None), "objbank_mode", "none"))
 
 
 class SlidingWindowStreamingAdapter:
@@ -2277,6 +2282,10 @@ class SlidingWindowStreamingAdapter:
         self._two_ts_states: dict[int, _TwoTimescaleState] = {}
         self._cached_mem_sel: tuple[int, int, tuple[int, ...], list[int]] | None = None
         self._fed_counter: int = 0
+        # One adapter belongs to one (video, object). A batch index is never a track ID.
+        self._objbank_persistent = cfg.objbank_persistent and _objbank_mode(model) != "none"
+        self._objbank_by_view: dict[str, Any] = {}
+        self._pending_objbank: dict[str, Any] = {}
         self._alf_prev_by_view: dict[str, tuple[list[torch.Tensor], torch.Tensor]] = {}
         self._alf_active: bool = self._detect_active_alf()
         self._alf_eval_passes: int = self._detect_active_alf_eval_passes()
@@ -2386,6 +2395,8 @@ class SlidingWindowStreamingAdapter:
         self._cached_mem_sel = None
         self._fed_counter = 0
         self._alf_prev_by_view = {}
+        self._objbank_by_view.clear()
+        self._pending_objbank.clear()
 
     def select_mem_indices_for_step(self, frame_indices: Sequence[int]) -> list[int]:
         """Select causal history indices for `frame_indices`, honoring replay maps, incremental 2-timescale, and caching."""
@@ -2495,13 +2506,20 @@ class SlidingWindowStreamingAdapter:
             and t_win > 1
             and int(n_new) == 1
         )
-        if use_per_track_alf:
+        cpu_reference = False
+        if self._objbank_persistent and self.device.type == "cpu" and bsz > 1:
+            # CPU convolutions and GEMMs change reduction order with batch size.
+            # Keep CorrHyena's CPU reference exact as active tracks change.
+            from second_opt.vos.models import CorrHyena4DV3
+
+            cpu_reference = isinstance(self.model, CorrHyena4DV3)
+        if use_per_track_alf or cpu_reference:
             assert adapters is not None
             prevs = [ad._alf_prev_by_view.get(view_key) for ad in adapters]
             has_any = any(p is not None for p in prevs)
             has_all = all(p is not None for p in prevs)
-            if has_any and not has_all:
-                # Defensive fallback if warm & cold tracks ever mix: execute per-row so carry stays exact.
+            if cpu_reference or (has_any and not has_all):
+                # Also split mixed warm and cold ALF tracks to preserve their carry.
                 mls, ols, pious = [], [], []
                 row_diags: list[dict[str, torch.Tensor]] = []
                 for bi, ad in enumerate(adapters):
@@ -2533,7 +2551,22 @@ class SlidingWindowStreamingAdapter:
                     torch.cat(ols, dim=0),
                     torch.cat(pious, dim=0) if len(pious) == len(adapters) else None,
                 )
-            fwd_kw: dict[str, Any] = {"return_aux": False, "alf_return_slots": True}
+
+        bank_kw: dict[str, Any] = {}
+        if self._objbank_persistent:
+            from second_opt.vos.object_bank_v1 import concat_object_bank_states, slice_object_bank_state
+
+            tracks = adapters if adapters is not None else (self,)
+            if len(tracks) != bsz:
+                raise ValueError("Persistent evaluation needs one adapter per object row")
+            bank_kw = {
+                "objbank_state": concat_object_bank_states([ad._objbank_by_view.get(view_key) for ad in tracks]),
+                "update_objbank_state": True,
+                "objbank_update_last_n": n_new,
+            }
+        if use_per_track_alf:
+            assert adapters is not None
+            fwd_kw: dict[str, Any] = {"return_aux": False, "alf_return_slots": True, **bank_kw}
             if has_all:
                 n_sl = len(prevs[0][0])  # type: ignore[index]
                 stacked_slots = [torch.cat([p[0][j] for p in prevs], dim=0) for j in range(n_sl)]  # type: ignore[index]
@@ -2566,9 +2599,10 @@ class SlidingWindowStreamingAdapter:
                     prompt_b1hw,
                     return_aux=False,
                     eval_passes_override=int(self._alf_eval_passes),
+                    **bank_kw,
                 )
         else:
-            extra_kw: dict[str, Any] = {}
+            extra_kw = dict(bank_kw)
             use_q_suffix = bool(
                 slice_to_n_new
                 and self.cfg.use_query_only_last_n
@@ -2665,6 +2699,15 @@ class SlidingWindowStreamingAdapter:
                         cached_payload["f2_rgb"] = torch.stack(f2_rows, dim=0)
                     extra_kw["cached_rgb_stem"] = cached_payload
                 out = self.model(frames_btchw, prompt_b1hw, return_aux=False, **extra_kw)
+
+        if self._objbank_persistent:
+            # The writer has already consumed the unfused, view-local suffix.
+            # Never feed the fused mask or a different scale's features back.
+            state = out.get("objbank_next_state")
+            if state is None or state.global_frame_step.shape != (bsz,):
+                raise RuntimeError("Missing or misaligned objbank_next_state")
+            for bi, ad in enumerate(tracks):
+                ad._pending_objbank[view_key] = slice_object_bank_state(state, bi)
 
         t_slice = slice(-keep, None) if slice_to_n_new else slice(None)
         ml = out["mask_logits"][:, t_slice, 0].float()  # (B, T_out, H, W)
@@ -3136,6 +3179,14 @@ class SlidingWindowStreamingAdapter:
             raise ValueError("frame_indices length must match frames_chunk_u8")
         if 1 + n_new > self.cfg.window_size:
             raise ValueError(f"Chunk size N={n_new} too large for window_size W={self.cfg.window_size}")
+        if self._objbank_persistent:
+            # Discard partial writes if a previous view failed before commit.
+            self._pending_objbank.clear()
+            last = self._history[-1].frame_idx if self._history else self._prompt_frame_idx
+            for fi in frame_indices:
+                if int(fi) <= last:
+                    raise ValueError("Object-bank frontier frames must be strictly increasing")
+                last = int(fi)
         mem_sel = self.select_mem_indices_for_step(frame_indices)
         mem_frame_ids = [self._history[i].frame_idx for i in mem_sel]
         window_frame_ids = [self._prompt_frame_idx, *mem_frame_ids, *(int(fi) for fi in frame_indices)]
@@ -3195,6 +3246,9 @@ class SlidingWindowStreamingAdapter:
             eff_prompt_area = int(round(float(self._prompt_area_in) * float(ml_h * ml_w) / float(max(1, h_in * h_in))))
         infos: list[dict[str, Any]] = []
         self._cached_mem_sel = None
+        if self._objbank_persistent and precomputed_stats_np is not None:
+            if not (precomputed_stats_np[:, 5] >= 0.5).all():
+                raise FloatingPointError(f"Non-finite model output in frontier {frame_indices}")
         for k in range(n_new):
             self._fed_counter += 1
             f_idx = int(frame_indices[k])
@@ -3259,6 +3313,9 @@ class SlidingWindowStreamingAdapter:
                     dk: float(arr[k]) for dk, arr in diag_cpu.items() if math.isfinite(float(arr[k]))
                 }
             infos.append(info_entry)
+        if self._objbank_persistent:
+            self._objbank_by_view.update(self._pending_objbank)
+            self._pending_objbank.clear()
         return infos
 
     def step_chunk(
@@ -5598,7 +5655,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=0,
         help="Multi-scale TTA resolution (0=auto: 640 for img_size<=640, round_to_32(1.125*img_size) e.g. 1152 for img_size>640)",
     )
-    ap.add_argument("--tta", choices=("none", "hflip", "ms640", "hflip_ms640"), default="none")
+    ap.add_argument("--tta", choices=("none", "hflip", "ms640", "hflip_ms640", "hflip_ms1152"), default="none")
+    ap.add_argument(
+        "--no-objbank-persistent", dest="objbank_persistent", action="store_false",
+        help="Disable per-object, per-view object-bank carry between sliding windows.",
+    )
     ap.add_argument(
         "--tta-fusion",
         choices=TTA_FUSION_MODES,
@@ -5857,7 +5918,11 @@ def main(argv: Sequence[str] | None = None) -> None:
         eff_rgb_norm = args.rgb_norm  # type: ignore[assignment]
     eff_resize_policy: Literal["legacy", "anisotropic_area"] = args.resize_policy
     eff_stream_inter_area = bool(args.stream_inter_area or eff_resize_policy == "anisotropic_area")
+    if args.tta == "hflip_ms1152":
+        # Existing view keys name the base and secondary scales independently of resolution.
+        args.tta, args.ms_img_size = "hflip_ms640", 1152
     sw_cfg = SlidingWindowConfig(
+        objbank_persistent=args.objbank_persistent and _objbank_mode(model) != "none",
         window_size=int(args.window),
         mem_recent=int(args.mem_recent),
         mem_min_gap=int(args.mem_min_gap),
@@ -5889,6 +5954,8 @@ def main(argv: Sequence[str] | None = None) -> None:
             "mode": args.mode,
             "causality": "strict_causal_n1" if args.mode == "strict" else "semi_online_chunk4",
             "window_size": sw_cfg.window_size,
+            "objbank_mode": _objbank_mode(model),
+            "objbank_persistent": sw_cfg.objbank_persistent,
             "mem_recent": sw_cfg.mem_recent,
             "mem_min_gap": sw_cfg.mem_min_gap,
             "mem_policy": sw_cfg.mem_policy,
