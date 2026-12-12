@@ -99,6 +99,10 @@ def add_graft_arguments(p: argparse.ArgumentParser) -> None:
         help="Enable exact additive donor load + optimizer identity validation + 3-phase graft schedule on --resume-from-fork",
     )
     p.add_argument("--graft-lr", type=float, default=3e-4, help="Peak LR for replicated GraftAdamW (default: 3e-4)")
+    p.add_argument(
+        "--graft-origin", type=int, default=None,
+        help="Original donor fork step for legacy same-arm resumes missing graft_origin",
+    )
     p.add_argument("--graft-weight-decay", type=float, default=0.02, help="Weight decay for graft_decay group (default: 0.02)")
     p.add_argument(
         "--graft-phase1-freeze-steps",
@@ -438,6 +442,7 @@ def additive_load_donor_model(
     declared_new_keys: Iterable[str] | None = None,
     allowed_graft_prefixes: Sequence[str] | None = None,
     expect_same_arm: bool | None = None,
+    saved_objbank_mode: str | None = None,
 ) -> dict[str, Any]:
     """Load `donor_state_dict` into `live_model` enforcing Astra-6.3 T3 §4.11.B exact membership & shape contract.
 
@@ -493,6 +498,13 @@ def additive_load_donor_model(
 
     if expect_same_arm is not None and expect_same_arm != same_arm:
         raise ValueError("Graft model keys and saved graft optimizer disagree")
+    if same_arm:
+        from second_opt.vos.object_bank_v1 import normalize_objbank_mode
+
+        saved_mode = normalize_objbank_mode(saved_objbank_mode)
+        live_mode = normalize_objbank_mode(getattr(getattr(raw, "config", None), "objbank_mode", None))
+        if saved_mode != live_mode:
+            raise ValueError(f"Same-arm resume requires matching objbank_mode: saved={saved_mode}, live={live_mode}")
 
     shape_mismatches: list[str] = []
     for k in sorted(donor_keys):
@@ -996,6 +1008,12 @@ def validate_donor_optimizer_state_dict(
                 )):
                     raise ValueError(f"Missing optimizer state on {path!r} parameter {pid}")
                 if adam:
+                    step = st_entry.get("step")
+                    if isinstance(step, torch.Tensor) and step.numel() == 1:
+                        step = step.item()
+                    if not ((type(step) is int and step >= 0)
+                            or (type(step) is float and math.isfinite(step) and step >= 0 and step.is_integer())):
+                        raise ValueError(f"Missing or invalid Adam step on {path!r} parameter {pid}")
                     for name in ("exp_avg", "exp_avg_sq"):
                         if not isinstance(st_entry.get(name), torch.Tensor):
                             raise ValueError(f"Missing {name} on {path!r} parameter {pid}")
@@ -1003,6 +1021,9 @@ def validate_donor_optimizer_state_dict(
                     m_t = st_entry.get(mk)
                     if mk in st_entry and (not isinstance(m_t, torch.Tensor) or not torch.isfinite(m_t).all()):
                         raise ValueError(f"Invalid or nonfinite moment {mk!r} on {path!r} parameter {pid}")
+                    if mk in ("exp_avg_sq", "max_exp_avg_sq") and m_t is not None:
+                        if m_t.is_complex() or not (m_t >= 0).all():
+                            raise ValueError(f"Invalid second moment {mk!r} on {path!r} parameter {pid}")
                     expected = tuple(p_live.shape)
                     if mk == "momentum_buffer" and type(live_opt).__name__ == "NorMuonOptimizer" and p_live.ndim > 2:
                         expected = (p_live.shape[0], math.prod(p_live.shape[1:]))

@@ -9416,6 +9416,7 @@ class VOSHybridBlock(nn.Module):
         attn_mask: torch.Tensor | None,
         salience_map: torch.Tensor,
         v0_resid: torch.Tensor | None,
+        v0_layout: str | None = None,
         v_resid_lambda: torch.Tensor | None,
         return_kv: bool,
     ) -> Any:
@@ -9441,6 +9442,7 @@ class VOSHybridBlock(nn.Module):
                 n_prefix_tokens,
                 stride=self.mixer.asym_kv_stride,
                 mode=self.mixer.asym_kv_v0_resid_mode,
+                v0_layout=v0_layout,
             )
         nv4q = _get_nvfp4_qkv()
         if nv4q is not None and nv4q.can_use_nvfp4_qkv(self, h_flat, M, require_qkv=True):
@@ -9481,6 +9483,7 @@ class VOSHybridBlock(nn.Module):
             v0_resid=eff_v0,
             v_resid_lambda=v_resid_lambda,
             kv_cos_sin=kv_cs,
+            packed_topk=True,
             bhld_wo_fn=bhld_wo_fn,
         )
 
@@ -9660,6 +9663,7 @@ class VOSHybridBlock(nn.Module):
         n_prefix_tokens: int,
         prompt_mask: torch.Tensor | None = None,
         v0_resid: torch.Tensor | None = None,
+        v0_layout: str | None = None,
         occ_logit: torch.Tensor | None = None,
         salience_map: torch.Tensor | None = None,
         return_kv: bool = False,
@@ -9793,6 +9797,7 @@ class VOSHybridBlock(nn.Module):
                         attn_mask=fa_kw_r.get("attn_mask"),
                         salience_map=salience_map,
                         v0_resid=fa_kw_r.get("v0_resid"),
+                        v0_layout=v0_layout,
                         v_resid_lambda=fa_kw_r.get("v_resid_lambda"),
                         return_kv=return_kv,
                     )
@@ -9820,6 +9825,7 @@ class VOSHybridBlock(nn.Module):
         n_prefix_tokens: int,
         prompt_mask: torch.Tensor | None = None,
         v0_resid: torch.Tensor | None = None,
+        v0_layout: str | None = None,
         occ_logit: torch.Tensor | None = None,
         salience_map: torch.Tensor | None = None,
         return_kv: bool = False,
@@ -9832,6 +9838,7 @@ class VOSHybridBlock(nn.Module):
             n_prefix_tokens=n_prefix_tokens,
             prompt_mask=prompt_mask,
             v0_resid=v0_resid,
+            v0_layout=v0_layout,
             occ_logit=occ_logit,
             salience_map=salience_map,
             return_kv=return_kv,
@@ -9847,6 +9854,7 @@ class VOSHybridBlock(nn.Module):
         conditioning: torch.Tensor | None = None,
         registers: torch.Tensor | None = None,
         v0_resid: torch.Tensor | None = None,
+        v0_layout: str | None = None,
         vis_gate: torch.Tensor | None = None,
         occ_logit: torch.Tensor | None = None,
         salience_map: torch.Tensor | None = None,
@@ -9895,6 +9903,7 @@ class VOSHybridBlock(nn.Module):
                     n_prefix_tokens=R,
                     prompt_mask=prompt_mask,
                     v0_resid=v0_resid,
+                    v0_layout=v0_layout,
                     occ_logit=occ_logit,
                     salience_map=salience_map,
                     return_kv=return_kv,
@@ -10095,6 +10104,7 @@ class VOSHybridBlock(nn.Module):
                         attn_mask=fa_kw.get("attn_mask"),
                         salience_map=salience_map,
                         v0_resid=fa_kw.get("v0_resid"),
+                        v0_layout=v0_layout,
                         v_resid_lambda=fa_kw.get("v_resid_lambda"),
                         return_kv=return_kv,
                     )
@@ -10122,6 +10132,7 @@ class VOSHybridBlock(nn.Module):
         n_prefix_tokens: int,
         prompt_mask: torch.Tensor | None = None,
         v0_resid: torch.Tensor | None = None,
+        v0_layout: str | None = None,
         vis_gate: torch.Tensor | None = None,
         occ_logit: torch.Tensor | None = None,
         salience_map: torch.Tensor | None = None,
@@ -10262,6 +10273,7 @@ class VOSHybridBlock(nn.Module):
                         attn_mask=fa_kw_r.get("attn_mask"),
                         salience_map=salience_map,
                         v0_resid=fa_kw_r.get("v0_resid"),
+                        v0_layout=v0_layout,
                         v_resid_lambda=fa_kw_r.get("v_resid_lambda"),
                         return_kv=return_kv,
                     )
@@ -10284,6 +10296,7 @@ class VOSHybridBlock(nn.Module):
         prompt_mask: torch.Tensor | None = None,
         conditioning: torch.Tensor | None = None,
         v0_resid: torch.Tensor | None = None,
+        v0_layout: str | None = None,
         vis_gate: torch.Tensor | None = None,
         occ_logit: torch.Tensor | None = None,
         salience_map: torch.Tensor | None = None,
@@ -10435,6 +10448,7 @@ class VOSHybridBlock(nn.Module):
                         attn_mask=fa_kw.get("attn_mask"),
                         salience_map=salience_map,
                         v0_resid=fa_kw.get("v0_resid"),
+                        v0_layout=v0_layout,
                         v_resid_lambda=fa_kw.get("v_resid_lambda"),
                         return_kv=return_kv,
                     )
@@ -10462,6 +10476,7 @@ class VOSHybridBlock(nn.Module):
         conditioning: torch.Tensor | None = None,
         registers: torch.Tensor | None = None,
         v0_resid: torch.Tensor | None = None,
+        v0_layout: str | None = None,
         vis_gate: torch.Tensor | None = None,
         occ_logit: torch.Tensor | None = None,
         salience_map: torch.Tensor | None = None,
@@ -10474,6 +10489,7 @@ class VOSHybridBlock(nn.Module):
             conditioning=conditioning,
             registers=registers,
             v0_resid=v0_resid,
+            v0_layout=v0_layout,
             vis_gate=vis_gate,
             occ_logit=occ_logit,
             salience_map=salience_map,
@@ -24815,7 +24831,8 @@ class CorrHyena4DV3(BaseVOSModel):
         # The bank writer needs logits aligned with the full chunk of writer features.
         if update_objbank_state and str(getattr(self.config, "objbank_mode", "none")) != "none":
             # G1 delegates suffix requests here. Only advance the unseen frontier.
-            if not self.training and query_only_last_n is not None and objbank_update_last_n is None:
+            if (not self.training and query_only_last_n is not None
+                    and 0 < int(query_only_last_n) < T and objbank_update_last_n is None):
                 objbank_update_last_n = int(query_only_last_n)
             _update_objbank_output(self.config, out, objbank_state, objbank_update_last_n)
 

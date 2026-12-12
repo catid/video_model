@@ -2948,6 +2948,32 @@ def _load_zclip_fork_state(zclip: Any, st: dict[str, Any] | None) -> None:
                 setattr(zclip, name, val_v)
 
 
+def _resolve_fork_training_state(
+    rank_blob: Mapping[str, Any], *, fork_step: int, allow_graft: bool,
+    has_graft_opt: bool, same_seed: bool, origin_override: int | None,
+) -> tuple[int, dict[str, Any] | None]:
+    """Validate the schedule origin and select compatible carry before loading weights."""
+    if origin_override is not None and not (allow_graft and has_graft_opt):
+        raise ValueError("--graft-origin is only valid for a same-arm graft resume")
+    if allow_graft and not has_graft_opt:
+        # A new arm has no bank history, even when the A0 seed matches.
+        return fork_step, None
+    origin = fork_step
+    if allow_graft:
+        origin = rank_blob.get("graft_origin")
+        if origin is None:
+            if origin_override is None:
+                raise ValueError(
+                    "Same-arm checkpoint lacks graft_origin. Pass --graft-origin with the original donor fork step."
+                )
+            origin = origin_override
+        elif origin_override is not None and origin != origin_override:
+            raise ValueError("--graft-origin conflicts with the saved graft_origin")
+        if type(origin) is not int or not 0 <= origin <= fork_step:
+            raise ValueError(f"Invalid graft_origin={origin!r} for checkpoint step {fork_step}")
+    return origin, rank_blob.get("sequential_chunks") if same_seed else None
+
+
 def _optimizer_fork_state(optimizer: Any) -> dict[str, Any]:
     leaves: dict[str, Any] = {}
     for path, leaf in _iter_stateful_optimizer_leaves(optimizer):
@@ -6051,13 +6077,11 @@ def _combine_binary_hflip_tta(
 
 
 def _eval_bank_episode(
-    model: nn.Module, frames: torch.Tensor, prompt: torch.Tensor, window: int,
+    model: nn.Module, frames: torch.Tensor, prompt: torch.Tensor, window: int, *, use_bank: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Each row is a separate video/view. Pin slot zero and emit each query once."""
     t = frames.size(1)
-    # Fixed validation clips often fit in one training window. Give the second
-    # half a carried snapshot too, so short-clip EMA screening tests actual reads.
-    stride = max(1, window - 1 if t > window else t // 2)
+    stride = max(1, window - 1)
     state = None
     masks, occ = [], []
     for start in range(1, max(t, 2), stride):
@@ -6066,11 +6090,14 @@ def _eval_bank_episode(
         # Backfill the short final window with context, never with future frames.
         left = max(1, stop - stride)
         clip = frames[:, :stop] if left == 1 else torch.cat((frames[:, :1], frames[:, left:stop]), dim=1)
-        out = model(clip, prompt, return_aux=False, objbank_state=state,
-                    update_objbank_state=True, objbank_update_last_n=n_new)
-        state = out["objbank_next_state"]
-        if state is None:
-            raise RuntimeError("Object-bank validation requires a post-chunk state")
+        if use_bank:
+            out = model(clip, prompt, return_aux=False, objbank_state=state,
+                        update_objbank_state=True, objbank_update_last_n=n_new)
+            state = out["objbank_next_state"]
+            if state is None:
+                raise RuntimeError("Object-bank validation requires a post-chunk state")
+        else:
+            out = model(clip, prompt, return_aux=False)
         keep = slice(None) if start == 1 else slice(-n_new, None)
         masks.append(out["mask_logits"][:, keep])
         if out.get("occ_logits") is not None:
@@ -6089,13 +6116,16 @@ def _eval_forward_chunked(
     max_batch: int = 0,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Microbatch independent episodes, with chronological carry only for bank arms."""
-    config = getattr(_graft.unwrap_raw_module(eval_model), "config", None)
-    if getattr(config, "objbank_mode", "none") != "none":
-        window = int(getattr(config, "t_len", frames.size(1)))
+    raw = _graft.unwrap_raw_module(eval_model)
+    config = getattr(raw, "config", None)
+    use_bank = getattr(config, "objbank_mode", "none") != "none"
+    window = int(getattr(config, "t_len", frames.size(1)))
+    # A0 and its grafts must see identical temporal context at every query.
+    if use_bank or (frames.size(1) > window and _is_corr_hyena_v3_model(raw)):
         size = max_batch if max_batch > 0 else frames.size(0)
         with amp_ctx_factory():
             outputs = [
-                _eval_bank_episode(eval_model, fr, pm, window)
+                _eval_bank_episode(eval_model, fr, pm, window, use_bank=use_bank)
                 for fr, pm in zip(frames.split(size), prompt.split(size))
             ]
         masks, occ = zip(*outputs)
@@ -16939,7 +16969,7 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
         resume_fork_meta: dict[str, Any] | None = None
 
         saved_chunk_stream = None
-        graft_origin = None
+        graft_origin = 0
 
         def _save_fork_now(fork_step: int, fork_total: int) -> Path:
             """Collective: drain W3-4, exact-FP32 param sync, rank-0 model + per-rank opt/EMA/ZClip/RNG/S15 shards."""
@@ -17239,16 +17269,20 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                         current_manifest=cur_opt_manifest,
                         legacy_rank_blob=rank_blob,
                     )
+                has_graft_opt = "graft_opt" in raw_opt_leaves
+                same_seed_fork = int(args.seed) == int(resume_fork_meta.get("seed", -1))
+                graft_origin, saved_chunk_stream = _resolve_fork_training_state(
+                    rank_blob, fork_step=int(resume_fork_meta["fork_step"]), allow_graft=fork_allow_graft_req,
+                    has_graft_opt=has_graft_opt, same_seed=same_seed_fork, origin_override=args.graft_origin,
+                )
                 if fork_allow_graft_req:
-                    has_graft_opt = "graft_opt" in raw_opt_leaves
                     if not has_graft_opt and not args.fork_reset_ema:
                         raise ValueError("New additive grafts require fresh --fork-reset-ema shadows")
                     graft_load_rep = _graft.additive_load_donor_model(
                         unwrap_vos_model(raw_model), model_blob["model_state_dict"],
                         expect_same_arm=has_graft_opt,
+                        saved_objbank_mode=resume_fork_meta.get("model_config", {}).get("objbank_mode"),
                     )
-                    if graft_load_rep["same_arm_resume"]:
-                        graft_origin = rank_blob.get("graft_origin")
                     if ctx.is_main:
                         print(
                             f"[fork-graft] additive donor load verified: loaded={graft_load_rep['loaded_donor_count']}, "
@@ -17362,9 +17396,7 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                 saved_memmap_loader_states: dict[str, Any] | None = None
                 saved_manifest_quota_states: dict[str, Any] | None = None
                 t16_legacy_mix_resynced = False
-                same_seed_fork = int(args.seed) == int(resume_fork_meta.get("seed", -1))
                 if same_seed_fork:
-                    saved_chunk_stream = rank_blob.get("sequential_chunks")
                     rng_restored = _load_rng_fork_state(
                         rank_blob.get("rng"),
                         ctx.device,
@@ -18346,7 +18378,7 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
         # WS3: Resolve post-fork start_step strictly AFTER --resume-from-fork / --fork-retarget-total-steps.
         self_kd_start_step = int(fork_step_r)
         graft_sched_ctrl = _graft.make_graft_schedule(
-            args, fork_step_r if graft_origin is None else int(graft_origin), total_steps, gmoe_bias_frozen_latched,
+            args, graft_origin, total_steps, gmoe_bias_frozen_latched,
         )
         chunk_stream = None
         if args.chunk_carry_frac:

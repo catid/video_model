@@ -1289,6 +1289,8 @@ def update_object_bank_post_chunk(
     else:
         occ_bkt = occ_det.reshape(BK, T)
     frame_eligible = torch.isfinite(occ_bkt)
+    # Check raw frontier logits before sigmoid turns infinities into valid probabilities.
+    frame_eligible[:, start:] &= torch.isfinite(ml_bkt).all(dim=(-2, -1))
     p_occ = torch.sigmoid(torch.where(frame_eligible, occ_bkt, 0.0).clamp(-20.0, 20.0))
 
     if pred_iou is not None:
@@ -1387,6 +1389,24 @@ def update_object_bank_post_chunk(
     state.immutable_part_protos = torch.where(seed_parts.unsqueeze(-1), parts, state.immutable_part_protos)
     state.slow_part_protos = torch.where(seed_parts.unsqueeze(-1), parts, state.slow_part_protos)
     state.part_valid |= seed_parts
+    # A previously missing anchor can invalidate older negatives even on a
+    # prompt-only call. Recheck only newly seeded anchors in each batch row.
+    if incoming_state is not None and norm_mode in ("pos_provisional_drm", "pos_drm_presence"):
+        anchors = torch.cat((state.prompt_proto, state.immutable_part_protos), dim=1)
+        recovered = torch.cat((seed, seed_parts), dim=1)
+        for protos, valid, strength, age, centroid in (
+            (state.drm_protos, state.drm_valid, state.drm_strength, state.drm_age, None),
+            (state.prov_neg_protos, state.prov_neg_valid, state.prov_neg_count,
+             state.prov_neg_age, state.prov_neg_centroid),
+        ):
+            sims = protos @ anchors.transpose(1, 2)
+            purge = valid & ((sims > max_anchor_sim_cap) & recovered[:, None, :]).any(dim=-1)
+            valid &= ~purge
+            protos.masked_fill_(purge.unsqueeze(-1), 0)
+            strength.masked_fill_(purge, 0)
+            age.masked_fill_(purge, 0)
+            if centroid is not None:
+                centroid.masked_fill_(purge.unsqueeze(-1), 0)
     if n == 0:
         return state
 
