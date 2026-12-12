@@ -3705,3 +3705,23 @@ _(Live Fleet — Host 1 `acorn` upgrading & rebooting onto `7.0.0-48-generic` af
   - `ema_soup_candidates/power_s015.ckpt`: `892f0cd4247a2860c5a669e1ffec1087d357392a45a2e77d63de5f6ae67970fe`
   - `ema_soup_candidates/swa_90.ckpt`: `43a293d4d004586b7798774b62fb686bc733a246504c7d4e3efc0d5f832bbc95`
   - `ema_soup_candidates/swa_85.ckpt`: `662420006c7135f3064cc3bf0f728e8f2a45605aec5527fa7dac604d6d1a068f`
+
+### Finding #378 — `acorn_a #502` (`R143`, Wave-50 `3h 2G` Gen-4 `#476` S2 `mose:4.0 al50 tstop60 T=8 L2-SP=0.03 s2026`): NEW `#1 server_2g` WR `5-DS 79.3871%` (`+0.5341 5/5 > #476`, `+0.3625 5/5 > #499`), `3-STD 78.4157%`, `YT 84.0574%`, `MOSE 68.6558%`, `Jdec5 0.07455`, `5/5 strict=True` (`2026-12-12`)
+- **Run**: `acorn:/home/catid/distill_vos_env/runs/r143_w50_r120vnorm47a_s2_448p_3h_distill_v4mega_v2_mose40_al50_tstop60_T8_hc0_l2sp003_s2026_server2g` (`EC=0`, `step=6,012`, `48,096` clips, `raw`, `1×`, `Wave-47A` `129,019,634` params, `Wave-50` worktree + `wave50_tier1_nvsubq`).
+- **Final `5-DS` (`1×`)**: **`5-DS 79.3871%` (`0.79387120`) | `3-STD 78.4157%` (`0.78415659`) | `fin_sel 79.1300%` (`raw`) | `D17 82.5337%` | `MOSE 68.6558%` | `YT 84.0574%` | `AL1 82.6009%` | `AL2 79.0877%` | `flk5 0.07694` | `Jdec5 0.07455` | `fps5 26.51`**.
+- **Deltas (unrounded)**:
+  - vs `#476` S1 parent (`78.8530%`): **`+0.5341 pp 5/5 SWEEP`** (`3-STD +0.6768, D17 +0.2642, MOSE +0.5666, YT +1.1994, AL1 +0.2448, AL2 +0.3954`).
+  - vs `#499` (`R141`, Wave-50 `s1337`, `79.0246%`): **`+0.3625 pp 5/5 SWEEP`** (`3-STD +0.5257, D17 +0.3593, MOSE +0.9449, YT +0.2727, AL1 +0.0938, AL2 +0.1417`).
+  - vs `#497` (`R138`, pre-Wave-50 `s777`, `79.2444%`): **`+0.1427 pp`** (`3-STD +0.3151, MOSE +0.1753, YT +1.0163`).
+- **System**: `steps=6,012`, `clips=48,096`, `steady_c/s=4.45`, `vram=52.82G`, **`compile=493.98s` (`-36.45s` vs `#497`)**, `pure=10,800.95s`, `wall=12,639.73s`, `incl_eval=14,261.04s`, `dyn=48`, **`ssr=0`, `s2o=0`, `nan=0`**.
+- **Integrity**: `5/5` ckpts (`best.ckpt`, `last.ckpt`, `power_s015.ckpt`, `power_s02.ckpt`, `swa_90.ckpt`) `Wave-47A strict=True` (`step=6,012`, `1,547t`, `129,019,634` params, `nonfin=0`). `last.ckpt` retained pending `@auditor` PASS.
+- **9/9 SHA-256s**:
+  - `summary.json`: `0be930e2115644f7b954c3bcf9e34db5d73055f6a9cfb67b97367c121ea7da93`
+  - `resolved_config.json`: `54ef304aecc8792c4ffe305d906134c54e3977a9396b9e85b5448e982aef97ab`
+  - `metrics.jsonl`: `c7e172959cb6cd71c2f36e6d49c70b7612918f85646c5713c834c1012101f32b`
+  - `best.ckpt`: `3357ab0d0c9d8f2e8a4ed32623a5e23a225ad1af5b988b2438a91b453e33eb96`
+  - `last.ckpt`: `58bd59208cf892595204a0ecee263b52d4055289adb69aabca64288d664659dd`
+  - `ema_soup_candidates/manifest.json`: `bdc64b050566f93c8e34f7d6c02f522e5de03949cc9b6093dac689086bd6106f`
+  - `ema_soup_candidates/power_s015.ckpt`: `5df62789085f2c13c9f4c6b1592a05bf6ec5e4c8c8d99223afc97d8def5724fa`
+  - `ema_soup_candidates/power_s02.ckpt`: `7e90752fb0d7e09f060a5f3a641f0aab6192b9cf585480ec0fed9f326e1ebdab`
+  - `ema_soup_candidates/swa_90.ckpt`: `579cf169ed93dcec6f68396f06626e0a44da3bdb152a56937ea3000fd4a2a352`
