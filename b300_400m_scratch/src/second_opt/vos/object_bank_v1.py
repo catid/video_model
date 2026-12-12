@@ -6,9 +6,8 @@ Implements the Astra-6.3 Track-3 reconciled ablation ladder with exact Step-0 id
     descriptors (0 PCA/eigenvector sign flips!) attached via a parallel zero-initialized output
     residual branch (`w_out = 0`) right after `mid_proj_back` (`mid_out_norm`/`mid_proj_back`
     stay `[600]` — zero midpoint width change!).
-  - `pos_bank` (`A1b`): `A1a` + recent positive FIFO + diversity-ranked long-term positive bank +
-    provisional positive re-entry slots, reading from a detached incoming chunk snapshot (`0`
-    intra-chunk `L3 -> L7 -> L3` dependency cycle) and writing chronologically post-chunk.
+  - `pos_bank` (`A1b`): `A1a` + recent positive FIFO + diversity-ranked long-term positive bank,
+    reading a detached snapshot and writing chronologically after each chunk.
   - `pos_provisional_drm` (`A1c`): `A1b` + provisional, aging, cancel-on-reacquisition DRM
     negatives requiring multi-observation confirmation + hard max-similarity cap against
     immutable prompt/part anchors (preventing missed-reappearance self-poisoning!) + 100% finite
@@ -28,11 +27,13 @@ loss) so detached cross-chunk carry never starves the writer.
 from __future__ import annotations
 
 import contextlib
+import functools
 from dataclasses import dataclass
 import math
 from typing import Any, Iterator, Mapping, Sequence
 
 import torch
+import torch.distributed as dist
 import torch.nn as nn
 import torch.nn.functional as F
 
@@ -103,9 +104,25 @@ def _isolated_init_rng(seed: int, *, is_meta: bool) -> Iterator[None]:
 
 def _safe_l2_norm_fp32(x: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
     """Strict FP32 unit-L2 normalization returning exact `0.0` on zero/non-finite vectors."""
-    xf = torch.nan_to_num(x.float(), nan=0.0, posinf=0.0, neginf=0.0)
-    denom = xf.norm(p=2.0, dim=-1, keepdim=True).clamp_min(float(eps))
-    return xf / denom
+    xf = x.float()
+    # Mask before squaring and before sqrt so backward never encounters 0/0 or NaN * 0.
+    xf = torch.where(torch.isfinite(xf).all(-1, keepdim=True), xf, 0.0)
+    n_sq = (xf * xf).sum(-1, keepdim=True)
+    valid = torch.isfinite(n_sq) & (n_sq > eps * eps)
+    safe_n = torch.where(valid, n_sq, 1.0).sqrt()
+    return torch.where(valid, xf / safe_n, 0.0)
+
+
+def _valid_descriptor(raw: torch.Tensor) -> torch.Tensor:
+    norm = raw.float().norm(dim=-1)
+    return torch.isfinite(raw).all(-1) & torch.isfinite(norm) & (norm > 1e-6)
+
+
+def _projection_input(x: torch.Tensor) -> torch.Tensor:
+    # Avoid widening full trunk features before autocast projects them down.
+    dev = x.device.type
+    dtype = torch.get_autocast_dtype(dev) if torch.is_autocast_enabled(dev) else torch.float32
+    return torch.nan_to_num(x.to(dtype), nan=0.0, posinf=0.0, neginf=0.0)
 
 
 def _gn_groups(channels: int, max_groups: int = 8) -> int:
@@ -153,6 +170,7 @@ class ObjectBankState:
     long_qual: torch.Tensor
     long_step: torch.Tensor
     long_valid: torch.Tensor
+    # Legacy checkpoint fields only. Positive reads use recent and long slots.
     prov_pos_protos: torch.Tensor
     prov_pos_valid: torch.Tensor
     # Provisional, aging, cancel-on-reacquisition DRM negatives (`A1c..A1d`)
@@ -304,16 +322,27 @@ def compute_finite_spherical_margin(
     Returns:
       `(s_pos, s_neg, margin)` each of shape `[BK, L]` in FP32, guaranteed 100% finite.
     """
-    BK, L, _D = z_tok.shape
-    z_f = _safe_l2_norm_fp32(z_tok)
+    with torch.autocast(device_type=z_tok.device.type, enabled=False):
+        return _unit_margin(
+            _safe_l2_norm_fp32(z_tok), _safe_l2_norm_fp32(pos_protos), pos_valid,
+            _safe_l2_norm_fp32(neg_protos) if neg_protos is not None else None,
+            neg_valid, neg_weights, tau=tau,
+        )
+
+
+def _unit_margin(
+    z_f: torch.Tensor, pos_protos: torch.Tensor, pos_valid: torch.Tensor,
+    neg_protos: torch.Tensor | None = None, neg_valid: torch.Tensor | None = None,
+    neg_weights: torch.Tensor | None = None, *, tau: float,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Internal path for already normalized FP32 descriptors with autocast disabled."""
 
     if pos_protos.shape[1] == 0:
         s_pos = z_f.sum(dim=-1) * 0.0
     else:
-        p_f = _safe_l2_norm_fp32(pos_protos)
-        pv = pos_valid.to(device=z_tok.device, dtype=torch.bool)
+        pv = pos_valid.to(device=z_f.device, dtype=torch.bool)
         has_any_pos = pv.any(dim=-1, keepdim=True)  # [BK, 1]
-        raw_pos = torch.bmm(z_f, p_f.transpose(1, 2)).clamp(-1.0, 1.0)  # [BK, L, M_pos]
+        raw_pos = torch.bmm(z_f, pos_protos.transpose(1, 2)).clamp(-1.0, 1.0)  # [BK, L, M_pos]
         masked_pos = torch.where(pv.unsqueeze(1), raw_pos, raw_pos.new_full((), -2.0))
         max_pos = masked_pos.amax(dim=-1)
         s_pos = torch.where(has_any_pos, max_pos, torch.zeros_like(max_pos))
@@ -321,10 +350,9 @@ def compute_finite_spherical_margin(
     if neg_protos is None or neg_valid is None or neg_protos.shape[1] == 0:
         s_neg = z_f.sum(dim=-1) * 0.0
     else:
-        n_f = _safe_l2_norm_fp32(neg_protos)
-        nv = neg_valid.to(device=z_tok.device, dtype=torch.bool)
+        nv = neg_valid.to(device=z_f.device, dtype=torch.bool)
         has_any_neg = nv.any(dim=-1, keepdim=True)  # [BK, 1]
-        raw_neg = torch.bmm(z_f, n_f.transpose(1, 2)).clamp(-1.0, 1.0)  # [BK, L, M_neg]
+        raw_neg = torch.bmm(z_f, neg_protos.transpose(1, 2)).clamp(-1.0, 1.0)  # [BK, L, M_neg]
         if neg_weights is not None:
             nw = torch.nan_to_num(neg_weights.float(), nan=0.0, posinf=1.0, neginf=0.0).clamp(0.0, 1.0)
             raw_neg = raw_neg * nw.unsqueeze(1)
@@ -470,6 +498,7 @@ class RevisedTBank1MidBranch(nn.Module):
         mass = m0.sum(dim=-1, keepdim=True)  # [BK, 1]
         p_valid = mass > 1e-3
         p_proto = torch.bmm(m0.unsqueeze(1), z_t0) / mass.clamp_min(1e-4).unsqueeze(-1)
+        p_valid = p_valid & _valid_descriptor(p_proto)
         p_proto = torch.where(p_valid.unsqueeze(-1), _safe_l2_norm_fp32(p_proto), torch.zeros_like(p_proto))
 
         # Appearance-seeded soft part assignment: invariant to circular symmetry, flips, and translations!
@@ -482,6 +511,7 @@ class RevisedTBank1MidBranch(nn.Module):
         part_valid = p_valid.expand(BK, self.num_parts) & (part_mass > 1e-4)
 
         raw_parts = torch.bmm(part_weights.transpose(1, 2), z_t0) / part_mass.clamp_min(1e-4).unsqueeze(-1)
+        part_valid = part_valid & _valid_descriptor(raw_parts)
         norm_parts = _safe_l2_norm_fp32(raw_parts)
         part_protos = torch.where(
             part_valid.unsqueeze(-1),
@@ -511,24 +541,26 @@ class RevisedTBank1MidBranch(nn.Module):
         k = self.read_k_proj(kv_in).reshape(BK, -1, H, Hd).transpose(1, 2)  # [BK, H, M, Hd]
         v = self.read_v_proj(kv_in).reshape(BK, -1, H, Hd).transpose(1, 2)  # [BK, H, M, Hd]
 
-        # Append 1 guaranteed-valid zero sink slot: prevents all-`-inf` softmax NaNs when 100% of slots are empty!
-        sink_k = torch.zeros((BK, H, 1, Hd), device=q_tok.device, dtype=torch.float32)
-        sink_v = torch.zeros((BK, H, 1, Hd), device=q_tok.device, dtype=torch.float32)
-        k_cat = torch.cat([k, sink_k], dim=2)  # [BK, H, M+1, Hd]
-        v_cat = torch.cat([v, sink_v], dim=2)  # [BK, H, M+1, Hd]
+        with torch.autocast(device_type=q_tok.device.type, enabled=False):
+            q, k, v = q.float(), k.float(), v.float()
+            # Append 1 guaranteed-valid zero sink slot: prevents all-`-inf` softmax NaNs when 100% of slots are empty!
+            sink_k = torch.zeros((BK, H, 1, Hd), device=q_tok.device, dtype=torch.float32)
+            sink_v = torch.zeros((BK, H, 1, Hd), device=q_tok.device, dtype=torch.float32)
+            k_cat = torch.cat([k, sink_k], dim=2)  # [BK, H, M+1, Hd]
+            v_cat = torch.cat([v, sink_v], dim=2)  # [BK, H, M+1, Hd]
 
-        sink_valid = torch.ones((BK, 1), device=q_tok.device, dtype=torch.bool)
-        valid_cat = torch.cat([bv, sink_valid], dim=1)  # [BK, M+1]
+            sink_valid = torch.ones((BK, 1), device=q_tok.device, dtype=torch.bool)
+            valid_cat = torch.cat([bv, sink_valid], dim=1)  # [BK, M+1]
 
-        scale = 1.0 / math.sqrt(float(Hd))
-        scores = torch.matmul(q, k_cat.transpose(-2, -1)) * scale  # [BK, H, L, M+1]
-        scores = torch.where(valid_cat[:, None, None, :], scores, scores.new_full((), -1e4))
-        attn = torch.softmax(scores, dim=-1)
-        out = torch.matmul(attn, v_cat)  # [BK, H, L, Hd]
-        out_flat = out.transpose(1, 2).contiguous().reshape(BK, L, D)
+            scale = 1.0 / math.sqrt(float(Hd))
+            scores = torch.matmul(q, k_cat.transpose(-2, -1)) * scale  # [BK, H, L, M+1]
+            scores = torch.where(valid_cat[:, None, None, :], scores, scores.new_full((), -1e4))
+            attn = torch.softmax(scores, dim=-1)
+            out = torch.matmul(attn, v_cat)  # [BK, H, L, Hd]
+            out_flat = out.transpose(1, 2).contiguous().reshape(BK, L, D)
 
-        has_any_real = bv.any(dim=-1)[:, None, None]
-        return torch.where(has_any_real, out_flat, torch.zeros_like(out_flat))
+            has_any_real = bv.any(dim=-1)[:, None, None]
+            return torch.where(has_any_real, out_flat, torch.zeros_like(out_flat))
 
     def forward(
         self,
@@ -547,12 +579,13 @@ class RevisedTBank1MidBranch(nn.Module):
         L = T * N
         out_dtype = x_norm_bk.dtype
 
-        with torch.amp.autocast(device_type=x_norm_bk.device.type, enabled=False):
-            x_f = torch.nan_to_num(x_norm_bk.float(), nan=0.0, posinf=0.0, neginf=0.0)
-            z_enc = _safe_l2_norm_fp32(self.encoder_proj(x_f))  # [BK, T, Hp, Wp, D_b]
+        x_f = _projection_input(x_norm_bk)
+        enc = self.encoder_proj(x_f)
+        writer = self.writer_proj(x_f)
+        with torch.autocast(device_type=x_f.device.type, enabled=False):
+            z_enc = _safe_l2_norm_fp32(enc)
             z_flat = z_enc.reshape(BK, L, self.d_bank)
-
-            w_tok = _safe_l2_norm_fp32(self.writer_proj(x_f))  # [BK, T, Hp, Wp, D_b]
+            w_tok = _safe_l2_norm_fp32(writer)
 
             m0_s16 = _downsample_mask_area(pm_bk, (Hp, Wp)).reshape(BK, N)
             live_p_proto, live_p_valid, live_part_protos, live_part_valid = self.extract_prompt_and_soft_parts(
@@ -623,7 +656,7 @@ class RevisedTBank1MidBranch(nn.Module):
                 prov_w = torch.full((BK, prov_n.shape[1]), self.prov_neg_weight, device=x_f.device, dtype=torch.float32)
                 neg_weights_all = torch.cat([prov_w, drm_s], dim=1)
 
-            s_pos_flat, s_neg_flat, margin_flat = compute_finite_spherical_margin(
+            s_pos_flat, s_neg_flat, margin_flat = _unit_margin(
                 z_flat,
                 pos_protos_all,
                 pos_valid_all,
@@ -649,7 +682,8 @@ class RevisedTBank1MidBranch(nn.Module):
                 bank_valid = pos_valid_all
                 bank_roles = torch.cat(role_list, dim=1)
 
-            attn_flat = self._safe_sink_cross_attention(z_flat, bank_tokens, bank_roles, bank_valid)
+        attn_flat = self._safe_sink_cross_attention(z_flat, bank_tokens, bank_roles, bank_valid)
+        with torch.autocast(device_type=x_f.device.type, enabled=False):
             attn_map = attn_flat.reshape(BK, T, Hp, Wp, self.d_bank)
 
             # Corrected re-entry trigger math (Astra-6.3 T3 §4.5.F: exact 0.0 when occ_streak == 0 or s_pos <= 0!)
@@ -718,10 +752,7 @@ class RevisedTBank1MidBranch(nn.Module):
                 v_mask = valid_objects.reshape(BK, 1, 1, 1, 1).to(device=h_bank.device, dtype=torch.bool)
                 h_bank = torch.where(v_mask, h_bank, torch.zeros_like(h_bank))
 
-            # Zero-init `w_out` guarantees exact `0.0` Step-0 residual (`0 * finite == 0.0`)!
-            delta_x_fp32 = self.w_out(h_bank)
-
-        delta_x_bk = delta_x_fp32.to(dtype=out_dtype)
+        delta_x_bk = self.w_out(h_bank).to(dtype=out_dtype)
         return {
             "delta_x_bk": delta_x_bk,
             "hidden_bank": h_bank,
@@ -820,9 +851,9 @@ class DecoupledPresenceHead(nn.Module):
         Hp, Wp = int(last_tap.shape[2]), int(last_tap.shape[3])
         N = Hp * Wp
 
-        with torch.amp.autocast(device_type=last_tap.device.type, enabled=False):
-            tap_f = torch.nan_to_num(last_tap.float(), nan=0.0, posinf=0.0, neginf=0.0)
-            proj = self.tap_proj(tap_f).reshape(B, 1, T, N, self.hidden_dim)
+        tap_proj = self.tap_proj(_projection_input(last_tap))
+        with torch.autocast(device_type=last_tap.device.type, enabled=False):
+            proj = tap_proj.float().reshape(B, 1, T, N, self.hidden_dim)
             if K > 1:
                 proj_bk = proj.expand(B, K, T, N, self.hidden_dim).reshape(BK, T, N, self.hidden_dim)
             else:
@@ -961,14 +992,16 @@ class DecoderCompIC2Branch(nn.Module):
         H4, W4 = int(f4.shape[-2]), int(f4.shape[-1])
         N4 = H4 * W4
 
-        with torch.amp.autocast(device_type=f4.device.type, enabled=False):
-            f4_f = torch.nan_to_num(f4.float(), nan=0.0, posinf=0.0, neginf=0.0)
-            f8_f = torch.nan_to_num(f8.float(), nan=0.0, posinf=0.0, neginf=0.0)
-            f8_up = F.interpolate(self.s8_proj(f8_f), size=(H4, W4), mode="bilinear", align_corners=False)
-            emb_s4 = self.s4_proj(f4_f) + 0.5 * f8_up  # [BK*T, C_c, H4, W4]
+        f4_in = _projection_input(f4)
+        s8 = self.s8_proj(_projection_input(f8))
+        s4 = self.s4_proj(f4_in)
+        writer = self.writer_s4_proj(f4_in)
+        with torch.autocast(device_type=f4.device.type, enabled=False):
+            f8_up = F.interpolate(s8.float(), size=(H4, W4), mode="bilinear", align_corners=False)
+            emb_s4 = s4.float() + 0.5 * f8_up
             emb_norm = _safe_l2_norm_fp32(emb_s4.permute(0, 2, 3, 1)).reshape(BK, T, N4, self.comp_dim)
 
-            w_emb_s4 = _safe_l2_norm_fp32(self.writer_s4_proj(f4_f).permute(0, 2, 3, 1)).reshape(
+            w_emb_s4 = _safe_l2_norm_fp32(writer.permute(0, 2, 3, 1)).reshape(
                 BK, T, N4, self.comp_dim
             )
 
@@ -985,6 +1018,7 @@ class DecoderCompIC2Branch(nn.Module):
             fg_mass = m0_s4.sum(dim=-1, keepdim=True)
             fg_valid = fg_mass > 1e-3
             live_fg_proto = torch.bmm(m0_s4.unsqueeze(1), emb_norm[:, 0]) / fg_mass.clamp_min(1e-4).unsqueeze(-1)
+            fg_valid = fg_valid & _valid_descriptor(live_fg_proto)
             live_fg_proto = torch.where(
                 fg_valid.unsqueeze(-1), _safe_l2_norm_fp32(live_fg_proto), torch.zeros_like(live_fg_proto)
             )
@@ -992,6 +1026,7 @@ class DecoderCompIC2Branch(nn.Module):
             ring_mass = ring_s4.sum(dim=-1, keepdim=True)
             ring_valid = ring_mass > 1e-3
             live_ring_proto = torch.bmm(ring_s4.unsqueeze(1), emb_norm[:, 0]) / ring_mass.clamp_min(1e-4).unsqueeze(-1)
+            ring_valid = ring_valid & _valid_descriptor(live_ring_proto)
             live_ring_proto = torch.where(
                 ring_valid.unsqueeze(-1), _safe_l2_norm_fp32(live_ring_proto), torch.zeros_like(live_ring_proto)
             )
@@ -1032,7 +1067,7 @@ class DecoderCompIC2Branch(nn.Module):
             comp_protos = torch.cat(comp_protos_list, dim=1)
             comp_valid = torch.cat(comp_valid_list, dim=1)
 
-            s_pos_flat, s_comp_flat, margin_flat = compute_finite_spherical_margin(
+            s_pos_flat, s_comp_flat, margin_flat = _unit_margin(
                 emb_norm.reshape(BK, T * N4, self.comp_dim),
                 anc_proto,
                 anc_valid,
@@ -1189,7 +1224,17 @@ def build_decoder_object_bank(
     return None
 
 
+def _fp32_writer(fn):
+    @functools.wraps(fn)
+    def write(*, mask_logits, **kwargs):
+        with torch.autocast(device_type=mask_logits.device.type, enabled=False):
+            return fn(mask_logits=mask_logits, **kwargs)
+
+    return write
+
+
 @torch.no_grad()
+@_fp32_writer
 def update_object_bank_post_chunk(
     *,
     mode: str,
@@ -1243,16 +1288,23 @@ def update_object_bank_post_chunk(
         occ_bkt = occ_det.permute(0, 2, 1).contiguous().reshape(BK, T)
     else:
         occ_bkt = occ_det.reshape(BK, T)
-    p_occ = torch.sigmoid(torch.nan_to_num(occ_bkt, nan=0.0).clamp(-20.0, 20.0))
+    frame_eligible = torch.isfinite(occ_bkt)
+    p_occ = torch.sigmoid(torch.where(frame_eligible, occ_bkt, 0.0).clamp(-20.0, 20.0))
 
     if pred_iou is not None:
         pi_det = pred_iou.detach().float()
         if pi_det.ndim == 3 and pi_det.shape[1] == T and pi_det.shape[2] == K:
-            iou_bkt = pi_det.permute(0, 2, 1).contiguous().reshape(BK, T).clamp(0.0, 1.0)
+            iou_bkt = pi_det.permute(0, 2, 1).contiguous().reshape(BK, T)
         else:
-            iou_bkt = pi_det.reshape(BK, T).clamp(0.0, 1.0)
+            iou_bkt = pi_det.reshape(BK, T)
     else:
         iou_bkt = p_occ
+
+    frame_eligible &= torch.isfinite(iou_bkt)
+    iou_bkt = iou_bkt.clamp(0.0, 1.0)
+    features = dec_out if norm_mode == "decoder_compic2" else mid_out
+    if features is not None and "admit_prob" in features:
+        frame_eligible &= torch.isfinite(features["admit_prob"].detach().reshape(BK, T))
 
     if incoming_state is not None and (incoming_state.mode != norm_mode or incoming_state.prompt_proto.size(0) != BK):
         raise ValueError("Object-bank mode or batch geometry changed within episode")
@@ -1280,10 +1332,10 @@ def update_object_bank_post_chunk(
         w_tok_dec = dec_out["writer_tok"].detach().float()  # [BK, T, H4, W4, C_c]
         H4, W4, C_c = int(w_tok_dec.shape[2]), int(w_tok_dec.shape[3]), int(w_tok_dec.shape[4])
         if state.dec_fg_valid is not None and state.dec_fg_proto is not None:
-            state.dec_fg_proto = torch.where(
-                state.dec_fg_valid.unsqueeze(-1), state.dec_fg_proto, dec_out["live_prompt_proto"].detach().float()
-            )
-            state.dec_fg_valid |= dec_out["live_prompt_valid"].detach().bool()
+            live = dec_out["live_prompt_proto"].detach().float()
+            seed = ~state.dec_fg_valid & dec_out["live_prompt_valid"].detach().bool() & _valid_descriptor(live)
+            state.dec_fg_proto = torch.where(seed.unsqueeze(-1), live, state.dec_fg_proto)
+            state.dec_fg_valid |= seed
         state.global_frame_step += n
         if n == 0:
             return state
@@ -1299,13 +1351,15 @@ def update_object_bank_post_chunk(
             bg_cand_w = (1.0 - p_s4[:, offset]) * (s_pos_dec[:, t_i] > 0.35).float()
             bg_mass = bg_cand_w.sum(dim=-1, keepdim=True)
             for b_i in range(BK):
-                if (state.dec_fg_valid is not None and bool(state.dec_fg_valid[b_i, 0])
+                if (bool(frame_eligible[b_i, t_i]) and state.dec_fg_valid is not None and bool(state.dec_fg_valid[b_i, 0])
                         and float(bg_mass[b_i].item()) > 1e-2 and state.dec_comp_protos is not None
                         and state.dec_comp_protos.size(1) and state.dec_comp_valid is not None
                         and state.dec_comp_strength is not None):
                     cand = (bg_cand_w[b_i].unsqueeze(0) @ w_tok_dec[b_i, t_i].reshape(H4 * W4, C_c)) / float(
                         bg_mass[b_i].item()
                     )
+                    if not bool(_valid_descriptor(cand)):
+                        continue
                     cand = _safe_l2_norm_fp32(cand).squeeze(0)
                     if bool(state.dec_fg_valid[b_i, 0].item()) and state.dec_fg_proto is not None:
                         if float(torch.dot(cand, state.dec_fg_proto[b_i, 0]).item()) > max_anchor_sim_cap:
@@ -1323,13 +1377,16 @@ def update_object_bank_post_chunk(
         return state
 
     # Seed immutable chunk-0 prompt & parts ONCE if not yet initialized
-    saved = state.prompt_valid.unsqueeze(-1)
+    prompt = mid_out["live_prompt_proto"].detach().float()
     parts = mid_out["live_part_protos"].detach().float()
-    state.prompt_proto = torch.where(saved, state.prompt_proto, mid_out["live_prompt_proto"].detach().float())
-    state.immutable_part_protos = torch.where(saved, state.immutable_part_protos, parts)
-    state.slow_part_protos = torch.where(saved, state.slow_part_protos, parts)
-    state.part_valid = torch.where(state.prompt_valid, state.part_valid, mid_out["live_part_valid"].detach().bool())
-    state.prompt_valid |= mid_out["live_prompt_valid"].detach().bool()
+    seed = ~state.prompt_valid & mid_out["live_prompt_valid"].detach().bool() & _valid_descriptor(prompt)
+    state.prompt_proto = torch.where(seed.unsqueeze(-1), prompt, state.prompt_proto)
+    state.prompt_valid |= seed
+    seed_parts = (~state.part_valid & state.prompt_valid & mid_out["live_part_valid"].detach().bool()
+                  & _valid_descriptor(parts))
+    state.immutable_part_protos = torch.where(seed_parts.unsqueeze(-1), parts, state.immutable_part_protos)
+    state.slow_part_protos = torch.where(seed_parts.unsqueeze(-1), parts, state.slow_part_protos)
+    state.part_valid |= seed_parts
     if n == 0:
         return state
 
@@ -1345,6 +1402,8 @@ def update_object_bank_post_chunk(
             )
             for offset, t_i in enumerate(range(start, T)):
                 for b_i in range(BK):
+                    if not bool(frame_eligible[b_i, t_i]):
+                        continue
                     q_rel = 0.5 * float(p_occ[b_i, t_i].item()) + 0.5 * float(iou_bkt[b_i, t_i].item())
                     if q_rel >= 0.70 and float(p_s16[b_i, offset].sum().item()) > 0.25 and bool(state.part_valid[b_i].any().item()):
                         z_f = w_tok[b_i, t_i].reshape(N, D_b)
@@ -1420,6 +1479,8 @@ def update_object_bank_post_chunk(
                         )
 
             # 2. Evaluate foreground candidate & positive admission / cancel-on-reacquisition
+            if not bool(frame_eligible[b_i, t_i]):
+                continue
             fg_w = p_s16[b_i, offset]
             fg_mass = float(fg_w.sum().item())
             occ_p = float(p_occ[b_i, t_i].item())
@@ -1431,7 +1492,10 @@ def update_object_bank_post_chunk(
             s_anc = -1.0
             c_pos = torch.zeros((D_b,), device=w_tok.device, dtype=torch.float32)
             if fg_mass > 1e-3:
-                c_pos = _safe_l2_norm_fp32((fg_w.unsqueeze(0) @ z_frame)).squeeze(0)
+                raw_pos = fg_w @ z_frame
+                if not bool(_valid_descriptor(raw_pos)):
+                    continue
+                c_pos = _safe_l2_norm_fp32(raw_pos)
                 anc_sims: list[float] = []
                 if bool(state.prompt_valid[b_i, 0].item()):
                     anc_sims.append(float(torch.dot(c_pos, state.prompt_proto[b_i, 0]).item()))
@@ -1515,13 +1579,6 @@ def update_object_bank_post_chunk(
                             state.long_qual[b_i, l_slot] = float(q_rel)
                             state.long_step[b_i, l_slot] = cur_step
                             state.long_valid[b_i, l_slot] = True
-            elif fg_mass > 1e-3 and 0.28 <= occ_p < 0.48 and s_anc >= 0.35:
-                # Provisional positive re-entry slot (never contaminates long-term positive bank!)
-                state.prov_pos_protos[b_i, 0] = state.prov_pos_protos[b_i, 1].clone()
-                state.prov_pos_valid[b_i, 0] = state.prov_pos_valid[b_i, 1].clone()
-                state.prov_pos_protos[b_i, 1].copy_(c_pos)
-                state.prov_pos_valid[b_i, 1] = True
-                state.occ_streak[b_i] += 1
             else:
                 state.occ_streak[b_i] += 1
 
@@ -1531,18 +1588,16 @@ def update_object_bank_post_chunk(
                 bg_w = (1.0 - fg_w) * (sp_frame > 0.30).float() * torch.relu(sp_frame)
                 bg_mass = float(bg_w.sum().item())
                 if bg_mass > 1e-2:
-                    d_cand = _safe_l2_norm_fp32((bg_w.unsqueeze(0) @ z_frame)).squeeze(0)
+                    raw_neg = bg_w @ z_frame
+                    if not bool(_valid_descriptor(raw_neg)):
+                        continue
+                    d_cand = _safe_l2_norm_fp32(raw_neg)
                     c_cent = (bg_w.unsqueeze(0) @ coords_flat).squeeze(0) / bg_mass
 
-                    # Hard immutable-anchor similarity cap: prevents missed reappearances from poisoning DRM!
-                    imm_sims: list[float] = []
-                    if bool(state.prompt_valid[b_i, 0].item()):
-                        imm_sims.append(float(torch.dot(d_cand, state.prompt_proto[b_i, 0]).item()))
-                    if bool(state.part_valid[b_i].any().item()):
-                        valid_imm_p = state.immutable_part_protos[b_i][state.part_valid[b_i]]
-                        imm_sims.append(float((valid_imm_p @ d_cand).amax().item()))
-                    # A colliding candidate must not immediately reinsert a purged distractor.
-                    if (not imm_sims or max(imm_sims) > float(max_anchor_sim_cap)
+                    # Normalizing a blend can raise its cosine above BOTH inputs.
+                    anchors = torch.cat((state.prompt_proto[b_i], state.immutable_part_protos[b_i]))
+                    anchors = anchors[torch.cat((state.prompt_valid[b_i], state.part_valid[b_i]))]
+                    if (not anchors.size(0) or not bool((anchors @ d_cand).amax() <= max_anchor_sim_cap)
                             or (occ_p >= 0.55 and s_anc >= 0.45
                                 and float(torch.dot(d_cand, c_pos)) >= cancel_reacq_sim)):
                         continue
@@ -1558,6 +1613,8 @@ def update_object_bank_post_chunk(
                         best_d_idx = int(d_sims.argmax().item())
                         if float(d_sims[best_d_idx].item()) >= 0.84:
                             blended_d = _safe_l2_norm_fp32(0.8 * state.drm_protos[b_i, best_d_idx] + 0.2 * d_cand)
+                            if not bool((anchors @ blended_d).amax() <= max_anchor_sim_cap):
+                                continue
                             state.drm_protos[b_i, best_d_idx].copy_(blended_d)
                             state.drm_strength[b_i, best_d_idx] = min(
                                 1.0, float(state.drm_strength[b_i, best_d_idx].item()) + 0.25
@@ -1583,6 +1640,8 @@ def update_object_bank_post_chunk(
                         blended_p = _safe_l2_norm_fp32(
                             0.65 * state.prov_neg_protos[b_i, matched_prov_idx] + 0.35 * d_cand
                         )
+                        if not bool((anchors @ blended_p).amax() <= max_anchor_sim_cap):
+                            continue
                         state.prov_neg_protos[b_i, matched_prov_idx].copy_(blended_p)
                         state.prov_neg_centroid[b_i, matched_prov_idx].copy_(
                             0.5 * state.prov_neg_centroid[b_i, matched_prov_idx] + 0.5 * c_cent
@@ -1636,6 +1695,9 @@ def compute_objbank_writer_aux_loss(
     ignore_pixel_mask: torch.Tensor | None = None,
     unknown_void_frames: torch.Tensor | None = None,
     valid_objects: torch.Tensor | None = None,
+    occ_void_absent_guard: bool = False,
+    sample_weights: torch.Tensor | None = None,
+    sync_ddp_denoms: bool = False,
     contrastive_weight: float = 0.40,
     margin_weight: float = 0.35,
     admission_weight: float = 0.25,
@@ -1665,22 +1727,28 @@ def compute_objbank_writer_aux_loss(
     BK = B * K
 
     with torch.amp.autocast(device_type=dev.type, enabled=False):
-        tm = target_masks.float()
-        if tm.ndim == 5 and tm.shape[2] == K:
-            gt_bkt = tm.permute(0, 2, 1, 3, 4).contiguous().reshape(BK, T, H, W)
-        else:
-            gt_bkt = tm.reshape(BK, T, H, W)
-        gt_bin = (gt_bkt > 0.5).float()
+        # Keep full-resolution masks boolean in native B,T,K order. Reorder only
+        # after spatial reduction, so multi-object batches need no FP32 transpose.
+        def as_btk(x: torch.Tensor) -> torch.Tensor:
+            if x.ndim == 4 and x.shape[:2] == (B, T):
+                x = x.unsqueeze(2)
+            if x.ndim == 5 and x.shape[:2] == (B, T):
+                return x.expand(B, T, K, H, W)
+            return x.reshape(B, K, T, H, W).transpose(1, 2)
 
+        def as_bkt(x: torch.Tensor) -> torch.Tensor:
+            return x.transpose(1, 2).reshape(BK, T, *x.shape[3:])
+
+        gt_clean = as_btk(target_masks) > 0.5
+        valid_pix = None
         if ignore_pixel_mask is not None:
-            ig = ignore_pixel_mask.bool()
-            if ig.shape[2] == 1 and K > 1:
-                ig = ig.expand(B, T, K, H, W)
-            valid_pix = (~ig.permute(0, 2, 1, 3, 4).contiguous().reshape(BK, T, H, W)).float()
-        else:
-            valid_pix = torch.ones_like(gt_bin)
-
-        gt_clean = gt_bin * valid_pix
+            valid_pix = ~as_btk(ignore_pixel_mask).bool()
+            gt_clean &= valid_pix
+        weights = torch.ones((B,), device=dev, dtype=torch.float64)
+        if sample_weights is not None:
+            sw = sample_weights.detach().to(device=dev, dtype=torch.float64).reshape(B)
+            weights = torch.where(torch.isfinite(sw) & (sw > 0), sw, 0.0)
+        weights = weights.repeat_interleave(K)[:, None]
         frame_valid = torch.ones((B, T), device=dev, dtype=torch.bool)
         if valid_frame_mask is not None:
             frame_valid = frame_valid & valid_frame_mask.to(device=dev, dtype=torch.bool)
@@ -1688,26 +1756,25 @@ def compute_objbank_writer_aux_loss(
             frame_valid = frame_valid & supervise_frame_mask.to(device=dev, dtype=torch.bool)
         if unknown_void_frames is not None:
             frame_valid = frame_valid & (~unknown_void_frames.to(device=dev, dtype=torch.bool))
-        # Also require at least one non-ignore pixel in the frame (`CF-5` void hygiene)
-        has_valid_pix = valid_pix.reshape(BK, T, H * W).sum(dim=-1) > 0
-        fv_bkt = frame_valid.unsqueeze(1).expand(B, K, T).reshape(BK, T) & has_valid_pix
-        if valid_objects is not None and valid_objects.numel() == BK:
-            fv_bkt = fv_bkt & valid_objects.reshape(BK, 1).to(device=dev, dtype=torch.bool)
-
-        gt_fg_cnt = gt_clean.reshape(BK, T, H * W).sum(dim=-1)
-        gt_vis = fv_bkt & (gt_fg_cnt > 0.5)
-
-        # Detached predicted IoU target for calibrating the deployable writer admission head
-        pred_p = torch.sigmoid(torch.nan_to_num(mask_logits.detach().float(), nan=0.0).clamp(-20.0, 20.0))
-        pred_bkt = pred_p.permute(0, 2, 1, 3, 4).contiguous().reshape(BK, T, H, W) * valid_pix
-        inter = (pred_bkt * gt_clean).reshape(BK, T, H * W).sum(dim=-1)
-        union = (pred_bkt + gt_clean - pred_bkt * gt_clean).reshape(BK, T, H * W).sum(dim=-1)
-        true_iou = torch.where(gt_vis, inter / union.clamp_min(1e-4), torch.zeros_like(inter)).clamp(0.0, 1.0)
+        fv_bkt = frame_valid.repeat_interleave(K, dim=0) & (weights > 0)
+        if valid_objects is not None:
+            fv_bkt &= valid_objects.reshape(BK, 1).to(device=dev, dtype=torch.bool)
+        has_fg = as_bkt(gt_clean.any(dim=(-2, -1)))
+        if valid_pix is not None:
+            fv_bkt &= as_bkt(valid_pix.any(dim=(-2, -1)))
+            if occ_void_absent_guard:
+                fv_bkt &= has_fg | as_bkt(valid_pix.all(dim=(-2, -1)))
+        gt_vis = fv_bkt & has_fg
 
         source_dict = objbank_aux.get("mid") or objbank_aux.get("dec") or {}
-        loss_contrastive = zero
-        loss_margin = zero
-        loss_admission = zero
+        # Pack all four terms into one collective, even on ranks with no labels.
+        nums = [zero] * 4
+        dens = [zero] * 4
+
+        def accumulate(index: int, values: torch.Tensor, mask: torch.Tensor) -> None:
+            w = weights * mask
+            nums[index] = (values * w).sum()
+            dens[index] = w.sum()
 
         w_tok = source_dict.get("writer_tok")
         p_proto = source_dict.get("live_prompt_proto")
@@ -1719,11 +1786,16 @@ def compute_objbank_writer_aux_loss(
         if isinstance(w_tok, torch.Tensor) and isinstance(p_proto, torch.Tensor) and isinstance(p_valid, torch.Tensor):
             Hp, Wp, D_w = int(w_tok.shape[2]), int(w_tok.shape[3]), int(w_tok.shape[4])
             Nw = Hp * Wp
-            w_flat = _safe_l2_norm_fp32(w_tok).reshape(BK, T, Nw, D_w)
+            # Both producers already normalize writer tokens and live anchors.
+            w_flat = w_tok.float().reshape(BK, T, Nw, D_w)
 
-            gt_low = F.interpolate(gt_clean.reshape(BK * T, 1, H, W), size=(Hp, Wp), mode="area").reshape(BK, T, Nw)
-            vp_low = F.interpolate(valid_pix.reshape(BK * T, 1, H, W), size=(Hp, Wp), mode="area").reshape(BK, T, Nw)
-            fg_w = gt_low * vp_low
+            def area(x: torch.Tensor) -> torch.Tensor:
+                low = F.interpolate(x.reshape(-1, 1, H, W).float(), size=(Hp, Wp), mode="area")
+                return as_bkt(low.reshape(B, T, K, Nw))
+
+            gt_low = area(gt_clean)
+            vp_low = area(valid_pix) if valid_pix is not None else torch.ones_like(gt_low)
+            fg_w = gt_low
             fg_m = fg_w.sum(dim=-1, keepdim=True)
             vis_low = gt_vis & (fg_m.squeeze(-1) > 1e-3) & p_valid.reshape(BK, 1).to(device=dev, dtype=torch.bool)
 
@@ -1733,7 +1805,7 @@ def compute_objbank_writer_aux_loss(
             w_pos = _safe_l2_norm_fp32(w_pos)
 
             if isinstance(part_protos, torch.Tensor) and isinstance(part_valid, torch.Tensor):
-                anc_all = torch.cat([_safe_l2_norm_fp32(p_proto), _safe_l2_norm_fp32(part_protos)], dim=1)
+                anc_all = torch.cat([p_proto.float(), part_protos.float()], dim=1)
                 anc_val = torch.cat(
                     [
                         p_valid.to(device=dev, dtype=torch.bool),
@@ -1742,31 +1814,22 @@ def compute_objbank_writer_aux_loss(
                     dim=1,
                 )
             else:
-                anc_all = _safe_l2_norm_fp32(p_proto)
+                anc_all = p_proto.float()
                 anc_val = p_valid.to(device=dev, dtype=torch.bool)
 
-            sim_pos_anc, _, _ = compute_finite_spherical_margin(w_pos, anc_all, anc_val, tau=1.0)
+            sim_pos_anc, _, _ = _unit_margin(w_pos, anc_all, anc_val, tau=1.0)
             # Exclude t=0 self-match when T > 1 so writer trains on temporal propagation/reappearance!
             t_mask = torch.ones((BK, T), device=dev, dtype=torch.bool)
             if T > 1:
                 t_mask[:, 0] = False
             eff_vis = vis_low & t_mask
-            vis_denom = eff_vis.float().sum().clamp_min(1.0)
-            loss_contrastive = ((1.0 - sim_pos_anc) * eff_vis.float()).sum() / vis_denom
+            accumulate(0, 1.0 - sim_pos_anc, eff_vis)
 
-            # Hard distractor / background prototype margin supervision
+            bg_w = (vp_low - gt_low).clamp_min(0.0)
             if distractor_mask is not None:
-                dm = distractor_mask.float()
-                if dm.shape[2] == 1 and K > 1:
-                    dm = dm.expand(B, T, K, H, W)
-                dm_bkt = dm.permute(0, 2, 1, 3, 4).contiguous().reshape(BK, T, H, W) * valid_pix
-                bg_src = F.interpolate(dm_bkt.reshape(BK * T, 1, H, W), size=(Hp, Wp), mode="area").reshape(BK, T, Nw)
-                # Fallback to non-target background where distractor_mask is empty
-                has_dm = bg_src.sum(dim=-1, keepdim=True) > 1e-3
-                bg_fallback = ((1.0 - gt_low).clamp(0.0, 1.0)) * vp_low
-                bg_w = torch.where(has_dm, bg_src, bg_fallback)
-            else:
-                bg_w = ((1.0 - gt_low).clamp(0.0, 1.0)) * vp_low
+                dm = as_btk(distractor_mask)
+                bg_src = area(dm if valid_pix is None else dm * valid_pix)
+                bg_w = torch.where(bg_src.sum(-1, keepdim=True) > 1e-3, bg_src, bg_w)
 
             bg_m = bg_w.sum(dim=-1, keepdim=True)
             has_bg = fv_bkt & (bg_m.squeeze(-1) > 1e-3) & p_valid.reshape(BK, 1).to(device=dev, dtype=torch.bool)
@@ -1774,32 +1837,45 @@ def compute_objbank_writer_aux_loss(
                 1e-4
             )
             w_neg = _safe_l2_norm_fp32(w_neg)
-            sim_neg_anc, _, _ = compute_finite_spherical_margin(w_neg, anc_all, anc_val, tau=1.0)
+            sim_neg_anc, _, _ = _unit_margin(w_neg, anc_all, anc_val, tau=1.0)
 
             pair_mask = eff_vis & has_bg
             pair_hinge = F.relu(0.35 - (sim_pos_anc - sim_neg_anc))
             abs_neg_mask = (~gt_vis) & has_bg
             abs_hinge = F.relu(sim_neg_anc - 0.15)
-            margin_num = (pair_hinge * pair_mask.float()).sum() + 0.5 * (abs_hinge * abs_neg_mask.float()).sum()
-            margin_den = (pair_mask.float().sum() + 0.5 * abs_neg_mask.float().sum()).clamp_min(1.0)
-            loss_margin = margin_num / margin_den
+            accumulate(1, torch.where(pair_mask, pair_hinge, abs_hinge),
+                       pair_mask.float() + 0.5 * abs_neg_mask.float())
 
         if isinstance(admit_logit, torch.Tensor):
-            adm_pred = torch.sigmoid(admit_logit.float().reshape(BK, T))
-            adm_err = F.smooth_l1_loss(adm_pred, true_iou, reduction="none", beta=0.1)
-            adm_den = fv_bkt.float().sum().clamp_min(1.0)
-            loss_admission = (adm_err * fv_bkt.float()).sum() / adm_den
+            # Soft IoU over labeled pixels only. Reuse one detached FP32 buffer.
+            pred = torch.nan_to_num(mask_logits.detach(), nan=0.0).float().clamp_(-20.0, 20.0).sigmoid_()
+            if valid_pix is not None:
+                pred.mul_(valid_pix)
+            pred_mass = pred.sum((-2, -1))
+            inter = pred.mul_(gt_clean).sum((-2, -1))
+            union = pred_mass - inter + gt_clean.sum((-2, -1), dtype=torch.float32)
+            true_iou = as_bkt(inter / union.clamp_min(1e-4)).clamp(0.0, 1.0)
+            adm_z = torch.where(fv_bkt, admit_logit.float().reshape(BK, T), 0.0)
+            adm_err = F.smooth_l1_loss(adm_z.sigmoid(), true_iou, reduction="none", beta=0.1)
+            accumulate(2, adm_err, fv_bkt)
 
-        loss_presence = zero
         dec_dict = objbank_aux.get("dec") or {}
         aux_pres_logit = dec_dict.get("aux_presence_logit")
         if isinstance(aux_pres_logit, torch.Tensor):
-            pres_z = aux_pres_logit.float().reshape(BK, T)
-            pres_target = gt_vis.float()
-            bce = F.binary_cross_entropy_with_logits(pres_z, pres_target, reduction="none")
-            pres_den = fv_bkt.float().sum().clamp_min(1.0)
-            loss_presence = (bce * fv_bkt.float()).sum() / pres_den
+            pres_z = torch.where(fv_bkt, aux_pres_logit.float().reshape(BK, T), 0.0)
+            bce = F.binary_cross_entropy_with_logits(pres_z, gt_vis.float(), reduction="none")
+            accumulate(3, bce, fv_bkt)
 
+        num, den = torch.stack(nums).double(), torch.stack(dens).double()
+        if sync_ddp_denoms and dist.is_available() and dist.is_initialized():
+            packed = torch.stack((num.detach(), den))
+            dist.all_reduce(packed)
+            # Report the global mean on each rank. DDP averages gradients, so
+            # each local numerator contributes world_size / global_weight.
+            num = packed[0] + (num - num.detach()) * dist.get_world_size()
+            den = packed[1]
+        means = (num / torch.where(den > 0, den, 1.0)).float()
+        loss_contrastive, loss_margin, loss_admission, loss_presence = means.unbind()
         total_aux = (
             float(contrastive_weight) * loss_contrastive
             + float(margin_weight) * loss_margin

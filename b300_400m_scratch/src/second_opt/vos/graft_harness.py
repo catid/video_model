@@ -437,12 +437,13 @@ def additive_load_donor_model(
     *,
     declared_new_keys: Iterable[str] | None = None,
     allowed_graft_prefixes: Sequence[str] | None = None,
+    expect_same_arm: bool | None = None,
 ) -> dict[str, Any]:
     """Load `donor_state_dict` into `live_model` enforcing Astra-6.3 T3 §4.11.B exact membership & shape contract.
 
     Contract enforced BEFORE any weight mutation:
       1. `unexpected == set(donor_state_dict) - set(live_state) == empty`
-      2. `missing == set(live_state) - set(donor_state_dict) == set(declared_new_keys)`
+      2. Exactly the declared keys are missing (new graft), or none (same-arm resume).
       3. `tuple(donor_state_dict[k].shape) == tuple(live_state[k].shape)` for EVERY `k in donor_state_dict`
     """
     raw = unwrap_raw_module(live_model)
@@ -480,7 +481,8 @@ def additive_load_donor_model(
         )
 
     missing = live_keys - donor_keys
-    if missing != declared:
+    same_arm = bool(declared) and not missing and declared <= donor_keys
+    if not same_arm and missing != declared:
         undeclared_missing = sorted(missing - declared)
         collided_declared = sorted(declared - missing)
         raise ValueError(
@@ -488,6 +490,9 @@ def additive_load_donor_model(
             f"undeclared_missing={undeclared_missing[:20]}, "
             f"declared_present_in_donor={collided_declared[:20]}"
         )
+
+    if expect_same_arm is not None and expect_same_arm != same_arm:
+        raise ValueError("Graft model keys and saved graft optimizer disagree")
 
     shape_mismatches: list[str] = []
     for k in sorted(donor_keys):
@@ -504,15 +509,16 @@ def additive_load_donor_model(
         )
 
     inc = raw.load_state_dict(dict(donor_state_dict), strict=False)
-    if set(inc.unexpected_keys) or set(inc.missing_keys) != declared:
+    if set(inc.unexpected_keys) or set(inc.missing_keys) != missing:
         raise RuntimeError(
             f"Post-load invariant violation: missing={inc.missing_keys}, unexpected={inc.unexpected_keys}"
         )
 
     return {
         "loaded_donor_count": len(donor_keys),
-        "missing_graft_count": len(declared),
-        "missing_graft_keys": sorted(declared),
+        "same_arm_resume": same_arm,
+        "missing_graft_count": len(missing),
+        "missing_graft_keys": sorted(missing),
         "unexpected_keys": [],
     }
 
@@ -957,6 +963,9 @@ def validate_donor_optimizer_state_dict(
         if not isinstance(sd, Mapping) or "param_groups" not in sd or "state" not in sd:
             raise ValueError(f"Malformed saved optimizer state_dict for leaf {path!r}")
         live_opt = live_leaves[path]
+        adam = isinstance(live_opt, (torch.optim.Adam, torch.optim.AdamW)) or type(live_opt).__name__ in (
+            "CAdamW", "CautiousAdamW",
+        )
         saved_groups = sd["param_groups"]
         live_groups = live_opt.param_groups
         if len(saved_groups) != len(live_groups):
@@ -980,14 +989,20 @@ def validate_donor_optimizer_state_dict(
                 )
             for pos_i, (pid, p_live) in enumerate(zip(s_pids, l_params)):
                 st_entry = state_map.get(pid)
-                if st_entry is None and not legacy:
+                if st_entry is None and not legacy and not adam:
                     continue
                 if not isinstance(st_entry, Mapping) or (legacy and not any(
                     isinstance(st_entry.get(k), torch.Tensor) for k in ("exp_avg", "momentum_buffer")
                 )):
                     raise ValueError(f"Missing optimizer state on {path!r} parameter {pid}")
+                if adam:
+                    for name in ("exp_avg", "exp_avg_sq"):
+                        if not isinstance(st_entry.get(name), torch.Tensor):
+                            raise ValueError(f"Missing {name} on {path!r} parameter {pid}")
                 for mk in moment_keys:
                     m_t = st_entry.get(mk)
+                    if mk in st_entry and (not isinstance(m_t, torch.Tensor) or not torch.isfinite(m_t).all()):
+                        raise ValueError(f"Invalid or nonfinite moment {mk!r} on {path!r} parameter {pid}")
                     expected = tuple(p_live.shape)
                     if mk == "momentum_buffer" and type(live_opt).__name__ == "NorMuonOptimizer" and p_live.ndim > 2:
                         expected = (p_live.shape[0], math.prod(p_live.shape[1:]))
@@ -1031,6 +1046,7 @@ class GraftAdamW(torch.optim.AdamW):
         self.skip_on_nonfinite: bool = bool(skip_on_nonfinite)
         self._fused_clip_scale: torch.Tensor | None = None
         self._skip_next_step: bool = False
+        self._preflight_passed = False
         self.last_step_skipped: bool = False
         self.skipped_steps: int = 0
         self.completed_steps: int = 0
@@ -1047,9 +1063,11 @@ class GraftAdamW(torch.optim.AdamW):
         return self.param_groups
 
     def set_fused_clip_scale(self, clip_scale: torch.Tensor | None) -> None:
+        self._preflight_passed = False
         self._fused_clip_scale = clip_scale
 
     def set_skip_next_step(self, skip: bool = True) -> None:
+        self._preflight_passed = False
         self._skip_next_step = bool(skip)
 
     def on_precision_switch(self, *_args: Any, **_kwargs: Any) -> int:
@@ -1089,9 +1107,7 @@ class GraftAdamW(torch.optim.AdamW):
                 if "step" in st and isinstance(st["step"], torch.Tensor):
                     st["step"] = st["step"].detach().to(device="cpu", dtype=torch.float32).clone()
 
-    def should_skip(self) -> bool:
-        if self._skip_next_step:
-            return True
+    def _finite_checks(self) -> list[torch.Tensor]:
         checks = []
         if self._fused_clip_scale is not None:
             scale = self._fused_clip_scale.detach().reshape(())
@@ -1099,9 +1115,18 @@ class GraftAdamW(torch.optim.AdamW):
         if self.skip_on_nonfinite:
             checks.extend(torch.isfinite(p.grad).all() for g in self.param_groups
                           for p in g["params"] if p.grad is not None)
+        return checks
+
+    def should_skip(self) -> bool:
+        if self._skip_next_step:
+            return True
+        if self._preflight_passed:
+            return False
+        checks = self._finite_checks()
         return bool(checks) and not bool(torch.stack(checks).all().item())
 
     def record_skip(self) -> None:
+        self._preflight_passed = False
         self._skip_next_step = False
         self.last_step_skipped = True
         self.skipped_steps += 1
@@ -1110,6 +1135,7 @@ class GraftAdamW(torch.optim.AdamW):
     def step(self, closure: Callable[[], float] | None = None) -> float | None:  # type: ignore[override]
         loss: float | None = None
         if closure is not None:
+            self._preflight_passed = False
             with torch.enable_grad():
                 loss = float(closure())
 
@@ -1117,6 +1143,7 @@ class GraftAdamW(torch.optim.AdamW):
             self.record_skip()
             return loss
 
+        self._preflight_passed = False
         active = [p for g in self.param_groups for p in g["params"] if p.grad is not None]
         if not active:
             self.last_step_skipped = False
@@ -1153,14 +1180,22 @@ def skip_training_step(graft_opt: GraftAdamW | None, raw_model: nn.Module, loss_
         if getattr(zclip, "is_g18_decoupled", False):
             clip_scale_slot = zclip.adamw.clip_scale
         graft_opt.set_fused_clip_scale(clip_scale_slot if zclip_pass1_fused else None)
-        if graft_opt.should_skip():
+        checks = graft_opt._finite_checks()
+        if checks:
+            ok = ok & torch.stack(checks).all()
+        if graft_opt._skip_next_step:
             ok.zero_()
     if getattr(zclip, "last_step_skipped", False):
         ok.zero_()
     bad = (~ok).to(torch.int32)
     if distributed:
         dist.all_reduce(bad, op=dist.ReduceOp.MAX)
-    return bool(bad.item())
+    skip = bool(bad.item())
+    if graft_opt is not None:
+        # HybridOptimizer checks again before donor mutation, then calls step().
+        # Both consume this decision without another device-to-host sync.
+        graft_opt._preflight_passed = not skip
+    return skip
 
 
 def build_graft_param_groups(
@@ -1939,6 +1974,7 @@ class SequentialTrainingChunks:
                  chunks: int, quota_pool: Any = None) -> None:
         if not 0 < fraction <= 1 or chunks < 2:
             raise ValueError("Sequential carry needs 0 < fraction <= 1 and at least two chunks")
+        self.mode = mode
         self.t = int(dataset.t_len)
         self.chunks = chunks
         self.rank = rank
@@ -1964,6 +2000,71 @@ class SequentialTrainingChunks:
         self.cursor = 0
         self.pending: dict[int, tuple[Any, ...]] = {}
 
+    def _make_sampler(self, micro: int, batch_size: int) -> MatchedSequentialChunkSampler:
+        return MatchedSequentialChunkSampler(
+            self.records, rank=self.rank, seed=self.seed + 7919 * micro, batch_size=batch_size,
+            t_len=self.t, num_chunks=self.chunks, carry_frac=1.0,
+        )
+
+    def _geometry(self) -> tuple[Any, ...]:
+        return self.rank, self.seed, self.mode, self.fraction, self.chunks, self.t
+
+    def state_dict(self) -> dict[str, Any]:
+        """Snapshot a committed step using only weights_only-safe CPU tensors and primitives."""
+        if self.pending:
+            raise RuntimeError("Finish the sequential step before checkpointing")
+        carry = self.manager.state_dict()
+        for entry in carry["entries"]:
+            bank = entry["bank_state"]
+            if bank is not None:
+                entry["bank_state"] = {
+                    k: v.cpu() if isinstance(v, torch.Tensor) else v for k, v in vars(bank).items()
+                }
+        return {
+            "geometry": self._geometry(), "cursor": self.cursor, "carry": carry,
+            "samplers": {i: {"batch_size": s.batch_size, "state": s.state_dict()}
+                         for i, s in self.samplers.items()},
+        }
+
+    def load_state_dict(self, state: Mapping[str, Any], *, device: torch.device | str = "cpu") -> None:
+        from second_opt.vos.object_bank_v1 import ObjectBankState
+
+        if self.pending or tuple(state["geometry"]) != self._geometry():
+            raise ValueError("Sequential carry configuration mismatch or unfinished step")
+        samplers = {}
+        expected = {}
+        for micro, saved in state["samplers"].items():
+            sampler = self._make_sampler(int(micro), int(saved["batch_size"]))
+            sampler.load_state_dict(saved["state"])
+            for slot, (record, aug, chunk, _) in sampler._active_episodes.items():
+                if record not in self.records:
+                    raise ValueError("Sequential recording changed on resume")
+                key = ChunkStreamKey(record.video_id, record.obj_id, aug, self.rank,
+                                     int(micro) * sampler.batch_size + slot)
+                expected[key] = chunk
+            samplers[int(micro)] = sampler
+
+        carry = state["carry"]
+        entries = []
+        for entry in carry["entries"]:
+            key = ChunkStreamKey.from_tuple(entry["key"])
+            raw = entry["bank_state"]
+            if expected.pop(key, None) != entry["chunk_idx"] or (raw is not None) != self.manager.carry_state_enabled:
+                raise ValueError("Inconsistent sequential episode or bank")
+            bank = None
+            if raw is not None:
+                bank = ObjectBankState(**{
+                    k: v.to(device) if isinstance(v, torch.Tensor) else v for k, v in raw.items()
+                })
+                if bank.mode != self.mode:
+                    raise ValueError("Sequential bank mode changed on resume")
+            entries.append({**entry, "bank_state": bank})
+        if expected:
+            raise ValueError("Missing sequential predecessor on resume")
+        self.manager.load_state_dict({**carry, "entries": entries})
+        self.samplers = samplers
+        self.cursor = int(state["cursor"])
+
     def begin_step(self, step: int) -> bool:
         self.manager.begin_step(step)
         self.pending.clear()
@@ -1975,10 +2076,7 @@ class SequentialTrainingChunks:
         from second_opt.vos.data import VOSBatch, unpack_bitmasks_torch
 
         if micro not in self.samplers:
-            self.samplers[micro] = MatchedSequentialChunkSampler(
-                self.records, rank=self.rank, seed=self.seed + 7919 * micro, batch_size=batch_size,
-                t_len=self.t, num_chunks=self.chunks, carry_frac=1.0,
-            )
+            self.samplers[micro] = self._make_sampler(micro, batch_size)
         sampler = self.samplers[micro]
         if sampler.batch_size != batch_size:
             raise ValueError("Carry episode batch geometry changed")

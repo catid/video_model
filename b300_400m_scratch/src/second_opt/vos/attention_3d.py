@@ -7328,6 +7328,20 @@ class FlashAttention3D(nn.Module, _RoPECacheMixin):
         pooled_flat = pooled_4d.permute(0, 2, 3, 1).reshape(B, (T - 1) * H_k * W_k, C_in)
         return torch.cat((prefix_and_t0, pooled_flat), dim=1).contiguous()
 
+    def asym_topk_causal_mask(
+        self, thw: tuple[int, int, int], prefix: int, device: torch.device,
+    ) -> torch.Tensor:
+        """Frame IDs follow the physical KV order, even when L_kv happens to equal L_q."""
+        t, h, w = thw
+        stride = self.asym_kv_stride
+        pooled = ((h + stride - 1) // stride) * ((w + stride - 1) // stride)
+        rest = torch.arange(1, t, device=device)
+        first = rest.new_zeros(prefix + h * w)
+        q = torch.cat((first, rest.repeat_interleave(h * w)))
+        kv = torch.cat((first, rest.repeat_interleave(pooled),
+                        rest.repeat_interleave(min(self.asym_kv_topk_k, h * w))))
+        return (kv[None, :] <= q[:, None])[None, None]
+
     def build_asym_kv_topk(
         self,
         x_flat: torch.Tensor,
@@ -7459,7 +7473,8 @@ class FlashAttention3D(nn.Module, _RoPECacheMixin):
             raise ValueError(f"topk_idx shape {tuple(topk_idx.shape)} != expected {(B, T - 1, 'k_eff')}")
         k_eff = int(topk_idx.shape[2])
         L_topk = L_pool + (T - 1) * k_eff
-        if L_v0 == L_topk:
+        # At equal lengths the upstream full-resolution residual still needs packing.
+        if L_v0 == L_topk and L_v0 != L_full:
             return v0_resid
 
         if L_v0 == L_pool:
@@ -7899,8 +7914,8 @@ class FlashAttention3D(nn.Module, _RoPECacheMixin):
 
         # AsymKV-FA3D: full Q everywhere, full K/V on prefix + t=0 prompt, 2x2 pooled K/V on t>0
         # Guard min(H, W) >= asym_kv_min_hw (df2661a: default 24 prevents 256^2 16x16 -> 8x8 collapse!)
-        # Also disable AsymKV when causal attention is requested without an explicit attn_mask so
-        # L_q != L_kv never silently drops causality.
+        # Top-K constructs a packed causal mask below. Other asymmetric paths
+        # still require an explicit mask for causal attention.
         causal_req = self.is_causal if is_causal is None else bool(is_causal)
         use_asym = (
             self.asym_kv_pool
@@ -7908,7 +7923,8 @@ class FlashAttention3D(nn.Module, _RoPECacheMixin):
             and thw is not None
             and thw[0] > 1
             and min(thw[1], thw[2]) >= self.asym_kv_min_hw
-            and not (causal_req and attn_mask is None)
+            and not (causal_req and attn_mask is None
+                     and (self.asym_kv_topk_k <= 0 or salience_map is None))
         )
         kv_cos_sin: tuple[torch.Tensor, torch.Tensor] | None = None
         if use_asym:
@@ -7927,6 +7943,23 @@ class FlashAttention3D(nn.Module, _RoPECacheMixin):
         if use_asym:
             assert thw is not None
             if self.asym_kv_topk_k > 0 and salience_map is not None:
+                # A chronological block mask alone can expose pooled future keys.
+                # Preserve additional caller restrictions (including additive masks).
+                if causal_req or (attn_mask is not None and attn_mask.shape[-2] == L):
+                    allowed = self.asym_topk_causal_mask(thw, n_prefix_tokens, x_flat.device)
+                    if not causal_req and attn_mask is not None:
+                        # Dense noncausal masks (e.g. padding) can allow the prompt
+                        # to see later frames. Keep those masks unchanged per head.
+                        first_end = n_prefix_tokens + thw[1] * thw[2]
+                        future = attn_mask[..., n_prefix_tokens:first_end, first_end:]
+                        visible = future if future.dtype == torch.bool else future >= 0
+                        allowed = allowed | visible.any(dim=(-2, -1), keepdim=True)
+                    if attn_mask is None:
+                        attn_mask = allowed
+                    elif attn_mask.dtype == torch.bool:
+                        attn_mask = attn_mask & allowed
+                    else:
+                        attn_mask = attn_mask.masked_fill(~allowed, -torch.inf)
                 x_kv, kv_cos_sin, topk_idx = self.build_asym_kv_topk(
                     x_flat,
                     salience_map,

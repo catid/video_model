@@ -175,7 +175,8 @@ def test_pack_detached_rows():
 def test_v269_specs(tmp_path):
     launcher = runpy.run_path("/home/catid/second/scripts/run_vos_study.py")
     parser = train_vos.build_vos_arg_parser()
-    specs = sorted((ROOT / "results_vos/specs").glob("pr2_*.json"))
+    spec_dir = ROOT / "results_vos/specs"
+    specs = sorted([*spec_dir.glob("pr2_objbank_*.json"), *spec_dir.glob("pr2_screen_v269_*.json")])
     assert len(specs) == 11
     screens = set()
     count = 0

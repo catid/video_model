@@ -6050,6 +6050,35 @@ def _combine_binary_hflip_tta(
     return torch.log(p_clamped) - torch.log1p(-p_clamped)
 
 
+def _eval_bank_episode(
+    model: nn.Module, frames: torch.Tensor, prompt: torch.Tensor, window: int,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Each row is a separate video/view. Pin slot zero and emit each query once."""
+    t = frames.size(1)
+    # Fixed validation clips often fit in one training window. Give the second
+    # half a carried snapshot too, so short-clip EMA screening tests actual reads.
+    stride = max(1, window - 1 if t > window else t // 2)
+    state = None
+    masks, occ = [], []
+    for start in range(1, max(t, 2), stride):
+        stop = min(start + stride, t)
+        n_new = stop - start
+        # Backfill the short final window with context, never with future frames.
+        left = max(1, stop - stride)
+        clip = frames[:, :stop] if left == 1 else torch.cat((frames[:, :1], frames[:, left:stop]), dim=1)
+        out = model(clip, prompt, return_aux=False, objbank_state=state,
+                    update_objbank_state=True, objbank_update_last_n=n_new)
+        state = out["objbank_next_state"]
+        if state is None:
+            raise RuntimeError("Object-bank validation requires a post-chunk state")
+        keep = slice(None) if start == 1 else slice(-n_new, None)
+        masks.append(out["mask_logits"][:, keep])
+        if out.get("occ_logits") is not None:
+            occ.append(out["occ_logits"][:, keep])
+        del out
+    return torch.cat(masks, dim=1), torch.cat(occ, dim=1) if occ else None
+
+
 @torch.inference_mode()
 def _eval_forward_chunked(
     eval_model: nn.Module,
@@ -6059,7 +6088,19 @@ def _eval_forward_chunked(
     *,
     max_batch: int = 0,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
-    """Run `eval_model(frames, prompt, return_aux=False)` with optional OOM-safe batch micro-chunking."""
+    """Microbatch independent episodes, with chronological carry only for bank arms."""
+    config = getattr(_graft.unwrap_raw_module(eval_model), "config", None)
+    if getattr(config, "objbank_mode", "none") != "none":
+        window = int(getattr(config, "t_len", frames.size(1)))
+        size = max_batch if max_batch > 0 else frames.size(0)
+        with amp_ctx_factory():
+            outputs = [
+                _eval_bank_episode(eval_model, fr, pm, window)
+                for fr, pm in zip(frames.split(size), prompt.split(size))
+            ]
+        masks, occ = zip(*outputs)
+        return torch.cat(masks), torch.cat(occ) if all(x is not None for x in occ) else None
+
     B = int(frames.shape[0])
     mb = int(max_batch)
     if mb <= 0 or B <= mb:
@@ -6143,10 +6184,7 @@ def _eval_model_forward_tta(
             pm_s = prompt[i0:i1]
             fr_cat = torch.cat([fr_s, torch.flip(fr_s, dims=(-1,))], dim=0).contiguous()
             pm_cat = torch.cat([pm_s, torch.flip(pm_s, dims=(-1,))], dim=0).contiguous()
-            with amp_ctx_factory():
-                out_cat = eval_model(fr_cat, pm_cat, return_aux=False)
-            zc = out_cat["mask_logits"]
-            oc_t = out_cat.get("occ_logits")
+            zc, oc_t = _eval_forward_chunked(eval_model, fr_cat, pm_cat, amp_ctx_factory)
             z1_chunks.append(zc[:k])
             z2_chunks_b.append(zc[k:])
             if oc_t is None:
@@ -6154,7 +6192,7 @@ def _eval_model_forward_tta(
             else:
                 o1_chunks.append(oc_t[:k])
                 o2_chunks_b.append(oc_t[k:])
-            del fr_cat, pm_cat, out_cat
+            del fr_cat, pm_cat
         z1 = z1_chunks[0] if len(z1_chunks) == 1 else torch.cat(z1_chunks, dim=0)
         z2 = z2_chunks_b[0] if len(z2_chunks_b) == 1 else torch.cat(z2_chunks_b, dim=0)
         if has_o_b and o1_chunks:
@@ -7644,10 +7682,7 @@ def evaluate_vos_validation(
                         pm_s = prompt_fwd[i0:i1]
                         fr_c = torch.cat([fr_s, torch.flip(fr_s, dims=(-1,))], dim=0).contiguous()
                         pm_c = torch.cat([pm_s, torch.flip(pm_s, dims=(-1,))], dim=0).contiguous()
-                        with amp_ctx_factory():
-                            oc_p1 = eval_model(fr_c, pm_c, return_aux=False)
-                        zc_p1 = oc_p1["mask_logits"]
-                        ot_p1 = oc_p1.get("occ_logits")
+                        zc_p1, ot_p1 = _eval_forward_chunked(eval_model, fr_c, pm_c, amp_ctx_factory)
                         z1_l.append(zc_p1[:k])
                         z2_l.append(zc_p1[k:])
                         if ot_p1 is None:
@@ -7655,7 +7690,7 @@ def evaluate_vos_validation(
                         else:
                             o1_l.append(ot_p1[:k])
                             o2_l.append(ot_p1[k:])
-                        del fr_c, pm_c, oc_p1
+                        del fr_c, pm_c
                     mask_logits_fwd = z1_l[0] if len(z1_l) == 1 else torch.cat(z1_l, dim=0)
                     z2_f_raw_fwd = z2_l[0] if len(z2_l) == 1 else torch.cat(z2_l, dim=0)
                     if has_o_p1 and o1_l:
@@ -12972,8 +13007,8 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
         _objbank_mode_cli = str(extra_model_kwargs.get("objbank_mode", args.objbank_mode))
         if args.objbank_mode != "none" and _objbank_mode_cli != args.objbank_mode:
             raise ValueError("Conflicting objbank_mode in --model-kwargs and --objbank-mode")
-        if args.fork_allow_graft and (not resume_fork_path_pre or not args.fork_reset_ema):
-            raise ValueError("Additive grafts require --resume-from-fork and fresh --fork-reset-ema shadows")
+        if args.fork_allow_graft and not resume_fork_path_pre:
+            raise ValueError("Additive grafts require --resume-from-fork")
         if _objbank_mode_cli and _objbank_mode_cli.lower() != "none" and "objbank_mode" in model_cfg_fields:
             extra_model_kwargs["objbank_mode"] = _objbank_mode_cli
             if "objbank_dim" in model_cfg_fields:
@@ -16903,6 +16938,9 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
         fork_needs_step1_sched_replay = False
         resume_fork_meta: dict[str, Any] | None = None
 
+        saved_chunk_stream = None
+        graft_origin = None
+
         def _save_fork_now(fork_step: int, fork_total: int) -> Path:
             """Collective: drain W3-4, exact-FP32 param sync, rank-0 model + per-rank opt/EMA/ZClip/RNG/S15 shards."""
             _drain_deferred_trunk(zero_matrix_grads=False)
@@ -17075,6 +17113,8 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                     "fork_step": int(fork_step),
                     "optimizer": _optimizer_fork_state(optimizer),
                     "optimizer_identity_manifest": opt_id_manifest,
+                    "sequential_chunks": chunk_stream.state_dict() if chunk_stream is not None else None,
+                    "graft_origin": graft_sched_ctrl.config.fork_step if graft_sched_ctrl is not None else None,
                     "ema": _ema_fork_state(ema),
                     "edm2_archive": (edm2_archive.state_dict() if edm2_archive is not None else None),
                     "zclip": _zclip_fork_state(zclip),
@@ -17200,9 +17240,15 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                         legacy_rank_blob=rank_blob,
                     )
                 if fork_allow_graft_req:
+                    has_graft_opt = "graft_opt" in raw_opt_leaves
+                    if not has_graft_opt and not args.fork_reset_ema:
+                        raise ValueError("New additive grafts require fresh --fork-reset-ema shadows")
                     graft_load_rep = _graft.additive_load_donor_model(
-                        unwrap_vos_model(raw_model), model_blob["model_state_dict"]
+                        unwrap_vos_model(raw_model), model_blob["model_state_dict"],
+                        expect_same_arm=has_graft_opt,
                     )
+                    if graft_load_rep["same_arm_resume"]:
+                        graft_origin = rank_blob.get("graft_origin")
                     if ctx.is_main:
                         print(
                             f"[fork-graft] additive donor load verified: loaded={graft_load_rep['loaded_donor_count']}, "
@@ -17318,6 +17364,7 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                 t16_legacy_mix_resynced = False
                 same_seed_fork = int(args.seed) == int(resume_fork_meta.get("seed", -1))
                 if same_seed_fork:
+                    saved_chunk_stream = rank_blob.get("sequential_chunks")
                     rng_restored = _load_rng_fork_state(
                         rank_blob.get("rng"),
                         ctx.device,
@@ -18298,7 +18345,9 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
             )
         # WS3: Resolve post-fork start_step strictly AFTER --resume-from-fork / --fork-retarget-total-steps.
         self_kd_start_step = int(fork_step_r)
-        graft_sched_ctrl = _graft.make_graft_schedule(args, fork_step_r, total_steps, gmoe_bias_frozen_latched)
+        graft_sched_ctrl = _graft.make_graft_schedule(
+            args, fork_step_r if graft_origin is None else int(graft_origin), total_steps, gmoe_bias_frozen_latched,
+        )
         chunk_stream = None
         if args.chunk_carry_frac:
             if real_t16_prefetcher is None or multi_obj_k != 1 or rgb_norm_mode != "minus1_1":
@@ -18307,6 +18356,10 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                 real_t16_prefetcher.loader.dataset, rank=ctx.rank, seed=args.seed, mode=_objbank_mode_cli,
                 fraction=args.chunk_carry_frac, chunks=args.chunk_carry_len, quota_pool=t16_lw_quota_pool,
             )
+            with _ForkSyncPhase(ctx, "sequential chunk restore"):
+                if saved_chunk_stream is not None:
+                    chunk_stream.load_state_dict(saved_chunk_stream, device=ctx.device)
+            del saved_chunk_stream
         objbank_writer_aux_w = float(getattr(args, "objbank_writer_aux_weight", 0.10) or 0.0)
         while step <= total_steps:
             # Gen 9 A2 (`#808` §2): Cap CPU launch queue depth via lightweight 2-slot CUDA event ring
@@ -19187,9 +19240,12 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                                 ignore_pixel_mask=batch.ignore_pixel_mask,
                                 unknown_void_frames=getattr(batch, "unknown_void_frames", None),
                                 valid_objects=(eff_valid_loss if use_mo_step else None),
+                                occ_void_absent_guard=bool(gen20d_loss_kw.get("occ_void_absent_guard", False)),
+                                sample_weights=batch.sample_weights,
+                                sync_ddp_denoms=ws2_sync_ddp_denoms,
                             )
                             loss = loss + (objbank_writer_aux_w * _ob_aux_loss).to(dtype=loss.dtype)
-                            del _ob_aux_m
+                            del _ob_aux_loss, _ob_aux_m
                         if use_self_kd_step and self_kd_t_out is not None:
                             _skd_loss, _skd_m = compute_self_kd_loss(
                                 out["mask_logits"],
@@ -19257,6 +19313,8 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                         tb0 = time.perf_counter()
 
                     scaled_loss.backward()
+                    # Release the live bank features before allocating the next microbatch.
+                    del out, scaled_loss, loss
 
                     if use_cuda:
                         b1.record()

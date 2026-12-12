@@ -9193,7 +9193,7 @@ class VOSHybridBlock(nn.Module):
         if kind != "G":
             self._gdn2_accepts_vis = False
 
-        self._causal_mask_cache: dict[tuple[int, int, str, int | None], torch.Tensor] = {}
+        self._causal_mask_cache: dict[tuple[Any, ...], torch.Tensor] = {}
         if self.use_value_resid:
             n_kv = int(getattr(self.mixer, "n_kv_heads", max(1, d_model // head_dim)))
             self.v_resid_logit: nn.Parameter | None = nn.Parameter(torch.full((n_kv,), -1.5))
@@ -9210,6 +9210,22 @@ class VOSHybridBlock(nn.Module):
             self.mlp = VOSMLP(d_model, d_ff, mlp_type=mlp_type)
             self.mlp._nvfp4_use_gluon_fwd = bool(use_gluon_nvfp4_fwd)  # type: ignore[attr-defined]
             self.mlp._nvfp4_save_hpre_fp8 = bool(nvfp4_save_hpre_fp8)  # type: ignore[attr-defined]
+
+    def _attention_causal_mask(
+        self, thw: tuple[int, int, int], device: torch.device, salience: torch.Tensor | None,
+        prefix: int = 0, kv_hw: int | None = None,
+    ) -> torch.Tensor:
+        t, h, w = thw
+        if not self._can_run_asym_topk_salience(thw, prefix, None, salience):
+            return self._get_block_causal_mask(t, h * w, device, n_prefix_tokens=prefix, kv_hw=kv_hw)
+        key = ("topk", thw, prefix, self.mixer.asym_kv_stride, self.mixer.asym_kv_topk_k, device)
+        if key not in self._causal_mask_cache:
+            with torch.inference_mode(False):
+                mask = self.mixer.asym_topk_causal_mask(thw, prefix, device)
+            if not torch.compiler.is_compiling():
+                self._causal_mask_cache[key] = mask
+            return mask
+        return self._causal_mask_cache[key]
 
     def _get_block_causal_mask(
         self,
@@ -9725,8 +9741,8 @@ class VOSHybridBlock(nn.Module):
                 if used_asym:
                     _s_r = int(getattr(self.mixer, "asym_kv_stride", 2))
                     _kv_hw_r = (H // _s_r) * (W // _s_r)
-                fa_kw_r["attn_mask"] = self._get_block_causal_mask(
-                    T, H * W, x_cat.device, n_prefix_tokens=R, kv_hw=_kv_hw_r
+                fa_kw_r["attn_mask"] = self._attention_causal_mask(
+                    (T, H, W), x_cat.device, salience_map, R, _kv_hw_r
                 )
             if self.use_value_resid and v0_resid is not None:
                 fa_kw_r["v0_resid"] = v0_resid
@@ -10019,7 +10035,7 @@ class VOSHybridBlock(nn.Module):
         else:
             fa_kw: dict[str, Any] = {}
             if self.causal_temporal and T > 1:
-                fa_kw["attn_mask"] = self._get_block_causal_mask(T, H * W, x.device)
+                fa_kw["attn_mask"] = self._attention_causal_mask((T, H, W), x.device, salience_map)
             if self.use_value_resid and v0_resid is not None:
                 fa_kw["v0_resid"] = v0_resid
                 fa_kw["v_resid_lambda"] = self.v_resid_logit
@@ -10194,8 +10210,8 @@ class VOSHybridBlock(nn.Module):
                 if used_asym:
                     _s_r = int(getattr(self.mixer, "asym_kv_stride", 2))
                     _kv_hw_r = (H // _s_r) * (W // _s_r)
-                fa_kw_r["attn_mask"] = self._get_block_causal_mask(
-                    T, H * W, x_cat.device, n_prefix_tokens=R, kv_hw=_kv_hw_r
+                fa_kw_r["attn_mask"] = self._attention_causal_mask(
+                    (T, H, W), x_cat.device, salience_map, R, _kv_hw_r
                 )
             if self.use_value_resid and v0_resid is not None:
                 fa_kw_r["v0_resid"] = v0_resid
@@ -10360,7 +10376,7 @@ class VOSHybridBlock(nn.Module):
         else:
             fa_kw: dict[str, Any] = {}
             if self.causal_temporal and T > 1:
-                fa_kw["attn_mask"] = self._get_block_causal_mask(T, H * W, x.device)
+                fa_kw["attn_mask"] = self._attention_causal_mask((T, H, W), x.device, salience_map)
             if self.use_value_resid and v0_resid is not None:
                 fa_kw["v0_resid"] = v0_resid
                 fa_kw["v_resid_lambda"] = self.v_resid_logit
@@ -24798,6 +24814,9 @@ class CorrHyena4DV3(BaseVOSModel):
 
         # The bank writer needs logits aligned with the full chunk of writer features.
         if update_objbank_state and str(getattr(self.config, "objbank_mode", "none")) != "none":
+            # G1 delegates suffix requests here. Only advance the unseen frontier.
+            if not self.training and query_only_last_n is not None and objbank_update_last_n is None:
+                objbank_update_last_n = int(query_only_last_n)
             _update_objbank_output(self.config, out, objbank_state, objbank_update_last_n)
 
         if (
