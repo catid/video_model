@@ -2974,6 +2974,19 @@ def _resolve_fork_training_state(
     return origin, rank_blob.get("sequential_chunks") if same_seed else None
 
 
+def _load_fork_model_state(
+    model: nn.Module, state: Mapping[str, torch.Tensor], *, allow_graft: bool,
+    has_graft_opt: bool, saved_objbank_mode: str | None,
+) -> dict[str, Any] | None:
+    # Same-arm checkpoints require canonical mode equality even on a plain resume.
+    if allow_graft or has_graft_opt:
+        return _graft.additive_load_donor_model(
+            model, state, expect_same_arm=has_graft_opt, saved_objbank_mode=saved_objbank_mode,
+        )
+    model.load_state_dict(state, strict=True)
+    return None
+
+
 def _optimizer_fork_state(optimizer: Any) -> dict[str, Any]:
     leaves: dict[str, Any] = {}
     for path, leaf in _iter_stateful_optimizer_leaves(optimizer):
@@ -3126,16 +3139,18 @@ def _assert_uniform_fork_optimizer_leaves(
     ctx: Any,
     opt_loaded: list[str],
     opt_fresh: list[str],
+    *,
+    graft_schedule: tuple[int, float, int, int] | None = None,
 ) -> None:
-    """Verify every DDP rank restored the exact same optimizer leaf key sets before continuing."""
+    """Verify every DDP rank restored the same optimizer leaves and active graft schedule."""
     if not (getattr(ctx, "is_distributed", False) and dist.is_available() and dist.is_initialized()):
         return
-    local_sig = (tuple(sorted(opt_loaded)), tuple(sorted(opt_fresh)))
+    local_sig = (tuple(sorted(opt_loaded)), tuple(sorted(opt_fresh)), graft_schedule)
     gathered: list[Any] = [None] * int(getattr(ctx, "world_size", dist.get_world_size()))
     dist.all_gather_object(gathered, local_sig)
     if len(set(gathered)) > 1:
         raise RuntimeError(
-            f"[fork] mismatched optimizer leaf restoration across DDP ranks (refusing to diverge): {gathered}"
+            f"[fork] mismatched optimizer leaves or graft schedule across DDP ranks: {gathered}"
         )
 
 
@@ -9830,6 +9845,7 @@ class _PendingVOSStep:
     self_kd_weight: float = 0.0
     self_kd_telemetry_tensor: torch.Tensor | None = None
     self_kd_window_stats: dict[str, float] | None = None
+    skipped_nonfinite: bool = False
 
 
 # =============================================================================
@@ -14444,6 +14460,13 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
             occ_cooldown_floor,
             t16_occ_cd_floor_raw,
         )
+        carry_occ_prob = float(getattr(args, "chunk_carry_occ_prob", 0.0))
+        if not 0.0 <= carry_occ_prob <= 1.0:
+            raise ValueError("--chunk-carry-occ-prob must be in [0, 1]")
+        # The regular T16 probability can be zero even when carry occlusion is enabled.
+        carry_occ_floor = _resolve_t16_occ_cooldown_floor(
+            carry_occ_prob, occ_cooldown_floor, t16_occ_cd_floor_raw,
+        )
         t16_occ_max_frames_raw = getattr(args, "t16_occ_max_frames", None)
         t16_occ_max_frames: int | None = (
             int(t16_occ_max_frames_raw)
@@ -15954,6 +15977,7 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
         grad_clip_dyn_hits = 0
         grad_clip_total = 0
         loss_spike_count = 0
+        skipped_nonfinite_count = 0
         running_loss_ema: float | None = None
         update_rms_samples: list[float] = []
         sample_matrix_param = (
@@ -16235,11 +16259,17 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
             nonlocal cum_train_wall_s, warmup_wall_s, completed_steps, last_train_loss, cum_clips_seen, cum_frames_seen
             nonlocal grad_clip_hits, grad_clip_hard_hits, grad_clip_dyn_hits, grad_clip_total
             nonlocal loss_spike_count, running_loss_ema, last_gmoe_telemetry, last_group_norms
+            nonlocal skipped_nonfinite_count
 
             if not pending:
                 return
 
-            loss_vec = torch.stack([p.loss_tensor.reshape(()) for p in pending])
+            # The synchronized skip decision already rejected these updates. Keep
+            # their timing slots, but exclude their values from the DDP reductions.
+            loss_vec = torch.stack([
+                p.loss_tensor.new_zeros(()) if p.skipped_nonfinite else p.loss_tensor.reshape(())
+                for p in pending
+            ])
             # Single-sync symmetric DDP finite guard (`#575` A6 + `ASTRA P1-2`): stack per-slot
             # snapshotted grad norms & clip scales and check every deferred step in one batched D2H transfer!
             has_any_gn = any(p.grad_norm_tensor is not None for p in pending)
@@ -16249,7 +16279,7 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                 gn_vec = torch.stack(
                     [
                         (p.grad_norm_tensor.detach().to(device=loss_vec.device, dtype=torch.float32).reshape(()))
-                        if p.grad_norm_tensor is not None
+                        if p.grad_norm_tensor is not None and not p.skipped_nonfinite
                         else gn_zero
                         for p in pending
                     ]
@@ -16263,7 +16293,7 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                 cs_vec = torch.stack(
                     [
                         (p.clip_scale_tensor.detach().to(device=loss_vec.device, dtype=torch.float32).reshape(()))
-                        if p.clip_scale_tensor is not None
+                        if p.clip_scale_tensor is not None and not p.skipped_nonfinite
                         else cs_one
                         for p in pending
                     ]
@@ -16324,16 +16354,16 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                 )
 
                 train_loss = float(loss_vals[idx])
-                last_train_loss = train_loss
-                if not math.isfinite(train_loss):
-                    raise RuntimeError(f"Non-finite VOS training loss at step {p.step}: {train_loss}")
-
-                if running_loss_ema is None:
-                    running_loss_ema = train_loss
-                else:
-                    if p.step > 20 and train_loss > max(running_loss_ema * 1.6, running_loss_ema + 0.5):
-                        loss_spike_count += 1
-                    running_loss_ema = 0.95 * running_loss_ema + 0.05 * train_loss
+                if not p.skipped_nonfinite:
+                    if not math.isfinite(train_loss):
+                        raise RuntimeError(f"Non-finite VOS training loss at step {p.step}: {train_loss}")
+                    last_train_loss = train_loss
+                    if running_loss_ema is None:
+                        running_loss_ema = train_loss
+                    else:
+                        if p.step > 20 and train_loss > max(running_loss_ema * 1.6, running_loss_ema + 0.5):
+                            loss_spike_count += 1
+                        running_loss_ema = 0.95 * running_loss_ema + 0.05 * train_loss
 
                 grad_norm = float(gn_vals[idx]) if p.grad_norm_tensor is not None else 0.0
                 clip_scale_val = float(cs_vals[idx]) if p.clip_scale_tensor is not None else 1.0
@@ -16342,7 +16372,7 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                     if zclip is not None
                     else float(args.grad_clip)
                 )
-                if eff_clip_thresh > 0.0:
+                if eff_clip_thresh > 0.0 and not p.skipped_nonfinite:
                     grad_clip_total += 1
                     is_hard_hit = grad_norm > eff_clip_thresh
                     is_dyn_hit = bool(zclip is not None and clip_scale_val < (1.0 - 1e-6))
@@ -16354,14 +16384,14 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                         grad_clip_hits += 1
 
                 update_rms_ratio: float | None = None
-                if p.update_rms_tensor is not None:
+                if p.update_rms_tensor is not None and not p.skipped_nonfinite:
                     val_r = float(p.update_rms_tensor.item())
                     if math.isfinite(val_r):
                         update_rms_ratio = val_r
                         update_rms_samples.append(val_r)
 
                 group_norms_rec: dict[str, dict[str, float]] | None = None
-                if p.group_norms_tensors:
+                if p.group_norms_tensors and not p.skipped_nonfinite:
                     group_norms_rec = {}
                     for gname, (pn_t, un_t) in p.group_norms_tensors.items():
                         pn_v = float(pn_t.item())
@@ -16453,6 +16483,15 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                             timing_stats.add({"allreduce_standalone_ms": p.standalone_ar_ms})
                     else:
                         timing_stats.add(timing_record)
+
+                if p.skipped_nonfinite:
+                    skipped_nonfinite_count += 1
+                    _append_jsonl({
+                        "event": "skipped_nonfinite", "step": p.step, "count": skipped_nonfinite_count,
+                        "wall_clock_s": round(cum_train_wall_s, 4),
+                        "timing_ms": {k: v for k, v in timing_record.items() if k.endswith("_ms")},
+                    })
+                    continue
 
                 gmoe_tel_rec: dict[str, float] | None = None
                 if p.gmoe_telemetry is not None or p.gmoe_zloss_tensor is not None:
@@ -17253,7 +17292,8 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                 raw_opt_leaves = rank_blob.get("optimizer")
                 if raw_opt_leaves is None:
                     raw_opt_leaves = {}
-                if fork_allow_graft_req or args.chunk_carry_frac:
+                has_graft_opt = "graft_opt" in raw_opt_leaves
+                if fork_allow_graft_req or has_graft_opt or args.chunk_carry_frac:
                     cur_opt_manifest = _graft.build_optimizer_identity_manifest(
                         optimizer,
                         raw_model,
@@ -17269,31 +17309,31 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                         current_manifest=cur_opt_manifest,
                         legacy_rank_blob=rank_blob,
                     )
-                has_graft_opt = "graft_opt" in raw_opt_leaves
                 same_seed_fork = int(args.seed) == int(resume_fork_meta.get("seed", -1))
                 graft_origin, saved_chunk_stream = _resolve_fork_training_state(
                     rank_blob, fork_step=int(resume_fork_meta["fork_step"]), allow_graft=fork_allow_graft_req,
                     has_graft_opt=has_graft_opt, same_seed=same_seed_fork, origin_override=args.graft_origin,
                 )
-                if fork_allow_graft_req:
-                    if not has_graft_opt and not args.fork_reset_ema:
-                        raise ValueError("New additive grafts require fresh --fork-reset-ema shadows")
-                    graft_load_rep = _graft.additive_load_donor_model(
-                        unwrap_vos_model(raw_model), model_blob["model_state_dict"],
-                        expect_same_arm=has_graft_opt,
-                        saved_objbank_mode=resume_fork_meta.get("model_config", {}).get("objbank_mode"),
+                if fork_allow_graft_req and not has_graft_opt and not args.fork_reset_ema:
+                    raise ValueError("New additive grafts require fresh --fork-reset-ema shadows")
+                graft_load_rep = _load_fork_model_state(
+                    unwrap_vos_model(raw_model), model_blob["model_state_dict"],
+                    allow_graft=fork_allow_graft_req, has_graft_opt=has_graft_opt,
+                    saved_objbank_mode=resume_fork_meta.get("model_config", {}).get("objbank_mode"),
+                )
+                if graft_load_rep is not None and ctx.is_main:
+                    print(
+                        f"[fork-graft] additive donor load verified: loaded={graft_load_rep['loaded_donor_count']}, "
+                        f"new_graft_keys={graft_load_rep['missing_graft_count']}, unexpected=0",
+                        flush=True,
                     )
-                    if ctx.is_main:
-                        print(
-                            f"[fork-graft] additive donor load verified: loaded={graft_load_rep['loaded_donor_count']}, "
-                            f"new_graft_keys={graft_load_rep['missing_graft_count']}, unexpected=0",
-                            flush=True,
-                        )
-                else:
-                    unwrap_vos_model(raw_model).load_state_dict(model_blob["model_state_dict"], strict=True)
                 del model_blob
                 opt_loaded, opt_fresh = _load_optimizer_fork_state(optimizer, raw_opt_leaves)
-            _assert_uniform_fork_optimizer_leaves(ctx, opt_loaded, opt_fresh)
+            _assert_uniform_fork_optimizer_leaves(
+                ctx, opt_loaded, opt_fresh,
+                graft_schedule=(graft_origin, args.graft_donor_lr_scale, args.graft_phase1_freeze_steps,
+                                args.graft_cooldown_steps) if fork_allow_graft_req else None,
+            )
             with _ForkSyncPhase(ctx, "resume state restore"):
                 # [Patch-P6C P1 #1] Resolve Continual-WSD retarget BEFORE `fork_progress_r`,
                 # `_load_ema_fork_state`, and `edm2_archive.load_state_dict` so EMA/EDM2 cursors
@@ -18387,6 +18427,8 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
             chunk_stream = _graft.SequentialTrainingChunks(
                 real_t16_prefetcher.loader.dataset, rank=ctx.rank, seed=args.seed, mode=_objbank_mode_cli,
                 fraction=args.chunk_carry_frac, chunks=args.chunk_carry_len, quota_pool=t16_lw_quota_pool,
+                dataset_weights=t16_ds_weights if isinstance(t16_ds_weights, Mapping) else None,
+                frontier=args.chunk_carry_frontier,
             )
             with _ForkSyncPhase(ctx, "sequential chunk restore"):
                 if saved_chunk_stream is not None:
@@ -18907,7 +18949,12 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                     d0.record()
                 carry_kwargs = {}
                 if carry_step:
-                    batch, carry_kwargs = chunk_stream.draw(micro_step, cur_target_mbs, ctx.device)
+                    batch, carry_kwargs = chunk_stream.draw(
+                        micro_step, cur_target_mbs, ctx.device,
+                        occ_aug_prob=_compute_t16_occ_aug_prob_for_step(
+                            carry_occ_prob, carry_occ_floor, in_aug_cd=in_aug_cd, remain=cd_remain,
+                        ),
+                    )
                 elif use_t16_this_step:
                     batch = t16_adapter.next_batch(
                         t16_synth_src_pf, target_hw=cur_target_hw, target_t=cur_target_t,
@@ -19649,6 +19696,7 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                     cpu_step_ms=cpu_step_ms,
                     standalone_ar_ms=standalone_ar_ms,
                     loss_tensor=loss_accum,
+                    skipped_nonfinite=bool(_step_nonfinite),
                     grad_norm_tensor=grad_norm_slot,
                     update_rms_tensor=update_rms_t,
                     opt_resolver=opt_resolver,
@@ -20118,6 +20166,7 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
             "peak_vram_reserved_gb": round(max_res_gb, 3),
             "val_history": val_history,
             "loss_spike_count": int(loss_spike_count),
+            "skipped_nonfinite_count": skipped_nonfinite_count,
             "grad_clip_frac": grad_clip_frac,
             "grad_clip_hard_frac": grad_clip_hard_frac,
             "grad_clip_dyn_frac": grad_clip_dyn_frac,

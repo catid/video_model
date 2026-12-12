@@ -451,11 +451,15 @@ def test_38_39_autocast_projections_fp32_reductions():
     dec = ob.DecoderCompIC2Branch(8, 12)
     observed = {}
     projections = [mid.encoder_proj, mid.writer_proj, mid.read_q_proj, mid.read_k_proj,
-                   mid.read_v_proj, mid.w_out, head.tap_proj, dec.s4_proj, dec.s8_proj, dec.writer_s4_proj]
+                   mid.read_v_proj, mid.w_out, dec.s4_proj, dec.s8_proj, dec.writer_s4_proj]
 
     def capture(module, args, out):
         observed[module] = (args[0].dtype, out.dtype)
 
+    # DecoupledPresenceHead.tap_proj stays FP32 inside autocast(enabled=False) to prevent
+    # AOTAutograd backward_pass_autocast="same_as_forward" NaNs under torch.compile(decoder)
+    # + walnut_fast_stack_v1 (U-FV3-91).
+    head.tap_proj.register_forward_hook(capture)
     for module in projections:
         module.register_forward_hook(capture)
     x = torch.randn(1, 2, 2, 2, 2048, dtype=torch.bfloat16)
@@ -469,7 +473,8 @@ def test_38_39_autocast_projections_fp32_reductions():
         pres = head(**inputs, objbank_mid_out=features)
         comp = dec(**inputs)
     assert all(observed[m][1] == x.dtype for m in projections)
-    assert observed[mid.encoder_proj][0] == observed[head.tap_proj][0] == x.dtype
+    assert observed[head.tap_proj][1] == torch.float32
+    assert observed[mid.encoder_proj][0] == x.dtype and observed[head.tap_proj][0] == torch.float32
     assert features["delta_x_bk"].abs().max() == 0
     for out in (features, comp):
         for key in ("s_pos_map", "reid_margin_map", "writer_tok", "writer_fg_frame"):

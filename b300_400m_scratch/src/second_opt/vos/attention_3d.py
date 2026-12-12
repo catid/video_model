@@ -7347,6 +7347,13 @@ class FlashAttention3D(nn.Module, _RoPECacheMixin):
     ) -> torch.Tensor:
         return self._frame_causal_mask(thw, prefix, device, self.asym_kv_stride, self.asym_kv_topk_k)
 
+    def _dense_causal_mask(
+        self, thw: tuple[int, int, int] | None, prefix: int, length: int, device: torch.device,
+    ) -> torch.Tensor:
+        if thw is None:
+            return torch.ones(length, length, dtype=torch.bool, device=device).tril()
+        return self._frame_causal_mask(thw, prefix, device)
+
     @staticmethod
     def _restrict_mask(mask: torch.Tensor | None, allowed: torch.Tensor) -> torch.Tensor:
         if mask is None:
@@ -7706,8 +7713,11 @@ class FlashAttention3D(nn.Module, _RoPECacheMixin):
         def returned_kv(k_ret: torch.Tensor, v_ret: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
             # Keep the two-tensor API, including callers that retain only kv[1].
             # Save the producer geometry instead of retaining a quadratic mask.
+            if packed_topk or L_kv != L:
+                # Either tensor may be copied independently, losing its Python attributes.
+                topk = self.asym_kv_topk_k if packed_topk else 0
+                k_ret._topk_geometry = v_ret._topk_geometry = (thw, n_prefix_tokens, self.asym_kv_stride, topk)
             if packed_topk:
-                k_ret._topk_geometry = (thw, n_prefix_tokens, self.asym_kv_stride, self.asym_kv_topk_k)
                 v_ret.v0_layout = "packed_topk"
             return k_ret, v_ret
 
@@ -7904,6 +7914,7 @@ class FlashAttention3D(nn.Module, _RoPECacheMixin):
         if C_in != self.d_in:
             raise ValueError(f"Expected input channels C_in={self.d_in}, got {C_in}")
 
+        causal_req = self.is_causal if is_causal is None else bool(is_causal)
         q_flat = self.wq(x_flat)
         if external_kv is not None:
             use_triton = (self.backend != "pytorch") and _HAS_TRITON and x_flat.is_cuda
@@ -7915,27 +7926,31 @@ class FlashAttention3D(nn.Module, _RoPECacheMixin):
                 q = _apply_norm_and_3d_rope(q, self.q_norm_w, cos, sin, self.rms_norm_eps, use_triton, n_prefix_tokens)
             elif self.use_qk_norm:
                 q = _apply_norm_and_3d_rope(q, self.q_norm_w, None, None, self.rms_norm_eps, use_triton)
-            causal_flag = self.is_causal if is_causal is None else bool(is_causal)
-            geometry = getattr(k, "_topk_geometry", None)
-            if causal_flag and geometry is not None:
-                grid, prefix, stride, topk = geometry
-                if (thw is not None and grid != thw) or prefix != n_prefix_tokens:
-                    raise ValueError("Packed external_kv grid or prefix differs from the query")
-                allowed = self._frame_causal_mask(grid, prefix, x.device, stride, topk)
-                attn_mask = self._restrict_mask(attn_mask, allowed)
-            elif causal_flag and attn_mask is not None and thw is not None and L == k.shape[1]:
-                attn_mask = self._restrict_mask(attn_mask, self._frame_causal_mask(thw, n_prefix_tokens, x.device))
-            if causal_flag and attn_mask is None and (L != k.shape[1]):
-                raise ValueError(
-                    f"Causal FlashAttention3D with external_kv and attn_mask=None requires L_q == L_kv; "
-                    f"got L_q={L}, L_kv={k.shape[1]}"
-                )
+            if causal_req:
+                geometry = getattr(k, "_topk_geometry", None)
+                v_geometry = getattr(v, "_topk_geometry", None)
+                if geometry is not None and v_geometry is not None and geometry != v_geometry:
+                    raise ValueError("Conflicting external_kv geometry")
+                geometry = geometry or v_geometry
+                if geometry is not None:
+                    grid, prefix, stride, topk = geometry
+                    if (thw is not None and grid != thw) or prefix != n_prefix_tokens:
+                        raise ValueError("Packed external_kv grid or prefix differs from the query")
+                    allowed = self._frame_causal_mask(grid, prefix, x.device, stride, topk)
+                    if allowed.shape[-2:] != (L, k.shape[1]) or k.shape[1] != v.shape[1]:
+                        raise ValueError("Packed external_kv lengths disagree with producer geometry")
+                    attn_mask = self._restrict_mask(attn_mask, allowed)
+                elif L != k.shape[1] or L != v.shape[1] or getattr(v, "v0_layout", None) == "packed_topk":
+                    raise ValueError("Causal packed external_kv requires producer geometry")
+                elif attn_mask is not None:
+                    allowed = self._dense_causal_mask(thw, n_prefix_tokens, L, x.device)
+                    attn_mask = self._restrict_mask(attn_mask, allowed)
             attn_out = F.scaled_dot_product_attention(
                 q.transpose(1, 2),
                 k.transpose(1, 2),
                 v.transpose(1, 2),
                 attn_mask=attn_mask,
-                is_causal=causal_flag and attn_mask is None and (L == k.shape[1]),
+                is_causal=causal_req and attn_mask is None,
                 enable_gqa=self.enable_gqa,
             )
             out = self._run_out_proj(attn_out, B, L)
@@ -7954,7 +7969,6 @@ class FlashAttention3D(nn.Module, _RoPECacheMixin):
         # Guard min(H, W) >= asym_kv_min_hw (df2661a: default 24 prevents 256^2 16x16 -> 8x8 collapse!)
         # Top-K constructs a packed causal mask below. Other asymmetric paths
         # still require an explicit mask for causal attention.
-        causal_req = self.is_causal if is_causal is None else bool(is_causal)
         use_asym = (
             self.asym_kv_pool
             and self.asym_kv_stride > 1
@@ -7977,6 +7991,10 @@ class FlashAttention3D(nn.Module, _RoPECacheMixin):
             if attn_mask is not None and attn_mask.shape[-1] != L_kv_expected:
                 use_asym = False
 
+        if not (use_asym and use_topk) and (
+            v0_layout == "packed_topk" or getattr(v0_resid, "v0_layout", None) == "packed_topk"
+        ):
+            raise ValueError("packed_topk value residual requires active asymmetric TopK attention")
         eff_v0_resid = v0_resid
         if use_asym:
             assert thw is not None
@@ -7991,7 +8009,7 @@ class FlashAttention3D(nn.Module, _RoPECacheMixin):
                         # to see later frames. Keep those masks unchanged per head.
                         first_end = n_prefix_tokens + thw[1] * thw[2]
                         future = attn_mask[..., n_prefix_tokens:first_end, first_end:]
-                        visible = future if future.dtype == torch.bool else torch.isfinite(future)
+                        visible = future if future.dtype == torch.bool else (torch.isfinite(future) & (future > -1e4))
                         allowed = allowed | visible.any(dim=(-2, -1), keepdim=True)
                     attn_mask = self._restrict_mask(attn_mask, allowed)
                 x_kv, kv_cos_sin, topk_idx = self.build_asym_kv_topk(
@@ -8027,8 +8045,9 @@ class FlashAttention3D(nn.Module, _RoPECacheMixin):
         else:
             # SDPA disables its causal flag for explicit masks, including
             # full-width masks that forced a fallback from asymmetric KV.
-            if causal_req and attn_mask is not None and thw is not None:
-                attn_mask = self._restrict_mask(attn_mask, self._frame_causal_mask(thw, n_prefix_tokens, x.device))
+            if causal_req and attn_mask is not None:
+                allowed = self._dense_causal_mask(thw, n_prefix_tokens, L, x.device)
+                attn_mask = self._restrict_mask(attn_mask, allowed)
             k_flat = self.wk(x_flat)
             v_flat = self.wv(x_flat)
 

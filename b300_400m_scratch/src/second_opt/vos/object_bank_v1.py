@@ -851,9 +851,9 @@ class DecoupledPresenceHead(nn.Module):
         Hp, Wp = int(last_tap.shape[2]), int(last_tap.shape[3])
         N = Hp * Wp
 
-        tap_proj = self.tap_proj(_projection_input(last_tap))
         with torch.autocast(device_type=last_tap.device.type, enabled=False):
-            proj = tap_proj.float().reshape(B, 1, T, N, self.hidden_dim)
+            tap_f = torch.nan_to_num(last_tap.float(), nan=0.0, posinf=0.0, neginf=0.0)
+            proj = self.tap_proj(tap_f).reshape(B, 1, T, N, self.hidden_dim)
             if K > 1:
                 proj_bk = proj.expand(B, K, T, N, self.hidden_dim).reshape(BK, T, N, self.hidden_dim)
             else:
@@ -1224,6 +1224,29 @@ def build_decoder_object_bank(
     return None
 
 
+@torch.no_grad()
+def purge_anchor_colliding_negatives(
+    state: ObjectBankState, max_anchor_sim_cap: float = 0.80, *, anchor_mask: torch.Tensor | None = None,
+) -> None:
+    """Clear negative slots matching immutable anchors, including their bookkeeping."""
+    anchors = torch.cat((state.prompt_proto, state.immutable_part_protos), dim=1)
+    if anchor_mask is None:
+        anchor_mask = torch.cat((state.prompt_valid, state.part_valid), dim=1)
+    for protos, valid, strength, age, centroid in (
+        (state.drm_protos, state.drm_valid, state.drm_strength, state.drm_age, None),
+        (state.prov_neg_protos, state.prov_neg_valid, state.prov_neg_count,
+         state.prov_neg_age, state.prov_neg_centroid),
+    ):
+        sims = protos @ anchors.transpose(1, 2)
+        purge = valid & ((sims > max_anchor_sim_cap) & anchor_mask[:, None, :]).any(dim=-1)
+        valid &= ~purge
+        protos.masked_fill_(purge.unsqueeze(-1), 0)
+        strength.masked_fill_(purge, 0)
+        age.masked_fill_(purge, 0)
+        if centroid is not None:
+            centroid.masked_fill_(purge.unsqueeze(-1), 0)
+
+
 def _fp32_writer(fn):
     @functools.wraps(fn)
     def write(*, mask_logits, **kwargs):
@@ -1392,21 +1415,7 @@ def update_object_bank_post_chunk(
     # A previously missing anchor can invalidate older negatives even on a
     # prompt-only call. Recheck only newly seeded anchors in each batch row.
     if incoming_state is not None and norm_mode in ("pos_provisional_drm", "pos_drm_presence"):
-        anchors = torch.cat((state.prompt_proto, state.immutable_part_protos), dim=1)
-        recovered = torch.cat((seed, seed_parts), dim=1)
-        for protos, valid, strength, age, centroid in (
-            (state.drm_protos, state.drm_valid, state.drm_strength, state.drm_age, None),
-            (state.prov_neg_protos, state.prov_neg_valid, state.prov_neg_count,
-             state.prov_neg_age, state.prov_neg_centroid),
-        ):
-            sims = protos @ anchors.transpose(1, 2)
-            purge = valid & ((sims > max_anchor_sim_cap) & recovered[:, None, :]).any(dim=-1)
-            valid &= ~purge
-            protos.masked_fill_(purge.unsqueeze(-1), 0)
-            strength.masked_fill_(purge, 0)
-            age.masked_fill_(purge, 0)
-            if centroid is not None:
-                centroid.masked_fill_(purge.unsqueeze(-1), 0)
+        purge_anchor_colliding_negatives(state, max_anchor_sim_cap, anchor_mask=torch.cat((seed, seed_parts), dim=1))
     if n == 0:
         return state
 
