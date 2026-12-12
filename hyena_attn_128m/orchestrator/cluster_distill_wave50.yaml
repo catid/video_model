@@ -1,0 +1,208 @@
+# 6-Host / 16-GPU Hardware-Matched 2-GPU Slot Inventory for Fixed-Budget VOS Distillation (WAVE-50!).
+# Strictly /home-only storage: ZERO writes to /tmp, /var/tmp, or /scratch.
+# Points to 2/2 Pass-4 certified (#3526/#3527, 279/279 real sm_120 CUDA PASS #3523)
+# wave50_merged_worktree (py=103, rel_sha=b7d26b4bfaa2dc56, junk=0) + wave50_tier1_nvsubq
+# (via wave50_nvsubq_root/nvSubquadratic symlink so BOTH `nvSubquadratic.nvsubquadratic` and
+# `nvsubquadratic` resolve strictly inside wave50_tier1_nvsubq!).
+# Active dedicated model fleet: {foureyes, acorn, cashew} ONLY (work, ripper, loki STRICT ZERO-TOUCH).
+
+defaults:
+  user: catid
+  repo_root: /home/catid/distill_vos_env/wave50_merged_worktree
+  edge_video_root: /home/catid/edge_video
+  multidim_root: /home/catid/distill_vos_env/wave50_nvsubq_root
+  nvsubq_dir: /home/catid/distill_vos_env/wave50_tier1_nvsubq
+  env_root: /home/catid/distill_vos_env
+  data_root: /home/catid/edge_video_env/data
+  autolabel_data_root: /home/catid/distill_vos_env/data
+  multidim_env_sh: /home/catid/multidim_env/env.sh
+  venv_python: /home/catid/multidim_env/venv/bin/python
+  venv_torchrun: /home/catid/multidim_env/venv/bin/torchrun
+  cuda_cache_path: /home/catid/multidim_env/cache/nv_compute
+  cuda_cache_maxsize: "4294967296"  # 4 GiB pre-warmed Blackwell sm_120 PTX cache
+  cuda_home: /usr/local/cuda-13.4   # Never cuda-13.5 (cuDNN NVRTC CCCL regression)
+  runs_dir: /home/catid/distill_vos_env/runs
+  logs_dir: /home/catid/distill_vos_env/logs
+  reports_dir: /home/catid/distill_vos/reports
+  tmux_prefix: dv_
+  ssh_connect_timeout: 8
+  gpu_idle_mem_mb_threshold: 500
+  stale_heartbeat_minutes: 15
+  omp_num_threads: 4                # Prevents CPU oversubscription on dual-slot 4-GPU hosts
+  default_time_budget_sec: 1800     # Default 30-min wall-clock budget for architecture sweeps
+  train_module: src.train_distill
+
+hosts:
+  foureyes:
+    ssh_host: foureyes
+    local: true
+    gpus: 4
+    gpu_model: "RTX PRO 6000 Blackwell Max-Q"
+    vram_gb: 96
+    cpu_threads: 128
+    nic_mbps: 10000
+    cuda_home: /usr/local/cuda-13.4
+    hf_sync_mode: direct
+
+  ripper:
+    ssh_host: ripper
+    local: false
+    gpus: 4
+    gpu_model: "RTX PRO 6000 Blackwell Max-Q"
+    vram_gb: 96
+    cpu_threads: 128
+    nic_mbps: 100  # 100 Mbps NIC — intra-node DDP ONLY; download HF teacher directly on ripper!
+    cuda_home: /usr/local/cuda-13.4
+    hf_sync_mode: direct
+
+  work:
+    ssh_host: work
+    local: false
+    gpus: 2
+    gpu_model: "RTX PRO 6000 Blackwell Workstation"
+    vram_gb: 96
+    cpu_threads: 128
+    nic_mbps: 2500
+    cuda_home: /usr/local/cuda-13.4
+    hf_sync_mode: direct
+
+  loki:
+    ssh_host: loki
+    local: false
+    gpus: 2
+    gpu_model: "RTX PRO 6000 Blackwell Max-Q"
+    vram_gb: 96
+    cpu_threads: 128
+    nic_mbps: 10000
+    cuda_home: /usr/local/cuda-13.4
+    hf_sync_mode: direct
+
+  acorn:
+    ssh_host: acorn.stratabaremetal.com
+    local: false
+    gpus: 2
+    gpu_model: "RTX PRO 6000 Blackwell Server Edition"
+    vram_gb: 96
+    cpu_threads: 64
+    nic_mbps: 10000
+    wan_from_controller_mbps: 7  # ~0.9 MB/s WAN from foureyes -> download HF teacher directly on acorn!
+    cuda_home: /usr/local/cuda-13.4
+    hf_sync_mode: direct
+    nccl_env:
+      NCCL_IB_DISABLE: "1"
+      NCCL_SOCKET_IFNAME: "bond-data"
+
+  cashew:
+    ssh_host: cashew.stratabaremetal.com
+    local: false
+    gpus: 2
+    gpu_model: "RTX PRO 6000 Blackwell Server Edition"
+    vram_gb: 96
+    cpu_threads: 64
+    nic_mbps: 10000
+    wan_from_controller_mbps: 7
+    cuda_home: /usr/local/cuda-13.4
+    hf_sync_mode: lan_from
+    hf_sync_source_host: acorn
+    hf_sync_lan_target: cashew  # acorn -> cashew 444 MB/s LAN rsync!
+    nccl_env:
+      NCCL_IB_DISABLE: "1"
+      NCCL_SOCKET_IFNAME: "bond-data"
+
+# Zero-confounder hardware-matched tiers for strictly fair wall-clock comparisons.
+hardware_tiers:
+  maxq_2g:
+    description: "2x RTX PRO 6000 Blackwell Max-Q (96 GB/GPU)"
+    num_gpus: 2
+    slots: [foureyes_a, foureyes_b, ripper_a, ripper_b, loki_a]
+  server_2g:
+    description: "2x RTX PRO 6000 Blackwell Server Edition (96 GB/GPU)"
+    num_gpus: 2
+    slots: [acorn_a, cashew_a]
+  ws_2g:
+    description: "2x RTX PRO 6000 Blackwell Workstation (96 GB/GPU)"
+    num_gpus: 2
+    slots: [work_a]
+  maxq_4g:
+    description: "4x RTX PRO 6000 Blackwell Max-Q (96 GB/GPU, full-node champion runs)"
+    num_gpus: 4
+    slots: [foureyes_4g, ripper_4g]
+
+# 8 canonical 2-GPU slots (+ 2 optional 4-GPU full-node slots).
+slots:
+  foureyes_a:
+    host: foureyes
+    gpus: "0,1"
+    tier: maxq_2g
+    master_port: 29510
+    canonical_2g: true
+
+  foureyes_b:
+    host: foureyes
+    gpus: "2,3"
+    tier: maxq_2g
+    master_port: 29520
+    canonical_2g: true
+
+  ripper_a:
+    host: ripper
+    gpus: "0,1"
+    tier: maxq_2g
+    master_port: 29510
+    canonical_2g: true
+
+  ripper_b:
+    host: ripper
+    gpus: "2,3"
+    tier: maxq_2g
+    master_port: 29520
+    canonical_2g: true
+
+  loki_a:
+    host: loki
+    gpus: "0,1"
+    tier: maxq_2g
+    master_port: 29510
+    canonical_2g: true
+
+  acorn_a:
+    host: acorn
+    gpus: "0,1"
+    tier: server_2g
+    master_port: 29510
+    canonical_2g: true
+
+  cashew_a:
+    host: cashew
+    gpus: "0,1"
+    tier: server_2g
+    master_port: 29510
+    canonical_2g: true
+
+  work_a:
+    host: work
+    gpus: "0,1"
+    tier: ws_2g
+    master_port: 29510
+    canonical_2g: true
+
+  foureyes_4g:
+    host: foureyes
+    gpus: "0,1,2,3"
+    tier: maxq_4g
+    master_port: 29530
+    canonical_2g: false
+
+  ripper_4g:
+    host: ripper
+    gpus: "0,1,2,3"
+    tier: maxq_4g
+    master_port: 29530
+    canonical_2g: false
+
+architectures:
+  vid_vit5_s8_sprint_compic2_orthrope_128m:
+    family: "Gen-4/Gen-5 Wave-47A Champion (V-RMSNorm + GDN-V-RMSNorm + Wave-50 Tier-1/2BC sm_120 kernels)"
+    target_params_m: 129.02
+
+waves: {}
