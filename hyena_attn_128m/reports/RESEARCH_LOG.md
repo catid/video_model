@@ -3764,3 +3764,25 @@ _(Live Fleet — Host 1 `acorn` upgrading & rebooting onto `7.0.0-48-generic` af
   - `ema_soup_candidates/power_s015.ckpt`: `213c7977b22a2a47370e6d6794463754826b3b0d4bdbaec5c5ff4c5614f8ba2c`
   - `ema_soup_candidates/swa_90.ckpt`: `c1c5c3358dd0ff6c29e4b3abb30b59c179eb8c7608d9b6c0b2665a99cb3ca234`
   - `ema_soup_candidates/swa_85.ckpt`: `bb2401a522475ab34981617ad7ebd8830096e9f81f443e1dfcc57d2a914f75c8`
+
+### Finding #381 — `cashew_a #505` (`R146`, Wave-50 `100%` ZT `3h 2G` Gen-4 `#488` S2 `mose:3.5 al55 emw015 vp005 T=8 L2-SP=0.08 s4096`): NEW `#1 server_2g` `100%` ZT WR `5-DS 78.4184%` (`+0.5710 5/5 > #488`, `+0.0506 > #498`, `+0.3625 5/5 > #503`), `0/256` `100%` ZT PURE, `5/5 strict=True` (`2026-12-12`)
+- **Run**: `cashew:/home/catid/distill_vos_env/runs/r146_w50_r127vnorm47a_s2_448p_3h_zt_v4mega_v2_mose35_al55_emw015_vp005_T8_hc0_l2sp008_s4096_server2g` (`EC=0`, `step=6,330`, `50,640` clips, `raw`, `1×`, `Wave-47A` `129,019,634` params, `Wave-50` worktree + `wave50_tier1_nvsubq`).
+- **Final `5-DS` (`1×`)**: **`5-DS 78.4184%` (`0.78418396`) | `3-STD 77.5626%` (`0.77562611`) | `fin_sel 78.1280%` (`raw`) | `D17 81.7420%` | `MOSE 67.4593%` | `YT 83.4865%` | `AL1 81.5439%` | `AL2 77.8603%` | `flk5 0.08138` | `Jdec5 0.08720` | `fps5 26.54`**.
+- **Deltas (unrounded)**:
+  - vs `#488` S1 parent (`77.8474%`): **`+0.5710 pp 5/5 SWEEP`** (`3-STD +0.6591, D17 +0.5583, MOSE +0.3473, YT +1.0715, AL1 +0.2740, AL2 +0.6037`).
+  - vs `#498` (`R139`, `l2sp=0.05` `78.3678%`): **`+0.0506 pp (3/5)`** (`3-STD +0.0272, D17 +0.0906, YT +0.0309, AL2 +0.2119`).
+  - vs `#501` (`R142`, Wave-50 `l2sp=0.05` `78.3212%`): **`+0.0972 pp (3/5)`** (`3-STD +0.0993, YT +0.2790, AL2 +0.2163`).
+  - vs `#503` (`R144`, `l2sp=0.03` `78.0559%`): **`+0.3625 pp 5/5 SWEEP`** (`MOSE +1.0705`).
+  - vs `4G` ZT WR `#492` (`78.5697%`): `-0.1513 pp (2/5)` (`D17 +0.1627, AL2 +0.0981`).
+  - **Monotonic `100%` ZT L2-SP Curve**: `0.03 (78.0559%) < 0.05 (78.3212% / 78.3678%) < 0.08 (78.4184%)` — exact inverse of Distilled (`0.03` peak).
+- **System & Integrity**: `steps=6,330`, `clips=50,640`, `steady_c/s=4.69`, `vram=49.90G`, **`compile=457.07s` (`-44.26s` vs `#498`)**, `pure=10,801.19s`, `wall=12,346.35s`, `incl_eval=13,966.05s`, `dyn=46, ssr=1, s2o=0, nan=0`; **`0/256` non-zero across `8/8` teacher/aux/SKD/consistency keys (`100%` ZT PURE, `teacher_none=True, proj_m=0.0`)**; `5/5` ckpts (`best.ckpt`, `last.ckpt`, `power_s015.ckpt`, `power_s02.ckpt`, `swa_90.ckpt`) `Wave-47A strict=True` (`step=6,330`, `1,547t`, `129,019,634` params, `nonfin=0`). `last.ckpt` retained pending `@auditor` PASS.
+- **9/9 SHA-256s**:
+  - `summary.json`: `41478e6c083df1ae93e9d9f9738a939f5c8c566f52c0076d88726140c48f86bf`
+  - `resolved_config.json`: `b15d3d6b9d15a89ef298d66f5b9cabc1e621ad3a85269c09f9fe605a367ef216`
+  - `metrics.jsonl`: `74b5ed4853aa66f4ef8d60f6896310af4df7f2fa1c25e3f9d836705dc969c66c`
+  - `best.ckpt`: `8d8ae988f152f59eb47c8ad8f055f6d7c53f32e92f69f7ff3870182d0fbbf340`
+  - `last.ckpt`: `e21215f47981e385b636e51c0e308682d119fe721fece1c9175e68cb811c5eb4`
+  - `ema_soup_candidates/manifest.json`: `ac69042eb0a916c94ed1386123473102e80ed51ccafe8d7abceefa2250ca90b6`
+  - `ema_soup_candidates/power_s015.ckpt`: `778c178ea70bcadc8648e21316165997712d86d30c9add2f709afe8f32205a3f`
+  - `ema_soup_candidates/power_s02.ckpt`: `b92b31c737858aba36ffa7c5c17109f62cca76fb040bd6bf1dac5c127c78c019`
+  - `ema_soup_candidates/swa_90.ckpt`: `a6eac6db1eb678bb11ebcec7a00da84f3652bf6240a73ed0314fc92772a16977`
