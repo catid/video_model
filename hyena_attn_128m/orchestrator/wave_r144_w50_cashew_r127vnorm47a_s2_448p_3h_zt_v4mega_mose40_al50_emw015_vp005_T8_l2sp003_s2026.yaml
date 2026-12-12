@@ -1,12 +1,12 @@
-# Round 142 — cashew_a 2G 3.0h (10,800s) FIRST LIVE WAVE-50 100% ZERO-TEACHER RUN: Gen-4 Wave-47A (#488-Basin, 129,019,634 params) mose:3.5 al55 emw015 vp005 T=8 FIFO hc0 L2-SP=0.05 s1337 (#501) (#3575)!
+# Round 142 — cashew_a 2G 3.0h (10,800s) FIRST LIVE WAVE-50 100% ZERO-TEACHER RUN: Gen-4 Wave-47A (#488-Basin, 129,019,634 params) mose:4.0 al55 emw015 vp005 T=8 FIFO hc0 L2-SP=0.05 s1337 (#501) (#3575)!
 # Runs strictly in isolated cashew:/home/catid/distill_vos_env/wave50_merged_worktree/ + wave50_tier1_nvsubq (via wave50_nvsubq_root, --no-sync, cluster_distill_wave50.yaml)!
 # 100% ZERO-TEACHER PURITY VERIFIED: teacher=none, enabled=false, feat/logit/affinity/consistency=0.0, tstop=0.0, init & L2-SP=0.05 anchor=#488 r127_w47a_vnorm_47a_s1_12h_zt_best.ckpt (a2bf62f4... + sibling rc).
 # Exact Wave-50 live throughput A/B twin of same-host cashew R139 (#498, wave47_worktree) + s1337 donor for 27b_zt_gen4_w47a!
 
 waves:
-  round142_w50_cashew_r127vnorm47a_zt_s2_448p_3h_v4mega_mose35_al55_T8_l2sp005_s1337:
+  round144_w50_cashew_r127vnorm47a_s2_448p_3h_zt_v4mega_mose40_al50_emw015_vp005_T8_l2sp003_s2026:
     - run_id: r144_w50_r127vnorm47a_s2_448p_3h_zt_v4mega_v2_mose40_al50_emw015_vp005_T8_hc0_l2sp003_s2026_server2g
-      group: r142_w50_cashew_r127vnorm47a_zt_s2_3h_v4mega_mose35_al55_T8_l2sp005_s1337_server2g
+      group: r144_w50_cashew_r127vnorm47a_s2_3h_zt_v4mega_mose40_al50_emw015_vp005_T8_l2sp003_s2026_server2g
       slot: cashew_a
       arch: vid_vit5_s8_sprint_compic2_orthrope_128m
       config: configs/vid_vit5_s8_sprint_compic2_128m.yaml
@@ -23,7 +23,7 @@ waves:
           crop_h: 448
           crop_w: 768
           clip_len: 8
-          source_weights: "mose:3.5,autolabel_v2:0.55,pillar_b_wave1:2.5,pillar_b_wave2:2.5,pillar_c_synth:2.5"
+          source_weights: "mose:4.0,autolabel_v2:0.50,pillar_b_wave1:2.5,pillar_b_wave2:2.5,pillar_c_synth:2.5"
           temporal_stride_mix: true
           tiny_zoom_prob: 0.20
           scale_jitter_prob: 0.25
