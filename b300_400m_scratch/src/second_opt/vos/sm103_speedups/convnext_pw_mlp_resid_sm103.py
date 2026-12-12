@@ -763,7 +763,7 @@ def _make_fused_closure(orig_fn: Any):
     return _wrapped
 
 
-_GEN9_MOD = "gb300_speedup_lab.loss_corr.gen9_decoder_2tap_ic2_fast"
+_GEN9_MOD = ""  # Cleanroom: never import external lab modules at runtime
 _IMPORT_ORIG_GEN9: Any = None
 _GEN9_META: weakref.WeakKeyDictionary[Any, tuple[Any, list[bool]]] = weakref.WeakKeyDictionary()
 
@@ -879,15 +879,8 @@ def patch_convnext_pw_mlp_resid_sm103(*, include_gen9: bool = True) -> bool:
             cur_fgn = _orig_fused()
         fgn.fused_convnext_pw_mlp_resid = _make_fused_closure(cur_fgn)
         changed = True
-    if include_gen9:
+    if include_gen9 and _GEN9_MOD:
         g9 = sys.modules.get(_GEN9_MOD)
-        if g9 is None:
-            try:
-                import importlib
-
-                g9 = importlib.import_module(_GEN9_MOD)
-            except Exception:  # pragma: no cover
-                g9 = None
         cur = getattr(g9, "triton_convnext_pw_mlp_resid", None) if g9 is not None else None
         if cur is not None and _IMPORT_ORIG_GEN9 is None and cur is not _gen9_triton_convnext_pw_mlp_resid_sm103:
             cand = _unwrap_orig_gen9(cur)

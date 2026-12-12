@@ -44,6 +44,13 @@ except Exception:  # pragma: no cover
     _HAS_TRITON = False
 
 
+def _prefix_state(states: torch.Tensor, final: torch.Tensor, n_fwd_heads: int) -> torch.Tensor:
+    """Shared causal registers can read only the prompt. Kernels index a packed B,H,D,D tensor."""
+    if states.shape[1] > 1 and n_fwd_heads == states.shape[2]:
+        return states[:, 0].contiguous()
+    return final.contiguous()
+
+
 def _dot_prec(dtype: torch.dtype) -> str:
     return "ieee" if dtype == torch.float32 else "tf32"
 
@@ -3044,10 +3051,11 @@ if _HAS_TRITON:
         out_4d = torch.empty((B, L, H, D), device=dev, dtype=gemm_dtype)
 
         if R > 0:
+            S_prefix = _prefix_state(S_all, S_final, n_fwd_heads)
             if R <= 32 and D >= 32:
                 R_PAD = 16 if R <= 16 else 32
                 _gdn2_prefix_readout_fwd_kernel[(B * H,)](
-                    qc, vc, S_final, onw_f, ds_f, out_4d,
+                    qc, vc, S_prefix, onw_f, ds_f, out_4d,
                     qc.stride(0), qc.stride(1), vc.stride(0), vc.stride(1), out_4d.stride(0), R,
                     H=H, HALF_D=HALF_D, R_PAD=R_PAD, eps=rms_norm_eps,
                     PREC=prec, GEMM_DT=g_dt, num_warps=4,
@@ -3058,7 +3066,7 @@ if _HAS_TRITON:
                     qp_norm = F.normalize(F.silu(qp_raw), p=2.0, dim=-1, eps=1e-6).to(dtype=gemm_dtype)
                     qp = qp_norm.permute(0, 2, 1, 3)
                     vp = vc[:, :R].to(dtype=gemm_dtype).permute(0, 2, 1, 3)
-                    o_pre_mem = torch.matmul(qp, S_final.to(dtype=gemm_dtype))
+                    o_pre_mem = torch.matmul(qp, S_prefix.to(dtype=gemm_dtype))
                     z_pre = o_pre_mem.float() + ds_f.view(1, H, 1, 1) * vp.float()
                     rstd_pre = torch.rsqrt(z_pre.square().mean(dim=-1, keepdim=True) + rms_norm_eps)
                     o_pre_4d = (z_pre * rstd_pre * onw_f).to(dtype=gemm_dtype).permute(0, 2, 1, 3)
@@ -3197,19 +3205,22 @@ if _HAS_TRITON:
         del dq_f
 
         if R > 0:
+            S_prefix = _prefix_state(S_all, S_final, n_fwd_heads)
+            prompt_read = T > 1 and n_fwd_heads == H
+            combine_ext = has_dS_fin_ext and not prompt_read
             if R <= 32 and D >= 32:
                 R_PAD = 16 if R <= 16 else 32
                 dv_pre_skip = torch.empty((B, R, H, D), device=dev, dtype=torch.float32)
                 dS_fin_tot = torch.empty((B, H, D, D), device=dev, dtype=torch.float32)
                 dw_pre_part = torch.empty((B * H, D), device=dev, dtype=torch.float32)
                 dds_pre_part = torch.empty((B, H), device=dev, dtype=torch.float32)
-                dsf_ext_arg = dS_fin_ext.float().contiguous() if has_dS_fin_ext else dS_fin_tot
+                dsf_ext_arg = dS_fin_ext.float().contiguous() if combine_ext else dS_fin_tot
                 _gdn2_prefix_readout_bwd_kernel[(B * H,)](
-                    qc, vc, S_final, onw_f, ds_f, dyc, dsf_ext_arg,
+                    qc, vc, S_prefix, onw_f, ds_f, dyc, dsf_ext_arg,
                     dq_all, dv_pre_skip, dS_fin_tot, dw_pre_part, dds_pre_part,
                     qc.stride(0), qc.stride(1), vc.stride(0), vc.stride(1), dyc.stride(0), dyc.stride(1), dq_all.stride(0), R,
                     H=H, HALF_D=HALF_D, R_PAD=R_PAD, eps=rms_norm_eps,
-                    HAS_DSF_EXT=has_dS_fin_ext, PREC=prec, GEMM_DT=g_dt, num_warps=4,
+                    HAS_DSF_EXT=combine_ext, PREC=prec, GEMM_DT=g_dt, num_warps=4,
                 )
                 d_o_norm_w = d_o_norm_w + dw_pre_part.sum(dim=0)
                 d_d_skip = d_d_skip + dds_pre_part.sum(dim=0)
@@ -3220,7 +3231,7 @@ if _HAS_TRITON:
                 qp_norm = F.normalize(F.silu(qp_raw), p=2.0, dim=-1, eps=1e-6).to(dtype=gemm_dtype)
                 qp = qp_norm.permute(0, 2, 1, 3)
                 vp = vp_raw.permute(0, 2, 1, 3)
-                sf_g = S_final.to(dtype=gemm_dtype)
+                sf_g = S_prefix.to(dtype=gemm_dtype)
                 o_pre_mem = torch.matmul(qp, sf_g)
                 z_pre = o_pre_mem.float() + ds_f.view(1, H, 1, 1) * vp.float()
                 rstd_pre = torch.rsqrt(z_pre.square().mean(dim=-1, keepdim=True) + rms_norm_eps)
@@ -3241,8 +3252,13 @@ if _HAS_TRITON:
                 dq_all[:, :R].copy_(dq_pre.to(dtype=q_all.dtype))
                 d_o_norm_w = d_o_norm_w + dw_pre
                 d_d_skip = d_d_skip + dds_pre
-                dS_fin_tot = (dS_fin_pre + dS_fin_ext.float()) if has_dS_fin_ext else dS_fin_pre
+                dS_fin_tot = (dS_fin_pre + dS_fin_ext.float()) if combine_ext else dS_fin_pre
             has_ds_fin_scan = True
+            if prompt_read:
+                # External state gradients still belong to the last frame.
+                dS_all[:, 0].add_(dS_fin_tot)
+                dS_fin_tot = dS_fin_ext.float().contiguous() if has_dS_fin_ext else dS_fin_tot
+                has_ds_fin_scan = has_dS_fin_ext
         else:
             dv_pre_skip = None
             dS_fin_tot = dS_fin_ext.float().contiguous() if has_dS_fin_ext else torch.empty((1,), device=dev, dtype=torch.float32)
@@ -4475,10 +4491,11 @@ if _HAS_TRITON:
         # 4. Zero-intermediate Q prep + readout + out_norm_skip (ZERO q_f / o_mem HBM)
         out_4d = torch.empty((B, L, H, 128), device=dev, dtype=gemm_dtype)
         if R > 0:
+            S_prefix = _prefix_state(S_all, S_final, n_fwd_heads)
             if R <= 32:
                 R_PAD = 16 if R <= 16 else 32
                 _gdn2_prefix_readout_fwd_kernel[(B * H,)](
-                    qc, vc, S_final, onw_f, ds_f, out_4d,
+                    qc, vc, S_prefix, onw_f, ds_f, out_4d,
                     qc.stride(0), qc.stride(1), vc.stride(0), vc.stride(1), out_4d.stride(0), R,
                     H=H, HALF_D=64, R_PAD=R_PAD, eps=rms_norm_eps,
                     PREC=prec, GEMM_DT=g_dt, num_warps=4,
@@ -4489,7 +4506,7 @@ if _HAS_TRITON:
                     qp_norm = F.normalize(F.silu(qp_raw), p=2.0, dim=-1, eps=1e-6).to(dtype=gemm_dtype)
                     qp = qp_norm.permute(0, 2, 1, 3)
                     vp = vc[:, :R].to(dtype=gemm_dtype).permute(0, 2, 1, 3)
-                    o_pre_mem = torch.matmul(qp, S_final.to(dtype=gemm_dtype))
+                    o_pre_mem = torch.matmul(qp, S_prefix.to(dtype=gemm_dtype))
                     z_pre = o_pre_mem.float() + ds_f.view(1, H, 1, 1) * vp.float()
                     rstd_pre = torch.rsqrt(z_pre.square().mean(dim=-1, keepdim=True) + rms_norm_eps)
                     o_pre_4d = (z_pre * rstd_pre * onw_f).to(dtype=gemm_dtype).permute(0, 2, 1, 3)
@@ -4578,7 +4595,6 @@ if _HAS_TRITON:
         Gc = G.contiguous()
         Uc = U.contiguous()
         Sc = S_all.contiguous()
-        Sf_c = S_final.contiguous()
 
         # 1. Single-pass fused Q + Readout + out_norm_skip backward (ZERO q_f / o_mem / dom / dq_f HBM)
         q_bwd_kernel = (
@@ -4624,20 +4640,23 @@ if _HAS_TRITON:
 
         # 2. Prefix readout backward (writes dq_all[:, :R] and dS_fin_tot directly)
         if R > 0:
+            S_prefix = _prefix_state(S_all, S_final, n_fwd_heads)
+            prompt_read = T > 1 and n_fwd_heads == H
+            combine_ext = has_dS_fin_ext and not prompt_read
             if R <= 32:
                 R_PAD = 16 if R <= 16 else 32
                 dv_pre_skip = torch.empty((B, R, H, 128), device=dev, dtype=torch.float32)
                 dS_fin_tot = torch.empty((B, H, 128, 128), device=dev, dtype=torch.float32)
                 dw_pre_part = torch.empty((B * H, 128), device=dev, dtype=torch.float32)
                 dds_pre_part = torch.empty((B, H), device=dev, dtype=torch.float32)
-                dsf_ext_arg = dS_fin_ext.float().contiguous() if has_dS_fin_ext else dS_fin_tot
+                dsf_ext_arg = dS_fin_ext.float().contiguous() if combine_ext else dS_fin_tot
                 _gdn2_prefix_readout_bwd_kernel[(B * H,)](
-                    qc, vc, Sf_c, onw_f, ds_f, dyc, dsf_ext_arg,
+                    qc, vc, S_prefix, onw_f, ds_f, dyc, dsf_ext_arg,
                     dq_all, dv_pre_skip, dS_fin_tot, dw_pre_part, dds_pre_part,
                     qc.stride(0), qc.stride(1), vc.stride(0), vc.stride(1),
                     dyc.stride(0), dyc.stride(1), dq_all.stride(0), R,
                     H=H, HALF_D=64, R_PAD=R_PAD, eps=rms_norm_eps,
-                    HAS_DSF_EXT=has_dS_fin_ext, PREC=prec, GEMM_DT=g_dt, num_warps=4,
+                    HAS_DSF_EXT=combine_ext, PREC=prec, GEMM_DT=g_dt, num_warps=4,
                 )
                 d_o_norm_w = d_o_norm_w + dw_pre_part.sum(dim=0)
                 d_d_skip = d_d_skip + dds_pre_part.sum(dim=0)
@@ -4648,7 +4667,7 @@ if _HAS_TRITON:
                 qp_norm = F.normalize(F.silu(qp_raw), p=2.0, dim=-1, eps=1e-6).to(dtype=gemm_dtype)
                 qp = qp_norm.permute(0, 2, 1, 3)
                 vp = vp_raw.permute(0, 2, 1, 3)
-                sf_g = Sf_c.to(dtype=gemm_dtype)
+                sf_g = S_prefix.to(dtype=gemm_dtype)
                 o_pre_mem = torch.matmul(qp, sf_g)
                 z_pre = o_pre_mem.float() + ds_f.view(1, H, 1, 1) * vp.float()
                 rstd_pre = torch.rsqrt(z_pre.square().mean(dim=-1, keepdim=True) + rms_norm_eps)
@@ -4669,8 +4688,13 @@ if _HAS_TRITON:
                 dq_all[:, :R].copy_(dq_pre.to(dtype=q_all.dtype))
                 d_o_norm_w = d_o_norm_w + dw_pre
                 d_d_skip = d_d_skip + dds_pre
-                dS_fin_tot = (dS_fin_pre + dS_fin_ext.float()) if has_dS_fin_ext else dS_fin_pre
+                dS_fin_tot = (dS_fin_pre + dS_fin_ext.float()) if combine_ext else dS_fin_pre
             has_ds_fin_scan = True
+            if prompt_read:
+                # External state gradients still belong to the last frame.
+                dS_all[:, 0].add_(dS_fin_tot)
+                dS_fin_tot = dS_fin_ext.float().contiguous() if has_dS_fin_ext else dS_fin_tot
+                has_ds_fin_scan = has_dS_fin_ext
         else:
             dv_pre_skip = None
             dS_fin_tot = dS_fin_ext.float().contiguous() if has_dS_fin_ext else torch.empty((1,), device=dev, dtype=torch.float32)
@@ -5983,7 +6007,8 @@ class FrameChunkGatedDeltaNet2(nn.Module, _RoPECacheMixin):
         *,
         eff_init: torch.Tensor | None = None,
         use_triton: bool = True,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+        return_prefix: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor] | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Shared GDN2-M3 temporal scan (Rank-2 MIMO + Complex-RoPE + Exponential-Trapezoidal + WY scan).
 
         Used identically by dense S4-fused `FrameChunkGatedDeltaNet2._forward_from_qkv` AND sparse
@@ -6068,6 +6093,9 @@ class FrameChunkGatedDeltaNet2(nn.Module, _RoPECacheMixin):
                 S_all, S_final = gdn2_state_scan_pytorch(G_rot, U_scan, a_t, sb_t, w_scan, init_state=eff_init)
 
         S_read = _rot_dd_left_t(S_all.float(), c_th, s_th).to(dtype=gemm_dt)
+        if return_prefix:
+            # The prompt reads the unrotated state, just like the dense reference.
+            return S_read, S_final, _prefix_state(S_all, S_final, nf)
         return S_read, S_final
 
     def _forward_from_qkv(
@@ -6289,7 +6317,7 @@ class FrameChunkGatedDeltaNet2(nn.Module, _RoPECacheMixin):
             if R > 0:
                 eff_init = s_pre if eff_init is None else (eff_init + s_pre)
 
-            S_read, S_final = self._run_m3_temporal_scan(
+            S_read, S_final, S_prefix = self._run_m3_temporal_scan(
                 G1,
                 U1,
                 G2 if use_mimo2 else None,
@@ -6301,16 +6329,17 @@ class FrameChunkGatedDeltaNet2(nn.Module, _RoPECacheMixin):
                 w_t,
                 eff_init=eff_init,
                 use_triton=True,
+                return_prefix=True,
             )
 
             if compiling:
                 out_4d = _gdn2_m3_readout_fwd_op(
-                    q_all, v_all, S_read, S_final, self.o_norm_w, self.d_skip, cos, sin,
+                    q_all, v_all, S_read, S_prefix, self.o_norm_w, self.d_skip, cos, sin,
                     R, T, N, bool(self.use_2d_rope), float(self.rms_norm_eps),
                 )[0]
             else:
                 out_4d = _GDN2M3ReadoutFn.apply(
-                    q_all, v_all, S_read, S_final, self.o_norm_w, self.d_skip, cos, sin,
+                    q_all, v_all, S_read, S_prefix, self.o_norm_w, self.d_skip, cos, sin,
                     R, T, N, bool(self.use_2d_rope), float(self.rms_norm_eps),
                 )
 
@@ -6555,7 +6584,10 @@ class FrameChunkGatedDeltaNet2(nn.Module, _RoPECacheMixin):
             assert q_pre is not None and v_pre is not None
             qp = q_pre.permute(0, 2, 1, 3)  # [B, H, R, D]
             vp = v_pre.permute(0, 2, 1, 3)
-            o_pre_mem = torch.matmul(qp, S_final.to(dtype=qp.dtype))
+            # [P0 fix #1271/#1272] Under causal_temporal (bidirectional=False), prefix tokens must
+            # NEVER read S_final (t=T-1) or future frames leak into earlier frames at the next layer!
+            s_pre = S_final if self.bidirectional else S_all[:, 0]
+            o_pre_mem = torch.matmul(qp, s_pre.to(dtype=qp.dtype))
             o_pre_4d = self._head_rms_norm(
                 o_pre_mem.float() + self.d_skip.float().view(1, H, 1, 1) * vp.float()
             ).to(dtype=qp.dtype).permute(0, 2, 1, 3).contiguous()  # [B, R, H, D]

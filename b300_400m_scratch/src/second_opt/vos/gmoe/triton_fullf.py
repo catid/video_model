@@ -137,6 +137,7 @@ def _dau_epi(acc, rows64, rm, n, Fdim, h_ptr, gr, dh_ptr, aw_ptr, stride_h, stri
         a = rl * rl
         da_ = tl.where(gr[:, None] == 0, 0.0, acc * gr[:, None])  # gate=0 -> exact 0 (no inf*0)
         tl.store(dhp, tl.where((g <= 0.0) | (da_ == 0.0), 0.0, da_ * 2.0 * rl).to(dh_ptr.dtype.element_ty), mask=om)
+    a = a.to(aw_ptr.dtype.element_ty).to(tl.float32)
     tl.store(aw_ptr + rows64[:, None] * stride_aw + n[None, :],
              tl.where(gr[:, None] == 0, 0.0, a * gr[:, None]).to(aw_ptr.dtype.element_ty), mask=om)
     return tl.sum(tl.where((a != 0.0) & (acc != 0.0), acc * a, 0.0), axis=1)  # a=0 (incl. masked rows/cols) -> exact 0

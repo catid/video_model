@@ -4532,15 +4532,17 @@ class _TapeMergeNVFP4MLPFn(torch.autograd.Function):
         M_sp, D = int(h_p1.shape[0]), int(h_p1.shape[1])
         M_total = int(B * (R_prefix + L_tok)) if has_regs else M_sp
 
-        # [GB-P2-7] Respect outer `grad_en = torch.is_grad_enabled()` so `torch.no_grad()` NEVER mutates `amax_ring`!
+        # [GB-P2-7 / Stage-0 P5#4] Respect effective grad state (including reentrant checkpoint pass-1)
+        # so `torch.no_grad()` inference NEVER mutates `amax_ring` while reentrant checkpoint pass-1 matches recompute!
         g_en = bool(grad_en)
-        need_h1 = bool(g_en and (ctx.needs_input_grad[0] or ctx.needs_input_grad[1]))
-        need_p = bool(g_en and ctx.needs_input_grad[2])
+        reentrant_p1 = bool(g_en and (not torch.is_grad_enabled()) and _NV4._is_checkpoint_first_pass())
+        need_h1 = bool(g_en and (reentrant_p1 or ctx.needs_input_grad[0] or ctx.needs_input_grad[1]))
+        need_p = bool(g_en and (reentrant_p1 or ctx.needs_input_grad[2]))
         need_wq = bool(g_en and ctx.needs_input_grad[3])
         need_nw = bool(g_en and ctx.needs_input_grad[4])
         need_w1 = bool(g_en and ctx.needs_input_grad[5])
         need_w2 = bool(g_en and ctx.needs_input_grad[6])
-        need_regs = bool(g_en and has_regs and ctx.needs_input_grad[7])
+        need_regs = bool(g_en and has_regs and (reentrant_p1 or ctx.needs_input_grad[7]))
         need_norm_bwd = need_h1 or need_p or need_wq or need_nw or need_regs
         need_dh = need_norm_bwd or need_w1
         need_bwd = need_dh or need_w2
@@ -4561,7 +4563,7 @@ class _TapeMergeNVFP4MLPFn(torch.autograd.Function):
                 (not delayed)
                 and _NV4._fwd_col_sr(use_bwd_sr)
                 and need_w1
-                and _is_stream_capturing()
+                and h_p1.is_cuda
                 and (not _NV4._is_checkpoint_recomputing())
             ):
                 _NV4._advance_gpu_sr_seed(h_p1.device)
@@ -4612,10 +4614,24 @@ class _TapeMergeNVFP4MLPFn(torch.autograd.Function):
             q_col_u16 = q_col_u8.view(torch.uint16) if need_col else q_row_u16
             s_col_u32 = s_col_u8.view(-1).view(torch.uint32) if need_col else s_row_u32
 
-            # [CARBON-GB-P1-2 / GB-P2-8] GPU uint32 SR seed buffer so CUDA-Graph replays get fresh SR masks!
+            # [CARBON-GB-P1-2 / GB-P2-8 / Stage-0 P4#12] Record/replay host+GPU col-SR seed across checkpoint recompute!
             sr_col_on = bool(_NV4._fwd_col_sr(use_bwd_sr) and need_col)
-            col_seed = (_NV4._next_sr_seed() & 0x7FFFFFFF) if sr_col_on else 0
-            sr_seed_buf = _NV4._get_gpu_sr_seed_buf(x_sum_2d.device)
+            recomputing_ar = _NV4._is_checkpoint_recomputing()
+            ckpt_pass1_ar = _NV4._is_checkpoint_first_pass()
+            replay_ar = (
+                _NV4._ckpt_pop("attnres_gluon_x")
+                if (recomputing_ar and sr_col_on and not torch.compiler.is_compiling())
+                else None
+            )
+            if replay_ar is not None:
+                col_seed, sr_seed_ov = replay_ar
+                sr_seed_buf = sr_seed_ov if sr_seed_ov is not None else _NV4._get_gpu_sr_seed_buf(x_sum_2d.device)
+            else:
+                col_seed = (_NV4._next_sr_seed() & 0x7FFFFFFF) if sr_col_on else 0
+                sr_seed_buf = _NV4._get_gpu_sr_seed_buf(x_sum_2d.device)
+                if ckpt_pass1_ar and sr_col_on and (not torch.compiler.is_compiling()):
+                    gpu_snap_ar = sr_seed_buf.clone() if x_sum_2d.is_cuda else None
+                    _NV4._ckpt_record("attnres_gluon_x", (col_seed, gpu_snap_ar))
             s2_args = (
                 x_sum_2d, rstd_buf, nw_c, q64_mat, s_glob_row, s_glob_col,
                 q_row_u16, s_row_u32, q_col_u16, s_col_u32, sr_seed_buf,
@@ -4676,7 +4692,7 @@ class _TapeMergeNVFP4MLPFn(torch.autograd.Function):
                 w1_row, sw1_row, w1_col_t, sw1_col, sw1_g = _NV4._nvfp4_single_load_delayed_v1(
                     w1c, empty, amax_ring, _NV4.SITE_W1, float(headrooms[_NV4.SITE_W1]), 0,
                     bool(use_rht), False, True, 0, True, need_norm_bwd, False,
-                    use_sr_col=fwd_col_sr, is_weight=True,
+                    use_sr_col=fwd_col_sr, is_weight=True, advance_sr_seed=False,
                 )
             else:
                 w1_row, sw1_row, w1_col_t, sw1_col, sw1_g = _NV4._nvfp4_quant_dual_auto_sr_v1(
@@ -4688,11 +4704,22 @@ class _TapeMergeNVFP4MLPFn(torch.autograd.Function):
             M_pad_h2 = int(h2_row.shape[0])
             K_h2 = int(h2_row.shape[1]) * 2
             N_ff_w1 = int(w1c.shape[0])
-            if (
-                _gluon_nv4 is not None
-                and amax_ring is not None
-                and _gluon_nv4._can_use_gluon_nvfp4_mlp(M_pad_h2, K_h2, N_ff_w1, amax_ring, _NV4.SITE_A)
-            ):
+            gluon_br_replay = (
+                _NV4._ckpt_pop("attnres_gluon_br")
+                if (recomputing_ar and amax_ring is not None and not torch.compiler.is_compiling())
+                else None
+            )
+            if gluon_br_replay is not None:
+                use_gluon_ar_a = bool(gluon_br_replay)
+            else:
+                use_gluon_ar_a = bool(
+                    _gluon_nv4 is not None
+                    and amax_ring is not None
+                    and _gluon_nv4._can_use_gluon_nvfp4_mlp(M_pad_h2, K_h2, N_ff_w1, amax_ring, _NV4.SITE_A)
+                )
+                if ckpt_pass1_ar and amax_ring is not None and (not torch.compiler.is_compiling()):
+                    _NV4._ckpt_record("attnres_gluon_br", use_gluon_ar_a)
+            if use_gluon_ar_a and _gluon_nv4 is not None and amax_ring is not None:
                 h_pre_pad, a_row, sa_row, a_col_t, sa_col, sa_g = _gluon_nv4.nvfp4_gluon_w1_relu2_quant_fwd(
                     h2_row, sh2_row, s_glob_row, w1_row, sw1_row, sw1_g, amax_ring,
                     M=M_total, headroom=float(headrooms[_NV4.SITE_A]), use_rht=bool(use_rht),
@@ -4704,7 +4731,7 @@ class _TapeMergeNVFP4MLPFn(torch.autograd.Function):
                 w2_row, sw2_row, w2_col_t, sw2_col, sw2_g = _NV4._nvfp4_single_load_delayed_v1(
                     w2c, empty, amax_ring, _NV4.SITE_W2, float(headrooms[_NV4.SITE_W2]), 0,
                     bool(use_rht), False, True, 0, True, need_dh, False,
-                    use_sr_col=fwd_col_sr, is_weight=True,
+                    use_sr_col=fwd_col_sr, is_weight=True, advance_sr_seed=False,
                 )
             else:
                 h_pre_pad = _NV4._nvfp4_scaled_mm(h2_row, sh2_row, s_glob_row, w1_row.t(), sw1_row, sw1_g)
@@ -4715,12 +4742,12 @@ class _TapeMergeNVFP4MLPFn(torch.autograd.Function):
                     a_row, sa_row, a_col_t, sa_col, sa_g = _NV4._nvfp4_single_load_delayed_v1(
                         h_pre, empty, amax_ring, _NV4.SITE_A, float(headrooms[_NV4.SITE_A]), 1,
                         bool(use_rht), False, True, 0, True, bool(need_w2), False,
-                        use_sr_col=fwd_col_sr,
+                        use_sr_col=fwd_col_sr, advance_sr_seed=False,
                     )
                     w2_row, sw2_row, w2_col_t, sw2_col, sw2_g = _NV4._nvfp4_single_load_delayed_v1(
                         w2c, empty, amax_ring, _NV4.SITE_W2, float(headrooms[_NV4.SITE_W2]), 0,
                         bool(use_rht), False, True, 0, True, need_dh, False,
-                        use_sr_col=fwd_col_sr, is_weight=True,
+                        use_sr_col=fwd_col_sr, is_weight=True, advance_sr_seed=False,
                     )
                 else:
                     a_row, sa_row, a_col_t, sa_col, sa_g = _NV4._nvfp4_quant_dual_auto_sr_v1(
@@ -4810,7 +4837,7 @@ class _TapeMergeNVFP4MLPFn(torch.autograd.Function):
                 assert amax_ring is not None
                 dy_row, sdy_row, dy_col_t, sdy_col, sdy_g = _NV4._nvfp4_single_load_delayed_v1(
                     dy, empty, amax_ring, _NV4.SITE_DY, float(headrooms[_NV4.SITE_DY]), 0,
-                    use_rht, use_bwd_sr, True, 0, need_dh, need_w2, False,
+                    use_rht, use_bwd_sr, True, 0, need_dh, need_w2, False, advance_sr_seed=False,
                 )
             else:
                 dy_row, sdy_row, dy_col_t, sdy_col, sdy_g = _NV4._nvfp4_quant_dual_auto_sr_v1(
@@ -4851,7 +4878,7 @@ class _TapeMergeNVFP4MLPFn(torch.autograd.Function):
                         assert amax_ring is not None
                         dh_row, sdh_row, dh_col_t, sdh_col, sdh_g = _NV4._nvfp4_single_load_delayed_v1(
                             h_pre, da, amax_ring, _NV4.SITE_DH, float(headrooms[_NV4.SITE_DH]), 2,
-                            use_rht, use_bwd_sr, True, 0, need_norm_bwd, need_w1, False,
+                            use_rht, use_bwd_sr, True, 0, need_norm_bwd, need_w1, False, advance_sr_seed=False,
                         )
                     else:
                         dh_row, sdh_row, dh_col_t, sdh_col, sdh_g = _NV4._nvfp4_quant_dual_auto_sr_v1(
@@ -5441,7 +5468,7 @@ class AttnResSession:
                 use_gluon_bwd,
                 save_hpre_fp8,
                 headrooms,
-                bool(torch.is_grad_enabled()),
+                bool(_NV4._is_effective_grad_enabled()),
                 stats_sink,
             )
             if stats_sink:

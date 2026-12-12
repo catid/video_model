@@ -39,6 +39,7 @@ import torch
 import torch.nn.functional as F
 
 from second_opt.vos.gdn2 import (
+    _prefix_state,
     _dot_prec,
     _gdn2_core_bwd_impl,
     _gdn2_core_fwd_impl,
@@ -1119,10 +1120,11 @@ def _gdn2_gluon_core_fwd_impl(
 
     out_4d = torch.empty((B, L, H, D), device=dev, dtype=gemm_dtype)
     if R > 0:
+        S_prefix = _prefix_state(S_all, S_final, n_fwd_heads)
         if R <= 32:
             R_PAD = 16 if R <= 16 else 32
             _gdn2_prefix_readout_fwd_kernel[(B * H,)](
-                qc, vc, S_final, onw_f, ds_f, out_4d,
+                qc, vc, S_prefix, onw_f, ds_f, out_4d,
                 qc.stride(0), qc.stride(1), vc.stride(0), vc.stride(1), out_4d.stride(0), R,
                 H=H, HALF_D=HALF_D, R_PAD=R_PAD, eps=rms_norm_eps,
                 PREC=prec, GEMM_DT=g_dt, num_warps=4,
@@ -1130,7 +1132,7 @@ def _gdn2_gluon_core_fwd_impl(
         else:
             qp = F.normalize(F.silu(qc[:, :R].float()), p=2.0, dim=-1, eps=1e-6).to(dtype=gemm_dtype).permute(0, 2, 1, 3)
             vp = vc[:, :R].to(dtype=gemm_dtype).permute(0, 2, 1, 3)
-            z_pre = torch.matmul(qp, S_final.to(dtype=gemm_dtype)).float() + ds_f.view(1, H, 1, 1) * vp.float()
+            z_pre = torch.matmul(qp, S_prefix.to(dtype=gemm_dtype)).float() + ds_f.view(1, H, 1, 1) * vp.float()
             rstd_pre = torch.rsqrt(z_pre.square().mean(dim=-1, keepdim=True) + rms_norm_eps)
             out_4d[:, :R].copy_((z_pre * rstd_pre * onw_f).to(dtype=gemm_dtype).permute(0, 2, 1, 3))
 
@@ -1225,19 +1227,22 @@ def _gdn2_gluon_core_bwd_impl(
     del dq_f
 
     if R > 0:
+        S_prefix = _prefix_state(S_all, S_final, n_fwd_heads)
+        prompt_read = T > 1 and n_fwd_heads == H
+        combine_ext = has_dS_fin_ext and not prompt_read
         if R <= 32:
             R_PAD = 16 if R <= 16 else 32
             dv_pre_skip = torch.empty((B, R, H, D), device=dev, dtype=torch.float32)
             dS_fin_tot = torch.empty((B, H, D, D), device=dev, dtype=torch.float32)
             dw_pre_part = torch.empty((B * H, D), device=dev, dtype=torch.float32)
             dds_pre_part = torch.empty((B, H), device=dev, dtype=torch.float32)
-            dsf_ext_arg = dS_fin_ext.float().contiguous() if has_dS_fin_ext else dS_fin_tot
+            dsf_ext_arg = dS_fin_ext.float().contiguous() if combine_ext else dS_fin_tot
             _gdn2_prefix_readout_bwd_kernel[(B * H,)](
-                qc, vc, S_final, onw_f, ds_f, dyc, dsf_ext_arg,
+                qc, vc, S_prefix, onw_f, ds_f, dyc, dsf_ext_arg,
                 dq_all, dv_pre_skip, dS_fin_tot, dw_pre_part, dds_pre_part,
                 qc.stride(0), qc.stride(1), vc.stride(0), vc.stride(1), dyc.stride(0), dyc.stride(1), dq_all.stride(0), R,
                 H=H, HALF_D=HALF_D, R_PAD=R_PAD, eps=rms_norm_eps,
-                HAS_DSF_EXT=has_dS_fin_ext, PREC=prec, GEMM_DT=g_dt, num_warps=4,
+                HAS_DSF_EXT=combine_ext, PREC=prec, GEMM_DT=g_dt, num_warps=4,
             )
             d_o_norm_w = d_o_norm_w + dw_pre_part.sum(dim=0)
             d_d_skip = d_d_skip + dds_pre_part.sum(dim=0)
@@ -1247,7 +1252,7 @@ def _gdn2_gluon_core_bwd_impl(
             vp_raw = vc[:, :R].to(dtype=gemm_dtype)
             qp = F.normalize(F.silu(qp_raw), p=2.0, dim=-1, eps=1e-6).to(dtype=gemm_dtype).permute(0, 2, 1, 3)
             vp = vp_raw.permute(0, 2, 1, 3)
-            sf_g = S_final.to(dtype=gemm_dtype)
+            sf_g = S_prefix.to(dtype=gemm_dtype)
             z_pre = torch.matmul(qp, sf_g).float() + ds_f.view(1, H, 1, 1) * vp.float()
             rstd_pre = torch.rsqrt(z_pre.square().mean(dim=-1, keepdim=True) + rms_norm_eps)
             zh_pre = z_pre * rstd_pre
@@ -1261,8 +1266,13 @@ def _gdn2_gluon_core_bwd_impl(
             dqp_perm = torch.matmul(dz_pre_g, sf_g.transpose(-1, -2)).float()
             dS_fin_pre = torch.matmul(qp.transpose(-1, -2), dz_pre_g).float()
             dq_all[:, :R].copy_(_silu_l2norm_bwd_fp32(qp_raw, dqp_perm.permute(0, 2, 1, 3)).to(dtype=q_all.dtype))
-            dS_fin_tot = (dS_fin_pre + dS_fin_ext.float()) if has_dS_fin_ext else dS_fin_pre
+            dS_fin_tot = (dS_fin_pre + dS_fin_ext.float()) if combine_ext else dS_fin_pre
         has_ds_fin_scan = True
+        if prompt_read:
+            # External state gradients still belong to the last frame.
+            dS_all[:, 0].add_(dS_fin_tot)
+            dS_fin_tot = dS_fin_ext.float().contiguous() if has_dS_fin_ext else dS_fin_tot
+            has_ds_fin_scan = has_dS_fin_ext
     else:
         dv_pre_skip = None
         dS_fin_tot = dS_fin_ext.float().contiguous() if has_dS_fin_ext else None

@@ -203,7 +203,8 @@ def _gather_dau_dswiglu_kernel(dy_ptr, src_ptr, w2_ptr, offs_ptr, te_ptr, ts_ptr
         rl = tl.where(g != g, g, tl.maximum(g, 0.0))  # relu that propagates NaN
         a = rl * rl
     dau = acc
-    part = tl.sum(tl.where((a != 0.0) & (dau != 0.0), dau * a, 0.0), axis=1)  # a=0 -> exact 0 (no inf*0)
+    a_fwd = a.to(dh_ptr.dtype.element_ty).to(tl.float32)
+    part = tl.sum(tl.where((a_fwd != 0.0) & (dau != 0.0), dau * a_fwd, 0.0), axis=1)  # a=0 -> exact 0 (no inf*0)
     tl.store(dgp_ptr + rows64 * n_chunks + pid_n, part, mask=rm)
     da_ = tl.where(gr[:, None] == 0, 0.0, dau * gr[:, None])  # gate=0 -> exact 0 (no inf*0)
     dhp = dh_ptr + rows64[:, None] * stride_dh + n[None, :]
@@ -216,7 +217,7 @@ def _gather_dau_dswiglu_kernel(dy_ptr, src_ptr, w2_ptr, offs_ptr, te_ptr, ts_ptr
     else:
         tl.store(dhp, tl.where((g <= 0.0) | (da_ == 0.0), 0.0, da_ * 2.0 * rl).to(dh_ptr.dtype.element_ty), mask=om)
     tl.store(aw_ptr + rows64[:, None] * stride_aw + n[None, :],
-             tl.where(gr[:, None] == 0, 0.0, a * gr[:, None]).to(aw_ptr.dtype.element_ty), mask=om)
+             tl.where(gr[:, None] == 0, 0.0, a_fwd * gr[:, None]).to(aw_ptr.dtype.element_ty), mask=om)
 
 
 def _cfg(fdim):
@@ -352,7 +353,10 @@ def _wgrad_kernel(a_ptr, b_ptr, srca_ptr, srcb_ptr, offs_ptr, out_ptr, M, N, str
     mm = m < M
     nm = n < N
     acc = tl.zeros([BM, BN], dtype=tl.float32)
-    for r0 in range(r_beg, r_end, BK):
+    for r0 in tl.range(
+        r_beg, r_end, BK,
+        num_stages=(1 if (BM == 128 and out_ptr.dtype.element_ty == tl.float32) else None),
+    ):
         rows = r0 + tl.arange(0, BK)
         rk = rows < r_end
         if GA:
@@ -376,7 +380,8 @@ def wgrad(a, b, offs, e, src_a=None, src_b=None, out_dtype=None):
     """dW [E, M, N] with M = a.shape[1], N = b.shape[1]; rows of a/b optionally gathered via src_a/src_b.
     src_a entries outside [0, a.shape[0]) contribute exact zeros (used to drop gate==0 rows from dW2)."""
     m_dim, n_dim = a.shape[1], b.shape[1]
-    out = torch.empty(e, m_dim, n_dim, device=b.device, dtype=out_dtype or b.dtype)
+    odt = out_dtype or b.dtype
+    out = torch.empty(e, m_dim, n_dim, device=b.device, dtype=odt)
     if e == 0:
         return out
     bm = 128
@@ -385,4 +390,226 @@ def wgrad(a, b, offs, e, src_a=None, src_b=None, out_dtype=None):
     _wgrad_kernel[grid](a, b, src_a if src_a is not None else dummy, src_b if src_b is not None else dummy, offs,
                         out, m_dim, n_dim, a.stride(0), b.stride(0), out.stride(0), out.stride(1), a.shape[0],
                         BM=bm, GA=src_a is not None, GB=src_b is not None)
+    return out
+
+
+# ----------------------------------------------------------------------------------------------
+# High-occupancy sm_103a 0-spill BM=64 dau + direct gate/dgate scatter + direct-FP32 exact wgrad
+# (ported from audited gmoe_fast v6 for d_g=512, F=384 where Gluon TMA kernels fall back).
+# ----------------------------------------------------------------------------------------------
+
+
+@triton.jit
+def _fast_dau_chunked_kernel(
+    dy_ptr, src_ptr, slot_ptr, w2_ptr, offs_ptr, te_ptr, ts_ptr,
+    h_ptr, gate_ptr, dh_ptr, aw_ptr, dgp_ptr, src_w2_ptr,
+    Dout, Fdim, S, R, E, K_slots, stride_dy, stride_w2e, stride_h, stride_dh, stride_aw, n_chunks,
+    BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr, ACT: tl.constexpr,
+):
+    """High-occupancy BM=64 dau + dAct + direct gate[src*K+slot] load + in-kernel src_w2 emission."""
+    pid = tl.program_id(0)
+    pid_m = pid // n_chunks
+    pid_n = pid % n_chunks
+    e = tl.load(te_ptr + pid_m)
+    if (e < 0) | (e >= E):
+        return
+    r0 = tl.minimum(tl.maximum(tl.load(ts_ptr + pid_m), 0), R)
+    r1 = tl.minimum(tl.maximum(tl.load(offs_ptr + e), r0), R)
+    rows = r0 + tl.arange(0, BM)
+    rm = (rows >= 0) & (rows < r1) & (rows < R)
+    rows64 = rows.to(tl.int64)
+    src32 = tl.load(src_ptr + rows64, mask=rm, other=-1)
+    slot32 = tl.load(slot_ptr + rows64, mask=rm, other=-1)
+    valid_r = rm & (src32 >= 0) & (src32 < S) & (slot32 >= 0) & (slot32 < K_slots)
+    src = tl.where(valid_r, src32, 0).to(tl.int64)
+    slot64 = tl.where(valid_r, slot32, 0).to(tl.int64)
+    g_idx = src * (tl.full((), 0, tl.int64) + K_slots) + slot64
+    n = pid_n * BN + tl.arange(0, BN)
+    nm = n < Fdim
+    wbase = w2_ptr + e.to(tl.int64) * stride_w2e
+    acc = tl.zeros([BM, BN], dtype=tl.float32)
+    dy_nz = tl.zeros([BM], dtype=tl.int32)
+    for k0 in range(0, Dout, BK):
+        kk = k0 + tl.arange(0, BK)
+        km = kk < Dout
+        da = tl.load(dy_ptr + src[:, None] * stride_dy + kk[None, :], mask=valid_r[:, None] & km[None, :], other=0.0)
+        dy_nz = dy_nz | tl.max((da != 0.0).to(tl.int32), axis=1)
+        w = tl.load(wbase + kk[:, None] * Fdim + n[None, :], mask=km[:, None] & nm[None, :], other=0.0)
+        acc = tl.dot(da, w, acc)
+    row_dead = (dy_nz == 0) | (~valid_r)
+    acc = tl.where(row_dead[:, None], 0.0, acc)
+    gr = tl.where(row_dead, 0.0, tl.load(gate_ptr + g_idx, mask=valid_r, other=0.0).to(tl.float32))
+    if pid_n == 0:
+        tl.store(src_w2_ptr + rows64, tl.where((gr == 0.0) | row_dead, -1, src32), mask=rm)
+    om = rm[:, None] & nm[None, :]
+    hp = h_ptr + rows64[:, None] * stride_h + n[None, :]
+    g = tl.load(hp, mask=om, other=0.0).to(tl.float32)
+    dhp = dh_ptr + rows64[:, None] * stride_dh + n[None, :]
+    gr0 = gr[:, None] == 0.0
+    da_ = tl.where(gr0 | (acc == 0.0), 0.0, acc * gr[:, None])
+    if ACT == 0:
+        u = tl.load(hp + Fdim, mask=om, other=0.0).to(tl.float32)
+        s_v = tl.sigmoid(g)
+        silu = g * s_v
+        a = silu * u
+        dg_f = u * (s_v * (1.0 + g * (1.0 - s_v)))
+        dg = tl.where((da_ == 0.0) | (dg_f == 0.0), 0.0, da_ * dg_f)
+        du = tl.where((da_ == 0.0) | (silu == 0.0), 0.0, da_ * silu)
+        tl.store(dhp, dg.to(dh_ptr.dtype.element_ty), mask=om)
+        tl.store(dhp + Fdim, du.to(dh_ptr.dtype.element_ty), mask=om)
+    else:
+        rl = tl.where(g != g, g, tl.maximum(g, 0.0))
+        a = rl * rl
+        tl.store(dhp, tl.where((da_ == 0.0) | (g <= 0.0), 0.0, da_ * 2.0 * rl).to(dh_ptr.dtype.element_ty), mask=om)
+    a_rnd = a.to(dh_ptr.dtype.element_ty).to(tl.float32)
+    aw_val = tl.where(gr0 | (a_rnd == 0.0), 0.0, a_rnd * gr[:, None])
+    tl.store(aw_ptr + rows64[:, None] * stride_aw + n[None, :], aw_val.to(aw_ptr.dtype.element_ty), mask=om)
+    part = tl.sum(tl.where(om & (a_rnd != 0.0) & (acc != 0.0), acc * a_rnd, 0.0), axis=1)
+    tl.store(dgp_ptr + rows64 * n_chunks + pid_n, tl.where(row_dead, 0.0, part), mask=rm)
+
+
+@triton.jit(do_not_specialize=["S", "R", "E", "K_slots", "n_chunks"])
+def _dgate_reduce_scatter_kernel(
+    dgp_ptr, src_ptr, slot_ptr, offs_ptr, dgate_out_ptr,
+    S, R, E, K_slots, n_chunks,
+    BLOCK_R: tl.constexpr, MAX_NCH: tl.constexpr,
+):
+    """1-launch deterministic sum over F-chunks + direct scatter into dgate[src*K + slot]."""
+    pid = tl.program_id(0).to(tl.int64)
+    rows = pid * BLOCK_R + tl.arange(0, BLOCK_R).to(tl.int64)
+    R64 = tl.full((), 0, tl.int64) + R
+    has_e = E > 0
+    raw_nv = tl.load(offs_ptr + tl.maximum(E - 1, 0), mask=has_e, other=0).to(tl.int64)
+    nvalid = tl.where(has_e, tl.minimum(tl.maximum(raw_nv, 0), R64), 0)
+    rm = (rows >= 0) & (rows < R64) & (rows < nvalid)
+    acc = tl.zeros([BLOCK_R], dtype=tl.float32)
+    for c in range(0, MAX_NCH):
+        if c < n_chunks:
+            acc += tl.load(dgp_ptr + rows * n_chunks + c, mask=rm, other=0.0)
+    src32 = tl.load(src_ptr + rows, mask=rm, other=-1)
+    slot32 = tl.load(slot_ptr + rows, mask=rm, other=-1)
+    ok = rm & (src32 >= 0) & (src32 < S) & (slot32 >= 0) & (slot32 < K_slots)
+    src = tl.where(ok, src32, 0).to(tl.int64)
+    slot = tl.where(ok, slot32, 0).to(tl.int64)
+    tl.store(dgate_out_ptr + src * (tl.full((), 0, tl.int64) + K_slots) + slot, acc, mask=ok)
+
+
+@triton.jit
+def _wgrad_exact_kernel(
+    a_ptr, b_ptr, srca_ptr, srcb_ptr, offs_ptr, out_ptr,
+    M, N, R, S_A, S_B, stride_a, stride_b, stride_oe, stride_om,
+    BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr, GA: tl.constexpr, GB: tl.constexpr,
+):
+    """0-spill sm_103a exact-dividing K-grouped wgrad supporting direct FP32 output & negative src masking."""
+    e = tl.program_id(0)
+    pid = tl.program_id(1)
+    nt_n = tl.cdiv(N, BN)
+    pm = pid // nt_n
+    pn = pid % nt_n
+    r_beg = tl.minimum(tl.maximum(tl.load(offs_ptr + e - 1, mask=e > 0, other=0), 0), R)
+    r_end = tl.minimum(tl.maximum(tl.load(offs_ptr + e), r_beg), R)
+    m = pm * BM + tl.arange(0, BM)
+    n = pn * BN + tl.arange(0, BN)
+    mm = m < M
+    nm = n < N
+    acc = tl.zeros([BM, BN], dtype=tl.float32)
+    for r0 in tl.range(
+        r_beg, r_end, BK,
+        num_stages=(1 if (BM == 128 and out_ptr.dtype.element_ty == tl.float32) else None),
+    ):
+        rows = r0 + tl.arange(0, BK)
+        rk = (rows >= 0) & (rows < r_end) & (rows < R)
+        if GA:
+            ra32 = tl.load(srca_ptr + rows, mask=rk, other=-1)
+            rka = rk & (ra32 >= 0) & (ra32 < S_A)
+            ra = tl.where(rka, ra32, 0).to(tl.int64)
+        else:
+            rka = rk & (rows < S_A)
+            ra = rows.to(tl.int64)
+        if GB:
+            rb32 = tl.load(srcb_ptr + rows, mask=rk, other=-1)
+            rkb = rk & (rb32 >= 0) & (rb32 < S_B)
+            rb = tl.where(rkb, rb32, 0).to(tl.int64)
+        else:
+            rkb = rk & (rows < S_B)
+            rb = rows.to(tl.int64)
+        row_live = rka & rkb
+        at = tl.load(a_ptr + ra[None, :] * stride_a + m[:, None], mask=mm[:, None] & row_live[None, :], other=0.0)
+        b = tl.load(b_ptr + rb[:, None] * stride_b + n[None, :], mask=row_live[:, None] & nm[None, :], other=0.0)
+        acc = tl.dot(at, b, acc)
+    tl.store(
+        out_ptr + e.to(tl.int64) * stride_oe + m.to(tl.int64)[:, None] * stride_om + n[None, :],
+        acc.to(out_ptr.dtype.element_ty),
+        mask=mm[:, None] & nm[None, :],
+    )
+
+
+def gather_dau_dswiglu_fast(dy, src, slot, w2, offs, h, gate, s: int, k_slots: int, act: int = 0):
+    """High-occupancy BM=64 dau + fused dgate reduce-scatter + src_w2 emission (eliminates 5 eager bwd kernels)."""
+    r = int(src.numel())
+    e, dout, fdim = int(w2.shape[0]), int(w2.shape[1]), int(w2.shape[2])
+    dh = torch.empty_like(h)
+    aw = h.new_empty(r, fdim)
+    dgate_out = torch.zeros((s, k_slots), device=h.device, dtype=torch.float32)
+    src_w2 = torch.full((r,), -1, device=h.device, dtype=torch.int32)
+    if r == 0 or e == 0 or dout == 0 or fdim == 0:
+        if r > 0:
+            dh.zero_()
+            aw.zero_()
+        return dh, aw, dgate_out, src_w2
+    bm, bn, bk = 64, 64, 64
+    te64, ts64 = build_tile_map(offs, r, bm)
+    if te64.numel() == 0:
+        dh.zero_()
+        aw.zero_()
+        return dh, aw, dgate_out, src_w2
+    nch = triton.cdiv(fdim, bn)
+    dgp = torch.empty((r, nch), device=h.device, dtype=torch.float32)
+    gate_f32 = (gate if gate.dtype == torch.float32 else gate.float()).reshape(-1).contiguous()
+    src_i32 = src if src.dtype == torch.int32 else src.to(torch.int32)
+    slot_i32 = slot if slot.dtype == torch.int32 else slot.to(torch.int32)
+    _fast_dau_chunked_kernel[(te64.numel() * nch,)](
+        dy, src_i32, slot_i32, w2, offs, te64, ts64,
+        h, gate_f32, dh, aw, dgp, src_w2,
+        dout, fdim, int(s), r, int(offs.numel()), int(k_slots),
+        dy.stride(0), w2.stride(0), h.stride(0), dh.stride(0), aw.stride(0), nch,
+        BM=bm, BN=bn, BK=bk, ACT=act, num_warps=8, num_stages=2,
+    )
+    max_nch = max(4, triton.next_power_of_2(nch))
+    br = 256
+    _dgate_reduce_scatter_kernel[(triton.cdiv(r, br),)](
+        dgp, src_i32, slot_i32, offs, dgate_out,
+        int(s), r, int(offs.numel()), int(k_slots), nch,
+        BLOCK_R=br, MAX_NCH=max_nch, num_warps=4,
+    )
+    return dh, aw, dgate_out, src_w2
+
+
+def wgrad_exact(a, b, offs, e: int, src_a=None, src_b=None, out_dtype=None):
+    """Exact-dividing 0-spill sm_103a wgrad supporting direct FP32 output & negative src masking."""
+    m_dim, n_dim = int(a.shape[1]), int(b.shape[1])
+    odt = out_dtype or b.dtype
+    out = torch.empty((e, m_dim, n_dim), device=b.device, dtype=odt)
+    if e == 0 or m_dim == 0 or n_dim == 0:
+        return out
+    s_a, s_b = int(a.shape[0]), int(b.shape[0])
+    if s_a == 0 or s_b == 0 or int(offs.numel()) == 0:
+        return out.zero_()
+    r = int(src_a.numel()) if src_a is not None else (int(src_b.numel()) if src_b is not None else min(s_a, s_b))
+    if r == 0:
+        return out.zero_()
+    bm = 128 if (m_dim % 128 == 0 and m_dim >= 128 and not (src_a is None and src_b is None and odt == torch.float32)) else 64
+    bn = 64
+    bk = 64
+    nw = 8 if bm == 128 else 4
+    st = 2 if (bm == 128 and odt == torch.float32) else 3
+    sa = src_a.to(torch.int32).contiguous() if (src_a is not None and src_a.dtype != torch.int32) else (src_a.contiguous() if src_a is not None else offs)
+    sb = src_b.to(torch.int32).contiguous() if (src_b is not None and src_b.dtype != torch.int32) else (src_b.contiguous() if src_b is not None else offs)
+    grid = (e, triton.cdiv(m_dim, bm) * triton.cdiv(n_dim, bn))
+    _wgrad_exact_kernel[grid](
+        a, b, sa, sb, offs, out,
+        m_dim, n_dim, r, s_a, s_b, a.stride(0), b.stride(0), out.stride(0), out.stride(1),
+        BM=bm, BN=bn, BK=bk, GA=src_a is not None, GB=src_b is not None,
+        num_warps=nw, num_stages=st,
+    )
     return out

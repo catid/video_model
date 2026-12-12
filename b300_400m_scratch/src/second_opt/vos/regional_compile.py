@@ -85,6 +85,9 @@ _INSTANCE_CACHE_ATTRS: tuple[str, ...] = (
     "_rope_tables",
     "_asym_rope_tables",
     "_grid_cache",
+    "_ptr_grid_cache",
+    "_zero_ignore_cache",
+    "_zero_distractor_cache",
     "_causal_mask_cache",
     "_rope_cache",
     "_coord_cache",
@@ -784,8 +787,10 @@ class CompilableVOSLoss(nn.Module):
         key = (bsz, t_len, h, w, device.type, device.index)
         buf = self._zero_ignore_cache.get(key)
         if buf is None:
-            buf = torch.zeros((bsz, t_len, 1, h, w), dtype=torch.bool, device=device)
-            self._zero_ignore_cache[key] = buf
+            with torch.inference_mode(False):  # G18-C: never cache an inference tensor
+                buf = torch.zeros((bsz, t_len, 1, h, w), dtype=torch.bool, device=device)
+            if not torch.compiler.is_compiling():  # G18-C: never cache an inference tensor
+                self._zero_ignore_cache[key] = buf
         return buf
 
     def _get_zero_distractor_mask(
@@ -794,8 +799,10 @@ class CompilableVOSLoss(nn.Module):
         key = (bsz, t_len, h, w, device.type, device.index)
         buf = self._zero_distractor_cache.get(key)
         if buf is None:
-            buf = torch.zeros((bsz, t_len, 1, h, w), dtype=torch.bool, device=device)
-            self._zero_distractor_cache[key] = buf
+            with torch.inference_mode(False):  # G18-C: never cache an inference tensor
+                buf = torch.zeros((bsz, t_len, 1, h, w), dtype=torch.bool, device=device)
+            if not torch.compiler.is_compiling():  # G18-C: never cache an inference tensor
+                self._zero_distractor_cache[key] = buf
         return buf
 
     def _mask_loss_v1_core(

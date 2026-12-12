@@ -1684,25 +1684,33 @@ mxfp8_quant_bhld_to_blc_v1 = _mxfp8_quant_bhld_to_blc_v1
 # =============================================================================
 
 STATIC_FP8_SDPA_TRAIN_LS: frozenset[int] = frozenset({
-    # Verified B300 cuDNN 9.26 FP8 SDPA static training query lengths (512^2 + 640^2, T=8/16):
-    8200,   # 512^2 T=8 (`8 + 8*32*32`)
-    8712,   # 512^2 T=16 SPRINT
-    9224,   # 384^2 T=16
-    12808,  # 640^2 T=8 (`8 + 8*40*40`)
-    16392,  # 512^2 T=16 (`8 + 16*32*32`)
-    25608,  # 640^2 T=16 (`8 + 16*40*40`)
+    # Verified B300 cuDNN 9.26 FP8 SDPA static training query lengths (512^2 + 640^2 + 1024^2, T=8/16/24/32):
+    8200,    # 512^2 T=8 (`8 + 8*32*32`)
+    8712,    # 512^2 T=16 SPRINT
+    9224,    # 384^2 T=16
+    12808,   # 640^2 T=8 (`8 + 8*40*40`)
+    16392,   # 512^2 T=16 (`8 + 16*32*32`)
+    25608,   # 640^2 T=16 (`8 + 16*40*40`)
+    32776,   # 1024^2 T=8 (`8 + 8*64*64`, G23-B)
+    65544,   # 1024^2 T=16 (`8 + 16*64*64`, G23-B)
+    98312,   # 1024^2 T=24 (`8 + 24*64*64`, G23-B)
+    131080,  # 1024^2 T=32 (`8 + 32*64*64`, G23-B)
 })
 
 STATIC_FP8_SDPA_ASYM_KV_LS: frozenset[int] = frozenset({
-    3272,   # 512^2 T=8 AsymKV-TopK64 (`2824 + 7*64`)
-    4408,   # 640^2 T=8 AsymKV (`8 + 1600 + 7*400`)
-    4856,   # 640^2 T=8 AsymKV-TopK64 (`4408 + 7*64`)
-    4872,   # 512^2 T=16 AsymKV (`8 + 1024 + 15*256`)
-    5080,   # 640^2 T=8 AsymKV-TopK96 (`4408 + 7*96`)
-    5832,   # 512^2 T=16 AsymKV-TopK64 (`4872 + 15*64`)
-    7608,   # 640^2 T=16 AsymKV (`8 + 1600 + 15*400`)
-    8568,   # 640^2 T=16 AsymKV-TopK64 (`7608 + 15*64`)
-    9048,   # 640^2 T=16 AsymKV-TopK96 (`7608 + 15*96`)
+    3272,    # 512^2 T=8 AsymKV-TopK64 (`2824 + 7*64`)
+    4408,    # 640^2 T=8 AsymKV (`8 + 1600 + 7*400`)
+    4856,    # 640^2 T=8 AsymKV-TopK64 (`4408 + 7*64`)
+    4872,    # 512^2 T=16 AsymKV (`8 + 1024 + 15*256`)
+    5080,    # 640^2 T=8 AsymKV-TopK96 (`4408 + 7*96`)
+    5832,    # 512^2 T=16 AsymKV-TopK64 (`4872 + 15*64`)
+    7608,    # 640^2 T=16 AsymKV (`8 + 1600 + 15*400`)
+    8568,    # 640^2 T=16 AsymKV-TopK64 (`7608 + 15*64`)
+    9048,    # 640^2 T=16 AsymKV-TopK96 (`7608 + 15*96`)
+    11272,   # 1024^2 T=8 AsymKV (`8 + 4096 + 7*1024`, G23-B)
+    19464,   # 1024^2 T=16 AsymKV (`8 + 4096 + 15*1024`, G23-B)
+    27656,   # 1024^2 T=24 AsymKV (`8 + 4096 + 23*1024`, G23-B)
+    35848,   # 1024^2 T=32 AsymKV (`8 + 4096 + 31*1024`, G23-B)
 })
 
 # cuDNN v9 backend enums (`cudnn_graph_v9.h`)
@@ -1774,7 +1782,8 @@ def _get_cudnn_dev_scratch(device: torch.device, ws_bytes: int) -> tuple[torch.T
     capturing = bool(torch.cuda.is_current_stream_capturing())
     amax_sink = _CUDNN_DEV_SCRATCH_CACHE.get(dev_idx)
     if amax_sink is None:
-        amax_sink = torch.empty((4,), device=device, dtype=torch.float32)
+        with torch.inference_mode(False):  # G18-C: never cache an inference tensor
+            amax_sink = torch.empty((4,), device=device, dtype=torch.float32)
         if not capturing:
             _CUDNN_DEV_SCRATCH_CACHE[dev_idx] = amax_sink
     ws_buf = torch.empty((need,), device=device, dtype=torch.uint8)
@@ -1788,11 +1797,12 @@ def _get_cudnn_const_scalars(device: torch.device) -> torch.Tensor:
         with _CUDNN_PLAN_LOCK:
             t = _CUDNN_CONST_SCALARS_CACHE.get(dev_idx)
             if t is None:
-                t = torch.tensor(
-                    [1.0 / float(FP8_E4M3_MAX), float(FP8_E4M3_MAX), 1.0],
-                    device=device,
-                    dtype=torch.float32,
-                )
+                with torch.inference_mode(False):  # G18-C: never cache an inference tensor
+                    t = torch.tensor(
+                        [1.0 / float(FP8_E4M3_MAX), float(FP8_E4M3_MAX), 1.0],
+                        device=device,
+                        dtype=torch.float32,
+                    )
                 _CUDNN_CONST_SCALARS_CACHE[dev_idx] = t
     return t
 
@@ -2558,6 +2568,41 @@ def _canonicalize_fp8_sdpa_layout(x: torch.Tensor) -> torch.Tensor:
     return x.contiguous()
 
 
+def _validate_fp8_sdpa_qkv(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    *,
+    layout: str,
+    v0: torch.Tensor | None = None,
+) -> None:
+    """Validate 4D Q/K/V shapes, shared device, and Blackwell cuDNN FP8 `D==128` contract."""
+    if q.ndim != 4 or k.ndim != 4 or v.ndim != 4:
+        raise ValueError(
+            f"Expected 4D tensors for FP8 SDPA ({layout}), got Q={tuple(q.shape)}, K={tuple(k.shape)}, V={tuple(v.shape)}"
+        )
+    if q.device != k.device or q.device != v.device:
+        raise ValueError(f"FP8 SDPA requires Q, K, V on the same device; got {q.device}, {k.device}, {v.device}")
+    if layout == "bhld":
+        bq, hq, _lq, dq = q.shape
+        bk, hk, _lk, dk = k.shape
+    else:
+        bq, _lq, hq, dq = q.shape
+        bk, _lk, hk, dk = k.shape
+    if dq != 128 or dk != 128 or int(v.shape[-1]) != 128:
+        raise ValueError(
+            f"FP8 SDPA requires head_dim D=128 for Q, K, V; got Q={tuple(q.shape)}, K={tuple(k.shape)}, V={tuple(v.shape)}"
+        )
+    if bq != bk or hq != hk or v.shape != k.shape:
+        raise ValueError(
+            f"FP8 SDPA requires matching B, H and K.shape==V.shape; got Q={tuple(q.shape)}, K={tuple(k.shape)}, V={tuple(v.shape)}"
+        )
+    if v0 is not None and (v0.device != v.device or v0.shape != v.shape):
+        raise ValueError(
+            f"FP8 SDPA v0_resid must match V device and shape {tuple(v.shape)}; got {tuple(v0.shape)} on {v0.device}"
+        )
+
+
 @torch.library.custom_op("second_opt::cudnn_fp8_sdpa_fwd_v1", mutates_args=())
 def _cudnn_fp8_sdpa_fwd_v1(
     q: torch.Tensor,
@@ -2573,8 +2618,7 @@ def _cudnn_fp8_sdpa_fwd_v1(
     torch.Tensor,
     torch.Tensor,
 ]:
-    if q.ndim != 4 or k.ndim != 4 or v.ndim != 4:
-        raise ValueError(f"Expected 4D [B, H, L, D] tensors, got {q.shape}, {k.shape}, {v.shape}")
+    _validate_fp8_sdpa_qkv(q, k, v, layout="bhld")
     target_dtype = _resolve_cuda_compute_dtype(q)
     if target_dtype not in (torch.bfloat16, torch.float16):
         target_dtype = torch.bfloat16
@@ -2588,10 +2632,6 @@ def _cudnn_fp8_sdpa_fwd_v1(
 
     B, H, Lq, D = q_in.shape
     Lkv = int(k_in.shape[2])
-    if D != 128 or k_in.shape[0] != B or k_in.shape[1] != H or v_in.shape != k_in.shape:
-        raise ValueError(
-            f"cuDNN FP8 SDPA requires D=128 and matching B,H,Lkv; got Q={q_in.shape}, K={k_in.shape}, V={v_in.shape}"
-        )
     if not is_cudnn_fp8_sdpa_available(q_in.device):
         raise RuntimeError("Native cuDNN >= 9.25 Blackwell FP8 SDPA is not available on this device")
 
@@ -2938,7 +2978,7 @@ def _fa3d_cudnn_fp8_sdpa_dispatch(
     is_causal: bool = False,
     enable_gqa: bool = False,
 ) -> torch.Tensor:
-    """Static-shape guarded dispatch: native cuDNN FP8 on static train shapes; auto-disables on eval & BF16 cooldown."""
+    """Static-shape guarded dispatch: native cuDNN FP8 in training or explicitly enabled frozen teacher inference."""
     static_ls: frozenset[int] = getattr(mod, "_fp8_sdpa_static_ls", STATIC_FP8_SDPA_TRAIN_LS)
     static_kv_ls: frozenset[int] = getattr(mod, "_fp8_sdpa_static_kv_ls", STATIC_FP8_SDPA_ASYM_KV_LS)
     fp8_active = bool(getattr(mod, "use_fp8_sdpa", False))
@@ -2952,7 +2992,7 @@ def _fa3d_cudnn_fp8_sdpa_dispatch(
     eff_dt = _resolve_cuda_compute_dtype(q_sdpa)
     can_fp8 = (
         fp8_active
-        and mod.training
+        and (mod.training or (getattr(mod, "_frozen_teacher_fp8_eval", False) and not torch.is_grad_enabled()))
         and q_sdpa.is_cuda
         and (D == 128)
         and (Lq in static_ls)
@@ -3104,7 +3144,8 @@ def _s15_get_ds_ring(ring: torch.Tensor) -> torch.Tensor:
     key = _s15_ring_key(ring)
     ds = _S15_DS_RINGS.get(key)
     if ds is None or ds.device != ring.device:
-        ds = torch.zeros((S15_RING_SLOTS,), device=ring.device, dtype=torch.int32)
+        with torch.inference_mode(False):  # G18-C: never cache an inference tensor
+            ds = torch.zeros((S15_RING_SLOTS,), device=ring.device, dtype=torch.int32)
         _S15_DS_RINGS[key] = ds
         _s15_attach_ring_finalizer(ring, key)
     return ds
@@ -3138,7 +3179,8 @@ def _s15_attach_ring_finalizer(ring: torch.Tensor, key: _S15RingKey) -> None:
 
 def create_s15_amax_ring(device: torch.device | str) -> torch.Tensor:
     """Create a fresh `[4, 6]` `int32` delayed-amax ring for `S15` (`Q, K, V, dO`)."""
-    ring = torch.zeros((S15_RING_NUM_SITES, S15_RING_SLOTS), device=device, dtype=torch.int32)
+    with torch.inference_mode(False):  # G18-C: never cache an inference tensor
+        ring = torch.zeros((S15_RING_NUM_SITES, S15_RING_SLOTS), device=device, dtype=torch.int32)
     key = _s15_ring_key(ring)
     old_fin = _S15_RING_FINALIZERS.pop(key, None)
     if old_fin is not None:
@@ -4621,14 +4663,13 @@ def _s15_fa3d_qkv_prep_fp8_sdpa_fwd_v1(
     torch.Tensor,
 ]:
     """Fused `Q/K-Norm + 2D/3D-RoPE (2D or per-batch 3D) + v0_resid -> Direct FP8 E4M3 -> cuDNN FP8 SDPA`."""
+    _validate_fp8_sdpa_qkv(q, k, v, layout="blhd", v0=v0 if has_v0 else None)
     out_dtype = q.dtype if q.dtype in (torch.bfloat16, torch.float16) else torch.bfloat16
     qc = q if (q.dtype == out_dtype and q.is_contiguous()) else q.to(dtype=out_dtype).contiguous()
     kc = k if (k.dtype == out_dtype and k.is_contiguous()) else k.to(dtype=out_dtype).contiguous()
     vc = v if (v.dtype == out_dtype and v.is_contiguous()) else v.to(dtype=out_dtype).contiguous()
     B, L_q, H, D = qc.shape
     _, L_kv, H_kv, _ = kc.shape
-    if H != H_kv or D != 128:
-        raise ValueError(f"S15 requires H_Q==H_KV and D==128; got Q={qc.shape}, K={kc.shape}")
     half_d = D // 2
     dev = qc.device
 
@@ -5530,6 +5571,7 @@ def s15_fa3d_qkv_prep_fp8_sdpa(
     headrooms: tuple[float, float, float, float] = DEFAULT_S15_HEADROOMS,
 ) -> torch.Tensor | tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
     """Execute fused `Q/K-Norm + 2D/3D-RoPE + v0_resid -> Direct FP8 E4M3 -> cuDNN 9.26 FP8 SDPA` (`S15`)."""
+    _validate_fp8_sdpa_qkv(q, k, v, layout="blhd", v0=v0_resid)
     D = int(q.shape[-1])
     scale = (1.0 / math.sqrt(float(D))) if sm_scale is None else float(sm_scale)
     target_dtype = _resolve_cuda_compute_dtype(q)
@@ -5696,6 +5738,13 @@ def restore_s15_state(model: nn.Module, state: dict[str, Any] | None) -> int:
     """
     if not state or not isinstance(state, dict):
         return 0
+    if "version" in state and int(state["version"]) != 1:
+        raise ValueError(f"Unsupported S15 state version={state['version']!r}; expected 1")
+    if "ds_delayed_scale" in state and bool(state["ds_delayed_scale"]) != bool(_S15_DS_DELAYED_SCALE):
+        raise ValueError(
+            f"S15 ds_delayed_scale mismatch: checkpoint has {bool(state['ds_delayed_scale'])!r} "
+            f"vs current runtime {bool(_S15_DS_DELAYED_SCALE)!r}"
+        )
     entries = state.get("modules")
     if not isinstance(entries, dict) or not entries:
         return 0
@@ -5733,6 +5782,8 @@ def restore_s15_state(model: nn.Module, state: dict[str, Any] | None) -> int:
             ds = _s15_get_ds_ring(ring)
             if tuple(ds.shape) == tuple(saved_ds.shape):
                 ds.copy_(saved_ds.to(device=ds.device, dtype=ds.dtype))
+            else:
+                ds.zero_()
         else:
             old_ds = _S15_DS_RINGS.get(key)
             if old_ds is not None:
@@ -5754,6 +5805,10 @@ def _asym_kv_pool2x2_blc_fwd_v1(
     B, L_in, C = x_flat.shape
     R = int(n_prefix)
     HW = H * W
+    if R < 0 or L_in != R + T * HW:
+        raise ValueError(
+            f"asym_kv_pool2x2_blc_fwd_v1: L_in={L_in} does not match n_prefix={R} + T*H*W={T * HW} (T={T}, H={H}, W={W})"
+        )
     H_k = (H + 1) // 2
     W_k = (W + 1) // 2
     n_copy = R + HW
@@ -5813,6 +5868,12 @@ def _asym_kv_pool2x2_blc_bwd_v1(
     n_copy = R + HW
     n_rest_in = (T - 1) * HW
     L_in = n_copy + n_rest_in
+    expected_l_out = (R + T * HW) if T <= 1 else (n_copy + (T - 1) * H_k * W_k)
+    if R < 0 or L_out != expected_l_out:
+        raise ValueError(
+            f"asym_kv_pool2x2_blc_bwd_v1: L_out={L_out} does not match expected {expected_l_out} "
+            f"(n_prefix={R}, T={T}, H={H}, W={W})"
+        )
     if T <= 1:
         return dout.contiguous()
 
@@ -6812,6 +6873,14 @@ if _HAS_TRITON:
     _vos_norm_rope_3d_fwd_op.register_autograd(_norm_rope_bwd, setup_context=_norm_rope_setup_ctx)
 
 
+def _apply_v_rmsnorm(v: torch.Tensor, eps: float) -> torch.Tensor:
+    """Parameter-free per-head RMSNorm on V `[B, L, H_v, D]` (matching Q/K norm style; S15/FP8/walnut safe)."""
+    orig_dtype = v.dtype
+    vf = v.float()
+    rstd = torch.rsqrt(vf.square().mean(dim=-1, keepdim=True) + float(eps))
+    return (vf * rstd).to(orig_dtype)
+
+
 def _apply_norm_and_3d_rope(
     x: torch.Tensor,
     norm_w: torch.Tensor | None,
@@ -7085,6 +7154,7 @@ class FlashAttention3D(nn.Module, _RoPECacheMixin):
         n_kv_heads: int | None = None,
         head_dim: int | None = 128,
         qk_norm: bool = True,
+        use_v_rmsnorm: bool = False,
         use_3d_rope: bool = True,
         temporal_rope: bool = True,
         rope_mode: str | None = None,
@@ -7146,6 +7216,7 @@ class FlashAttention3D(nn.Module, _RoPECacheMixin):
         self.kv_dim = self.n_kv_heads * self.head_dim
         self.enable_gqa = self.n_kv_heads != self.n_heads
         self.use_qk_norm = bool(qk_norm)
+        self.use_v_rmsnorm = bool(use_v_rmsnorm)
         self.use_3d_rope = eff_use_rope
         self.temporal_rope = eff_temporal_rope
         self.rope_mode = eff_rope_mode
@@ -7602,9 +7673,15 @@ class FlashAttention3D(nn.Module, _RoPECacheMixin):
         q = q_flat.view(B, L, self.n_heads, self.head_dim)
         k = k_flat.view(B, L_kv, self.n_kv_heads, self.head_dim)
         v = v_flat.view(B, L_kv, self.n_kv_heads, self.head_dim)
+        if self.use_v_rmsnorm:
+            v = _apply_v_rmsnorm(v, self.rms_norm_eps)
 
         want_bhld = bool(getattr(self, "_prefer_bhld_prep", False))
         causal_flag = self.is_causal if is_causal is None else bool(is_causal)
+        if causal_flag and attn_mask is None and (L != L_kv):
+            raise ValueError(
+                f"Causal FlashAttention3D without attn_mask requires L_q == L_kv; got L_q={L}, L_kv={L_kv}"
+            )
         eff_causal = causal_flag and attn_mask is None and (L == L_kv)
         rope_ok = (not self.use_3d_rope) or (L == L_kv) or (kv_cos_sin is not None)
 
@@ -7756,6 +7833,11 @@ class FlashAttention3D(nn.Module, _RoPECacheMixin):
     ) -> torch.Tensor | tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
         is_5d = x.ndim == 5
         if is_5d:
+            if int(n_prefix_tokens) != 0:
+                raise ValueError(
+                    f"5D input [B, T, H, W, C] cannot specify n_prefix_tokens={n_prefix_tokens} != 0; "
+                    "pass flattened 3D [B, n_prefix_tokens + T*H*W, C] with grid_thw=(T, H, W) instead"
+                )
             B, T, H, W, C_in = x.shape
             L = T * H * W
             x_flat = x.reshape(B, L, C_in)
@@ -7790,6 +7872,11 @@ class FlashAttention3D(nn.Module, _RoPECacheMixin):
             elif self.use_qk_norm:
                 q = _apply_norm_and_3d_rope(q, self.q_norm_w, None, None, self.rms_norm_eps, use_triton)
             causal_flag = self.is_causal if is_causal is None else bool(is_causal)
+            if causal_flag and attn_mask is None and (L != k.shape[1]):
+                raise ValueError(
+                    f"Causal FlashAttention3D with external_kv and attn_mask=None requires L_q == L_kv; "
+                    f"got L_q={L}, L_kv={k.shape[1]}"
+                )
             attn_out = F.scaled_dot_product_attention(
                 q.transpose(1, 2),
                 k.transpose(1, 2),
@@ -7812,12 +7899,16 @@ class FlashAttention3D(nn.Module, _RoPECacheMixin):
 
         # AsymKV-FA3D: full Q everywhere, full K/V on prefix + t=0 prompt, 2x2 pooled K/V on t>0
         # Guard min(H, W) >= asym_kv_min_hw (df2661a: default 24 prevents 256^2 16x16 -> 8x8 collapse!)
+        # Also disable AsymKV when causal attention is requested without an explicit attn_mask so
+        # L_q != L_kv never silently drops causality.
+        causal_req = self.is_causal if is_causal is None else bool(is_causal)
         use_asym = (
             self.asym_kv_pool
             and self.asym_kv_stride > 1
             and thw is not None
             and thw[0] > 1
             and min(thw[1], thw[2]) >= self.asym_kv_min_hw
+            and not (causal_req and attn_mask is None)
         )
         kv_cos_sin: tuple[torch.Tensor, torch.Tensor] | None = None
         if use_asym:
@@ -7920,6 +8011,7 @@ class MemoryCrossAttention3D(nn.Module, _RoPECacheMixin):
         n_kv_heads: int | None = None,
         head_dim: int | None = 128,
         qk_norm: bool = True,
+        use_v_rmsnorm: bool = False,
         use_3d_rope: bool = True,
         temporal_rope: bool = True,
         rope_mode: str | None = None,
@@ -7966,6 +8058,7 @@ class MemoryCrossAttention3D(nn.Module, _RoPECacheMixin):
         self.kv_dim = self.n_kv_heads * self.head_dim
         self.enable_gqa = self.n_kv_heads != self.n_heads
         self.use_qk_norm = bool(qk_norm)
+        self.use_v_rmsnorm = bool(use_v_rmsnorm)
         self.use_3d_rope = eff_use_rope
         self.temporal_rope = eff_temporal_rope
         self.rope_mode = eff_rope_mode
@@ -8049,6 +8142,8 @@ class MemoryCrossAttention3D(nn.Module, _RoPECacheMixin):
         q = self.wq(qf).view(B, Lq, self.n_heads, self.head_dim)
         k = self.wk(mf).view(B, Lm, self.n_kv_heads, self.head_dim)
         v = self.wv(mf).view(B, Lm, self.n_kv_heads, self.head_dim)
+        if self.use_v_rmsnorm:
+            v = _apply_v_rmsnorm(v, self.rms_norm_eps)
 
         if self.use_3d_rope and q_thw is not None and m_thw is not None:
             q_cos, q_sin = self._get_rope(q_thw, qf.device, t_offset=q_t_offset)

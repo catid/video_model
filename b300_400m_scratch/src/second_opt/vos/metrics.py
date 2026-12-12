@@ -49,7 +49,8 @@ def _disk_kernel_torch(radius: int, device: torch.device) -> torch.Tensor:
     kernel = _DISK_KERNEL_TORCH_CACHE.get(key)
     if kernel is None:
         k_np = _disk_kernel(r).astype(np.float32)
-        kernel = torch.from_numpy(k_np).to(device=device, dtype=torch.float32).view(1, 1, 2 * r + 1, 2 * r + 1).contiguous()
+        with torch.inference_mode(False):  # G18-C: never cache an inference tensor
+            kernel = torch.from_numpy(k_np).to(device=device, dtype=torch.float32).view(1, 1, 2 * r + 1, 2 * r + 1).contiguous()
         _DISK_KERNEL_TORCH_CACHE[key] = kernel
     return kernel
 
@@ -1447,10 +1448,12 @@ def compute_corr_aux_loss(
     gt_vis: torch.Tensor | None = None,
     *,
     valid_frame_mask: torch.Tensor | None = None,
+    ignore_pixel_mask: torch.Tensor | None = None,
     sample_weights: torch.Tensor | None = None,
     eps: float = 1e-5,
     dice_eps: float = 1.0,
-) -> torch.Tensor:
+    return_denom: bool = False,
+) -> Any:
     """Gen 5 (`R5-4`) free-transpose bidirectional cost-volume auxiliary loss (FP32, zero D2H syncs).
 
     Supervises `AllPairsAnchorCostVolume[V2]` cost-volume outputs strictly on visible propagation
@@ -1472,9 +1475,9 @@ def compute_corr_aux_loss(
             targets = targets.unsqueeze(2)
         bsz, t_len, _, h, w = targets.shape
         device = targets.device
-        zero = targets.sum() * 0.0
+        zero = torch.zeros((), dtype=torch.float32, device=device)
         if not corr_aux_dict or t_len <= 1:
-            return zero
+            return (zero, zero) if return_denom else zero
 
         # Normalize stage entries into a flat list of dicts
         stages: list[dict[str, Any]] = []
@@ -1502,55 +1505,130 @@ def compute_corr_aux_loss(
             raise TypeError(f"Unsupported corr_aux_dict type: {type(corr_aux_dict).__name__}")
 
         if not stages:
-            return zero
+            return (zero, zero) if return_denom else zero
 
         # Strictly gate supervision to visible valid propagation frames (t = 1..T-1)
-        if gt_vis is None:
-            vis_prop = (targets[:, 1:].sum(dim=(2, 3, 4)) > 0.5).float()
-        else:
-            vis_f = gt_vis.to(device=device, dtype=torch.float32)
-            vis_prop = vis_f[:, 1:] if vis_f.shape[1] == t_len else vis_f
-
         if valid_frame_mask is None:
             vf_prop = torch.ones((bsz, t_len - 1), dtype=torch.float32, device=device)
         else:
-            vf_f = valid_frame_mask.to(device=device, dtype=torch.float32)
-            vf_prop = vf_f[:, 1:] if vf_f.shape[1] == t_len else vf_f
+            vf_raw = valid_frame_mask.to(device=device, dtype=torch.float32)
+            vf_raw = vf_raw[:, 1:] if vf_raw.shape[1] == t_len else vf_raw
+            vf_prop = torch.where(torch.isfinite(vf_raw), vf_raw.clamp(0.0, 1.0), torch.zeros_like(vf_raw))
 
         if sample_weights is None:
             sw = torch.ones((bsz,), dtype=torch.float32, device=device)
         else:
-            sw = sample_weights.to(device=device, dtype=torch.float32)
+            sw_raw = sample_weights.to(device=device, dtype=torch.float32)
+            sw = torch.where(torch.isfinite(sw_raw) & (sw_raw > 0.0), sw_raw, torch.zeros_like(sw_raw))
+
+        ign_5d: torch.Tensor | None = None
+        if ignore_pixel_mask is not None:
+            ign_raw = ignore_pixel_mask.to(device=device, dtype=torch.float32)
+            if ign_raw.ndim == 4:
+                ign_raw = ign_raw.unsqueeze(2)
+            ign_5d = torch.where(torch.isfinite(ign_raw), ign_raw.clamp(0.0, 1.0), torch.ones_like(ign_raw))
+            if ign_5d.shape[1] == t_len - 1:
+                ign_5d = torch.cat([torch.zeros((bsz, 1, 1, ign_5d.shape[-2], ign_5d.shape[-1]), dtype=torch.float32, device=device), ign_5d], dim=1)
+            if ign_5d.shape[-2:] != (h, w):
+                ign_5d = F.interpolate(
+                    ign_5d.reshape(bsz * t_len, 1, ign_5d.shape[-2], ign_5d.shape[-1]),
+                    size=(h, w),
+                    mode="nearest",
+                ).reshape(bsz, t_len, 1, h, w)
+
+        frame_valid_b = (vf_prop > 0.0) & (sw.view(bsz, 1) > 0.0)
+        if gt_vis is None:
+            prop_pix_ok = frame_valid_b.view(bsz, t_len - 1, 1, 1, 1)
+            if ign_5d is not None:
+                prop_pix_ok = prop_pix_ok & (ign_5d[:, 1:] < 1.0)
+            t_prop_clean = torch.where(
+                prop_pix_ok,
+                targets[:, 1:],
+                torch.zeros_like(targets[:, 1:]),
+            )
+            vis_prop = (t_prop_clean.sum(dim=(2, 3, 4)) > 0.5).float()
+        else:
+            vis_f = gt_vis.to(device=device, dtype=torch.float32)
+            vis_f = vis_f[:, 1:] if vis_f.shape[1] == t_len else vis_f
+            vis_prop = torch.where(torch.isfinite(vis_f), vis_f.clamp(0.0, 1.0), torch.zeros_like(vis_f))
 
         fw = vis_prop * vf_prop * sw.view(bsz, 1)  # (B, T-1)
-        fw_sum = fw.sum().clamp(min=1.0)
-        any_vis = (fw.sum() > 0.0).float()
+        fw_active = fw > 0.0
+        fw_raw = fw.sum()
+        fw_sum = fw_raw.clamp(min=1.0)
+        any_vis = (fw_raw > 0.0).float()
 
-        down_cache: dict[tuple[int, int], tuple[torch.Tensor, torch.Tensor]] = {}
+        # Pre-sanitize targets on unsupervised frames and ignored pixels so downsampling never reads NaNs
+        b_has_active = fw_active.any(dim=1)
+        t0_ok = b_has_active.view(bsz, 1, 1, 1, 1)
+        tp_ok = fw_active.view(bsz, t_len - 1, 1, 1, 1)
+        if ign_5d is not None:
+            t0_ok = t0_ok & (ign_5d[:, :1] < 1.0)
+            tp_ok = tp_ok & (ign_5d[:, 1:] < 1.0)
+        t0_safe = torch.where(t0_ok, targets[:, :1], torch.zeros_like(targets[:, :1]))
+        t_prop_safe = torch.where(tp_ok, targets[:, 1:], torch.zeros_like(targets[:, 1:]))
+        targets_safe = torch.cat([t0_safe, t_prop_safe], dim=1)
 
-        def _get_downsampled(hp: int, wp: int) -> tuple[torch.Tensor, torch.Tensor]:
+        down_cache: dict[tuple[int, int], tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None]] = {}
+
+        def _get_downsampled(hp: int, wp: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
             key = (hp, wp)
             cached = down_cache.get(key)
             if cached is not None:
                 return cached
             t_low = F.interpolate(
-                targets.reshape(bsz * t_len, 1, h, w),
+                targets_safe.reshape(bsz * t_len, 1, h, w),
                 size=(hp, wp),
                 mode="area",
             ).reshape(bsz, t_len, hp * wp)
             m0_low = t_low[:, :1]  # (B, 1, N)
             yt_low = t_low[:, 1:]  # (B, T-1, N)
-            down_cache[key] = (m0_low, yt_low)
-            return m0_low, yt_low
+            if ign_5d is not None:
+                i_2d = ign_5d.reshape(bsz * t_len, 1, h, w)
+                if h >= hp and w >= wp and h % hp == 0 and w % wp == 0:
+                    i_low = F.max_pool2d(i_2d, kernel_size=(h // hp, w // wp), stride=(h // hp, w // wp))
+                else:
+                    i_low = F.adaptive_max_pool2d(i_2d, output_size=(hp, wp))
+                v_low = (i_low.reshape(bsz, t_len, hp * wp) < 1.0)
+                v0_low: torch.Tensor | None = v_low[:, :1]   # (B, 1, N) bool
+                vt_low: torch.Tensor | None = v_low[:, 1:]   # (B, T-1, N) bool
+                m0_low = torch.where(v0_low, m0_low, torch.zeros_like(m0_low))
+                yt_low = torch.where(vt_low, yt_low, torch.zeros_like(yt_low))
+            else:
+                v0_low = None
+                vt_low = None
+            down_cache[key] = (m0_low, yt_low, v0_low, vt_low)
+            return m0_low, yt_low, v0_low, vt_low
 
-        def _prob_bce_dice(p_pred: torch.Tensor, y_tgt: torch.Tensor) -> torch.Tensor:
-            p_c = p_pred.float().clamp(min=eps, max=1.0 - eps)
-            bce = -(y_tgt * torch.log(p_c) + (1.0 - y_tgt) * torch.log(1.0 - p_c)).mean(dim=-1)
-            inter = (p_pred.float() * y_tgt).sum(dim=-1)
-            denom = p_pred.float().sum(dim=-1) + y_tgt.sum(dim=-1)
+        def _prob_bce_dice(
+            p_pred: torch.Tensor,
+            y_tgt: torch.Tensor,
+            tok_valid: torch.Tensor | None = None,
+            frame_valid: torch.Tensor | None = None,
+        ) -> torch.Tensor:
+            eff_fw_active = fw_active if frame_valid is None else (fw_active & frame_valid)
+            act_3d = eff_fw_active.unsqueeze(-1)
+            if tok_valid is not None:
+                act_3d = act_3d & tok_valid
+            p_safe = torch.where(act_3d, p_pred.float(), torch.full_like(p_pred, 0.5, dtype=torch.float32))
+            y_safe = torch.where(act_3d, y_tgt, torch.zeros_like(y_tgt))
+            p_c = p_safe.clamp(min=eps, max=1.0 - eps)
+            bce_tok = -(y_safe * torch.log(p_c) + (1.0 - y_safe) * torch.log(1.0 - p_c))
+            if tok_valid is None:
+                bce = bce_tok.mean(dim=-1)
+                inter = (p_safe * y_safe).sum(dim=-1)
+                denom = p_safe.sum(dim=-1) + y_safe.sum(dim=-1)
+                frame_act_eff = eff_fw_active
+            else:
+                tok_cnt = act_3d.float().sum(dim=-1)
+                bce = torch.where(act_3d, bce_tok, torch.zeros_like(bce_tok)).sum(dim=-1) / tok_cnt.clamp(min=1.0)
+                inter = torch.where(act_3d, p_safe * y_safe, torch.zeros_like(p_safe)).sum(dim=-1)
+                denom = torch.where(act_3d, p_safe + y_safe, torch.zeros_like(p_safe)).sum(dim=-1)
+                frame_act_eff = eff_fw_active & (tok_cnt > 0.0)
             dice = 1.0 - (2.0 * inter + dice_eps) / (denom + dice_eps)
-            frame_l = bce + dice  # (B, T-1)
-            return (frame_l * fw).sum() / fw_sum * any_vis
+            frame_l = torch.where(frame_act_eff, bce + dice, torch.zeros_like(bce))  # (B, T-1)
+            num = torch.where(frame_act_eff, frame_l * fw, torch.zeros_like(frame_l)).sum()
+            return torch.where(any_vis > 0.0, num / fw_sum, zero)
 
         stage_losses: list[torch.Tensor] = []
         for st in stages:
@@ -1575,6 +1653,8 @@ def compute_corr_aux_loss(
                 if hp == 0 and hw_b is not None:
                     hp, wp = hw_b
 
+            fwd_frame_ok: torch.Tensor | None = None
+            bwd_frame_ok: torch.Tensor | None = None
             if sim_raw is not None:
                 sim_f = sim_raw.float()
                 if sim_f.ndim != 4:
@@ -1582,7 +1662,12 @@ def compute_corr_aux_loss(
                 sim_prop = sim_f[:, 1:] if sim_f.shape[1] == t_len else sim_f
                 if sim_prop.shape[1] != t_len - 1:
                     raise ValueError(f"Temporal mismatch in corr_aux sim: {sim_f.shape[1]} vs T={t_len}")
-                n_tok = int(sim_prop.shape[-2])
+                sim_safe = torch.where(
+                    fw_active.view(bsz, t_len - 1, 1, 1),
+                    sim_prop,
+                    torch.zeros_like(sim_prop),
+                )
+                n_tok = int(sim_safe.shape[-2])
                 if hp == 0:
                     side = int(round(math.sqrt(n_tok)))
                     if side * side != n_tok:
@@ -1590,18 +1675,41 @@ def compute_corr_aux_loss(
                             f"Non-square token count N={n_tok} in corr_aux sim requires explicit 'hw': (Hp, Wp)"
                         )
                     hp, wp = side, side
-                m0_low, yt_low = _get_downsampled(hp, wp)
-                if p_fwd is None:
-                    # Handle optional (N+1)-th dustbin column cleanly
-                    if sim_prop.shape[-1] == n_tok + 1:
-                        a_fwd = F.softmax(sim_prop, dim=-1)[..., :n_tok]
-                    elif sim_prop.shape[-1] == n_tok:
-                        a_fwd = F.softmax(sim_prop, dim=-1)
-                    else:
-                        raise ValueError(f"Invalid sim last dim {sim_prop.shape[-1]} for N={n_tok}")
+                m0_low, yt_low, v0_low, vt_low = _get_downsampled(hp, wp)
+                if p_fwd is None or ignore_pixel_mask is not None:
+                    # Handle optional (N+1)-th dustbin column cleanly & isolate ignored query/anchor tokens
+                    has_dust = sim_safe.shape[-1] == n_tok + 1
+                    if not (has_dust or sim_safe.shape[-1] == n_tok):
+                        raise ValueError(f"Invalid sim last dim {sim_safe.shape[-1]} for N={n_tok}")
+                    sim_fwd_in = sim_safe
+                    if vt_low is not None and v0_low is not None:
+                        q_ok = vt_low.unsqueeze(-1)  # (B, T-1, N, 1)
+                        k_ok_n = v0_low.unsqueeze(2)  # (B, 1, 1, N)
+                        if has_dust:
+                            k_ok = torch.cat([k_ok_n, torch.ones((bsz, 1, 1, 1), dtype=torch.bool, device=device)], dim=-1)
+                        else:
+                            k_ok = k_ok_n
+                        any_k_ok = k_ok.any(dim=-1, keepdim=True)
+                        row_live = q_ok & any_k_ok
+                        sim_fwd_in = torch.where(
+                            row_live,
+                            torch.where(k_ok, sim_fwd_in, torch.full_like(sim_fwd_in, -1.0e9)),
+                            torch.zeros_like(sim_fwd_in),
+                        )
+                    a_fwd = F.softmax(sim_fwd_in, dim=-1)[..., :n_tok] if has_dust else F.softmax(sim_fwd_in, dim=-1)
                     p_fwd = torch.matmul(a_fwd, m0_low.unsqueeze(-1)).squeeze(-1)  # (B, T-1, N)
-                if p_bwd is None:
-                    sim_nn = sim_prop[..., :n_tok]
+                if p_bwd is None or ignore_pixel_mask is not None:
+                    sim_nn = sim_safe[..., :n_tok]
+                    if vt_low is not None and v0_low is not None:
+                        q_ok = vt_low.unsqueeze(-1)   # (B, T-1, N, 1)
+                        k_ok = v0_low.unsqueeze(2)    # (B, 1, 1, N)
+                        any_q_ok = q_ok.any(dim=-2, keepdim=True)
+                        col_live = k_ok & any_q_ok
+                        sim_nn = torch.where(
+                            col_live,
+                            torch.where(q_ok, sim_nn, torch.full_like(sim_nn, -1.0e9)),
+                            torch.zeros_like(sim_nn),
+                        )
                     a_bwd = F.softmax(sim_nn, dim=-2)  # softmax over query tokens i (0 -> t)
                     p_bwd = torch.matmul(a_bwd.transpose(-1, -2), yt_low.unsqueeze(-1)).squeeze(-1)
             else:
@@ -1617,19 +1725,59 @@ def compute_corr_aux_loss(
                             f"Non-square token count N={n_tok} in corr_aux map requires explicit 'hw': (Hp, Wp)"
                         )
                     hp, wp = side, side
-                m0_low, yt_low = _get_downsampled(hp, wp)
+                m0_low, yt_low, v0_low, vt_low = _get_downsampled(hp, wp)
+                # [SU-4] Guard flash `p_fwd`/`p_bwd` against ignored source tokens entering unmasked softmax LSE:
+                # recompute masked backward LSE when `q,k,logit_scale` are available and `N <= 1024` (or CPU),
+                # and conservatively exclude directions/frames with ignored source tokens otherwise (0 host syncs!).
+                if v0_low is not None and vt_low is not None:
+                    if p_fwd is not None and (not bool(st.get("p_fwd_src_masked", False))):
+                        fwd_frame_ok = v0_low.all(dim=-1).expand(bsz, t_len - 1)
+                    if p_bwd is not None and (not bool(st.get("p_bwd_src_masked", False))):
+                        q_st = st.get("q")
+                        k_st = st.get("k")
+                        sc_st = st.get("logit_scale")
+                        if (
+                            q_st is not None
+                            and k_st is not None
+                            and sc_st is not None
+                            and (n_tok <= 1024 or (not q_st.is_cuda))
+                        ):
+                            q_prop = q_st[:, 1:] if int(q_st.shape[1]) == t_len else q_st
+                            k3 = k_st.squeeze(1) if k_st.ndim == 4 else k_st
+                            sc_f = sc_st.float() if isinstance(sc_st, torch.Tensor) else float(sc_st)
+                            sim_nn = torch.matmul(q_prop.float(), k3.float().unsqueeze(1).transpose(-1, -2)) * sc_f
+                            q_ok = vt_low.unsqueeze(-1)
+                            k_ok = v0_low.unsqueeze(2)
+                            any_q_ok = q_ok.any(dim=-2, keepdim=True)
+                            col_live = k_ok & any_q_ok
+                            sim_nn = torch.where(
+                                col_live,
+                                torch.where(q_ok, sim_nn, torch.full_like(sim_nn, -1.0e9)),
+                                torch.zeros_like(sim_nn),
+                            )
+                            a_bwd = F.softmax(sim_nn, dim=-2)
+                            p_bwd = torch.matmul(a_bwd.transpose(-1, -2), yt_low.unsqueeze(-1)).squeeze(-1)
+                        else:
+                            bwd_frame_ok = vt_low.all(dim=-1)
 
             m0_exp = m0_low.expand(bsz, t_len - 1, hp * wp)
+            v0_exp = v0_low.expand(bsz, t_len - 1, hp * wp) if v0_low is not None else None
             if p_fwd is not None and p_bwd is not None:
-                stage_losses.append(0.5 * (_prob_bce_dice(p_fwd, yt_low) + _prob_bce_dice(p_bwd, m0_exp)))
+                stage_losses.append(
+                    0.5 * (
+                        _prob_bce_dice(p_fwd, yt_low, vt_low, fwd_frame_ok)
+                        + _prob_bce_dice(p_bwd, m0_exp, v0_exp, bwd_frame_ok)
+                    )
+                )
             elif p_fwd is not None:
-                stage_losses.append(_prob_bce_dice(p_fwd, yt_low))
+                stage_losses.append(_prob_bce_dice(p_fwd, yt_low, vt_low, fwd_frame_ok))
             elif p_bwd is not None:
-                stage_losses.append(_prob_bce_dice(p_bwd, m0_exp))
+                stage_losses.append(_prob_bce_dice(p_bwd, m0_exp, v0_exp, bwd_frame_ok))
 
         if not stage_losses:
-            return zero
-        return sum(stage_losses) / float(len(stage_losses))
+            return (zero, zero) if return_denom else zero
+        out = sum(stage_losses) / float(len(stage_losses))
+        return (out, fw_raw.detach()) if return_denom else out
 
 
 def compute_pointrend_loss(
@@ -1647,7 +1795,8 @@ def compute_pointrend_loss(
     max_pos_weight: float = 4.0,
     bce_weight: float = 0.5,
     dice_weight: float = 0.5,
-) -> torch.Tensor:
+    return_denom: bool = False,
+) -> Any:
     """Gen 6C post-decoder `PointRendHead` sparse sampled-point balanced Focal-BCE + Soft-Dice loss (zero D2H syncs).
 
     Strictly masks supervision to visible foreground frames (`gt_vis == 1` AND `target_masks.sum > 0.5`)
@@ -1685,9 +1834,10 @@ def compute_pointrend_loss(
             targets = targets.unsqueeze(2)
         bsz, t_len, _, h, w = targets.shape
         device = p_log.device
-        zero = p_log.sum() * 0.0
+        zero = p_log.reshape(-1)[:0].sum()
+        zero_d = torch.zeros((), dtype=torch.float32, device=device)
         if t_len <= 1 or p_log.shape[-1] == 0:
-            return zero
+            return (zero, zero_d) if return_denom else zero
 
         t_prop = t_len - 1
         if p_log.shape[1] == t_len:
@@ -1712,12 +1862,61 @@ def compute_pointrend_loss(
         else:
             raise ValueError(f"Unsupported coord_range={coord_range!r}; expected 'neg1_1' or 'zero_one'")
 
+        if valid_frame_mask is None:
+            vf_sub = torch.ones((bsz, t_prop), dtype=torch.float32, device=device)
+        else:
+            vf_raw = valid_frame_mask.to(device=device, dtype=torch.float32)
+            vf_raw = vf_raw[:, 1:] if vf_raw.shape[1] == t_len else vf_raw
+            vf_sub = torch.where(torch.isfinite(vf_raw), vf_raw.clamp(0.0, 1.0), torch.zeros_like(vf_raw))
+
+        if sample_weights is None:
+            sw = torch.ones((bsz,), dtype=torch.float32, device=device)
+        else:
+            sw_raw = sample_weights.to(device=device, dtype=torch.float32)
+            sw = torch.where(torch.isfinite(sw_raw) & (sw_raw > 0.0), sw_raw, torch.zeros_like(sw_raw))
+
+        if gt_vis is not None:
+            gv_raw = gt_vis.to(device=device, dtype=torch.float32)
+            gv_raw = gv_raw[:, 1:] if gv_raw.shape[1] == t_len else gv_raw
+            gv_sub = torch.where(torch.isfinite(gv_raw), gv_raw.clamp(0.0, 1.0), torch.zeros_like(gv_raw))
+        else:
+            gv_sub = None
+
+        frame_base_act = (vf_sub > 0.0) & (sw.view(bsz, 1) > 0.0)
+        if gv_sub is not None:
+            frame_base_act = frame_base_act & (gv_sub > 0.0)
+
         n_pt = int(p_log_sub.shape[-1])
         n_fr = bsz * t_prop
-        grid_4d = grid_xy.reshape(n_fr, n_pt, 1, 2)
-        targets_prop = targets[:, 1:].contiguous()
-        t_sub_4d = targets_prop.reshape(n_fr, 1, h, w)
         with torch.no_grad():
+            coords_fin = torch.isfinite(grid_xy).all(dim=-1)
+            grid_xy_safe = torch.where(
+                (coords_fin & frame_base_act.unsqueeze(-1)).unsqueeze(-1),
+                grid_xy,
+                torch.zeros_like(grid_xy),
+            )
+            grid_4d = grid_xy_safe.reshape(n_fr, n_pt, 1, 2)
+
+            ign_sub_5d: torch.Tensor | None = None
+            if ignore_pixel_mask is not None:
+                ign = ignore_pixel_mask.to(device=device, dtype=torch.float32)
+                if ign.ndim == 4:
+                    ign = ign.unsqueeze(2)
+                ign = torch.where(torch.isfinite(ign), ign.clamp(0.0, 1.0), torch.ones_like(ign))
+                if ign.shape[-2:] != (h, w):
+                    ign = F.interpolate(
+                        ign.reshape(bsz * t_len, 1, ign.shape[-2], ign.shape[-1]),
+                        size=(h, w),
+                        mode="nearest",
+                    ).reshape(bsz, t_len, 1, h, w)
+                ign_sub_5d = ign[:, 1:].contiguous()
+
+            t_prop_raw = targets[:, 1:].contiguous()
+            pix_act = frame_base_act.view(bsz, t_prop, 1, 1, 1)
+            if ign_sub_5d is not None:
+                pix_act = pix_act & (ign_sub_5d < 1.0)
+            targets_prop = torch.where(pix_act, t_prop_raw, torch.zeros_like(t_prop_raw))
+            t_sub_4d = targets_prop.reshape(n_fr, 1, h, w)
             gt_pts = F.grid_sample(
                 t_sub_4d,
                 grid_4d,
@@ -1727,48 +1926,48 @@ def compute_pointrend_loss(
             ).reshape(bsz, t_prop, n_pt)
             target_has_fg = (targets_prop.sum(dim=(2, 3, 4)) > 0.5).float()
 
-        pt_valid = torch.ones((bsz, t_prop, n_pt), dtype=torch.float32, device=device)
-        if ignore_pixel_mask is not None:
-            with torch.no_grad():
-                ign = ignore_pixel_mask.to(device=device, dtype=torch.float32)
-                if ign.ndim == 4:
-                    ign = ign.unsqueeze(2)
-                if ign.shape[-2:] != (h, w):
-                    ign = F.interpolate(
-                        ign.reshape(bsz * t_len, 1, ign.shape[-2], ign.shape[-1]),
-                        size=(h, w),
-                        mode="nearest",
-                    ).reshape(bsz, t_len, 1, h, w)
-                ign_sub_4d = ign[:, 1:].contiguous().reshape(n_fr, 1, h, w)
+            pt_valid = coords_fin.to(dtype=torch.float32)
+            if ign_sub_5d is not None:
+                ign_sub_4d = ign_sub_5d.reshape(n_fr, 1, h, w)
                 ign_pts = F.grid_sample(
                     ign_sub_4d,
                     grid_4d,
                     mode="nearest",
-                    padding_mode="zeros",
+                    padding_mode="border",
                     align_corners=False,
                 ).reshape(bsz, t_prop, n_pt)
                 pt_valid = pt_valid * (ign_pts <= 0.5).float()
 
-        if point_valid is not None:
-            with torch.no_grad():
+            if point_valid is not None:
                 pv = point_valid.to(device=device, dtype=torch.float32)
                 if pv.ndim == 4 and pv.shape[2] == 1:
                     pv = pv.squeeze(2)
                 pv_sub = pv[:, 1:] if pv.shape[1] == t_len else pv
-                pt_valid = pt_valid * (pv_sub > 0.5).float()
+                pt_valid = pt_valid * (torch.isfinite(pv_sub) & (pv_sub > 0.5)).float()
 
-        pt_denom = pt_valid.sum(dim=-1)
-        frame_has_pt = (pt_denom > 0.0).float()
+            pt_denom = pt_valid.sum(dim=-1)
+            frame_has_pt = (pt_denom > 0.0).float()
 
-        bce_pts = F.binary_cross_entropy_with_logits(p_log_sub, gt_pts, reduction="none")  # (B, T-1, N_pt)
-        fg_mask = (gt_pts > 0.5).float()
+            # Strictly restrict supervision to visible frames (gt_vis == 1 AND target_has_fg == 1)
+            fw = frame_has_pt * target_has_fg * vf_sub * sw.view(bsz, 1)
+            if gv_sub is not None:
+                fw = fw * gv_sub
+            fw_active = fw > 0.0
+            pt_active = (pt_valid > 0.5) & fw_active.unsqueeze(-1)
+            pt_valid_eff = pt_active.to(dtype=torch.float32)
+
+        p_log_safe = torch.where(pt_active, p_log_sub, torch.zeros_like(p_log_sub))
+        gt_pts_safe = torch.where(pt_active, gt_pts, torch.zeros_like(gt_pts))
+
+        bce_pts = F.binary_cross_entropy_with_logits(p_log_safe, gt_pts_safe, reduction="none")  # (B, T-1, N_pt)
+        fg_mask = (gt_pts_safe > 0.5).float()
         with torch.no_grad():
-            n_pos = (fg_mask * pt_valid).sum(dim=-1)
-            n_neg = ((1.0 - fg_mask) * pt_valid).sum(dim=-1)
+            n_pos = (fg_mask * pt_valid_eff).sum(dim=-1)
+            n_neg = ((1.0 - fg_mask) * pt_valid_eff).sum(dim=-1)
             has_pos = (n_pos > 0.0).float()
             pos_w = (n_neg / n_pos.clamp(min=1.0)).clamp(min=1.0, max=max(1.0, float(max_pos_weight)))
             pos_w = torch.where(has_pos > 0.5, pos_w, torch.ones_like(pos_w)).unsqueeze(-1)
-            pt_cls_w = torch.where(fg_mask > 0.5, pos_w, torch.ones_like(gt_pts)) * pt_valid
+            pt_cls_w = torch.where(fg_mask > 0.5, pos_w, torch.ones_like(gt_pts_safe)) * pt_valid_eff
 
         fg_gamma = float(focal_gamma)
         if fg_gamma > 0.0:
@@ -1782,8 +1981,8 @@ def compute_pointrend_loss(
         w_bce = float(bce_weight)
         w_dice = float(dice_weight)
         if w_dice > 0.0:
-            probs_pt = torch.sigmoid(p_log_sub) * pt_valid
-            gt_v = fg_mask * pt_valid
+            probs_pt = torch.sigmoid(p_log_safe) * pt_valid_eff
+            gt_v = fg_mask * pt_valid_eff
             inter = (probs_pt * gt_v).sum(dim=-1)
             denom = probs_pt.sum(dim=-1) + gt_v.sum(dim=-1)
             frame_dice = 1.0 - (2.0 * inter + 1.0) / (denom + 1.0)
@@ -1791,22 +1990,12 @@ def compute_pointrend_loss(
         else:
             frame_loss = w_bce * frame_bce
 
-        # Strictly restrict supervision to visible frames (gt_vis == 1 AND target_has_fg == 1)
-        fw = frame_has_pt * target_has_fg
-        if valid_frame_mask is not None:
-            vf = valid_frame_mask.to(device=device, dtype=torch.float32)
-            vf_sub = vf[:, 1:] if vf.shape[1] == t_len else vf
-            fw = fw * vf_sub
-        if gt_vis is not None:
-            gv = gt_vis.to(device=device, dtype=torch.float32)
-            gv_sub = gv[:, 1:] if gv.shape[1] == t_len else gv
-            fw = fw * gv_sub
-        if sample_weights is not None:
-            fw = fw * sample_weights.to(device=device, dtype=torch.float32).view(bsz, 1)
-
-        fw_sum = fw.sum().clamp(min=1.0)
-        any_valid = (fw.sum() > 0.0).float()
-        return (frame_loss * fw).sum() / fw_sum * any_valid
+        fw_raw = fw.sum()
+        fw_sum = fw_raw.clamp(min=1.0)
+        any_valid = (fw_raw > 0.0).float()
+        num = torch.where(fw_active, frame_loss * fw, torch.zeros_like(frame_loss)).sum()
+        out = torch.where(any_valid > 0.0, num / fw_sum, zero)
+        return (out, fw_raw.detach()) if return_denom else out
 
 
 def apply_bayesian_occ_gating(
@@ -2201,8 +2390,11 @@ def _compute_joint_empty_loss(
     bsz, t_sub, _, h, w = logits_prop.shape
     hw = h * w
     n_frames = bsz * t_sub
+    emp_act = emp_fw > 0.0
+    occ_in = torch.where(emp_act, occ_sub, torch.zeros_like(occ_sub))
+    logits_in = torch.where(emp_act.view(bsz, t_sub, 1, 1, 1), logits_prop, torch.zeros_like(logits_prop))
     log_p = (
-        F.logsigmoid(occ_sub).view(bsz, t_sub, 1, 1, 1) + F.logsigmoid(logits_prop)
+        F.logsigmoid(occ_in).view(bsz, t_sub, 1, 1, 1) + F.logsigmoid(logits_in)
     ).clamp(max=-1e-6)
     z_joint = log_p - torch.log((-torch.expm1(log_p)).clamp(min=1e-7))
     if pixel_valid is not None:
@@ -2215,7 +2407,7 @@ def _compute_joint_empty_loss(
             z_joint.reshape(n_frames, hw), k=k_emp, dim=-1, largest=True, sorted=False
         ).values
         frame_jemp = F.softplus(top_zj + float(margin)).mean(dim=-1).reshape(bsz, t_sub)
-    return (frame_jemp * emp_fw).sum() / fw_sum * any_emp
+    return torch.where(emp_act, frame_jemp * emp_fw, torch.zeros_like(frame_jemp)).sum() / fw_sum * any_emp
 
 
 def compute_uncertainty_loss(
@@ -2230,7 +2422,8 @@ def compute_uncertainty_loss(
     boundary_boost: float = 2.0,
     focal_alpha: float = 0.25,
     focal_gamma: float = 2.0,
-) -> torch.Tensor:
+    return_denom: bool = False,
+) -> Any:
     """Gen 7 boundary-weighted FocalBCE supervising Pass-1 binary error map strictly on `t >= 1` visible frames (`#667`).
 
     Preserves `<8px` tiny objects via max-pool rescue (`gt_s4_area >= 0.25` with fallback to `gt_s4_max > 0.5`
@@ -2247,9 +2440,11 @@ def compute_uncertainty_loss(
         if gt.ndim == 4:
             gt = gt.unsqueeze(2)
         bsz, t_len, _, h4, w4 = ul.shape
-        zero = ul.sum() * 0.0
+        dev = ul.device
+        zero = ul.reshape(-1)[:0].sum()
+        zero_d = torch.zeros((), dtype=torch.float32, device=dev)
         if t_len <= 1:
-            return zero
+            return (zero, zero_d) if return_denom else zero
 
         t_sub = t_len - 1
         n_fr = bsz * t_sub
@@ -2259,7 +2454,56 @@ def compute_uncertainty_loss(
         h_full, w_full = int(gt_prop.shape[-2]), int(gt_prop.shape[-1])
 
         with torch.no_grad():
-            gt_2d = gt_prop.reshape(n_fr, 1, h_full, w_full)
+            if valid_frame_mask is None:
+                vf = torch.ones((bsz, t_sub), dtype=torch.float32, device=dev)
+            else:
+                vf_full = valid_frame_mask.to(device=dev, dtype=torch.float32)
+                vf_raw = vf_full[:, 1:] if vf_full.shape[1] == t_len else vf_full
+                vf = torch.where(torch.isfinite(vf_raw), vf_raw.clamp(0.0, 1.0), torch.zeros_like(vf_raw))
+            if sample_weights is None:
+                sw = torch.ones((bsz,), dtype=torch.float32, device=dev)
+            else:
+                sw_raw = sample_weights.to(device=dev, dtype=torch.float32)
+                sw = torch.where(torch.isfinite(sw_raw) & (sw_raw > 0.0), sw_raw, torch.zeros_like(sw_raw))
+
+            frame_act = (vf > 0.0) & (sw.view(bsz, 1) > 0.0)
+            ign_sub_raw: torch.Tensor | None = None
+            if ignore_pixel_mask is not None:
+                ign_in = ignore_pixel_mask.to(device=dev, dtype=torch.float32)
+                if ign_in.ndim == 4:
+                    ign_in = ign_in.unsqueeze(2)
+                ign_clean = torch.where(torch.isfinite(ign_in), ign_in.clamp(0.0, 1.0), torch.ones_like(ign_in))
+                ign_sub_raw = ign_clean[:, 1:] if ign_clean.shape[1] == t_len else ign_clean
+                if ign_sub_raw.shape[-2:] != (h_full, w_full):
+                    ign_sub = F.interpolate(
+                        ign_sub_raw.reshape(n_fr, 1, ign_sub_raw.shape[-2], ign_sub_raw.shape[-1]),
+                        size=(h_full, w_full),
+                        mode="nearest",
+                    ).reshape(bsz, t_sub, 1, h_full, w_full)
+                else:
+                    ign_sub = ign_sub_raw
+                ign_2d = ign_sub.reshape(n_fr, 1, h_full, w_full)
+                if ign_sub_raw.shape[-2:] == (h4, w4):
+                    ign_s4 = ign_sub_raw.reshape(n_fr, 1, h4, w4)
+                elif h_full >= h4 and w_full >= w4 and h_full % h4 == 0 and w_full % w4 == 0:
+                    ign_s4 = F.max_pool2d(
+                        ign_2d,
+                        kernel_size=(h_full // h4, w_full // w4),
+                        stride=(h_full // h4, w_full // w4),
+                    )
+                else:
+                    ign_s4 = F.adaptive_max_pool2d(ign_2d, output_size=(h4, w4))
+                pv_s4: torch.Tensor | None = (1.0 - ign_s4.clamp(0.0, 1.0)).view(bsz, t_sub, 1, h4, w4)
+                gt_clean = torch.where(
+                    (ign_sub < 1.0) & frame_act.view(bsz, t_sub, 1, 1, 1),
+                    gt_prop,
+                    torch.zeros_like(gt_prop),
+                )
+            else:
+                pv_s4 = None
+                gt_clean = torch.where(frame_act.view(bsz, t_sub, 1, 1, 1), gt_prop, torch.zeros_like(gt_prop))
+
+            gt_2d = gt_clean.reshape(n_fr, 1, h_full, w_full)
             gt_area = F.interpolate(gt_2d, size=(h4, w4), mode="area")
             if h_full >= h4 and w_full >= w4 and h_full % h4 == 0 and w_full % w4 == 0:
                 gt_max = F.max_pool2d(
@@ -2277,52 +2521,88 @@ def compute_uncertainty_loss(
             if gt_vis is None:
                 gt_vis_f = (gt_2d.sum(dim=(-2, -1)) > 0.5).float().view(bsz, t_sub)
             else:
-                gt_vis_f = gt_vis.to(device=ul.device, dtype=torch.float32)
-                if gt_vis_f.shape[1] == t_len:
-                    gt_vis_f = gt_vis_f[:, 1:]
+                gt_vis_raw = gt_vis.to(device=dev, dtype=torch.float32)
+                if gt_vis_raw.shape[1] == t_len:
+                    gt_vis_raw = gt_vis_raw[:, 1:]
+                gt_vis_f = torch.where(torch.isfinite(gt_vis_raw), gt_vis_raw.clamp(0.0, 1.0), torch.zeros_like(gt_vis_raw))
 
-            if valid_frame_mask is None:
-                vf = torch.ones((bsz, t_sub), dtype=torch.float32, device=ul.device)
-            else:
-                vf_full = valid_frame_mask.to(device=ul.device, dtype=torch.float32)
-                vf = vf_full[:, 1:] if vf_full.shape[1] == t_len else vf_full
-            sw = (
-                torch.ones((bsz,), dtype=torch.float32, device=ul.device)
-                if sample_weights is None
-                else sample_weights.to(device=ul.device, dtype=torch.float32)
-            )
-            if ignore_pixel_mask is not None:
-                ign_2d = ignore_pixel_mask[:, 1:].float().reshape(n_fr, 1, h_full, w_full)
-                if h_full >= h4 and w_full >= w4 and h_full % h4 == 0 and w_full % w4 == 0:
-                    ign_s4 = F.max_pool2d(
-                        ign_2d,
-                        kernel_size=(h_full // h4, w_full // w4),
-                        stride=(h_full // h4, w_full // w4),
+            hp1, wp1 = int(p1_prop.shape[-2]), int(p1_prop.shape[-1])
+            if (hp1, wp1) != (h4, w4):
+                if ignore_pixel_mask is not None:
+                    if ign_sub_raw is not None and ign_sub_raw.shape[-2:] == (hp1, wp1):
+                        ign_p1 = ign_sub_raw.reshape(n_fr, 1, hp1, wp1)
+                    elif h_full >= hp1 and w_full >= wp1 and h_full % hp1 == 0 and w_full % wp1 == 0:
+                        ign_p1 = F.max_pool2d(
+                            ign_2d,
+                            kernel_size=(h_full // hp1, w_full // wp1),
+                            stride=(h_full // hp1, w_full // wp1),
+                        )
+                    else:
+                        ign_p1 = F.adaptive_max_pool2d(ign_2d, output_size=(hp1, wp1))
+                    src_v = (1.0 - ign_p1.clamp(0.0, 1.0)).reshape(bsz, t_sub, 1, hp1, wp1)
+                    p1_src = torch.where(
+                        frame_act.view(bsz, t_sub, 1, 1, 1) & (src_v > 0.0) & torch.isfinite(p1_prop),
+                        p1_prop,
+                        torch.zeros_like(p1_prop),
                     )
+                    p1_num = F.interpolate(
+                        (p1_src * src_v).reshape(n_fr, 1, hp1, wp1),
+                        size=(h4, w4),
+                        mode="bilinear",
+                        align_corners=False,
+                    ).reshape(bsz, t_sub, 1, h4, w4)
+                    v_interp = F.interpolate(
+                        src_v.reshape(n_fr, 1, hp1, wp1),
+                        size=(h4, w4),
+                        mode="bilinear",
+                        align_corners=False,
+                    ).reshape(bsz, t_sub, 1, h4, w4)
+                    v_ok = v_interp > 1.0e-6
+                    p1_clean = torch.where(v_ok, p1_num / v_interp.clamp(min=1.0e-6), torch.zeros_like(p1_num))
+                    if pv_s4 is not None:
+                        pv_s4 = pv_s4 * v_ok.float()
                 else:
-                    ign_s4 = F.adaptive_max_pool2d(ign_2d, output_size=(h4, w4))
-                pv_s4: torch.Tensor | None = (1.0 - ign_s4.clamp(0.0, 1.0)).view(bsz, t_sub, 1, h4, w4)
+                    p1_src = torch.where(
+                        frame_act.view(bsz, t_sub, 1, 1, 1) & torch.isfinite(p1_prop),
+                        p1_prop,
+                        torch.zeros_like(p1_prop),
+                    )
+                    p1_clean = F.interpolate(
+                        p1_src.reshape(n_fr, 1, hp1, wp1),
+                        size=(h4, w4),
+                        mode="bilinear",
+                        align_corners=False,
+                    ).reshape(bsz, t_sub, 1, h4, w4)
             else:
-                pv_s4 = None
+                p1_mask = frame_act.view(bsz, t_sub, 1, 1, 1) & torch.isfinite(p1_prop)
+                if pv_s4 is not None:
+                    p1_mask = p1_mask & (pv_s4 > 0.0)
+                p1_clean = torch.where(p1_mask, p1_prop, torch.zeros_like(p1_prop))
 
-            err_target = ((p1_prop > 0.0) != (gt_s4.view(bsz, t_sub, 1, h4, w4) > 0.5)).float()
+            err_target = ((p1_clean > 0.0) != (gt_s4.view(bsz, t_sub, 1, h4, w4) > 0.5)).float()
             band = _morphological_boundary_band(gt_s4, radius=1).view(bsz, t_sub, 1, h4, w4)
             pix_w = 1.0 + float(boundary_boost) * band
             if pv_s4 is not None:
                 pix_w = pix_w * pv_s4
+            pix_denom = pix_w.sum(dim=(2, 3, 4))
+            vis_fw = (pix_denom > 0.0).float() * vf * gt_vis_f * sw.view(bsz, 1)
+            vis_active = vis_fw > 0.0
+            pix_act_u = (pix_w > 0.0) & vis_active.view(bsz, t_sub, 1, 1, 1)
 
-        bce = F.binary_cross_entropy_with_logits(ul_prop, err_target, reduction="none")
-        probs = torch.sigmoid(ul_prop)
+        ul_safe = torch.where(pix_act_u, ul_prop, torch.zeros_like(ul_prop))
+        bce = F.binary_cross_entropy_with_logits(ul_safe, err_target, reduction="none")
+        probs = torch.sigmoid(ul_safe)
         p_t = probs * err_target + (1.0 - probs) * (1.0 - err_target)
         alpha_t = float(focal_alpha) * err_target + (1.0 - float(focal_alpha)) * (1.0 - err_target)
         focal = alpha_t * ((1.0 - p_t).clamp(min=0.0).pow(float(focal_gamma))) * bce
 
-        pix_denom = pix_w.sum(dim=(2, 3, 4))
-        frame_unc = (focal * pix_w).sum(dim=(2, 3, 4)) / pix_denom.clamp(min=1.0)
-        vis_fw = (pix_denom > 0.0).float() * vf * gt_vis_f * sw.view(bsz, 1)
-        vis_sum = vis_fw.sum().clamp(min=1.0)
-        any_vis = (vis_fw.sum() > 0.0).float()
-        return (frame_unc * vis_fw).sum() / vis_sum * any_vis
+        frame_unc = torch.where(pix_act_u, focal * pix_w, torch.zeros_like(focal)).sum(dim=(2, 3, 4)) / pix_denom.clamp(min=1.0)
+        vis_raw = vis_fw.sum()
+        vis_sum = vis_raw.clamp(min=1.0)
+        any_vis = (vis_raw > 0.0).float()
+        num = torch.where(vis_active, frame_unc * vis_fw, torch.zeros_like(frame_unc)).sum()
+        out = torch.where(any_vis > 0.0, num / vis_sum, zero)
+        return (out, vis_raw.detach()) if return_denom else out
 
 
 def compute_distractor_loss(
@@ -2572,7 +2852,8 @@ class VOSLoss(nn.Module):
         key = (device, value)
         t = self._scalar_cache.get(key)
         if t is None:
-            t = torch.tensor(value, dtype=torch.float32, device=device)
+            with torch.inference_mode(False):  # G18-C: never cache an inference tensor
+                t = torch.tensor(value, dtype=torch.float32, device=device)
             self._scalar_cache[key] = t
         return t
 
@@ -2645,9 +2926,17 @@ class VOSLoss(nn.Module):
           - `sample_weights`: `(B,)` FP32
         """
         bsz, t_sub, _, h, w = logits.shape
+        zero = logits.reshape(-1)[:0].sum() * 0.0
         if t_sub == 0:
-            zero = logits.sum() * 0.0
             return zero, zero, zero
+
+        frame_act = (frame_valid > 0.0) & (sample_weights.view(bsz, 1) > 0.0)
+        if pixel_valid is None:
+            pix_act = frame_act.view(bsz, t_sub, 1, 1, 1).expand_as(logits)
+        else:
+            pix_act = (pixel_valid > 0.0) & frame_act.view(bsz, t_sub, 1, 1, 1)
+        logits = torch.where(pix_act, logits, torch.zeros_like(logits))
+        targets = torch.where(pix_act, targets, torch.zeros_like(targets))
 
         bce_raw = F.binary_cross_entropy_with_logits(logits, targets, reduction="none")
         probs = torch.sigmoid(logits)
@@ -2694,8 +2983,8 @@ class VOSLoss(nn.Module):
         fw_sum = fw.sum().clamp(min=1.0)
         any_valid = (fw.sum() > 0.0).float()
 
-        loss_bf = (frame_bce_focal * fw).sum() / fw_sum * any_valid
-        loss_dice = (frame_dice * fw).sum() / fw_sum * any_valid
+        loss_bf = torch.where(fw > 0.0, frame_bce_focal * fw, torch.zeros_like(frame_bce_focal)).sum() / fw_sum * any_valid
+        loss_dice = torch.where(fw > 0.0, frame_dice * fw, torch.zeros_like(frame_dice)).sum() / fw_sum * any_valid
         total = loss_bf + self.dice_weight * loss_dice
         return loss_bf, loss_dice, total
 
@@ -2722,7 +3011,7 @@ class VOSLoss(nn.Module):
           - `sample_weights`: `(B,)` FP32
         """
         bsz, t_sub, _, h, w = logits.shape
-        zero = logits.sum() * 0.0
+        zero = logits.reshape(-1)[:0].sum() * 0.0
         if t_sub == 0:
             if return_bd_tversky:
                 return zero, zero, zero, zero, zero, zero
@@ -2731,6 +3020,14 @@ class VOSLoss(nn.Module):
         n_frames = bsz * t_sub
         hw = h * w
         device = logits.device
+        # Pre-sanitize logits & targets on ignored/invalid pixels BEFORE boundary dilation, fg_area, BCE, Lovasz, Tversky!
+        frame_act = (frame_valid > 0.0) & (sample_weights.view(bsz, 1) > 0.0)
+        if pixel_valid is None:
+            pix_act = frame_act.view(bsz, t_sub, 1, 1, 1).expand_as(logits)
+        else:
+            pix_act = (pixel_valid > 0.0) & frame_act.view(bsz, t_sub, 1, 1, 1)
+        logits = torch.where(pix_act, logits, torch.zeros_like(logits))
+        targets = torch.where(pix_act, targets, torch.zeros_like(targets))
 
         with torch.no_grad():
             if pixel_valid is None:
@@ -2847,7 +3144,7 @@ class VOSLoss(nn.Module):
                     frame_ohem = (
                         (sel_bce * sel_w).sum(dim=1) / sel_w.sum(dim=1).clamp(min=1.0)
                     ).reshape(bsz, t_sub)
-            loss_ohem = (frame_ohem * fw).sum() / fw_sum * any_valid
+            loss_ohem = torch.where(fw > 0.0, frame_ohem * fw, torch.zeros_like(frame_ohem)).sum() / fw_sum * any_valid
         else:
             loss_ohem = zero
 
@@ -2862,7 +3159,7 @@ class VOSLoss(nn.Module):
                 n_pts=self.lovasz_num_points,
                 error_ordered=self.lovasz_error_ordered,
             ).reshape(bsz, t_sub)
-            loss_lovasz = (frame_lovasz * vis_fw).sum() / vis_fw_sum * any_vis
+            loss_lovasz = torch.where(vis_fw > 0.0, frame_lovasz * vis_fw, torch.zeros_like(frame_lovasz)).sum() / vis_fw_sum * any_vis
         else:
             loss_lovasz = zero
 
@@ -2886,7 +3183,7 @@ class VOSLoss(nn.Module):
             frame_tversky = 1.0 - (tp + self.dice_eps) / (
                 tp + self.tversky_alpha * fp + self.tversky_beta * fn + self.dice_eps
             )
-            loss_tversky = (frame_tversky * vis_fw).sum() / vis_fw_sum * any_vis
+            loss_tversky = torch.where(vis_fw > 0.0, frame_tversky * vis_fw, torch.zeros_like(frame_tversky)).sum() / vis_fw_sum * any_vis
         else:
             loss_tversky = zero
 
@@ -2901,7 +3198,7 @@ class VOSLoss(nn.Module):
             frame_bd_tv = 1.0 - (tp_b + self.dice_eps) / (
                 tp_b + self.tversky_alpha * fp_b + self.tversky_beta * fn_b + self.dice_eps
             )
-            loss_bd_tversky = (frame_bd_tv * vis_fw).sum() / vis_fw_sum * any_vis
+            loss_bd_tversky = torch.where(vis_fw > 0.0, frame_bd_tv * vis_fw, torch.zeros_like(frame_bd_tv)).sum() / vis_fw_sum * any_vis
         else:
             loss_bd_tversky = zero
 
@@ -2921,7 +3218,7 @@ class VOSLoss(nn.Module):
                     ).values
                 if self.empty_max_logit_weight > 0.0:
                     frame_empty = F.softplus(top_z_cached + self.empty_max_logit_margin).mean(dim=-1).reshape(bsz, t_sub)
-                    loss_empty = (frame_empty * emp_fw).sum() / fw_sum * any_emp
+                    loss_empty = torch.where(emp_fw > 0.0, frame_empty * emp_fw, torch.zeros_like(frame_empty)).sum() / fw_sum * any_emp
                 else:
                     loss_empty = zero
             else:
@@ -2938,7 +3235,7 @@ class VOSLoss(nn.Module):
                     top_z_valid_cached = pixel_valid.reshape(n_frames, hw).gather(1, top_res.indices)
                 if self.empty_max_logit_weight > 0.0:
                     frame_empty = F.softplus(top_z_cached + self.empty_max_logit_margin).mean(dim=-1).reshape(bsz, t_sub)
-                    loss_empty = (frame_empty * emp_fw).sum() / fw_sum * any_emp
+                    loss_empty = torch.where(emp_fw > 0.0, frame_empty * emp_fw, torch.zeros_like(frame_empty)).sum() / fw_sum * any_emp
                 else:
                     loss_empty = zero
         else:
@@ -2958,6 +3255,48 @@ class VOSLoss(nn.Module):
         return loss_ohem, loss_lovasz, loss_tversky, loss_empty, total
 
     @staticmethod
+    def _mask_weighted_bilinear_resize(
+        logits_5d: torch.Tensor,
+        ign_5d: torch.Tensor | None,
+        target_hw: tuple[int, int],
+        *,
+        src_ign_5d: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """Resize 5D logits `(B, T, C, Hs, Ws)` to `(Ht, Wt)` without leaking fully-ignored source cells."""
+        bsz_r, t_r, c_r, hs, ws = logits_5d.shape
+        ht, wt = int(target_hw[0]), int(target_hw[1])
+        if (hs, ws) == (ht, wt):
+            return logits_5d, ign_5d
+        n_fr = bsz_r * t_r
+        z_4d = logits_5d.float().reshape(n_fr, c_r, hs, ws)
+        if ign_5d is None and src_ign_5d is None:
+            out_z = F.interpolate(z_4d, size=(ht, wt), mode="bilinear", align_corners=False).reshape(
+                bsz_r, t_r, c_r, ht, wt
+            )
+            return out_z, None
+        if ign_5d is not None:
+            ign_raw_4d = ign_5d.float().reshape(n_fr, 1, ht, wt)
+            ign_4d = torch.where(torch.isfinite(ign_raw_4d), ign_raw_4d.clamp(0.0, 1.0), torch.ones_like(ign_raw_4d))
+        else:
+            ign_4d = torch.zeros((n_fr, 1, ht, wt), dtype=torch.float32, device=logits_5d.device)
+        if src_ign_5d is not None and src_ign_5d.shape[-2:] == (hs, ws):
+            s_raw = src_ign_5d.float().reshape(n_fr, 1, hs, ws)
+            s_clean = torch.where(torch.isfinite(s_raw), s_raw.clamp(0.0, 1.0), torch.ones_like(s_raw))
+            src_v = (s_clean < 1.0).float()
+        else:
+            valid_t = (ign_4d < 1.0).float()
+            if ht >= hs and wt >= ws and (ht % hs == 0) and (wt % ws == 0):
+                src_v = F.max_pool2d(valid_t, kernel_size=(ht // hs, wt // ws), stride=(ht // hs, wt // ws))
+            else:
+                src_v = (F.interpolate(valid_t, size=(hs, ws), mode="area") > 0.0).float()
+        z_safe = torch.where(src_v > 0.0, z_4d, torch.zeros_like(z_4d))
+        z_num = F.interpolate(z_safe * src_v, size=(ht, wt), mode="bilinear", align_corners=False)
+        v_interp = F.interpolate(src_v, size=(ht, wt), mode="bilinear", align_corners=False)
+        out_z = (z_num / v_interp.clamp(min=1.0e-6)).reshape(bsz_r, t_r, c_r, ht, wt)
+        ign_eff = torch.where(v_interp > 1.0e-6, ign_4d, torch.ones_like(ign_4d)).reshape(bsz_r, t_r, 1, ht, wt)
+        return out_z, ign_eff
+
+    @staticmethod
     def _downsample_for_aux(
         targets_prop: torch.Tensor,
         ign_prop: torch.Tensor | None,
@@ -2969,12 +3308,16 @@ class VOSLoss(nn.Module):
         """
         bsz, t_sub, _, h, w = targets_prop.shape
         n_fr = bsz * t_sub
-        t_2d = targets_prop.reshape(n_fr, 1, h, w)
-        t_low = F.interpolate(t_2d, size=(ha, wa), mode="area").reshape(bsz, t_sub, 1, ha, wa)
-
         if ign_prop is None:
+            t_2d = targets_prop.reshape(n_fr, 1, h, w)
+            t_low = F.interpolate(t_2d, size=(ha, wa), mode="area").reshape(bsz, t_sub, 1, ha, wa)
             return t_low, None
-        i_2d = ign_prop.reshape(n_fr, 1, h, w)
+        i_raw = ign_prop.float()
+        i_clean = torch.where(torch.isfinite(i_raw), i_raw.clamp(0.0, 1.0), torch.ones_like(i_raw))
+        t_clean = torch.where(i_clean < 1.0, targets_prop.float(), torch.zeros_like(targets_prop, dtype=torch.float32))
+        t_2d = t_clean.reshape(n_fr, 1, h, w)
+        t_low = F.interpolate(t_2d, size=(ha, wa), mode="area").reshape(bsz, t_sub, 1, ha, wa)
+        i_2d = i_clean.reshape(n_fr, 1, h, w)
         if h >= ha and w >= wa and h % ha == 0 and w % wa == 0:
             kh, kw = h // ha, w // wa
             i_low = F.max_pool2d(i_2d, kernel_size=(kh, kw), stride=(kh, kw))
@@ -3015,30 +3358,29 @@ class VOSLoss(nn.Module):
                 logits = logits.unsqueeze(2)
             if targets.ndim == 4:
                 targets = targets.unsqueeze(2)
-            if logits.shape != targets.shape:
-                if logits.shape[:3] == targets.shape[:3]:
-                    bsz_r, t_r, c_r = logits.shape[:3]
-                    logits = F.interpolate(
-                        logits.reshape(bsz_r * t_r, c_r, logits.shape[-2], logits.shape[-1]),
-                        size=(targets.shape[-2], targets.shape[-1]),
-                        mode="bilinear",
-                        align_corners=False,
-                    ).reshape_as(targets)
-                else:
-                    raise ValueError(
-                        f"mask_logits shape {logits.shape} incompatible with target_masks {targets.shape}"
-                    )
+            if logits.shape[:3] != targets.shape[:3]:
+                raise ValueError(
+                    f"mask_logits shape {logits.shape} incompatible with target_masks {targets.shape}"
+                )
 
-            bsz, t_len, _, h, w = logits.shape
+            bsz, t_len, _, h, w = targets.shape
             device = logits.device
 
             if valid_frame_mask is None:
                 vf = torch.ones((bsz, t_len), dtype=torch.float32, device=device)
             else:
-                vf = valid_frame_mask.to(device=device, dtype=torch.float32)
+                vf_raw = valid_frame_mask.to(device=device, dtype=torch.float32)
+                vf = torch.where(torch.isfinite(vf_raw), vf_raw.clamp(0.0, 1.0), torch.zeros_like(vf_raw))
 
-            # Zero-ignore fast path (#309): skip dense pixel_valid allocation when ignore_pixel_mask is None
+            if sample_weights is None:
+                sw = torch.ones((bsz,), dtype=torch.float32, device=device)
+            else:
+                sw_raw = sample_weights.to(device=device, dtype=torch.float32)
+                sw = torch.where(torch.isfinite(sw_raw) & (sw_raw > 0.0), sw_raw, torch.zeros_like(sw_raw))
+
+            # Sanitize ignore_pixel_mask ONCE before mask-weighted resize and any downstream head!
             ign_full: torch.Tensor | None
+            ign_src_clean: torch.Tensor | None = None
             pv: torch.Tensor | None
             if ignore_pixel_mask is None:
                 ign_full = None
@@ -3047,21 +3389,35 @@ class VOSLoss(nn.Module):
                 ign = ignore_pixel_mask.to(device=device, dtype=torch.float32)
                 if ign.ndim == 4:
                     ign = ign.unsqueeze(2)
+                ign = torch.where(torch.isfinite(ign), ign.clamp(0.0, 1.0), torch.ones_like(ign))
+                ign_src_clean = ign
                 if ign.shape[-2:] != (h, w):
                     ign = F.interpolate(
                         ign.reshape(bsz * t_len, 1, ign.shape[-2], ign.shape[-1]),
                         size=(h, w),
                         mode="nearest",
                     ).reshape(bsz, t_len, 1, h, w)
-                ign_full = ign.clamp(0.0, 1.0)
+                ign_full = ign
+
+            if logits.shape != targets.shape:
+                logits, ign_eff = self._mask_weighted_bilinear_resize(
+                    logits, ign_full, (h, w), src_ign_5d=ign_src_clean
+                )
+                if ign_eff is not None:
+                    ign_full = ign_eff
+
+            frame_sw_act = ((vf > 0.0) & (sw.view(bsz, 1) > 0.0)).view(bsz, t_len, 1, 1, 1)
+            if ign_full is not None:
                 pv = (1.0 - ign_full) * vf.view(bsz, t_len, 1, 1, 1)
-
-            if sample_weights is None:
-                sw = torch.ones((bsz,), dtype=torch.float32, device=device)
+                pix_act_all = (ign_full < 1.0) & frame_sw_act
+                targets = torch.where(pix_act_all, targets, torch.zeros_like(targets))
+                logits = torch.where(pix_act_all, logits, torch.zeros_like(logits))
             else:
-                sw = sample_weights.to(device=device, dtype=torch.float32)
+                pix_act_all = frame_sw_act
+                targets = torch.where(pix_act_all, targets, torch.zeros_like(targets))
+                logits = torch.where(pix_act_all, logits, torch.zeros_like(logits))
 
-            zero = logits.sum() * 0.0
+            zero = logits.reshape(-1)[:0].sum() * 0.0
             # Slice contiguous propagation tensors once (eliminates repeated 29 MB reshape copies in v2!)
             logits_prop = logits[:, 1:].contiguous() if t_len > 1 else logits[:, 1:]
             targets_prop = targets[:, 1:].contiguous() if t_len > 1 else targets[:, 1:]
@@ -3168,21 +3524,27 @@ class VOSLoss(nn.Module):
 
             if occ_sub is not None and self.occ_weight > 0.0 and t_len > 1:
                 assert gt_vis_prop is not None
+                fw_occ = vf[:, 1:] * sw.view(bsz, 1)
+                occ_act = fw_occ > 0.0
+                occ_in = torch.where(occ_act, occ_sub, torch.zeros_like(occ_sub))
                 if self.occ_pos_weight != 1.0:
                     occ_pw = self._device_scalar(device, self.occ_pos_weight)
                     occ_bce = F.binary_cross_entropy_with_logits(
-                        occ_sub, gt_vis_prop, reduction="none", pos_weight=occ_pw
+                        occ_in, gt_vis_prop, reduction="none", pos_weight=occ_pw
                     )
                 else:
-                    occ_bce = F.binary_cross_entropy_with_logits(occ_sub, gt_vis_prop, reduction="none")
+                    occ_bce = F.binary_cross_entropy_with_logits(occ_in, gt_vis_prop, reduction="none")
                 if self.occ_focal_gamma > 0.0:
-                    occ_p = torch.sigmoid(occ_sub)
+                    occ_p = torch.sigmoid(occ_in)
                     occ_pt = occ_p * gt_vis_prop + (1.0 - occ_p) * (1.0 - gt_vis_prop)
                     occ_bce = ((1.0 - occ_pt).clamp(min=0.0) ** self.occ_focal_gamma) * occ_bce
-                fw_occ = vf[:, 1:] * sw.view(bsz, 1)
                 fw_occ_sum = fw_occ.sum().clamp(min=1.0)
                 any_valid_occ = (fw_occ.sum() > 0.0).float()
-                occ_loss = (occ_bce * fw_occ).sum() / fw_occ_sum * any_valid_occ
+                occ_loss = (
+                    torch.where(occ_act, occ_bce * fw_occ, torch.zeros_like(occ_bce)).sum()
+                    / fw_occ_sum
+                    * any_valid_occ
+                )
                 total_loss = total_loss + self.occ_weight * occ_loss
             else:
                 occ_loss = zero
@@ -3198,13 +3560,20 @@ class VOSLoss(nn.Module):
                 fw_je_sum = fw_je.sum().clamp(min=1.0)
                 emp_fw_je = fw_je * (1.0 - gt_vis_prop)
                 any_emp_je = (emp_fw_je.sum() > 0.0).float()
+                emp_act_je = emp_fw_je > 0.0
+                occ_je = torch.where(emp_act_je, occ_sub, torch.zeros_like(occ_sub))
                 cached_top = getattr(self, "_last_empty_top_z", None)
                 self._last_empty_top_z = None
                 if self.loss_version == "v2" and cached_top is not None and cached_top[0] is not None:
-                    joint_empty_loss = compute_joint_empty_from_top_z(
+                    top_z_je = torch.where(
+                        emp_act_je.reshape(bsz * (t_len - 1), 1),
                         cached_top[0],
+                        torch.zeros_like(cached_top[0]),
+                    )
+                    joint_empty_loss = compute_joint_empty_from_top_z(
+                        top_z_je,
                         cached_top[1],
-                        occ_sub,
+                        occ_je,
                         emp_fw_je,
                         fw_je_sum,
                         any_emp_je,
@@ -3213,7 +3582,7 @@ class VOSLoss(nn.Module):
                 else:
                     joint_empty_loss = _compute_joint_empty_loss(
                         logits_prop,
-                        occ_sub,
+                        occ_je,
                         pv_prop,
                         emp_fw_je,
                         fw_je_sum,
@@ -3228,6 +3597,8 @@ class VOSLoss(nn.Module):
 
             # Optional multi-scale / deep auxiliary supervision heads
             aux_loss_total = zero
+            ign_src_prop = None if (ign_src_clean is None or t_len <= 1) else ign_src_clean[:, 1:].contiguous()
+            frame_sw_prop = ((vf[:, 1:] > 0.0) & (sw.view(bsz, 1) > 0.0)).view(bsz, max(0, t_len - 1), 1, 1, 1)
             if aux_mask_logits and self.aux_weight > 0.0 and t_len > 1:
                 n_aux = len(aux_mask_logits)
                 ign_prop = None if ign_full is None else ign_full[:, 1:].contiguous()
@@ -3236,20 +3607,22 @@ class VOSLoss(nn.Module):
                     if aux_f.ndim == 4:
                         aux_f = aux_f.unsqueeze(2)
                     aux_prop = aux_f[:, 1:].contiguous()
+                    aux_prop = torch.where(frame_sw_prop, aux_prop, torch.zeros_like(aux_prop))
                     ha, wa = aux_prop.shape[-2], aux_prop.shape[-1]
+                    if ign_src_prop is not None and ign_src_prop.shape[-2:] == (ha, wa):
+                        aux_prop = torch.where(ign_src_prop < 1.0, aux_prop, torch.zeros_like(aux_prop))
                     if self.loss_version == "v1":
+                        pv_aux_in = pv_prop
                         if (ha, wa) != (h, w):
-                            b_a, t_a, c_a = aux_prop.shape[:3]
-                            aux_prop = F.interpolate(
-                                aux_prop.reshape(b_a * t_a, c_a, ha, wa),
-                                size=(h, w),
-                                mode="bilinear",
-                                align_corners=False,
-                            ).reshape(b_a, t_a, c_a, h, w)
+                            aux_prop, ign_aux_eff = self._mask_weighted_bilinear_resize(
+                                aux_prop, ign_prop, (h, w), src_ign_5d=ign_src_prop
+                            )
+                            if ign_aux_eff is not None:
+                                pv_aux_in = (1.0 - ign_aux_eff) * vf[:, 1:].view(bsz, t_len - 1, 1, 1, 1)
                         _, _, a_loss = self._mask_loss_single_scale(
                             aux_prop,
                             targets_prop,
-                            pv_prop,
+                            pv_aux_in,
                             vf[:, 1:],
                             sw,
                         )
@@ -3258,6 +3631,8 @@ class VOSLoss(nn.Module):
                             t_aux, ign_aux = self._downsample_for_aux(
                                 targets_prop, ign_prop, ha, wa
                             )
+                            if ign_src_prop is not None and ign_src_prop.shape[-2:] == (ha, wa):
+                                ign_aux = ign_src_prop
                             pv_aux = (
                                 None
                                 if ign_aux is None
@@ -3275,18 +3650,17 @@ class VOSLoss(nn.Module):
                                 lightweight=True,
                             )
                         else:
+                            pv_aux_in = pv_prop
                             if (ha, wa) != (h, w):
-                                b_a, t_a, c_a = aux_prop.shape[:3]
-                                aux_prop = F.interpolate(
-                                    aux_prop.reshape(b_a * t_a, c_a, ha, wa),
-                                    size=(h, w),
-                                    mode="bilinear",
-                                    align_corners=False,
-                                ).reshape(b_a, t_a, c_a, h, w)
+                                aux_prop, ign_aux_eff = self._mask_weighted_bilinear_resize(
+                                    aux_prop, ign_prop, (h, w), src_ign_5d=ign_src_prop
+                                )
+                                if ign_aux_eff is not None:
+                                    pv_aux_in = (1.0 - ign_aux_eff) * vf[:, 1:].view(bsz, t_len - 1, 1, 1, 1)
                             _, _, _, _, a_loss = self._mask_loss_v2(
                                 aux_prop,
                                 targets_prop,
-                                pv_prop,
+                                pv_aux_in,
                                 vf[:, 1:],
                                 sw,
                                 gt_vis_override=gt_vis_prop,
@@ -3304,6 +3678,7 @@ class VOSLoss(nn.Module):
                     targets,
                     gt_vis_prop,
                     valid_frame_mask=vf[:, 1:],
+                    ignore_pixel_mask=ignore_pixel_mask,
                     sample_weights=sw,
                     dice_eps=self.dice_eps,
                 )
@@ -3335,24 +3710,28 @@ class VOSLoss(nn.Module):
                 if p1_f.ndim == 4:
                     p1_f = p1_f.unsqueeze(2)
                 p1_prop = p1_f[:, 1:].contiguous()
+                p1_prop = torch.where(frame_sw_prop, p1_prop, torch.zeros_like(p1_prop))
                 h4_p, w4_p = int(p1_prop.shape[-2]), int(p1_prop.shape[-1])
+                if ign_src_prop is not None and ign_src_prop.shape[-2:] == (h4_p, w4_p):
+                    p1_prop = torch.where(ign_src_prop < 1.0, p1_prop, torch.zeros_like(p1_prop))
                 ign_prop_p1 = None if ign_full is None else ign_full[:, 1:].contiguous()
                 if self.loss_version == "v1":
+                    pv_p1_in = pv_prop
                     if (h4_p, w4_p) != (h, w):
-                        b_p, t_p, c_p = p1_prop.shape[:3]
-                        p1_up = F.interpolate(
-                            p1_prop.reshape(b_p * t_p, c_p, h4_p, w4_p),
-                            size=(h, w),
-                            mode="bilinear",
-                            align_corners=False,
-                        ).reshape(b_p, t_p, c_p, h, w)
+                        p1_up, ign_p1_eff = self._mask_weighted_bilinear_resize(
+                            p1_prop, ign_prop_p1, (h, w), src_ign_5d=ign_src_prop
+                        )
+                        if ign_p1_eff is not None:
+                            pv_p1_in = (1.0 - ign_p1_eff) * vf[:, 1:].view(bsz, t_len - 1, 1, 1, 1)
                     else:
                         p1_up = p1_prop
                     _, _, pass1_s4_loss = self._mask_loss_single_scale(
-                        p1_up, targets_prop, pv_prop, vf[:, 1:], sw
+                        p1_up, targets_prop, pv_p1_in, vf[:, 1:], sw
                     )
                 else:
                     t_p1, ign_p1 = self._downsample_for_aux(targets_prop, ign_prop_p1, h4_p, w4_p)
+                    if ign_src_prop is not None and ign_src_prop.shape[-2:] == (h4_p, w4_p):
+                        ign_p1 = ign_src_prop
                     pv_p1 = (
                         None
                         if ign_p1 is None
@@ -3375,13 +3754,24 @@ class VOSLoss(nn.Module):
 
             eff_unc_w = self.unc_weight if unc_weight is None else float(max(0.0, unc_weight))
             if unc_logits is not None and pass1_mask_logits_s4 is not None and eff_unc_w > 0.0 and t_len > 1:
+                ign_unc_in = (
+                    ign_src_clean
+                    if (
+                        ign_src_clean is not None
+                        and (
+                            ign_src_clean.shape[-2:] == unc_logits.shape[-2:]
+                            or ign_src_clean.shape[-2:] == pass1_mask_logits_s4.shape[-2:]
+                        )
+                    )
+                    else ign_full
+                )
                 unc_loss = compute_uncertainty_loss(
                     unc_logits,
                     pass1_mask_logits_s4,
                     targets,
                     gt_vis=gt_vis_prop,
                     valid_frame_mask=vf[:, 1:],
-                    ignore_pixel_mask=ign_full,
+                    ignore_pixel_mask=ign_unc_in,
                     sample_weights=sw,
                 )
                 total_loss = total_loss + eff_unc_w * unc_loss
@@ -3526,3 +3916,10 @@ def compute_causal_obj_dist_q8_loss(
             vals = torch.stack([l_q_aux.detach(), l_q_dist.detach()], dim=0).tolist()
             return total, {"loss_q8_aux": float(vals[0]), "loss_q8_dist": float(vals[1])}
         return total, {}
+
+
+from second_opt.vos.ws2_losses import (  # noqa: E402
+    compute_distractor_compete_loss,
+    compute_temp_consist_loss,
+)
+

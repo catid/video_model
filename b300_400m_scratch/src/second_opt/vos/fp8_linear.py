@@ -1046,6 +1046,8 @@ def convert_vos_trunk_to_fp8(
     cfg: FP8Config,
     *,
     min_in_features: int | None = None,
+    include_gmoe: bool = True,
+    include_gmoe_proj_merge: bool = False,
 ) -> dict[str, int]:
     """Surgically replace trunk 2D bias=False nn.Linear modules with FP8Linear in-place.
 
@@ -1114,6 +1116,26 @@ def convert_vos_trunk_to_fp8(
             ):
                 for role in ("w1", "w3", "w2"):
                     _swap_attr(child, role)
+            elif include_gmoe and (
+                type(child).__name__ == "VideoGroupedMoE"
+                or (
+                    hasattr(child, "proj")
+                    and hasattr(child, "merge")
+                    and hasattr(child, "shared")
+                    and hasattr(child, "experts")
+                )
+            ):
+                # Convert `shared.{fc1,fc2}` (2048->4352->2048, 42.7% of MoE FLOPs) to MXFP8
+                # (automatically upgraded to NVFP4 on blocks[0..n-2] by `enable_nvfp4_mlp`).
+                # Keep `proj`/`merge` (2048x2048) in lossless cuBLASLt 2CTA BF16 by default
+                # (measured 0.11ms/linear faster than Triton MXFP8 on B300 at M=65,568!).
+                if include_gmoe_proj_merge:
+                    _swap_attr(child, "proj")
+                    _swap_attr(child, "merge")
+                shared_mod = getattr(child, "shared", None)
+                if shared_mod is not None:
+                    _swap_attr(shared_mod, "fc1")
+                    _swap_attr(shared_mod, "fc2")
         # 2. Direct trunk Linear projections on block (e.g. HymbaVOSBlock.wo, BidirectionalCrossScaleBridge.{w_bu,w_td})
         for attr in ("wo", "w_bu", "w_td"):
             if isinstance(getattr(blk, attr, None), nn.Linear):
@@ -1132,6 +1154,7 @@ def convert_to_fp8_linear(
     grad_dtype: Literal["e4m3fn", "e5m2"] = "e4m3fn",
     fp8_eval: bool = False,
     cfg: FP8Config | None = None,
+    include_gmoe: bool = True,
 ) -> dict[str, int]:
     """Convenience entrypoint wrapping `convert_vos_trunk_to_fp8(model, cfg)`."""
     if cfg is not None:
@@ -1150,7 +1173,7 @@ def convert_to_fp8_linear(
             grad_dtype=grad_dtype,
             fp8_eval=bool(fp8_eval),
         )
-    return convert_vos_trunk_to_fp8(model, resolved)
+    return convert_vos_trunk_to_fp8(model, resolved, include_gmoe=include_gmoe)
 
 
 def replace_linear_with_fp8(
@@ -1164,6 +1187,7 @@ def replace_linear_with_fp8(
     grad_dtype: Literal["e4m3fn", "e5m2"] = "e4m3fn",
     fp8_eval: bool = False,
     cfg: FP8Config | None = None,
+    include_gmoe: bool = True,
 ) -> dict[str, int]:
     """Alias for `convert_vos_trunk_to_fp8` / `convert_to_fp8_linear` supporting `min_in_features`."""
     if isinstance(cfg_or_recipe, FP8Config):
@@ -1172,7 +1196,9 @@ def replace_linear_with_fp8(
             if int(min_in_features) > 0
             else int(cfg_or_recipe.min_in_features)
         )
-        return convert_vos_trunk_to_fp8(model, cfg_or_recipe, min_in_features=eff_min_in)
+        return convert_vos_trunk_to_fp8(
+            model, cfg_or_recipe, min_in_features=eff_min_in, include_gmoe=include_gmoe
+        )
     resolved_recipe: Literal["rowwise", "mxfp8"] = (
         cfg_or_recipe if isinstance(cfg_or_recipe, str) else recipe
     )
@@ -1185,6 +1211,7 @@ def replace_linear_with_fp8(
         grad_dtype=grad_dtype,
         fp8_eval=fp8_eval,
         cfg=cfg,
+        include_gmoe=include_gmoe,
     )
 
 

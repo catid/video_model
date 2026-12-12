@@ -7532,11 +7532,11 @@ if _HAS_TRITON:
         tl.store(idx_bg_ptr + out_row, idx_bg, mask=q_mask)
 
     @triton.jit
-    def _mf_bank_q2_bwd_dq_kernel(
+    def _mf_bank_q2_bwd_drow_kernel(
         phi_ptr, m_ptr, tp_ptr, tb_ptr, scale_ptr,
-        pw_prev_ptr, pw_best_ptr, f_warp_ptr, p_dust_ptr, lse2_ptr, idx_fg_ptr, idx_bg_ptr,
-        dpw_prev_ptr, dpw_best_ptr, df_warp_ptr, ds_fg_ptr, ds_bg_ptr, dp_dust_ptr,
-        D_row_ptr, dq_ptr, dscale_part_ptr, dzdust_part_ptr,
+        p_dust_ptr, lse2_ptr,
+        dpw_prev_ptr, dpw_best_ptr, df_warp_ptr, dp_dust_ptr,
+        D_row_ptr, dzdust_part_ptr,
         BT, T, N, C, N_Q_BLKS,
         BLOCK_Q: tl.constexpr,
         BLOCK_K: tl.constexpr,
@@ -7545,7 +7545,7 @@ if _HAS_TRITON:
         USE_TMA: tl.constexpr,
         PREC: tl.constexpr,
     ):
-        """Blackwell 2D-TMA + SFU `exp2` zero-atomic Q backward + fused `D_row` / `d_scale` / `d_zdust`."""
+        """Exact FP32 replay rowsum `D*_i = sum_j A_ij * dA_ij + p_dust * dp_dust` + `d_zdust` (zero spills)."""
         pid_q = tl.program_id(0).to(tl.int64)
         bt = tl.program_id(1).to(tl.int64)
         T64 = tl.full((), T, tl.int64)
@@ -7570,54 +7570,162 @@ if _HAS_TRITON:
         if USE_TMA:
             q0_desc = tl.make_tensor_descriptor(phi_ptr, shape=[BT * N, C], strides=[C, 1], block_shape=[BLOCK_Q, C0])
             k0_desc = tl.make_tensor_descriptor(phi_ptr, shape=[BT * N, C], strides=[C, 1], block_shape=[BLOCK_K, C0])
-            fw0_desc = tl.make_tensor_descriptor(f_warp_ptr, shape=[BT * N, C], strides=[C, 1], block_shape=[BLOCK_Q, C0])
             df0_desc = tl.make_tensor_descriptor(df_warp_ptr, shape=[BT * N, C], strides=[C, 1], block_shape=[BLOCK_Q, C0])
             q0_tile = q0_desc.load([(q_row0 + pid_q * BLOCK_Q).to(tl.int32), 0])
-            fw0_tile = fw0_desc.load([(q_row0 + pid_q * BLOCK_Q).to(tl.int32), 0])
             df0_tile = df0_desc.load([(q_row0 + pid_q * BLOCK_Q).to(tl.int32), 0])
             if C1 > 0:
                 q1_desc = tl.make_tensor_descriptor(phi_ptr, shape=[BT * N, C], strides=[C, 1], block_shape=[BLOCK_Q, C1])
                 k1_desc = tl.make_tensor_descriptor(phi_ptr, shape=[BT * N, C], strides=[C, 1], block_shape=[BLOCK_K, C1])
-                fw1_desc = tl.make_tensor_descriptor(f_warp_ptr, shape=[BT * N, C], strides=[C, 1], block_shape=[BLOCK_Q, C1])
                 df1_desc = tl.make_tensor_descriptor(df_warp_ptr, shape=[BT * N, C], strides=[C, 1], block_shape=[BLOCK_Q, C1])
                 q1_tile = q1_desc.load([(q_row0 + pid_q * BLOCK_Q).to(tl.int32), C0])
-                fw1_tile = fw1_desc.load([(q_row0 + pid_q * BLOCK_Q).to(tl.int32), C0])
                 df1_tile = df1_desc.load([(q_row0 + pid_q * BLOCK_Q).to(tl.int32), C0])
         else:
             q0_tile = tl.load(phi_ptr + (q_row0 + q_offs[:, None]) * C64 + c0_offs[None, :], mask=q_mask[:, None] & c0_in[None, :], other=0.0)
-            fw0_tile = tl.load(f_warp_ptr + (q_row0 + q_offs[:, None]) * C64 + c0_offs[None, :], mask=q_mask[:, None] & c0_in[None, :], other=0.0)
             df0_tile = tl.load(df_warp_ptr + (q_row0 + q_offs[:, None]) * C64 + c0_offs[None, :], mask=q_mask[:, None] & c0_in[None, :], other=0.0)
             if C1 > 0:
                 c1_offs = C0 + tl.arange(0, C1).to(tl.int64)
                 c1_in = c1_offs < C64
                 q1_tile = tl.load(phi_ptr + (q_row0 + q_offs[:, None]) * C64 + c1_offs[None, :], mask=q_mask[:, None] & c1_in[None, :], other=0.0)
-                fw1_tile = tl.load(f_warp_ptr + (q_row0 + q_offs[:, None]) * C64 + c1_offs[None, :], mask=q_mask[:, None] & c1_in[None, :], other=0.0)
                 df1_tile = tl.load(df_warp_ptr + (q_row0 + q_offs[:, None]) * C64 + c1_offs[None, :], mask=q_mask[:, None] & c1_in[None, :], other=0.0)
 
-        pw0_0 = tl.load(pw_prev_ptr + p2_offs, mask=q_mask, other=0.0).to(tl.float32)
-        pw0_1 = tl.load(pw_prev_ptr + p2_offs + 1, mask=q_mask, other=0.0).to(tl.float32)
-        pw1_0 = tl.load(pw_best_ptr + p2_offs, mask=q_mask, other=0.0).to(tl.float32)
-        pw1_1 = tl.load(pw_best_ptr + p2_offs + 1, mask=q_mask, other=0.0).to(tl.float32)
-        dpw0_0 = tl.load(dpw_prev_ptr + p2_offs, mask=q_mask, other=0.0).to(tl.float32)
-        dpw0_1 = tl.load(dpw_prev_ptr + p2_offs + 1, mask=q_mask, other=0.0).to(tl.float32)
-        dpw1_0 = tl.load(dpw_best_ptr + p2_offs, mask=q_mask, other=0.0).to(tl.float32)
-        dpw1_1 = tl.load(dpw_best_ptr + p2_offs + 1, mask=q_mask, other=0.0).to(tl.float32)
         p_dust = tl.load(p_dust_ptr + row_offs, mask=q_mask, other=0.0).to(tl.float32)
         dp_dust = tl.load(dp_dust_ptr + row_offs, mask=q_mask, other=0.0).to(tl.float32)
         lse2 = tl.load(lse2_ptr + row_offs, mask=q_mask, other=0.0).to(tl.float32)
+        D_i = p_dust * dp_dust
+
+        # Pass 0: `t_prev` bank half
+        dpw0_0 = tl.load(dpw_prev_ptr + p2_offs, mask=q_mask, other=0.0).to(tl.float32)
+        dpw0_1 = tl.load(dpw_prev_ptr + p2_offs + 1, mask=q_mask, other=0.0).to(tl.float32)
+        kp_row0 = (b * T64 + tp) * N64
+        mp_base = kp_row0 * 2
+        for k0 in range(0, N, BLOCK_K):
+            k_offs = tl.full((), 1, tl.int64) * k0 + tl.arange(0, BLOCK_K).to(tl.int64)
+            k_mask = k_offs < N64
+            qk_mask = q_mask[:, None] & k_mask[None, :]
+            if USE_TMA:
+                k0_tile = k0_desc.load([(kp_row0 + k0).to(tl.int32), 0])
+                cos_blk = tl.dot(q0_tile, tl.trans(k0_tile), input_precision=PREC)
+                dA_blk = tl.dot(df0_tile, tl.trans(k0_tile), input_precision=PREC)
+                if C1 > 0:
+                    k1_tile = k1_desc.load([(kp_row0 + k0).to(tl.int32), C0])
+                    cos_blk = tl.dot(q1_tile, tl.trans(k1_tile), acc=cos_blk, input_precision=PREC)
+                    dA_blk = tl.dot(df1_tile, tl.trans(k1_tile), acc=dA_blk, input_precision=PREC)
+            else:
+                k0_tile = tl.load(phi_ptr + (kp_row0 + k_offs[:, None]) * C64 + c0_offs[None, :], mask=k_mask[:, None] & c0_in[None, :], other=0.0)
+                cos_blk = tl.dot(q0_tile, tl.trans(k0_tile), input_precision=PREC)
+                dA_blk = tl.dot(df0_tile, tl.trans(k0_tile), input_precision=PREC)
+                if C1 > 0:
+                    c1_offs = C0 + tl.arange(0, C1).to(tl.int64)
+                    c1_in = c1_offs < C64
+                    k1_tile = tl.load(phi_ptr + (kp_row0 + k_offs[:, None]) * C64 + c1_offs[None, :], mask=k_mask[:, None] & c1_in[None, :], other=0.0)
+                    cos_blk = tl.dot(q1_tile, tl.trans(k1_tile), acc=cos_blk, input_precision=PREC)
+                    dA_blk = tl.dot(df1_tile, tl.trans(k1_tile), acc=dA_blk, input_precision=PREC)
+            m0 = tl.load(m_ptr + mp_base + k_offs * 2, mask=k_mask, other=0.0).to(tl.float32)
+            m1 = tl.load(m_ptr + mp_base + k_offs * 2 + 1, mask=k_mask, other=0.0).to(tl.float32)
+            A_blk = tl.where(qk_mask, tl.math.exp2(cos_blk * scale2 - lse2[:, None]), 0.0)
+            dA_blk = dA_blk + dpw0_0[:, None] * m0[None, :] + dpw0_1[:, None] * m1[None, :]
+            D_i = D_i + tl.sum(A_blk * dA_blk, axis=1)
+
+        # Pass 1: `t_best` bank half
+        dpw1_0 = tl.load(dpw_best_ptr + p2_offs, mask=q_mask, other=0.0).to(tl.float32)
+        dpw1_1 = tl.load(dpw_best_ptr + p2_offs + 1, mask=q_mask, other=0.0).to(tl.float32)
+        kb_row0 = (b * T64 + tb) * N64
+        mb_base = kb_row0 * 2
+        for k0 in range(0, N, BLOCK_K):
+            k_offs = tl.full((), 1, tl.int64) * k0 + tl.arange(0, BLOCK_K).to(tl.int64)
+            k_mask = k_offs < N64
+            qk_mask = q_mask[:, None] & k_mask[None, :]
+            if USE_TMA:
+                k0_tile = k0_desc.load([(kb_row0 + k0).to(tl.int32), 0])
+                cos_blk = tl.dot(q0_tile, tl.trans(k0_tile), input_precision=PREC)
+                dA_blk = tl.dot(df0_tile, tl.trans(k0_tile), input_precision=PREC)
+                if C1 > 0:
+                    k1_tile = k1_desc.load([(kb_row0 + k0).to(tl.int32), C0])
+                    cos_blk = tl.dot(q1_tile, tl.trans(k1_tile), acc=cos_blk, input_precision=PREC)
+                    dA_blk = tl.dot(df1_tile, tl.trans(k1_tile), acc=dA_blk, input_precision=PREC)
+            else:
+                k0_tile = tl.load(phi_ptr + (kb_row0 + k_offs[:, None]) * C64 + c0_offs[None, :], mask=k_mask[:, None] & c0_in[None, :], other=0.0)
+                cos_blk = tl.dot(q0_tile, tl.trans(k0_tile), input_precision=PREC)
+                dA_blk = tl.dot(df0_tile, tl.trans(k0_tile), input_precision=PREC)
+                if C1 > 0:
+                    c1_offs = C0 + tl.arange(0, C1).to(tl.int64)
+                    c1_in = c1_offs < C64
+                    k1_tile = tl.load(phi_ptr + (kb_row0 + k_offs[:, None]) * C64 + c1_offs[None, :], mask=k_mask[:, None] & c1_in[None, :], other=0.0)
+                    cos_blk = tl.dot(q1_tile, tl.trans(k1_tile), acc=cos_blk, input_precision=PREC)
+                    dA_blk = tl.dot(df1_tile, tl.trans(k1_tile), acc=dA_blk, input_precision=PREC)
+            m0 = tl.load(m_ptr + mb_base + k_offs * 2, mask=k_mask, other=0.0).to(tl.float32)
+            m1 = tl.load(m_ptr + mb_base + k_offs * 2 + 1, mask=k_mask, other=0.0).to(tl.float32)
+            A_blk = tl.where(qk_mask, tl.math.exp2(cos_blk * scale2 - lse2[:, None]), 0.0)
+            dA_blk = dA_blk + dpw1_0[:, None] * m0[None, :] + dpw1_1[:, None] * m1[None, :]
+            D_i = D_i + tl.sum(A_blk * dA_blk, axis=1)
+
+        tl.store(D_row_ptr + row_offs, D_i, mask=q_mask)
+        dzdust_blk = tl.sum(tl.where(q_mask, p_dust * (dp_dust - D_i), 0.0), axis=0)
+        tl.store(dzdust_part_ptr + bt * NQ64 + pid_q, dzdust_blk)
+
+    @triton.jit
+    def _mf_bank_q2_bwd_dq_kernel(
+        phi_ptr, m_ptr, tp_ptr, tb_ptr, scale_ptr,
+        lse2_ptr, D_row_ptr, idx_fg_ptr, idx_bg_ptr,
+        dpw_prev_ptr, dpw_best_ptr, df_warp_ptr, ds_fg_ptr, ds_bg_ptr,
+        dq_ptr, dscale_part_ptr,
+        BT, T, N, C, N_Q_BLKS,
+        BLOCK_Q: tl.constexpr,
+        BLOCK_K: tl.constexpr,
+        C0: tl.constexpr,
+        C1: tl.constexpr,
+        USE_TMA: tl.constexpr,
+        PREC: tl.constexpr,
+    ):
+        """Blackwell 2D-TMA + SFU `exp2` zero-atomic Q backward + `d_scale` using precomputed FP32 `D_row`."""
+        pid_q = tl.program_id(0).to(tl.int64)
+        bt = tl.program_id(1).to(tl.int64)
+        T64 = tl.full((), T, tl.int64)
+        N64 = tl.full((), N, tl.int64)
+        C64 = tl.full((), C, tl.int64)
+        NQ64 = tl.full((), N_Q_BLKS, tl.int64)
+        b = bt // T64
+
+        tp = tl.load(tp_ptr + bt).to(tl.int64)
+        tb = tl.load(tb_ptr + bt).to(tl.int64)
+        scale = tl.load(scale_ptr).to(tl.float32)
+        scale2 = scale * _LOG2E
+
+        q_offs = pid_q * BLOCK_Q + tl.arange(0, BLOCK_Q).to(tl.int64)
+        q_mask = q_offs < N64
+        q_row0 = bt * N64
+        row_offs = q_row0 + q_offs
+        p2_offs = row_offs * 2
+        c0_offs = tl.arange(0, C0).to(tl.int64)
+        c0_in = c0_offs < C64
+
+        if USE_TMA:
+            q0_desc = tl.make_tensor_descriptor(phi_ptr, shape=[BT * N, C], strides=[C, 1], block_shape=[BLOCK_Q, C0])
+            k0_desc = tl.make_tensor_descriptor(phi_ptr, shape=[BT * N, C], strides=[C, 1], block_shape=[BLOCK_K, C0])
+            df0_desc = tl.make_tensor_descriptor(df_warp_ptr, shape=[BT * N, C], strides=[C, 1], block_shape=[BLOCK_Q, C0])
+            q0_tile = q0_desc.load([(q_row0 + pid_q * BLOCK_Q).to(tl.int32), 0])
+            df0_tile = df0_desc.load([(q_row0 + pid_q * BLOCK_Q).to(tl.int32), 0])
+            if C1 > 0:
+                q1_desc = tl.make_tensor_descriptor(phi_ptr, shape=[BT * N, C], strides=[C, 1], block_shape=[BLOCK_Q, C1])
+                k1_desc = tl.make_tensor_descriptor(phi_ptr, shape=[BT * N, C], strides=[C, 1], block_shape=[BLOCK_K, C1])
+                df1_desc = tl.make_tensor_descriptor(df_warp_ptr, shape=[BT * N, C], strides=[C, 1], block_shape=[BLOCK_Q, C1])
+                q1_tile = q1_desc.load([(q_row0 + pid_q * BLOCK_Q).to(tl.int32), C0])
+                df1_tile = df1_desc.load([(q_row0 + pid_q * BLOCK_Q).to(tl.int32), C0])
+        else:
+            q0_tile = tl.load(phi_ptr + (q_row0 + q_offs[:, None]) * C64 + c0_offs[None, :], mask=q_mask[:, None] & c0_in[None, :], other=0.0)
+            df0_tile = tl.load(df_warp_ptr + (q_row0 + q_offs[:, None]) * C64 + c0_offs[None, :], mask=q_mask[:, None] & c0_in[None, :], other=0.0)
+            if C1 > 0:
+                c1_offs = C0 + tl.arange(0, C1).to(tl.int64)
+                c1_in = c1_offs < C64
+                q1_tile = tl.load(phi_ptr + (q_row0 + q_offs[:, None]) * C64 + c1_offs[None, :], mask=q_mask[:, None] & c1_in[None, :], other=0.0)
+                df1_tile = tl.load(df_warp_ptr + (q_row0 + q_offs[:, None]) * C64 + c1_offs[None, :], mask=q_mask[:, None] & c1_in[None, :], other=0.0)
+
+        lse2 = tl.load(lse2_ptr + row_offs, mask=q_mask, other=0.0).to(tl.float32)
+        D_i = tl.load(D_row_ptr + row_offs, mask=q_mask, other=0.0).to(tl.float32)
         idx_fg = tl.load(idx_fg_ptr + row_offs, mask=q_mask, other=-1).to(tl.int32)
         idx_bg = tl.load(idx_bg_ptr + row_offs, mask=q_mask, other=-1).to(tl.int32)
         ds_fg = tl.load(ds_fg_ptr + row_offs, mask=q_mask, other=0.0).to(tl.float32)
         ds_bg = tl.load(ds_bg_ptr + row_offs, mask=q_mask, other=0.0).to(tl.float32)
-
-        D_i = tl.sum(df0_tile.to(tl.float32) * fw0_tile.to(tl.float32), axis=1)
-        if C1 > 0:
-            D_i = D_i + tl.sum(df1_tile.to(tl.float32) * fw1_tile.to(tl.float32), axis=1)
-        D_i = D_i + dpw0_0 * pw0_0 + dpw0_1 * pw0_1 + dpw1_0 * pw1_0 + dpw1_1 * pw1_1 + p_dust * dp_dust
-        tl.store(D_row_ptr + row_offs, D_i, mask=q_mask)
-
-        dzdust_blk = tl.sum(tl.where(q_mask, p_dust * (dp_dust - D_i), 0.0), axis=0)
-        tl.store(dzdust_part_ptr + bt * NQ64 + pid_q, dzdust_blk)
 
         dq0_acc = tl.zeros((BLOCK_Q, C0), dtype=tl.float32)
         if C1 > 0:
@@ -7625,6 +7733,8 @@ if _HAS_TRITON:
         dscale_blk = tl.zeros((), dtype=tl.float32)
 
         # Pass 0: `t_prev` bank half
+        dpw0_0 = tl.load(dpw_prev_ptr + p2_offs, mask=q_mask, other=0.0).to(tl.float32)
+        dpw0_1 = tl.load(dpw_prev_ptr + p2_offs + 1, mask=q_mask, other=0.0).to(tl.float32)
         kp_row0 = (b * T64 + tp) * N64
         mp_base = kp_row0 * 2
         for k0 in range(0, N, BLOCK_K):
@@ -7669,6 +7779,8 @@ if _HAS_TRITON:
                 dq1_acc = tl.dot(dc_cast, k1_tile, acc=dq1_acc, input_precision=PREC)
 
         # Pass 1: `t_best` bank half
+        dpw1_0 = tl.load(dpw_best_ptr + p2_offs, mask=q_mask, other=0.0).to(tl.float32)
+        dpw1_1 = tl.load(dpw_best_ptr + p2_offs + 1, mask=q_mask, other=0.0).to(tl.float32)
         kb_row0 = (b * T64 + tb) * N64
         mb_base = kb_row0 * 2
         for k0 in range(0, N, BLOCK_K):
@@ -7969,14 +8081,17 @@ def _mf_bank_q2_bwd_impl(
 
     c0, c1 = _split_c_dims(C)
     is_f32 = phic.dtype == torch.float32
-    bq = 16 if (is_f32 and (c0 + c1) >= 256) else (32 if (is_f32 or (c0 + c1) >= 256) else 64)
-    bk = 16 if (is_f32 and (c0 + c1) >= 256) else (32 if (is_f32 or (c0 + c1) >= 256) else 64)
+    if is_f32:
+        bq = 16 if (c0 + c1) >= 128 else 32
+        bk = 16 if (c0 + c1) >= 128 else 32
+    else:
+        bq = 16 if (c0 + c1) > 128 else (32 if (c0 + c1) >= 128 else 64)
+        bk = 32 if (c0 + c1) >= 128 else 64
     bq_dk = 16 if (is_f32 and (c0 + c1) >= 256) else 32
     bk_dk = 16 if (is_f32 and (c0 + c1) >= 256) else (32 if (is_f32 or (c0 + c1) >= 256) else 64)
     use_tma_dq = (
         _can_use_2d_tma(phic, N, C, bk, c0, c1)
         and _can_use_2d_tma(phic, N, C, bq, c0, c1)
-        and _can_use_2d_tma(fwc, N, C, bq, c0, c1)
         and _can_use_2d_tma(df_c, N, C, bq, c0, c1)
     )
     use_tma_dk = (
@@ -7994,16 +8109,26 @@ def _mf_bank_q2_bwd_impl(
     dq = torch.empty((B, T, N, C), device=phic.device, dtype=torch.float32)
     dscale_part = torch.empty((B * T * n_q_blks,), device=phic.device, dtype=torch.float32)
     dzdust_part = torch.empty((B * T * n_q_blks,), device=phic.device, dtype=torch.float32)
+    lse2_c = lse2.contiguous()
+
+    _mf_bank_q2_bwd_drow_kernel[(n_q_blks, B * T)](
+        phic, mc, tpc, tbc, sc,
+        p_dust.contiguous(), lse2_c,
+        dpw_p, dpw_b, df_c, dp_dust_c,
+        D_row, dzdust_part,
+        B * T, T, N, C, n_q_blks,
+        BLOCK_Q=bq, BLOCK_K=bk, C0=c0, C1=c1, USE_TMA=use_tma_dq, PREC=prec,
+        num_warps=8, num_stages=1,
+    )
 
     _mf_bank_q2_bwd_dq_kernel[(n_q_blks, B * T)](
         phic, mc, tpc, tbc, sc,
-        pw_prev.contiguous(), pw_best.contiguous(), fwc,
-        p_dust.contiguous(), lse2.contiguous(), idx_fg.contiguous(), idx_bg.contiguous(),
-        dpw_p, dpw_b, df_c, ds_fg_c, ds_bg_c, dp_dust_c,
-        D_row, dq, dscale_part, dzdust_part,
+        lse2_c, D_row, idx_fg.contiguous(), idx_bg.contiguous(),
+        dpw_p, dpw_b, df_c, ds_fg_c, ds_bg_c,
+        dq, dscale_part,
         B * T, T, N, C, n_q_blks,
         BLOCK_Q=bq, BLOCK_K=bk, C0=c0, C1=c1, USE_TMA=use_tma_dq, PREC=prec,
-        num_warps=4, num_stages=stages_dq,
+        num_warps=8, num_stages=1,
     )
 
     dk_prev = torch.empty((B, T, N, C), device=phic.device, dtype=torch.float32)

@@ -49,16 +49,17 @@ Usage (single GPU / sharded 8-GPU):
 from __future__ import annotations
 
 import argparse
+from collections import OrderedDict, defaultdict
 import dataclasses
 import hashlib
+import inspect
 import json
 import math
 import os
 import sys
 import tempfile
 import time
-from collections import defaultdict
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Literal, Mapping, Protocol, Sequence
@@ -84,14 +85,26 @@ _SRC_DIR = _REPO_ROOT / "src"
 if str(_SRC_DIR) not in sys.path:
     sys.path.insert(0, str(_SRC_DIR))
 
+# In a partial checkout the installed regular package takes precedence over
+# a namespace directory on PYTHONPATH. Keep local VOS modules first.
+import second_opt.vos
+_local_vos = _SRC_DIR / "second_opt" / "vos"
+if (_local_vos / "models.py").is_file() and str(_local_vos) not in second_opt.vos.__path__:
+    second_opt.vos.__path__.insert(0, str(_local_vos))
+
 from second_opt.vos.data import verify_manifest_sha256
 from second_opt.vos.metrics import compute_vos_frame_jf_torch, seg2bmap_torch
 from second_opt.vos.model_soup import STATE_DICT_KEYS, load_checkpoint_state_dict
 from second_opt.vos.regional_compile import eval_eager_guard
 
 DEFAULT_DATA_ROOT = Path("/home/catid/video_data/extracted")
-DEFAULT_VAL_MANIFEST = _REPO_ROOT / "data" / "manifests" / "val_videos.json"
-DEFAULT_VAL_BLOCKLIST = _REPO_ROOT / "data" / "manifests" / "val_blocklist.json"
+_manifest_dir = _REPO_ROOT / "data" / "manifests"
+if not (_local_vos / "__init__.py").exists() and not (_manifest_dir / "val_videos.json").exists():
+    # A source overlay may contain only the subset. Use the matching installed
+    # package's frozen manifest and blocklist together, still subject to SHA verification.
+    _manifest_dir = Path(second_opt.vos.__file__).resolve().parents[3] / "data" / "manifests"
+DEFAULT_VAL_MANIFEST = _manifest_dir / "val_videos.json"
+DEFAULT_VAL_BLOCKLIST = _manifest_dir / "val_blocklist.json"
 
 ALL_DATASETS: tuple[str, ...] = ("davis2017", "lvos_v2", "sav")
 MULTI_OBJECT_MERGE_DATASETS: frozenset[str] = frozenset({"davis2017", "lvos_v2"})
@@ -118,7 +131,17 @@ PRO6K_AGE_BINS: tuple[tuple[int, int | None], ...] = (
     (201, None),
 )
 MEM_POLICIES: tuple[str, ...] = ("quality", "spread", "recent2", "spread_r1", "recent_fifo", "two_timescale")
-TTA_FUSION_MODES: tuple[str, ...] = ("mean", "conf_clamped")
+TTA_FUSION_MODES: tuple[str, ...] = ("mean", "conf_clamped", "hellinger")
+RESIZE_POLICIES: tuple[str, ...] = ("legacy", "anisotropic_area")
+OVERRIDE_CHOICES: tuple[str, ...] = ("keep", "on", "off")
+OCC_DIAG_KEYS: tuple[str, ...] = (
+    "base_occ_logit",
+    "delta_occ_s4",
+    "pre_occ_logit",
+    "mid_occ_logit",
+    "in_anchor_dust",
+    "mid_anchor_dust",
+)
 
 
 # =============================================================================
@@ -184,26 +207,136 @@ def load_rgb_image_u8(path: Path) -> np.ndarray:
         return np.array(im.convert("RGB"), dtype=np.uint8, copy=True)
 
 
-def resize_rgb_u8_to_square(rgb_hwc: np.ndarray, img_size: int) -> torch.Tensor:
-    """Resize `(H, W, 3)` uint8 RGB image to `(3, img_size, img_size)` uint8 tensor via bilinear."""
-    if rgb_hwc.shape[0] != img_size or rgb_hwc.shape[1] != img_size:
-        rgb_hwc = cv2.resize(rgb_hwc, (img_size, img_size), interpolation=cv2.INTER_LINEAR)
+def select_resize_interpolation(
+    h_src: int,
+    w_src: int,
+    target_size: int,
+    *,
+    use_inter_area: bool = False,
+    is_native_hi: bool = False,
+    resize_policy: Literal["legacy", "anisotropic_area"] = "legacy",
+) -> int:
+    """Centralized OpenCV interpolation selector for square RGB resizing (`CF-9c`).
+
+    - `resize_policy == "legacy"` (frozen default — 0.000% bit-exact parity with archived benchmarks):
+      * Base branch: `cv2.INTER_AREA` iff `use_inter_area and min(h_src, w_src) > target_size`.
+      * Native-hi branch: `cv2.INTER_AREA` iff `target_size <= 640 or min(h_src, w_src) > target_size`.
+    - `resize_policy == "anisotropic_area"` (`--anisotropic-inter-area`):
+      * Uniformly honors `use_inter_area` on BOTH base & native-hi branches, selecting
+        `cv2.INTER_AREA` whenever `use_inter_area and max(h_src, w_src) > target_size`
+        (fixing anisotropic downscales such as `1080x1920 -> 1152^2` and `720x1280 -> 1024^2`).
+    """
+    h_i, w_i, t_i = int(h_src), int(w_src), int(target_size)
+    if resize_policy == "legacy":
+        if is_native_hi:
+            use_area = (t_i <= 640) or (min(h_i, w_i) > t_i)
+        else:
+            use_area = bool(use_inter_area) and (min(h_i, w_i) > t_i)
+        return cv2.INTER_AREA if use_area else cv2.INTER_LINEAR
+    if resize_policy == "anisotropic_area":
+        use_area = bool(use_inter_area) and (max(h_i, w_i) > t_i)
+        return cv2.INTER_AREA if use_area else cv2.INTER_LINEAR
+    raise ValueError(f"Unsupported resize_policy={resize_policy!r}; expected one of {RESIZE_POLICIES}")
+
+
+def resize_rgb_u8_to_square(
+    rgb_hwc: np.ndarray,
+    img_size: int,
+    *,
+    use_inter_area: bool = False,
+    is_native_hi: bool = False,
+    resize_policy: Literal["legacy", "anisotropic_area"] = "legacy",
+) -> torch.Tensor:
+    """Resize `(H, W, 3)` uint8 RGB image to `(3, img_size, img_size)` uint8 tensor."""
+    h_src, w_src = int(rgb_hwc.shape[0]), int(rgb_hwc.shape[1])
+    if h_src != img_size or w_src != img_size:
+        interp = select_resize_interpolation(
+            h_src,
+            w_src,
+            img_size,
+            use_inter_area=use_inter_area,
+            is_native_hi=is_native_hi,
+            resize_policy=resize_policy,
+        )
+        rgb_hwc = cv2.resize(rgb_hwc, (img_size, img_size), interpolation=interp)
     return torch.from_numpy(np.ascontiguousarray(rgb_hwc)).permute(2, 0, 1).contiguous()
 
 
-def preload_video_frames_u8(frame_paths: Sequence[Path], img_size: int, *, max_workers: int = 16) -> list[torch.Tensor]:
+def preload_video_frames_u8(
+    frame_paths: Sequence[Path],
+    img_size: int,
+    *,
+    max_workers: int = 16,
+    use_inter_area: bool = False,
+    resize_policy: Literal["legacy", "anisotropic_area"] = "legacy",
+) -> list[torch.Tensor]:
     """Decode and resize all frames of one video ONCE in parallel using OpenCV (GIL-free, ~35x faster on 4K)."""
     n = len(frame_paths)
     if n == 0:
         return []
     if n <= 4 or max_workers <= 1:
-        return [resize_rgb_u8_to_square(load_rgb_image_u8(p), img_size) for p in frame_paths]
+        return [
+            resize_rgb_u8_to_square(
+                load_rgb_image_u8(p),
+                img_size,
+                use_inter_area=use_inter_area,
+                is_native_hi=False,
+                resize_policy=resize_policy,
+            )
+            for p in frame_paths
+        ]
 
     def _load_one(p: Path) -> torch.Tensor:
-        return resize_rgb_u8_to_square(load_rgb_image_u8(p), img_size)
+        return resize_rgb_u8_to_square(
+            load_rgb_image_u8(p),
+            img_size,
+            use_inter_area=use_inter_area,
+            is_native_hi=False,
+            resize_policy=resize_policy,
+        )
 
     with ThreadPoolExecutor(max_workers=min(max_workers, n)) as pool:
         return list(pool.map(_load_one, frame_paths))
+
+
+def preload_video_frames_u8_pair(
+    frame_paths: Sequence[Path],
+    img_size: int,
+    native_hi_size: int = 640,
+    *,
+    max_workers: int = 16,
+    use_inter_area: bool = False,
+    resize_policy: Literal["legacy", "anisotropic_area"] = "legacy",
+) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
+    """Decode each native RGB frame ONCE and resize directly to BOTH `(img_size, img_size)` and `(native_hi_size, native_hi_size)`."""
+    n = len(frame_paths)
+    if n == 0:
+        return [], []
+
+    def _load_pair(p: Path) -> tuple[torch.Tensor, torch.Tensor]:
+        rgb = load_rgb_image_u8(p)
+        f_lo = resize_rgb_u8_to_square(
+            rgb,
+            img_size,
+            use_inter_area=use_inter_area,
+            is_native_hi=False,
+            resize_policy=resize_policy,
+        )
+        f_hi = resize_rgb_u8_to_square(
+            rgb,
+            native_hi_size,
+            use_inter_area=use_inter_area,
+            is_native_hi=True,
+            resize_policy=resize_policy,
+        )
+        return f_lo, f_hi
+
+    if n <= 4 or max_workers <= 1:
+        pairs = [_load_pair(p) for p in frame_paths]
+    else:
+        with ThreadPoolExecutor(max_workers=min(max_workers, n)) as pool:
+            pairs = list(pool.map(_load_pair, frame_paths))
+    return [p[0] for p in pairs], [p[1] for p in pairs]
 
 
 def resize_mask_bool_to_square(mask_hw: np.ndarray, img_size: int) -> torch.Tensor:
@@ -385,6 +518,7 @@ class VideoTask:
     object_ids: tuple[int, ...]
     estimated_work: int
     build_inputs: Callable[[], tuple[VideoInferenceInput, VideoGTLoader]]
+    expected_scored_object_frames: int = 0
 
 
 def _discover_davis2017(
@@ -474,6 +608,7 @@ def _discover_davis2017(
                 object_ids=obj_ids,
                 estimated_work=max(1, (len(jpegs) - 1) * len(obj_ids)),
                 build_inputs=_make_builder(),
+                expected_scored_object_frames=max(0, len(jpegs) - 1) * len(obj_ids),
             )
         )
     return tasks
@@ -511,6 +646,7 @@ def _discover_lvos_v2(data_root: Path, firewall: EvalFirewallInfo) -> list[Video
             obj_entries.append((oid, stem_to_idx[start_stem]))
         eval_indices = tuple(sorted(ann_by_idx.keys()))
         est_work = sum(max(0, len(jpegs) - 1 - p_idx) for _, p_idx in obj_entries)
+        exp_scored = sum(sum(1 for fi in eval_indices if fi > p_idx) for _, p_idx in obj_entries)
 
         def _make_builder(
             _vid: str = vid,
@@ -573,6 +709,7 @@ def _discover_lvos_v2(data_root: Path, firewall: EvalFirewallInfo) -> list[Video
                 object_ids=tuple(oid for oid, _ in obj_entries),
                 estimated_work=max(1, est_work),
                 build_inputs=_make_builder(),
+                expected_scored_object_frames=int(exp_scored),
             )
         )
     return tasks
@@ -639,6 +776,7 @@ def _discover_sav(
             obj_prompt_info.append((oid, p_idx, idx_map[p_idx]))
 
         est_work = sum(max(0, len(fed_jpegs) - 1 - p_idx) for _, p_idx, _ in obj_prompt_info)
+        exp_scored_sav = sum(sum(1 for fi in eval_indices if fi > p_idx) for _, p_idx, _ in obj_prompt_info)
 
         def _make_builder(
             _vid: str = vid,
@@ -697,6 +835,7 @@ def _discover_sav(
                 object_ids=tuple(oid for oid, _, _ in obj_prompt_info),
                 estimated_work=max(1, est_work),
                 build_inputs=_make_builder(),
+                expected_scored_object_frames=int(exp_scored_sav),
             )
         )
     return tasks
@@ -735,6 +874,194 @@ def discover_val_videos(
     return tasks, firewall
 
 
+def compute_subset_manifest_sha256(video_entries: Sequence[Mapping[str, Any]]) -> str:
+    """Deterministic SHA-256 over canonical sorted `(recording_key, n_objects, n_scored_frames)` entries."""
+    canon = [
+        {
+            "recording_key": str(e["recording_key"]),
+            "n_objects": int(e["n_objects"]),
+            "n_scored_frames": int(e["n_scored_frames"]),
+        }
+        for e in sorted(video_entries, key=lambda x: str(x["recording_key"]))
+    ]
+    payload = json.dumps(canon, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
+
+
+def apply_video_subset_manifest(
+    all_tasks: Sequence[VideoTask],
+    manifest_path: Path,
+    firewall: EvalFirewallInfo,
+) -> tuple[list[VideoTask], dict[str, Any]]:
+    """Filter discovered frozen-val `VideoTask`s by a SHA-256-locked stratified subset manifest (e.g. `Probe48`).
+
+    Runs strictly AFTER `discover_val_videos()` validates the full frozen manifest & zero-leak firewall
+    and strictly BEFORE `partition_tasks_lpt()` shards tasks across GPUs.
+    """
+    mpath = Path(manifest_path).resolve()
+    raw_text = mpath.read_text()
+    file_sha256 = hashlib.sha256(raw_text.encode("utf-8")).hexdigest()
+    data = json.loads(raw_text)
+    if not isinstance(data, Mapping):
+        raise ValueError(f"Subset manifest {mpath} must be a JSON object")
+
+    src_sha = data.get("source_val_manifest_sha256")
+    if src_sha is not None and str(src_sha) != str(firewall.val_manifest_sha256):
+        raise RuntimeError(
+            f"Subset manifest {mpath} source_val_manifest_sha256={src_sha!r} != "
+            f"frozen firewall sha256={firewall.val_manifest_sha256!r}"
+        )
+
+    raw_videos = data.get("videos")
+    if not isinstance(raw_videos, list) or not raw_videos:
+        raise ValueError(f"Subset manifest {mpath} must contain a non-empty 'videos' list")
+
+    recorded_canon_sha = data.get("canonical_subset_sha256")
+    computed_canon_sha = compute_subset_manifest_sha256(raw_videos)
+    if not recorded_canon_sha:
+        raise ValueError(f"Subset manifest {mpath} missing required 'canonical_subset_sha256'")
+    if str(recorded_canon_sha) != computed_canon_sha:
+        raise RuntimeError(
+            f"Subset manifest {mpath} canonical_subset_sha256 mismatch: "
+            f"recorded={recorded_canon_sha!r} != computed={computed_canon_sha!r}"
+        )
+
+    entry_by_rk: dict[str, Mapping[str, Any]] = {}
+    for entry in raw_videos:
+        rk = str(entry["recording_key"])
+        if rk in entry_by_rk:
+            raise ValueError(f"Duplicate recording_key {rk!r} in subset manifest {mpath}")
+        if rk not in firewall.allowed_recording_keys or rk in firewall.test_recording_keys:
+            raise RuntimeError(f"Eval firewall rejected subset manifest key {rk!r} in {mpath}")
+        entry_by_rk[rk] = entry
+
+    task_by_rk = {t.recording_key: t for t in all_tasks}
+    missing_rks = sorted(set(entry_by_rk.keys()) - set(task_by_rk.keys()))
+    if missing_rks:
+        raise RuntimeError(
+            f"Subset manifest {mpath} requests {len(missing_rks)} recording keys not in discovered tasks "
+            f"(check --datasets / --protocol / --sav-fps): {missing_rks[:10]}"
+        )
+
+    filtered = [task_by_rk[rk] for rk in sorted(entry_by_rk.keys())]
+
+    # Validate per-video & aggregate expected counts strictly!
+    per_ds_actual: dict[str, dict[str, int]] = defaultdict(lambda: {"n_videos": 0, "n_objects": 0, "n_scored_frames": 0})
+    for t in filtered:
+        e = entry_by_rk[t.recording_key]
+        exp_o = int(e["n_objects"])
+        exp_f = int(e["n_scored_frames"])
+        if int(t.n_objects) != exp_o:
+            raise RuntimeError(
+                f"Subset manifest object count mismatch for {t.recording_key}: "
+                f"expected={exp_o} actual={t.n_objects}"
+            )
+        if int(t.expected_scored_object_frames) != exp_f:
+            raise RuntimeError(
+                f"Subset manifest scored-frame count mismatch for {t.recording_key}: "
+                f"expected={exp_f} actual={t.expected_scored_object_frames}"
+            )
+        ds_row = per_ds_actual[t.dataset]
+        ds_row["n_videos"] += 1
+        ds_row["n_objects"] += int(t.n_objects)
+        ds_row["n_scored_frames"] += int(t.expected_scored_object_frames)
+
+    tot_v = len(filtered)
+    tot_o = sum(int(t.n_objects) for t in filtered)
+    tot_f = sum(int(t.expected_scored_object_frames) for t in filtered)
+    exp_counts = data.get("expected_counts")
+    if isinstance(exp_counts, Mapping):
+        if int(exp_counts.get("n_videos", tot_v)) != tot_v:
+            raise RuntimeError(
+                f"Subset manifest total videos mismatch: expected={exp_counts.get('n_videos')} actual={tot_v}"
+            )
+        if int(exp_counts.get("n_objects", tot_o)) != tot_o:
+            raise RuntimeError(
+                f"Subset manifest total objects mismatch: expected={exp_counts.get('n_objects')} actual={tot_o}"
+            )
+        if int(exp_counts.get("n_scored_frames", tot_f)) != tot_f:
+            raise RuntimeError(
+                f"Subset manifest total scored frames mismatch: expected={exp_counts.get('n_scored_frames')} actual={tot_f}"
+            )
+        exp_per_ds = exp_counts.get("per_dataset")
+        if isinstance(exp_per_ds, Mapping):
+            for ds_k, ds_exp in exp_per_ds.items():
+                ds_act = per_ds_actual.get(str(ds_k), {"n_videos": 0, "n_objects": 0, "n_scored_frames": 0})
+                for fld in ("n_videos", "n_objects", "n_scored_frames"):
+                    if int(ds_exp[fld]) != int(ds_act[fld]):
+                        raise RuntimeError(
+                            f"Subset manifest {ds_k}.{fld} mismatch: expected={ds_exp[fld]} actual={ds_act[fld]}"
+                        )
+
+    subset_meta = {
+        "subset_manifest_path": str(mpath),
+        "subset_manifest_file_sha256": file_sha256,
+        "subset_name": str(data.get("subset_name", mpath.stem)),
+        "canonical_subset_sha256": computed_canon_sha,
+        "n_videos": tot_v,
+        "n_objects": tot_o,
+        "n_scored_frames": tot_f,
+        "per_dataset": {k: dict(v) for k, v in sorted(per_ds_actual.items())},
+    }
+    return filtered, subset_meta
+
+
+def compute_expected_cohort_meta(tasks: Sequence[VideoTask]) -> dict[str, Any]:
+    """Build exact expected cohort counts & object-key SHA-256 digest for `SU-7a` shard completeness checks."""
+    obj_keys = sorted(
+        f"{t.dataset}:{t.video_id}:{int(oid)}"
+        for t in tasks
+        for oid in t.object_ids
+    )
+    digest = hashlib.sha256(json.dumps(obj_keys, separators=(",", ":")).encode("utf-8")).hexdigest()
+    return {
+        "n_videos": len(tasks),
+        "n_objects": len(obj_keys),
+        "n_scored_frames": int(sum(int(t.expected_scored_object_frames) for t in tasks)),
+        "object_keys_sha256": digest,
+    }
+
+
+def verify_cohort_completeness(
+    object_records: Sequence[Mapping[str, Any]],
+    expected_cohort: Mapping[str, Any],
+    *,
+    context: str = "cohort",
+) -> None:
+    """`SU-7a`: Strict assertion that actual scored videos, objects, frames, and key digest match expected."""
+    actual_vids = {(str(r["dataset"]), str(r["video_id"])) for r in object_records}
+    actual_obj_keys = sorted(
+        f"{r['dataset']}:{r['video_id']}:{int(r['object_id'])}" for r in object_records
+    )
+    actual_frames = int(sum(int(r["independent"]["n_scored"]) for r in object_records))
+    actual_digest = hashlib.sha256(
+        json.dumps(actual_obj_keys, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+
+    exp_v = int(expected_cohort["n_videos"])
+    exp_o = int(expected_cohort["n_objects"])
+    exp_f = int(expected_cohort["n_scored_frames"])
+    exp_d = str(expected_cohort["object_keys_sha256"])
+
+    if len(actual_vids) != exp_v:
+        raise RuntimeError(
+            f"SU-7a completeness violation ({context}): actual videos={len(actual_vids)} != expected={exp_v}"
+        )
+    if len(actual_obj_keys) != exp_o:
+        raise RuntimeError(
+            f"SU-7a completeness violation ({context}): actual objects={len(actual_obj_keys)} != expected={exp_o}"
+        )
+    if actual_frames != exp_f:
+        raise RuntimeError(
+            f"SU-7a completeness violation ({context}): actual scored_frames={actual_frames} != expected={exp_f}"
+        )
+    if actual_digest != exp_d:
+        raise RuntimeError(
+            f"SU-7a completeness violation ({context}): object_keys_sha256 mismatch "
+            f"(actual={actual_digest[:16]} != expected={exp_d[:16]})"
+        )
+
+
 def partition_tasks_lpt(tasks: Sequence[VideoTask], shard_idx: int, num_shards: int) -> list[VideoTask]:
     """Deterministic LPT bin-packing across `num_shards` so 8 GPUs finish evenly (~same wall-clock)."""
     if num_shards <= 1:
@@ -762,6 +1089,7 @@ def load_streaming_model(
     which: Literal["ema", "raw"] = "ema",
     device: torch.device | str = "cpu",
     hyena_backend: Literal["auto", "triton", "pytorch"] = "auto",
+    g5_router_compat: bool = False,
 ) -> tuple[nn.Module, dict[str, Any]]:
     """Load VOS model checkpoint strictly (`weights_only=True`, `strict=True`, no silent EMA fallback)."""
     from second_opt.vos.models import VOSModelConfig, build_vos_model
@@ -791,6 +1119,46 @@ def load_streaming_model(
         grad_checkpoint=False,
         **overrides,
     )
+    g3_qm_cfg_raw = ck.get("g3_qm_cfg")
+    has_qm_keys = any(k.startswith("qm_refiner.") for k in sd.keys())
+    if g3_qm_cfg_raw is not None or has_qm_keys:
+        from second_opt.vos.sm103_speedups.query_mask_k2_sm103 import (
+            QueryMaskRefinerConfig,
+            make_walnut_h4k4_qm_k2_config,
+            patch_walnut_h4k4_query_mask_k2,
+        )
+
+        qm_cfg = (
+            QueryMaskRefinerConfig(**g3_qm_cfg_raw)
+            if isinstance(g3_qm_cfg_raw, Mapping)
+            else make_walnut_h4k4_qm_k2_config()
+        )
+        patch_walnut_h4k4_query_mask_k2(
+            model,
+            cfg=qm_cfg,
+            iter1_aux=False,
+            compile_refiner=False,
+            strict_pattern=False,
+        )
+    g5_alf_cfg_raw = ck.get("g5_alf_slim_cfg")
+    has_alf_keys = any(k.startswith("alf.") for k in sd.keys())
+    if g5_alf_cfg_raw is not None or has_alf_keys:
+        from second_opt.vos.sm103_speedups.alf_slim_h4k4 import (
+            ALFSlimConfig,
+            make_walnut_h4k4_alf_slim_config,
+            patch_walnut_h4k4_alf_slim,
+        )
+
+        alf_cfg = (
+            ALFSlimConfig(**{**dict(g5_alf_cfg_raw), "active": True})
+            if isinstance(g5_alf_cfg_raw, Mapping)
+            else make_walnut_h4k4_alf_slim_config(l_start=7, active=True)
+        )
+        patch_walnut_h4k4_alf_slim(
+            model,
+            cfg=alf_cfg,
+            strict_pattern=False,
+        )
     model.load_state_dict(sd, strict=True)
     dev = torch.device(device)
     model = model.to(device=dev)
@@ -801,12 +1169,68 @@ def load_streaming_model(
                 refresh = getattr(mod, "refresh_bf16_shadows_from_weights", None)
                 if callable(refresh):
                     refresh()
+    g5_router_compat_patched = 0
+    if bool(g5_router_compat):
+        from second_opt.vos.sm103_speedups.g5_elem_memcpy_fusions import patch_legacy_g5_router_compat
+
+        g5_router_compat_patched = int(patch_legacy_g5_router_compat(model))
+    raw_meta = ck.get("meta") if isinstance(ck.get("meta"), Mapping) else {}
+    raw_tc = ck.get("training_config") if isinstance(ck.get("training_config"), Mapping) else {}
+    raw_cfg_map = raw_cfg if isinstance(raw_cfg, Mapping) else {}
+
+    def _first_nonempty_meta(*vals: Any, default: str) -> str:
+        for _v in vals:
+            if _v is not None and str(_v).strip():
+                return str(_v).strip()
+        return default
+
+    ckpt_tf32_mode = _first_nonempty_meta(
+        ck.get("tf32_mode"),
+        raw_meta.get("tf32_mode"),
+        raw_tc.get("tf32_mode"),
+        raw_cfg_map.get("tf32_mode"),
+        default="unstamped",
+    ).lower()
+    if dev.type == "cuda":
+        if bool(g5_router_compat) or ckpt_tf32_mode == "tf32_high":
+            # Pin CUDA TF32 matmul policy to match training for archived G5 router & stamped tf32_high checkpoints.
+            torch.backends.cuda.matmul.allow_tf32 = True
+            torch.backends.cudnn.allow_tf32 = True
+            torch.set_float32_matmul_precision("high")
+        elif ckpt_tf32_mode == "fp32_strict":
+            # Explicitly restore strict FP32 matmul policy so loading after a tf32_high checkpoint stays bit-exact.
+            torch.backends.cuda.matmul.allow_tf32 = False
+            torch.backends.cudnn.allow_tf32 = False
+            torch.set_float32_matmul_precision("highest")
+    if g5_alf_cfg_raw is not None or has_alf_keys:
+        from second_opt.vos.sm103_speedups.query_mask_k2_sm103 import WalnutH4K4G3StreamingModel
+
+        model = WalnutH4K4G3StreamingModel(model, alf_query_carry=True, n_new_per_tick=1, max_views=16)
     model_cfg = getattr(model, "config", None) or getattr(model, "cfg", None)
-    ckpt_rgb_norm = str(
-        ck.get("rgb_norm")
-        or (raw_cfg.get("rgb_norm") if isinstance(raw_cfg, Mapping) else None)
-        or "imagenet"
-    ).strip().lower()
+    ckpt_rgb_norm = _first_nonempty_meta(
+        ck.get("rgb_norm"),
+        raw_meta.get("rgb_norm"),
+        raw_tc.get("rgb_norm"),
+        raw_cfg_map.get("rgb_norm"),
+        default="imagenet",
+    ).lower()
+    ckpt_router_rev = _first_nonempty_meta(
+        ck.get("router_rev"),
+        raw_meta.get("router_rev"),
+        raw_tc.get("router_rev"),
+        raw_cfg_map.get("router_rev"),
+        default="unstamped",
+    )
+    eff_router_rev = (
+        "legacy_g5_compat"
+        if bool(g5_router_compat)
+        else ("g5_bitexact_v2" if ckpt_router_rev == "unstamped" else ckpt_router_rev)
+    )
+    eff_tf32_mode = (
+        "tf32_high"
+        if (dev.type == "cuda" and bool(torch.backends.cuda.matmul.allow_tf32))
+        else "fp32_strict"
+    )
     meta = {
         "ckpt_path": str(p),
         "which": which,
@@ -816,8 +1240,116 @@ def load_streaming_model(
         "img_size": int(getattr(model_cfg, "img_size", 512)),
         "train_t_len": int(getattr(model_cfg, "t_len", 8)),
         "ckpt_rgb_norm": ckpt_rgb_norm,
+        "router_rev": eff_router_rev,
+        "ckpt_router_rev": ckpt_router_rev,
+        "tf32_mode": eff_tf32_mode,
+        "ckpt_tf32_mode": ckpt_tf32_mode,
+        "g5_router_compat": bool(g5_router_compat),
+        "g5_router_compat_patched": int(g5_router_compat_patched),
     }
     return model, meta
+
+
+def apply_model_arch_overrides(
+    model: nn.Module,
+    *,
+    override_arch1: Literal["keep", "on", "off"] = "keep",
+    override_arch2: Literal["keep", "on", "off"] = "keep",
+    override_causal_best: Literal["keep", "on", "off"] = "keep",
+) -> dict[str, Any]:
+    """Apply runtime ARCH-1 (`scale_norm_dustbin`), ARCH-2 (`s4_occ_scale_norm`), & `causal_best` overrides.
+
+    Enables Astra-6.3 T3's exact 5-arm fixed-memory `occ_prob` attribution probe on any loaded checkpoint
+    without modifying weights or retraining.
+    """
+    def _parse_tri(val: str) -> bool | None:
+        v = str(val).strip().lower()
+        if v == "keep":
+            return None
+        if v == "on":
+            return True
+        if v == "off":
+            return False
+        raise ValueError(f"Invalid override value {val!r}; expected one of {OVERRIDE_CHOICES}")
+
+    a1 = _parse_tri(override_arch1)
+    a2 = _parse_tri(override_arch2)
+    cb = _parse_tri(override_causal_best)
+
+    if cb is False and any(
+        type(mod).__name__ == "SelfBootstrappedMultiFrameBank" and getattr(mod, "causal_temporal", False)
+        for mod in model.modules()
+    ):
+        raise ValueError("--override-causal-best off is incompatible with causal_temporal=True")
+
+    arch1_mods = 0
+    arch2_mods = 0
+    cb_mods = 0
+    eff_a1: set[bool] = set()
+    eff_a2: set[bool] = set()
+    eff_cb: set[bool] = set()
+
+    # Unwrap common wrappers (e.g. WalnutH4K4G3StreamingModel, _orig_mod) cleanly
+    visited: set[int] = set()
+    stack: list[nn.Module] = [model]
+    while stack:
+        root = stack.pop()
+        if id(root) in visited:
+            continue
+        visited.add(id(root))
+        cfg_obj = getattr(root, "config", None) or getattr(root, "cfg", None)
+        if cfg_obj is not None:
+            if a1 is not None and hasattr(cfg_obj, "scale_norm_dustbin"):
+                try:
+                    setattr(cfg_obj, "scale_norm_dustbin", a1)
+                except Exception:
+                    pass
+            if a2 is not None and hasattr(cfg_obj, "s4_occ_scale_norm"):
+                try:
+                    setattr(cfg_obj, "s4_occ_scale_norm", a2)
+                except Exception:
+                    pass
+            if cb is not None and hasattr(cfg_obj, "mfbank_causal_best"):
+                try:
+                    setattr(cfg_obj, "mfbank_causal_best", cb)
+                except Exception:
+                    pass
+        for mod in root.modules():
+            orig = getattr(mod, "_orig_mod", mod)
+            cls_name = type(orig).__name__
+            if hasattr(orig, "scale_norm_dustbin") and isinstance(getattr(orig, "scale_norm_dustbin"), bool):
+                if a1 is not None:
+                    setattr(orig, "scale_norm_dustbin", a1)
+                    arch1_mods += 1
+                eff_a1.add(bool(getattr(orig, "scale_norm_dustbin")))
+            if cls_name == "S4OccIoUHead" and hasattr(orig, "scale_norm"):
+                if a2 is not None:
+                    setattr(orig, "scale_norm", a2)
+                    arch2_mods += 1
+                eff_a2.add(bool(getattr(orig, "scale_norm")))
+            if hasattr(orig, "s4_occ_scale_norm") and isinstance(getattr(orig, "s4_occ_scale_norm"), bool):
+                if a2 is not None:
+                    setattr(orig, "s4_occ_scale_norm", a2)
+            if cls_name == "SelfBootstrappedMultiFrameBank" and hasattr(orig, "causal_best"):
+                if cb is not None:
+                    setattr(orig, "causal_best", cb)
+                    cb_mods += 1
+                eff_cb.add(bool(getattr(orig, "causal_best")))
+            inner = getattr(orig, "model", None)
+            if isinstance(inner, nn.Module) and id(inner) not in visited:
+                stack.append(inner)
+
+    return {
+        "override_arch1": str(override_arch1),
+        "override_arch2": str(override_arch2),
+        "override_causal_best": str(override_causal_best),
+        "arch1_modules_overridden": arch1_mods,
+        "arch2_modules_overridden": arch2_mods,
+        "causal_best_modules_overridden": cb_mods,
+        "effective_arch1": sorted(eff_a1),
+        "effective_arch2": sorted(eff_a2),
+        "effective_causal_best": sorted(eff_cb),
+    }
 
 
 # =============================================================================
@@ -835,24 +1367,81 @@ class PastFrameRecord:
     q_score: float             # Deterministic causal quality `q_s >= 0`
     occ_prob: float
     pred_area_in: int
+    frame_640_u8: torch.Tensor | None = None
 
 
-def _evenly_spread_indices(n_items: int, cap: int) -> list[int]:
+def _evenly_spread_indices(
+    n_items: int,
+    cap: int,
+    *,
+    spread_v2: bool = False,
+    occ_probs: Sequence[float] | None = None,
+) -> list[int]:
     if cap <= 0 or n_items <= 0:
         return []
     if n_items <= cap:
         return list(range(n_items))
+    if not spread_v2:
+        if cap == 1:
+            return [n_items - 1]
+        raw = np.linspace(0, n_items - 1, cap)
+        chosen: list[int] = []
+        used: set[int] = set()
+        for val in raw:
+            idx = max(0, min(n_items - 1, int(round(float(val)))))
+            if idx not in used:
+                used.add(idx)
+                chosen.append(idx)
+        return sorted(chosen)
+
+    # Patch-P6C `--stream-spread-v2`:
+    # Eliminate Slot-1 `frame_prompt + 1` (index 0) duplication by spacing across `(0, n_items - 1]`
+    # with power-law recency (`age_frac = ((cap - 1 - i) / cap) ** 1.6`, monotonic unique ending at `n_items - 1`).
     if cap == 1:
-        return [n_items - 1]
-    raw = np.linspace(0, n_items - 1, cap)
-    chosen: list[int] = []
-    used: set[int] = set()
-    for val in raw:
-        idx = max(0, min(n_items - 1, int(round(float(val)))))
-        if idx not in used:
-            used.add(idx)
-            chosen.append(idx)
-    return sorted(chosen)
+        chosen = [n_items - 1]
+    else:
+        raw_idx: list[int] = []
+        last = n_items - 1
+        for i in range(cap):
+            v = float(cap - 1 - i) / float(cap)  # in [0, 1); denser near recent end `last`
+            pos = int(round((1.0 - (v ** 1.6)) * float(last)))
+            raw_idx.append(max(1, min(last, pos)))
+        raw_idx[-1] = last
+        for i in range(cap - 2, -1, -1):
+            raw_idx[i] = min(raw_idx[i], raw_idx[i + 1] - 1)
+        raw_idx[0] = max(1, raw_idx[0])
+        for i in range(1, cap):
+            raw_idx[i] = max(raw_idx[i], raw_idx[i - 1] + 1)
+        chosen = raw_idx
+
+    # When causal visibility probabilities are available, nudge any selected slot with `occ_prob < 0.15`
+    # to its nearest visible history neighbor (`occ_prob >= 0.45`, preferring `j >= 1` to avoid idx 0).
+    if occ_probs is not None and len(occ_probs) >= n_items:
+        used_set = set(chosen)
+        nudged: list[int] = []
+        for idx in chosen:
+            if float(occ_probs[idx]) < 0.15:
+                best_j: int | None = None
+                best_key: tuple[int, int, int] | None = None
+                for j in range(n_items):
+                    if j in used_set:
+                        continue
+                    if float(occ_probs[j]) >= 0.45:
+                        # Prefer j >= 1 over j == 0, then smallest distance, then more recent (-j)
+                        cand_key = (1 if j == 0 else 0, abs(j - idx), -j)
+                        if best_key is None or cand_key < best_key:
+                            best_key = cand_key
+                            best_j = j
+                if best_j is not None:
+                    used_set.discard(idx)
+                    used_set.add(best_j)
+                    nudged.append(best_j)
+                else:
+                    nudged.append(idx)
+            else:
+                nudged.append(idx)
+        chosen = sorted(nudged)
+    return chosen
 
 
 def _select_two_timescale_indices(
@@ -917,6 +1506,91 @@ def _select_two_timescale_indices(
     return slots
 
 
+class _TwoTimescaleState:
+    """O(1)-per-step incremental state machine bit-exact with `_select_two_timescale_indices` (`S3c-3` / `O8`)."""
+
+    def __init__(self, *, cap: int, mem_min_gap: int = 4, mem_num_key: int = 0) -> None:
+        self.cap = max(0, int(cap))
+        self.eff_gap = max(1, int(mem_min_gap))
+        default_m_key = max(2, int(round(0.4 * self.cap))) if self.cap > 1 else 0
+        m_key = int(mem_num_key) if int(mem_num_key) > 0 else default_m_key
+        self.m_key = min(max(m_key, 1), self.cap - 1) if self.cap > 1 else 0
+        self.slots: list[int] = []
+        self.synced_len: int = 0
+
+    def sync_and_get(self, history: Sequence[PastFrameRecord]) -> list[int]:
+        n_hist = len(history)
+        if self.cap <= 0 or n_hist == 0:
+            return []
+        if n_hist < self.synced_len:
+            self.slots = []
+            self.synced_len = 0
+        if self.cap == 1:
+            self.synced_len = n_hist
+            self.slots = [n_hist - 1]
+            return [n_hist - 1]
+        while self.synced_len < n_hist:
+            t_idx = self.synced_len
+            self.synced_len += 1
+            if len(self.slots) < self.cap:
+                self.slots.append(t_idx)
+                continue
+            cand_hidx = self.slots[self.m_key]
+            cand_step = int(history[cand_hidx].fed_pos)
+            cand_qual = float(history[cand_hidx].q_score)
+
+            closest_i = 0
+            min_gap_found = max(0, cand_step - int(history[self.slots[0]].fed_pos))
+            worst_i = 0
+            worst_eff_q = float(history[self.slots[0]].q_score) - 0.05 * (1.0 - math.exp(-float(min_gap_found) / 32.0))
+
+            for i in range(1, self.m_key):
+                gap_i = max(0, cand_step - int(history[self.slots[i]].fed_pos))
+                if gap_i < min_gap_found:
+                    min_gap_found = gap_i
+                    closest_i = i
+                eff_q_i = float(history[self.slots[i]].q_score) - 0.05 * (1.0 - math.exp(-float(gap_i) / 32.0))
+                if eff_q_i < worst_eff_q - 1e-15:
+                    worst_eff_q = eff_q_i
+                    worst_i = i
+
+            if min_gap_found < self.eff_gap:
+                do_promote = cand_qual > float(history[self.slots[closest_i]].q_score) + 1e-12
+                evict_pos = closest_i if do_promote else self.m_key
+            else:
+                do_promote = cand_qual > worst_eff_q + 1e-12
+                evict_pos = worst_i if do_promote else self.m_key
+
+            del self.slots[evict_pos]
+            self.slots.append(t_idx)
+        return list(self.slots)
+
+
+def load_replay_mem_jsonl(
+    path: Path,
+) -> tuple[dict[tuple[str, str, int], dict[int, list[int]]], str]:
+    """Load fixed-memory `mem_indices` replay map from an archived `per_frame.jsonl` (`--replay-mem-jsonl`).
+
+    Returns `(replay_map, file_sha256)` where `replay_map[(dataset, video_id, object_id)][frame_idx] = mem_indices`.
+    """
+    p = Path(path).resolve()
+    h = hashlib.sha256()
+    replay: dict[tuple[str, str, int], dict[int, list[int]]] = defaultdict(dict)
+    with p.open("rb") as fb:
+        for raw_line in fb:
+            h.update(raw_line)
+            if not raw_line.strip():
+                continue
+            row = json.loads(raw_line)
+            key = (str(row["dataset"]), str(row["video_id"]), int(row["object_id"]))
+            f_idx = int(row["frame_idx"])
+            mem_ids = [int(m) for m in row["mem_indices"]]
+            if f_idx in replay[key]:
+                raise ValueError(f"Duplicate --replay-mem-jsonl row for {key} frame_idx={f_idx}")
+            replay[key][f_idx] = mem_ids
+    return dict(replay), h.hexdigest()
+
+
 def select_memory_indices(
     history: Sequence[PastFrameRecord],
     *,
@@ -925,6 +1599,7 @@ def select_memory_indices(
     mem_min_gap: int = 4,
     policy: Literal["quality", "spread", "recent2", "spread_r1", "recent_fifo", "two_timescale"] = "quality",
     mem_num_key: int = 0,
+    spread_v2: bool = False,
 ) -> list[int]:
     """Deterministic, strictly causal selection of past indices into `history`.
 
@@ -947,7 +1622,8 @@ def select_memory_indices(
         return list(range(n_hist))
 
     if policy == "spread":
-        return _evenly_spread_indices(n_hist, cap)
+        occ_seq = [float(h.occ_prob) for h in history] if spread_v2 else None
+        return _evenly_spread_indices(n_hist, cap, spread_v2=spread_v2, occ_probs=occ_seq)
 
     if policy == "recent_fifo":
         return list(range(n_hist - cap, n_hist))
@@ -965,7 +1641,12 @@ def select_memory_indices(
         r = min(r, cap, n_hist)
         recent_ids = list(range(n_hist - r, n_hist)) if r > 0 else []
         rem = cap - len(recent_ids)
-        older_ids = _evenly_spread_indices(n_hist - r, rem) if rem > 0 else []
+        older_occ = [float(history[i].occ_prob) for i in range(n_hist - r)] if (spread_v2 and rem > 0) else None
+        older_ids = (
+            _evenly_spread_indices(n_hist - r, rem, spread_v2=spread_v2, occ_probs=older_occ)
+            if rem > 0
+            else []
+        )
         return sorted(older_ids + recent_ids)
 
     if policy != "quality":
@@ -979,14 +1660,98 @@ def select_memory_indices(
         candidates = list(range(older_end))
         # Sort by highest q_score, tie-break toward more recent frame (`-fed_pos`)
         candidates.sort(key=lambda idx: (-float(history[idx].q_score), -int(history[idx].fed_pos)))
+        chosen_set = set(chosen)
         for cand in candidates:
             if len(chosen) >= cap:
                 break
             c_pos = int(history[cand].fed_pos)
             if all(abs(c_pos - int(history[sel].fed_pos)) >= min_gap for sel in chosen):
                 chosen.append(cand)
+                chosen_set.add(cand)
+        # SU-6: Greedy fallback fill so `W=16` never collapses from 16 -> 7 at `t=16` when `n_hist < cap * min_gap`.
+        if len(chosen) < cap:
+            for cand in candidates:
+                if len(chosen) >= cap:
+                    break
+                if cand not in chosen_set:
+                    chosen.append(cand)
+                    chosen_set.add(cand)
     chosen.sort()
     return chosen
+
+
+def _validate_finite_logits(
+    occ_logit: float,
+    mask_logit_in: torch.Tensor | None = None,
+    *,
+    context: str = "",
+) -> float:
+    """SU-7b: Fail fast on non-finite `occ_logit`/`mask_logit` (preventing `max(-40, min(40, nan)) == 40.0`)."""
+    occ_f = float(occ_logit)
+    suffix = f" ({context})" if context else ""
+    if not math.isfinite(occ_f):
+        raise FloatingPointError(f"Non-finite occ_logit={occ_f!r} detected{suffix}")
+    if mask_logit_in is not None and not bool(torch.isfinite(mask_logit_in).all().item()):
+        raise FloatingPointError(f"Non-finite mask_logit detected{suffix}")
+    return occ_f
+
+
+def _compute_batched_frame_stats_device(
+    ml_b: torch.Tensor,         # (B, n_new, H, W) float32
+    ol_b: torch.Tensor,         # (B, n_new) float32
+    piou_b: torch.Tensor | None,
+) -> np.ndarray:
+    """S3c-2: Compute all quality + HMM + finiteness stats on device in ONE vectorized pass & ONE D2H transfer.
+
+    Returns float64 NumPy array `(B, n_new, 7)` with columns:
+      0: occ_logit, 1: pred_iou (nan if None), 2: fg_area, 3: fg_mean, 4: p_peak_top16, 5: all_finite (1/0), 6: has_piou (1/0)
+    """
+    bsz, n_new = int(ml_b.shape[0]), int(ml_b.shape[1])
+    ml_f = ml_b.float()
+    ml_flat = ml_f.reshape(bsz, n_new, -1)
+    ol_f = ol_b.float()
+
+    ml_finite = torch.isfinite(ml_flat).all(dim=-1)
+    ol_finite = torch.isfinite(ol_f)
+    all_finite = (ml_finite & ol_finite).to(dtype=torch.float64)
+
+    prob = torch.sigmoid(ml_flat)
+    fg = prob >= 0.5
+    fg_cnt = fg.sum(dim=-1, dtype=torch.int64)
+    if prob.device.type == "cpu":
+        # Preserve the frozen evaluator's compact FP32 reduction order.
+        fg_mean = torch.stack([
+            row[mask].mean().nan_to_num() for row, mask in zip(prob.flatten(0, 1), fg.flatten(0, 1))
+        ]).view(bsz, n_new)
+    else:
+        # Boolean indexing would introduce a dynamic-size host sync per mask.
+        fg_sum = torch.where(fg, prob, 0.0).sum(dim=-1, dtype=torch.float64)
+        fg_mean = (fg_sum / fg_cnt.clamp_min(1)).float()
+
+    k_pk = min(16, max(1, int(ml_flat.shape[-1])))
+    p_peak = prob.topk(k_pk, dim=-1).values.mean(dim=-1).to(dtype=torch.float64)
+
+    if piou_b is not None:
+        piou_f64 = piou_b.float().to(dtype=torch.float64)
+        all_finite = all_finite * torch.isfinite(piou_f64)
+        has_piou = torch.ones((bsz, n_new), device=ml_b.device, dtype=torch.float64)
+    else:
+        piou_f64 = torch.full((bsz, n_new), float("nan"), device=ml_b.device, dtype=torch.float64)
+        has_piou = torch.zeros((bsz, n_new), device=ml_b.device, dtype=torch.float64)
+
+    packed = torch.stack(
+        [
+            ol_f.to(dtype=torch.float64),
+            piou_f64,
+            fg_cnt.to(dtype=torch.float64),
+            fg_mean,
+            p_peak,
+            all_finite,
+            has_piou,
+        ],
+        dim=-1,
+    )
+    return packed.detach().to(device="cpu").numpy()
 
 
 def compute_frame_quality(
@@ -996,12 +1761,34 @@ def compute_frame_quality(
     *,
     pred_iou: float | None = None,
     quality_source: Literal["fg_conf", "pred_iou"] = "fg_conf",
+    precomputed_area: int | None = None,
+    precomputed_fg_mean: float | None = None,
+    is_finite_checked: bool = False,
 ) -> tuple[float, float, int]:
     """Compute causal frame quality `q_s` (`docs/streaming_full_video_eval_design.md` §3.3).
 
-    Returns `(q_score, occ_prob, pred_area_in)`.
+    Returns `(q_score, occ_prob, pred_area_in)`. Fails fast on non-finite logits (`SU-7b`).
     """
-    occ_prob = float(1.0 / (1.0 + math.exp(-max(-40.0, min(40.0, float(occ_logit))))))
+    occ_f = float(occ_logit)
+    if not is_finite_checked:
+        occ_f = _validate_finite_logits(occ_f, mask_logit_in, context="compute_frame_quality")
+    elif not math.isfinite(occ_f):
+        raise FloatingPointError(f"Non-finite occ_logit={occ_f!r} detected (compute_frame_quality)")
+
+    occ_prob = float(1.0 / (1.0 + math.exp(-max(-40.0, min(40.0, occ_f)))))
+    if precomputed_area is not None and precomputed_fg_mean is not None:
+        area = int(precomputed_area)
+        if area < 4:
+            return 0.0, occ_prob, area
+        if prompt_area_in > 0:
+            if area < 0.25 * prompt_area_in or area > 4.0 * prompt_area_in:
+                return 0.0, occ_prob, area
+        if quality_source == "pred_iou" and pred_iou is not None and math.isfinite(pred_iou):
+            conf = max(0.0, min(1.0, float(pred_iou)))
+        else:
+            conf = float(precomputed_fg_mean)
+        return float(occ_prob * conf), occ_prob, area
+
     prob = torch.sigmoid(mask_logit_in.float())
     fg = prob >= 0.5
     area = int(fg.sum().item())
@@ -1031,7 +1818,7 @@ def compute_causal_pair_corr(prev_frame_u8: torch.Tensor, cur_frame_u8: torch.Te
 
 @dataclass
 class OnlineHMMv3bState:
-    """O(1)-memory strictly causal online implementation of `eval_v4.hmm_filter_occ_v3b` + gate."""
+    """O(1)-memory strictly causal online implementation of `eval_v4.hmm_filter_occ_v3b` + gate (plus opt-in v4)."""
 
     p_prev: float = 1.0
     gamma: float = 0.35
@@ -1043,28 +1830,57 @@ class OnlineHMMv3bState:
     reapp_min_area: float = 16.0
     reapp_prior_floor: float = 0.50
     peak_protect: float = 0.78
+    v4: bool = False
+    last_is_reapp: bool = False
+    last_empty_reason: str = "none"
 
     def step(
         self,
         occ_logit: float,
         mask_logit_in: torch.Tensor,
         c_adj: float,
+        *,
+        precomputed_peak: float | None = None,
+        precomputed_area: float | None = None,
+        is_finite_checked: bool = False,
     ) -> tuple[float, float, bool]:
-        """Advance HMM by 1 causal step; returns `(p_hmm, knee_scale, is_hard_empty)`."""
-        e_t = max(1e-5, min(1.0 - 1e-5, 1.0 / (1.0 + math.exp(-max(-40.0, min(40.0, float(occ_logit)))))))
-        p_in = torch.sigmoid(mask_logit_in.float())
-        k_pk = min(16, max(1, int(p_in.numel())))
-        p_peak = float(p_in.reshape(-1).topk(k_pk).values.mean().item())
-        fg_area = float((p_in >= 0.5).sum().item())
+        """Advance HMM by 1 causal step; returns `(p_hmm, knee_scale, is_hard_empty)`. Fails fast on NaN/Inf (`SU-7b`)."""
+        occ_f = float(occ_logit)
+        if not is_finite_checked:
+            occ_f = _validate_finite_logits(occ_f, mask_logit_in, context="OnlineHMMv3bState.step")
+        elif not math.isfinite(occ_f):
+            raise FloatingPointError(f"Non-finite occ_logit={occ_f!r} detected (OnlineHMMv3bState.step)")
+        e_t = max(1e-5, min(1.0 - 1e-5, 1.0 / (1.0 + math.exp(-max(-40.0, min(40.0, occ_f))))))
+        if precomputed_peak is not None and precomputed_area is not None:
+            p_peak = float(precomputed_peak)
+            fg_area = float(precomputed_area)
+        else:
+            p_in = torch.sigmoid(mask_logit_in.float())
+            k_pk = min(16, max(1, int(p_in.numel())))
+            p_peak = float(p_in.reshape(-1).topk(k_pk).values.mean().item())
+            fg_area = float((p_in >= 0.5).sum().item())
 
         u = max(0.0, min(1.0, (float(c_adj) - 0.55) / 0.35))
         stay_vis = 0.50 + 0.38 * u
-        stay_abs = 0.50 + 0.25 * u
+        if self.v4:
+            # Patch-P6C `--stream-hmm-v4`: raise continuous stay_abs at u=1 (0.75 -> 0.94)
+            stay_abs = 0.50 + 0.44 * u
+        else:
+            stay_abs = 0.50 + 0.25 * u
         prior_v = self.p_prev * stay_vis + (1.0 - self.p_prev) * (1.0 - stay_abs)
 
-        evidence = (e_t >= self.reapp_occ_hi) or (
-            e_t >= self.reapp_occ_lo and p_peak >= self.reapp_peak and fg_area >= self.reapp_min_area
-        )
+        if self.v4:
+            # Relax `@1` reappearance recovery (`reapp_occ_lo=0.18` when `p_peak >= 0.88`, `reapp_min_area=4`)
+            eff_min_area = min(float(self.reapp_min_area), 4.0)
+            evidence = (
+                (e_t >= self.reapp_occ_hi)
+                or (e_t >= self.reapp_occ_lo and p_peak >= self.reapp_peak and fg_area >= eff_min_area)
+                or (e_t >= 0.18 and p_peak >= 0.88 and fg_area >= eff_min_area)
+            )
+        else:
+            evidence = (e_t >= self.reapp_occ_hi) or (
+                e_t >= self.reapp_occ_lo and p_peak >= self.reapp_peak and fg_area >= self.reapp_min_area
+            )
         is_reapp = (self.p_prev < self.reapp_prev_thresh) and evidence
         if is_reapp:
             prior_v = max(prior_v, self.reapp_prior_floor)
@@ -1078,7 +1894,20 @@ class OnlineHMMv3bState:
         tau_vis = (0.85 - 0.15 * u) if is_jump else 0.70
         tau_hard = 0.52 - 0.14 * u
         empty_v2 = is_jump and ((p_hmm < tau_hard) or (p_hmm < 0.58 and p_peak < 0.82))
-        is_empty = empty_v2 and (not is_reapp) and (not (p_peak >= self.peak_protect))
+        if self.v4:
+            # Decouple `is_empty` from `is_jump` so `p_hmm < 0.22` (with peak protect `p_peak < 0.88`)
+            # hard-zeros absent frames even on continuous 6/24fps video (`u == 1.0`).
+            empty_jump = empty_v2 and (not (p_peak >= self.peak_protect))
+            empty_cont = (p_hmm < 0.22) and (p_peak < 0.88)
+            is_empty = (empty_jump or empty_cont) and (not is_reapp)
+            if is_empty:
+                self.last_empty_reason = "hard_jump" if empty_jump else "hard_cont"
+            else:
+                self.last_empty_reason = "none"
+        else:
+            is_empty = empty_v2 and (not is_reapp) and (not (p_peak >= self.peak_protect))
+            self.last_empty_reason = "hard_jump" if is_empty else "none"
+        self.last_is_reapp = bool(is_reapp)
         knee = (max(0.0, min(1.0, p_hmm / max(1e-6, tau_vis)))) ** self.gamma
         return p_hmm, float(knee), bool(is_empty)
 
@@ -1114,6 +1943,268 @@ def _fuse_hflip_conf_clamped(
     return (w1 * z1c + w2 * z2c) / (w1 + w2).clamp_min(1e-6)
 
 
+def _fuse_logits_hellinger_fp64(
+    logits_views: Sequence[torch.Tensor],
+    weights: Sequence[float] | None = None,
+) -> torch.Tensor:
+    """Exact FP64 log-space Hellinger (q=0.50) power-mean fusion returning fused FP32 logits.
+
+    Computes the exact logit of
+        ``p_hell = (sum_i w_i * sqrt(p_i))^2 / ((sum_i w_i * sqrt(p_i))^2 + (sum_i w_i * sqrt(1 - p_i))^2)``
+    via FP64 ``F.logsigmoid`` + ``torch.logsumexp``:
+        ``log_a = logsumexp(log(w_i) + 0.5 * logsigmoid(z_i))``
+        ``log_b = logsumexp(log(w_i) + 0.5 * logsigmoid(-z_i))``
+        ``z_hell = 2.0 * (log_a - log_b)``
+    which is strictly overflow/underflow-free across extreme logits (e.g. ``[-1000, +1000]``),
+    exact-idempotent (``z_hell(z,...,z) == z``), exact-antisymmetric (``z_hell(-z) == -z_hell(z)``),
+    and strictly pointwise (causal across time).
+    """
+    if len(logits_views) == 0:
+        raise ValueError("logits_views must be non-empty")
+    if weights is None:
+        w_list = [1.0] * len(logits_views)
+    else:
+        if len(weights) != len(logits_views):
+            raise ValueError(
+                f"weights length ({len(weights)}) must match logits_views length ({len(logits_views)})"
+            )
+        w_list = [float(w) for w in weights]
+
+    active: list[tuple[torch.Tensor, float]] = []
+    for z, w in zip(logits_views, w_list):
+        if (not math.isfinite(w)) or w < 0.0:
+            raise ValueError(f"Invalid Hellinger TTA weight {w!r}; expected finite non-negative float")
+        if w > 0.0:
+            active.append((z, w))
+    if not active:
+        raise ValueError("At least one Hellinger TTA view weight must be strictly positive")
+    if len(active) == 1:
+        return active[0][0].float()
+
+    z_stack = torch.stack([z.to(dtype=torch.float64) for z, _ in active], dim=0)
+    w_sum = sum(w for _, w in active)
+    log_w = torch.tensor(
+        [math.log(w / w_sum) for _, w in active],
+        dtype=torch.float64,
+        device=z_stack.device,
+    ).view((len(active),) + (1,) * (z_stack.ndim - 1))
+    log_a = torch.logsumexp(log_w + 0.5 * F.logsigmoid(z_stack), dim=0)
+    log_b = torch.logsumexp(log_w + 0.5 * F.logsigmoid(-z_stack), dim=0)
+    return (2.0 * (log_a - log_b)).to(dtype=torch.float32)
+
+
+def resolve_ms_img_size(img_size: int, ms_img_size: int = 0) -> int:
+    """Resolve effective multi-scale TTA resolution (`--ms-img-size`, default `0` = auto).
+
+    - Explicit ``ms_img_size > 0``: uses ``int(ms_img_size)`` directly.
+    - Auto (``ms_img_size == 0``):
+      - ``img_size <= 640``: returns ``640`` (100% bit-exact legacy ``512^2``/``640^2`` parity).
+      - ``img_size > 640``: returns ``max(32, round(1.125 * img_size / 32) * 32)`` (e.g. ``1024 -> 1152``).
+    """
+    ms = int(ms_img_size)
+    if ms < 0:
+        raise ValueError(f"ms_img_size must be >= 0, got {ms}")
+    if ms > 0:
+        return ms
+    h = int(img_size)
+    if h <= 640:
+        return 640
+    return max(32, int(round((1.125 * float(h)) / 32.0)) * 32)
+
+
+class _VideoFrameDeviceRing:
+    """S3c-3: Bounded per-video device `uint8` frame ring + GPU `index_select` window gather.
+
+    Eliminates pageable CPU `torch.stack` & `16x` redundant PCIe H2D copies while preserving
+    exact `uint8 -> float32 -> mul(1/255) -> sub(mean) -> mul(inv_std)` FP32 order (0.0 ULP!).
+    Prompt frames are pinned and never evicted.
+    """
+
+    def __init__(
+        self,
+        *,
+        device: torch.device,
+        img_size: int,
+        capacity: int = 128,
+        pinned_indices: Sequence[int] = (),
+    ) -> None:
+        self.device = torch.device(device)
+        self.img_size = int(img_size)
+        self.pinned: set[int] = {int(i) for i in pinned_indices}
+        self.capacity = max(max(16, int(capacity)), len(self.pinned) + 16)
+        self._buf: torch.Tensor | None = None
+        self._frame_to_slot: dict[int, int] = {}
+        self._slot_to_frame: dict[int, int] = {}
+        self._lru: OrderedDict[int, int] = OrderedDict()  # frame_idx -> slot (unpinned only)
+        self._next_free_slot: int = 0
+        self.hits: int = 0
+        self.misses: int = 0
+
+    def _ensure_buf(self, h: int, w: int) -> torch.Tensor:
+        if self._buf is None:
+            self._buf = torch.empty((self.capacity, 3, h, w), device=self.device, dtype=torch.uint8)
+        return self._buf
+
+    def _alloc_slot(self, f_idx: int, protected: set[int]) -> int:
+        if self._next_free_slot < self.capacity:
+            slot = self._next_free_slot
+            self._next_free_slot += 1
+            return slot
+        for old_f, old_slot in list(self._lru.items()):
+            if old_f not in protected and old_f not in self.pinned:
+                self._lru.pop(old_f, None)
+                self._frame_to_slot.pop(old_f, None)
+                self._slot_to_frame.pop(old_slot, None)
+                return old_slot
+        # Expand defensively if a single window somehow exceeded capacity
+        old_cap = self.capacity
+        assert self._buf is not None
+        new_cap = old_cap + 32
+        new_buf = torch.empty(
+            (new_cap, self._buf.shape[1], self._buf.shape[2], self._buf.shape[3]),
+            device=self.device,
+            dtype=torch.uint8,
+        )
+        new_buf[:old_cap].copy_(self._buf)
+        self._buf = new_buf
+        self.capacity = new_cap
+        self._next_free_slot = old_cap + 1
+        return old_cap
+
+    def gather_window_u8(
+        self,
+        frame_indices: Sequence[int],
+        cpu_frames: Sequence[torch.Tensor],
+    ) -> torch.Tensor:
+        """Ensure all `frame_indices` reside on `self.device` and gather `(T', 3, H, W)` uint8 via `index_select`."""
+        protected = {int(fi) for fi in frame_indices}
+        slots: list[int] = []
+        non_blocking = self.device.type == "cuda"
+        for fi in frame_indices:
+            f_i = int(fi)
+            slot = self._frame_to_slot.get(f_i)
+            if slot is not None:
+                self.hits += 1
+                if f_i in self._lru:
+                    self._lru.move_to_end(f_i)
+            else:
+                self.misses += 1
+                src_u8 = cpu_frames[f_i]
+                self._ensure_buf(int(src_u8.shape[-2]), int(src_u8.shape[-1]))
+                slot = self._alloc_slot(f_i, protected)
+                # Allocation may have grown the ring and replaced the backing tensor.
+                buf = self._buf
+                assert buf is not None
+                if non_blocking and src_u8.device.type == "cpu":
+                    buf[slot].copy_(src_u8.pin_memory(), non_blocking=True)
+                else:
+                    buf[slot].copy_(src_u8, non_blocking=non_blocking)
+                self._frame_to_slot[f_i] = slot
+                self._slot_to_frame[slot] = f_i
+                if f_i not in self.pinned:
+                    self._lru[f_i] = slot
+            slots.append(slot)
+        assert self._buf is not None
+        idx_t = torch.tensor(slots, device=self.device, dtype=torch.long)
+        return torch.index_select(self._buf, 0, idx_t)
+
+    def clear(self) -> None:
+        self._buf = None
+        self._frame_to_slot.clear()
+        self._slot_to_frame.clear()
+        self._lru.clear()
+        self._next_free_slot = 0
+
+
+class _VideoRGBStemCache:
+    """Stage-B bounded per-video, per-view LRU cache for pure-2D RGB stem outputs `(f4_rgb, x_rgb, phi_in_n)`.
+
+    Shared across the `W=16` sliding window AND all `O` objects of the same video.
+    Keeps `f2_rgb` strictly for the active step's query frames (dropped via `clear_step_f2()` when `t_cur` advances!).
+    """
+
+    def __init__(
+        self,
+        *,
+        capacity: int = 64,
+        pinned_indices: Sequence[int] = (),
+    ) -> None:
+        self.pinned: set[int] = {int(i) for i in pinned_indices}
+        self.capacity = max(max(16, int(capacity)), len(self.pinned) + 16)
+        self._entries: dict[str, dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor]]] = defaultdict(dict)
+        self._lru: dict[str, OrderedDict[int, None]] = defaultdict(OrderedDict)
+        self._step_f2: dict[str, dict[int, torch.Tensor]] = defaultdict(dict)
+        self.hits: int = 0
+        self.misses: int = 0
+
+    def has_frame(self, view_key: str, f_idx: int) -> bool:
+        return int(f_idx) in self._entries[view_key]
+
+    def has_f2(self, view_key: str, f_idx: int) -> bool:
+        return int(f_idx) in self._step_f2[view_key]
+
+    def get_triplet(self, view_key: str, f_idx: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        fi = int(f_idx)
+        val = self._entries[view_key][fi]
+        if fi in self._lru[view_key]:
+            self._lru[view_key].move_to_end(fi)
+        self.hits += 1
+        return val
+
+    def get_f2(self, view_key: str, f_idx: int) -> torch.Tensor | None:
+        return self._step_f2[view_key].get(int(f_idx))
+
+    def put_triplet(
+        self,
+        view_key: str,
+        f_idx: int,
+        f4_rgb: torch.Tensor,
+        x_rgb: torch.Tensor,
+        phi_in_n: torch.Tensor,
+        *,
+        protected: set[int] | None = None,
+    ) -> None:
+        fi = int(f_idx)
+        ent = self._entries[view_key]
+        lru = self._lru[view_key]
+        if fi not in ent:
+            self.misses += 1
+            prot = protected or set()
+            while len(ent) >= self.capacity and lru:
+                evict_fi = next(
+                    (k for k in lru.keys() if k not in prot and k not in self.pinned),
+                    None,
+                )
+                if evict_fi is None:
+                    break
+                lru.pop(evict_fi, None)
+                ent.pop(evict_fi, None)
+        ent[fi] = (f4_rgb.detach(), x_rgb.detach(), phi_in_n.detach())
+        if fi not in self.pinned:
+            lru[fi] = None
+            lru.move_to_end(fi)
+
+    def put_f2(self, view_key: str, f_idx: int, f2_rgb: torch.Tensor) -> None:
+        self._step_f2[view_key][int(f_idx)] = f2_rgb.detach()
+
+    def clear_step_f2(self) -> None:
+        self._step_f2.clear()
+
+    def clear(self) -> None:
+        self._entries.clear()
+        self._lru.clear()
+        self._step_f2.clear()
+
+
+def _model_supports_kwarg(model: nn.Module, kwarg_name: str) -> bool:
+    """Safely inspect whether `model.forward` accepts `kwarg_name`."""
+    try:
+        sig = inspect.signature(model.forward)
+    except (TypeError, ValueError):
+        return False
+    return kwarg_name in sig.parameters
+
+
 @dataclass(frozen=True)
 class SlidingWindowConfig:
     window_size: int = 8
@@ -1123,12 +2214,22 @@ class SlidingWindowConfig:
     mem_num_key: int = 0
     quality_source: Literal["fg_conf", "pred_iou"] = "fg_conf"
     img_size: int = 512
+    ms_img_size: int = 0
     tta: Literal["none", "hflip", "ms640", "hflip_ms640"] = "none"
-    tta_fusion: Literal["mean", "conf_clamped"] = "mean"
-    ms640_weight: float = 0.5
+    tta_fusion: Literal["mean", "conf_clamped", "hellinger"] = "conf_clamped"
+    ms640_weight: float = 0.65
     dtype: str = "bfloat16"
     imagenet_norm: bool = True
     rgb_norm: Literal["imagenet", "minus1_1", "none"] = "imagenet"
+    stream_native_640: bool = False
+    stream_spread_v2: bool = False
+    occ_logit_offset: float = 0.0
+    diag_occ_components: bool = False
+    use_query_only_last_n: bool = True
+    use_rgb_stem_cache: bool = True
+    use_device_frame_ring: bool = True
+    frame_ring_capacity: int = 128
+    stem_cache_capacity: int = 64
 
 
 class SlidingWindowStreamingAdapter:
@@ -1147,6 +2248,8 @@ class SlidingWindowStreamingAdapter:
     ) -> None:
         self.model = model
         self.cfg = cfg
+        if not math.isfinite(cfg.occ_logit_offset):
+            raise ValueError("--occ-logit-offset must be finite")
         self.device = torch.device(device)
         self._amp_dtype = torch.bfloat16 if (cfg.dtype == "bfloat16" and self.device.type == "cuda") else torch.float32
         self._use_amp = bool(self.device.type == "cuda" and self._amp_dtype == torch.bfloat16)
@@ -1161,125 +2264,774 @@ class SlidingWindowStreamingAdapter:
         self._im_inv_std = torch.tensor(is_vals, device=self.device, dtype=torch.float32).view(1, 1, 3, 1, 1)
 
         self._prompt_frame_u8: torch.Tensor | None = None
+        self._prompt_frame_640_u8: torch.Tensor | None = None
         self._prompt_mask_f32: torch.Tensor | None = None
+        self._prompt_mask_640_f32: torch.Tensor | None = None
+        self._prompt_mask_dev: torch.Tensor | None = None
+        self._prompt_mask_640_dev: torch.Tensor | None = None
         self._prompt_frame_idx: int = 0
         self._prompt_area_in: int = 0
+        self._prompt_area_640: int = 0
         self._history: list[PastFrameRecord] = []
+        self._hist_idx_by_frame_idx: dict[int, int] = {}
+        self._two_ts_states: dict[int, _TwoTimescaleState] = {}
+        self._cached_mem_sel: tuple[int, int, tuple[int, ...], list[int]] | None = None
         self._fed_counter: int = 0
+        self._alf_prev_by_view: dict[str, tuple[list[torch.Tensor], torch.Tensor]] = {}
+        self._alf_active: bool = self._detect_active_alf()
+        self._alf_eval_passes: int = self._detect_active_alf_eval_passes()
+        self._supports_query_only_last_n: bool = _model_supports_kwarg(model, "query_only_last_n")
+        self._supports_cached_rgb_stem: bool = bool(
+            _model_supports_kwarg(model, "cached_rgb_stem")
+            and callable(getattr(model, "encode_rgb_stem_2d", None))
+            and getattr(model, "id_bank", None) is None
+        )
+        self._supports_occ_diag: bool = _model_supports_kwarg(model, "return_occ_diag")
+
+        # Optional per-video shared caches & replay map attached by `_StreamingVideoRunner`
+        self._frame_ring: _VideoFrameDeviceRing | None = None
+        self._frame_ring_640: _VideoFrameDeviceRing | None = None
+        self._all_frames_u8_ref: Sequence[torch.Tensor] | None = None
+        self._all_frames_640_u8_ref: Sequence[torch.Tensor] | None = None
+        self._stem_cache: _VideoRGBStemCache | None = None
+        self._replay_mem_by_frame: Mapping[int, list[int]] | None = None
+        self._replay_eval_set: set[int] | None = None
+
+    def attach_video_caches(
+        self,
+        *,
+        frame_ring: _VideoFrameDeviceRing | None = None,
+        frame_ring_640: _VideoFrameDeviceRing | None = None,
+        all_frames_u8: Sequence[torch.Tensor] | None = None,
+        all_frames_640_u8: Sequence[torch.Tensor] | None = None,
+        stem_cache: _VideoRGBStemCache | None = None,
+        replay_mem_by_frame: Mapping[int, list[int]] | None = None,
+        replay_eval_set: set[int] | None = None,
+    ) -> None:
+        self._frame_ring = frame_ring
+        self._frame_ring_640 = frame_ring_640
+        self._all_frames_u8_ref = all_frames_u8
+        self._all_frames_640_u8_ref = all_frames_640_u8
+        self._stem_cache = stem_cache
+        self._replay_mem_by_frame = replay_mem_by_frame
+        self._replay_eval_set = replay_eval_set
+
+    def _unwrap_alf_owner(self) -> nn.Module | None:
+        raw = self.model
+        seen: set[int] = set()
+        while id(raw) not in seen:
+            seen.add(id(raw))
+            alf = getattr(raw, "alf", None)
+            if alf is not None and type(alf).__name__ == "AttentionLatentFeedback" and bool(getattr(alf, "active", False)):
+                return raw
+            nxt = getattr(raw, "model", None)
+            if not isinstance(nxt, nn.Module):
+                nxt = getattr(raw, "module", None)
+            if not isinstance(nxt, nn.Module):
+                nxt = getattr(raw, "_orig_mod", None)
+            if not isinstance(nxt, nn.Module):
+                break
+            raw = nxt
+        return None
+
+    def _detect_active_alf(self) -> bool:
+        return self._unwrap_alf_owner() is not None
+
+    def _detect_active_alf_eval_passes(self) -> int:
+        owner = self._unwrap_alf_owner()
+        if owner is None:
+            return 2
+        cfg_alf = getattr(owner, "_alf_slim_cfg", None)
+        if cfg_alf is not None:
+            return max(1, int(getattr(cfg_alf, "eval_passes", 2) or 2))
+        alf = getattr(owner, "alf", None)
+        return max(1, int(getattr(alf, "eval_passes", 2) or 2))
 
     def reset(
         self,
         frame_p_u8: torch.Tensor,
         prompt_mask_p_f32: torch.Tensor,
         prompt_frame_idx: int = 0,
+        *,
+        frame_p_640_u8: torch.Tensor | None = None,
+        prompt_mask_p_640_f32: torch.Tensor | None = None,
     ) -> None:
         self._prompt_frame_u8 = frame_p_u8.detach().to(device="cpu", dtype=torch.uint8).contiguous()
+        self._prompt_frame_640_u8 = (
+            frame_p_640_u8.detach().to(device="cpu", dtype=torch.uint8).contiguous()
+            if frame_p_640_u8 is not None
+            else None
+        )
         pm = prompt_mask_p_f32.detach().to(device="cpu", dtype=torch.float32)
         if pm.ndim == 2:
             pm = pm.unsqueeze(0)
         self._prompt_mask_f32 = (pm > 0.5).to(dtype=torch.float32).contiguous()
+        self._prompt_mask_dev = self._prompt_mask_f32.to(device=self.device, dtype=torch.float32)
+        if prompt_mask_p_640_f32 is not None:
+            pm640 = prompt_mask_p_640_f32.detach().to(device="cpu", dtype=torch.float32)
+            if pm640.ndim == 2:
+                pm640 = pm640.unsqueeze(0)
+            self._prompt_mask_640_f32 = (pm640 > 0.5).to(dtype=torch.float32).contiguous()
+            self._prompt_mask_640_dev = self._prompt_mask_640_f32.to(device=self.device, dtype=torch.float32)
+            self._prompt_area_640 = int((self._prompt_mask_640_f32 > 0.5).sum().item())
+        else:
+            self._prompt_mask_640_f32 = None
+            self._prompt_mask_640_dev = None
+            self._prompt_area_640 = 0
         self._prompt_frame_idx = int(prompt_frame_idx)
         self._prompt_area_in = int((self._prompt_mask_f32 > 0.5).sum().item())
         self._history = []
+        self._hist_idx_by_frame_idx = {}
+        self._two_ts_states = {}
+        self._cached_mem_sel = None
         self._fed_counter = 0
+        self._alf_prev_by_view = {}
+
+    def select_mem_indices_for_step(self, frame_indices: Sequence[int]) -> list[int]:
+        """Select causal history indices for `frame_indices`, honoring replay maps, incremental 2-timescale, and caching."""
+        n_new = len(frame_indices)
+        max_mem = self.cfg.window_size - 1 - n_new
+        fi_tuple = tuple(int(i) for i in frame_indices)
+        n_hist = len(self._history)
+        if self._cached_mem_sel is not None:
+            c_nhist, c_maxmem, c_fi, c_sel = self._cached_mem_sel
+            if c_nhist == n_hist and c_maxmem == max_mem and c_fi == fi_tuple:
+                return list(c_sel)
+
+        if self._replay_mem_by_frame is not None:
+            f0 = fi_tuple[0]
+            replay_rows = []
+            for fi in fi_tuple:
+                if fi in self._replay_mem_by_frame:
+                    replay_rows.append(self._replay_mem_by_frame[fi])
+                elif self._replay_eval_set is not None and fi in self._replay_eval_set:
+                    raise KeyError(f"Missing frame_idx={fi} in --replay-mem-jsonl for active object track")
+            if replay_rows:
+                target_fids = replay_rows[0]
+                if any(row != target_fids for row in replay_rows[1:]):
+                    raise ValueError(f"Inconsistent --replay-mem-jsonl memory within chunk {fi_tuple}")
+                if len(target_fids) > max_mem:
+                    raise ValueError(
+                        f"Replay mem_indices length {len(target_fids)} exceeds max_mem={max_mem} at frame {f0}"
+                    )
+                prev_m = -1
+                sel: list[int] = []
+                for m_fid in target_fids:
+                    mi = int(m_fid)
+                    if mi <= self._prompt_frame_idx or mi >= f0:
+                        raise ValueError(
+                            f"Causal violation in --replay-mem-jsonl at frame {f0}: "
+                            f"mem frame {mi} not strictly in ({self._prompt_frame_idx}, {f0})"
+                        )
+                    if mi <= prev_m:
+                        raise ValueError(
+                            f"Non-ascending/duplicate frame in --replay-mem-jsonl at frame {f0}: {target_fids}"
+                        )
+                    prev_m = mi
+                    h_idx = self._hist_idx_by_frame_idx.get(mi)
+                    if h_idx is None:
+                        raise KeyError(
+                            f"Replay frame {mi} not in causal history at frame {f0} "
+                            f"(prompt={self._prompt_frame_idx}, history_len={n_hist})"
+                        )
+                    sel.append(h_idx)
+            else:
+                sel = select_memory_indices(
+                    self._history,
+                    max_mem=max_mem,
+                    mem_recent=self.cfg.mem_recent,
+                    mem_min_gap=self.cfg.mem_min_gap,
+                    policy=self.cfg.mem_policy,
+                    mem_num_key=self.cfg.mem_num_key,
+                    spread_v2=bool(self.cfg.stream_spread_v2),
+                )
+        elif self.cfg.mem_policy == "two_timescale":
+            st = self._two_ts_states.get(max_mem)
+            if st is None:
+                st = _TwoTimescaleState(
+                    cap=max_mem,
+                    mem_min_gap=self.cfg.mem_min_gap,
+                    mem_num_key=self.cfg.mem_num_key,
+                )
+                self._two_ts_states[max_mem] = st
+            sel = st.sync_and_get(self._history)
+        else:
+            sel = select_memory_indices(
+                self._history,
+                max_mem=max_mem,
+                mem_recent=self.cfg.mem_recent,
+                mem_min_gap=self.cfg.mem_min_gap,
+                policy=self.cfg.mem_policy,
+                mem_num_key=self.cfg.mem_num_key,
+                spread_v2=bool(self.cfg.stream_spread_v2),
+            )
+        self._cached_mem_sel = (n_hist, max_mem, fi_tuple, list(sel))
+        return sel
 
     def _run_model_batch(
         self,
         frames_btchw: torch.Tensor,  # (B, T', 3, H, W) float32 on device
         prompt_b1hw: torch.Tensor,   # (B, 1, H, W) float32 on device
+        *,
+        view_key: str = "512",
+        adapters: Sequence["SlidingWindowStreamingAdapter"] | None = None,
+        n_new: int = 1,
+        slice_to_n_new: bool = False,
+        window_frame_ids_batch: Sequence[list[int]] | None = None,
+        diag_out: dict[str, torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
-        """Execute one batched model forward returning `(mask_logits [B, T', H, W], occ_logits [B, T'], pred_iou [B, T'] | None)`."""
-        with torch.inference_mode(), torch.amp.autocast(
-            device_type=self.device.type, dtype=self._amp_dtype, enabled=self._use_amp
-        ):
-            out = self.model(frames_btchw, prompt_b1hw, return_aux=False)
-        ml = out["mask_logits"][:, :, 0].float()  # (B, T', H, W)
+        """Execute one batched model forward returning `(mask_logits, occ_logits, pred_iou | None)`.
+
+        When `slice_to_n_new=True` (Stage-A `S1a` + Stage-B `query_only_last_n`), slices outputs to `[-n_new:]`
+        immediately upon return BEFORE `_align_ml` upsampling & FP64 Hellinger TTA fusion (0.0 ULP exact!).
+        """
+        bsz = int(frames_btchw.shape[0])
+        t_win = int(frames_btchw.shape[1])
+        keep = max(1, int(n_new))
+        use_per_track_alf = bool(
+            self._alf_active
+            and adapters is not None
+            and len(adapters) == bsz
+            and t_win > 1
+            and int(n_new) == 1
+        )
+        if use_per_track_alf:
+            assert adapters is not None
+            prevs = [ad._alf_prev_by_view.get(view_key) for ad in adapters]
+            has_any = any(p is not None for p in prevs)
+            has_all = all(p is not None for p in prevs)
+            if has_any and not has_all:
+                # Defensive fallback if warm & cold tracks ever mix: execute per-row so carry stays exact.
+                mls, ols, pious = [], [], []
+                row_diags: list[dict[str, torch.Tensor]] = []
+                for bi, ad in enumerate(adapters):
+                    d_i: dict[str, torch.Tensor] | None = {} if diag_out is not None else None
+                    ml_i, ol_i, piou_i = self._run_model_batch(
+                        frames_btchw[bi : bi + 1],
+                        prompt_b1hw[bi : bi + 1],
+                        view_key=view_key,
+                        adapters=[ad],
+                        n_new=n_new,
+                        slice_to_n_new=slice_to_n_new,
+                        window_frame_ids_batch=(
+                            [window_frame_ids_batch[bi]] if window_frame_ids_batch is not None else None
+                        ),
+                        diag_out=d_i,
+                    )
+                    mls.append(ml_i)
+                    ols.append(ol_i)
+                    if piou_i is not None:
+                        pious.append(piou_i)
+                    if d_i is not None:
+                        row_diags.append(d_i)
+                if diag_out is not None and row_diags:
+                    for dk in row_diags[0].keys():
+                        if all(dk in rd for rd in row_diags):
+                            diag_out[dk] = torch.cat([rd[dk] for rd in row_diags], dim=0)
+                return (
+                    torch.cat(mls, dim=0),
+                    torch.cat(ols, dim=0),
+                    torch.cat(pious, dim=0) if len(pious) == len(adapters) else None,
+                )
+            fwd_kw: dict[str, Any] = {"return_aux": False, "alf_return_slots": True}
+            if has_all:
+                n_sl = len(prevs[0][0])  # type: ignore[index]
+                stacked_slots = [torch.cat([p[0][j] for p in prevs], dim=0) for j in range(n_sl)]  # type: ignore[index]
+                stacked_z = torch.cat([p[1] for p in prevs], dim=0)  # type: ignore[index]
+                fwd_kw["alf_query_prev"] = (stacked_slots, stacked_z)
+            else:
+                fwd_kw["eval_passes_override"] = 1
+            with torch.inference_mode(), torch.amp.autocast(
+                device_type=self.device.type, dtype=self._amp_dtype, enabled=self._use_amp
+            ):
+                out = self.model(frames_btchw, prompt_b1hw, **fwd_kw)
+            slots = out.pop("alf_slots")
+            z_top = out.pop("alf_z_top")
+            for bi, ad in enumerate(adapters):
+                ad._alf_prev_by_view[view_key] = (
+                    [s[bi : bi + 1, -1:].detach().clone() for s in slots],
+                    z_top[bi : bi + 1, -1:].detach().clone(),
+                )
+        elif self._alf_active and t_win > 1 and int(n_new) > 1:
+            # Multi-frame chunk (e.g. chunk4): invalidate per-track carry so a subsequent 1->4->1 call
+            # never resumes stale carry, and explicitly run full-window ALF passes (bypassing the
+            # n_new_per_tick=1 legacy wrapper cache!).
+            for ad in (adapters if adapters is not None else (self,)):
+                ad._alf_prev_by_view.pop(view_key, None)
+            with torch.inference_mode(), torch.amp.autocast(
+                device_type=self.device.type, dtype=self._amp_dtype, enabled=self._use_amp
+            ):
+                out = self.model(
+                    frames_btchw,
+                    prompt_b1hw,
+                    return_aux=False,
+                    eval_passes_override=int(self._alf_eval_passes),
+                )
+        else:
+            extra_kw: dict[str, Any] = {}
+            use_q_suffix = bool(
+                slice_to_n_new
+                and self.cfg.use_query_only_last_n
+                and self._supports_query_only_last_n
+                and (0 < keep < t_win)
+            )
+            if use_q_suffix:
+                extra_kw["query_only_last_n"] = keep
+            if self.cfg.diag_occ_components and self._supports_occ_diag:
+                extra_kw["return_occ_diag"] = True
+
+            # Stage-B Pure-2D RGB stem cache (`encode_rgb_stem_2d` shared across W=16 windows & O objects)
+            can_use_stem_cache = bool(
+                self.cfg.use_rgb_stem_cache
+                and self._supports_cached_rgb_stem
+                and adapters is not None
+                and window_frame_ids_batch is not None
+                and len(adapters) == bsz
+                and len(window_frame_ids_batch) == bsz
+                and all(ad._stem_cache is not None for ad in adapters)
+            )
+            with torch.inference_mode(), torch.amp.autocast(
+                device_type=self.device.type, dtype=self._amp_dtype, enabled=self._use_amp
+            ):
+                if can_use_stem_cache:
+                    assert adapters is not None and window_frame_ids_batch is not None
+                    # Deduplicate missing `(cache, frame_idx)` across all objects in this batch!
+                    miss_keys: list[tuple[_VideoRGBStemCache, int]] = []
+                    miss_seen: set[tuple[int, int]] = set()
+                    miss_tensors: list[torch.Tensor] = []
+                    need_f2_set: set[tuple[int, int]] = set()
+                    protected_by_cache: dict[int, set[int]] = defaultdict(set)
+                    for bi, (ad, fids) in enumerate(zip(adapters, window_frame_ids_batch)):
+                        sc = ad._stem_cache
+                        assert sc is not None
+                        cid = id(sc)
+                        f2_fids = fids[-keep:] if use_q_suffix else fids
+                        for fi in f2_fids:
+                            need_f2_set.add((cid, int(fi)))
+                        for t_pos, fi in enumerate(fids):
+                            f_i = int(fi)
+                            protected_by_cache[cid].add(f_i)
+                            if not sc.has_frame(view_key, f_i):
+                                mk = (cid, f_i)
+                                if mk not in miss_seen:
+                                    miss_seen.add(mk)
+                                    miss_keys.append((sc, f_i))
+                                    miss_tensors.append(frames_btchw[bi, t_pos])
+                    if miss_tensors:
+                        miss_in = torch.stack(miss_tensors, dim=0).unsqueeze(1)  # (M_miss, 1, 3, H, W)
+                        need_any_f2 = any((id(sc), f_i) in need_f2_set for sc, f_i in miss_keys)
+                        enc = self.model.encode_rgb_stem_2d(miss_in, include_f2=need_any_f2)  # type: ignore[operator]
+                        f4_m = enc["f4_rgb"]
+                        x_m = enc["x_rgb"]
+                        phi_m = enc["phi_in_n"]
+                        f2_m = enc.get("f2_rgb")
+                        for mi, (sc, f_i) in enumerate(miss_keys):
+                            sc.put_triplet(
+                                view_key,
+                                f_i,
+                                f4_m[mi, 0],
+                                x_m[mi, 0],
+                                phi_m[mi, 0],
+                                protected=protected_by_cache[id(sc)],
+                            )
+                            if f2_m is not None and (id(sc), f_i) in need_f2_set:
+                                sc.put_f2(view_key, f_i, f2_m[mi, 0])
+
+                    f4_rows: list[torch.Tensor] = []
+                    x_rows: list[torch.Tensor] = []
+                    phi_rows: list[torch.Tensor] = []
+                    f2_rows: list[torch.Tensor] = []
+                    all_f2_present = True
+                    for ad, fids in zip(adapters, window_frame_ids_batch):
+                        sc = ad._stem_cache
+                        assert sc is not None
+                        trips = [sc.get_triplet(view_key, int(fi)) for fi in fids]
+                        f4_rows.append(torch.stack([tr[0] for tr in trips], dim=0))
+                        x_rows.append(torch.stack([tr[1] for tr in trips], dim=0))
+                        phi_rows.append(torch.stack([tr[2] for tr in trips], dim=0))
+                        if all_f2_present:
+                            f2_fids = fids[-keep:] if use_q_suffix else fids
+                            f2_items = [sc.get_f2(view_key, int(fi)) for fi in f2_fids]
+                            if all(it is not None for it in f2_items):
+                                f2_rows.append(torch.stack(f2_items, dim=0))  # type: ignore[arg-type]
+                            else:
+                                all_f2_present = False
+                    cached_payload: dict[str, torch.Tensor] = {
+                        "f4_rgb": torch.stack(f4_rows, dim=0),
+                        "x_rgb": torch.stack(x_rows, dim=0),
+                        "phi_in_n": torch.stack(phi_rows, dim=0),
+                    }
+                    if all_f2_present and f2_rows:
+                        cached_payload["f2_rgb"] = torch.stack(f2_rows, dim=0)
+                    extra_kw["cached_rgb_stem"] = cached_payload
+                out = self.model(frames_btchw, prompt_b1hw, return_aux=False, **extra_kw)
+
+        t_slice = slice(-keep, None) if slice_to_n_new else slice(None)
+        ml = out["mask_logits"][:, t_slice, 0].float()  # (B, T_out, H, W)
         ol_raw = out.get("occ_logits")
         if ol_raw is None:
             ol = torch.full((ml.shape[0], ml.shape[1]), 6.0, device=ml.device, dtype=torch.float32)
         elif ol_raw.ndim == 3:
-            ol = ol_raw[:, :, 0].float()
+            ol = ol_raw[:, t_slice, 0].float()
         else:
-            ol = ol_raw.float()
+            ol = ol_raw[:, t_slice].float()
         piou_raw = out.get("pred_iou")
         if piou_raw is None and isinstance(out.get("mem_quality"), Mapping):
             piou_raw = out["mem_quality"].get("pred_iou")
         piou: torch.Tensor | None = None
         if isinstance(piou_raw, torch.Tensor):
-            piou = piou_raw[:, :, 0].float() if piou_raw.ndim == 3 else piou_raw.float()
+            piou = piou_raw[:, t_slice, 0].float() if piou_raw.ndim == 3 else piou_raw[:, t_slice].float()
+
+        if diag_out is not None:
+            for dk in OCC_DIAG_KEYS:
+                dv = out.get(dk)
+                if dv is None and dk == "pre_occ_logit":
+                    dv = out.get("pre_occ_logits")
+                if isinstance(dv, torch.Tensor):
+                    dv_f = dv.detach().float()
+                    if dv_f.ndim == 3:
+                        diag_out[dk] = dv_f[:, t_slice, 0]
+                    elif dv_f.ndim == 2:
+                        diag_out[dk] = dv_f[:, t_slice]
         return ml, ol, piou
 
     def _forward_windows_tta_batch(
         self,
         windows_u8: Sequence[list[torch.Tensor]],  # B lists of T' (3, H_in, W_in) uint8
         prompts_f32: Sequence[torch.Tensor],       # B tensors of (1, H_in, W_in) float32
+        *,
+        adapters: Sequence["SlidingWindowStreamingAdapter"] | None = None,
+        n_new: int = 1,
+        windows_640_u8: Sequence[list[torch.Tensor]] | None = None,
+        prompts_640_f32: Sequence[torch.Tensor] | None = None,
+        slice_to_n_new: bool = False,
+        window_frame_ids_batch: Sequence[list[int]] | None = None,
+        diag_out: dict[str, torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
         """Run batched TTA forward across `B` independent object windows sharing identical `T'`."""
         h_in = int(self.cfg.img_size)
         bsz = len(windows_u8)
-        frames = (
-            torch.stack([torch.stack(w, dim=0) for w in windows_u8], dim=0)
-            .to(device=self.device, dtype=torch.float32, non_blocking=self.device.type == "cuda")
-            .mul_(1.0 / 255.0)
+
+        # S3c-3: Use bounded per-video device uint8 ring + GPU index_select gather when attached
+        # (eliminates pageable CPU torch.stack & 16x PCIe H2D copies while preserving exact FP32 cast/norm order!).
+        use_ring_base = bool(
+            self.cfg.use_device_frame_ring
+            and adapters is not None
+            and window_frame_ids_batch is not None
+            and len(adapters) == bsz
+            and len(window_frame_ids_batch) == bsz
+            and all(ad._frame_ring is not None and ad._all_frames_u8_ref is not None for ad in adapters)
         )
+        if use_ring_base:
+            assert adapters is not None and window_frame_ids_batch is not None
+            frames_u8 = torch.stack(
+                [
+                    ad._frame_ring.gather_window_u8(fids, ad._all_frames_u8_ref)  # type: ignore[union-attr,arg-type]
+                    for ad, fids in zip(adapters, window_frame_ids_batch)
+                ],
+                dim=0,
+            )
+            frames = frames_u8.to(dtype=torch.float32).mul_(1.0 / 255.0)
+        else:
+            frames = (
+                torch.stack([torch.stack(w, dim=0) for w in windows_u8], dim=0)
+                .to(device=self.device, dtype=torch.float32, non_blocking=self.device.type == "cuda")
+                .mul_(1.0 / 255.0)
+            )
         if self._rgb_norm_mode != "none":
             frames.sub_(self._im_mean).mul_(self._im_inv_std)
-        prompt = torch.stack(list(prompts_f32), dim=0).to(
-            device=self.device, dtype=torch.float32, non_blocking=self.device.type == "cuda"
-        )
 
-        ml_512, ol_512, piou_512 = self._run_model_batch(frames, prompt)
+        if (
+            adapters is not None
+            and len(adapters) == bsz
+            and all(ad._prompt_mask_dev is not None for ad in adapters)
+        ):
+            prompt = torch.stack([ad._prompt_mask_dev for ad in adapters], dim=0)  # type: ignore[misc]
+        else:
+            prompt = torch.stack(list(prompts_f32), dim=0).to(
+                device=self.device, dtype=torch.float32, non_blocking=self.device.type == "cuda"
+            )
+
+        want_diag = diag_out is not None
+        diag_512: dict[str, torch.Tensor] | None = {} if want_diag else None
+        ml_512, ol_512, piou_512 = self._run_model_batch(
+            frames,
+            prompt,
+            view_key="512",
+            adapters=adapters,
+            n_new=n_new,
+            slice_to_n_new=slice_to_n_new,
+            window_frame_ids_batch=window_frame_ids_batch,
+            diag_out=diag_512,
+        )
         use_conf = (self.cfg.tta_fusion == "conf_clamped")
         w_ms = max(0.0, min(1.0, float(self.cfg.ms640_weight)))
+        use_native_640 = bool(self.cfg.stream_native_640)
+        sz_ms = resolve_ms_img_size(h_in, self.cfg.ms_img_size)
+        t_len = int(frames.shape[1])
 
-        if not use_conf and abs(w_ms - 0.5) < 1e-12:
+        def _align_ml(ml_v: torch.Tensor, target_hw: int) -> torch.Tensor:
+            if int(ml_v.shape[-2]) == target_hw and int(ml_v.shape[-1]) == target_hw:
+                return ml_v
+            t_out = int(ml_v.shape[1])
+            return F.interpolate(
+                ml_v.reshape(bsz * t_out, 1, int(ml_v.shape[-2]), int(ml_v.shape[-1])),
+                size=(target_hw, target_hw),
+                mode="bilinear",
+                align_corners=False,
+            ).reshape(bsz, t_out, target_hw, target_hw)
+
+        def _merge_diag(items: Sequence[tuple[dict[str, torch.Tensor] | None, float]]) -> None:
+            if diag_out is None:
+                return
+            pos_items = [(d, float(w)) for d, w in items if d is not None and float(w) > 0.0]
+            if not pos_items:
+                return
+            all_keys: set[str] = set()
+            for d, _ in pos_items:
+                all_keys.update(d.keys())
+            for dk in sorted(all_keys):
+                sub = [(d[dk], w) for d, w in pos_items if dk in d]
+                if not sub:
+                    continue
+                sw = sum(w for _, w in sub)
+                acc = (sub[0][1] / sw) * sub[0][0]
+                for tv, wv in sub[1:]:
+                    acc = acc + (wv / sw) * tv
+                diag_out[dk] = acc
+
+        def _finalize_outputs(
+            ml_res: torch.Tensor,
+            ol_res: torch.Tensor,
+            piou_res: torch.Tensor | None,
+            diag_items: Sequence[tuple[dict[str, torch.Tensor] | None, float]],
+        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+            _merge_diag(diag_items)
+            occ_off = float(self.cfg.occ_logit_offset)
+            if diag_out is not None:
+                diag_out["occ_logit_raw"] = ol_res.detach().float()
+            if abs(occ_off) > 0.0:
+                ol_res = ol_res + occ_off
+            if diag_out is not None:
+                diag_out["occ_logit_final"] = ol_res.detach().float()
+            return ml_res, ol_res, piou_res
+
+        def _build_fr_pm_640() -> tuple[torch.Tensor, torch.Tensor]:
+            if use_native_640 and windows_640_u8 is not None and prompts_640_f32 is not None:
+                use_ring_640 = bool(
+                    self.cfg.use_device_frame_ring
+                    and adapters is not None
+                    and window_frame_ids_batch is not None
+                    and len(adapters) == bsz
+                    and len(window_frame_ids_batch) == bsz
+                    and all(ad._frame_ring_640 is not None and ad._all_frames_640_u8_ref is not None for ad in adapters)
+                )
+                if use_ring_640:
+                    assert adapters is not None and window_frame_ids_batch is not None
+                    fr640_u8 = torch.stack(
+                        [
+                            ad._frame_ring_640.gather_window_u8(fids, ad._all_frames_640_u8_ref)  # type: ignore[union-attr,arg-type]
+                            for ad, fids in zip(adapters, window_frame_ids_batch)
+                        ],
+                        dim=0,
+                    )
+                    fr640 = fr640_u8.to(dtype=torch.float32).mul_(1.0 / 255.0)
+                else:
+                    fr640 = (
+                        torch.stack([torch.stack(w, dim=0) for w in windows_640_u8], dim=0)
+                        .to(device=self.device, dtype=torch.float32, non_blocking=self.device.type == "cuda")
+                        .mul_(1.0 / 255.0)
+                    )
+                if self._rgb_norm_mode != "none":
+                    fr640.sub_(self._im_mean).mul_(self._im_inv_std)
+                if int(fr640.shape[-2]) != sz_ms or int(fr640.shape[-1]) != sz_ms:
+                    fr640 = F.interpolate(
+                        fr640.reshape(bsz * t_len, 3, int(fr640.shape[-2]), int(fr640.shape[-1])),
+                        size=(sz_ms, sz_ms),
+                        mode="bilinear",
+                        align_corners=False,
+                    ).reshape(bsz, t_len, 3, sz_ms, sz_ms)
+                if (
+                    adapters is not None
+                    and len(adapters) == bsz
+                    and all(ad._prompt_mask_640_dev is not None for ad in adapters)
+                ):
+                    pm640 = torch.stack([ad._prompt_mask_640_dev for ad in adapters], dim=0)  # type: ignore[misc]
+                else:
+                    pm640 = torch.stack(list(prompts_640_f32), dim=0).to(
+                        device=self.device, dtype=torch.float32, non_blocking=self.device.type == "cuda"
+                    )
+                if int(pm640.shape[-2]) != sz_ms or int(pm640.shape[-1]) != sz_ms:
+                    pm640 = (
+                        F.interpolate(pm640, size=(sz_ms, sz_ms), mode="nearest") > 0.5
+                    ).to(dtype=torch.float32)
+                return fr640, pm640
+            fr640 = F.interpolate(
+                frames.reshape(bsz * t_len, 3, h_in, h_in),
+                size=(sz_ms, sz_ms),
+                mode="bilinear",
+                align_corners=False,
+            ).reshape(bsz, t_len, 3, sz_ms, sz_ms)
+            pm640 = (
+                F.interpolate(prompt, size=(sz_ms, sz_ms), mode="nearest") > 0.5
+            ).to(dtype=torch.float32)
+            return fr640, pm640
+
+        if self.cfg.tta_fusion == "hellinger":
+            if self.cfg.tta == "none":
+                return _finalize_outputs(ml_512, ol_512, piou_512, [(diag_512, 1.0)])
+
+            has_hflip = self.cfg.tta in ("hflip", "hflip_ms640")
+            has_ms640 = self.cfg.tta in ("ms640", "hflip_ms640")
+            w_512_tot = (1.0 - w_ms) if has_ms640 else 1.0
+            w_640_tot = w_ms if has_ms640 else 0.0
+            w_512_each = 0.5 * w_512_tot if has_hflip else w_512_tot
+            w_640_each = 0.5 * w_640_tot if has_hflip else w_640_tot
+
+            # Preserve the frozen native output size even for zero MS weight.
+            fuse_hw = max(h_in, sz_ms) if (has_ms640 and use_native_640) else h_in
+            ml_views: list[torch.Tensor] = [_align_ml(ml_512, fuse_hw)]
+            ol_views: list[torch.Tensor] = [ol_512]
+            view_weights: list[float] = [w_512_each]
+            diag_items: list[tuple[dict[str, torch.Tensor] | None, float]] = [(diag_512, w_512_each)]
+            piou_items: list[tuple[torch.Tensor, float]] = []
+            if piou_512 is not None and w_512_each > 0.0:
+                piou_items.append((piou_512, w_512_each))
+
+            if has_hflip:
+                diag_f: dict[str, torch.Tensor] | None = {} if want_diag else None
+                ml_f, ol_f, piou_f = self._run_model_batch(
+                    frames.flip(-1),
+                    prompt.flip(-1),
+                    view_key="512_hflip",
+                    adapters=adapters,
+                    n_new=n_new,
+                    slice_to_n_new=slice_to_n_new,
+                    window_frame_ids_batch=window_frame_ids_batch,
+                    diag_out=diag_f,
+                )
+                ml_views.append(_align_ml(ml_f.flip(-1), fuse_hw))
+                ol_views.append(ol_f)
+                view_weights.append(w_512_each)
+                diag_items.append((diag_f, w_512_each))
+                if piou_f is not None and w_512_each > 0.0:
+                    piou_items.append((piou_f, w_512_each))
+
+            if has_ms640:
+                fr_640, pm_640 = _build_fr_pm_640()
+                diag_640: dict[str, torch.Tensor] | None = {} if want_diag else None
+                ml_640, ol_640, piou_640 = self._run_model_batch(
+                    fr_640,
+                    pm_640,
+                    view_key="640",
+                    adapters=adapters,
+                    n_new=n_new,
+                    slice_to_n_new=slice_to_n_new,
+                    window_frame_ids_batch=window_frame_ids_batch,
+                    diag_out=diag_640,
+                )
+                ml_views.append(_align_ml(ml_640, fuse_hw))
+                ol_views.append(ol_640)
+                view_weights.append(w_640_each)
+                diag_items.append((diag_640, w_640_each))
+                if piou_640 is not None and w_640_each > 0.0:
+                    piou_items.append((piou_640, w_640_each))
+
+                if self.cfg.tta == "hflip_ms640":
+                    diag_640f: dict[str, torch.Tensor] | None = {} if want_diag else None
+                    ml_640f, ol_640f, piou_640f = self._run_model_batch(
+                        fr_640.flip(-1),
+                        pm_640.flip(-1),
+                        view_key="640_hflip",
+                        adapters=adapters,
+                        n_new=n_new,
+                        slice_to_n_new=slice_to_n_new,
+                        window_frame_ids_batch=window_frame_ids_batch,
+                        diag_out=diag_640f,
+                    )
+                    ml_views.append(_align_ml(ml_640f.flip(-1), fuse_hw))
+                    ol_views.append(ol_640f)
+                    view_weights.append(w_640_each)
+                    diag_items.append((diag_640f, w_640_each))
+                    if piou_640f is not None and w_640_each > 0.0:
+                        piou_items.append((piou_640f, w_640_each))
+
+            ml_hell = _fuse_logits_hellinger_fp64(ml_views, view_weights)
+            ol_hell = _fuse_logits_hellinger_fp64(ol_views, view_weights)
+            if piou_items:
+                pw_sum = sum(w for _, w in piou_items)
+                piou_acc = (piou_items[0][1] / pw_sum) * piou_items[0][0]
+                for p_v, w_v in piou_items[1:]:
+                    piou_acc = piou_acc + (w_v / pw_sum) * p_v
+                piou_avg: torch.Tensor | None = piou_acc
+            else:
+                piou_avg = None
+            return _finalize_outputs(ml_hell, ol_hell, piou_avg, diag_items)
+
+        if self.cfg.tta_fusion == "mean" and abs(w_ms - 0.5) < 1e-12:
             ml_acc, ol_acc, piou_acc = ml_512, ol_512, piou_512
+            diag_items_m: list[tuple[dict[str, torch.Tensor] | None, float]] = [(diag_512, 1.0)]
             n_views = 1
             n_piou = 1 if piou_acc is not None else 0
 
             if self.cfg.tta in ("hflip", "hflip_ms640"):
-                ml_f, ol_f, piou_f = self._run_model_batch(frames.flip(-1), prompt.flip(-1))
+                diag_f_m: dict[str, torch.Tensor] | None = {} if want_diag else None
+                ml_f, ol_f, piou_f = self._run_model_batch(
+                    frames.flip(-1),
+                    prompt.flip(-1),
+                    view_key="512_hflip",
+                    adapters=adapters,
+                    n_new=n_new,
+                    slice_to_n_new=slice_to_n_new,
+                    window_frame_ids_batch=window_frame_ids_batch,
+                    diag_out=diag_f_m,
+                )
                 ml_acc = ml_acc + ml_f.flip(-1)
                 ol_acc = ol_acc + ol_f
+                diag_items_m.append((diag_f_m, 1.0))
                 n_views += 1
                 if piou_f is not None:
                     piou_acc = piou_f if piou_acc is None else (piou_acc + piou_f)
                     n_piou += 1
 
             if self.cfg.tta in ("ms640", "hflip_ms640"):
-                sz640 = 640
-                t_len = int(frames.shape[1])
-                fr_640 = F.interpolate(
-                    frames.reshape(bsz * t_len, 3, h_in, h_in),
-                    size=(sz640, sz640),
-                    mode="bilinear",
-                    align_corners=False,
-                ).reshape(bsz, t_len, 3, sz640, sz640)
-                pm_640 = (
-                    F.interpolate(prompt, size=(sz640, sz640), mode="nearest") > 0.5
-                ).to(dtype=torch.float32)
+                fuse_hw = max(h_in, sz_ms) if use_native_640 else h_in
+                fr_640, pm_640 = _build_fr_pm_640()
 
-                ml_640, ol_640, piou_640 = self._run_model_batch(fr_640, pm_640)
-                ml_640_r = F.interpolate(
-                    ml_640.reshape(bsz * t_len, 1, sz640, sz640), size=(h_in, h_in), mode="bilinear", align_corners=False
-                ).reshape(bsz, t_len, h_in, h_in)
-                ml_acc = ml_acc + ml_640_r
+                diag_640_m: dict[str, torch.Tensor] | None = {} if want_diag else None
+                ml_640, ol_640, piou_640 = self._run_model_batch(
+                    fr_640,
+                    pm_640,
+                    view_key="640",
+                    adapters=adapters,
+                    n_new=n_new,
+                    slice_to_n_new=slice_to_n_new,
+                    window_frame_ids_batch=window_frame_ids_batch,
+                    diag_out=diag_640_m,
+                )
+                ml_acc = _align_ml(ml_acc, fuse_hw) + _align_ml(ml_640, fuse_hw)
                 ol_acc = ol_acc + ol_640
+                diag_items_m.append((diag_640_m, 1.0))
                 n_views += 1
                 if piou_640 is not None:
                     piou_acc = piou_640 if piou_acc is None else (piou_acc + piou_640)
                     n_piou += 1
 
                 if self.cfg.tta == "hflip_ms640":
-                    ml_640f, ol_640f, piou_640f = self._run_model_batch(fr_640.flip(-1), pm_640.flip(-1))
-                    ml_640f_r = F.interpolate(
-                        ml_640f.flip(-1).reshape(bsz * t_len, 1, sz640, sz640),
-                        size=(h_in, h_in),
-                        mode="bilinear",
-                        align_corners=False,
-                    ).reshape(bsz, t_len, h_in, h_in)
-                    ml_acc = ml_acc + ml_640f_r
+                    diag_640f_m: dict[str, torch.Tensor] | None = {} if want_diag else None
+                    ml_640f, ol_640f, piou_640f = self._run_model_batch(
+                        fr_640.flip(-1),
+                        pm_640.flip(-1),
+                        view_key="640_hflip",
+                        adapters=adapters,
+                        n_new=n_new,
+                        slice_to_n_new=slice_to_n_new,
+                        window_frame_ids_batch=window_frame_ids_batch,
+                        diag_out=diag_640f_m,
+                    )
+                    ml_acc = ml_acc + _align_ml(ml_640f.flip(-1), fuse_hw)
                     ol_acc = ol_acc + ol_640f
+                    diag_items_m.append((diag_640f_m, 1.0))
                     n_views += 1
                     if piou_640f is not None:
                         piou_acc = piou_640f if piou_acc is None else (piou_acc + piou_640f)
@@ -1288,59 +3040,94 @@ class SlidingWindowStreamingAdapter:
             ml_avg = ml_acc * (1.0 / float(n_views))
             ol_avg = ol_acc * (1.0 / float(n_views))
             piou_avg = (piou_acc * (1.0 / float(n_piou))) if (piou_acc is not None and n_piou > 0) else None
-            return ml_avg, ol_avg, piou_avg
+            return _finalize_outputs(ml_avg, ol_avg, piou_avg, diag_items_m)
 
-        # Scale-aware fusion (`conf_clamped` within each scale + weighted `(1 - w_ms) * 512 + w_ms * 640`)
-        if self.cfg.tta in ("hflip", "hflip_ms640"):
-            ml_f, ol_f, piou_f = self._run_model_batch(frames.flip(-1), prompt.flip(-1))
+        # Scale-aware fusion (`conf_clamped` within each scale + weighted `(1 - w_ms) * base + w_ms * ms`)
+        has_hflip_s = self.cfg.tta in ("hflip", "hflip_ms640")
+        has_ms_s = self.cfg.tta in ("ms640", "hflip_ms640")
+        w512_s = ((1.0 - w_ms) if has_ms_s else 1.0) * (0.5 if has_hflip_s else 1.0)
+        w640_s = (w_ms if has_ms_s else 0.0) * (0.5 if has_hflip_s else 1.0)
+        diag_items_s: list[tuple[dict[str, torch.Tensor] | None, float]] = [(diag_512, w512_s)]
+
+        if has_hflip_s:
+            diag_f_s: dict[str, torch.Tensor] | None = {} if want_diag else None
+            ml_f, ol_f, piou_f = self._run_model_batch(
+                frames.flip(-1),
+                prompt.flip(-1),
+                view_key="512_hflip",
+                adapters=adapters,
+                n_new=n_new,
+                slice_to_n_new=slice_to_n_new,
+                window_frame_ids_batch=window_frame_ids_batch,
+                diag_out=diag_f_s,
+            )
             ml_512 = _fuse_hflip_conf_clamped(ml_512, ml_f.flip(-1)) if use_conf else 0.5 * (ml_512 + ml_f.flip(-1))
             ol_512 = 0.5 * (ol_512 + ol_f)
+            diag_items_s.append((diag_f_s, w512_s))
             if piou_512 is not None and piou_f is not None:
                 piou_512 = 0.5 * (piou_512 + piou_f)
             elif piou_f is not None:
                 piou_512 = piou_f
 
-        if self.cfg.tta in ("ms640", "hflip_ms640"):
-            sz640 = 640
-            t_len = int(frames.shape[1])
-            fr_640 = F.interpolate(
-                frames.reshape(bsz * t_len, 3, h_in, h_in),
-                size=(sz640, sz640),
-                mode="bilinear",
-                align_corners=False,
-            ).reshape(bsz, t_len, 3, sz640, sz640)
-            pm_640 = (
-                F.interpolate(prompt, size=(sz640, sz640), mode="nearest") > 0.5
-            ).to(dtype=torch.float32)
+        if has_ms_s:
+            fuse_hw = max(h_in, sz_ms) if use_native_640 else h_in
+            fr_640, pm_640 = _build_fr_pm_640()
 
-            ml_640, ol_640, piou_640 = self._run_model_batch(fr_640, pm_640)
+            diag_640_s: dict[str, torch.Tensor] | None = {} if want_diag else None
+            ml_640, ol_640, piou_640 = self._run_model_batch(
+                fr_640,
+                pm_640,
+                view_key="640",
+                adapters=adapters,
+                n_new=n_new,
+                slice_to_n_new=slice_to_n_new,
+                window_frame_ids_batch=window_frame_ids_batch,
+                diag_out=diag_640_s,
+            )
+            diag_items_s.append((diag_640_s, w640_s))
             if self.cfg.tta == "hflip_ms640":
-                ml_640f, ol_640f, piou_640f = self._run_model_batch(fr_640.flip(-1), pm_640.flip(-1))
+                diag_640f_s: dict[str, torch.Tensor] | None = {} if want_diag else None
+                ml_640f, ol_640f, piou_640f = self._run_model_batch(
+                    fr_640.flip(-1),
+                    pm_640.flip(-1),
+                    view_key="640_hflip",
+                    adapters=adapters,
+                    n_new=n_new,
+                    slice_to_n_new=slice_to_n_new,
+                    window_frame_ids_batch=window_frame_ids_batch,
+                    diag_out=diag_640f_s,
+                )
                 ml_640 = _fuse_hflip_conf_clamped(ml_640, ml_640f.flip(-1)) if use_conf else 0.5 * (ml_640 + ml_640f.flip(-1))
                 ol_640 = 0.5 * (ol_640 + ol_640f)
+                diag_items_s.append((diag_640f_s, w640_s))
                 if piou_640 is not None and piou_640f is not None:
                     piou_640 = 0.5 * (piou_640 + piou_640f)
                 elif piou_640f is not None:
                     piou_640 = piou_640f
 
-            ml_640_r = F.interpolate(
-                ml_640.reshape(bsz * t_len, 1, sz640, sz640),
-                size=(h_in, h_in),
-                mode="bilinear",
-                align_corners=False,
-            ).reshape(bsz, t_len, h_in, h_in)
-            ml_512 = (1.0 - w_ms) * ml_512 + w_ms * ml_640_r
+            ml_512 = (1.0 - w_ms) * _align_ml(ml_512, fuse_hw) + w_ms * _align_ml(ml_640, fuse_hw)
             ol_512 = (1.0 - w_ms) * ol_512 + w_ms * ol_640
             if piou_512 is not None and piou_640 is not None:
                 piou_512 = (1.0 - w_ms) * piou_512 + w_ms * piou_640
             elif piou_640 is not None:
                 piou_512 = piou_640
 
-        return ml_512, ol_512, piou_512
+        return _finalize_outputs(ml_512, ol_512, piou_512, diag_items_s)
 
     def _prepare_window(
-        self, frames_chunk_u8: Sequence[torch.Tensor], frame_indices: Sequence[int]
-    ) -> tuple[list[torch.Tensor], list[torch.Tensor], list[int]]:
+        self,
+        frames_chunk_u8: Sequence[torch.Tensor],
+        frame_indices: Sequence[int],
+        *,
+        frames_chunk_640_u8: Sequence[torch.Tensor] | None = None,
+    ) -> tuple[
+        list[torch.Tensor],
+        list[torch.Tensor],
+        list[int],
+        list[torch.Tensor] | None,
+        list[torch.Tensor] | None,
+        list[int],
+    ]:
         assert self._prompt_frame_u8 is not None, "Adapter must be reset() before stepping"
         n_new = len(frames_chunk_u8)
         if n_new == 0:
@@ -1349,22 +3136,32 @@ class SlidingWindowStreamingAdapter:
             raise ValueError("frame_indices length must match frames_chunk_u8")
         if 1 + n_new > self.cfg.window_size:
             raise ValueError(f"Chunk size N={n_new} too large for window_size W={self.cfg.window_size}")
-        max_mem = self.cfg.window_size - 1 - n_new
-        mem_sel = select_memory_indices(
-            self._history,
-            max_mem=max_mem,
-            mem_recent=self.cfg.mem_recent,
-            mem_min_gap=self.cfg.mem_min_gap,
-            policy=self.cfg.mem_policy,
-            mem_num_key=self.cfg.mem_num_key,
-        )
+        mem_sel = self.select_mem_indices_for_step(frame_indices)
         mem_frame_ids = [self._history[i].frame_idx for i in mem_sel]
+        window_frame_ids = [self._prompt_frame_idx, *mem_frame_ids, *(int(fi) for fi in frame_indices)]
         window_frames: list[torch.Tensor] = [self._prompt_frame_u8]
         for idx in mem_sel:
             window_frames.append(self._history[idx].frame_u8)
         cpu_chunk = [f.detach().to(device="cpu", dtype=torch.uint8).contiguous() for f in frames_chunk_u8]
         window_frames.extend(cpu_chunk)
-        return window_frames, cpu_chunk, mem_frame_ids
+
+        window_frames_640: list[torch.Tensor] | None = None
+        cpu_chunk_640: list[torch.Tensor] | None = None
+        if (
+            self.cfg.stream_native_640
+            and self._prompt_frame_640_u8 is not None
+            and frames_chunk_640_u8 is not None
+            and len(frames_chunk_640_u8) == n_new
+            and all(self._history[idx].frame_640_u8 is not None for idx in mem_sel)
+        ):
+            window_frames_640 = [self._prompt_frame_640_u8]
+            for idx in mem_sel:
+                f640_h = self._history[idx].frame_640_u8
+                assert f640_h is not None
+                window_frames_640.append(f640_h)
+            cpu_chunk_640 = [f.detach().to(device="cpu", dtype=torch.uint8).contiguous() for f in frames_chunk_640_u8]
+            window_frames_640.extend(cpu_chunk_640)
+        return window_frames, cpu_chunk, mem_frame_ids, window_frames_640, cpu_chunk_640, window_frame_ids
 
     def _commit_chunk_outputs(
         self,
@@ -1372,26 +3169,69 @@ class SlidingWindowStreamingAdapter:
         frame_indices: Sequence[int],
         mem_frame_ids: list[int],
         window_len: int,
-        ml_new: torch.Tensor,         # (N, H_in, W_in) float32 (on device or cpu)
-        ol_new: torch.Tensor,         # (N,) float32
+        ml_new: torch.Tensor,         # (N, H_out, W_out) float32 (on device or cpu)
+        ol_new: torch.Tensor | None,  # (N,) float32 (may be None when precomputed_stats_np is supplied)
         piou_new: torch.Tensor | None,
+        *,
+        cpu_chunk_640: Sequence[torch.Tensor] | None = None,
+        precomputed_stats_np: np.ndarray | None = None,  # (N, 7) from _compute_batched_frame_stats_device
+        diag_cpu: Mapping[str, np.ndarray] | None = None,
     ) -> list[dict[str, Any]]:
         n_new = len(cpu_chunk)
-        ol_cpu = ol_new.detach().cpu()
-        piou_cpu = piou_new.detach().cpu() if piou_new is not None else None
+        ol_cpu = ol_new.detach().cpu() if (precomputed_stats_np is None and ol_new is not None) else None
+        piou_cpu = (
+            piou_new.detach().cpu()
+            if (precomputed_stats_np is None and piou_new is not None)
+            else None
+        )
+        ml_h, ml_w = int(ml_new.shape[-2]), int(ml_new.shape[-1])
+        h_in = int(self.cfg.img_size)
+        sz_ms = resolve_ms_img_size(h_in, self.cfg.ms_img_size)
+        if ml_h == h_in and ml_w == h_in:
+            eff_prompt_area = self._prompt_area_in
+        elif ml_h == sz_ms and ml_w == sz_ms and self._prompt_area_640 > 0:
+            eff_prompt_area = self._prompt_area_640
+        else:
+            eff_prompt_area = int(round(float(self._prompt_area_in) * float(ml_h * ml_w) / float(max(1, h_in * h_in))))
         infos: list[dict[str, Any]] = []
+        self._cached_mem_sel = None
         for k in range(n_new):
             self._fed_counter += 1
             f_idx = int(frame_indices[k])
-            occ_l = float(ol_cpu[k].item())
-            p_iou = float(piou_cpu[k].item()) if piou_cpu is not None else None
-            q_s, occ_p, area_in = compute_frame_quality(
-                ml_new[k],
-                occ_l,
-                self._prompt_area_in,
-                pred_iou=p_iou,
-                quality_source=self.cfg.quality_source,
-            )
+            if precomputed_stats_np is not None:
+                row_s = precomputed_stats_np[k]
+                if not bool(row_s[5] >= 0.5):
+                    raise FloatingPointError(
+                        f"Non-finite model output detected at frame_idx={f_idx} (occ_logit={float(row_s[0])!r})"
+                    )
+                occ_l = float(row_s[0])
+                p_iou: float | None = float(row_s[1]) if bool(row_s[6] >= 0.5) else None
+                fg_area_pre = int(round(float(row_s[2])))
+                fg_mean_pre = float(row_s[3])
+                p_peak_pre: float | None = float(row_s[4])
+                q_s, occ_p, area_in = compute_frame_quality(
+                    ml_new[k],
+                    occ_l,
+                    eff_prompt_area,
+                    pred_iou=p_iou,
+                    quality_source=self.cfg.quality_source,
+                    precomputed_area=fg_area_pre,
+                    precomputed_fg_mean=fg_mean_pre,
+                    is_finite_checked=True,
+                )
+            else:
+                assert ol_cpu is not None
+                occ_l = float(ol_cpu[k].item())
+                p_iou = float(piou_cpu[k].item()) if piou_cpu is not None else None
+                p_peak_pre = None
+                q_s, occ_p, area_in = compute_frame_quality(
+                    ml_new[k],
+                    occ_l,
+                    eff_prompt_area,
+                    pred_iou=p_iou,
+                    quality_source=self.cfg.quality_source,
+                )
+            self._hist_idx_by_frame_idx[f_idx] = len(self._history)
             self._history.append(
                 PastFrameRecord(
                     frame_idx=f_idx,
@@ -1400,72 +3240,214 @@ class SlidingWindowStreamingAdapter:
                     q_score=q_s,
                     occ_prob=occ_p,
                     pred_area_in=area_in,
+                    frame_640_u8=(cpu_chunk_640[k] if cpu_chunk_640 is not None else None),
                 )
             )
-            infos.append(
-                {
-                    "q_score": q_s,
-                    "occ_prob": occ_p,
-                    "pred_iou": p_iou,
-                    "pred_area_in": area_in,
-                    "window_len": int(window_len),
-                    "mem_indices": list(mem_frame_ids),
+            info_entry: dict[str, Any] = {
+                "q_score": q_s,
+                "occ_prob": occ_p,
+                "pred_iou": p_iou,
+                "pred_area_in": area_in,
+                "window_len": int(window_len),
+                "mem_indices": list(mem_frame_ids),
+            }
+            if p_peak_pre is not None:
+                info_entry["_hmm_pre_peak"] = p_peak_pre
+                info_entry["_hmm_pre_area"] = float(area_in)
+            if diag_cpu is not None:
+                info_entry["occ_diag"] = {
+                    dk: float(arr[k]) for dk, arr in diag_cpu.items() if math.isfinite(float(arr[k]))
                 }
-            )
+            infos.append(info_entry)
         return infos
 
     def step_chunk(
         self,
         frames_chunk_u8: Sequence[torch.Tensor],
         frame_indices: Sequence[int],
+        *,
+        frames_chunk_640_u8: Sequence[torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, list[dict[str, Any]]]:
         """Predict `N = len(frames_chunk_u8)` new frames using pinned prompt + selected past memory `M(t)`."""
         assert self._prompt_mask_f32 is not None
-        window_frames, cpu_chunk, mem_frame_ids = self._prepare_window(frames_chunk_u8, frame_indices)
-        n_new = len(cpu_chunk)
-        ml_all, ol_all, piou_all = self._forward_windows_tta_batch([window_frames], [self._prompt_mask_f32])
-        ml_new = ml_all[0, -n_new:].detach()
-        ol_new = ol_all[0, -n_new:].detach()
-        piou_new = piou_all[0, -n_new:].detach() if piou_all is not None else None
-        infos = self._commit_chunk_outputs(
-            cpu_chunk, frame_indices, mem_frame_ids, len(window_frames), ml_new, ol_new, piou_new
+        window_frames, cpu_chunk, mem_frame_ids, window_frames_640, cpu_chunk_640, win_fids = self._prepare_window(
+            frames_chunk_u8, frame_indices, frames_chunk_640_u8=frames_chunk_640_u8
         )
-        return ml_new.cpu(), ol_new.cpu(), infos
+        n_new = len(cpu_chunk)
+        has_640 = window_frames_640 is not None and self._prompt_mask_640_f32 is not None
+        batch_diag: dict[str, torch.Tensor] | None = {} if self.cfg.diag_occ_components else None
+        ml_all, ol_all, piou_all = self._forward_windows_tta_batch(
+            [window_frames],
+            [self._prompt_mask_f32],
+            adapters=[self],
+            n_new=n_new,
+            windows_640_u8=[window_frames_640] if has_640 else None,
+            prompts_640_f32=[self._prompt_mask_640_f32] if has_640 else None,  # type: ignore[list-item]
+            slice_to_n_new=True,
+            window_frame_ids_batch=[win_fids],
+            diag_out=batch_diag,
+        )
+        ml_slice = ml_all[:, -n_new:].detach()
+        ol_slice = ol_all[:, -n_new:].detach()
+        piou_slice = piou_all[:, -n_new:].detach() if piou_all is not None else None
+        stats_np = _compute_batched_frame_stats_device(ml_slice, ol_slice, piou_slice)
+        diag_cpu_0: dict[str, np.ndarray] | None = None
+        if batch_diag:
+            diag_cpu_0 = {
+                dk: dv[0, -n_new:].detach().to(device="cpu").numpy() for dk, dv in batch_diag.items()
+            }
+        ml_new = ml_slice[0]
+        ol_new_cpu = torch.from_numpy(stats_np[0, :, 0].astype(np.float32, copy=True))
+        infos = self._commit_chunk_outputs(
+            cpu_chunk,
+            frame_indices,
+            mem_frame_ids,
+            len(window_frames),
+            ml_new,
+            None,
+            None,
+            cpu_chunk_640=cpu_chunk_640,
+            precomputed_stats_np=stats_np[0],
+            diag_cpu=diag_cpu_0,
+        )
+        return ml_new.cpu(), ol_new_cpu, infos
 
     @staticmethod
     def step_chunk_group(
-        items: Sequence[tuple["SlidingWindowStreamingAdapter", Sequence[torch.Tensor], Sequence[int]]],
+        items: Sequence[Any],
     ) -> list[tuple[torch.Tensor, torch.Tensor, list[dict[str, Any]]]]:
         """Run multiple independent object adapters with identical window length in ONE batched GPU forward!"""
         if not items:
             return []
-        prepared = [ad._prepare_window(fr, fi) for ad, fr, fi in items]
+        unpacked: list[
+            tuple[SlidingWindowStreamingAdapter, Sequence[torch.Tensor], Sequence[int], Sequence[torch.Tensor] | None]
+        ] = []
+        for it in items:
+            if len(it) == 4:
+                unpacked.append((it[0], it[1], it[2], it[3]))
+            else:
+                unpacked.append((it[0], it[1], it[2], None))
+        prepared = [
+            ad._prepare_window(fr, fi, frames_chunk_640_u8=fr640) for ad, fr, fi, fr640 in unpacked
+        ]
         windows = [p[0] for p in prepared]
-        prompts = [ad._prompt_mask_f32 for ad, _, _ in items]
+        win_fids_batch = [p[5] for p in prepared]
+        prompts = [ad._prompt_mask_f32 for ad, _, _, _ in unpacked]
         assert all(p is not None for p in prompts)
-        lead = items[0][0]
-        ml_b, ol_b, piou_b = lead._forward_windows_tta_batch(windows, prompts)  # type: ignore[arg-type]
+        has_640_flags = [
+            (p[3] is not None and ad._prompt_mask_640_f32 is not None)
+            for (ad, _, _, _), p in zip(unpacked, prepared)
+        ]
+        has_all_640 = all(has_640_flags)
+        if any(has_640_flags) and not has_all_640:
+            raise RuntimeError(
+                "Mixed native-MS availability within step_chunk_group (P2-10 guard: refusing silent downgrade)"
+            )
+        windows_640 = [p[3] for p in prepared] if has_all_640 else None
+        prompts_640 = [ad._prompt_mask_640_f32 for ad, _, _, _ in unpacked] if has_all_640 else None
+        lead = unpacked[0][0]
+        adapters = [ad for ad, _, _, _ in unpacked]
+        n_new_values = [len(p[1]) for p in prepared]
+        if len(set(n_new_values)) != 1:
+            raise ValueError(
+                f"step_chunk_group requires identical n_new across all items, got {n_new_values}"
+            )
+        n_new_grp = n_new_values[0]
+        batch_diag: dict[str, torch.Tensor] | None = {} if lead.cfg.diag_occ_components else None
+        ml_b, ol_b, piou_b = lead._forward_windows_tta_batch(
+            windows,
+            prompts,  # type: ignore[arg-type]
+            adapters=adapters,
+            n_new=n_new_grp,
+            windows_640_u8=windows_640,  # type: ignore[arg-type]
+            prompts_640_f32=prompts_640,  # type: ignore[arg-type]
+            slice_to_n_new=True,
+            window_frame_ids_batch=win_fids_batch,
+            diag_out=batch_diag,
+        )
+        # S3c-2: ONE single batched D2H stats transfer for ALL B objects (eliminating ~32 per-object host syncs!)
+        ml_tail = ml_b[:, -n_new_grp:].detach()
+        ol_tail = ol_b[:, -n_new_grp:].detach()
+        piou_tail = piou_b[:, -n_new_grp:].detach() if piou_b is not None else None
+        stats_np = _compute_batched_frame_stats_device(ml_tail, ol_tail, piou_tail)
+        diag_cpu_batch: dict[str, np.ndarray] | None = None
+        if batch_diag:
+            diag_cpu_batch = {
+                dk: dv[:, -n_new_grp:].detach().to(device="cpu").numpy() for dk, dv in batch_diag.items()
+            }
+
         results: list[tuple[torch.Tensor, torch.Tensor, list[dict[str, Any]]]] = []
-        for bi, ((ad, _fr, fi), (win, cpu_ch, mem_ids)) in enumerate(zip(items, prepared)):
-            n_new = len(cpu_ch)
-            ml_new = ml_b[bi, -n_new:].detach()
-            ol_new = ol_b[bi, -n_new:].detach()
-            piou_new = piou_b[bi, -n_new:].detach() if piou_b is not None else None
-            infos = ad._commit_chunk_outputs(cpu_ch, fi, mem_ids, len(win), ml_new, ol_new, piou_new)
-            results.append((ml_new, ol_new.cpu(), infos))
+        for bi, ((ad, _fr, fi, _fr640), (win, cpu_ch, mem_ids, _win640, cpu_ch_640, _wfids)) in enumerate(
+            zip(unpacked, prepared)
+        ):
+            ml_new = ml_tail[bi]
+            ol_new_cpu = torch.from_numpy(stats_np[bi, :, 0].astype(np.float32, copy=True))
+            diag_bi = (
+                {dk: arr[bi] for dk, arr in diag_cpu_batch.items()}
+                if diag_cpu_batch is not None
+                else None
+            )
+            infos = ad._commit_chunk_outputs(
+                cpu_ch,
+                fi,
+                mem_ids,
+                len(win),
+                ml_new,
+                None,
+                None,
+                cpu_chunk_640=cpu_ch_640,
+                precomputed_stats_np=stats_np[bi],
+                diag_cpu=diag_bi,
+            )
+            results.append((ml_new, ol_new_cpu, infos))
         return results
 
     def step_strict(
-        self, frame_t_u8: torch.Tensor, frame_idx: int
+        self,
+        frame_t_u8: torch.Tensor,
+        frame_idx: int,
+        *,
+        frame_t_640_u8: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, float, dict[str, Any]]:
         """Strictly causal `N=1` step seeing ONLY `[frame_p, M(t) (< t), frame_t]`."""
-        ml, ol, infos = self.step_chunk([frame_t_u8], [int(frame_idx)])
+        ml, ol, infos = self.step_chunk(
+            [frame_t_u8],
+            [int(frame_idx)],
+            frames_chunk_640_u8=[frame_t_640_u8] if frame_t_640_u8 is not None else None,
+        )
         return ml[0], float(ol[0].item()), infos[0]
 
 
 # =============================================================================
 # 5. Multi-Object Merging & Isolated `infer_video()` (Zero GT Access!)
 # =============================================================================
+
+
+def merge_object_probs_logodds(
+    p_stack: torch.Tensor,
+    sorted_oids: Sequence[int],
+    *,
+    tau_mo: float = 0.85,
+) -> torch.Tensor:
+    """Patch-P6C `--stream-logodds-merge`: `(K+1)`-way Bayes log-odds soft-aggregation palette merge.
+
+    Computes background probability `P_0 = prod_k (1 - p_k)` and foreground shares
+    `P_k = (1 - P_0) * softmax_k(log(p_k / (1 - p_k)) / tau_mo)` (so `P_k ∝ (p_k / (1 - p_k))^(1/tau_mo)`
+    and `P_0 + sum_k P_k == 1`). Picks `argmax_k P_k` iff `max_k P_k >= P_0` else `0` (background),
+    with deterministic tie-breaking to lowest `object_id`.
+    """
+    dev = p_stack.device
+    pf = p_stack.float().clamp(0.0, 1.0)
+    p_bg = torch.prod(1.0 - pf, dim=0)  # (H, W)
+    eps = 1e-6
+    pc = pf.clamp(min=eps, max=1.0 - eps)
+    log_odds = torch.log(pc / (1.0 - pc))
+    inv_tau = 1.0 / max(1e-4, float(tau_mo))
+    fg_share = torch.softmax(log_odds * inv_tau, dim=0)  # (M, H, W)
+    p_fg = (1.0 - p_bg).unsqueeze(0) * fg_share  # (M, H, W)
+    max_fg, arg_idx = p_fg.max(dim=0)
+    oid_lut = torch.tensor(list(sorted_oids), device=dev, dtype=torch.uint8)
+    return torch.where(max_fg >= p_bg, oid_lut[arg_idx], torch.zeros_like(arg_idx, dtype=torch.uint8))
 
 
 def merge_object_probs_palette(
@@ -1501,6 +3483,7 @@ class FramePredMeta:
     window_len: int
     mem_indices: list[int]
     hmm_v3b_p: float | None = None
+    occ_diag: dict[str, Any] | None = None
 
 
 @dataclass
@@ -1536,17 +3519,41 @@ class _StreamingVideoRunner:
         *,
         mode: Literal["strict", "chunk4"] = "strict",
         img_size: int = 512,
+        ms_img_size: int = 0,
         enable_hmm_v3b: bool = False,
+        stream_hmm_v4: bool = False,
+        stream_inter_area: bool = False,
+        resize_policy: Literal["legacy", "anisotropic_area"] = "legacy",
+        stream_native_640: bool = False,
+        stream_logodds_merge: bool = False,
         save_png_dir: Path | None = None,
         io_workers: int = 8,
+        preloaded_frames: tuple[list[torch.Tensor], list[torch.Tensor] | None] | None = None,
+        replay_mem_map: Mapping[tuple[str, str, int], dict[int, list[int]]] | None = None,
+        use_device_frame_ring: bool = True,
+        use_rgb_stem_cache: bool = True,
+        frame_ring_capacity: int = 128,
+        stem_cache_capacity: int = 64,
     ) -> None:
         self.t0 = time.perf_counter()
         self.video_input = video_input
         self.adapter_factory = adapter_factory
         self.mode = mode
         self.img_size = int(img_size)
-        self.enable_hmm_v3b = bool(enable_hmm_v3b)
+        self.ms_img_size = int(ms_img_size)
+        self._eff_ms_size = resolve_ms_img_size(self.img_size, self.ms_img_size)
+        self.stream_hmm_v4 = bool(stream_hmm_v4)
+        self.enable_hmm_v3b = bool(enable_hmm_v3b or self.stream_hmm_v4)
+        self.stream_inter_area = bool(stream_inter_area)
+        self.resize_policy = resize_policy
+        self.stream_native_640 = bool(stream_native_640)
+        self.stream_logodds_merge = bool(stream_logodds_merge)
         self.save_png_dir = save_png_dir
+        self.replay_mem_map = replay_mem_map
+        self._use_device_frame_ring = bool(use_device_frame_ring)
+        self._use_rgb_stem_cache = bool(use_rgb_stem_cache)
+        self._frame_ring_capacity = int(frame_ring_capacity)
+        self._stem_cache_capacity = int(stem_cache_capacity)
 
         self.orig_h, self.orig_w = video_input.orig_hw
         self.n_frames = len(video_input.frame_paths)
@@ -1556,28 +3563,57 @@ class _StreamingVideoRunner:
         self.obj_by_id = {o.object_id: o for o in video_input.objects}
         self.obj_ids_sorted = sorted(self.obj_by_id.keys())
         self.prompt_idx_by_oid = {o.object_id: int(o.prompt_frame_idx) for o in video_input.objects}
+        self._pinned_prompt_indices = tuple(sorted(set(self.prompt_idx_by_oid.values())))
 
         self.adapters: dict[int, StreamingVOSAdapter] = {}
         self.hmm_states: dict[int, OnlineHMMv3bState] = {}
         self.prev_frame_u8_by_oid: dict[int, torch.Tensor] = {}
+        self.prev_frame_idx_by_oid: dict[int, int] = {}
+        # S3c-1: Video-level cache for FP64 `compute_causal_pair_corr` keyed by `(recording_key, prev_idx, cur_idx, res)`
+        self._pair_corr_cache: dict[tuple[str, int, int, tuple[int, int]], float] = {}
+        self._pair_corr_cache_hits: int = 0
+        self._pair_corr_cache_misses: int = 0
+        # S3c-3 & Stage-B shared per-video GPU/device caches (lazily initialized to match adapter device)
+        self._frame_ring: _VideoFrameDeviceRing | None = None
+        self._frame_ring_640: _VideoFrameDeviceRing | None = None
+        self._stem_cache: _VideoRGBStemCache | None = None
 
         self.indep_packed: dict[int, dict[int, np.ndarray]] = {oid: {} for oid in self.obj_ids_sorted}
         self.merged_packed: dict[int, dict[int, np.ndarray]] | None = (
             {oid: {} for oid in self.obj_ids_sorted} if video_input.allow_multi_object_merge else None
         )
         self.hmm_indep_packed: dict[int, dict[int, np.ndarray]] | None = (
-            {oid: {} for oid in self.obj_ids_sorted} if enable_hmm_v3b else None
+            {oid: {} for oid in self.obj_ids_sorted} if self.enable_hmm_v3b else None
         )
         self.hmm_merged_packed: dict[int, dict[int, np.ndarray]] | None = (
             {oid: {} for oid in self.obj_ids_sorted}
-            if (enable_hmm_v3b and video_input.allow_multi_object_merge)
+            if (self.enable_hmm_v3b and video_input.allow_multi_object_merge)
             else None
         )
         self.frame_meta: dict[int, dict[int, FramePredMeta]] = {oid: {} for oid in self.obj_ids_sorted}
         self.n_forwards = 0
 
-        # Preload & resize all frames ONCE in parallel using OpenCV (cv2.setNumThreads(1) -> zero thread contention!)
-        self.all_frames_u8 = preload_video_frames_u8(video_input.frame_paths, self.img_size, max_workers=io_workers)
+        # Preload & resize all frames ONCE in parallel using OpenCV (or reuse S3c-3 async prefetch!)
+        self.all_frames_640_u8: list[torch.Tensor] | None = None
+        if preloaded_frames is not None:
+            self.all_frames_u8, self.all_frames_640_u8 = preloaded_frames
+        elif self.stream_native_640:
+            self.all_frames_u8, self.all_frames_640_u8 = preload_video_frames_u8_pair(
+                video_input.frame_paths,
+                self.img_size,
+                self._eff_ms_size,
+                max_workers=io_workers,
+                use_inter_area=self.stream_inter_area,
+                resize_policy=self.resize_policy,
+            )
+        else:
+            self.all_frames_u8 = preload_video_frames_u8(
+                video_input.frame_paths,
+                self.img_size,
+                max_workers=io_workers,
+                use_inter_area=self.stream_inter_area,
+                resize_policy=self.resize_policy,
+            )
         self.t_cur = 0
         self._cur_t_end = 0
         self._cur_chunk_indices: list[int] = []
@@ -1604,11 +3640,11 @@ class _StreamingVideoRunner:
     def _upsample_and_pack_frame_objects(
         self,
         raw_logits_by_oid: Mapping[int, torch.Tensor],
-        hmm_params_by_oid: Mapping[int, tuple[float, bool]],
+        hmm_params_by_oid: Mapping[int, tuple[float, bool] | tuple[float, bool, float]],
         prompt_masks_by_oid: Mapping[int, np.ndarray],
         frame_idx: int,
     ) -> None:
-        """Upsample 512^2 logits -> native `(orig_h, orig_w)` & bitpack on GPU (8x less PCIe, zero CPU packbits!)."""
+        """Upsample 512^2/640^2 logits -> native `(orig_h, orig_w)` & bitpack on GPU (8x less PCIe, zero CPU packbits!)."""
         oids = sorted(raw_logits_by_oid.keys())
         if not oids:
             return
@@ -1647,9 +3683,12 @@ class _StreamingVideoRunner:
                 order = sorted(range(len(all_merge_oids)), key=lambda i: all_merge_oids[i])
                 sorted_oids = [all_merge_oids[i] for i in order]
                 p_stack = torch.stack([all_merge_probs[i] for i in order], dim=0)  # (M, H, W)
-                max_p, arg_idx = p_stack.max(dim=0)  # ties break to lowest index -> lowest oid!
-                oid_lut = torch.tensor(sorted_oids, device=dev, dtype=torch.uint8)
-                pal_t = torch.where(max_p >= 0.5, oid_lut[arg_idx], torch.zeros_like(arg_idx, dtype=torch.uint8))
+                if self.stream_logodds_merge:
+                    pal_t = merge_object_probs_logodds(p_stack, sorted_oids, tau_mo=0.85)
+                else:
+                    max_p, arg_idx = p_stack.max(dim=0)  # ties break to lowest index -> lowest oid!
+                    oid_lut = torch.tensor(sorted_oids, device=dev, dtype=torch.uint8)
+                    pal_t = torch.where(max_p >= 0.5, oid_lut[arg_idx], torch.zeros_like(arg_idx, dtype=torch.uint8))
                 oids_t = torch.tensor(oids, device=dev, dtype=torch.uint8).view(len(oids), 1, 1)
                 merged_packed_list = pack_bool_masks_tensor(pal_t.unsqueeze(0) == oids_t)
                 for oi, oid in enumerate(oids):
@@ -1658,9 +3697,12 @@ class _StreamingVideoRunner:
                     self._maybe_save_png(frame_idx, pal_t.to(device="cpu").numpy())
         elif self.save_png_dir is not None:
             indep_b_cpu = indep_bool_t.to(device="cpu").numpy()
-            self._maybe_save_png(frame_idx, {oid: indep_b_cpu[oi] for oi, oid in enumerate(oids)})
+            out_png_map = {oid: indep_b_cpu[oi] for oi, oid in enumerate(oids)}
+            for p_oid, pm_np in sorted(prompt_masks_by_oid.items()):
+                out_png_map[p_oid] = np.asarray(pm_np, dtype=bool)
+            self._maybe_save_png(frame_idx, out_png_map)
 
-        # Optional online causal HMM-v3b
+        # Optional online causal HMM-v3b / HMM-v4
         if self.enable_hmm_v3b:
             assert self.hmm_indep_packed is not None
             scales = torch.tensor(
@@ -1669,6 +3711,16 @@ class _StreamingVideoRunner:
                 dtype=torch.float32,
             ).view(len(oids), 1, 1)
             probs_hmm = probs_nat * scales
+            if self.stream_hmm_v4:
+                # Patch-P6C `--stream-hmm-v4`: p_hmm-conditioned speckle suppression (`p_hmm < 0.48 and area_frac < 5e-4`)
+                p_hmm_vec = torch.tensor(
+                    [float(hmm_params_by_oid[oid][2]) if len(hmm_params_by_oid[oid]) >= 3 else 1.0 for oid in oids],
+                    device=dev,
+                    dtype=torch.float32,
+                )
+                area_frac_vec = (probs_hmm >= 0.5).float().mean(dim=(-2, -1))
+                keep_speckle = ~((p_hmm_vec < 0.48) & (area_frac_vec < 5e-4))
+                probs_hmm = probs_hmm * keep_speckle.to(dtype=probs_hmm.dtype).view(len(oids), 1, 1)
             hmm_packed_list = pack_bool_masks_tensor(probs_hmm >= 0.5)
             for oi, oid in enumerate(oids):
                 self.hmm_indep_packed[oid][frame_idx] = hmm_packed_list[oi]
@@ -1686,15 +3738,48 @@ class _StreamingVideoRunner:
                     order = sorted(range(len(all_h_oids)), key=lambda i: all_h_oids[i])
                     sorted_oids = [all_h_oids[i] for i in order]
                     p_stack = torch.stack([all_h_probs[i] for i in order], dim=0)
-                    max_p, arg_idx = p_stack.max(dim=0)
-                    oid_lut = torch.tensor(sorted_oids, device=dev, dtype=torch.uint8)
-                    pal_h = torch.where(max_p >= 0.5, oid_lut[arg_idx], torch.zeros_like(arg_idx, dtype=torch.uint8))
+                    if self.stream_logodds_merge:
+                        pal_h = merge_object_probs_logodds(p_stack, sorted_oids, tau_mo=0.85)
+                    else:
+                        max_p, arg_idx = p_stack.max(dim=0)
+                        oid_lut = torch.tensor(sorted_oids, device=dev, dtype=torch.uint8)
+                        pal_h = torch.where(max_p >= 0.5, oid_lut[arg_idx], torch.zeros_like(arg_idx, dtype=torch.uint8))
                     oids_t = torch.tensor(oids, device=dev, dtype=torch.uint8).view(len(oids), 1, 1)
                     hmm_merged_list = pack_bool_masks_tensor(pal_h.unsqueeze(0) == oids_t)
                     for oi, oid in enumerate(oids):
                         self.hmm_merged_packed[oid][frame_idx] = hmm_merged_list[oi]
 
-    def prepare_next_step(self) -> list[tuple[int, StreamingVOSAdapter, list[torch.Tensor], list[int]]]:
+    def _ensure_video_caches_for_adapter(self, ad: SlidingWindowStreamingAdapter) -> None:
+        if self._use_device_frame_ring and ad.cfg.use_device_frame_ring:
+            if self._frame_ring is None:
+                cap = max(int(self._frame_ring_capacity), int(ad.cfg.frame_ring_capacity))
+                self._frame_ring = _VideoFrameDeviceRing(
+                    device=ad.device,
+                    img_size=self.img_size,
+                    capacity=cap,
+                    pinned_indices=self._pinned_prompt_indices,
+                )
+            if self.all_frames_640_u8 is not None and self._frame_ring_640 is None:
+                cap = max(int(self._frame_ring_capacity), int(ad.cfg.frame_ring_capacity))
+                self._frame_ring_640 = _VideoFrameDeviceRing(
+                    device=ad.device,
+                    img_size=self._eff_ms_size,
+                    capacity=cap,
+                    pinned_indices=self._pinned_prompt_indices,
+                )
+        if (
+            self._use_rgb_stem_cache
+            and ad.cfg.use_rgb_stem_cache
+            and ad._supports_cached_rgb_stem
+            and self._stem_cache is None
+        ):
+            sc_cap = max(int(self._stem_cache_capacity), int(ad.cfg.stem_cache_capacity))
+            self._stem_cache = _VideoRGBStemCache(
+                capacity=sc_cap,
+                pinned_indices=self._pinned_prompt_indices,
+            )
+
+    def prepare_next_step(self) -> list[tuple[int, StreamingVOSAdapter, list[torch.Tensor], list[int], list[torch.Tensor] | None]]:
         """Initialize any object prompted at `t_cur` and return pending object step tasks for this chunk."""
         t_end = min(self.n_frames, self.t_cur + self.chunk_n)
         for oid, p_idx in self.prompt_idx_by_oid.items():
@@ -1703,24 +3788,62 @@ class _StreamingVideoRunner:
 
         chunk_indices = list(range(self.t_cur, t_end))
         chunk_frames_u8 = [self.all_frames_u8[i] for i in chunk_indices]
+        chunk_frames_640_u8 = (
+            [self.all_frames_640_u8[i] for i in chunk_indices]
+            if self.all_frames_640_u8 is not None
+            else None
+        )
 
         newly_started: set[int] = set()
         for oid in self.obj_ids_sorted:
             if oid not in self.adapters and self.prompt_idx_by_oid[oid] == self.t_cur:
                 ad = self.adapter_factory()
                 pm_in = resize_mask_bool_to_square(self.obj_by_id[oid].prompt_mask, self.img_size)
-                ad.reset(chunk_frames_u8[0], pm_in, prompt_frame_idx=self.t_cur)
+                if isinstance(ad, SlidingWindowStreamingAdapter):
+                    self._ensure_video_caches_for_adapter(ad)
+                    replay_for_oid: dict[int, list[int]] | None = None
+                    replay_eval_set: set[int] | None = None
+                    if self.replay_mem_map is not None:
+                        track_key = (self.video_input.dataset, self.video_input.video_id, int(oid))
+                        replay_eval_set = {fi for fi in self.eval_set if fi > self.t_cur}
+                        replay_for_oid = self.replay_mem_map.get(track_key)
+                        if replay_for_oid is None and replay_eval_set:
+                            raise KeyError(
+                                f"Missing track {track_key} in --replay-mem-jsonl "
+                                f"({len(replay_eval_set)} scored frames expected)"
+                            )
+                    ad.attach_video_caches(
+                        frame_ring=self._frame_ring,
+                        frame_ring_640=self._frame_ring_640,
+                        all_frames_u8=self.all_frames_u8,
+                        all_frames_640_u8=self.all_frames_640_u8,
+                        stem_cache=self._stem_cache,
+                        replay_mem_by_frame=replay_for_oid,
+                        replay_eval_set=replay_eval_set,
+                    )
+                if chunk_frames_640_u8 is not None and isinstance(ad, SlidingWindowStreamingAdapter):
+                    pm_640 = resize_mask_bool_to_square(self.obj_by_id[oid].prompt_mask, self._eff_ms_size)
+                    ad.reset(
+                        chunk_frames_u8[0],
+                        pm_in,
+                        prompt_frame_idx=self.t_cur,
+                        frame_p_640_u8=chunk_frames_640_u8[0],
+                        prompt_mask_p_640_f32=pm_640,
+                    )
+                else:
+                    ad.reset(chunk_frames_u8[0], pm_in, prompt_frame_idx=self.t_cur)
                 self.adapters[oid] = ad
                 self.prev_frame_u8_by_oid[oid] = chunk_frames_u8[0]
+                self.prev_frame_idx_by_oid[oid] = self.t_cur
                 if self.enable_hmm_v3b:
-                    self.hmm_states[oid] = OnlineHMMv3bState()
+                    self.hmm_states[oid] = OnlineHMMv3bState(v4=self.stream_hmm_v4)
                 newly_started.add(oid)
 
         self._cur_t_end = t_end
         self._cur_chunk_indices = chunk_indices
         self._cur_newly_started = newly_started
 
-        step_tasks: list[tuple[int, StreamingVOSAdapter, list[torch.Tensor], list[int]]] = []
+        step_tasks: list[tuple[int, StreamingVOSAdapter, list[torch.Tensor], list[int], list[torch.Tensor] | None]] = []
         for oid in self.obj_ids_sorted:
             if oid not in self.adapters:
                 continue
@@ -1728,7 +3851,8 @@ class _StreamingVideoRunner:
             sub_indices = chunk_indices[start_off:]
             if not sub_indices:
                 continue
-            step_tasks.append((oid, self.adapters[oid], chunk_frames_u8[start_off:], sub_indices))
+            sub_frames_640 = chunk_frames_640_u8[start_off:] if chunk_frames_640_u8 is not None else None
+            step_tasks.append((oid, self.adapters[oid], chunk_frames_u8[start_off:], sub_indices, sub_frames_640))
         return step_tasks
 
     def commit_step_outputs(
@@ -1737,7 +3861,7 @@ class _StreamingVideoRunner:
     ) -> None:
         """Consume model outputs for this chunk, run online GPU upsample/merge/bitpack, and advance `t_cur`."""
         per_frame_raw_logits: dict[int, dict[int, torch.Tensor]] = defaultdict(dict)
-        per_frame_hmm_params: dict[int, dict[int, tuple[float, bool]]] = defaultdict(dict)
+        per_frame_hmm_params: dict[int, dict[int, tuple[float, bool, float]]] = defaultdict(dict)
 
         for oid, sub_frames, sub_indices, ml_chunk, ol_chunk, infos in step_outputs:
             for k, f_idx in enumerate(sub_indices):
@@ -1745,19 +3869,46 @@ class _StreamingVideoRunner:
                 ml_k = ml_chunk[k]
                 ol_k = float(ol_chunk[k].item())
                 info_k = infos[k]
+                prev_idx = self.prev_frame_idx_by_oid[oid]
 
                 hmm_p: float | None = None
                 hmm_knee = 1.0
                 hmm_empty = False
                 if self.enable_hmm_v3b:
-                    c_adj = compute_causal_pair_corr(self.prev_frame_u8_by_oid[oid], cur_f_u8)
-                    hmm_p, hmm_knee, hmm_empty = self.hmm_states[oid].step(ol_k, ml_k, c_adj)
+                    res_hw = (int(cur_f_u8.shape[-2]), int(cur_f_u8.shape[-1]))
+                    ckey = (self.video_input.recording_key, prev_idx, int(f_idx), res_hw)
+                    c_adj = self._pair_corr_cache.get(ckey)
+                    if c_adj is None:
+                        self._pair_corr_cache_misses += 1
+                        c_adj = compute_causal_pair_corr(self.prev_frame_u8_by_oid[oid], cur_f_u8)
+                        self._pair_corr_cache[ckey] = c_adj
+                    else:
+                        self._pair_corr_cache_hits += 1
+                    pre_peak = info_k.get("_hmm_pre_peak")
+                    pre_area = info_k.get("_hmm_pre_area")
+                    hmm_p, hmm_knee, hmm_empty = self.hmm_states[oid].step(
+                        ol_k,
+                        ml_k,
+                        c_adj,
+                        precomputed_peak=(float(pre_peak) if pre_peak is not None else None),
+                        precomputed_area=(float(pre_area) if pre_area is not None else None),
+                        is_finite_checked=("_hmm_pre_peak" in info_k),
+                    )
                 self.prev_frame_u8_by_oid[oid] = cur_f_u8
+                self.prev_frame_idx_by_oid[oid] = int(f_idx)
 
                 if f_idx in self.eval_set and f_idx > self.prompt_idx_by_oid[oid]:
                     per_frame_raw_logits[f_idx][oid] = ml_k
                     if self.enable_hmm_v3b:
-                        per_frame_hmm_params[f_idx][oid] = (hmm_knee, hmm_empty)
+                        per_frame_hmm_params[f_idx][oid] = (hmm_knee, hmm_empty, float(hmm_p if hmm_p is not None else 1.0))
+                    occ_diag_d: dict[str, Any] | None = None
+                    if "occ_diag" in info_k:
+                        occ_diag_d = dict(info_k["occ_diag"])
+                        if self.enable_hmm_v3b:
+                            occ_diag_d["hmm_knee"] = float(hmm_knee)
+                            occ_diag_d["hmm_empty"] = bool(hmm_empty)
+                            occ_diag_d["hmm_is_reapp"] = bool(self.hmm_states[oid].last_is_reapp)
+                            occ_diag_d["hmm_empty_reason"] = str(self.hmm_states[oid].last_empty_reason)
                     self.frame_meta[oid][f_idx] = FramePredMeta(
                         occ_prob=float(info_k["occ_prob"]),
                         q_score=float(info_k["q_score"]),
@@ -1765,16 +3916,35 @@ class _StreamingVideoRunner:
                         window_len=int(info_k["window_len"]),
                         mem_indices=list(info_k["mem_indices"]),
                         hmm_v3b_p=hmm_p,
+                        occ_diag=occ_diag_d,
                     )
 
         for f_idx in self._cur_chunk_indices:
-            if f_idx not in self.eval_set or f_idx not in per_frame_raw_logits:
+            if f_idx not in self.eval_set:
                 continue
             prompt_masks_here = (
                 {oid: self.obj_by_id[oid].prompt_mask for oid in self._cur_newly_started}
                 if f_idx == self.t_cur and self._cur_newly_started
                 else {}
             )
+            if f_idx not in per_frame_raw_logits:
+                # SU-7c: Export prompt-only frames (e.g. `00000.png`) when `--save-png` is active!
+                if self.save_png_dir is not None and prompt_masks_here:
+                    if self.video_input.allow_multi_object_merge:
+                        pal_p = np.zeros((self.orig_h, self.orig_w), dtype=np.uint8)
+                        # Lowest object_id wins ties deterministically (matching merge_object_probs_palette)
+                        for p_oid in sorted(prompt_masks_here.keys(), reverse=True):
+                            pal_p[np.asarray(prompt_masks_here[p_oid], dtype=bool)] = np.uint8(p_oid)
+                        self._maybe_save_png(f_idx, pal_p)
+                    else:
+                        self._maybe_save_png(
+                            f_idx,
+                            {
+                                p_oid: np.asarray(pm_b, dtype=bool)
+                                for p_oid, pm_b in sorted(prompt_masks_here.items())
+                            },
+                        )
+                continue
             self._upsample_and_pack_frame_objects(
                 per_frame_raw_logits[f_idx],
                 per_frame_hmm_params.get(f_idx, {}),
@@ -1782,13 +3952,28 @@ class _StreamingVideoRunner:
                 f_idx,
             )
 
+        if self._stem_cache is not None:
+            self._stem_cache.clear_step_f2()
         self.t_cur = self._cur_t_end
 
     def finalize(self) -> VideoInferenceResult:
-        """Build final `VideoInferenceResult` and immediately release preloaded RGB frames & adapter histories."""
+        """Build final `VideoInferenceResult` and immediately release preloaded RGB frames & device caches."""
         self.all_frames_u8.clear()
+        if self.all_frames_640_u8 is not None:
+            self.all_frames_640_u8.clear()
         self.adapters.clear()
         self.prev_frame_u8_by_oid.clear()
+        self.prev_frame_idx_by_oid.clear()
+        self._pair_corr_cache.clear()
+        if self._frame_ring is not None:
+            self._frame_ring.clear()
+            self._frame_ring = None
+        if self._frame_ring_640 is not None:
+            self._frame_ring_640.clear()
+            self._frame_ring_640 = None
+        if self._stem_cache is not None:
+            self._stem_cache.clear()
+            self._stem_cache = None
         return VideoInferenceResult(
             dataset=self.video_input.dataset,
             video_id=self.video_input.video_id,
@@ -1815,104 +4000,160 @@ def iter_infer_videos_batched(
     *,
     mode: Literal["strict", "chunk4"] = "strict",
     img_size: int = 512,
+    ms_img_size: int = 0,
     enable_hmm_v3b: bool = False,
+    stream_hmm_v4: bool = False,
+    stream_inter_area: bool = False,
+    resize_policy: Literal["legacy", "anisotropic_area"] = "legacy",
+    stream_native_640: bool = False,
+    stream_logodds_merge: bool = False,
     save_png_dir: Path | None = None,
     video_batch: int = 4,
     max_batch_objs: int = 8,
     io_workers: int = 8,
+    replay_mem_map: Mapping[tuple[str, str, int], dict[int, list[int]]] | None = None,
+    use_device_frame_ring: bool = True,
+    use_rgb_stem_cache: bool = True,
+    frame_ring_capacity: int = 128,
+    stem_cache_capacity: int = 64,
+    async_preload: bool = True,
 ) -> Any:
     """Run strictly GT-isolated streaming inference over a sequence of videos using a rolling multi-video batch pool.
 
     Yields `(input_idx, VideoInferenceResult)` as each video finishes, batching independent
     `SlidingWindowStreamingAdapter` objects sharing identical `(model, cfg, window_len, n_new)`
     into unified GPU forwards of size `<= max_batch_objs` (~2.15x faster on 1-object videos, 0 cross-video leakage).
+    Includes `S3c-3` 1-thread bounded background video preload overlapping next-video JPEG decode with GPU compute.
     """
     v_cap = max(1, int(video_batch))
     b_cap = max(1, int(max_batch_objs))
+    eff_ms_size = resolve_ms_img_size(int(img_size), int(ms_img_size))
     next_q = 0
     n_total = len(video_inputs)
     active: list[tuple[int, _StreamingVideoRunner]] = []
 
+    use_bg_prefetch = bool(async_preload and n_total > v_cap)
+    prefetch_pool: ThreadPoolExecutor | None = ThreadPoolExecutor(max_workers=1) if use_bg_prefetch else None
+    prefetch_fut: tuple[int, Future[tuple[list[torch.Tensor], list[torch.Tensor] | None]]] | None = None
+
+    def _preload_video_frames(vin: VideoInferenceInput) -> tuple[list[torch.Tensor], list[torch.Tensor] | None]:
+        if stream_native_640:
+            lo, hi = preload_video_frames_u8_pair(
+                vin.frame_paths,
+                int(img_size),
+                eff_ms_size,
+                max_workers=io_workers,
+                use_inter_area=bool(stream_inter_area),
+                resize_policy=resize_policy,
+            )
+            return lo, hi
+        lo = preload_video_frames_u8(
+            vin.frame_paths,
+            int(img_size),
+            max_workers=io_workers,
+            use_inter_area=bool(stream_inter_area),
+            resize_policy=resize_policy,
+        )
+        return lo, None
+
+    def _schedule_prefetch() -> None:
+        nonlocal prefetch_fut
+        if prefetch_pool is not None and prefetch_fut is None and next_q < n_total:
+            prefetch_fut = (next_q, prefetch_pool.submit(_preload_video_frames, video_inputs[next_q]))
+
     def _refill() -> None:
-        nonlocal next_q
+        nonlocal next_q, prefetch_fut
         while len(active) < v_cap and next_q < n_total:
             idx = next_q
             next_q += 1
+            preloaded: tuple[list[torch.Tensor], list[torch.Tensor] | None] | None = None
+            if prefetch_fut is not None and prefetch_fut[0] == idx:
+                preloaded = prefetch_fut[1].result()
+                prefetch_fut = None
             runner = _StreamingVideoRunner(
                 video_inputs[idx],
                 adapter_factory,
                 mode=mode,
                 img_size=img_size,
+                ms_img_size=ms_img_size,
                 enable_hmm_v3b=enable_hmm_v3b,
+                stream_hmm_v4=stream_hmm_v4,
+                stream_inter_area=stream_inter_area,
+                resize_policy=resize_policy,
+                stream_native_640=stream_native_640,
+                stream_logodds_merge=stream_logodds_merge,
                 save_png_dir=save_png_dir,
                 io_workers=io_workers,
+                preloaded_frames=preloaded,
+                replay_mem_map=replay_mem_map,
+                use_device_frame_ring=use_device_frame_ring,
+                use_rgb_stem_cache=use_rgb_stem_cache,
+                frame_ring_capacity=frame_ring_capacity,
+                stem_cache_capacity=stem_cache_capacity,
             )
             active.append((idx, runner))
+        _schedule_prefetch()
 
-    _refill()
-    while active:
-        batch_groups: dict[
-            tuple[Any, ...],
-            list[tuple[int, int, SlidingWindowStreamingAdapter, list[torch.Tensor], list[int]]],
-        ] = defaultdict(list)
-        single_tasks: list[tuple[int, int, StreamingVOSAdapter, list[torch.Tensor], list[int]]] = []
-        outputs_by_slot: list[
-            list[tuple[int, list[torch.Tensor], list[int], torch.Tensor, torch.Tensor, list[dict[str, Any]]]]
-        ] = [[] for _ in range(len(active))]
-
-        for slot_i, (_v_idx, runner) in enumerate(active):
-            step_tasks = runner.prepare_next_step()
-            for oid, ad, sub_fr, sub_idx in step_tasks:
-                if isinstance(ad, SlidingWindowStreamingAdapter):
-                    max_mem = ad.cfg.window_size - 1 - len(sub_fr)
-                    mem_len = len(
-                        select_memory_indices(
-                            ad._history,
-                            max_mem=max_mem,
-                            mem_recent=ad.cfg.mem_recent,
-                            mem_min_gap=ad.cfg.mem_min_gap,
-                            policy=ad.cfg.mem_policy,
-                            mem_num_key=ad.cfg.mem_num_key,
-                        )
-                    )
-                    gkey = (id(ad.model), ad.cfg, 1 + mem_len + len(sub_fr), len(sub_fr))
-                    batch_groups[gkey].append((slot_i, oid, ad, sub_fr, sub_idx))
-                else:
-                    single_tasks.append((slot_i, oid, ad, sub_fr, sub_idx))
-
-        for grp in batch_groups.values():
-            for off in range(0, len(grp), b_cap):
-                sub_grp = grp[off : off + b_cap]
-                grp_res = SlidingWindowStreamingAdapter.step_chunk_group(
-                    [(ad, sfr, sidx) for _, _, ad, sfr, sidx in sub_grp]
-                )
-                for (slot_i, oid, _ad, sfr, sidx), (ml_ch, ol_ch, infos) in zip(sub_grp, grp_res):
-                    active[slot_i][1].n_forwards += 1
-                    outputs_by_slot[slot_i].append((oid, sfr, sidx, ml_ch, ol_ch, infos))
-
-        for slot_i, oid, ad, sub_frames, sub_indices in single_tasks:
-            if mode == "strict" and len(sub_frames) == 1:
-                ml_1, ol_1, info_1 = ad.step_strict(sub_frames[0], sub_indices[0])
-                ml_chunk = ml_1.unsqueeze(0)
-                ol_chunk = torch.tensor([ol_1], dtype=torch.float32)
-                infos = [info_1]
-            else:
-                ml_chunk, ol_chunk, infos = ad.step_chunk(sub_frames, sub_indices)
-            active[slot_i][1].n_forwards += 1
-            outputs_by_slot[slot_i].append((oid, sub_frames, sub_indices, ml_chunk, ol_chunk, infos))
-
-        finished: list[tuple[int, VideoInferenceResult]] = []
-        still_active: list[tuple[int, _StreamingVideoRunner]] = []
-        for slot_i, (v_idx, runner) in enumerate(active):
-            runner.commit_step_outputs(outputs_by_slot[slot_i])
-            if runner.is_done:
-                finished.append((v_idx, runner.finalize()))
-            else:
-                still_active.append((v_idx, runner))
-        active = still_active
-        for item in finished:
-            yield item
+    try:
         _refill()
+        while active:
+            batch_groups: dict[
+                tuple[Any, ...],
+                list[tuple[int, int, SlidingWindowStreamingAdapter, list[torch.Tensor], list[int], list[torch.Tensor] | None]],
+            ] = defaultdict(list)
+            single_tasks: list[tuple[int, int, StreamingVOSAdapter, list[torch.Tensor], list[int]]] = []
+            outputs_by_slot: list[
+                list[tuple[int, list[torch.Tensor], list[int], torch.Tensor, torch.Tensor, list[dict[str, Any]]]]
+            ] = [[] for _ in range(len(active))]
+
+            for slot_i, (_v_idx, runner) in enumerate(active):
+                step_tasks = runner.prepare_next_step()
+                for oid, ad, sub_fr, sub_idx, sub_fr640 in step_tasks:
+                    if isinstance(ad, SlidingWindowStreamingAdapter):
+                        # Uses cached selection + honors --replay-mem-jsonl & incremental two_timescale!
+                        mem_len = len(ad.select_mem_indices_for_step(sub_idx))
+                        has_alf_carry = bool(ad._alf_active and len(sub_fr) == 1 and bool(ad._alf_prev_by_view))
+                        gkey = (id(ad.model), ad.cfg, 1 + mem_len + len(sub_fr), len(sub_fr), has_alf_carry)
+                        batch_groups[gkey].append((slot_i, oid, ad, sub_fr, sub_idx, sub_fr640))
+                    else:
+                        single_tasks.append((slot_i, oid, ad, sub_fr, sub_idx))
+
+            for grp in batch_groups.values():
+                for off in range(0, len(grp), b_cap):
+                    sub_grp = grp[off : off + b_cap]
+                    grp_res = SlidingWindowStreamingAdapter.step_chunk_group(
+                        [(ad, sfr, sidx, sfr640) for _, _, ad, sfr, sidx, sfr640 in sub_grp]
+                    )
+                    for (slot_i, oid, _ad, sfr, sidx, _sfr640), (ml_ch, ol_ch, infos) in zip(sub_grp, grp_res):
+                        active[slot_i][1].n_forwards += 1
+                        outputs_by_slot[slot_i].append((oid, sfr, sidx, ml_ch, ol_ch, infos))
+
+            for slot_i, oid, ad, sub_frames, sub_indices in single_tasks:
+                if mode == "strict" and len(sub_frames) == 1:
+                    ml_1, ol_1, info_1 = ad.step_strict(sub_frames[0], sub_indices[0])
+                    ml_chunk = ml_1.unsqueeze(0)
+                    ol_chunk = torch.tensor([ol_1], dtype=torch.float32)
+                    infos = [info_1]
+                else:
+                    ml_chunk, ol_chunk, infos = ad.step_chunk(sub_frames, sub_indices)
+                active[slot_i][1].n_forwards += 1
+                outputs_by_slot[slot_i].append((oid, sub_frames, sub_indices, ml_chunk, ol_chunk, infos))
+
+            finished: list[tuple[int, VideoInferenceResult]] = []
+            still_active: list[tuple[int, _StreamingVideoRunner]] = []
+            for slot_i, (v_idx, runner) in enumerate(active):
+                runner.commit_step_outputs(outputs_by_slot[slot_i])
+                if runner.is_done:
+                    finished.append((v_idx, runner.finalize()))
+                else:
+                    still_active.append((v_idx, runner))
+            active = still_active
+            for item in finished:
+                yield item
+            _refill()
+    finally:
+        if prefetch_pool is not None:
+            prefetch_pool.shutdown(wait=True, cancel_futures=True)
 
 
 def infer_video(
@@ -1921,10 +4162,21 @@ def infer_video(
     *,
     mode: Literal["strict", "chunk4"] = "strict",
     img_size: int = 512,
+    ms_img_size: int = 0,
     enable_hmm_v3b: bool = False,
+    stream_hmm_v4: bool = False,
+    stream_inter_area: bool = False,
+    resize_policy: Literal["legacy", "anisotropic_area"] = "legacy",
+    stream_native_640: bool = False,
+    stream_logodds_merge: bool = False,
     save_png_dir: Path | None = None,
     max_batch_objs: int = 8,
     io_workers: int = 8,
+    replay_mem_map: Mapping[tuple[str, str, int], dict[int, list[int]]] | None = None,
+    use_device_frame_ring: bool = True,
+    use_rgb_stem_cache: bool = True,
+    frame_ring_capacity: int = 128,
+    stem_cache_capacity: int = 64,
 ) -> VideoInferenceResult:
     """Run strictly GT-isolated streaming inference for ALL objects of one video.
 
@@ -1936,11 +4188,23 @@ def infer_video(
         adapter_factory,
         mode=mode,
         img_size=img_size,
+        ms_img_size=ms_img_size,
         enable_hmm_v3b=enable_hmm_v3b,
+        stream_hmm_v4=stream_hmm_v4,
+        stream_inter_area=stream_inter_area,
+        resize_policy=resize_policy,
+        stream_native_640=stream_native_640,
+        stream_logodds_merge=stream_logodds_merge,
         save_png_dir=save_png_dir,
         video_batch=1,
         max_batch_objs=max_batch_objs,
         io_workers=io_workers,
+        replay_mem_map=replay_mem_map,
+        use_device_frame_ring=use_device_frame_ring,
+        use_rgb_stem_cache=use_rgb_stem_cache,
+        frame_ring_capacity=frame_ring_capacity,
+        stem_cache_capacity=stem_cache_capacity,
+        async_preload=False,
     ):
         return res
     raise RuntimeError("Unreachable: empty iter_infer_videos_batched result")
@@ -2334,9 +4598,58 @@ def score_video(
     h, w = int(result.orig_hw[0]), int(result.orig_hw[1])
     bound_pix = max(1, int(bound_th) if bound_th >= 1.0 else int(math.ceil(bound_th * math.hypot(h, w))))
 
+    if result.allow_multi_object_merge and result.merged_masks_packed is None:
+        raise RuntimeError("SU-7a completeness violation: missing merged masks")
+    if result.allow_multi_object_merge and (result.hmm_indep_masks_packed is None) != (result.hmm_merged_masks_packed is None):
+        raise RuntimeError("SU-7a completeness violation: missing HMM mask collection")
     for oid in sorted(result.object_prompts.keys()):
         p_idx = int(result.object_prompts[oid])
-        scored_indices = [i for i in result.eval_frame_indices if i > p_idx and i in result.indep_masks_packed[oid]]
+        expected_indices = [i for i in result.eval_frame_indices if i > p_idx]
+        indep_map = result.indep_masks_packed.get(oid, {})
+        actual_indep = [i for i in expected_indices if i in indep_map]
+        if actual_indep != expected_indices:
+            missing_f = sorted(set(expected_indices) - set(actual_indep))
+            raise RuntimeError(
+                f"SU-7a completeness violation in score_video for {result.dataset}:{result.video_id} "
+                f"oid={oid} (indep): actual={len(actual_indep)} != expected={len(expected_indices)} "
+                f"(missing sample={missing_f[:10]})"
+            )
+        meta_map = result.frame_meta.get(oid, {})
+        missing_meta = [i for i in expected_indices if i not in meta_map]
+        if missing_meta:
+            raise RuntimeError(
+                f"SU-7a completeness violation in score_video for {result.dataset}:{result.video_id} "
+                f"oid={oid} (frame_meta): missing {len(missing_meta)}/{len(expected_indices)} "
+                f"(sample={missing_meta[:10]})"
+            )
+        if result.allow_multi_object_merge and result.merged_masks_packed is not None:
+            merged_map = result.merged_masks_packed.get(oid, {})
+            missing_m = [i for i in expected_indices if i not in merged_map]
+            if missing_m:
+                raise RuntimeError(
+                    f"SU-7a completeness violation in score_video for {result.dataset}:{result.video_id} "
+                    f"oid={oid} (merged): actual={len(expected_indices) - len(missing_m)} != "
+                    f"expected={len(expected_indices)} (missing sample={missing_m[:10]})"
+                )
+        if result.hmm_indep_masks_packed is not None:
+            hmm_i_map = result.hmm_indep_masks_packed.get(oid, {})
+            missing_hi = [i for i in expected_indices if i not in hmm_i_map]
+            if missing_hi:
+                raise RuntimeError(
+                    f"SU-7a completeness violation in score_video for {result.dataset}:{result.video_id} "
+                    f"oid={oid} (hmm_indep): actual={len(expected_indices) - len(missing_hi)} != "
+                    f"expected={len(expected_indices)} (missing sample={missing_hi[:10]})"
+                )
+            if result.allow_multi_object_merge and result.hmm_merged_masks_packed is not None:
+                hmm_m_map = result.hmm_merged_masks_packed.get(oid, {})
+                missing_hm = [i for i in expected_indices if i not in hmm_m_map]
+                if missing_hm:
+                    raise RuntimeError(
+                        f"SU-7a completeness violation in score_video for {result.dataset}:{result.video_id} "
+                        f"oid={oid} (hmm_merged): actual={len(expected_indices) - len(missing_hm)} != "
+                        f"expected={len(expected_indices)} (missing sample={missing_hm[:10]})"
+                    )
+        scored_indices = expected_indices
         gt_masks = {i: gt_loader.load_frame_gt(i, oid) for i in scored_indices}
         gt_cache = _build_fast_gt_cache(scored_indices, gt_masks, bound_pix, max_workers=max_workers)
 
@@ -2449,6 +4762,12 @@ def score_video(
                 full_row["jf_merged"] = round(mr["jf"], 6)
             if meta.hmm_v3b_p is not None:
                 full_row["hmm_v3b_p"] = round(meta.hmm_v3b_p, 6)
+            if meta.occ_diag is not None:
+                for dk, dv in sorted(meta.occ_diag.items()):
+                    if isinstance(dv, float):
+                        full_row[dk] = round(dv, 6)
+                    else:
+                        full_row[dk] = dv
             jsonl_rows.append(full_row)
 
     gt_loader._palette_cache.clear()
@@ -2696,11 +5015,31 @@ def merge_shard_outputs(out_dir: Path) -> dict[str, Any]:
     if missing:
         raise RuntimeError(f"Missing shards in {out_dir}: {missing} (expected 0..{num_shards - 1})")
 
+    # SU-7a: Strict cohort completeness verification when shards carry `expected_cohort` metadata
+    expected_cohort_0 = payloads[0].get("expected_cohort")
+    if expected_cohort_0 is None and any(pl.get("expected_cohort") is not None for pl in payloads):
+        raise ValueError("expected_cohort missing from first shard")
+    if isinstance(expected_cohort_0, Mapping):
+        for p, pl in zip(shard_files, payloads):
+            ec_p = pl.get("expected_cohort")
+            if ec_p != expected_cohort_0:
+                raise ValueError(
+                    f"expected_cohort mismatch in {p}: {ec_p!r} != {expected_cohort_0!r}"
+                )
+        verify_cohort_completeness(
+            all_records,
+            expected_cohort_0,
+            context=f"merge_shard_outputs({out_dir})",
+        )
+
     merged_cfg = dict(payloads[0]["config"])
     merged_cfg["merged_from_shards"] = num_shards
     merged_cfg["total_shard_wall_s"] = round(total_wall_s, 3)
     merged_cfg["max_shard_wall_s"] = round(max_shard_wall_s, 3)
     merged_cfg["total_forwards"] = total_forwards
+    if isinstance(expected_cohort_0, Mapping):
+        merged_cfg["expected_cohort"] = dict(expected_cohort_0)
+        merged_cfg["cohort_verified"] = True
     summary = aggregate_streaming_metrics(all_records, config_meta=merged_cfg)
     (out_dir / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
 
@@ -2818,7 +5157,7 @@ def run_self_test(
         "lvos_max_frames": by_ds_max_f["lvos_v2"],
     }
 
-    # 2. Deterministic memory selection (W=8, W=16, min_gap=4, tie-break recency, spread, T'<W no-pad)
+    # 2. Deterministic memory selection (W=8, W=16, min_gap=4, SU-6 greedy fill, tie-break recency, spread, T'<W no-pad)
     hist = [
         PastFrameRecord(frame_idx=i, fed_pos=i, frame_u8=torch.zeros((3, 8, 8), dtype=torch.uint8), q_score=q, occ_prob=q, pred_area_in=50)
         for i, q in enumerate(
@@ -2826,18 +5165,41 @@ def run_self_test(
         )
     ]
     sel_w8 = select_memory_indices(hist, max_mem=6, mem_recent=2, mem_min_gap=4, policy="quality")
-    assert sel_w8 == sorted(sel_w8) and len(sel_w8) <= 6
+    assert sel_w8 == sorted(sel_w8) and len(sel_w8) == 6 and len(set(sel_w8)) == 6
     assert sel_w8[-2:] == [10, 11]  # r=2 most recent always included
-    # All older chosen indices must have >= 4 fed_pos gap from every other chosen index
-    for a in range(len(sel_w8)):
-        for b in range(a + 1, len(sel_w8)):
-            if not (sel_w8[a] >= 10 and sel_w8[b] >= 10):
-                assert abs(hist[sel_w8[a]].fed_pos - hist[sel_w8[b]].fed_pos) >= 4
+    # On long history (len=40), primary pass fills all 6 slots while respecting >= 4 fed_pos gap!
+    hist_long = [
+        PastFrameRecord(
+            frame_idx=i,
+            fed_pos=i,
+            frame_u8=torch.zeros((3, 8, 8), dtype=torch.uint8),
+            q_score=float(0.5 + 0.4 * ((i * 7) % 11) / 10.0),
+            occ_prob=0.9,
+            pred_area_in=50,
+        )
+        for i in range(1, 41)
+    ]
+    sel_w8_long = select_memory_indices(hist_long, max_mem=6, mem_recent=2, mem_min_gap=4, policy="quality")
+    assert sel_w8_long == sorted(sel_w8_long) and len(sel_w8_long) == 6
+    assert sel_w8_long[-2:] == [38, 39]
+    for a in range(len(sel_w8_long)):
+        for b in range(a + 1, len(sel_w8_long)):
+            if not (sel_w8_long[a] >= 38 and sel_w8_long[b] >= 38):
+                assert abs(hist_long[sel_w8_long[a]].fed_pos - hist_long[sel_w8_long[b]].fed_pos) >= 4
+    # SU-6: W=16 at t=16 (15 history frames, max_mem=14) MUST fill all 14 slots (never collapse to 7!)
+    sel_w16_t16 = select_memory_indices(hist_long[:15], max_mem=14, mem_recent=2, mem_min_gap=4, policy="quality")
+    assert sel_w16_t16 == sorted(sel_w16_t16) and len(sel_w16_t16) == 14 and len(set(sel_w16_t16)) == 14
+    assert sel_w16_t16[-2:] == [13, 14]
     # T' < W startup returns exact len(history) with zero duplicate padding
     assert select_memory_indices(hist[:3], max_mem=6, mem_recent=2, mem_min_gap=4, policy="quality") == [0, 1, 2]
     sel_spread = select_memory_indices(hist, max_mem=6, mem_recent=2, mem_min_gap=4, policy="spread")
     assert sel_spread == sorted(sel_spread) and len(sel_spread) == 6 and len(set(sel_spread)) == 6
-    report["memory_selection"] = {"w8_quality": sel_w8, "w8_spread": sel_spread}
+    report["memory_selection"] = {
+        "w8_quality": sel_w8,
+        "w8_quality_long": sel_w8_long,
+        "w16_t16_len": len(sel_w16_t16),
+        "w8_spread": sel_spread,
+    }
 
     # 3. Bitwise causality check (W=8 AND W=16) with bidirectional dummy model + HMM-v3b!
     model = _BidirectionalDummyVOSModel().eval()
@@ -3230,20 +5592,135 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     ap.add_argument("--quality-source", choices=("fg_conf", "pred_iou"), default="fg_conf")
     ap.add_argument("--img-size", type=int, default=512)
+    ap.add_argument(
+        "--ms-img-size",
+        type=int,
+        default=0,
+        help="Multi-scale TTA resolution (0=auto: 640 for img_size<=640, round_to_32(1.125*img_size) e.g. 1152 for img_size>640)",
+    )
     ap.add_argument("--tta", choices=("none", "hflip", "ms640", "hflip_ms640"), default="none")
     ap.add_argument(
         "--tta-fusion",
         choices=TTA_FUSION_MODES,
-        default="mean",
-        help="TTA H-flip fusion mode ('mean' legacy equal avg, 'conf_clamped' Gen 9 Eval-v3 confidence-clamped)",
+        default="conf_clamped",
+        help="TTA fusion mode ('conf_clamped' Eval-v3 confidence-clamped default, 'hellinger' FP64 q=0.50 log-space power-mean, 'mean' legacy equal avg)",
     )
     ap.add_argument(
         "--ms640-weight",
         type=float,
-        default=0.5,
-        help="Blend weight on 640x640 view for ms640/hflip_ms640 TTA (0.5 legacy equal avg, 0.65 Eval-v3)",
+        default=0.65,
+        help="Blend weight on 640x640 view for ms640/hflip_ms640 TTA (0.65 Eval-v3 default, 0.5 legacy equal avg)",
     )
     ap.add_argument("--hmm", choices=("none", "v3b"), default="none", help="Optional causal online HMM-v3b secondary keys")
+    ap.add_argument(
+        "--stream-hmm-v4",
+        action="store_true",
+        default=False,
+        help="Patch-P6C: continuous-video HMM-v4 (decoupled empty gate p_hmm<0.22, stay_abs=0.94, relaxed @1 reapp, speckle suppression)",
+    )
+    ap.add_argument(
+        "--stream-inter-area",
+        action="store_true",
+        default=False,
+        help="Patch-P6C: use cv2.INTER_AREA when downscaling RGB frames in resize_rgb_u8_to_square",
+    )
+    resize_grp = ap.add_mutually_exclusive_group()
+    resize_grp.add_argument(
+        "--legacy-resize-policy",
+        dest="resize_policy",
+        action="store_const",
+        const="legacy",
+        help="CF-9c (default): frozen legacy interpolation selection (0.000% bit-exact parity with archived runs)",
+    )
+    resize_grp.add_argument(
+        "--anisotropic-inter-area",
+        dest="resize_policy",
+        action="store_const",
+        const="anisotropic_area",
+        help="CF-9c: use cv2.INTER_AREA whenever max(h,w) > target_size (fixes 1080p->1152^2 & 720p->1024^2)",
+    )
+    ap.set_defaults(resize_policy="legacy")
+    ap.add_argument(
+        "--stream-native-640",
+        action="store_true",
+        default=False,
+        help="Patch-P6C: build ms640 views directly from native RGB/prompt and fuse 512+640 logits at 640x640",
+    )
+    ap.add_argument(
+        "--stream-spread-v2",
+        action="store_true",
+        default=False,
+        help="Patch-P6C: recency power-law spread in (0, n-1] avoiding Slot-1 dup + causal visibility neighbor nudge",
+    )
+    ap.add_argument(
+        "--stream-logodds-merge",
+        action="store_true",
+        default=False,
+        help="Patch-P6C: (K+1)-way Bayes log-odds soft-aggregation multi-object merge (tau_mo=0.85)",
+    )
+    ap.add_argument(
+        "--diag-occ-components",
+        action="store_true",
+        default=False,
+        help="Record occ_prob attribution components (base_occ_logit, delta_occ_s4, pre_occ_logit, mid_occ_logit, dust) into per_frame.jsonl",
+    )
+    ap.add_argument(
+        "--occ-logit-offset",
+        type=float,
+        default=0.0,
+        help="Additive scalar offset applied to final fused occ_logits before sigmoid & HMM (calibration/attribution probe)",
+    )
+    ap.add_argument(
+        "--override-arch1",
+        choices=OVERRIDE_CHOICES,
+        default="keep",
+        help="Runtime override for ARCH-1 scale_norm_dustbin ('keep', 'on', 'off')",
+    )
+    ap.add_argument(
+        "--override-arch2",
+        choices=OVERRIDE_CHOICES,
+        default="keep",
+        help="Runtime override for ARCH-2 S4OccIoUHead scale_norm ('keep', 'on', 'off')",
+    )
+    ap.add_argument(
+        "--override-causal-best",
+        choices=OVERRIDE_CHOICES,
+        default="keep",
+        help="Runtime override for SelfBootstrappedMultiFrameBank causal_best ('keep', 'on', 'off')",
+    )
+    ap.add_argument(
+        "--replay-mem-jsonl",
+        type=Path,
+        default=None,
+        help="Fixed-memory attribution probe: replay exact causal mem_indices per (dataset, video_id, oid, frame_idx) from an archived per_frame.jsonl",
+    )
+    ap.add_argument(
+        "--video-subset-manifest",
+        type=Path,
+        default=None,
+        help="SHA-256-locked stratified video subset manifest (e.g. probe48_manifest.json); applied after firewall validation & before LPT sharding",
+    )
+    ap.add_argument(
+        "--no-query-only-last-n",
+        dest="use_query_only_last_n",
+        action="store_false",
+        default=True,
+        help="Disable Stage-B query_only_last_n suffix decode fast path (for A/B bit-exactness checks)",
+    )
+    ap.add_argument(
+        "--no-rgb-stem-cache",
+        dest="use_rgb_stem_cache",
+        action="store_false",
+        default=True,
+        help="Disable Stage-B pure-2D RGB stem cache across sliding windows & video objects",
+    )
+    ap.add_argument(
+        "--no-device-frame-ring",
+        dest="use_device_frame_ring",
+        action="store_false",
+        default=True,
+        help="Disable S3c-3 per-video device uint8 frame ring + index_select gather",
+    )
     ap.add_argument("--sav-fps", type=int, choices=(6, 24), default=6)
     ap.add_argument("--protocol", choices=("official", "internal", "both"), default="official")
     ap.add_argument("--bound-th", type=float, default=0.008)
@@ -3266,6 +5743,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     ap.add_argument("--device", type=str, default="auto", help="'auto', 'cuda:0', or 'cpu'")
     ap.add_argument("--hyena-backend", choices=("auto", "triton", "pytorch"), default="auto")
+    ap.add_argument(
+        "--g5-router-compat",
+        action="store_true",
+        default=False,
+        help="Audit-only: emulate legacy Gen-22 G5 router (global RMSNorm, no softcap) for archived Gen-22 checkpoints",
+    )
     ap.add_argument(
         "--video-batch",
         type=int,
@@ -3329,15 +5812,40 @@ def main(argv: Sequence[str] | None = None) -> None:
         protocol=primary_proto,
         sav_fps=args.sav_fps,
     )
+    subset_meta: dict[str, Any] | None = None
+    if args.video_subset_manifest is not None:
+        all_tasks, subset_meta = apply_video_subset_manifest(
+            all_tasks,
+            args.video_subset_manifest,
+            firewall=firewall,
+        )
     my_tasks = partition_tasks_lpt(all_tasks, shard_idx, num_shards)
     if int(args.max_videos) > 0:
         my_tasks = my_tasks[: int(args.max_videos)]
+
+    expected_cohort: dict[str, Any] | None = (
+        compute_expected_cohort_meta(all_tasks) if int(args.max_videos) == 0 else None
+    )
+    expected_my_cohort = compute_expected_cohort_meta(my_tasks)
+
+    replay_mem_map: dict[tuple[str, str, int], dict[int, list[int]]] | None = None
+    replay_mem_sha256: str | None = None
+    if args.replay_mem_jsonl is not None:
+        rp = Path(args.replay_mem_jsonl).resolve()
+        replay_mem_map, replay_mem_sha256 = load_replay_mem_jsonl(rp)
 
     model, ckpt_meta = load_streaming_model(
         args.ckpt,
         which=args.which,
         device=dev,
         hyena_backend=args.hyena_backend,
+        g5_router_compat=bool(args.g5_router_compat),
+    )
+    arch_override_meta = apply_model_arch_overrides(
+        model,
+        override_arch1=args.override_arch1,
+        override_arch2=args.override_arch2,
+        override_causal_best=args.override_causal_best,
     )
     eff_rgb_norm: Literal["imagenet", "minus1_1", "none"]
     if not bool(args.imagenet_norm):
@@ -3347,6 +5855,8 @@ def main(argv: Sequence[str] | None = None) -> None:
         eff_rgb_norm = "minus1_1" if c_rn == "minus1_1" else "imagenet"
     else:
         eff_rgb_norm = args.rgb_norm  # type: ignore[assignment]
+    eff_resize_policy: Literal["legacy", "anisotropic_area"] = args.resize_policy
+    eff_stream_inter_area = bool(args.stream_inter_area or eff_resize_policy == "anisotropic_area")
     sw_cfg = SlidingWindowConfig(
         window_size=int(args.window),
         mem_recent=int(args.mem_recent),
@@ -3355,13 +5865,22 @@ def main(argv: Sequence[str] | None = None) -> None:
         mem_num_key=int(args.mem_num_key),
         quality_source=args.quality_source,
         img_size=int(args.img_size),
+        ms_img_size=int(args.ms_img_size),
         tta=args.tta,
         tta_fusion=args.tta_fusion,
         ms640_weight=float(args.ms640_weight),
         dtype=args.dtype,
         imagenet_norm=(eff_rgb_norm != "none"),
         rgb_norm=eff_rgb_norm,
+        stream_native_640=bool(args.stream_native_640),
+        stream_spread_v2=bool(args.stream_spread_v2),
+        occ_logit_offset=float(args.occ_logit_offset),
+        diag_occ_components=bool(args.diag_occ_components),
+        use_query_only_last_n=bool(args.use_query_only_last_n),
+        use_rgb_stem_cache=bool(args.use_rgb_stem_cache),
+        use_device_frame_ring=bool(args.use_device_frame_ring),
     )
+    eff_enable_hmm = bool((args.hmm == "v3b") or bool(args.stream_hmm_v4))
 
     def _make_cfg_meta(proto_label: str) -> dict[str, Any]:
         cm: dict[str, Any] = {
@@ -3392,6 +5911,37 @@ def main(argv: Sequence[str] | None = None) -> None:
             cm["tta_fusion"] = str(sw_cfg.tta_fusion)
         if abs(float(sw_cfg.ms640_weight) - 0.5) > 1e-12:
             cm["ms640_weight"] = float(sw_cfg.ms640_weight)
+        eff_ms_img_size = resolve_ms_img_size(sw_cfg.img_size, sw_cfg.ms_img_size)
+        has_ms_tta = sw_cfg.tta in ("ms640", "hflip_ms640")
+        if int(sw_cfg.ms_img_size) > 0 or (has_ms_tta and eff_ms_img_size != 640):
+            cm["ms_img_size"] = int(eff_ms_img_size)
+        if bool(args.stream_hmm_v4):
+            cm["stream_hmm_v4"] = True
+        if eff_stream_inter_area:
+            cm["stream_inter_area"] = True
+        if eff_resize_policy != "legacy":
+            cm["resize_policy"] = str(eff_resize_policy)
+        if bool(args.stream_native_640):
+            cm["stream_native_640"] = True
+        if bool(args.stream_spread_v2):
+            cm["stream_spread_v2"] = True
+        if bool(args.stream_logodds_merge):
+            cm["stream_logodds_merge"] = True
+        if bool(args.diag_occ_components):
+            cm["diag_occ_components"] = True
+        if abs(float(args.occ_logit_offset)) > 0.0:
+            cm["occ_logit_offset"] = float(args.occ_logit_offset)
+        if (
+            args.override_arch1 != "keep"
+            or args.override_arch2 != "keep"
+            or args.override_causal_best != "keep"
+        ):
+            cm["arch_overrides"] = dict(arch_override_meta)
+        if args.replay_mem_jsonl is not None:
+            cm["replay_mem_jsonl"] = str(Path(args.replay_mem_jsonl).resolve())
+            cm["replay_mem_sha256"] = replay_mem_sha256
+        if subset_meta is not None:
+            cm["video_subset_manifest"] = dict(subset_meta)
         cm["config_hash"] = compute_config_hash(cm)
         return cm
 
@@ -3453,11 +6003,22 @@ def main(argv: Sequence[str] | None = None) -> None:
                     lambda: SlidingWindowStreamingAdapter(model, sw_cfg, device=dev),
                     mode=args.mode,
                     img_size=sw_cfg.img_size,
-                    enable_hmm_v3b=(args.hmm == "v3b"),
+                    ms_img_size=sw_cfg.ms_img_size,
+                    enable_hmm_v3b=eff_enable_hmm,
+                    stream_hmm_v4=bool(args.stream_hmm_v4),
+                    stream_inter_area=eff_stream_inter_area,
+                    resize_policy=eff_resize_policy,
+                    stream_native_640=bool(args.stream_native_640),
+                    stream_logodds_merge=bool(args.stream_logodds_merge),
                     save_png_dir=png_dir,
                     video_batch=video_batch,
                     max_batch_objs=max_batch_objs,
                     io_workers=score_workers,
+                    replay_mem_map=replay_mem_map,
+                    use_device_frame_ring=bool(sw_cfg.use_device_frame_ring),
+                    use_rgb_stem_cache=bool(sw_cfg.use_rgb_stem_cache),
+                    frame_ring_capacity=int(sw_cfg.frame_ring_capacity),
+                    stem_cache_capacity=int(sw_cfg.stem_cache_capacity),
                 ):
                     gt_loader = all_gts[v_idx]
                     task = my_tasks[v_idx]
@@ -3484,10 +6045,16 @@ def main(argv: Sequence[str] | None = None) -> None:
 
             # Deterministic ordering of object records regardless of rolling-pool finish order
             all_obj_records.sort(key=lambda r: (str(r["dataset"]), str(r["video_id"]), int(r["object_id"])))
+            # SU-7a: Verify exact shard/run completeness before writing outputs
+            verify_cohort_completeness(
+                all_obj_records,
+                expected_my_cohort,
+                context=f"shard {shard_idx}/{num_shards}",
+            )
 
         wall_s = time.perf_counter() - t_start
         if num_shards > 1:
-            shard_payload = {
+            shard_payload: dict[str, Any] = {
                 "shard_idx": shard_idx,
                 "num_shards": num_shards,
                 "config": cfg_meta,
@@ -3495,10 +6062,20 @@ def main(argv: Sequence[str] | None = None) -> None:
                 "total_forwards": total_forwards,
                 "object_records": all_obj_records,
             }
+            if expected_cohort is not None:
+                shard_payload["expected_cohort"] = expected_cohort
             shard_path = primary_out / f"shard_{shard_idx}_of_{num_shards}.objects.json"
             shard_path.write_text(json.dumps(shard_payload, indent=2) + "\n")
             print(f"Wrote {shard_path} ({len(all_obj_records)} objects, {wall_s:.1f}s)", flush=True)
         else:
+            if expected_cohort is not None:
+                verify_cohort_completeness(
+                    all_obj_records,
+                    expected_cohort,
+                    context="single_shard_summary",
+                )
+                cfg_meta["expected_cohort"] = expected_cohort
+                cfg_meta["cohort_verified"] = True
             cfg_meta["wall_s"] = round(wall_s, 3)
             cfg_meta["total_forwards"] = total_forwards
             summary = aggregate_streaming_metrics(all_obj_records, config_meta=cfg_meta)
@@ -3516,6 +6093,9 @@ def main(argv: Sequence[str] | None = None) -> None:
                 protocol="internal",
                 sav_fps=args.sav_fps,
             )
+            if args.video_subset_manifest is not None:
+                allowed_rks = {t.recording_key for t in all_tasks}
+                int_tasks = [t for t in int_tasks if t.recording_key in allowed_rks]
             if int(args.max_videos) > 0:
                 int_tasks = int_tasks[: int(args.max_videos)]
             int_out = args.out / "internal"
@@ -3545,10 +6125,21 @@ def main(argv: Sequence[str] | None = None) -> None:
                             lambda: SlidingWindowStreamingAdapter(model, sw_cfg, device=dev),
                             mode=args.mode,
                             img_size=sw_cfg.img_size,
-                            enable_hmm_v3b=(args.hmm == "v3b"),
+                            ms_img_size=sw_cfg.ms_img_size,
+                            enable_hmm_v3b=eff_enable_hmm,
+                            stream_hmm_v4=bool(args.stream_hmm_v4),
+                            stream_inter_area=eff_stream_inter_area,
+                            resize_policy=eff_resize_policy,
+                            stream_native_640=bool(args.stream_native_640),
+                            stream_logodds_merge=bool(args.stream_logodds_merge),
                             save_png_dir=int_png_dir,
                             max_batch_objs=max_batch_objs,
                             io_workers=score_workers,
+                            replay_mem_map=replay_mem_map,
+                            use_device_frame_ring=bool(sw_cfg.use_device_frame_ring),
+                            use_rgb_stem_cache=bool(sw_cfg.use_rgb_stem_cache),
+                            frame_ring_capacity=int(sw_cfg.frame_ring_capacity),
+                            stem_cache_capacity=int(sw_cfg.stem_cache_capacity),
                         )
                         assert gt_loader.read_count == 0
                         int_fwds += res.n_forwards
@@ -3559,7 +6150,11 @@ def main(argv: Sequence[str] | None = None) -> None:
                         for row in rows:
                             jf_int.write(json.dumps(row, separators=(",", ":")) + "\n")
                         rerun += 1
+            int_expected_cohort = compute_expected_cohort_meta(int_tasks)
+            verify_cohort_completeness(int_recs, int_expected_cohort, context="protocol_both_internal")
             int_meta = _make_cfg_meta("internal")
+            int_meta["expected_cohort"] = int_expected_cohort
+            int_meta["cohort_verified"] = True
             int_meta["wall_s"] = round(wall_s + (time.perf_counter() - t_int0), 3)
             int_meta["incremental_wall_s"] = round(time.perf_counter() - t_int0, 3)
             int_meta["reused_identical_videos"] = reused

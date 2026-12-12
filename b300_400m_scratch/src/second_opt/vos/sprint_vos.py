@@ -35,6 +35,7 @@ from second_opt.vos.fp8_fused import (
 )
 from second_opt.vos.fp8_linear import FP8Linear
 from second_opt.vos.gdn2 import (
+    _prefix_state,
     FrameChunkGatedDeltaNet2,
     _gdn2_out_norm_skip_v1_fwd_op,
     _gdn2_qkv_prep_v1_fwd_op,
@@ -1666,12 +1667,13 @@ def _gdn2_sparse_post_qkv(
             q_pre = None
 
         if use_m3:
-            S_read, S_final = mixer._run_m3_temporal_scan(
-                G1, U1, G2, U2, x_pool, vis_f, a_t, sb_t, w_t, eff_init=eff_init, use_triton=True
+            S_read, S_final, S_prefix = mixer._run_m3_temporal_scan(
+                G1, U1, G2, U2, x_pool, vis_f, a_t, sb_t, w_t, eff_init=eff_init, use_triton=True, return_prefix=True
             )
         else:
             nf = mixer.n_fwd_heads if (mixer.bidirectional and T > 1) else H
             S_read, S_final = triton_gdn2_state_scan(G1, U1, a_t, sb_t, w_t, init_state=eff_init, n_fwd_heads=nf)
+            S_prefix = _prefix_state(S_read, S_final, nf)
 
         S_u = S_read if M_0 == 1 else torch.cat([S_read[:, :1].expand(B, M_0, H, D, D), S_read[:, 1:]], dim=1)
         o_mem_u = torch.matmul(q_u, S_u)
@@ -1680,7 +1682,7 @@ def _gdn2_sparse_post_qkv(
             assert q_pre is not None and v_pre is not None
             qp = q_pre.permute(0, 2, 1, 3)
             vp = v_pre.permute(0, 2, 1, 3)
-            o_pre_mem = torch.matmul(qp, S_final.to(dtype=qp.dtype))
+            o_pre_mem = torch.matmul(qp, S_prefix.to(dtype=qp.dtype))
             o_pre_4d = (
                 mixer._head_rms_norm(
                     o_pre_mem.float() + mixer.d_skip.float().view(1, H, 1, 1) * vp.float()
@@ -1783,8 +1785,8 @@ def _gdn2_sparse_post_qkv(
         q_pre = None
 
     if use_m3:
-        S_read, S_final = mixer._run_m3_temporal_scan(
-            G1, U1, G2, U2, x_pool, vis_f, a_t, sb_t, w_t, eff_init=eff_init, use_triton=use_triton
+        S_read, S_final, S_prefix = mixer._run_m3_temporal_scan(
+            G1, U1, G2, U2, x_pool, vis_f, a_t, sb_t, w_t, eff_init=eff_init, use_triton=use_triton, return_prefix=True
         )
     else:
         nf = mixer.n_fwd_heads if (mixer.bidirectional and T > 1) else H
@@ -1802,6 +1804,8 @@ def _gdn2_sparse_post_qkv(
             else:
                 S_read, S_final = gdn2_state_scan_pytorch(G1, U1, a_t, sb_t, w_t, init_state=eff_init)
 
+        S_prefix = _prefix_state(S_read, S_final, nf)
+
     o_mem_0 = torch.matmul(q_f0, S_read[:, :1])
     o_mem_t = torch.matmul(q_ft, S_read[:, 1:])
 
@@ -1809,7 +1813,7 @@ def _gdn2_sparse_post_qkv(
         assert q_pre is not None and v_pre is not None
         qp = q_pre.permute(0, 2, 1, 3)
         vp = v_pre.permute(0, 2, 1, 3)
-        o_pre_mem = torch.matmul(qp, S_final.to(dtype=qp.dtype))
+        o_pre_mem = torch.matmul(qp, S_prefix.to(dtype=qp.dtype))
         o_pre_4d = (
             mixer._head_rms_norm(
                 o_pre_mem.float() + mixer.d_skip.float().view(1, H, 1, 1) * vp.float()

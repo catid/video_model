@@ -51,6 +51,11 @@ from second_opt.model import (
     _swiglu,
 )
 from second_opt.optimizers.common import build_aux_param_groups
+from second_opt.vos.pre_mem_vis import (  # G20-A: opt-in pre-memory visibility head
+    PreMemVisHead,
+    vis_pre_block_output,
+    vis_pre_model_output_hook,
+)
 from second_opt.vos.attention_3d import (
     FlashAttention3D,
     MemoryCrossAttention3D,
@@ -58,6 +63,22 @@ from second_opt.vos.attention_3d import (
     _HAS_TRITON as _ATTN_HAS_TRITON,
 )
 from second_opt.vos.hyena_nd import HyenaND3D
+
+
+def _no_inference_cache(x: Any) -> Any:
+    """G18-C: `x` with every inference tensor (also inside tuples) replaced by a normal clone.
+
+    A lazily-built cache entry first created under `torch.inference_mode()` would otherwise be an inference tensor and
+    break later grad-mode training ("Inference tensors cannot be saved for backward"). Eager-only: called inside the
+    `not torch.compiler.is_compiling()` cache branches, so Dynamo never traces it."""
+    if isinstance(x, torch.Tensor):
+        if x.is_inference():
+            with torch.inference_mode(False):
+                return x.clone()
+        return x
+    if isinstance(x, tuple):
+        return tuple(_no_inference_cache(v) for v in x)
+    return x
 
 # Optional Gen 5 Triton correlation & convex upsample kernels (`src/second_opt/vos/corr_kernels.py`).
 # Loaded lazily so `models.py` works identically with exact PyTorch fallbacks when unavailable.
@@ -323,6 +344,8 @@ class VOSModelConfig:
     # Gen 6 Architectural Modules & Calibration Knobs (strictly backward-compatible defaults)
     use_mf_bank: bool = False
     mf_bank_dim: int = 128
+    mfbank_causal_best: bool = False
+    mfbank_inward_logit_scale: bool = False
     use_motion_gate: bool = False
     use_cutie_drm: bool = False
     drm_dim: int = 256
@@ -456,6 +479,36 @@ class VOSModelConfig:
     gmoe_layer_indices: tuple[int, ...] | None = None
     gmoe_router_init_std: float = 0.02
     gmoe_z_loss_centered: bool = False
+    gmoe_per_group_norm: bool = False
+    gmoe_router_logit_scale: float = 1.0
+    gmoe_router_logit_softcap: float = 0.0
+    gmoe_stabilize_v2: bool = False
+    gmoe_yg_softcap_c: float = 12.0
+    # Carbon #1272 HyenaND paper-fidelity ablations (default False -> 100% backward-compatible)
+    hyena_paper_init_fix: bool = False
+    hyena_registers_in_mlp: bool = False
+    # G20-A: opt-in pre-memory visibility head (`out["pre_occ_logits"]`); off = stock model, bit for bit
+    vis_pre_head: bool = False
+    vis_pre_proj_dim: int = 64
+    vis_pre_hidden: int = 32
+    vis_pre_zero_bias: bool = True
+    # Patch-P6C opt-in features (all default False -> 100% backward-compatible)
+    use_v_rmsnorm: bool = False
+    vis_pre_into_mfbank: bool = False
+    use_s4_occ_iou_head: bool = False
+    # Flagship v3 WS2 opt-in exposure-bias / memory-corruption (default 0.0 = OFF -> bit-exact backward-compatible)
+    mem_corrupt_prob: float = 0.0
+    mem_corrupt_noise_std: float = 1.0
+    mem_corrupt_fp_blob_prob: float = 0.25
+    # Flagship v3 WS4-B opt-in multi-resolution invariance (default False = OFF -> bit-exact backward-compatible)
+    scale_norm_dustbin: bool = False
+    s4_occ_scale_norm: bool = False
+    # CF-8 opt-in strictly causal prefix-cumsum DecoderIterCorr2Pass dynamic prototypes (default False -> bit-exact legacy)
+    ic2_causal_proto: bool = False
+
+    def __post_init__(self) -> None:
+        if self.causal_temporal:
+            self.mfbank_causal_best = True
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -7833,6 +7886,73 @@ class HighResBoundaryStem(nn.Module):
         )
         self._channels_last_input = False
 
+    def encode_s2_only(self, frames: torch.Tensor) -> torch.Tensor:
+        """Pure-2D RGB stride-2 stem ONLY: `frames (B, T, 3, H, W)` -> `f2 (B*T, c2, H/2, W/2)`."""
+        B, T, C, H, W = frames.shape
+        x = frames.reshape(B * T, C, H, W)
+        if self._channels_last_input:
+            x = x.to(memory_format=torch.channels_last)
+        return self.s2_blk(self.s2_in(x))
+
+    def encode_rgb_2d(self, frames: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Pure-2D RGB stem (prompt-independent): `frames (B, T, 3, H, W)` -> `(f2_5d, f4_5d)`."""
+        B, T, C, H, W = frames.shape
+        x = frames.reshape(B * T, C, H, W)
+        if self._channels_last_input:
+            x = x.to(memory_format=torch.channels_last)
+        f2 = self.s2_blk(self.s2_in(x))  # (B*T, c2, H/2, W/2)
+        f4 = self.s4_blk(self.s4_in(f2))  # (B*T, c4, H/4, W/4)
+        c2, h2, w2 = f2.shape[1], f2.shape[2], f2.shape[3]
+        c4, h4, w4 = f4.shape[1], f4.shape[2], f4.shape[3]
+        return f2.view(B, T, c2, h2, w2), f4.view(B, T, c4, h4, w4)
+
+    def add_prompt_to_f4(
+        self,
+        f4_rgb: torch.Tensor,
+        prompt_mask: torch.Tensor,
+        *,
+        id_emb_s4: torch.Tensor | None = None,
+        valid_objects: torch.Tensor | None = None,
+        id_gamma_s4: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Add prompt stride-4 embedding strictly to slot `t=0` of cached `f4_rgb (B, T, c4, h4, w4)` -> `(B*T, c4, h4, w4)`."""
+        B, T, c4, h4, w4 = f4_rgb.shape
+        f4 = f4_rgb.reshape(B * T, c4, h4, w4)
+        K_pm = int(prompt_mask.shape[1])
+        if K_pm > 1 or valid_objects is not None:
+            v_mask = (
+                valid_objects.to(device=prompt_mask.device, dtype=prompt_mask.dtype)[:, :, None, None]
+                if valid_objects is not None
+                else None
+            )
+            pm_masked = (prompt_mask * v_mask) if v_mask is not None else prompt_mask
+            pm_union = pm_masked.amax(dim=1, keepdim=True)
+        else:
+            pm_masked = prompt_mask
+            pm_union = prompt_mask
+        pm_in = pm_union.to(dtype=_autocast_compute_dtype(f4))
+        if self._channels_last_input:
+            pm_in = pm_in.to(memory_format=torch.channels_last)
+        p4 = self.prompt_s4(pm_in).to(dtype=f4.dtype)  # (B, c4, H/4, W/4)
+        if id_emb_s4 is not None:
+            m0_s4 = F.interpolate(pm_masked.float(), size=(h4, w4), mode="area")  # (B, K, h4, w4)
+            with torch.amp.autocast(device_type=f4.device.type, enabled=False):
+                p4_id = torch.einsum("bkhw,bkc->bchw", m0_s4, id_emb_s4.float()).to(dtype=f4.dtype)
+            if id_gamma_s4 is not None:
+                p4_id = p4_id * torch.tanh(id_gamma_s4.to(dtype=f4.dtype))
+            p4 = p4 + p4_id
+        if f4.is_contiguous(memory_format=torch.channels_last):
+            f4_nhwc = f4.permute(0, 2, 3, 1).view(B, T, h4, w4, c4)
+            p4_nhwc = p4.permute(0, 2, 3, 1).unsqueeze(1)
+            f4_t0 = f4_nhwc[:, :1] + p4_nhwc
+            f4_cat = torch.cat([f4_t0, f4_nhwc[:, 1:]], dim=1) if T > 1 else f4_t0
+            return f4_cat.reshape(B * T, h4, w4, c4).permute(0, 3, 1, 2)
+        f4_5d = f4.view(B, T, c4, h4, w4)
+        f4_t0 = f4_5d[:, :1] + p4.unsqueeze(1)
+        if T > 1:
+            return torch.cat([f4_t0, f4_5d[:, 1:]], dim=1).reshape(B * T, c4, h4, w4)
+        return f4_t0.reshape(B * T, c4, h4, w4)
+
     def forward(
         self,
         frames: torch.Tensor,
@@ -7959,6 +8079,94 @@ class PromptPatchEmbed(nn.Module):
             and not conv._backward_hooks
             and not conv._backward_pre_hooks
         )
+
+    def encode_rgb_2d(self, frames: torch.Tensor) -> torch.Tensor:
+        """Pure-2D RGB patch projection (prompt-independent): `(B, T, 3, H, W)` -> `(B, T, Hp, Wp, d_model)`."""
+        B, T, C, H, W = frames.shape
+        p = self.patch_size
+        if self._can_use_patch_linear(self.rgb_proj, p, H, W):
+            Hp, Wp = H // p, W // p
+            return self._patch_conv2d_linear(self.rgb_proj, frames.reshape(B * T, C, H, W), p).view(
+                B, T, Hp, Wp, self.rgb_proj.out_channels
+            )
+        x = self.rgb_proj(frames.reshape(B * T, C, H, W))  # (B*T, D, Hp, Wp)
+        Hp, Wp = x.shape[-2], x.shape[-1]
+        return x.view(B, T, -1, Hp, Wp).permute(0, 1, 3, 4, 2).contiguous()
+
+    def add_prompt_to_tokens(
+        self,
+        x_rgb: torch.Tensor,
+        prompt_mask: torch.Tensor,
+        *,
+        id_emb_s16: torch.Tensor | None = None,
+        id_emb_s16_max: torch.Tensor | None = None,
+        valid_objects: torch.Tensor | None = None,
+        id_gamma_s16: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Inject slot-0 prompt mask embedding + frame role embeddings into cached `x_rgb (B, T, Hp, Wp, D)`."""
+        B, T, Hp, Wp, _ = x_rgb.shape
+        p = self.patch_size
+        x = x_rgb
+        H, W = int(prompt_mask.shape[-2]), int(prompt_mask.shape[-1])
+
+        K_pm = int(prompt_mask.shape[1])
+        if K_pm > 1 or valid_objects is not None:
+            v_mask = (
+                valid_objects.to(device=prompt_mask.device, dtype=prompt_mask.dtype)[:, :, None, None]
+                if valid_objects is not None
+                else None
+            )
+            pm_masked = (prompt_mask * v_mask) if v_mask is not None else prompt_mask
+            pm_union = pm_masked.amax(dim=1, keepdim=True)
+        else:
+            pm_masked = prompt_mask
+            pm_union = prompt_mask
+
+        pm_in = pm_union.to(dtype=x.dtype)
+        pm_h, pm_w = int(pm_in.shape[-2]), int(pm_in.shape[-1])
+        if (
+            self._can_use_patch_linear(self.prompt_proj, p, pm_h, pm_w)
+            and (pm_h // p == Hp)
+            and (pm_w // p == Wp)
+        ):
+            pm = self._patch_conv2d_linear(self.prompt_proj, pm_in, p)  # (B, Hp, Wp, D)
+            if self.prompt_max_proj is not None:
+                if pm_h % Hp == 0 and pm_w % Wp == 0:
+                    pm_max = F.max_pool2d(pm_in.float(), kernel_size=(pm_h // Hp, pm_w // Wp), stride=(pm_h // Hp, pm_w // Wp))
+                else:
+                    pm_max = F.adaptive_max_pool2d(pm_in.float(), (Hp, Wp))
+                pm = pm + self.prompt_max_proj(pm_max.to(dtype=x.dtype)).permute(0, 2, 3, 1)
+        else:
+            pm_map = self.prompt_proj(pm_in)
+            if pm_map.shape[-2:] != (Hp, Wp):
+                pm_map = F.interpolate(pm_map, size=(Hp, Wp), mode="bilinear", align_corners=False)
+            if self.prompt_max_proj is not None:
+                if H % Hp == 0 and W % Wp == 0:
+                    pm_max = F.max_pool2d(pm_in.float(), kernel_size=(H // Hp, W // Wp), stride=(H // Hp, W // Wp))
+                else:
+                    pm_max = F.adaptive_max_pool2d(pm_in.float(), (Hp, Wp))
+                pm_map = pm_map + self.prompt_max_proj(pm_max.to(dtype=x.dtype))
+            pm = pm_map.permute(0, 2, 3, 1).contiguous()  # (B, Hp, Wp, D)
+        if id_emb_s16 is not None:
+            pm_f = pm_masked.float()
+            m0_area = F.interpolate(pm_f, size=(Hp, Wp), mode="area")  # (B, K, Hp, Wp)
+            if H % Hp == 0 and W % Wp == 0:
+                m0_max = F.max_pool2d(pm_f, kernel_size=(H // Hp, W // Wp), stride=(H // Hp, W // Wp))
+            else:
+                m0_max = F.adaptive_max_pool2d(pm_f, (Hp, Wp))
+            with torch.amp.autocast(device_type=x.device.type, enabled=False):
+                pm_id = torch.einsum("bkhw,bkd->bhwd", m0_area, id_emb_s16.float())
+                if id_emb_s16_max is not None:
+                    pm_id = pm_id + torch.einsum("bkhw,bkd->bhwd", m0_max, id_emb_s16_max.float())
+            pm_id = pm_id.to(dtype=x.dtype)
+            if id_gamma_s16 is not None:
+                pm_id = pm_id * torch.tanh(id_gamma_s16.to(dtype=x.dtype))
+            pm = pm + pm_id
+        t0 = x[:, :1] + pm.unsqueeze(1) + self.prompt_frame_emb.to(dtype=x.dtype)
+        if T > 1:
+            t_rest = x[:, 1:] + self.prop_frame_emb.to(dtype=x.dtype)
+            return torch.cat([t0, t_rest], dim=1)
+        return t0
 
     def forward(
         self,
@@ -8773,6 +8981,7 @@ class VOSHybridBlock(nn.Module):
         mlp_type: str = "swiglu",
         head_dim: int = 128,
         qk_norm: bool = True,
+        use_v_rmsnorm: bool = False,
         use_3d_rope: bool = True,
         temporal_rope: bool = True,
         rope_mode: Literal["auto", "3d", "2d_spatial", "none"] = "auto",
@@ -8807,11 +9016,14 @@ class VOSHybridBlock(nn.Module):
         hyena_backend: Literal["auto", "triton", "pytorch"] = "auto",
         fft_chunk_size: int = 0,
         gmoe_kwargs: dict[str, Any] | None = None,
+        hyena_paper_init_fix: bool = False,
+        hyena_registers_in_mlp: bool = False,
     ) -> None:
         super().__init__()
         self.kind = kind
         self.d_model = int(d_model)
         self.causal_temporal = bool(causal_temporal)
+        self.hyena_registers_in_mlp = bool(hyena_registers_in_mlp) and (kind == "H")
         self.use_value_resid = bool(use_value_resid) and (kind == "A")
         self.drop_path = float(drop_path)
         self._fa_accepts_salience: bool = False
@@ -8831,6 +9043,8 @@ class VOSHybridBlock(nn.Module):
                 hyena_extra["short_conv_mode"] = short_conv_mode
             if "out_linear_lr_scale" in hyena_sig:
                 hyena_extra["out_linear_lr_scale"] = float(out_linear_lr_scale)
+            if "hyena_paper_init_fix" in hyena_sig:
+                hyena_extra["hyena_paper_init_fix"] = bool(hyena_paper_init_fix)
             self.mixer: nn.Module = HyenaND3D(
                 d_model=d_model,
                 l_cache=l_cache,
@@ -8881,6 +9095,8 @@ class VOSHybridBlock(nn.Module):
                 fa_extra["asym_kv_v0_resid_mode"] = str(asym_kv_v0_resid_mode)
             if "use_fp8_sdpa" in fa_sig:
                 fa_extra["use_fp8_sdpa"] = bool(use_fp8_sdpa)
+            if "use_v_rmsnorm" in fa_sig:
+                fa_extra["use_v_rmsnorm"] = bool(use_v_rmsnorm)
             self.mixer = FlashAttention3D(
                 d_model=d_model,
                 head_dim=head_dim,
@@ -8986,14 +9202,31 @@ class VOSHybridBlock(nn.Module):
             self.mlp._nvfp4_use_gluon_fwd = bool(use_gluon_nvfp4_fwd)  # type: ignore[attr-defined]
             self.mlp._nvfp4_save_hpre_fp8 = bool(nvfp4_save_hpre_fp8)  # type: ignore[attr-defined]
 
-    def _get_block_causal_mask(self, T: int, HW: int, device: torch.device) -> torch.Tensor:
-        """Boolean mask `[1, 1, T*HW, T*HW]` where frame t attends strictly to frames 0..t."""
-        key = (T, HW, device.type, device.index)
+    def _get_block_causal_mask(
+        self,
+        T: int,
+        HW: int,
+        device: torch.device,
+        *,
+        n_prefix_tokens: int = 0,
+        kv_hw: int | None = None,
+    ) -> torch.Tensor:
+        """Boolean mask `[1, 1, R+T*HW, R+T*kv_hw]` where prefix sees prefix+t=0 and frame t sees prefix+frames 0..t."""
+        khw = HW if kv_hw is None else int(kv_hw)
+        R = int(n_prefix_tokens)
+        key = (T, HW, khw, R, device.type, device.index)
         mask = self._causal_mask_cache.get(key)
         if mask is None:
-            t_ids = torch.arange(T, device=device).repeat_interleave(HW)
-            mask = (t_ids[:, None] >= t_ids[None, :]).view(1, 1, T * HW, T * HW)
-            self._causal_mask_cache[key] = mask
+            with torch.inference_mode(False):  # G18-C: never cache an inference tensor
+                tq = torch.arange(T, device=device).repeat_interleave(HW)
+                tk = torch.arange(T, device=device).repeat_interleave(khw)
+                if R > 0:
+                    zp = torch.zeros(R, device=device, dtype=torch.long)
+                    tq = torch.cat([zp, tq], dim=0)
+                    tk = torch.cat([zp, tk], dim=0)
+                mask = (tq[:, None] >= tk[None, :]).view(1, 1, R + T * HW, R + T * khw)
+            if not torch.compiler.is_compiling():  # G18-C: never cache an inference tensor
+                self._causal_mask_cache[key] = mask
         return mask
 
     def _apply_norm2_mlp_pair(
@@ -9478,6 +9711,14 @@ class VOSHybridBlock(nn.Module):
                 )
         else:
             fa_kw_r: dict[str, Any] = {"grid_thw": (T, H, W), "n_prefix_tokens": R}
+            if self.causal_temporal and T > 1:
+                _kv_hw_r: int | None = None
+                if used_asym:
+                    _s_r = int(getattr(self.mixer, "asym_kv_stride", 2))
+                    _kv_hw_r = (H // _s_r) * (W // _s_r)
+                fa_kw_r["attn_mask"] = self._get_block_causal_mask(
+                    T, H * W, x_cat.device, n_prefix_tokens=R, kv_hw=_kv_hw_r
+                )
             if self.use_value_resid and v0_resid is not None:
                 fa_kw_r["v0_resid"] = v0_resid
                 fa_kw_r["v_resid_lambda"] = self.v_resid_logit
@@ -9500,7 +9741,7 @@ class VOSHybridBlock(nn.Module):
                     thw=(T, H, W),
                     is_5d=False,
                     is_causal=None,
-                    attn_mask=None,
+                    attn_mask=fa_kw_r.get("attn_mask"),
                     n_prefix_tokens=R,
                     return_kv=return_kv,
                     v0_resid=fa_kw_r.get("v0_resid"),
@@ -9514,7 +9755,7 @@ class VOSHybridBlock(nn.Module):
                     mix_cat_raw = fa_res_r
             else:
                 assert h_cat is not None
-                if self._can_run_asym_topk_salience((T, H, W), R, None, salience_map):
+                if self._can_run_asym_topk_salience((T, H, W), R, fa_kw_r.get("attn_mask"), salience_map):
                     assert salience_map is not None
                     fa_res_r = self._forward_fa_asym_topk(
                         h_cat,
@@ -9524,7 +9765,7 @@ class VOSHybridBlock(nn.Module):
                         thw=(T, H, W),
                         is_5d=False,
                         n_prefix_tokens=R,
-                        attn_mask=None,
+                        attn_mask=fa_kw_r.get("attn_mask"),
                         salience_map=salience_map,
                         v0_resid=fa_kw_r.get("v0_resid"),
                         v_resid_lambda=fa_kw_r.get("v_resid_lambda"),
@@ -9674,8 +9915,23 @@ class VOSHybridBlock(nn.Module):
                 assert h_5d is not None
                 mix_raw = self.mixer(h_5d, prompt_mask=prompt_mask, conditioning=conditioning)
             mix_out = _drop_path(mix_raw, dp, self.training)
+            if registers is not None and self.hyena_registers_in_mlp:
+                B_h, T_h, H_h, W_h, C_h = x_sum.shape
+                R_h = int(registers.shape[1])
+                cat_base = torch.cat([registers, x_sum.reshape(B_h, T_h * H_h * W_h, C_h)], dim=1)
+                cat_delta = torch.cat(
+                    [torch.zeros_like(registers), mix_out.reshape(B_h, T_h * H_h * W_h, C_h)], dim=1
+                )
+                oc_base, oc_delta = self._apply_norm2_mlp_pair(cat_base, cat_delta, dp)
+                reg_out = (oc_base[:, :R_h] + oc_delta[:, :R_h]).contiguous()
+                sp_base = oc_base[:, R_h:].reshape(B_h, T_h, H_h, W_h, C_h)
+                sp_delta = oc_delta[:, R_h:].reshape(B_h, T_h, H_h, W_h, C_h)
+                out_val: Any = (sp_base, sp_delta) if defer_output_residual else (sp_base + sp_delta)
+                if return_x_in_sum:
+                    return (out_val, reg_out, None, x_sum) if return_kv else (out_val, reg_out, x_sum)
+                return (out_val, reg_out, None) if return_kv else (out_val, reg_out)
             out_base, out_delta = self._apply_norm2_mlp_pair(x_sum, mix_out, dp)
-            out_val: Any = (out_base, out_delta) if defer_output_residual else (out_base + out_delta)
+            out_val = (out_base, out_delta) if defer_output_residual else (out_base + out_delta)
             if registers is not None:
                 if return_x_in_sum:
                     return (out_val, registers, None, x_sum) if return_kv else (out_val, registers, x_sum)
@@ -9924,6 +10180,14 @@ class VOSHybridBlock(nn.Module):
                 )
         else:
             fa_kw_r: dict[str, Any] = {"grid_thw": (T, H, W), "n_prefix_tokens": R}
+            if self.causal_temporal and T > 1:
+                _kv_hw_r: int | None = None
+                if used_asym:
+                    _s_r = int(getattr(self.mixer, "asym_kv_stride", 2))
+                    _kv_hw_r = (H // _s_r) * (W // _s_r)
+                fa_kw_r["attn_mask"] = self._get_block_causal_mask(
+                    T, H * W, x_cat.device, n_prefix_tokens=R, kv_hw=_kv_hw_r
+                )
             if self.use_value_resid and v0_resid is not None:
                 fa_kw_r["v0_resid"] = v0_resid
                 fa_kw_r["v_resid_lambda"] = self.v_resid_logit
@@ -9946,7 +10210,7 @@ class VOSHybridBlock(nn.Module):
                     thw=(T, H, W),
                     is_5d=False,
                     is_causal=None,
-                    attn_mask=None,
+                    attn_mask=fa_kw_r.get("attn_mask"),
                     n_prefix_tokens=R,
                     return_kv=return_kv,
                     v0_resid=fa_kw_r.get("v0_resid"),
@@ -9960,7 +10224,7 @@ class VOSHybridBlock(nn.Module):
                     mix_cat_raw = fa_res_r
             else:
                 assert h_cat is not None
-                if self._can_run_asym_topk_salience((T, H, W), R, None, salience_map):
+                if self._can_run_asym_topk_salience((T, H, W), R, fa_kw_r.get("attn_mask"), salience_map):
                     assert salience_map is not None
                     fa_res_r = self._forward_fa_asym_topk(
                         h_cat,
@@ -9970,7 +10234,7 @@ class VOSHybridBlock(nn.Module):
                         thw=(T, H, W),
                         is_5d=False,
                         n_prefix_tokens=R,
-                        attn_mask=None,
+                        attn_mask=fa_kw_r.get("attn_mask"),
                         salience_map=salience_map,
                         v0_resid=fa_kw_r.get("v0_resid"),
                         v_resid_lambda=fa_kw_r.get("v_resid_lambda"),
@@ -10626,11 +10890,20 @@ class FlowGuidedS8AnchorCorr(nn.Module):
     Fuses into `f8` via zero-initialized residual projections (exact identity at step 0).
     """
 
-    def __init__(self, c4: int = 128, c_s8: int = 64, dec_dim: int = 256, r_loc: int = 2) -> None:
+    def __init__(
+        self,
+        c4: int = 128,
+        c_s8: int = 64,
+        dec_dim: int = 256,
+        r_loc: int = 2,
+        *,
+        inward_logit_scale: bool = False,
+    ) -> None:
         super().__init__()
         self.c_s8 = int(c_s8)
         self.r_loc = int(r_loc)
         self.k_loc = 2 * self.r_loc + 1
+        self.inward_logit_scale = bool(inward_logit_scale)
         self.s8_enc = ConvGNAct(c4, self.c_s8, k=3, stride=2, padding=1)
         self.logit_scale = nn.Parameter(torch.tensor(math.log(12.0)))
         self.logit_scale._no_weight_decay = True  # type: ignore[attr-defined]
@@ -10655,6 +10928,7 @@ class FlowGuidedS8AnchorCorr(nn.Module):
         yy, xx = torch.meshgrid(ys, xs, indexing="ij")
         grid = torch.stack([yy, xx], dim=0).unsqueeze(0).contiguous()  # (1, 2, H8, W8)
         if not torch.compiler.is_compiling():
+            grid = _no_inference_cache(grid)  # G18-C: never cache an inference tensor
             self._grid_cache[(H8, W8, device.type, device.index)] = grid
         return grid
 
@@ -10679,7 +10953,10 @@ class FlowGuidedS8AnchorCorr(nn.Module):
         phi = phi_bt.view(B, T, C, H8, W8)
         phi0 = phi[:, 0]  # (B, C, H8, W8)
         m0_s8 = _dual_area_max_prompt(prompt_mask, H8, W8).to(dtype=dtype)  # (B, 2, H8, W8)
-        scale = self.logit_scale.float().exp().clamp(max=40.0)
+        if self.inward_logit_scale:
+            scale = _clamp_with_inward_grad(self.logit_scale.float(), 0.0, math.log(50.0)).exp()
+        else:
+            scale = self.logit_scale.float().exp().clamp(max=40.0)
 
         # Branch A: Unwarped local (2r+1)x(2r+1) anchor correlation (batch-wise over B, zero B*T unfold!)
         r = self.r_loc
@@ -10838,6 +11115,7 @@ class DeVOSDeformableSkip(nn.Module):
         yy, xx = torch.meshgrid(ys, xs, indexing="ij")
         pair = (xx.unsqueeze(0).contiguous(), yy.unsqueeze(0).contiguous())
         if not torch.compiler.is_compiling():
+            pair = _no_inference_cache(pair)  # G18-C: never cache an inference tensor
             self._grid_cache[(h, w, device.type, device.index)] = pair
         return pair
 
@@ -10949,6 +11227,207 @@ class DeVOSDeformableSkip(nn.Module):
         return f_s4 + delta.to(dtype=f_s4.dtype)
 
 
+def _corrupt_ic2_pass1_probs(
+    p1_bt: torch.Tensor,
+    prob_buf: torch.Tensor | None,
+    *,
+    noise_std: float = 1.0,
+) -> torch.Tensor:
+    """Strictly frame-independent t>=1 exposure-bias perturbation on detached IC2 Pass-1 probs.
+
+    Never touches ``t=0`` (prompt slot), never leaks across frames ``t``, has zero D2H syncs
+    (``fullgraph=True``), and is an exact identity whenever ``prob_buf`` is ``None`` or ``0.0``.
+    """
+    if prob_buf is None or p1_bt.shape[1] <= 1:
+        return p1_bt
+    B, T, _, H4, W4 = p1_bt.shape
+    dev = p1_bt.device
+    with torch.no_grad(), torch.amp.autocast(device_type=dev.type, enabled=False):
+        p_base = prob_buf.to(device=dev, dtype=torch.float32).clamp(0.0, 1.0)
+        p1_rest = p1_bt[:, 1:].detach().float().clamp(0.0, 1.0)  # (B, T-1, 1, H4, W4)
+        z1_rest = torch.logit(p1_rest.clamp(1e-4, 1.0 - 1e-4))
+
+        # Smooth spatial logit noise + random 3x3 morphological dilation/erosion (frame-independent)
+        h_lo = max(2, H4 // 8)
+        w_lo = max(2, W4 // 8)
+        n_rest = B * (T - 1)
+        noise_lo = torch.randn((n_rest, 1, h_lo, w_lo), device=dev, dtype=torch.float32) * float(max(0.0, noise_std))
+        noise_hi = F.interpolate(noise_lo, size=(H4, W4), mode="bilinear", align_corners=False).view(
+            B, T - 1, 1, H4, W4
+        )
+        p_noisy = torch.sigmoid(z1_rest + noise_hi)
+        p_4d = p_noisy.reshape(n_rest, 1, H4, W4)
+        p_dil = F.max_pool2d(p_4d, kernel_size=3, stride=1, padding=1).view(B, T - 1, 1, H4, W4)
+        p_ero = (-F.max_pool2d(-p_4d, kernel_size=3, stride=1, padding=1)).view(B, T - 1, 1, H4, W4)
+        u_morph = torch.rand((B, T - 1, 1, 1, 1), device=dev, dtype=torch.float32)
+        p_morph = torch.where(u_morph < 0.33, p_dil, torch.where(u_morph < 0.66, p_ero, p_noisy))
+
+        do_noise = torch.rand((B, T - 1, 1, 1, 1), device=dev, dtype=torch.float32) < (0.5 * p_base)
+        p_rest = torch.where(do_noise, p_morph, p1_rest)
+
+        # Frame-independent Pass-1 mask dropout (simulates Pass-1 miss / reappearance lag)
+        keep_frame = (torch.rand((B, T - 1, 1, 1, 1), device=dev, dtype=torch.float32) >= (0.25 * p_base)).float()
+        p_rest = (p_rest * keep_frame).clamp(0.0, 1.0)
+        return torch.cat([p1_bt[:, :1].detach().float(), p_rest], dim=1)
+
+
+def _corrupt_mfbank_memory(
+    mid_mask_logits: torch.Tensor,
+    m0_area: torch.Tensor,
+    m0_max: torch.Tensor,
+    conf: torch.Tensor,
+    t_prev_idx: torch.Tensor,
+    t_best_idx: torch.Tensor,
+    prob_buf: torch.Tensor | None,
+    *,
+    grid_yx: torch.Tensor,
+    noise_std: float = 1.0,
+    fp_blob_prob: float = 0.25,
+    return_keep_prev: bool = False,
+) -> tuple[torch.Tensor, ...]:
+    """Strictly causal t>=1 exposure-bias corruption for ``SelfBootstrappedMultiFrameBank``.
+
+    Returns ``(m_mem, t_prev_out, t_best_out, w_prev_out, w_best_out)`` (or appends
+    ``keep_prev`` when ``return_keep_prev=True``):
+      1. Causal stale-ref injection: replaces ``t_prev_idx`` / ``t_best_idx`` on ``t >= 1`` with
+         strictly past ``0 <= s_stale < t`` (zero future leak!).
+      2. Multiplicative slot dropout on ``w_prev`` / ``w_best`` (``t >= 1``) using detached ``{0, 1}``
+         masks so ``conf`` / ``mid_occ_head`` / ``vis_pre_head`` remain in the autograd graph
+         (``DDP(static_graph=True)``-safe).
+      3. Detached ``m_mem`` logit noise + 3x3 morphological jitter + localized FP blob injection on
+         ``t >= 1`` only (``t=0`` GT prompt untouched, ``m_mem`` contiguous in ``[0, 1]`` with
+         ``m_mem[..., 1] >= m_mem[..., 0]``).
+    """
+    B, T, Hp, Wp = mid_mask_logits.shape
+    N = Hp * Wp
+    dev = mid_mask_logits.device
+    if prob_buf is None or T <= 1:
+        p_raw = torch.sigmoid(mid_mask_logits.detach().float())
+        p_area = torch.cat([m0_area.unsqueeze(1), p_raw[:, 1:]], dim=1) if T > 1 else m0_area.unsqueeze(1)
+        p_max = torch.cat([m0_max.unsqueeze(1), p_raw[:, 1:]], dim=1) if T > 1 else m0_max.unsqueeze(1)
+        m_mem = torch.stack([p_area.reshape(B, T, N), p_max.reshape(B, T, N)], dim=-1).contiguous()
+        w_prev = torch.gather(conf, 1, t_prev_idx).square().view(B, T, 1, 1)
+        w_best = torch.gather(conf, 1, t_best_idx).square().view(B, T, 1, 1)
+        if return_keep_prev:
+            keep_prev_ones = torch.ones((B, T, 1, 1), device=dev, dtype=torch.float32)
+            return m_mem, t_prev_idx, t_best_idx, w_prev, w_best, keep_prev_ones
+        return m_mem, t_prev_idx, t_best_idx, w_prev, w_best
+
+    with torch.no_grad(), torch.amp.autocast(device_type=dev.type, enabled=False):
+        p_base = prob_buf.to(device=dev, dtype=torch.float32).clamp(0.0, 1.0)
+        # 1. Strictly causal stale-reference index injection (0 <= s_stale < t for all t >= 1)
+        t_rest_long = torch.arange(1, T, device=dev, dtype=torch.long).view(1, T - 1)
+        t_rest_f = t_rest_long.to(dtype=torch.float32)
+
+        do_stale_prev = torch.rand((B, T - 1), device=dev, dtype=torch.float32) < (0.5 * p_base)
+        s_stale_prev = torch.floor(torch.rand((B, T - 1), device=dev, dtype=torch.float32) * t_rest_f).to(torch.long)
+        s_stale_prev = s_stale_prev.clamp_min(0).minimum(t_rest_long - 1)
+        t_prev_out = torch.cat([t_prev_idx[:, :1], torch.where(do_stale_prev, s_stale_prev, t_prev_idx[:, 1:])], dim=1)
+
+        do_stale_best = torch.rand((B, T - 1), device=dev, dtype=torch.float32) < (0.5 * p_base)
+        s_stale_best = torch.floor(torch.rand((B, T - 1), device=dev, dtype=torch.float32) * t_rest_f).to(torch.long)
+        s_stale_best = s_stale_best.clamp_min(0).minimum(t_rest_long - 1)
+        t_best_out = torch.cat([t_best_idx[:, :1], torch.where(do_stale_best, s_stale_best, t_best_idx[:, 1:])], dim=1)
+
+        # 2. Detached {0, 1} slot-dropout masks on t >= 1 (applied multiplicatively to differentiable w_prev/w_best)
+        keep_prev_rest = (torch.rand((B, T - 1, 1, 1), device=dev, dtype=torch.float32) >= (0.25 * p_base)).float()
+        keep_best_rest = (torch.rand((B, T - 1, 1, 1), device=dev, dtype=torch.float32) >= (0.25 * p_base)).float()
+        keep_prev = torch.cat([torch.ones((B, 1, 1, 1), device=dev, dtype=torch.float32), keep_prev_rest], dim=1)
+        keep_best = torch.cat([torch.ones((B, 1, 1, 1), device=dev, dtype=torch.float32), keep_best_rest], dim=1)
+
+        # 3. Detached m_mem logit/mask exposure-bias perturbation on t >= 1 only (t=0 untouched!)
+        z_rest = mid_mask_logits[:, 1:].detach().float()  # (B, T-1, Hp, Wp)
+        p_clean_rest = torch.sigmoid(z_rest)
+        n_rest = B * (T - 1)
+        h_lo = max(2, Hp // 4)
+        w_lo = max(2, Wp // 4)
+        noise_lo = torch.randn((n_rest, 1, h_lo, w_lo), device=dev, dtype=torch.float32) * float(max(0.0, noise_std))
+        noise_hi = F.interpolate(noise_lo, size=(Hp, Wp), mode="bilinear", align_corners=False).view(B, T - 1, Hp, Wp)
+        p_noisy = torch.sigmoid(z_rest + noise_hi)
+        p_4d = p_noisy.reshape(n_rest, 1, Hp, Wp)
+        p_dil = F.max_pool2d(p_4d, kernel_size=3, stride=1, padding=1).view(B, T - 1, Hp, Wp)
+        p_ero = (-F.max_pool2d(-p_4d, kernel_size=3, stride=1, padding=1)).view(B, T - 1, Hp, Wp)
+        u_morph = torch.rand((B, T - 1, 1, 1), device=dev, dtype=torch.float32)
+        p_morph = torch.where(u_morph < 0.33, p_dil, torch.where(u_morph < 0.66, p_ero, p_noisy))
+
+        do_noise = torch.rand((B, T - 1, 1, 1), device=dev, dtype=torch.float32) < (0.5 * p_base)
+        p_rest = torch.where(do_noise, p_morph, p_clean_rest)
+
+        # Localized smooth Gaussian FP blob injection on t >= 1 (teaches absFP memory rejection!)
+        fp_p = float(max(0.0, min(1.0, fp_blob_prob)))
+        if fp_p > 0.0:
+            do_blob = torch.rand((B, T - 1, 1, 1), device=dev, dtype=torch.float32) < (fp_p * p_base)
+            cy = (torch.rand((B, T - 1, 1, 1), device=dev, dtype=torch.float32) * 1.6) - 0.8
+            cx = (torch.rand((B, T - 1, 1, 1), device=dev, dtype=torch.float32) * 1.6) - 0.8
+            sig = (torch.rand((B, T - 1, 1, 1), device=dev, dtype=torch.float32) * 0.15) + 0.10
+            amp = (torch.rand((B, T - 1, 1, 1), device=dev, dtype=torch.float32) * 0.45) + 0.45
+            yy = grid_yx[:, 0].view(1, 1, Hp, Wp)
+            xx = grid_yx[:, 1].view(1, 1, Hp, Wp)
+            dist2 = (yy - cy).square() + (xx - cx).square()
+            blob = amp * torch.exp(-dist2 / (2.0 * sig.square()))
+            p_rest = torch.where(do_blob, torch.maximum(p_rest, blob), p_rest)
+
+        p_rest = p_rest.clamp(0.0, 1.0)
+        p_area_all = torch.cat([m0_area.detach().float().clamp(0.0, 1.0).unsqueeze(1), p_rest], dim=1)
+        p_max_all = torch.cat([m0_max.detach().float().clamp(0.0, 1.0).unsqueeze(1), p_rest], dim=1)
+        p_max_all = torch.maximum(p_max_all, p_area_all)
+        m_mem = torch.stack([p_area_all.reshape(B, T, N), p_max_all.reshape(B, T, N)], dim=-1).contiguous()
+
+    # Re-gather differentiable weights from `conf` using final causal indices + multiplicative dropout masks
+    w_prev_out = torch.gather(conf, 1, t_prev_out).square().view(B, T, 1, 1) * keep_prev.to(dtype=conf.dtype)
+    w_best_out = torch.gather(conf, 1, t_best_out).square().view(B, T, 1, 1) * keep_best.to(dtype=conf.dtype)
+    if return_keep_prev:
+        return m_mem, t_prev_out, t_best_out, w_prev_out, w_best_out, keep_prev
+    return m_mem, t_prev_out, t_best_out, w_prev_out, w_best_out
+
+
+def _slice_bt_4d_preserve_layout(x: torch.Tensor, B: int, T: int, t_start: int) -> torch.Tensor:
+    """Slice `(B*T, C, H, W)` to `[:, t_start:]` -> `(B*(T-t_start), C, H, W)` preserving `channels_last` layout."""
+    C, H, W = int(x.shape[1]), int(x.shape[2]), int(x.shape[3])
+    T_q = T - t_start
+    if x.is_contiguous(memory_format=torch.channels_last):
+        return (
+            x.permute(0, 2, 3, 1)
+            .view(B, T, H, W, C)[:, t_start:]
+            .reshape(B * T_q, H, W, C)
+            .permute(0, 3, 1, 2)
+        )
+    return x.view(B, T, C, H, W)[:, t_start:].reshape(B * T_q, C, H, W)
+
+
+def _ic2_prefix_sims(
+    phi: torch.Tensor, w_fg: torch.Tensor, w_bg: torch.Tensor,
+    fg0: torch.Tensor, bg0: torch.Tensor, has_fg0: torch.Tensor, has_bg0: torch.Tensor,
+    sims: torch.Tensor, valid_fg: torch.Tensor, valid_bg: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Use inclusive prefixes for all but the last query, whose full reduction is already exact."""
+    B, T, H, W, C = phi.shape
+    start = T - sims.shape[1]
+    # Accumulating a sequence of spatial sums changes FP32 rounding vs the
+    # original joint reduction. Keep its last result in both precision paths.
+    def prefix(weight: torch.Tensor, prompt: torch.Tensor, has_prompt: torch.Tensor):
+        den = weight[:, :-1].sum(dim=(-2, -1)).cumsum(dim=1)
+        num = torch.matmul(
+            weight[:, :-1].reshape(B, T - 2, 1, H * W),
+            phi[:, 1:-1].reshape(B, T - 2, H * W, C),
+        ).squeeze(2).cumsum(dim=1)
+        has = den > 1e-3
+        dyn = F.normalize(num / den.clamp_min(1e-4), dim=-1, eps=1e-6)
+        proto = torch.cat([prompt[:, None], torch.where(has, dyn, prompt[:, None])], dim=1)
+        ok = torch.cat([has.new_zeros(B, 1, 1), has], dim=1) | has_prompt.reshape(B, 1, 1)
+        sim = (phi[:, start:-1] * proto[:, start:, None, None, :]).sum(dim=-1)
+        return sim, ok[:, start:, :, None, None]
+
+    fg, fg_ok = prefix(w_fg, fg0, has_fg0)
+    bg, bg_ok = prefix(w_bg, bg0, has_bg0)
+    earlier = torch.cat([sims[:, :-1, ..., :2], torch.stack([fg, bg], dim=-1)], dim=-1)
+    return (
+        torch.cat([earlier, sims[:, -1:]], dim=1),
+        torch.cat([fg_ok, valid_fg], dim=1),
+        torch.cat([bg_ok, valid_bg], dim=1),
+    )
+
+
 class DecoderIterCorr2Pass(nn.Module):
     """Gen 7 2-pass semantic correlation + uncertainty-gated refinement inside `SimpleFPNSkipDecoder` (`s=8` & `s=4`).
 
@@ -10965,12 +11444,16 @@ class DecoderIterCorr2Pass(nn.Module):
         *,
         norm_type: str = "gn",
         fast_v2: bool = False,
+        mem_corrupt_prob: float = 0.0,
+        mem_corrupt_noise_std: float = 1.0,
+        ic2_causal_proto: bool = False,
     ) -> None:
         super().__init__()
         self.d4 = int(d4)
         self.c_corr = int(c_corr)
         self.radius = int(radius)
         self.fast_v2 = bool(fast_v2)
+        self.ic2_causal_proto = bool(ic2_causal_proto)
         k2 = (2 * self.radius + 1) ** 2
 
         self.pass1_mask_head = nn.Conv2d(self.d4, 1, kernel_size=1, bias=True)
@@ -11013,6 +11496,16 @@ class DecoderIterCorr2Pass(nn.Module):
             )
         nn.init.zeros_(self.iter_fb_s4[2].weight)
         self.register_buffer("_pass2_gate", torch.tensor(1.0, dtype=torch.float32), persistent=False)
+        p_mc = max(0.0, min(1.0, float(mem_corrupt_prob)))
+        self._mem_corrupt_enabled: bool = p_mc > 0.0
+        self._mem_corrupt_noise_std: float = max(0.0, float(mem_corrupt_noise_std))
+        # P2-1: Always register non-persistent FP32 buffer so set_mem_corrupt_prob(0 -> >0) never raises KeyError.
+        self.register_buffer("_mem_corrupt_prob_buf", torch.tensor(p_mc, dtype=torch.float32), persistent=False)
+
+    def set_mem_corrupt_prob(self, prob: float) -> None:
+        p = max(0.0, min(1.0, float(prob)))
+        self._mem_corrupt_prob_buf.fill_(p)
+        self._mem_corrupt_enabled = p > 0.0
 
     @torch.no_grad()
     def load_adj_from_legacy_mlp(self, legacy_mlp: nn.Sequential) -> None:
@@ -11038,8 +11531,17 @@ class DecoderIterCorr2Pass(nn.Module):
         B: int,
         T: int,
         ring_proto_fn: Any | None = None,
+        query_only_last_n: int | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         N, _, H4, W4 = f4_1.shape
+        use_suffix = bool(
+            (not self.training)
+            and (query_only_last_n is not None)
+            and (0 < int(query_only_last_n) < T)
+        )
+        t_start = (T - int(query_only_last_n)) if use_suffix else 0
+        T_q = T - t_start
+        N_q = B * T_q
         comp_dtype = _autocast_compute_dtype(f4_1)
         f4_1_t = f4_1 if f4_1.dtype == comp_dtype else f4_1.to(dtype=comp_dtype)
 
@@ -11069,6 +11571,12 @@ class DecoderIterCorr2Pass(nn.Module):
 
         p1_bt = p1_raw.view(B, T, 1, H4, W4)
         u1_bt = u1_raw.view(B, T, 1, H4, W4)
+        if self.training and self._mem_corrupt_enabled and T > 1:
+            p1_bt = _corrupt_ic2_pass1_probs(
+                p1_bt,
+                self._mem_corrupt_prob_buf,
+                noise_std=self._mem_corrupt_noise_std,
+            )
         if T > 1:
             p1_eff = torch.cat([m0_s4.unsqueeze(1), p1_bt[:, 1:]], dim=1)
             u1_eff = torch.cat([torch.zeros_like(u1_bt[:, :1]), u1_bt[:, 1:]], dim=1)
@@ -11113,7 +11621,8 @@ class DecoderIterCorr2Pass(nn.Module):
                 e_bg0 = F.normalize(
                     proto0_sum[:, 1] / m_bg0.sum(dim=(-2, -1)).clamp_min(1e-4), p=2.0, dim=-1, eps=1e-6
                 )
-                z_aff = phi_bhwc_f.new_zeros((B, T, 1, H8, W8))
+                z_aff = phi_bhwc_f.new_zeros((B, T_q, 1, H8, W8))
+                phi_q_f = phi_bhwc_f[:, t_start:] if use_suffix else phi_bhwc_f
 
                 if T > 1:
                     p1_rest = p1_s8[:, 1:]
@@ -11144,7 +11653,12 @@ class DecoderIterCorr2Pass(nn.Module):
                     valid_bg_dyn = has_bg_dyn.view(B, 1, 1, 1, 1) | has_bg0.unsqueeze(1)
 
                     proto_mat = torch.stack([e_fg0, e_bg0, e_fg_dyn, e_bg_dyn], dim=2)
-                    sims4 = torch.bmm(phi_bhwc_f.reshape(B, T * H8 * W8, c_corr), proto_mat).view(B, T, H8, W8, 4)
+                    sims4 = torch.bmm(phi_q_f.reshape(B, T_q * H8 * W8, c_corr), proto_mat).view(B, T_q, H8, W8, 4)
+                    if self.ic2_causal_proto and T_q > 1:
+                        sims4, valid_fg_dyn, valid_bg_dyn = _ic2_prefix_sims(
+                            phi_bhwc_f, w_fg, w_bg, e_fg0, e_bg0, has_fg0, has_bg0,
+                            sims4, valid_fg_dyn, valid_bg_dyn,
+                        )
                     sim_fg0 = torch.where(has_fg0.unsqueeze(1), sims4[..., 0].unsqueeze(2), z_aff)
                     sim_bg0 = torch.where(has_bg0.unsqueeze(1), sims4[..., 1].unsqueeze(2), z_aff)
                     sim_diff0 = torch.where((has_fg0 & has_bg0).unsqueeze(1), sim_fg0 - sim_bg0, z_aff)
@@ -11153,7 +11667,7 @@ class DecoderIterCorr2Pass(nn.Module):
                     sim_diff_dyn = torch.where(valid_fg_dyn & valid_bg_dyn, sim_fg_dyn - sim_bg_dyn, z_aff)
                 else:
                     proto_mat2 = torch.stack([e_fg0, e_bg0], dim=2)
-                    sims2 = torch.bmm(phi_bhwc_f.reshape(B, T * H8 * W8, c_corr), proto_mat2).view(B, T, H8, W8, 2)
+                    sims2 = torch.bmm(phi_q_f.reshape(B, T_q * H8 * W8, c_corr), proto_mat2).view(B, T_q, H8, W8, 2)
                     sim_fg0 = torch.where(has_fg0.unsqueeze(1), sims2[..., 0].unsqueeze(2), z_aff)
                     sim_bg0 = torch.where(has_bg0.unsqueeze(1), sims2[..., 1].unsqueeze(2), z_aff)
                     sim_diff0 = torch.where((has_fg0 & has_bg0).unsqueeze(1), sim_fg0 - sim_bg0, z_aff)
@@ -11161,7 +11675,7 @@ class DecoderIterCorr2Pass(nn.Module):
 
                 proto_aff_6 = (
                     torch.cat([sim_fg0, sim_bg0, sim_diff0, sim_fg_dyn, sim_bg_dyn, sim_diff_dyn], dim=2)
-                    .reshape(N, 6, H8, W8)
+                    .reshape(N_q, 6, H8, W8)
                     .to(dtype=comp_dtype)
                 )
         else:
@@ -11175,7 +11689,8 @@ class DecoderIterCorr2Pass(nn.Module):
                     (phi0 * m_bg0).sum(dim=(-2, -1)) / m_bg0.sum(dim=(-2, -1)).clamp_min(1e-4), p=2.0, dim=-1, eps=1e-6
                 )
                 phi_bhwc_f = phi_s8_f.permute(0, 1, 3, 4, 2).contiguous()
-                z_aff = phi_s8_f.new_zeros((B, T, 1, H8, W8))
+                z_aff = phi_s8_f.new_zeros((B, T_q, 1, H8, W8))
+                phi_q_f = phi_bhwc_f[:, t_start:] if use_suffix else phi_bhwc_f
 
                 if T > 1:
                     p1_rest = p1_s8[:, 1:]
@@ -11203,7 +11718,12 @@ class DecoderIterCorr2Pass(nn.Module):
                     valid_bg_dyn = has_bg_dyn.view(B, 1, 1, 1, 1) | has_bg0.unsqueeze(1)
 
                     proto_mat = torch.stack([e_fg0, e_bg0, e_fg_dyn, e_bg_dyn], dim=2)
-                    sims4 = torch.bmm(phi_bhwc_f.reshape(B, T * H8 * W8, c_corr), proto_mat).view(B, T, H8, W8, 4)
+                    sims4 = torch.bmm(phi_q_f.reshape(B, T_q * H8 * W8, c_corr), proto_mat).view(B, T_q, H8, W8, 4)
+                    if self.ic2_causal_proto and T_q > 1:
+                        sims4, valid_fg_dyn, valid_bg_dyn = _ic2_prefix_sims(
+                            phi_bhwc_f, w_fg, w_bg, e_fg0, e_bg0, has_fg0, has_bg0,
+                            sims4, valid_fg_dyn, valid_bg_dyn,
+                        )
                     sim_fg0 = torch.where(has_fg0.unsqueeze(1), sims4[..., 0].unsqueeze(2), z_aff)
                     sim_bg0 = torch.where(has_bg0.unsqueeze(1), sims4[..., 1].unsqueeze(2), z_aff)
                     sim_diff0 = torch.where((has_fg0 & has_bg0).unsqueeze(1), sim_fg0 - sim_bg0, z_aff)
@@ -11212,7 +11732,7 @@ class DecoderIterCorr2Pass(nn.Module):
                     sim_diff_dyn = torch.where(valid_fg_dyn & valid_bg_dyn, sim_fg_dyn - sim_bg_dyn, z_aff)
                 else:
                     proto_mat2 = torch.stack([e_fg0, e_bg0], dim=2)
-                    sims2 = torch.bmm(phi_bhwc_f.reshape(B, T * H8 * W8, c_corr), proto_mat2).view(B, T, H8, W8, 2)
+                    sims2 = torch.bmm(phi_q_f.reshape(B, T_q * H8 * W8, c_corr), proto_mat2).view(B, T_q, H8, W8, 2)
                     sim_fg0 = torch.where(has_fg0.unsqueeze(1), sims2[..., 0].unsqueeze(2), z_aff)
                     sim_bg0 = torch.where(has_bg0.unsqueeze(1), sims2[..., 1].unsqueeze(2), z_aff)
                     sim_diff0 = torch.where((has_fg0 & has_bg0).unsqueeze(1), sim_fg0 - sim_bg0, z_aff)
@@ -11220,64 +11740,93 @@ class DecoderIterCorr2Pass(nn.Module):
 
                 proto_aff_6 = torch.cat(
                     [sim_fg0, sim_bg0, sim_diff0, sim_fg_dyn, sim_bg_dyn, sim_diff_dyn], dim=2
-                ).reshape(N, 6, H8, W8).to(dtype=comp_dtype)
+                ).reshape(N_q, 6, H8, W8).to(dtype=comp_dtype)
                 phi_bhwc = phi_bhwc_f.to(dtype=comp_dtype)
 
         # Explicit backward temporal correlation `t -> t-1` matching `p1_prev_u` unfold index-for-index!
-        phi_prev = torch.cat([phi_bhwc[:, :1], phi_bhwc[:, :-1]], dim=1).contiguous() if T > 1 else phi_bhwc
+        # Under `query_only_last_n` (`use_suffix=True`, `t_start >= 1`), pair `phi_bhwc[:, t_start:]` strictly
+        # with its true predecessor `phi_bhwc[:, t_start - 1 : T - 1]` (NEVER self-correlating `T=1`!).
+        if use_suffix:
+            phi_q = phi_bhwc[:, t_start:].contiguous()
+            phi_prev_q = phi_bhwc[:, t_start - 1 : T - 1].contiguous()
+        else:
+            phi_q = phi_bhwc
+            phi_prev_q = torch.cat([phi_bhwc[:, :1], phi_bhwc[:, :-1]], dim=1).contiguous() if T > 1 else phi_bhwc
         ck = _get_corr_kernels()
         fgn = _get_fused_gn()
         if self.fast_v2:
             assert self.adj_s8_conv is not None
             k2 = (2 * self.radius + 1) ** 2
-            if fgn is not None and hasattr(fgn, "triton_local_2d_corr_only") and phi_bhwc.is_cuda:
-                c2d = fgn.triton_local_2d_corr_only(phi_bhwc, phi_prev, radius=self.radius)
-            elif ck is not None and hasattr(ck, "triton_local_4d_corr") and phi_bhwc.is_cuda:
-                _, c2d = ck.triton_local_4d_corr(phi_bhwc, phi_prev, radius=self.radius, return_c2d=True)
+            if fgn is not None and hasattr(fgn, "triton_local_2d_corr_only") and phi_q.is_cuda:
+                c2d = fgn.triton_local_2d_corr_only(phi_q, phi_prev_q, radius=self.radius)
+            elif ck is not None and hasattr(ck, "triton_local_4d_corr") and phi_q.is_cuda:
+                _, c2d = ck.triton_local_4d_corr(phi_q, phi_prev_q, radius=self.radius, return_c2d=True)
             else:
                 r = self.radius
-                with torch.amp.autocast(device_type=phi_bhwc.device.type, enabled=False):
-                    pa_n = phi_bhwc.reshape(N, H8, W8, c_corr).permute(0, 3, 1, 2).float()
-                    pb_n = phi_prev.reshape(N, H8, W8, c_corr).permute(0, 3, 1, 2).float()
+                with torch.amp.autocast(device_type=phi_q.device.type, enabled=False):
+                    pa_n = phi_q.reshape(N_q, H8, W8, c_corr).permute(0, 3, 1, 2).float()
+                    pb_n = phi_prev_q.reshape(N_q, H8, W8, c_corr).permute(0, 3, 1, 2).float()
                     pb_u = F.pad(pb_n, (r, r, r, r)).unfold(2, H8, 1).unfold(3, W8, 1)
-                    c2d_n = torch.einsum("nchw,ncuvhw->nuvhw", pa_n, pb_u).reshape(N, k2, H8, W8).to(dtype=comp_dtype)
-                c2d = c2d_n.permute(0, 2, 3, 1).contiguous().reshape(B, T, H8, W8, k2)
+                    c2d_n = torch.einsum("nchw,ncuvhw->nuvhw", pa_n, pb_u).reshape(N_q, k2, H8, W8).to(dtype=comp_dtype)
+                c2d = c2d_n.permute(0, 2, 3, 1).contiguous().reshape(B, T_q, H8, W8, k2)
             # Zero-copy NHWC view for cuDNN Conv2d(k2, 64, 3x3) -> GELU -> Conv1x1(64, 32)!
-            c2d_nchw = c2d.reshape(N, H8, W8, k2).permute(0, 3, 1, 2)
+            c2d_nchw = c2d.reshape(N_q, H8, W8, k2).permute(0, 3, 1, 2)
             e_adj = self.adj_s8_conv(c2d_nchw).to(dtype=comp_dtype)
         else:
             assert self.adj_s8_mlp is not None
-            if ck is not None and hasattr(ck, "triton_local_4d_corr") and phi_bhwc.is_cuda:
-                c4d, c2d = ck.triton_local_4d_corr(phi_bhwc, phi_prev, radius=self.radius, return_c2d=True)
+            if ck is not None and hasattr(ck, "triton_local_4d_corr") and phi_q.is_cuda:
+                c4d, c2d = ck.triton_local_4d_corr(phi_q, phi_prev_q, radius=self.radius, return_c2d=True)
             else:
                 r = self.radius
                 k2 = (2 * r + 1) ** 2
-                with torch.amp.autocast(device_type=phi_bhwc.device.type, enabled=False):
-                    pa_n = phi_bhwc.reshape(N, H8, W8, c_corr).permute(0, 3, 1, 2).float()
-                    pb_n = phi_prev.reshape(N, H8, W8, c_corr).permute(0, 3, 1, 2).float()
+                with torch.amp.autocast(device_type=phi_q.device.type, enabled=False):
+                    pa_n = phi_q.reshape(N_q, H8, W8, c_corr).permute(0, 3, 1, 2).float()
+                    pb_n = phi_prev_q.reshape(N_q, H8, W8, c_corr).permute(0, 3, 1, 2).float()
                     pb_u = F.pad(pb_n, (r, r, r, r)).unfold(2, H8, 1).unfold(3, W8, 1)
-                    c2d_n = torch.einsum("nchw,ncuvhw->nuvhw", pa_n, pb_u).reshape(N, k2, H8, W8).to(dtype=comp_dtype)
-                c4d = F.unfold(c2d_n, kernel_size=3, padding=1).transpose(1, 2).reshape(B, T, H8, W8, 9 * k2)
-                c2d = c2d_n.permute(0, 2, 3, 1).contiguous().reshape(B, T, H8, W8, k2)
-            e_adj = self.adj_s8_mlp(c4d).permute(0, 1, 4, 2, 3).reshape(N, 32, H8, W8).to(dtype=comp_dtype)
+                    c2d_n = torch.einsum("nchw,ncuvhw->nuvhw", pa_n, pb_u).reshape(N_q, k2, H8, W8).to(dtype=comp_dtype)
+                c4d = F.unfold(c2d_n, kernel_size=3, padding=1).transpose(1, 2).reshape(B, T_q, H8, W8, 9 * k2)
+                c2d = c2d_n.permute(0, 2, 3, 1).contiguous().reshape(B, T_q, H8, W8, k2)
+            e_adj = self.adj_s8_mlp(c4d).permute(0, 1, 4, 2, 3).reshape(N_q, 32, H8, W8).to(dtype=comp_dtype)
 
         if ck is not None and hasattr(ck, "triton_ic2_c2d_stats_warp") and c2d.is_cuda:
-            stats_3 = ck.triton_ic2_c2d_stats_warp(c2d, p1_s8, radius=self.radius, temp=10.0)
+            if use_suffix:
+                # Prepend 1 dummy slot so `triton_ic2_c2d_stats_warp` indexes `t_prev = t_idx - 1` onto
+                # the true predecessor `p1_s8[:, t_start - 1 : T - 1]` with 0.0 ULP kernel parity!
+                c2d_win = torch.cat([c2d[:, :1], c2d], dim=1).contiguous()
+                p1_s8_win = p1_s8[:, t_start - 1 :].contiguous()
+                stats_3_win = ck.triton_ic2_c2d_stats_warp(c2d_win, p1_s8_win, radius=self.radius, temp=10.0)
+                stats_3 = stats_3_win.view(B, T_q + 1, 3, H8, W8)[:, 1:].reshape(N_q, 3, H8, W8)
+            else:
+                stats_3 = ck.triton_ic2_c2d_stats_warp(c2d, p1_s8, radius=self.radius, temp=10.0)
         else:
             r = self.radius
             k2 = (2 * r + 1) ** 2
-            c2d_nchw = c2d.reshape(N, H8, W8, k2).permute(0, 3, 1, 2).float()
+            c2d_nchw = c2d.reshape(N_q, H8, W8, k2).permute(0, 3, 1, 2).float()
             top2 = torch.topk(c2d_nchw, k=2, dim=1).values
             c2d_max = top2[:, 0:1]
             c2d_margin = top2[:, 0:1] - top2[:, 1:2]
-            p1_prev_s8 = (
-                torch.cat([p1_s8[:, :1], p1_s8[:, :-1]], dim=1).reshape(N, 1, H8, W8)
-                if T > 1
-                else p1_s8.reshape(N, 1, H8, W8)
-            )
-            p1_prev_u = F.pad(p1_prev_s8, (r, r, r, r)).unfold(2, H8, 1).unfold(3, W8, 1).reshape(N, k2, H8, W8)
-            w_adj = torch.softmax(10.0 * c2d_nchw, dim=1)
-            p1_warp_adj = (w_adj * p1_prev_u).sum(dim=1, keepdim=True)
+            if use_suffix:
+                p1_prev_s8 = p1_s8[:, t_start - 1 : T - 1].reshape(N_q, 1, H8, W8)
+            else:
+                p1_prev_s8 = (
+                    torch.cat([p1_s8[:, :1], p1_s8[:, :-1]], dim=1).reshape(N_q, 1, H8, W8)
+                    if T > 1
+                    else p1_s8.reshape(N_q, 1, H8, W8)
+                )
+            p1_prev_u = F.pad(p1_prev_s8, (r, r, r, r)).unfold(2, H8, 1).unfold(3, W8, 1).reshape(N_q, k2, H8, W8)
+            # CPU softmax uses a different reduction on a partial SIMD tile.
+            # Preserve its original row positions for the warp, without computing
+            # any additional local correlations.
+            if use_suffix and c2d_nchw.device.type == "cpu":
+                shape = (B, T_q, k2, H8, W8)
+                pad = (0, 0, 0, 0, 0, 0, t_start, 0)
+                c_full = F.pad(c2d_nchw.reshape(shape), pad).flatten(0, 1)
+                p_full = F.pad(p1_prev_u.reshape(shape), pad).flatten(0, 1)
+                warp = (torch.softmax(10.0 * c_full, dim=1) * p_full).sum(dim=1, keepdim=True)
+                p1_warp_adj = _slice_bt_4d_preserve_layout(warp, B, T, t_start)
+            else:
+                w_adj = torch.softmax(10.0 * c2d_nchw, dim=1)
+                p1_warp_adj = (w_adj * p1_prev_u).sum(dim=1, keepdim=True)
             stats_3 = torch.cat([p1_warp_adj, c2d_max, c2d_margin], dim=1).to(dtype=comp_dtype)
 
         if self.fast_v2:
@@ -11300,9 +11849,19 @@ class DecoderIterCorr2Pass(nn.Module):
             aux_s8_9 = torch.cat([proto_aff_6.to(dtype=comp_dtype), stats_3.to(dtype=comp_dtype)], dim=1)
             aux_s4_9 = _bilinear_keep_dtype(aux_s8_9, size=(H4, W4))
 
-        p1_eff_flat = p1_eff.reshape(N, 1, H4, W4)
-        u1_eff_flat = u1_eff.reshape(N, 1, H4, W4)
-        occ_map = occ_1.reshape(N, 1, 1, 1).expand(N, 1, H4, W4)
+        if use_suffix:
+            f4_1_q = _slice_bt_4d_preserve_layout(f4_1, B, T, t_start)
+            f4_1_t_q = _slice_bt_4d_preserve_layout(f4_1_t, B, T, t_start)
+            p1_eff_flat = p1_eff[:, t_start:].reshape(N_q, 1, H4, W4)
+            u1_eff_flat = u1_eff[:, t_start:].reshape(N_q, 1, H4, W4)
+            occ_map = occ_1[:, t_start:].reshape(N_q, 1, 1, 1).expand(N_q, 1, H4, W4)
+        else:
+            f4_1_q = f4_1
+            f4_1_t_q = f4_1_t
+            p1_eff_flat = p1_eff.reshape(N_q, 1, H4, W4)
+            u1_eff_flat = u1_eff.reshape(N_q, 1, H4, W4)
+            occ_map = occ_1.reshape(N_q, 1, 1, 1).expand(N_q, 1, H4, W4)
+
         s4_cues_5 = torch.cat(
             [
                 p1_eff_flat,
@@ -11316,27 +11875,29 @@ class DecoderIterCorr2Pass(nn.Module):
         delta_ring: torch.Tensor | None = None
         if self.fast_v2:
             if ring_proto_fn is not None:
-                ring_2, delta_ring = ring_proto_fn(f4_1_t, p1_eff_flat)
+                ring_2, delta_ring = ring_proto_fn(f4_1_t_q, p1_eff_flat)
                 ring_2 = ring_2.to(dtype=comp_dtype)
             else:
-                ring_2 = f4_1_t.new_zeros((N, 2, H4, W4))
+                ring_2 = f4_1_t_q.new_zeros((N_q, 2, H4, W4))
             tail_16 = torch.cat([aux_s4_9, s4_cues_5, ring_2], dim=1)
             delta_f4 = _seq_forward_zero_cat(self.iter_fb_s4, e_adj_s4, tail_16)
         else:
             tail_14 = torch.cat([aux_s4_9, s4_cues_5], dim=1)
             delta_f4 = _seq_forward_zero_cat(self.iter_fb_s4, e_adj_s4, tail_14)
             if ring_proto_fn is not None:
-                _, delta_ring = ring_proto_fn(f4_1_t, p1_eff_flat)
+                _, delta_ring = ring_proto_fn(f4_1_t_q, p1_eff_flat)
 
         gate_map = (0.25 + 0.75 * u1_eff_flat) * self._pass2_gate
-        f4_2 = f4_1 + (gate_map.to(dtype=delta_f4.dtype) * delta_f4).to(dtype=f4_1.dtype)
+        f4_2 = f4_1_q + (gate_map.to(dtype=delta_f4.dtype) * delta_f4).to(dtype=f4_1_q.dtype)
         if delta_ring is not None:
-            f4_2 = f4_2 + delta_ring.to(dtype=f4_1.dtype)
+            f4_2 = f4_2 + delta_ring.to(dtype=f4_1_q.dtype)
 
+        logits_s4_1_out = logits_s4_1.view(B, T, 1, H4, W4)[:, t_start:] if use_suffix else logits_s4_1.view(B, T, 1, H4, W4)
+        unc_logits_out = unc_logits_flat.view(B, T, 1, H4, W4)[:, t_start:] if use_suffix else unc_logits_flat.view(B, T, 1, H4, W4)
         return (
             f4_2,
-            logits_s4_1.view(B, T, 1, H4, W4),
-            unc_logits_flat.view(B, T, 1, H4, W4),
+            logits_s4_1_out,
+            unc_logits_out,
         )
 
 
@@ -11779,6 +12340,7 @@ class S8WindowFusionV2(nn.Module):
             yy, xx = torch.meshgrid(ys, xs, indexing="ij")
             base = torch.stack([xx, yy], dim=-1).unsqueeze(0).contiguous()  # (1, H8, W8, 2)
             if not torch.compiler.is_compiling():
+                base = _no_inference_cache(base)  # G18-C: never cache an inference tensor
                 self._grid_cache[key] = base
         flow_nchw = u_flow_s16.detach().float().permute(0, 1, 4, 2, 3).reshape(B * T, 2, u_flow_s16.shape[2], u_flow_s16.shape[3])
         flow_s8 = F.interpolate(flow_nchw, size=(H8, W8), mode="bilinear", align_corners=False)
@@ -11932,6 +12494,100 @@ class RingProtoS4Gate(nn.Module):
         return ring_2_dt, delta_f4
 
 
+class S4OccIoUHead(nn.Module):
+    """[Patch-P6C] Tiny 2-layer Post-Pass-2 stride-4 mask-pooled head (`<0.04 ms`).
+
+    Pools `f4` over `sigmoid(pass2_s4)` and concatenates 9 fast `pass2_s4` quantile/summary
+    features (plus detached `occ_logits`), emitting:
+      - `delta_occ`: zero-initialized residual added to `occ_logits` (exact identity at step 0)
+      - `pred_iou`: calibrated `(0, 1)` IoU estimate supervised via SmoothL1 on visible frames.
+    """
+
+    def __init__(self, d4: int, hidden: int = 64, *, scale_norm: bool = False) -> None:
+        super().__init__()
+        self.d4 = int(d4)
+        self.scale_norm = bool(scale_norm)
+        self.n_stats = 9
+        in_dim = self.d4 + self.n_stats
+        self.norm = nn.LayerNorm(in_dim)
+        self.fc1 = nn.Linear(in_dim, int(hidden), bias=True)
+        self.fc2 = nn.Linear(int(hidden), 2, bias=True)
+        with torch.no_grad():
+            nn.init.zeros_(self.fc2.weight[0])  # delta_occ == 0.0 at step 0
+            nn.init.normal_(self.fc2.weight[1], std=0.01)  # immediate clean grad for pred_iou
+            nn.init.zeros_(self.fc2.bias)
+        for p in (self.fc1.weight, self.fc2.weight):
+            p._no_muon = True  # type: ignore[attr-defined]
+        for p in (self.norm.weight, self.norm.bias, self.fc1.bias, self.fc2.bias):
+            p._no_muon = True  # type: ignore[attr-defined]
+            p._no_weight_decay = True  # type: ignore[attr-defined]
+
+    def forward(
+        self,
+        f4: torch.Tensor,
+        logits_full: torch.Tensor,
+        occ_logits: torch.Tensor,
+        *,
+        detach_f4: bool = False,
+        full_rows: int | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return `(delta_occ, pred_iou)`, both `(BK*T, 1)` in FP32."""
+        M, C4, H4, W4 = f4.shape
+        N4 = H4 * W4
+        with torch.amp.autocast(device_type=f4.device.type, enabled=False):
+            pass2_s4 = F.interpolate(
+                logits_full.detach().float(), size=(H4, W4), mode="area"
+            )
+            z_flat = torch.nan_to_num(
+                pass2_s4.reshape(M, N4), nan=0.0, posinf=20.0, neginf=-20.0
+            ).clamp(-20.0, 20.0)
+            p_flat = torch.sigmoid(z_flat)
+            p_sum = p_flat.sum(dim=-1, keepdim=True)
+            if self.scale_norm:
+                area_scale = float(N4) / 16384.0
+                eps = max(0.25, area_scale)
+                k64 = min(N4, max(16, round(64.0 * area_scale)))
+                k16 = min(k64, max(4, round(16.0 * area_scale)))
+                k1 = min(k16, max(1, round(area_scale)))
+            else:
+                eps = 1.0
+                k64 = min(64, N4)
+                k16 = min(16, k64)
+                k1 = 1
+            w_pool = p_flat / (p_sum + eps)
+            f4_src = f4.detach().float() if detach_f4 else f4.float()
+            f4_clean = torch.where(torch.isfinite(f4_src), f4_src, torch.zeros_like(f4_src))
+            f4_fg = torch.bmm(f4_clean.reshape(M, C4, N4), w_pool.unsqueeze(-1)).squeeze(-1)
+
+            topk_v = torch.topk(z_flat, k=k64, dim=-1).values
+            z_max = topk_v[:, :1] if k1 == 1 else topk_v[:, :k1].mean(dim=-1, keepdim=True)
+            z_qhi = topk_v[:, k16 - 1 : k16]
+            z_top16 = topk_v[:, :k16].mean(dim=-1, keepdim=True)
+            z_top64 = topk_v.mean(dim=-1, keepdim=True)
+            z_mean = z_flat.mean(dim=-1, keepdim=True)
+            p_area = p_flat.mean(dim=-1, keepdim=True)
+            p_fg_conf = (p_flat * p_flat).sum(dim=-1, keepdim=True) / (p_sum + eps)
+            p_unc = (4.0 * p_flat * (1.0 - p_flat)).sum(dim=-1, keepdim=True) / (p_sum + eps)
+            occ_in = torch.nan_to_num(
+                occ_logits.detach().float().reshape(M, 1), nan=0.0, posinf=20.0, neginf=-20.0
+            ).clamp(-20.0, 20.0)
+
+            feat = torch.cat(
+                [f4_fg, z_max, z_qhi, z_top16, z_top64, z_mean, p_area, p_fg_conf, p_unc, occ_in],
+                dim=-1,
+            )
+            p_dt = self.fc1.weight.dtype
+            feat_in = feat if feat.dtype == p_dt else feat.to(dtype=p_dt)
+            # Keep GEMM/GEMV and sigmoid tiling identical to the full decode.
+            # Padding these small pooled features avoids decoding extra masks.
+            if full_rows is not None and M < full_rows:
+                feat_in = F.pad(feat_in, (0, 0, full_rows - M, 0))
+            raw = self.fc2(F.gelu(self.fc1(self.norm(feat_in)))).float()
+            delta_occ = raw[:, 0:1]
+            pred_iou = torch.sigmoid(raw[:, 1:2])
+        return delta_occ[-M:], pred_iou[-M:]
+
+
 class SimpleFPNSkipDecoder(nn.Module):
     """Lightweight 4-tap DPT-Lite / SimpleFPN decoder fusing high-res stride-8, stride-4 & stride-2 skips."""
 
@@ -11975,6 +12631,12 @@ class SimpleFPNSkipDecoder(nn.Module):
         s8_glm_heads: int = 4,
         s8_glm_head_dim: int = 16,
         use_multi_obj_idbank: bool = False,
+        use_s4_occ_iou_head: bool = False,
+        s4_occ_scale_norm: bool = False,
+        inward_logit_scale: bool = False,
+        mem_corrupt_prob: float = 0.0,
+        mem_corrupt_noise_std: float = 1.0,
+        ic2_causal_proto: bool = False,
     ) -> None:
         super().__init__()
         self.dec_dim = int(dec_dim)
@@ -11995,6 +12657,8 @@ class SimpleFPNSkipDecoder(nn.Module):
         self.use_occ_head_v2 = bool(use_occ_head_v2)
         self.use_s8_recmem = bool(use_s8_recmem)
         self.use_multi_obj_idbank = bool(use_multi_obj_idbank)
+        self.use_s4_occ_iou_head = bool(use_s4_occ_iou_head)
+        self.s4_occ_scale_norm = bool(s4_occ_scale_norm)
         # Keep bilinear upsampling in active compute dtype (BF16 NHWC with fused_gn_gelu!)
         self._pure_bf16_interp = True
         self.tap_projs = nn.ModuleList(
@@ -12016,7 +12680,10 @@ class SimpleFPNSkipDecoder(nn.Module):
                 ConvNeXtBlock2D(dec_dim, expand=2, norm_type=norm_type),
             )
         self.s8_anchor_corr: FlowGuidedS8AnchorCorr | None = (
-            FlowGuidedS8AnchorCorr(c4=c4, c_s8=max(32, c4 // 2), dec_dim=dec_dim, r_loc=2)
+            FlowGuidedS8AnchorCorr(
+                c4=c4, c_s8=max(32, c4 // 2), dec_dim=dec_dim, r_loc=2,
+                inward_logit_scale=bool(inward_logit_scale),
+            )
             if self.use_s8_anchor_corr
             else None
         )
@@ -12092,6 +12759,9 @@ class SimpleFPNSkipDecoder(nn.Module):
                 radius=iter_corr_radius,
                 norm_type=norm_type,
                 fast_v2=self.use_fast_ic2,
+                mem_corrupt_prob=float(mem_corrupt_prob),
+                mem_corrupt_noise_std=float(mem_corrupt_noise_std),
+                ic2_causal_proto=bool(ic2_causal_proto),
             )
             if bool(use_iter_corr_2pass)
             else None
@@ -12171,6 +12841,9 @@ class SimpleFPNSkipDecoder(nn.Module):
         self.aux_head_s8: nn.Conv2d | None = (
             nn.Conv2d(dec_dim, 1, kernel_size=1, bias=True) if self.use_s8_aux else None
         )
+        self.s4_occ_iou_head: S4OccIoUHead | None = (
+            S4OccIoUHead(d4=d4, hidden=64, scale_norm=self.s4_occ_scale_norm) if self.use_s4_occ_iou_head else None
+        )
 
     @torch.no_grad()
     def load_from_legacy_decoder(self, legacy: "SimpleFPNSkipDecoder") -> None:
@@ -12228,12 +12901,30 @@ class SimpleFPNSkipDecoder(nn.Module):
         mid_readout_k: torch.Tensor | None = None,
         s8_write_scale: torch.Tensor | None = None,
         s8_qual_ok: torch.Tensor | None = None,
+        query_only_last_n: int | None = None,
+        f_s2_is_suffix: bool = False,
+        return_occ_diag: bool = False,
     ) -> dict[str, Any]:
         """taps: list of `(B, T, Hp, Wp, d_model)` tensors. Supports both `K=1` & `K>1` shared-RGB multi-object!"""
         B, T, Hp, Wp, _ = taps[-1].shape
         K = int(prompt_mask.shape[1]) if (prompt_mask is not None and prompt_mask.ndim == 4) else 1
         is_mo = bool(self.use_multi_obj_idbank or K > 1)
         BK = B * K
+        use_suffix = bool(
+            (not self.training)
+            and (not return_aux)
+            and (query_only_last_n is not None)
+            and (0 < int(query_only_last_n) < T)
+            and (not is_mo)
+            and (self.s8_win_fusion is None)
+            and (self.s8_recmem is None)
+            and (q8_state is None)
+            and (q8_readout_fn is None)
+            and (slot_bias_s4 is None)
+            and (slot_fn_s4 is None)
+        )
+        T_out = int(query_only_last_n) if use_suffix else T
+        t_start = T - T_out
 
         # Shared RGB trunk tap & s=16->s=8 pyramid computed ONCE (`1x`)!
         proj_maps = [
@@ -12424,11 +13115,27 @@ class SimpleFPNSkipDecoder(nn.Module):
         unc_logits: torch.Tensor | None = None
         if self.iter_corr is not None:
             f4, pass1_mask_logits_s4, unc_logits = self.iter_corr(
-                f4, pm_bk, occ_logits, B=BK, T=T, ring_proto_fn=self.ring_proto_s4
+                f4,
+                pm_bk,
+                occ_logits,
+                B=BK,
+                T=T,
+                ring_proto_fn=self.ring_proto_s4,
+                query_only_last_n=(T_out if use_suffix else None),
             )
-        elif self.ring_proto_s4 is not None:
-            _, delta_ring = self.ring_proto_s4(f4, None)
-            f4 = f4 + delta_ring.to(dtype=f4.dtype)
+        else:
+            if use_suffix:
+                f4 = _slice_bt_4d_preserve_layout(f4, BK, T, t_start)
+            if self.ring_proto_s4 is not None:
+                _, delta_ring = self.ring_proto_s4(f4, None)
+                f4 = f4 + delta_ring.to(dtype=f4.dtype)
+
+        if use_suffix:
+            occ_logits = occ_logits[:, t_start:]
+            if f_s2_eff is not None and not f_s2_is_suffix:
+                f_s2_eff = _slice_bt_4d_preserve_layout(f_s2_eff, BK, T, t_start)
+            if rgb_bk is not None and int(rgb_bk.shape[1]) == T:
+                rgb_bk = rgb_bk[:, t_start:]
 
         # Gen 9B CausalObjDistQ8Triton s=4 competitive mask bias readout (0 duplicate DDP params!)
         q8_bias_s4: torch.Tensor | None = None
@@ -12520,17 +13227,46 @@ class SimpleFPNSkipDecoder(nn.Module):
                     logits_s2 = logits_s2 + logits_s2_bias
                 logits_full = F.interpolate(logits_s2, size=out_hw, mode="bilinear", align_corners=False)
 
+        base_occ_logits_diag: torch.Tensor | None = occ_logits.detach().float() if return_occ_diag else None
+        delta_occ_s4: torch.Tensor | None = None
+        pred_iou_s4: torch.Tensor | None = None
+        if self.s4_occ_iou_head is not None:
+            delta_occ_s4, pred_iou_s4 = self.s4_occ_iou_head(
+                f4, logits_full, occ_logits, detach_f4=self.occ_detach_trunk, full_rows=BK * T
+            )
+            occ_logits = occ_logits + delta_occ_s4.view(BK, T_out, 1).to(dtype=occ_logits.dtype)
+
         if is_mo and K > 1:
-            obj_logits = logits_full.view(B, K, T, out_hw[0], out_hw[1]).permute(0, 2, 1, 3, 4).contiguous()
-            occ_out = occ_logits.view(B, K, T).permute(0, 2, 1).contiguous()  # (B, T, K)
+            obj_logits = logits_full.view(B, K, T_out, out_hw[0], out_hw[1]).permute(0, 2, 1, 3, 4).contiguous()
+            occ_out = occ_logits.view(B, K, T_out).permute(0, 2, 1).contiguous()  # (B, T_out, K)
         else:
-            obj_logits = logits_full.view(B, T, 1, out_hw[0], out_hw[1])
-            occ_out = occ_logits.view(B, T, 1)
+            obj_logits = logits_full.view(B, T_out, 1, out_hw[0], out_hw[1])
+            occ_out = occ_logits.view(B, T_out, 1)
 
         out: dict[str, Any] = {
             "mask_logits": obj_logits,
             "occ_logits": occ_out,
         }
+        if return_occ_diag and base_occ_logits_diag is not None:
+            if is_mo and K > 1:
+                out["base_occ_logit"] = base_occ_logits_diag.view(B, K, T_out).permute(0, 2, 1).contiguous()
+                out["delta_occ_s4"] = (
+                    delta_occ_s4.detach().float().view(B, K, T_out).permute(0, 2, 1).contiguous()
+                    if delta_occ_s4 is not None
+                    else torch.zeros_like(out["base_occ_logit"])
+                )
+            else:
+                out["base_occ_logit"] = base_occ_logits_diag.view(B, T_out, 1)
+                out["delta_occ_s4"] = (
+                    delta_occ_s4.detach().float().view(B, T_out, 1)
+                    if delta_occ_s4 is not None
+                    else torch.zeros_like(out["base_occ_logit"])
+                )
+        if pred_iou_s4 is not None:
+            if is_mo and K > 1:
+                out["pred_iou"] = pred_iou_s4.view(B, K, T_out).permute(0, 2, 1).contiguous()
+            else:
+                out["pred_iou"] = pred_iou_s4.view(B, T_out, 1)
         if is_mo:
             # Exact log-space Bayes soft-aggregation `[0, l_1, ..., l_K]` (`K=1` == `sigmoid(l_1)`!)
             masked_agg = obj_logits
@@ -12644,6 +13380,12 @@ class SimpleFPNSkipDecoderV2(SimpleFPNSkipDecoder):
         s8_glm_heads: int = 4,
         s8_glm_head_dim: int = 16,
         use_multi_obj_idbank: bool = False,
+        use_s4_occ_iou_head: bool = False,
+        s4_occ_scale_norm: bool = False,
+        inward_logit_scale: bool = False,
+        mem_corrupt_prob: float = 0.0,
+        mem_corrupt_noise_std: float = 1.0,
+        ic2_causal_proto: bool = False,
     ) -> None:
         super().__init__(
             d_model=d_model,
@@ -12683,6 +13425,12 @@ class SimpleFPNSkipDecoderV2(SimpleFPNSkipDecoder):
             s8_glm_heads=s8_glm_heads,
             s8_glm_head_dim=s8_glm_head_dim,
             use_multi_obj_idbank=use_multi_obj_idbank,
+            use_s4_occ_iou_head=use_s4_occ_iou_head,
+            s4_occ_scale_norm=s4_occ_scale_norm,
+            inward_logit_scale=inward_logit_scale,
+            mem_corrupt_prob=mem_corrupt_prob,
+            mem_corrupt_noise_std=mem_corrupt_noise_std,
+            ic2_causal_proto=ic2_causal_proto,
         )
 
 
@@ -12777,6 +13525,14 @@ class BaseVOSModel(nn.Module):
             mod = getattr(self, attr, None)
             if isinstance(mod, nn.Module):
                 mod.compile(mode=mode, dynamic=dynamic)
+
+    def set_mem_corrupt_prob(self, prob: float) -> None:
+        """Update training-time WS2 memory-corruption probability between steps (zero Dynamo recompiles)."""
+        p = max(0.0, min(1.0, float(prob)))
+        for sub in self.modules():
+            orig = getattr(sub, "_orig_mod", sub)
+            if isinstance(orig, (SelfBootstrappedMultiFrameBank, DecoderIterCorr2Pass)):
+                orig.set_mem_corrupt_prob(p)
 
     def estimate_fwd_flops(self, t_len: int, height: int, width: int) -> float:
         raise NotImplementedError
@@ -14431,6 +15187,7 @@ class DeltaGridCompressor(nn.Module):
         kv_cos = torch.cat([f_cos, f_cos], dim=0).contiguous()
         kv_sin = torch.cat([f_sin, f_sin], dim=0).contiguous()
         val = ((q_cos, q_sin), (kv_cos, kv_sin))
+        val = _no_inference_cache(val)  # G18-C: never cache an inference tensor
         self._rope_cache[key] = val
         return val
 
@@ -14840,6 +15597,7 @@ class DeltaGridDecoder(nn.Module):
             kv_cos = torch.cat([kv_cos, ones], dim=0).contiguous()
             kv_sin = torch.cat([kv_sin, zeros], dim=0).contiguous()
         val = (q_rope, (kv_cos, kv_sin))
+        val = _no_inference_cache(val)  # G18-C: never cache an inference tensor
         self._rope_cache[key] = val
         return val
 
@@ -16195,9 +16953,10 @@ class DualScaleHyenaFA(BaseVOSModel):
 class AllPairsAnchorCostVolume(nn.Module):
     """Exact all-pairs `t=0 -> t` cosine matching with soft prompt warp, displacement, distractor margin & occlusion."""
 
-    def __init__(self, feat_dim: int = 192) -> None:
+    def __init__(self, feat_dim: int = 192, *, inward_logit_scale: bool = False) -> None:
         super().__init__()
         self.feat_dim = int(feat_dim)
+        self.inward_logit_scale = bool(inward_logit_scale)
         self.logit_scale = nn.Parameter(torch.tensor(math.log(14.0)))
         self.logit_scale._no_weight_decay = True  # type: ignore[attr-defined]
         self._coord_cache: dict[tuple[int, int, str, int | None], torch.Tensor] = {}
@@ -16213,6 +16972,7 @@ class AllPairsAnchorCostVolume(nn.Module):
         yy, xx = torch.meshgrid(ys, xs, indexing="ij")
         coords = torch.stack([yy, xx], dim=-1).reshape(1, 1, Hp * Wp, 2).contiguous()
         if not torch.compiler.is_compiling():
+            coords = _no_inference_cache(coords)  # G18-C: never cache an inference tensor
             self._coord_cache[(Hp, Wp, device.type, device.index)] = coords
         return coords
 
@@ -16240,7 +17000,10 @@ class AllPairsAnchorCostVolume(nn.Module):
         m0_2ch = _dual_area_max_prompt(prompt_mask, Hp, Wp).flatten(2).transpose(1, 2).to(dtype=dtype)  # (B, N, 2)
         coords = self._get_coords(Hp, Wp, phi.device).to(dtype=dtype)  # (1, 1, N, 2)
 
-        scale = self.logit_scale.float().exp().clamp(max=50.0)
+        if self.inward_logit_scale:
+            scale = _clamp_with_inward_grad(self.logit_scale.float(), 0.0, math.log(50.0)).exp()
+        else:
+            scale = self.logit_scale.float().exp().clamp(max=50.0)
         sim = torch.matmul(phi_flat, phi0.transpose(-1, -2)).float() * scale  # (B, T, N, N)
         attn = torch.softmax(sim, dim=-1).to(dtype=phi.dtype)
 
@@ -16333,7 +17096,10 @@ class CorrHyena4D(BaseVOSModel):
             ConvNeXtBlock2D(c_feat, expand=2),
             ConvGNAct(c_feat, c_feat, k=3, stride=2, padding=1),
         )
-        self.anchor_cv_in = AllPairsAnchorCostVolume(feat_dim=c_feat)
+        self.anchor_cv_in = AllPairsAnchorCostVolume(
+            feat_dim=c_feat,
+            inward_logit_scale=bool(config.mfbank_inward_logit_scale),
+        )
         self.local_4d_corr = Local4DCorrelationBlock(feat_dim=c_feat, radius=config.corr_radius, out_dim=c_out)
 
         in_corr_dim = c_feat + c_out + 6  # [p_warp(2), f_warp(c_feat), u_flow(2), d_margin(1), max_sim(1), e_motion(c_out)]
@@ -16352,7 +17118,10 @@ class CorrHyena4D(BaseVOSModel):
             self.mid_q_norm.weight._no_weight_decay = True  # type: ignore[attr-defined]
             self.mid_to_corr: nn.Linear | None = nn.Linear(config.d_model, c_feat, bias=False)
             nn.init.normal_(self.mid_to_corr.weight, std=min(0.02, 1.0 / math.sqrt(float(config.d_model))))
-            self.anchor_cv_mid: AllPairsAnchorCostVolume | None = AllPairsAnchorCostVolume(feat_dim=c_feat)
+            self.anchor_cv_mid: AllPairsAnchorCostVolume | None = AllPairsAnchorCostVolume(
+                feat_dim=c_feat,
+                inward_logit_scale=bool(config.mfbank_inward_logit_scale),
+            )
             self.mid_proj_back: nn.Sequential | None = nn.Sequential(
                 nn.Linear(6, c_feat, bias=True),
                 nn.GELU(),
@@ -17066,11 +17835,15 @@ class AllPairsAnchorCostVolumeV2(nn.Module):
         *,
         use_dustbin: bool = True,
         use_dual_softmax_cycle: bool = True,
+        inward_logit_scale: bool = False,
+        scale_norm_dustbin: bool = False,
     ) -> None:
         super().__init__()
         self.feat_dim = int(feat_dim)
         self.use_dustbin = bool(use_dustbin)
         self.use_dual_softmax_cycle = bool(use_dual_softmax_cycle)
+        self.inward_logit_scale = bool(inward_logit_scale)
+        self.scale_norm_dustbin = bool(scale_norm_dustbin)
         self.logit_scale = nn.Parameter(torch.tensor(math.log(14.0)))
         self.logit_scale._no_weight_decay = True  # type: ignore[attr-defined]
         if self.use_dustbin:
@@ -17091,6 +17864,7 @@ class AllPairsAnchorCostVolumeV2(nn.Module):
         yy, xx = torch.meshgrid(ys, xs, indexing="ij")
         coords = torch.stack([yy, xx], dim=-1).reshape(1, 1, Hp * Wp, 2).contiguous()
         if not torch.compiler.is_compiling():
+            coords = _no_inference_cache(coords)  # G18-C: never cache an inference tensor
             self._coord_cache[(Hp, Wp, device.type, device.index)] = coords
         return coords
 
@@ -17120,12 +17894,22 @@ class AllPairsAnchorCostVolumeV2(nn.Module):
         m0_2ch = _dual_area_max_prompt(prompt_mask, Hp, Wp).flatten(2).transpose(1, 2).to(dtype=dtype)  # (B, N, 2)
         coords = self._get_coords(Hp, Wp, phi.device).to(dtype=dtype)  # (1, 1, N, 2)
 
-        scale = self.logit_scale.float().exp().clamp(max=50.0)
-        z_dust = (
-            self.dustbin_cos.float().clamp(-0.5, 0.95) * scale
-            if self.dustbin_cos is not None
-            else None
-        )
+        if self.inward_logit_scale:
+            scale = _clamp_with_inward_grad(self.logit_scale.float(), 0.0, math.log(50.0)).exp()
+            z_dust = (
+                _clamp_with_inward_grad(self.dustbin_cos.float(), -0.5, 0.95) * scale
+                if self.dustbin_cos is not None
+                else None
+            )
+        else:
+            scale = self.logit_scale.float().exp().clamp(max=50.0)
+            z_dust = (
+                self.dustbin_cos.float().clamp(-0.5, 0.95) * scale
+                if self.dustbin_cos is not None
+                else None
+            )
+        if self.scale_norm_dustbin and z_dust is not None and N != 1024:
+            z_dust = z_dust + math.log(float(max(1, N)) / 1024.0)
 
         # Zero-HBM Flash-style Triton path (`triton_anchor_cv_q2` Blackwell 2D-TMA Split-C -> `v2` fallback)
         anchor_fn = (
@@ -17276,7 +18060,7 @@ class AllPairsAnchorCostVolumeV2(nn.Module):
         if return_corr_aux:
             out["corr_aux"] = {
                 "p_fwd": p_warp[..., 0].float().view(B, T, Hp, Wp),
-                "sim": sim,
+                "sim": torch.cat([sim, dust_col], dim=-1) if z_dust is not None else sim,
                 "a_rev": a_rev,
                 "m0_area": m0_2ch[..., 0].float().view(B, Hp, Wp),
                 "hw": (Hp, Wp),
@@ -17294,12 +18078,14 @@ class AdjacentFrameCostVolume(nn.Module):
         out_dim: int = 256,
         *,
         bidir: bool = False,
+        inward_logit_scale: bool = False,
     ) -> None:
         super().__init__()
         self.feat_dim = int(feat_dim)
         self.radius = int(radius)
         self.k_sz = 2 * self.radius + 1
         self.bidir = bool(bidir)
+        self.inward_logit_scale = bool(inward_logit_scale)
         in_4d = 9 * self.k_sz * self.k_sz
         self.logit_scale = nn.Parameter(torch.tensor(math.log(10.0)))
         self.logit_scale._no_weight_decay = True  # type: ignore[attr-defined]
@@ -17374,7 +18160,10 @@ class AdjacentFrameCostVolume(nn.Module):
                 c2d = 0.5 * (c2d + c2d_f)
                 c4d = 0.5 * (c4d + c4d_f)
 
-        scale_adj = self.logit_scale.float().exp().clamp(max=40.0)
+        if self.inward_logit_scale:
+            scale_adj = _clamp_with_inward_grad(self.logit_scale.float(), 0.0, math.log(50.0)).exp()
+        else:
+            scale_adj = self.logit_scale.float().exp().clamp(max=40.0)
         if (
             not torch.compiler.is_compiling()
             and ck is not None
@@ -17417,6 +18206,8 @@ class MidTrunkDualCorrBlock(nn.Module):
         use_dustbin: bool = True,
         use_dual_softmax_cycle: bool = True,
         eps: float = 1e-6,
+        inward_logit_scale: bool = False,
+        scale_norm_dustbin: bool = False,
     ) -> None:
         super().__init__()
         self.d_in = int(d_in)
@@ -17431,9 +18222,17 @@ class MidTrunkDualCorrBlock(nn.Module):
             feat_dim=c_mid,
             use_dustbin=use_dustbin,
             use_dual_softmax_cycle=use_dual_softmax_cycle,
+            inward_logit_scale=bool(inward_logit_scale),
+            scale_norm_dustbin=bool(scale_norm_dustbin),
         )
         self.adj_corr_mid: AdjacentFrameCostVolume | None = (
-            AdjacentFrameCostVolume(feat_dim=c_mid, radius=radius, out_dim=out_dim, bidir=bidir_adj)
+            AdjacentFrameCostVolume(
+                feat_dim=c_mid,
+                radius=radius,
+                out_dim=out_dim,
+                bidir=bidir_adj,
+                inward_logit_scale=bool(inward_logit_scale),
+            )
             if self.use_adj
             else None
         )
@@ -17533,12 +18332,15 @@ class CorrHyena4DV2(BaseVOSModel):
             feat_dim=c_feat,
             use_dustbin=bool(config.corr_dustbin),
             use_dual_softmax_cycle=bool(config.corr_dual_softmax_cycle),
+            inward_logit_scale=bool(config.mfbank_inward_logit_scale),
+            scale_norm_dustbin=bool(config.scale_norm_dustbin),
         )
         self.adj_corr_in = AdjacentFrameCostVolume(
             feat_dim=c_feat,
             radius=config.corr_radius,
             out_dim=c_out,
             bidir=bool(config.corr_bidir_adj),
+            inward_logit_scale=bool(config.mfbank_inward_logit_scale),
         )
         in_corr_dim = (11 + c_feat) + (c_out + 4)  # 463 for c_feat=192, c_out=256
         self.corr_in_norm = RMSNorm(in_corr_dim, eps=config.rms_norm_eps)
@@ -17562,6 +18364,8 @@ class CorrHyena4DV2(BaseVOSModel):
                 use_dustbin=bool(config.corr_dustbin),
                 use_dual_softmax_cycle=bool(config.corr_dual_softmax_cycle),
                 eps=config.rms_norm_eps,
+                inward_logit_scale=bool(config.mfbank_inward_logit_scale),
+                scale_norm_dustbin=bool(config.scale_norm_dustbin),
             )
         else:
             self.mid_corr_block = None
@@ -17601,6 +18405,7 @@ class CorrHyena4DV2(BaseVOSModel):
                     asym_kv_pool=bool(config.asym_kv_pool) and (kind == "A"),
                     asym_kv_min_hw=int(config.asym_kv_min_hw),
                     use_fp8_sdpa=bool(config.use_fp8_sdpa) and (kind == "A"),
+                    use_v_rmsnorm=bool(config.use_v_rmsnorm) and (kind == "A"),
                     use_m3=bool(config.use_m3) and (kind == "G"),
                     yaad_heads=int(config.yaad_heads),
                     yaad_ns_steps=int(config.yaad_ns_steps),
@@ -17680,6 +18485,7 @@ class CorrHyena4DV2(BaseVOSModel):
             use_iter_corr_2pass=bool(config.use_iter_corr_2pass),
             iter_corr_dim=int(config.iter_corr_dim),
             iter_corr_radius=int(config.iter_corr_radius),
+            ic2_causal_proto=bool(config.ic2_causal_proto),
             use_pixelshuffle_4x=bool(config.use_pixelshuffle_4x),
             use_fast_2tap_v2=bool(config.use_fast_2tap_v2),
             fast_2tap_slim_s2=bool(config.fast_2tap_slim_s2),
@@ -17691,6 +18497,9 @@ class CorrHyena4DV2(BaseVOSModel):
             s8_win_dim=int(config.s8_win_dim),
             use_ring_proto=bool(config.use_ring_proto),
             use_occ_head_v2=bool(config.use_occ_head_v2),
+            use_s4_occ_iou_head=bool(config.use_s4_occ_iou_head),
+            s4_occ_scale_norm=bool(config.s4_occ_scale_norm),
+            inward_logit_scale=bool(config.mfbank_inward_logit_scale),
         )
         self.pointrend_head: PointRendHead | None = (
             PointRendHead(
@@ -18293,12 +19102,15 @@ class CorrHymba4D(BaseVOSModel):
             feat_dim=c_feat,
             use_dustbin=bool(config.corr_dustbin),
             use_dual_softmax_cycle=bool(config.corr_dual_softmax_cycle),
+            inward_logit_scale=bool(config.mfbank_inward_logit_scale),
+            scale_norm_dustbin=bool(config.scale_norm_dustbin),
         )
         self.adj_corr_in = AdjacentFrameCostVolume(
             feat_dim=c_feat,
             radius=config.corr_radius,
             out_dim=c_out,
             bidir=bool(config.corr_bidir_adj),
+            inward_logit_scale=bool(config.mfbank_inward_logit_scale),
         )
         in_corr_dim = (11 + c_feat) + (c_out + 4)
         self.corr_in_norm = RMSNorm(in_corr_dim, eps=config.rms_norm_eps)
@@ -18322,6 +19134,8 @@ class CorrHymba4D(BaseVOSModel):
                 use_dustbin=bool(config.corr_dustbin),
                 use_dual_softmax_cycle=bool(config.corr_dual_softmax_cycle),
                 eps=config.rms_norm_eps,
+                inward_logit_scale=bool(config.mfbank_inward_logit_scale),
+                scale_norm_dustbin=bool(config.scale_norm_dustbin),
             )
         else:
             self.mid_corr_block = None
@@ -18612,12 +19426,15 @@ class CorrDeltaGridV3(BaseVOSModel):
             feat_dim=c_feat,
             use_dustbin=bool(config.corr_dustbin),
             use_dual_softmax_cycle=bool(config.corr_dual_softmax_cycle),
+            inward_logit_scale=bool(config.mfbank_inward_logit_scale),
+            scale_norm_dustbin=bool(config.scale_norm_dustbin),
         )
         self.adj_corr_in = AdjacentFrameCostVolume(
             feat_dim=c_feat,
             radius=config.corr_radius,
             out_dim=c_out,
             bidir=bool(config.corr_bidir_adj),
+            inward_logit_scale=bool(config.mfbank_inward_logit_scale),
         )
         in_corr_dim = (11 + c_feat) + (c_out + 4)
         self.corr_in_norm = RMSNorm(in_corr_dim, eps=config.rms_norm_eps)
@@ -18641,6 +19458,8 @@ class CorrDeltaGridV3(BaseVOSModel):
                 use_dustbin=bool(config.corr_dustbin),
                 use_dual_softmax_cycle=bool(config.corr_dual_softmax_cycle),
                 eps=config.rms_norm_eps,
+                inward_logit_scale=bool(config.mfbank_inward_logit_scale),
+                scale_norm_dustbin=bool(config.scale_norm_dustbin),
             )
         else:
             self.mid_corr_block = None
@@ -18740,6 +19559,7 @@ class CorrDeltaGridV3(BaseVOSModel):
                     short_conv_mode=config.short_conv_mode,
                     out_linear_lr_scale=config.out_linear_lr_scale,
                     use_value_resid=self.use_value_resid and (kind == "A") and (bi > self.first_lo_a_idx),
+                    use_v_rmsnorm=bool(config.use_v_rmsnorm) and (kind == "A"),
                     drop_path=config.drop_path_rate * (float(bi) / float(lo_denom)),
                     rms_norm_eps=config.rms_norm_eps,
                     hyena_backend=config.hyena_backend,
@@ -19038,9 +19858,17 @@ class SAMURAIMotionGate(nn.Module):
     (`sigma_eff^2 = var + sigma_base^2 + ((1 - v) + 0.25 * gap) * sigma_reappear^2`).
     """
 
-    def __init__(self, sigma_base: float = 0.18, sigma_reappear: float = 0.85, *, adaptive: bool = False) -> None:
+    def __init__(
+        self,
+        sigma_base: float = 0.18,
+        sigma_reappear: float = 0.85,
+        *,
+        adaptive: bool = False,
+        inward_logit_scale: bool = False,
+    ) -> None:
         super().__init__()
         self.adaptive = bool(adaptive)
+        self.inward_logit_scale = bool(inward_logit_scale)
         self.log_sigma_base = nn.Parameter(torch.tensor(math.log(max(1e-3, float(sigma_base)))))
         self.log_sigma_reappear = nn.Parameter(torch.tensor(math.log(max(1e-3, float(sigma_reappear)))))
         self.vel_damp_logit = nn.Parameter(torch.tensor(1.0))
@@ -19069,6 +19897,7 @@ class SAMURAIMotionGate(nn.Module):
         yy, xx = torch.meshgrid(ys, xs, indexing="ij")
         pair = (yy.contiguous(), xx.contiguous())
         if not torch.compiler.is_compiling():
+            pair = _no_inference_cache(pair)  # G18-C: never cache an inference tensor
             self._grid_cache[(Hp, Wp, device.type, device.index)] = pair
         return pair
 
@@ -19087,6 +19916,7 @@ class SAMURAIMotionGate(nn.Module):
         tril = (idx.view(1, T) <= idx.view(T, 1)).float().unsqueeze(0).contiguous()  # (1, T, T)
         pair = (in_prod, tril)
         if not torch.compiler.is_compiling():
+            pair = _no_inference_cache(pair)  # G18-C: never cache an inference tensor
             self._scan_mask_cache[(T, device.type, device.index)] = pair
         return pair
 
@@ -19117,8 +19947,12 @@ class SAMURAIMotionGate(nn.Module):
         var_all = (p_f * dist2_self).sum(dim=(-2, -1)) / mass_safe
         var_all = torch.where(has_mass, var_all.clamp(0.01, 0.35), torch.full_like(var_all, 0.15))  # (B, T)
 
-        sb2 = self.log_sigma_base.float().exp().clamp(0.05, 1.0).square()
-        sr2 = self.log_sigma_reappear.float().exp().clamp(0.10, 2.5).square()
+        if self.inward_logit_scale:
+            sb2 = _clamp_with_inward_grad(self.log_sigma_base.float(), math.log(0.05), 0.0).exp().square()
+            sr2 = _clamp_with_inward_grad(self.log_sigma_reappear.float(), math.log(0.10), math.log(2.5)).exp().square()
+        else:
+            sb2 = self.log_sigma_base.float().exp().clamp(0.05, 1.0).square()
+            sr2 = self.log_sigma_reappear.float().exp().clamp(0.10, 2.5).square()
         vel_damp = torch.sigmoid(self.vel_damp_logit.float())
         v_all = vis_prob.float().clamp(0.0, 1.0) * has_mass.float()  # (B, T)
 
@@ -19187,6 +20021,33 @@ class SAMURAIMotionGate(nn.Module):
         return mot_feats, log_g
 
 
+class _InwardClampFn(torch.autograd.Function):
+    """Functional clamp with inward-recovery boundary gradients (compile/DDP/CUDA-Graph safe)."""
+
+    @staticmethod
+    def forward(ctx: Any, x: torch.Tensor, lo: float, hi: float) -> torch.Tensor:
+        ctx.save_for_backward(x)
+        ctx.lo = float(lo)
+        ctx.hi = float(hi)
+        return x.clamp(min=lo, max=hi)
+
+    @staticmethod
+    def backward(ctx: Any, grad_out: torch.Tensor):
+        (x,) = ctx.saved_tensors
+        lo, hi = ctx.lo, ctx.hi
+        if lo >= hi:
+            return torch.zeros_like(grad_out), None, None
+        allow = ((x > lo) & (x < hi)) | ((x <= lo) & (grad_out < 0)) | ((x >= hi) & (grad_out > 0))
+        return torch.where(allow, grad_out, torch.zeros_like(grad_out)), None, None
+
+
+def _clamp_with_inward_grad(x: torch.Tensor, lo: float, hi: float) -> torch.Tensor:
+    """Clamp ``x`` to ``[lo, hi]`` while allowing inward recovery gradients at bounds."""
+    if torch.is_grad_enabled() and x.requires_grad:
+        return _InwardClampFn.apply(x, float(lo), float(hi))
+    return x.clamp(min=float(lo), max=float(hi))
+
+
 class SelfBootstrappedMultiFrameBank(nn.Module):
     """Gen 6/8 Layer-`L//2` self-bootstrapped `[t_prev, t*_best]` confidence-gated multi-frame memory bank.
 
@@ -19209,6 +20070,13 @@ class SelfBootstrappedMultiFrameBank(nn.Module):
         use_ptr_dist_bank: bool = False,
         ptr_k_fg: int = 4,
         ptr_k_neg: int = 4,
+        causal_best: bool = False,
+        causal_temporal: bool = False,
+        inward_logit_scale: bool = False,
+        scale_norm_dustbin: bool = False,
+        mem_corrupt_prob: float = 0.0,
+        mem_corrupt_noise_std: float = 1.0,
+        mem_corrupt_fp_blob_prob: float = 0.25,
     ) -> None:
         super().__init__()
         self.d_in = int(d_in)
@@ -19217,6 +20085,16 @@ class SelfBootstrappedMultiFrameBank(nn.Module):
         self.use_ptr_dist_bank = bool(use_ptr_dist_bank)
         self.ptr_k_fg = int(ptr_k_fg)
         self.ptr_k_neg = int(ptr_k_neg)
+        self.causal_temporal = bool(causal_temporal)
+        self.causal_best = self.causal_temporal or bool(causal_best)
+        self.inward_logit_scale = bool(inward_logit_scale)
+        self.scale_norm_dustbin = bool(scale_norm_dustbin)
+        p_mc = max(0.0, min(1.0, float(mem_corrupt_prob)))
+        self._mem_corrupt_enabled: bool = p_mc > 0.0
+        self._mem_corrupt_noise_std: float = max(0.0, float(mem_corrupt_noise_std))
+        self._mem_corrupt_fp_blob_prob: float = max(0.0, min(1.0, float(mem_corrupt_fp_blob_prob)))
+        # P2-1: Always register non-persistent FP32 buffer so set_mem_corrupt_prob(0 -> >0) never raises KeyError.
+        self.register_buffer("_mem_corrupt_prob_buf", torch.tensor(p_mc, dtype=torch.float32), persistent=False)
         self.ptr_feat_dim = 16
         self.mid_mask_head = nn.Linear(d_in, 1, bias=True)
         self.mid_occ_head = nn.Linear(self.c_mf + self.occ_stats_in_dim, 1, bias=True)
@@ -19246,6 +20124,11 @@ class SelfBootstrappedMultiFrameBank(nn.Module):
             self.register_parameter("ptr_dust_cos", None)
         self._ptr_grid_cache: dict[tuple[int, int, str, int | None], torch.Tensor] = {}
 
+    def set_mem_corrupt_prob(self, prob: float) -> None:
+        p = max(0.0, min(1.0, float(prob)))
+        self._mem_corrupt_prob_buf.fill_(p)
+        self._mem_corrupt_enabled = p > 0.0
+
     @property
     def out_dim(self) -> int:
         # Base: [p_warp_mf(2), f_warp_mf(c_mf), fg_bg_margin_mf(1), s_fg_mf(1), p_dust_mf(1), p_mid(1)]
@@ -19265,6 +20148,7 @@ class SelfBootstrappedMultiFrameBank(nn.Module):
         yy, xx = torch.meshgrid(ys, xs, indexing="ij")
         grid = torch.stack([yy.reshape(-1), xx.reshape(-1)], dim=-1).contiguous()
         if not torch.compiler.is_compiling():
+            grid = _no_inference_cache(grid)  # G18-C: never cache an inference tensor
             self._ptr_grid_cache[(Hp, Wp, device.type, device.index)] = grid
         return grid
 
@@ -19280,6 +20164,7 @@ class SelfBootstrappedMultiFrameBank(nn.Module):
         Hp: int,
         Wp: int,
         dtype: torch.dtype,
+        keep_prev_slot: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Strictly-causal pinned-`t=0` + `t_prev_vis` multi-part FG pointer & hard-negative distractor features `[B,T,Hp,Wp,26]`."""
         assert (
@@ -19317,11 +20202,16 @@ class SelfBootstrappedMultiFrameBank(nn.Module):
             C_fg_0 = C_fg_frame[:, :1].expand(B, T, K_fg, 2)
             v_fg_0 = has_fg_frame[:, :1].view(B, 1, 1).expand(B, T, K_fg)
 
+            # U-FV3-18: prev may resolve to the pinned prompt, including after long absences.
+            distinct_prev = t_prev_idx.ne(0)
+            if keep_prev_slot is not None:
+                distinct_prev = distinct_prev & keep_prev_slot
             idx_p_fg = t_prev_idx.view(B, T, 1, 1).expand(B, T, K_fg, c_mf)
             idx_c_fg = t_prev_idx.view(B, T, 1, 1).expand(B, T, K_fg, 2)
             P_fg_prev = torch.gather(P_fg_frame, 1, idx_p_fg)
             C_fg_prev = torch.gather(C_fg_frame, 1, idx_c_fg)
             v_fg_prev = torch.gather(has_fg_frame, 1, t_prev_idx).unsqueeze(-1).expand(B, T, K_fg)
+            v_fg_prev = v_fg_prev & distinct_prev.unsqueeze(-1)
 
             P_fg = torch.cat([P_fg_0, P_fg_prev], dim=2)  # (B, T, 2*K_fg, c_mf)
             C_fg = torch.cat([C_fg_0, C_fg_prev], dim=2)  # (B, T, 2*K_fg, 2)
@@ -19361,6 +20251,7 @@ class SelfBootstrappedMultiFrameBank(nn.Module):
             P_neg_prev = torch.gather(P_neg_frame, 1, idx_p_neg)
             C_neg_prev = torch.gather(C_neg_frame, 1, idx_c_neg)
             v_neg_prev = torch.gather(v_neg_frame, 1, idx_v_neg)
+            v_neg_prev = v_neg_prev & distinct_prev.unsqueeze(-1)
 
             P_neg = torch.cat([P_neg_0, P_neg_prev], dim=2)  # (B, T, 2*K_neg, c_mf)
             C_neg = torch.cat([C_neg_0, C_neg_prev], dim=2)  # (B, T, 2*K_neg, 2)
@@ -19372,8 +20263,12 @@ class SelfBootstrappedMultiFrameBank(nn.Module):
 
             v_fg_n = v_fg.unsqueeze(2)  # (B, T, 1, 2*K_fg)
             v_neg_n = v_neg.unsqueeze(2)  # (B, T, 1, 2*K_neg)
-            tau = self.ptr_logit_scale.float().exp().clamp(max=50.0)
-            z_dust = self.ptr_dust_cos.float().clamp(-0.5, 0.95) * tau
+            if self.inward_logit_scale:
+                tau = _clamp_with_inward_grad(self.ptr_logit_scale.float(), 0.0, math.log(50.0)).exp()
+                z_dust = _clamp_with_inward_grad(self.ptr_dust_cos.float(), -0.5, 0.95) * tau
+            else:
+                tau = self.ptr_logit_scale.float().exp().clamp(max=50.0)
+                z_dust = self.ptr_dust_cos.float().clamp(-0.5, 0.95) * tau
             neg_big = S_fg.new_full((), -1e4)
             fg_logits = torch.where(v_fg_n, S_fg * tau, neg_big)
             neg_logits = torch.where(v_neg_n, S_neg * tau, neg_big)
@@ -19438,6 +20333,7 @@ class SelfBootstrappedMultiFrameBank(nn.Module):
         phi_mid_n: torch.Tensor,
         prompt_mask: torch.Tensor,
         occ_stats_in: torch.Tensor | None = None,
+        pre_occ_logits: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
         """x_mid: `(B,T,Hp,Wp,d_in)`, phi_mid_n: `(B,T,Hp,Wp,C>=c_mf)` -> dict w/ `dense`, `mid_mask_logits`, `p_mid`, `conf`."""
         B, T, Hp, Wp, _ = x_mid.shape
@@ -19482,7 +20378,17 @@ class SelfBootstrappedMultiFrameBank(nn.Module):
                     os_in = F.pad(os_in, (0, self.occ_stats_in_dim - os_in.shape[-1]))
         else:
             os_in = gap_phi.new_zeros((B, T, self.occ_stats_in_dim))
-        conf_logits = self.mid_occ_head(torch.cat([gap_phi, os_in], dim=-1).to(dtype=x_mid.dtype)).squeeze(-1)
+        conf_logits_self = self.mid_occ_head(torch.cat([gap_phi, os_in], dim=-1).to(dtype=x_mid.dtype)).squeeze(-1)
+        if pre_occ_logits is not None:
+            # [Patch-P6C] Closed-loop visibility routing into MFBank (`t_prev_idx`, `t_best_idx`, `w_prev`, `w_best`):
+            # fall back to `conf_logits_self` on non-finite frames and keep a NaN-safe 0-weight anchor on
+            # `mid_occ_head` so DDP `static_graph=True` never sees unused parameters.
+            pre_l = pre_occ_logits.float().reshape(B, T)
+            conf_self_f = conf_logits_self.float()
+            self_zero = 0.0 * torch.where(torch.isfinite(conf_self_f), conf_self_f, torch.zeros_like(conf_self_f))
+            conf_logits = torch.where(torch.isfinite(pre_l), pre_l + self_zero, conf_self_f)
+        else:
+            conf_logits = conf_logits_self
         conf_raw = torch.sigmoid(conf_logits.float())  # (B, T)
         if T > 1:
             conf = torch.cat([torch.ones_like(conf_raw[:, :1]), conf_raw[:, 1:]], dim=1)
@@ -19501,22 +20407,50 @@ class SelfBootstrappedMultiFrameBank(nn.Module):
             prev_scores[:, :, 0] = prev_scores[:, :, 0] - 0.10  # avoid pinned conf_0=1.0 hijacking visible t=1
             prev_scores = prev_scores.masked_fill(~prev_mask.unsqueeze(0), -1e4)
             t_prev_idx = prev_scores.argmax(dim=-1)  # (B, T)
-            # Prefer clean non-t=0 frame whenever conf_s > conf_0 - 0.05; exclude self s == t
+            # Prefer clean non-t=0 frame whenever conf_s > conf_0 - 0.05;
+            # when `causal_best=True` (or training with WS2 `mem_corrupt_enabled`), restrict strictly to past s < t
+            # so `t_best_idx` never leaks future frames during exposure-bias training (exact N=1 streaming parity!).
             scores = conf.detach().unsqueeze(1).expand(B, T, T).clone()
             scores[:, :, 0] = scores[:, :, 0] - 0.05
-            eye_mask = torch.eye(T, device=x_mid.device, dtype=torch.bool).unsqueeze(0)
-            scores = scores.masked_fill(eye_mask, -1e4)
+            if self.causal_temporal or self.causal_best or (self.training and self._mem_corrupt_enabled):
+                scores = scores.masked_fill(~prev_mask.unsqueeze(0), -1e4)
+            else:
+                eye_mask = torch.eye(T, device=x_mid.device, dtype=torch.bool).unsqueeze(0)
+                scores = scores.masked_fill(eye_mask, -1e4)
             t_best_idx = scores.argmax(dim=-1)  # (B, T)
         else:
             t_prev_idx = torch.zeros((B, 1), device=x_mid.device, dtype=torch.long)
             t_best_idx = torch.zeros((B, 1), device=x_mid.device, dtype=torch.long)
 
         # Detached memory masks weighted by `conf^2` (suppresses occluded refs, keeps grads into `mid_occ_head`!)
-        m_mem = torch.stack([p_mid.detach().reshape(B, T, N), p_mid_max.detach().reshape(B, T, N)], dim=-1)  # (B,T,N,2)
-        w_prev = torch.gather(conf, 1, t_prev_idx).square().view(B, T, 1, 1)
-        w_best = torch.gather(conf, 1, t_best_idx).square().view(B, T, 1, 1)
-        scale_f = self.logit_scale.float().exp().clamp(max=50.0)
-        z_dust_f = self.dustbin_cos.float().clamp(-0.5, 0.95) * scale_f
+        keep_prev_bt: torch.Tensor | None = None
+        if self.training and self._mem_corrupt_enabled and T > 1:
+            m_mem, t_prev_idx, t_best_idx, w_prev, w_best, keep_prev = _corrupt_mfbank_memory(
+                mid_mask_logits,
+                m0_area,
+                m0_max,
+                conf,
+                t_prev_idx,
+                t_best_idx,
+                self._mem_corrupt_prob_buf,
+                grid_yx=self._get_ptr_grid_yx(Hp, Wp, x_mid.device),
+                noise_std=self._mem_corrupt_noise_std,
+                fp_blob_prob=self._mem_corrupt_fp_blob_prob,
+                return_keep_prev=True,
+            )
+            keep_prev_bt = keep_prev.view(B, T)
+        else:
+            m_mem = torch.stack([p_mid.detach().reshape(B, T, N), p_mid_max.detach().reshape(B, T, N)], dim=-1)  # (B,T,N,2)
+            w_prev = torch.gather(conf, 1, t_prev_idx).square().view(B, T, 1, 1)
+            w_best = torch.gather(conf, 1, t_best_idx).square().view(B, T, 1, 1)
+        if self.inward_logit_scale:
+            scale_f = _clamp_with_inward_grad(self.logit_scale.float(), 0.0, math.log(50.0)).exp()
+            z_dust_f = _clamp_with_inward_grad(self.dustbin_cos.float(), -0.5, 0.95) * scale_f
+        else:
+            scale_f = self.logit_scale.float().exp().clamp(max=50.0)
+            z_dust_f = self.dustbin_cos.float().clamp(-0.5, 0.95) * scale_f
+        if self.scale_norm_dustbin and N != 1024:
+            z_dust_f = z_dust_f + math.log(float(max(1, N)) / 1024.0)
 
         base_dim = self.c_mf + 6
         mf_fn = (
@@ -19593,16 +20527,27 @@ class SelfBootstrappedMultiFrameBank(nn.Module):
             ).view(B, T, Hp, Wp, base_dim)
 
         if self.use_ptr_dist_bank:
+            if keep_prev_bt is not None:
+                p_mid_ptr = m_mem[..., 0].view(B, T, Hp, Wp)
+                p_mid_max_ptr = m_mem[..., 1].view(B, T, Hp, Wp)
+                # `keep_prev_bt[b, q]` is a query-time slot-dropout mask applied post-gather via `keep_prev_slot`
+                # (NOT multiplied onto source-frame `conf[b, s]` pre-gather, which would erase FG pooling on `s`!).
+                keep_prev_slot: torch.Tensor | None = keep_prev_bt > 0.5
+            else:
+                p_mid_ptr = p_mid
+                p_mid_max_ptr = p_mid_max
+                keep_prev_slot = None
             ptr_feats = self._compute_ptr_dist_features(
                 phi_mf,
                 phi_mf_d,
-                p_mid,
-                p_mid_max,
+                p_mid_ptr,
+                p_mid_max_ptr,
                 conf,
                 t_prev_idx,
                 Hp=Hp,
                 Wp=Wp,
                 dtype=dtype,
+                keep_prev_slot=keep_prev_slot,
             )
             dense_mf = torch.cat([dense_mf, ptr_feats], dim=-1)
 
@@ -19837,7 +20782,7 @@ class TrunkMaskFeedbackV2(nn.Module):
     def forward(
         self,
         m_fb_k: torch.Tensor,                      # [B, K, T, 6, Hp, Wp]
-        ptr_summary_k: torch.Tensor | None,        # [B, K, mem_dim]
+        ptr_summary_k: torch.Tensor | None,        # [B, K, (T), mem_dim]
         valid_objects: torch.Tensor | None,        # [B, K] bool
         dtype: torch.dtype,
     ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -19852,6 +20797,15 @@ class TrunkMaskFeedbackV2(nn.Module):
         S = self.num_anchor_slots
         if ptr_summary_k is not None:
             pref_k = self.prefix_refresh(ptr_summary_k.to(dtype=dtype)) * torch.tanh(self.gamma_pref.to(dtype=dtype))
+            if pref_k.ndim == 4:
+                # A single [B,S,D] register bank is visible to every frame. Only
+                # the prompt may enter it. Route subsequent prefix updates through
+                # the matching frame's object feedback before spatial aggregation.
+                update = pref_k - pref_k[:, :, :1]
+                if valid_objects is not None:
+                    update = update * valid_objects.to(update)[:, :, None, None]
+                dx_k = dx_k + update[:, :, :, None, None, :]
+                pref_k = pref_k[:, :, 0]
             if valid_objects is not None:
                 pref_k = pref_k * valid_objects.to(device=pref_k.device, dtype=pref_k.dtype)[:, :, None]
             if K >= S:
@@ -19904,14 +20858,24 @@ class MidTrunkDualCorrBlockV3(nn.Module):
         use_trunk_mask_feedback: bool = False,
         use_multi_obj_idbank: bool = False,
         num_anchor_slots: int = 4,
+        causal_temporal: bool = False,
+        mfbank_causal_best: bool = False,
+        mfbank_inward_logit_scale: bool = False,
+        scale_norm_dustbin: bool = False,
+        vis_pre_into_mfbank: bool = False,
+        mem_corrupt_prob: float = 0.0,
+        mem_corrupt_noise_std: float = 1.0,
+        mem_corrupt_fp_blob_prob: float = 0.25,
     ) -> None:
         super().__init__()
         self.d_in = int(d_in)
         self.c_mid = int(c_mid)
         self.use_adj = bool(use_adj)
+        self.causal_temporal = bool(causal_temporal)
         self.use_mf_bank = bool(use_mf_bank)
         self.use_motion_gate = bool(use_motion_gate)
         self.use_multi_obj_idbank = bool(use_multi_obj_idbank)
+        self.vis_pre_into_mfbank = bool(vis_pre_into_mfbank)
 
         self.mid_q_norm = RMSNorm(d_in, eps=eps)
         self.mid_q_norm.weight._no_weight_decay = True  # type: ignore[attr-defined]
@@ -19922,9 +20886,17 @@ class MidTrunkDualCorrBlockV3(nn.Module):
             feat_dim=c_mid,
             use_dustbin=use_dustbin,
             use_dual_softmax_cycle=use_dual_softmax_cycle,
+            inward_logit_scale=bool(mfbank_inward_logit_scale),
+            scale_norm_dustbin=bool(scale_norm_dustbin),
         )
         self.adj_corr_mid: AdjacentFrameCostVolume | None = (
-            AdjacentFrameCostVolume(feat_dim=c_mid, radius=radius, out_dim=out_dim, bidir=bidir_adj)
+            AdjacentFrameCostVolume(
+                feat_dim=c_mid,
+                radius=radius,
+                out_dim=out_dim,
+                bidir=bidir_adj,
+                inward_logit_scale=bool(mfbank_inward_logit_scale),
+            )
             if self.use_adj
             else None
         )
@@ -19936,12 +20908,24 @@ class MidTrunkDualCorrBlockV3(nn.Module):
                 use_ptr_dist_bank=bool(use_ptr_dist_bank),
                 ptr_k_fg=int(ptr_k_fg),
                 ptr_k_neg=int(ptr_k_neg),
+                causal_temporal=self.causal_temporal,
+                causal_best=bool(mfbank_causal_best),
+                inward_logit_scale=bool(mfbank_inward_logit_scale),
+                scale_norm_dustbin=bool(scale_norm_dustbin),
+                mem_corrupt_prob=float(mem_corrupt_prob),
+                mem_corrupt_noise_std=float(mem_corrupt_noise_std),
+                mem_corrupt_fp_blob_prob=float(mem_corrupt_fp_blob_prob),
             )
             if self.use_mf_bank
             else None
         )
         self.motion_gate: SAMURAIMotionGate | None = (
-            SAMURAIMotionGate(adaptive=bool(use_adaptive_motion_gate)) if self.use_motion_gate else None
+            SAMURAIMotionGate(
+                adaptive=bool(use_adaptive_motion_gate),
+                inward_logit_scale=bool(mfbank_inward_logit_scale),
+            )
+            if self.use_motion_gate
+            else None
         )
         # Mounted strictly at `mid_corr_block.obj_dist_q8` per Lane 2 Phase-2 routing contract!
         self.obj_dist_q8: nn.Module | None
@@ -20052,6 +21036,7 @@ class MidTrunkDualCorrBlockV3(nn.Module):
             if bool(use_trunk_mask_feedback)
             else None
         )
+        self.vis_pre_head: nn.Module | None = None  # G20-A: set by owning model when `vis_pre_head=True`
 
     def forward(
         self,
@@ -20116,6 +21101,10 @@ class MidTrunkDualCorrBlockV3(nn.Module):
             else:
                 feats.extend([e_adj_s, adj_aux_s])
 
+        pre_occ_early: torch.Tensor | None = None
+        if self.vis_pre_into_mfbank and self.vis_pre_head is not None:
+            pre_occ_early = self.vis_pre_head(x, prompt_mask)
+
         mid_mask_logits: torch.Tensor | None = None
         p_mid: torch.Tensor | None = None
         conf: torch.Tensor | None = None
@@ -20127,7 +21116,13 @@ class MidTrunkDualCorrBlockV3(nn.Module):
                 if (occ_stats_in is not None and K > 1 and occ_stats_in.shape[0] == B)
                 else occ_stats_in
             )
-            mf_out = self.mf_bank(x_norm_bk, phi_mid_bk, pm_bk, occ_stats_in=occ_in_bk)
+            mf_out = self.mf_bank(
+                x_norm_bk,
+                phi_mid_bk,
+                pm_bk,
+                occ_stats_in=occ_in_bk,
+                pre_occ_logits=pre_occ_early,
+            )
             feats.append(mf_out["dense"])
             mid_mask_logits = mf_out["mid_mask_logits"]
             p_mid = mf_out["p_mid"]
@@ -20233,9 +21228,10 @@ class MidTrunkDualCorrBlockV3(nn.Module):
                 prompt_mask,
                 valid_objects=valid_objects,
                 qual_ok=qual_ok,
+                causal_summary=self.causal_temporal and self.trunk_fb is not None,
             )
             mid_readout_k = ptr_out["readout_k"]
-            ptr_summary_k = ptr_out["ptr_summary"]  # [B, K, 256]
+            ptr_summary_k = ptr_out["ptr_summary"]  # [B,K,(T),256]
             g_pt = torch.tanh(self.gamma_ptr_trunk.to(dtype=x.dtype)) if self.gamma_ptr_trunk is not None else 0.0
             dx_ptr = self.ptr_to_trunk(mid_readout_k.permute(0, 1, 2, 4, 5, 3).reshape(BK, T, Hp, Wp, 256).to(dtype=x.dtype))
             delta_x_bk = delta_x_bk + g_pt * dx_ptr
@@ -20296,7 +21292,13 @@ class MidTrunkDualCorrBlockV3(nn.Module):
                     w_p = p_cl.reshape(B, K, T, Hp * Wp)
                     w_n = w_p / w_p.sum(dim=-1, keepdim=True).clamp_min(1e-4)
                     mr_f = mid_readout_k.float().reshape(B, K, T, 256, Hp * Wp)
-                    ptr_summary_k = torch.einsum("bktn,bktcn->bkc", w_n, mr_f) / float(max(1, T))
+                    if self.causal_temporal:
+                        # p_mid is prompt-pinned at t=0, including without MFBank.
+                        per_frame = torch.einsum("bktn,bktcn->bktc", w_n, mr_f)
+                        count = torch.arange(1, T + 1, device=x.device, dtype=torch.float32)
+                        ptr_summary_k = per_frame.cumsum(dim=2) / count[None, None, :, None]
+                    else:
+                        ptr_summary_k = torch.einsum("bktn,bktcn->bkc", w_n, mr_f) / float(max(1, T))
             dx_fb_k, delta_prefix = self.trunk_fb(m_fb_k, ptr_summary_k, valid_objects, x.dtype)
             delta_x_bk = delta_x_bk + dx_fb_k.reshape(BK, T, Hp, Wp, D)
 
@@ -20340,7 +21342,7 @@ class MidTrunkDualCorrBlockV3(nn.Module):
             else:
                 salience_map = p_mid.detach().float()
 
-        return {
+        out_dict: dict[str, Any] = {
             "delta_x": delta_x,
             "u_flow": cv["u_flow"],
             "occ_stats": cv["occ_stats"],
@@ -20360,6 +21362,11 @@ class MidTrunkDualCorrBlockV3(nn.Module):
             "qual_ok": qual_ok,
             "qual_logit": qual_logit,
         }
+        if pre_occ_early is not None:
+            out_dict["pre_occ_logits"] = pre_occ_early
+            self._pre_occ_last = pre_occ_early
+            return out_dict
+        return vis_pre_block_output(self, x, prompt_mask, out_dict)  # G20-A: + `pre_occ_logits` from PRE-MEMORY `x`
 
 
 class CutieDRMLayer(nn.Module):
@@ -20750,6 +21757,7 @@ class PointRendHead(nn.Module):
         *,
         sobel_mag: torch.Tensor | None = None,
         occ_logits: torch.Tensor | None = None,
+        prompt_in_slot0: bool = True,
     ) -> dict[str, torch.Tensor]:
         """coarse_logits: `(B,T,1,H,W)` -> dict updating `mask_logits` (eval) or emitting `point_logits`/`point_coords`/`point_valid` (train)."""
         B, T, _, H, W = coarse_logits.shape
@@ -20862,7 +21870,8 @@ class PointRendHead(nn.Module):
         delta_pt = delta_pt * unc_ok.to(dtype=delta_pt.dtype)
         if occ_logits is not None:
             vis_ok = torch.sigmoid(occ_logits.float()).reshape(B, T) >= self.eval_occ_thresh
-            vis_ok[:, 0] = True
+            if prompt_in_slot0:
+                vis_ok[:, 0] = True
             delta_pt = delta_pt * vis_ok.reshape(N_bt, 1).to(dtype=delta_pt.dtype)
         refined_flat = flat_c.clone()
         refined_flat.scatter_add_(1, unc_idx, delta_pt)
@@ -20877,12 +21886,21 @@ class MVANetROIRefiner(nn.Module):
     to full resolution, and hard-gates by `sigmoid(occ_logits.detach())` so absent frames stay strictly `0.00`!
     """
 
-    def __init__(self, d2: int = 64, d4: int = 128, c_roi: int = 192, roi_sz: int = 32) -> None:
+    def __init__(
+        self,
+        d2: int = 64,
+        d4: int = 128,
+        c_roi: int = 192,
+        roi_sz: int = 32,
+        *,
+        inward_logit_scale: bool = False,
+    ) -> None:
         super().__init__()
         self.d2 = int(d2)
         self.d4 = int(d4)
         self.c_roi = int(c_roi)
         self.roi_sz = int(roi_sz)
+        self.inward_logit_scale = bool(inward_logit_scale)
 
         self.in_proj = nn.Conv2d(self.d2 + self.d4 + 1, self.c_roi, kernel_size=1, bias=False)
         self.norm_in = nn.GroupNorm(_gn_groups(self.c_roi), self.c_roi)
@@ -20912,6 +21930,7 @@ class MVANetROIRefiner(nn.Module):
         yy, xx = torch.meshgrid(ys, xs, indexing="ij")
         pair = (yy.contiguous(), xx.contiguous())
         if not torch.compiler.is_compiling():
+            pair = _no_inference_cache(pair)  # G18-C: never cache an inference tensor
             self._grid_cache[(h, w, device.type, device.index)] = pair
         return pair
 
@@ -21002,7 +22021,10 @@ class MVANetROIRefiner(nn.Module):
             and q_n.is_cuda
             and self.c_roi <= 256
         ):
-            scale_f = self.logit_scale.float().exp().clamp(max=40.0)
+            if self.inward_logit_scale:
+                scale_f = _clamp_with_inward_grad(self.logit_scale.float(), 0.0, math.log(50.0)).exp()
+            else:
+                scale_f = self.logit_scale.float().exp().clamp(max=40.0)
             cv_roi = ck.triton_anchor_cost_volume_v2(
                 q_n,
                 q_n[:, 0].contiguous(),
@@ -21021,7 +22043,10 @@ class MVANetROIRefiner(nn.Module):
         else:
             k0_n = q_n[:, :1]  # (B, 1, RR, c_roi)
             cos = torch.matmul(q_n, k0_n.transpose(-1, -2))  # (B, T, RR, RR)
-            scale = self.logit_scale.float().exp().clamp(max=40.0).to(dtype=cos.dtype)
+            if self.inward_logit_scale:
+                scale = _clamp_with_inward_grad(self.logit_scale.float(), 0.0, math.log(50.0)).exp().to(dtype=cos.dtype)
+            else:
+                scale = self.logit_scale.float().exp().clamp(max=40.0).to(dtype=cos.dtype)
             attn = torch.softmax(cos * scale, dim=-1)
 
             f_warp_roi = torch.matmul(attn, k0_n).transpose(-1, -2).reshape(N_bt, self.c_roi, R, R)
@@ -21114,12 +22139,15 @@ class CorrHyena4DV3(BaseVOSModel):
             feat_dim=c_feat,
             use_dustbin=bool(config.corr_dustbin),
             use_dual_softmax_cycle=bool(config.corr_dual_softmax_cycle),
+            inward_logit_scale=bool(config.mfbank_inward_logit_scale),
+            scale_norm_dustbin=bool(config.scale_norm_dustbin),
         )
         self.adj_corr_in = AdjacentFrameCostVolume(
             feat_dim=c_feat,
             radius=config.corr_radius,
             out_dim=c_out,
             bidir=bool(config.corr_bidir_adj),
+            inward_logit_scale=bool(config.mfbank_inward_logit_scale),
         )
         in_corr_dim = (11 + c_feat) + (c_out + 4)
         self.corr_in_norm = RMSNorm(in_corr_dim, eps=config.rms_norm_eps)
@@ -21166,9 +22194,27 @@ class CorrHyena4DV3(BaseVOSModel):
                 use_trunk_mask_feedback=bool(config.use_trunk_mask_feedback),
                 use_multi_obj_idbank=bool(config.use_multi_obj_idbank),
                 num_anchor_slots=max(1, int(config.delta_num_anchors)),
+                causal_temporal=bool(config.causal_temporal),
+                mfbank_causal_best=bool(config.mfbank_causal_best),
+                mfbank_inward_logit_scale=bool(config.mfbank_inward_logit_scale),
+                scale_norm_dustbin=bool(config.scale_norm_dustbin),
+                vis_pre_into_mfbank=bool(config.vis_pre_into_mfbank),
+                mem_corrupt_prob=float(getattr(config, "mem_corrupt_prob", 0.0)),
+                mem_corrupt_noise_std=float(getattr(config, "mem_corrupt_noise_std", 1.0)),
+                mem_corrupt_fp_blob_prob=float(getattr(config, "mem_corrupt_fp_blob_prob", 0.25)),
             )
         else:
             self.mid_corr_block = None
+        # G20-A: opt-in pre-memory visibility head; RNG-isolated init (other params' init unchanged);
+        # model forward hook publishes `out["pre_occ_logits"]` for any forward body.
+        if (bool(getattr(config, "vis_pre_head", False)) or bool(getattr(config, "vis_pre_into_mfbank", False))) and self.mid_corr_block is not None:
+            self.mid_corr_block.vis_pre_head = PreMemVisHead(
+                config.d_model,
+                proj_dim=int(config.vis_pre_proj_dim),
+                hidden=int(config.vis_pre_hidden),
+                zero_bias=bool(config.vis_pre_zero_bias),
+            )
+            self.register_forward_hook(vis_pre_model_output_hook)
 
         d4 = max(64, config.dec_dim // 2)
         d2 = (
@@ -21223,6 +22269,11 @@ class CorrHyena4DV3(BaseVOSModel):
                 "strict_fp32_router": bool(config.gmoe_strict_fp32_router),
                 "router_init_std": float(config.gmoe_router_init_std),
                 "z_loss_centered": bool(config.gmoe_z_loss_centered),
+                "per_group_norm": bool(config.gmoe_per_group_norm),
+                "router_logit_scale": float(config.gmoe_router_logit_scale),
+                "router_logit_softcap": float(config.gmoe_router_logit_softcap),
+                "stabilize_v2": bool(config.gmoe_stabilize_v2),
+                "yg_softcap_c": float(config.gmoe_yg_softcap_c),
             }
             if bool(config.gmoe_preset)
             else None
@@ -21274,6 +22325,7 @@ class CorrHyena4DV3(BaseVOSModel):
                     ),
                     asym_kv_v0_resid_mode=str(config.asym_kv_v0_resid_mode),
                     use_fp8_sdpa=bool(config.use_fp8_sdpa) and (kind == "A"),
+                    use_v_rmsnorm=bool(config.use_v_rmsnorm) and (kind == "A"),
                     use_m3=bool(config.use_m3) and (kind == "G"),
                     use_occ_freeze=(
                         (bool(config.use_gdn2_occ_freeze) or bool(config.use_mem_quality_head))
@@ -21294,6 +22346,8 @@ class CorrHyena4DV3(BaseVOSModel):
                         if (gmoe_base_kwargs is not None and (gmoe_layer_set is None or bi in gmoe_layer_set))
                         else None
                     ),
+                    hyena_paper_init_fix=bool(config.hyena_paper_init_fix),
+                    hyena_registers_in_mlp=bool(config.hyena_registers_in_mlp),
                 )
                 for bi, kind in enumerate(config.layer_pattern)
             ]
@@ -21379,6 +22433,12 @@ class CorrHyena4DV3(BaseVOSModel):
             s8_glm_heads=int(config.s8_glm_heads),
             s8_glm_head_dim=int(config.s8_glm_head_dim),
             use_multi_obj_idbank=bool(config.use_multi_obj_idbank),
+            use_s4_occ_iou_head=bool(config.use_s4_occ_iou_head),
+            s4_occ_scale_norm=bool(config.s4_occ_scale_norm),
+            inward_logit_scale=bool(config.mfbank_inward_logit_scale),
+            mem_corrupt_prob=float(getattr(config, "mem_corrupt_prob", 0.0)),
+            mem_corrupt_noise_std=float(getattr(config, "mem_corrupt_noise_std", 1.0)),
+            ic2_causal_proto=bool(getattr(config, "ic2_causal_proto", False)),
         )
 
         # Gen 10A (`G10-M3`): DDP-safe AlphaFold2-style `no_grad` Pass-1 Recycled-Top2 (`Blocks 6..7`)
@@ -21400,7 +22460,13 @@ class CorrHyena4DV3(BaseVOSModel):
             self.register_parameter("gamma_recycle", None)
 
         self.roi_refiner: MVANetROIRefiner | None = (
-            MVANetROIRefiner(d2=d2, d4=d4, c_roi=int(config.roi_dim), roi_sz=int(config.roi_size))
+            MVANetROIRefiner(
+                d2=d2,
+                d4=d4,
+                c_roi=int(config.roi_dim),
+                roi_sz=int(config.roi_size),
+                inward_logit_scale=bool(config.mfbank_inward_logit_scale),
+            )
             if bool(config.use_roi_refiner)
             else None
         )
@@ -21700,6 +22766,48 @@ class CorrHyena4DV3(BaseVOSModel):
             return (alpha_k.to(dtype=dx_k.dtype).unsqueeze(-1) * dx_k).sum(dim=2)
         return dx_k[:, :, 0]
 
+    def encode_rgb_stem_2d(
+        self,
+        frames_rgb: torch.Tensor,
+        *,
+        include_f2: bool = True,
+    ) -> dict[str, torch.Tensor]:
+        """Stage-B Pure-2D RGB stem cache API (0.0-ULP bit-exact for `K=1` & `id_bank is None`).
+
+        Computes prompt-independent, object-independent per-frame 2D representations:
+          - `f4_rgb`: `(B, T, c4, H/4, W/4)` before slot-0 additive `prompt_s4`
+          - `x_rgb`: `(B, T, Hp, Wp, d_model)` before slot-0 additive `prompt_proj` & role embeddings
+          - `phi_in_n`: `(B, T, Hp, Wp, c_feat)` L2-normalized `corr_enc(f4_rgb)` (reused verbatim on slots `1..T-1`)
+          - `f2_rgb` (optional when `include_f2=True`): `(B, T, c2, H/2, W/2)`
+        """
+        B, T = int(frames_rgb.shape[0]), int(frames_rgb.shape[1])
+        # oneDNN can switch convolution algorithms for a single cache miss.
+        # Use the batched algorithm of a prompt + query window.
+        if frames_rgb.device.type == "cpu" and B * T == 1:
+            pair = self.encode_rgb_stem_2d(frames_rgb.expand(2, -1, -1, -1, -1), include_f2=include_f2)
+            return {k: v[:1] for k, v in pair.items()}
+        f2_rgb, f4_rgb = self.stem.encode_rgb_2d(frames_rgb)
+        x_rgb = self.patch_embed.encode_rgb_2d(frames_rgb)
+        Hp, Wp = int(x_rgb.shape[2]), int(x_rgb.shape[3])
+        c4, h4, w4 = int(f4_rgb.shape[2]), int(f4_rgb.shape[3]), int(f4_rgb.shape[4])
+        phi_map = self.corr_enc(f4_rgb.reshape(B * T, c4, h4, w4))
+        if phi_map.shape[-2:] != (Hp, Wp):
+            phi_map = F.interpolate(phi_map, size=(Hp, Wp), mode="bilinear", align_corners=False)
+        phi_in = phi_map.view(B, T, -1, Hp, Wp).permute(0, 1, 3, 4, 2).contiguous()
+        ck_in = _get_corr_kernels()
+        if ck_in is not None and hasattr(ck_in, "l2_normalize_last_fast"):
+            phi_in_n = ck_in.l2_normalize_last_fast(phi_in, phi_in.dtype)
+        else:
+            phi_in_n = F.normalize(phi_in.float(), p=2.0, dim=-1, eps=1e-6).to(dtype=phi_in.dtype)
+        out: dict[str, torch.Tensor] = {
+            "f4_rgb": f4_rgb,
+            "x_rgb": x_rgb,
+            "phi_in_n": phi_in_n,
+        }
+        if include_f2:
+            out["f2_rgb"] = f2_rgb
+        return out
+
     def _forward_pre_trunk(
         self,
         frames_rgb: torch.Tensor,
@@ -21708,6 +22816,8 @@ class CorrHyena4DV3(BaseVOSModel):
         return_aux: bool = False,
         valid_objects: torch.Tensor | None = None,
         id_perm: torch.Tensor | None = None,
+        cached_rgb_stem: Mapping[str, torch.Tensor] | None = None,
+        f2_only_last_n: int | None = None,
     ) -> dict[str, Any]:
         """Unified PreTrunk (`stem` + `patch_embed` + `anchor_tok` + `corr_enc` + `anchor_cv_in` + `adj_corr_in`).
 
@@ -21720,7 +22830,44 @@ class CorrHyena4DV3(BaseVOSModel):
 
         eff_valid: torch.Tensor | None = valid_objects
         id_embs: dict[str, torch.Tensor] | None = None
-        if self.id_bank is not None:
+        f_s2_is_suffix = False
+        used_rgb_cache = False
+        if cached_rgb_stem is not None:
+            if self.id_bank is not None or K != 1 or valid_objects is not None:
+                raise ValueError(
+                    "cached_rgb_stem is strictly supported for K=1 without id_bank/valid_objects "
+                    f"(got K={K}, id_bank={self.id_bank is not None}, valid_objects={valid_objects is not None})"
+                )
+            f4_rgb_c = cached_rgb_stem["f4_rgb"]
+            x_rgb_c = cached_rgb_stem["x_rgb"]
+            phi_rgb_c = cached_rgb_stem["phi_in_n"]
+            if int(f4_rgb_c.shape[0]) != B or int(f4_rgb_c.shape[1]) != T:
+                raise ValueError(
+                    f"cached_rgb_stem['f4_rgb'] shape {tuple(f4_rgb_c.shape[:2])} != (B={B}, T={T})"
+                )
+            f_s4 = self.stem.add_prompt_to_f4(f4_rgb_c, prompt_mask, valid_objects=eff_valid)
+            x = self.patch_embed.add_prompt_to_tokens(x_rgb_c, prompt_mask, valid_objects=eff_valid)
+            f2_rgb_c = cached_rgb_stem.get("f2_rgb")
+            if f2_rgb_c is not None:
+                t_f2 = int(f2_rgb_c.shape[1])
+                c2, h2, w2 = int(f2_rgb_c.shape[2]), int(f2_rgb_c.shape[3]), int(f2_rgb_c.shape[4])
+                if t_f2 == T:
+                    f_s2 = f2_rgb_c.reshape(B * T, c2, h2, w2)
+                elif f2_only_last_n is not None and t_f2 == int(f2_only_last_n):
+                    f_s2 = f2_rgb_c.reshape(B * t_f2, c2, h2, w2)
+                    f_s2_is_suffix = True
+                elif f2_only_last_n is not None and 0 < int(f2_only_last_n) < T:
+                    f_s2 = self.stem.encode_s2_only(frames_rgb[:, -int(f2_only_last_n) :])
+                    f_s2_is_suffix = True
+                else:
+                    f_s2 = self.stem.encode_s2_only(frames_rgb)
+            elif f2_only_last_n is not None and 0 < int(f2_only_last_n) < T:
+                f_s2 = self.stem.encode_s2_only(frames_rgb[:, -int(f2_only_last_n) :])
+                f_s2_is_suffix = True
+            else:
+                f_s2 = self.stem.encode_s2_only(frames_rgb)
+            used_rgb_cache = True
+        elif self.id_bank is not None:
             perm, eff_valid = self.id_bank.sample_perm_and_valid(
                 B, K, valid_objects, frames_rgb.device, self.training, id_perm=id_perm
             )
@@ -21764,15 +22911,37 @@ class CorrHyena4DV3(BaseVOSModel):
         regs: torch.Tensor | None = torch.cat(meta_parts, dim=1) if meta_parts else None
 
         # Input-level dual-time correspondence (`corr_enc` & `adj_corr_in` run ONCE for shared RGB!)
-        phi_map = self.corr_enc(f_s4)
-        if phi_map.shape[-2:] != (Hp, Wp):
-            phi_map = F.interpolate(phi_map, size=(Hp, Wp), mode="bilinear", align_corners=False)
-        phi_in = phi_map.view(B, T, -1, Hp, Wp).permute(0, 1, 3, 4, 2).contiguous()
         ck_in = _get_corr_kernels()
-        if ck_in is not None and hasattr(ck_in, "l2_normalize_last_fast"):
-            phi_in_n = ck_in.l2_normalize_last_fast(phi_in, phi_in.dtype)
+        if used_rgb_cache:
+            assert cached_rgb_stem is not None
+            # Slot t=0 received additive `prompt_s4(p4)`, so recompute `corr_enc` ONLY on slot 0 (`1/T` work!)
+            # and reuse cached pure-RGB `phi_in_n[:, 1:]` verbatim for 0.0-ULP bit-exact parity!
+            f_s4_t0_c = f_s4.view(B, T, f_s4.shape[1], f_s4.shape[2], f_s4.shape[3])[:, 0]
+            if f_s4_t0_c.device.type == "cpu" and B == 1 and T > 1:
+                phi_map_0 = self.corr_enc(f_s4[:2])[:1]
+            else:
+                phi_map_0 = self.corr_enc(f_s4_t0_c)
+            if phi_map_0.shape[-2:] != (Hp, Wp):
+                phi_map_0 = F.interpolate(phi_map_0, size=(Hp, Wp), mode="bilinear", align_corners=False)
+            phi_in_0 = phi_map_0.view(B, 1, -1, Hp, Wp).permute(0, 1, 3, 4, 2).contiguous()
+            if ck_in is not None and hasattr(ck_in, "l2_normalize_last_fast"):
+                phi_in_n_0 = ck_in.l2_normalize_last_fast(phi_in_0, phi_in_0.dtype)
+            else:
+                phi_in_n_0 = F.normalize(phi_in_0.float(), p=2.0, dim=-1, eps=1e-6).to(dtype=phi_in_0.dtype)
+            phi_rgb_c = cached_rgb_stem["phi_in_n"]
+            if T > 1:
+                phi_in_n = torch.cat([phi_in_n_0, phi_rgb_c[:, 1:].to(dtype=phi_in_n_0.dtype)], dim=1)
+            else:
+                phi_in_n = phi_in_n_0
         else:
-            phi_in_n = F.normalize(phi_in.float(), p=2.0, dim=-1, eps=1e-6).to(dtype=phi_in.dtype)
+            phi_map = self.corr_enc(f_s4)
+            if phi_map.shape[-2:] != (Hp, Wp):
+                phi_map = F.interpolate(phi_map, size=(Hp, Wp), mode="bilinear", align_corners=False)
+            phi_in = phi_map.view(B, T, -1, Hp, Wp).permute(0, 1, 3, 4, 2).contiguous()
+            if ck_in is not None and hasattr(ck_in, "l2_normalize_last_fast"):
+                phi_in_n = ck_in.l2_normalize_last_fast(phi_in, phi_in.dtype)
+            else:
+                phi_in_n = F.normalize(phi_in.float(), p=2.0, dim=-1, eps=1e-6).to(dtype=phi_in.dtype)
 
         e_adj_in, adj_aux_in = self.adj_corr_in(phi_in_n, pre_normalized=True)
         if K > 1:
@@ -21822,6 +22991,7 @@ class CorrHyena4DV3(BaseVOSModel):
 
         return {
             "f_s2": f_s2,
+            "f_s2_is_suffix": f_s2_is_suffix,
             "f_s4": f_s4,
             "x": x,
             "regs": regs,
@@ -21840,10 +23010,40 @@ class CorrHyena4DV3(BaseVOSModel):
         return_aux: bool = False,
         valid_objects: torch.Tensor | None = None,
         id_perm: torch.Tensor | None = None,
+        query_only_last_n: int | None = None,
+        cached_rgb_stem: Mapping[str, torch.Tensor] | None = None,
+        return_occ_diag: bool = False,
     ) -> dict[str, Any]:
         B, T = frames_rgb.shape[0], frames_rgb.shape[1]
         H, W = frames_rgb.shape[-2], frames_rgb.shape[-1]
         K_obj = int(prompt_mask.shape[1]) if prompt_mask.ndim == 4 else 1
+
+        mid_corr_orig_early = (
+            getattr(self.mid_corr_block, "_orig_mod", self.mid_corr_block)
+            if self.mid_corr_block is not None
+            else None
+        )
+        has_q8_early = (getattr(mid_corr_orig_early, "obj_dist_q8", None) is not None) if mid_corr_orig_early is not None else False
+        dec_orig_early = getattr(self.decoder, "_orig_mod", self.decoder)
+        use_suffix = bool(
+            (not self.training)
+            and (not return_aux)
+            and (query_only_last_n is not None)
+            and (0 < int(query_only_last_n) < T)
+            and (K_obj == 1)
+            and (self.id_bank is None)
+            and (self.roi_refiner is None)
+            and (self.cutie_drm is None)
+            and (self.recycle_conv is None)
+            and (not has_q8_early)
+            and (getattr(dec_orig_early, "s8_win_fusion", None) is None)
+            and (getattr(dec_orig_early, "s8_recmem", None) is None)
+        )
+        eff_query_last_n: int | None = int(query_only_last_n) if use_suffix else None
+        # Avoid the singleton CPU convolution path (different reduction order).
+        # Decode one additional real frame, then trim after PointRend.
+        if frames_rgb.device.type == "cpu" and B == 1 and eff_query_last_n == 1:
+            eff_query_last_n = 2 if T > 2 else None
 
         pre = self._forward_pre_trunk(
             frames_rgb,
@@ -21851,8 +23051,11 @@ class CorrHyena4DV3(BaseVOSModel):
             return_aux=return_aux,
             valid_objects=valid_objects,
             id_perm=id_perm,
+            cached_rgb_stem=cached_rgb_stem,
+            f2_only_last_n=eff_query_last_n,
         )
         f_s2 = pre["f_s2"]
+        f_s2_is_suffix = bool(pre.get("f_s2_is_suffix", False))
         f_s4 = pre["f_s4"]
         x = pre["x"]
         regs = pre["regs"]
@@ -22032,6 +23235,44 @@ class CorrHyena4DV3(BaseVOSModel):
             # 1. Block 0: 100% dense
             need_v0_0 = self.use_value_resid and (0 == self.first_a_idx)
             x, regs, v0 = self._run_block(self.blocks[0], x, regs, prompt_mask, v0, need_v0_0, vis_gate=mid_vis_gate)
+            if 0 == self.mid_requery_idx and (self.mid_corr_block is not None or self.cutie_drm is not None):
+                log_g0: torch.Tensor | None = None
+                if self.mid_corr_block is not None:
+                    mid_out0 = self.mid_corr_block(
+                        x,
+                        prompt_mask,
+                        occ_stats_in=occ_stats_in,
+                        return_corr_aux=return_aux,
+                        valid_objects=eff_valid,
+                        id_emb_mid=id_emb_mid,
+                    )
+                    x = x + mid_out0["delta_x"]
+                    u_flow_s16 = mid_out0["u_flow"]
+                    occ_stats_mid = mid_out0["occ_stats"]
+                    mid_mask_logits = mid_out0["mid_mask_logits"]
+                    log_g0 = mid_out0["log_g"]
+                    mid_vis_gate = mid_out0["conf"]
+                    mid_occ_logit = mid_out0.get("occ_logit_mid")
+                    mid_salience_map = mid_out0.get("salience_map")
+                    mid_dist_margin = mid_out0.get("dist_margin")
+                    mid_q8_state = mid_out0.get("q8_state")
+                    mid_readout_k = mid_out0.get("mid_readout_k")
+                    mid_pred_iou = mid_out0.get("pred_iou")
+                    mid_pred_occ = mid_out0.get("pred_occ")
+                    mid_write_scale = mid_out0.get("write_scale")
+                    mid_qual_ok = mid_out0.get("qual_ok")
+                    delta_pref0 = mid_out0.get("delta_prefix")
+                    if delta_pref0 is not None and regs is not None and R > 0:
+                        n_a_r = min(int(delta_pref0.shape[1]), R)
+                        regs = torch.cat(
+                            [regs[:, :n_a_r] + delta_pref0[:, :n_a_r].to(dtype=regs.dtype), regs[:, n_a_r:]],
+                            dim=1,
+                        )
+                    if return_aux and mid_out0["corr_aux"] is not None:
+                        corr_aux_list.append(mid_out0["corr_aux"])
+                if self.cutie_drm is not None:
+                    dx_drm0, drm_slots = self.cutie_drm(x, prompt_mask, log_g=log_g0)
+                    x = x + dx_drm0
             x_dense_highway = x
             if 0 in tap_set:
                 taps.append(x)
@@ -23346,17 +24587,25 @@ class CorrHyena4DV3(BaseVOSModel):
             mid_readout_k=mid_readout_k,
             s8_write_scale=mid_write_scale,
             s8_qual_ok=mid_qual_ok,
+            query_only_last_n=eff_query_last_n,
+            f_s2_is_suffix=f_s2_is_suffix,
+            return_occ_diag=return_occ_diag,
         )
         if self.recycle_conv is not None and (not do_recycle) and torch.is_grad_enabled():
             assert self.recycle_to_trunk is not None and self.gamma_recycle is not None
-            z_rec = self.gamma_recycle + self.recycle_to_trunk.weight.sum()
-            for p_rc in self.recycle_conv.parameters():
-                z_rec = z_rec + p_rc.sum()
-            out["mask_logits"] = out["mask_logits"] + (0.0 * z_rec).to(dtype=out["mask_logits"].dtype)
-        if mid_pred_iou is not None:
-            out["pred_iou"] = mid_pred_iou.permute(0, 2, 1).contiguous()  # [B, T, K]
+            from second_opt.vos.phase6_hygiene import nan_safe_param_zero_anchor
+
+            rec_anchor = nan_safe_param_zero_anchor(
+                [self.gamma_recycle, self.recycle_to_trunk.weight, *self.recycle_conv.parameters()],
+                device=out["mask_logits"].device,
+            )
+            out["mask_logits"] = out["mask_logits"] + rec_anchor.to(dtype=out["mask_logits"].dtype)
+        if mid_pred_iou is not None and "pred_iou" not in out:
+            piou_t = mid_pred_iou.permute(0, 2, 1).contiguous()  # [B, T, K]
+            out["pred_iou"] = piou_t[:, -eff_query_last_n:] if eff_query_last_n is not None else piou_t
         if mid_pred_occ is not None:
-            out["pred_occ"] = mid_pred_occ.permute(0, 2, 1).contiguous()  # [B, T, K]
+            pocc_t = mid_pred_occ.permute(0, 2, 1).contiguous()  # [B, T, K]
+            out["pred_occ"] = pocc_t[:, -eff_query_last_n:] if eff_query_last_n is not None else pocc_t
         if eff_valid is not None:
             out["valid_objects"] = eff_valid
         if need_feats:
@@ -23368,13 +24617,15 @@ class CorrHyena4DV3(BaseVOSModel):
                     out["mask_logits"], dec_f2, dec_f4, out["occ_logits"], prompt_mask
                 )
             if self.pointrend_head is not None:
+                pr_frames = frames_rgb[:, -eff_query_last_n:] if eff_query_last_n is not None else frames_rgb
                 pr_out = self.pointrend_head(
                     out["mask_logits"],
                     dec_f2,
                     dec_f4,
-                    frames_rgb,
+                    pr_frames,
                     sobel_mag=sobel_mag,
                     occ_logits=out["occ_logits"],
+                    prompt_in_slot0=(eff_query_last_n is None),
                 )
                 out["mask_logits"] = pr_out["mask_logits"]
                 if "point_logits" in pr_out:
@@ -23382,6 +24633,53 @@ class CorrHyena4DV3(BaseVOSModel):
                     out["point_coords"] = pr_out["point_coords"]
                     if "point_valid" in pr_out:
                         out["point_valid"] = pr_out["point_valid"]
+
+        if return_occ_diag:
+            _t_sl = slice(-eff_query_last_n, None) if eff_query_last_n is not None else slice(None)
+            if mid_occ_logit is not None:
+                mol = mid_occ_logit.detach().float()
+                if mol.ndim == 2:
+                    mol = mol.unsqueeze(-1)
+                out["mid_occ_logit"] = mol[:, _t_sl]
+            pre_last = getattr(mid_corr_orig, "_pre_occ_last", None) if mid_corr_orig is not None else None
+            if pre_last is not None:
+                pl_f = pre_last.detach().float()
+                if pl_f.ndim == 2:
+                    pl_f = pl_f.unsqueeze(-1)
+                out["pre_occ_logit"] = pl_f[:, _t_sl]
+            if occ_stats_in is not None and int(occ_stats_in.shape[-1]) >= 8:
+                out["in_anchor_dust"] = occ_stats_in.detach().float()[:, _t_sl, 7:8]
+            if occ_stats_mid is not None and int(occ_stats_mid.shape[-1]) >= 8:
+                out["mid_anchor_dust"] = occ_stats_mid.detach().float()[:, _t_sl, 7:8]
+
+        if (
+            query_only_last_n is not None
+            and (not self.training)
+            and (not return_aux)
+            and (0 < int(query_only_last_n) < T)
+        ):
+            _k = int(query_only_last_n)
+            # The pre-memory visibility result is published by a forward hook.
+            if mid_corr_orig is not None and getattr(mid_corr_orig, "_pre_occ_last", None) is not None:
+                mid_corr_orig._pre_occ_last = mid_corr_orig._pre_occ_last[:, -_k:]
+            for _kname in (
+                "pass1_mask_logits_s4",
+                "unc_logits",
+                "agg_logits",
+                "mask_logits",
+                "occ_logits",
+                "pred_iou",
+                "pred_occ",
+                "base_occ_logit",
+                "delta_occ_s4",
+                "mid_occ_logit",
+                "pre_occ_logit",
+                "in_anchor_dust",
+                "mid_anchor_dust",
+            ):
+                _val = out.get(_kname)
+                if isinstance(_val, torch.Tensor) and _val.ndim >= 2 and int(_val.shape[1]) > _k:
+                    out[_kname] = _val[:, -_k:]
 
         if return_aux and corr_aux_list:
             out["corr_aux"] = corr_aux_list
@@ -23480,12 +24778,15 @@ class CorrDeltaGridV4(BaseVOSModel):
             feat_dim=c_feat,
             use_dustbin=bool(config.corr_dustbin),
             use_dual_softmax_cycle=bool(config.corr_dual_softmax_cycle),
+            inward_logit_scale=bool(config.mfbank_inward_logit_scale),
+            scale_norm_dustbin=bool(config.scale_norm_dustbin),
         )
         self.adj_corr_in = AdjacentFrameCostVolume(
             feat_dim=c_feat,
             radius=config.corr_radius,
             out_dim=c_out,
             bidir=bool(config.corr_bidir_adj),
+            inward_logit_scale=bool(config.mfbank_inward_logit_scale),
         )
         in_corr_dim = (11 + c_feat) + (c_out + 4)
         self.corr_in_norm = RMSNorm(in_corr_dim, eps=config.rms_norm_eps)
@@ -23516,9 +24817,25 @@ class CorrDeltaGridV4(BaseVOSModel):
                 use_motion_gate=bool(config.use_motion_gate),
                 occ_stats_in_dim=8,
                 eps=config.rms_norm_eps,
+                causal_temporal=bool(config.causal_temporal),
+                mfbank_causal_best=bool(config.mfbank_causal_best),
+                mfbank_inward_logit_scale=bool(config.mfbank_inward_logit_scale),
+                scale_norm_dustbin=bool(config.scale_norm_dustbin),
+                vis_pre_into_mfbank=bool(config.vis_pre_into_mfbank),
+                mem_corrupt_prob=float(getattr(config, "mem_corrupt_prob", 0.0)),
+                mem_corrupt_noise_std=float(getattr(config, "mem_corrupt_noise_std", 1.0)),
+                mem_corrupt_fp_blob_prob=float(getattr(config, "mem_corrupt_fp_blob_prob", 0.25)),
             )
         else:
             self.mid_corr_block = None
+        if (bool(getattr(config, "vis_pre_head", False)) or bool(getattr(config, "vis_pre_into_mfbank", False))) and self.mid_corr_block is not None:
+            self.mid_corr_block.vis_pre_head = PreMemVisHead(
+                d_hi,
+                proj_dim=int(config.vis_pre_proj_dim),
+                hidden=int(config.vis_pre_hidden),
+                zero_bias=bool(config.vis_pre_zero_bias),
+            )
+            self.register_forward_hook(vis_pre_model_output_hook)
 
         self.delta_gate_logit = nn.Parameter(torch.full((1, 1, 1, 1, d_hi), -1.0))
         self.delta_gate_logit._no_weight_decay = True  # type: ignore[attr-defined]
@@ -23614,6 +24931,7 @@ class CorrDeltaGridV4(BaseVOSModel):
                     short_conv_mode=config.short_conv_mode,
                     out_linear_lr_scale=config.out_linear_lr_scale,
                     use_value_resid=self.use_value_resid and (kind == "A") and (bi > self.first_lo_a_idx),
+                    use_v_rmsnorm=bool(config.use_v_rmsnorm) and (kind == "A"),
                     drop_path=config.drop_path_rate * (float(bi) / float(lo_denom)),
                     rms_norm_eps=config.rms_norm_eps,
                     hyena_backend=config.hyena_backend,
@@ -23656,7 +24974,13 @@ class CorrDeltaGridV4(BaseVOSModel):
         d4 = max(64, config.dec_dim // 2)
         d2 = max(32, config.dec_dim // 4)
         self.roi_refiner: MVANetROIRefiner | None = (
-            MVANetROIRefiner(d2=d2, d4=d4, c_roi=int(config.roi_dim), roi_sz=int(config.roi_size))
+            MVANetROIRefiner(
+                d2=d2,
+                d4=d4,
+                c_roi=int(config.roi_dim),
+                roi_sz=int(config.roi_size),
+                inward_logit_scale=bool(config.mfbank_inward_logit_scale),
+            )
             if bool(config.use_roi_refiner)
             else None
         )
@@ -24280,6 +25604,8 @@ def partition_vos_model(model: nn.Module) -> VOSParameterPartition:
                             frozen_ids.add(id(ew))
                         elif _claim(ew):
                             ew._gmoe_expert_param = True  # type: ignore[attr-defined]
+                            if bool(getattr(mlp, "stabilize_v2", False)):
+                                ew._cautious_wd = False  # type: ignore[attr-defined]
                             ew._gmoe_layer_idx = layer_idx  # type: ignore[attr-defined]
                             aux_experts.append((f"{prefix}.mlp.experts.{ew_name}", ew))
 

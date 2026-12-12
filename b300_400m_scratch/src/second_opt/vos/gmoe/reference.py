@@ -31,13 +31,26 @@ def expert_ffn_reference(x, idx, gate, w1, w2, act=0):
     rows = torch.arange(s, device=x.device).repeat_interleave(k)
     gflat = gate.reshape(-1)
     for ex in range(e):
-        m = flat == ex
-        if not bool(m.any()):
+        m_ex = flat == ex
+        if not bool(m_ex.any()):
             continue
-        r = rows[m]
-        a = _act(x[r] @ w1[ex].t(), act)
-        o = a @ w2[ex].t()
-        out = out.index_add(0, r, o.to(out.dtype) * gflat[m].unsqueeze(-1).to(out.dtype))
+        m_nz = m_ex & (gflat != 0)
+        if bool(m_nz.any()):
+            r = rows[m_nz]
+            a = _act(x[r] @ w1[ex].t(), act)
+            o = a @ w2[ex].t()
+            out = out.index_add(0, r, o.to(out.dtype) * gflat[m_nz].unsqueeze(-1).to(out.dtype))
+        if torch.is_grad_enabled() and gate.requires_grad:
+            # Preserve exact analytical dgate = dot(dy, y_e) at gate == 0 for finite experts while
+            # strictly isolating non-finite inactive weights from out, dX, dW, and dgate.
+            m_z = m_ex & (gflat == 0)
+            if bool(m_z.any()):
+                r_z = rows[m_z]
+                with torch.no_grad():
+                    a_z = _act(x[r_z] @ w1[ex].t(), act)
+                    o_z = a_z @ w2[ex].t()
+                    o_z_fin = torch.where(torch.isfinite(o_z), o_z, torch.zeros_like(o_z))
+                out = out.index_add(0, r_z, o_z_fin.to(out.dtype) * gflat[m_z].unsqueeze(-1).to(out.dtype))
     if torch.is_grad_enabled():  # keep the graph connected even if every slot is a sentinel / no expert used
         out = out + (x[:0].sum() + gate[:0].sum() + w1[:0].sum() + w2[:0].sum()).to(out.dtype)
     return out.to(x.dtype)

@@ -127,6 +127,174 @@ def _swa_key_for_start_frac(start_frac: float, existing: set[str]) -> str:
     return cand
 
 
+DEFAULT_EDM2_ARCHIVE_FRACS: tuple[float, ...] = (0.75, 0.80, 0.85, 0.90, 0.94, 0.97, 1.00)
+
+
+def parse_edm2_archive_fracs(spec: str | Sequence[float] | None) -> tuple[float, ...]:
+    """Parse comma-separated progress fractions for the 7-date EDM2 tail snapshot archive."""
+    if spec is None:
+        return ()
+    if isinstance(spec, str):
+        raw = spec.strip()
+        if not raw or raw.lower() in ("none", "off", "0"):
+            return ()
+        vals = [float(tok.strip()) for tok in raw.split(",") if tok.strip()]
+    else:
+        vals = [float(v) for v in spec]
+    out: list[float] = []
+    for v in sorted(vals):
+        if v <= 0.0:
+            continue
+        if v > 1.0:
+            raise ValueError(f"EDM2 archive frac must lie in (0, 1], got {v}")
+        if not any(abs(v - u) < 1e-6 for u in out):
+            out.append(v)
+    return tuple(out)
+
+
+def parse_edm2_synth_pairs(
+    spec: str | Sequence[tuple[float, float]] | None,
+) -> list[tuple[float, float]]:
+    """Parse comma-separated `sigma_dense:sigma_expert` target pairs for EDM2 synthesis."""
+    if spec is None:
+        return []
+    if not isinstance(spec, str):
+        return [(float(a), float(b)) for a, b in spec]
+    raw = spec.strip()
+    if not raw or raw.lower() in ("none", "off", "0"):
+        return []
+    out: list[tuple[float, float]] = []
+    for tok in raw.split(","):
+        tok = tok.strip()
+        if not tok:
+            continue
+        if ":" in tok:
+            a_s, b_s = tok.split(":", 1)
+            pair = (float(a_s.strip()), float(b_s.strip()))
+        else:
+            v = float(tok)
+            pair = (v, v)
+        if pair[0] <= 0.0 or pair[1] <= 0.0:
+            continue
+        if pair not in out:
+            out.append(pair)
+    return out
+
+
+def compute_edm2_gram_and_rhs(
+    basis_entries: Sequence[tuple[float, float]],
+    target_sigma: float,
+) -> tuple[torch.Tensor, torch.Tensor, float]:
+    """Closed-form Karras EDM2 continuous power-kernel Gram matrix `G` and RHS `b` in FP64.
+
+    Each entry `(r_i, gamma_i)` represents a power-EMA profile snapshot captured at relative
+    time `r_i in (0, 1]` with kernel `p_i(u) = (gamma_i + 1) * r_i^{-(gamma_i+1)} * u^{gamma_i}`
+    on `u in [0, r_i]` (and `0` on `(r_i, 1]`). The target kernel `p*(u)` is evaluated at
+    terminal time `r* = 1.0` with exponent `gamma* = edm2_sigma_to_gamma(target_sigma)`.
+    """
+    n = len(basis_entries)
+    if n == 0:
+        raise ValueError("basis_entries must be non-empty")
+    gamma_star = edm2_sigma_to_gamma(float(target_sigma))
+    G = torch.zeros((n, n), dtype=torch.float64)
+    b = torch.zeros((n,), dtype=torch.float64)
+    for i, (ri_raw, gi_raw) in enumerate(basis_entries):
+        ri = max(1e-9, min(1.0, float(ri_raw)))
+        gi = float(gi_raw)
+        b[i] = ((gi + 1.0) * (gamma_star + 1.0) / (gi + gamma_star + 1.0)) * (ri**gamma_star)
+        for j, (rj_raw, gj_raw) in enumerate(basis_entries):
+            rj = max(1e-9, min(1.0, float(rj_raw)))
+            gj = float(gj_raw)
+            coeff = (gi + 1.0) * (gj + 1.0) / (gi + gj + 1.0)
+            if ri <= rj:
+                G[i, j] = coeff * ((ri / rj) ** gj) / rj
+            else:
+                G[i, j] = coeff * ((rj / ri) ** gi) / ri
+    n2_star = ((gamma_star + 1.0) ** 2) / (2.0 * gamma_star + 1.0)
+    return G, b, float(n2_star)
+
+
+def _project_simplex_f64(v: torch.Tensor) -> torch.Tensor:
+    """Euclidean projection onto the probability simplex `{w >= 0, sum(w) == 1}` (Duchi et al.)."""
+    u, _ = torch.sort(v, descending=True)
+    cssv = torch.cumsum(u, dim=0) - 1.0
+    ind = torch.arange(1, v.numel() + 1, dtype=torch.float64, device=v.device)
+    cond = (u - cssv / ind) > 0.0
+    rho = int(torch.nonzero(cond, as_tuple=False)[-1].item()) + 1
+    theta = cssv[rho - 1] / float(rho)
+    return torch.clamp(v - theta, min=0.0)
+
+
+def solve_edm2_synthesis_weights(
+    basis_entries: Sequence[tuple[float, float]],
+    target_sigma: float,
+    *,
+    nonneg: bool = True,
+    ridge: float = 1e-10,
+    max_iters: int = 4000,
+) -> tuple[list[float], float]:
+    """Solve optimal Karras EDM2 synthesis weights over `(r_i, gamma_i)` snapshot basis.
+
+    Minimizes `||sum_i w_i p_i - p*||_{L2}^2` subject to `sum_i w_i = 1` (and `w_i >= 0` when
+    `nonneg=True`). Returns `(weights, rel_l2_err)` where `rel_l2_err` is the relative kernel
+    L2 error `||sum_i w_i p_i - p*||_2 / ||p*||_2`.
+    """
+    G, b, n2_star = compute_edm2_gram_and_rhs(basis_entries, target_sigma)
+    n = G.shape[0]
+    if n == 1:
+        w = torch.ones((1,), dtype=torch.float64)
+    else:
+        scale = float(torch.diag(G).max().item())
+        eps = float(ridge) * max(1.0, scale)
+        Gr = G + eps * torch.eye(n, dtype=torch.float64)
+        if not nonneg:
+            K = torch.zeros((n + 1, n + 1), dtype=torch.float64)
+            K[:n, :n] = Gr
+            K[:n, n] = 1.0
+            K[n, :n] = 1.0
+            rhs = torch.zeros((n + 1,), dtype=torch.float64)
+            rhs[:n] = b
+            rhs[n] = 1.0
+            try:
+                sol = torch.linalg.solve(K, rhs)
+            except RuntimeError:
+                sol = torch.linalg.lstsq(K, rhs).solution
+            w = sol[:n]
+        else:
+            eigvals = torch.linalg.eigvalsh(Gr)
+            lip = max(float(eigvals[-1].item()), 1e-12)
+            step_sz = 1.0 / lip
+            w = torch.full((n,), 1.0 / float(n), dtype=torch.float64)
+            y = w.clone()
+            t_nes = 1.0
+            for _ in range(int(max_iters)):
+                grad = Gr @ y - b
+                w_new = _project_simplex_f64(y - step_sz * grad)
+                diff = w_new - w
+                # O'Donoghue-Candes adaptive gradient restart for fast exact convergence
+                if float(torch.dot(y - w_new, diff).item()) > 0.0:
+                    y = w_new.clone()
+                    t_nes = 1.0
+                else:
+                    t_new = 0.5 * (1.0 + math.sqrt(1.0 + 4.0 * t_nes * t_nes))
+                    y = w_new + ((t_nes - 1.0) / t_new) * diff
+                    t_nes = t_new
+                if float(diff.abs().max().item()) < 1e-12:
+                    w = w_new
+                    break
+                w = w_new
+            w = torch.clamp(w, min=0.0)
+            s_w = float(w.sum().item())
+            if s_w > 0.0:
+                w = w / s_w
+            else:
+                w = torch.full((n,), 1.0 / float(n), dtype=torch.float64)
+
+    quad = float((w @ (G @ w) - 2.0 * torch.dot(b, w)).item()) + n2_star
+    rel_l2_err = math.sqrt(max(0.0, quad) / max(1e-18, n2_star))
+    return [float(x) for x in w.tolist()], float(rel_l2_err)
+
+
 # =============================================================================
 # Single-Launch Multi-Tensor Batched EMA/SWA Triton Kernels (1..6 Shadows)
 # =============================================================================
@@ -390,8 +558,8 @@ if _HAS_TRITON:
         if HAS_EXTRA:
             total_sq = total_sq + tl.load(ExtraSq_ptr)
         total_norm = tl.sqrt(total_sq)
-        step = tl.load(Step_ptr) + 1
-        tl.store(Step_ptr, step)
+        prev_step = tl.load(Step_ptr)
+        step = prev_step + 1
         mu = tl.load(Mu_ptr)
         var = tl.load(Var_ptr)
 
@@ -434,14 +602,17 @@ if _HAS_TRITON:
         scale = tl.where(raw_scale == raw_scale, tl.minimum(raw_scale, 1.0), raw_scale)
 
         if GUARD_NONFINITE:
+            step_out = tl.where(is_nonfinite, prev_step, step)
             mu_out = tl.where(is_nonfinite, mu, mu_new)
             var_out = tl.where(is_nonfinite, var, var_new)
             scale_out = tl.where(is_nonfinite, 0.0, scale)
         else:
+            step_out = step
             mu_out = mu_new
             var_out = var_new
             scale_out = scale
 
+        tl.store(Step_ptr, step_out)
         tl.store(Mu_ptr, mu_out)
         tl.store(Var_ptr, var_out)
         tl.store(TotalNorm_ptr, total_norm)
@@ -470,8 +641,8 @@ if _HAS_TRITON:
         tl.store(BucketSq_ptr + offs, 0.0)
         total_sq = tl.sum(vals, axis=0)
         total_norm = tl.sqrt(total_sq)
-        step = tl.load(Step_ptr) + 1
-        tl.store(Step_ptr, step)
+        prev_step = tl.load(Step_ptr)
+        step = prev_step + 1
         mu = tl.load(Mu_ptr)
         var = tl.load(Var_ptr)
 
@@ -514,14 +685,17 @@ if _HAS_TRITON:
         scale = tl.where(raw_scale == raw_scale, tl.minimum(raw_scale, 1.0), raw_scale)
 
         if GUARD_NONFINITE:
+            step_out = tl.where(is_nonfinite, prev_step, step)
             mu_out = tl.where(is_nonfinite, mu, mu_new)
             var_out = tl.where(is_nonfinite, var, var_new)
             scale_out = tl.where(is_nonfinite, 0.0, scale)
         else:
+            step_out = step
             mu_out = mu_new
             var_out = var_new
             scale_out = scale
 
+        tl.store(Step_ptr, step_out)
         tl.store(Mu_ptr, mu_out)
         tl.store(Var_ptr, var_out)
         tl.store(TotalNorm_ptr, total_norm)
@@ -741,26 +915,38 @@ class ShardedPowerModelEMA:
                 self._all_param_objs.append(p)
                 self._all_params.append(p.data)
 
-        # Select local shadowed subset (owned matrices + owned sharded aux_conv + replicated aux)
+        # Select local shadowed subset (owned matrices + owned sharded aux_conv + Dim-0 expert slices + replicated aux)
+        self._local_slice_ranges: list[tuple[int, int] | None] = []
         if self.shard_ema and sharding is not None:
             owner_of: dict[int, int] = dict(sharding.owner_of)
             aux_owner_of = getattr(sharding, "aux_conv_owner_of", None)
             if isinstance(aux_owner_of, dict):
                 owner_of.update(aux_owner_of)
+            slice_of: dict[int, tuple[int, int]] = dict(getattr(sharding, "slice_of", None) or {})
+            exp_sh = getattr(sharding, "gmoe_expert_sharding", None)
+            if exp_sh is not None and getattr(exp_sh, "slice_of", None):
+                slice_of.update(exp_sh.slice_of)
             rank = int(sharding.rank)
-            self._local_indices: list[int] = [
-                idx
-                for idx, p in enumerate(self._all_param_objs)
-                if (id(p) not in owner_of) or (owner_of[id(p)] == rank)
-            ]
+            self._local_indices: list[int] = []
+            for idx, p in enumerate(self._all_param_objs):
+                pid = id(p)
+                if pid in slice_of:
+                    e0, e1 = slice_of[pid]
+                    self._local_indices.append(idx)
+                    self._local_slice_ranges.append((int(e0), int(e1)))
+                elif (pid not in owner_of) or (owner_of[pid] == rank):
+                    self._local_indices.append(idx)
+                    self._local_slice_ranges.append(None)
         else:
             self._local_indices = list(range(len(self._all_param_objs)))
+            self._local_slice_ranges = [None] * len(self._local_indices)
 
         self._local_param_objs: list[nn.Parameter] = [
             self._all_param_objs[i] for i in self._local_indices
         ]
         self._local_params: list[torch.Tensor] = [
-            self._all_params[i] for i in self._local_indices
+            (self._all_params[i][sr[0] : sr[1]] if sr is not None else self._all_params[i])
+            for i, sr in zip(self._local_indices, self._local_slice_ranges)
         ]
         # Backward-compat attribute (mirrors PowerModelEMA._params for local subset)
         self._params: list[torch.Tensor] = self._local_params
@@ -824,6 +1010,8 @@ class ShardedPowerModelEMA:
         self._blk_off_dev: torch.Tensor | None = None
         self._cached_p_ptrs: tuple[int, ...] = ()
         self._cached_local_ptrs: tuple[int, ...] | None = None
+        self._last_edm2_step: int = 0
+        self._last_update_event: torch.cuda.Event | None = None
         self._build_triton_plan()
         self._cached_local_ptrs = tuple(p.data_ptr() for p in self._local_param_objs)
 
@@ -939,7 +1127,10 @@ class ShardedPowerModelEMA:
         )
         if rebound:
             self._all_params = cur_all
-            self._local_params = [self._all_params[i] for i in self._local_indices]
+            self._local_params = [
+                (self._all_params[i][sr[0] : sr[1]] if sr is not None else self._all_params[i])
+                for i, sr in zip(self._local_indices, self._local_slice_ranges)
+            ]
             self._params = self._local_params
             self._build_triton_plan()
         self._cached_local_ptrs = tuple(p.data_ptr() for p in self._local_param_objs)
@@ -1117,6 +1308,9 @@ class ShardedPowerModelEMA:
                     else:
                         for dst, src in zip(sh, self._local_params):
                             dst.copy_(src.to(dtype=dst.dtype))
+            if edm2_due:
+                self._last_edm2_step = step_i
+            self._record_update_event()
             return True
 
         # Fast Triton path for all flat-contiguous FP32 CUDA parameters
@@ -1140,7 +1334,21 @@ class ShardedPowerModelEMA:
                     for dst, src in zip(fb_sh, fb_params):
                         dst.lerp_(src.to(dtype=dst.dtype), w)
 
+        if edm2_due:
+            self._last_edm2_step = step_i
+        self._record_update_event()
         return True
+
+    def _record_update_event(self) -> None:
+        if (
+            self._local_params
+            and self._local_params[0].is_cuda
+            and torch.cuda.is_available()
+            and not torch.cuda.is_current_stream_capturing()
+        ):
+            if self._last_update_event is None:
+                self._last_update_event = torch.cuda.Event(enable_timing=False)
+            self._last_update_event.record(torch.cuda.current_stream(self._local_params[0].device))
 
     @torch.no_grad()
     def apply_ema_prox_(self, w_pull: float, *, fast_key: float | None = None) -> None:
@@ -1158,6 +1366,7 @@ class ShardedPowerModelEMA:
                 p_data.lerp_(sh_t.to(dtype=p_data.dtype), wp)
         if self.shard_ema:
             self._sync_sharded_params_fp32()
+        self._invalidate_model_eval_cache(None)
 
     @torch.no_grad()
     def _sync_sharded_params_fp32(self) -> None:
@@ -1190,7 +1399,6 @@ class ShardedPowerModelEMA:
         fn = getattr(self._model, "invalidate_eval_filter_cache", None)
         if callable(fn):
             fn()
-            return
         for mod in self._model.modules():
             m_fn = getattr(mod, "invalidate_eval_filter_cache", None)
             if callable(m_fn) and mod is not self._model:
@@ -1251,6 +1459,572 @@ class ShardedPowerModelEMA:
             self._invalidate_model_eval_cache(invalidate_cache_fn)
 
 
+class EDM2TailSnapshotArchive:
+    """Zero-extra-VRAM 7-date tail trajectory archive + Karras EDM2 `(sigma_dense, sigma_expert)` synthesis.
+
+    Captures compact CPU snapshots (BF16 for 2D+ tensors, FP32 for 1D/scalar tensors by default)
+    of the active Power-EMA basis shadows at `75%, 80%, 85%, 90%, 94%, 97%, 100%` of training.
+    At end-of-run eval, solves the closed-form Karras EDM2 continuous power-kernel QP over the
+    `N_dates x N_sigmas` basis (independently for dense vs GMoE expert parameters) and swaps the
+    synthesized weights into the model with exact ZeRO-1 FP32 `all_gather` reconstruction.
+    """
+
+    def __init__(
+        self,
+        ema: Any,
+        model: nn.Module | None = None,
+        *,
+        archive_fracs: Sequence[float] = DEFAULT_EDM2_ARCHIVE_FRACS,
+        storage_dtype: torch.dtype = torch.bfloat16,
+        gmoe_buf_shadow: Any = None,
+    ) -> None:
+        self.ema = ema
+        self._model: nn.Module = model if model is not None else getattr(ema, "_model")
+        self.archive_fracs: tuple[float, ...] = parse_edm2_archive_fracs(archive_fracs)
+        self.storage_dtype: torch.dtype = storage_dtype
+        self.gmoe_buf_shadow = gmoe_buf_shadow
+
+        self.sigmas: list[float] = [
+            float(s) for s in (getattr(ema, "sigmas", None) or getattr(ema, "decays", []))
+        ]
+        if not self.sigmas:
+            raise ValueError("EDM2TailSnapshotArchive requires an EMA with at least one sigma")
+        ema_gammas = getattr(ema, "gammas", None) or {}
+        self.gammas: dict[float, float] = {
+            s: float(ema_gammas.get(s, edm2_sigma_to_gamma(s))) for s in self.sigmas
+        }
+
+        # Identify local shadowed parameter views and dense-vs-expert split
+        if hasattr(ema, "_local_param_objs") and hasattr(ema, "_local_params"):
+            local_objs = list(ema._local_param_objs)
+            all_objs = list(getattr(ema, "_all_param_objs", local_objs))
+            local_tensors = list(ema._local_params)
+            all_tensors = list(ema._all_params)
+        else:
+            seen: set[int] = set()
+            local_objs = []
+            for p in self._model.parameters():
+                if id(p) not in seen:
+                    seen.add(id(p))
+                    local_objs.append(p)
+            all_objs = list(local_objs)
+            local_tensors = list(getattr(ema, "_params", [p.data for p in local_objs]))
+            all_tensors = [p.data for p in all_objs]
+
+        self._local_param_objs: list[nn.Parameter] = local_objs
+        self._all_param_objs: list[nn.Parameter] = all_objs
+        self._local_params: list[torch.Tensor] = local_tensors
+        self._all_params: list[torch.Tensor] = all_tensors
+
+        name_by_id: dict[int, str] = {}
+        model_has_expert = False
+        for pname, p in self._model.named_parameters():
+            if id(p) not in name_by_id:
+                name_by_id[id(p)] = pname
+            if bool(getattr(p, "_gmoe_expert_param", False)) or (
+                ".experts." in pname or pname.startswith("experts.")
+            ):
+                model_has_expert = True
+
+        self._is_expert_local: list[bool] = []
+        for p in self._local_param_objs:
+            pname = name_by_id.get(id(p), "")
+            is_exp = bool(getattr(p, "_gmoe_expert_param", False)) or (
+                ".experts." in pname or pname.startswith("experts.")
+            )
+            self._is_expert_local.append(is_exp)
+
+        # Derive has_expert_params globally across the full model & all DDP ranks so uneven shards
+        # never construct divergent (sigma_dense, sigma_expert) pair lists or hang collectives.
+        local_or_model_expert = bool(model_has_expert or any(self._is_expert_local))
+        if dist.is_initialized() and dist.get_world_size() > 1:
+            pg = getattr(ema, "_process_group", None)
+            try:
+                backend = str(dist.get_backend(pg)).lower()
+            except Exception:
+                backend = "gloo"
+            if backend == "nccl":
+                flag_dev: torch.device | None = None
+                for p_loc in self._local_param_objs:
+                    if p_loc.is_cuda:
+                        flag_dev = p_loc.device
+                        break
+                if flag_dev is None:
+                    for p_mod in self._model.parameters():
+                        if p_mod.is_cuda:
+                            flag_dev = p_mod.device
+                            break
+                if flag_dev is None:
+                    for b_mod in self._model.buffers():
+                        if b_mod.is_cuda:
+                            flag_dev = b_mod.device
+                            break
+                if flag_dev is None:
+                    ema_dev = getattr(ema, "device", None) or getattr(ema, "_device", None)
+                    if isinstance(ema_dev, torch.device) and ema_dev.type == "cuda":
+                        flag_dev = ema_dev
+                if flag_dev is None:
+                    flag_dev = (
+                        torch.device("cuda", torch.cuda.current_device())
+                        if torch.cuda.is_available()
+                        else torch.device("cpu")
+                    )
+            else:
+                flag_dev = torch.device("cpu")
+            flag_t = torch.tensor(
+                [1 if local_or_model_expert else 0], device=flag_dev, dtype=torch.int32
+            )
+            dist.all_reduce(flag_t, op=dist.ReduceOp.MAX, group=pg)
+            self.has_expert_params: bool = bool(flag_t.item() > 0)
+        else:
+            self.has_expert_params = local_or_model_expert
+
+        self.snapshots: list[dict[str, Any]] = []
+        self._next_frac_idx: int = 0
+        self._last_captured_step: int = -1
+
+    @property
+    def num_snapshots(self) -> int:
+        return len(self.snapshots)
+
+    @property
+    def num_basis(self) -> int:
+        return len(self.snapshots) * len(self.sigmas)
+
+    def reset(self) -> None:
+        """Clear all archived snapshots and rewind date cursor (used by `--fork-reset-ema`)."""
+        self.snapshots.clear()
+        self._next_frac_idx = 0
+        self._last_captured_step = -1
+
+    def _resolve_ema_step(self, step: int) -> int:
+        """Return the last completed EMA update step when EMA tracks cadence, else `step`.
+
+        When EMA tracks `_last_edm2_step` and no EMA update has occurred yet (`_last_edm2_step == 0`),
+        untouched step-0 shadows are stamped accurately as step `0` rather than `step`.
+        """
+        step_i = int(step)
+        raw_last = getattr(self.ema, "_last_edm2_step", None)
+        if raw_last is not None:
+            last_ema_step = int(raw_last)
+            if 0 <= last_ema_step <= step_i:
+                return last_ema_step
+        return step_i
+
+    def _wait_ema_producer_stream(self, shadows_map: dict[float, list[torch.Tensor]]) -> None:
+        """Wait for any asynchronous EMA producer CUDA event before reading shadow tensors."""
+        upd_ev = getattr(self.ema, "_last_update_event", None)
+        if upd_ev is None or not torch.cuda.is_available():
+            return
+        cuda_dev: torch.device | None = None
+        for s in self.sigmas:
+            sh = shadows_map.get(s)
+            if sh:
+                for t in sh:
+                    if t.is_cuda:
+                        cuda_dev = t.device
+                        break
+            if cuda_dev is not None:
+                break
+        if cuda_dev is not None:
+            torch.cuda.current_stream(cuda_dev).wait_event(upd_ev)
+        else:
+            torch.cuda.current_stream().wait_event(upd_ev)
+
+    def _pack_shadow_tensor(self, t: torch.Tensor) -> torch.Tensor:
+        if (
+            self.storage_dtype == torch.bfloat16
+            and t.is_floating_point()
+            and t.ndim >= 2
+        ):
+            return t.detach().to(device="cpu", dtype=torch.bfloat16).clone()
+        if t.is_floating_point() and self.storage_dtype == torch.float32:
+            return t.detach().to(device="cpu", dtype=torch.float32).clone()
+        return t.detach().to(device="cpu").clone()
+
+    @torch.no_grad()
+    def capture_snapshot(self, *, progress: float, step: int) -> bool:
+        """Capture all active Power-EMA basis shadows at `(progress, step)` into CPU RAM."""
+        eff_step = self._resolve_ema_step(step)
+        if eff_step == self._last_captured_step and self.snapshots:
+            return False
+        shadows_map = getattr(self.ema, "shadows", {})
+        self._wait_ema_producer_stream(shadows_map)
+        packed: dict[float, list[torch.Tensor]] = {}
+        for s in self.sigmas:
+            sh = shadows_map.get(s)
+            if sh is None:
+                return False
+            packed[s] = [self._pack_shadow_tensor(t) for t in sh]
+
+        gmoe_packed: dict[float, list[torch.Tensor]] | None = None
+        if self.gmoe_buf_shadow is not None:
+            g_shadows = getattr(self.gmoe_buf_shadow, "shadows", None)
+            if isinstance(g_shadows, dict) and all(s in g_shadows for s in self.sigmas):
+                gmoe_packed = {
+                    s: [b.detach().to(device="cpu", dtype=torch.float32).clone() for b in g_shadows[s]]
+                    for s in self.sigmas
+                }
+
+        self.snapshots.append(
+            {
+                "step": int(eff_step),
+                "progress": max(1e-6, min(1.0, float(progress))),
+                "shadows": packed,
+                "gmoe_buffers": gmoe_packed,
+            }
+        )
+        self._last_captured_step = int(eff_step)
+        return True
+
+    @torch.no_grad()
+    def maybe_capture(self, *, progress: float, step: int) -> bool:
+        """Capture if `progress` has reached the next scheduled archive date."""
+        if not self.archive_fracs or self._next_frac_idx >= len(self.archive_fracs):
+            return False
+        p = float(progress)
+        if p + 1e-6 < self.archive_fracs[self._next_frac_idx]:
+            return False
+        while (
+            self._next_frac_idx < len(self.archive_fracs)
+            and p + 1e-6 >= self.archive_fracs[self._next_frac_idx]
+        ):
+            self._next_frac_idx += 1
+        return self.capture_snapshot(progress=min(1.0, max(1e-6, p)), step=int(step))
+
+    @torch.no_grad()
+    def capture_final(self, *, step: int) -> bool:
+        """Ensure the terminal (`r = 1.0`) snapshot is present at end of training."""
+        eff_step = self._resolve_ema_step(step)
+        if self.snapshots and self.snapshots[-1]["step"] == eff_step:
+            self.snapshots[-1]["progress"] = 1.0
+            return False
+        return self.capture_snapshot(progress=1.0, step=int(step))
+
+    def state_dict(self) -> dict[str, Any]:
+        """Export rank-local CPU archive payload, next-date cursor, and last captured step."""
+        snaps_out: list[dict[str, Any]] = []
+        for snap in self.snapshots:
+            snaps_out.append(
+                {
+                    "step": int(snap["step"]),
+                    "progress": float(snap["progress"]),
+                    "shadows": {
+                        f"{float(s):.12g}": [t.detach().to("cpu", copy=True) for t in ts]
+                        for s, ts in snap["shadows"].items()
+                    },
+                    "gmoe_buffers": (
+                        {
+                            f"{float(s):.12g}": [b.detach().to("cpu", copy=True) for b in bs]
+                            for s, bs in snap["gmoe_buffers"].items()
+                        }
+                        if snap.get("gmoe_buffers") is not None
+                        else None
+                    ),
+                }
+            )
+        return {
+            "archive_fracs": [float(f) for f in self.archive_fracs],
+            "sigmas": [float(s) for s in self.sigmas],
+            "next_frac_idx": int(self._next_frac_idx),
+            "last_captured_step": int(self._last_captured_step),
+            "snapshots": snaps_out,
+        }
+
+    def load_state_dict(self, state: dict[str, Any] | None) -> int:
+        """Restore rank-local CPU archive payload and cursor; returns number of snapshots restored."""
+        if not isinstance(state, dict) or not state:
+            return 0
+        raw_snaps = state.get("snapshots")
+        if not isinstance(raw_snaps, list):
+            return 0
+        restored: list[dict[str, Any]] = []
+        for snap in raw_snaps:
+            if not isinstance(snap, dict):
+                continue
+            raw_sh = snap.get("shadows")
+            if not isinstance(raw_sh, dict):
+                continue
+            parsed_sh: dict[float, list[torch.Tensor]] = {}
+            ok_snap = True
+            for s in self.sigmas:
+                key_exact = f"{float(s):.12g}"
+                ts = raw_sh.get(key_exact)
+                if ts is None:
+                    for rk, rv in raw_sh.items():
+                        try:
+                            if abs(float(rk) - float(s)) < 1e-9:
+                                ts = rv
+                                break
+                        except (TypeError, ValueError):
+                            continue
+                if not isinstance(ts, list) or len(ts) != len(self._local_param_objs):
+                    ok_snap = False
+                    break
+                parsed_sh[s] = [t.detach().to("cpu", copy=True) for t in ts]
+            if not ok_snap:
+                continue
+            raw_gb = snap.get("gmoe_buffers")
+            parsed_gb: dict[float, list[torch.Tensor]] | None = None
+            if isinstance(raw_gb, dict):
+                tmp_gb: dict[float, list[torch.Tensor]] = {}
+                gb_ok = True
+                for s in self.sigmas:
+                    key_exact = f"{float(s):.12g}"
+                    bs = raw_gb.get(key_exact)
+                    if bs is None:
+                        for rk, rv in raw_gb.items():
+                            try:
+                                if abs(float(rk) - float(s)) < 1e-9:
+                                    bs = rv
+                                    break
+                            except (TypeError, ValueError):
+                                continue
+                    if not isinstance(bs, list):
+                        gb_ok = False
+                        break
+                    tmp_gb[s] = [b.detach().to("cpu", copy=True) for b in bs]
+                if gb_ok:
+                    parsed_gb = tmp_gb
+            restored.append(
+                {
+                    "step": int(snap["step"]),
+                    "progress": float(snap["progress"]),
+                    "shadows": parsed_sh,
+                    "gmoe_buffers": parsed_gb,
+                }
+            )
+        self.snapshots = restored
+        self._last_captured_step = int(
+            state.get("last_captured_step", restored[-1]["step"] if restored else -1)
+        )
+        saved_fracs = state.get("archive_fracs")
+        if (
+            isinstance(saved_fracs, (list, tuple))
+            and len(saved_fracs) == len(self.archive_fracs)
+            and all(abs(float(a) - float(b)) < 1e-6 for a, b in zip(saved_fracs, self.archive_fracs))
+        ):
+            self._next_frac_idx = max(
+                0, min(len(self.archive_fracs), int(state.get("next_frac_idx", 0)))
+            )
+        else:
+            last_p = float(restored[-1]["progress"]) if restored else 0.0
+            idx = 0
+            while idx < len(self.archive_fracs) and last_p + 1e-6 >= self.archive_fracs[idx]:
+                idx += 1
+            self._next_frac_idx = idx
+        return len(self.snapshots)
+
+    def _active_snapshot_indices(self) -> list[int]:
+        """Return indices of snapshots eligible for synthesis (skip untouched step-0 snapshots when step>0 exist)."""
+        if not self.snapshots:
+            return []
+        pos = [i for i, s in enumerate(self.snapshots) if int(s["step"]) > 0]
+        return pos if pos else list(range(len(self.snapshots)))
+
+    def relative_times(self, *, active_only: bool = False) -> list[float]:
+        """Compute exact relative timestamps `r_i in (0, 1]` normalized by final snapshot."""
+        if not self.snapshots:
+            return []
+        snaps = (
+            [self.snapshots[i] for i in self._active_snapshot_indices()]
+            if active_only
+            else self.snapshots
+        )
+        steps = [int(s["step"]) for s in snaps]
+        max_step = max(steps)
+        if max_step > 0:
+            denom = float(max_step)
+            return [max(1e-6, min(1.0, float(max(0, st)) / denom)) for st in steps]
+        progs = [float(s["progress"]) for s in snaps]
+        denom_p = max(1e-6, max(progs))
+        return [max(1e-6, min(1.0, pr / denom_p)) for pr in progs]
+
+    def basis_entries(self) -> list[tuple[float, float]]:
+        """Flattened `(r_i, gamma_j)` pairs matching active snapshot/sigma iteration order."""
+        rel_times = self.relative_times(active_only=True)
+        out: list[tuple[float, float]] = []
+        for r_i in rel_times:
+            for s in self.sigmas:
+                out.append((r_i, self.gammas[s]))
+        return out
+
+    def solve_weights(
+        self,
+        target_sigma: float,
+        *,
+        nonneg: bool = True,
+        ridge: float = 1e-10,
+    ) -> tuple[list[float], float]:
+        """Solve optimal Karras EDM2 synthesis weights over archived snapshots."""
+        entries = self.basis_entries()
+        if not entries:
+            raise RuntimeError("EDM2TailSnapshotArchive has no captured snapshots")
+        return solve_edm2_synthesis_weights(
+            entries,
+            float(target_sigma),
+            nonneg=nonneg,
+            ridge=ridge,
+        )
+
+    def _invalidate_cache(self, invalidate_cache_fn: Callable[[], None] | None) -> None:
+        inv_ema = getattr(self.ema, "_invalidate_model_eval_cache", None)
+        if callable(inv_ema):
+            inv_ema(invalidate_cache_fn)
+            return
+        if invalidate_cache_fn is not None:
+            invalidate_cache_fn()
+        try:
+            from second_opt.vos.hyena_nd import invalidate_eval_filter_cache
+
+            invalidate_eval_filter_cache(self._model)
+        except Exception:
+            pass
+        fn = getattr(self._model, "invalidate_eval_filter_cache", None)
+        if callable(fn):
+            fn()
+        for mod in self._model.modules():
+            m_fn = getattr(mod, "invalidate_eval_filter_cache", None)
+            if callable(m_fn) and mod is not self._model:
+                m_fn()
+
+    @contextlib.contextmanager
+    def synthesize_swap_in(
+        self,
+        sigma_dense: float,
+        sigma_expert: float | None = None,
+        *,
+        nonneg: bool = True,
+        ridge: float = 1e-10,
+        invalidate_cache_fn: Callable[[], None] | None = None,
+        keep_live_route_bias: bool | None = None,
+    ) -> Iterator[dict[str, Any]]:
+        """Synthesize decoupled `(sigma_dense, sigma_expert)` EDM2 weights and swap into model."""
+        if not self.snapshots:
+            raise RuntimeError("EDM2TailSnapshotArchive has no captured snapshots")
+        refresh_fn = getattr(self.ema, "_refresh_plan_ptrs_if_needed", None)
+        if callable(refresh_fn):
+            refresh_fn(check_all=True)
+
+        # Fetch fresh local/all parameter views dynamically after ptr refresh so rebound `.data`
+        # storages are always backed up, swapped, and restored identically.
+        if hasattr(self.ema, "_local_params") and hasattr(self.ema, "_all_params"):
+            local_params = list(self.ema._local_params)
+            all_params = list(self.ema._all_params)
+        else:
+            local_params = [p.data for p in self._local_param_objs]
+            all_params = [p.data for p in self._all_param_objs]
+        self._local_params = local_params
+        self._all_params = all_params
+
+        sd = float(sigma_dense)
+        se = float(sd if sigma_expert is None else sigma_expert)
+        w_dense, err_dense = self.solve_weights(sd, nonneg=nonneg, ridge=ridge)
+        if abs(se - sd) < 1e-9 or not self.has_expert_params:
+            w_expert, err_expert = list(w_dense), float(err_dense)
+        else:
+            w_expert, err_expert = self.solve_weights(se, nonneg=nonneg, ridge=ridge)
+
+        active_indices = self._active_snapshot_indices()
+        n_sig = len(self.sigmas)
+        nz_dense: list[tuple[int, float, float]] = []
+        nz_expert: list[tuple[int, float, float]] = []
+        for idx, wd in enumerate(w_dense):
+            if abs(wd) > 1e-7:
+                nz_dense.append((active_indices[idx // n_sig], self.sigmas[idx % n_sig], float(wd)))
+        for idx, we in enumerate(w_expert):
+            if abs(we) > 1e-7:
+                nz_expert.append((active_indices[idx // n_sig], self.sigmas[idx % n_sig], float(we)))
+
+        backup_params = [p.detach().clone() for p in all_params]
+        g_shadow = self.gmoe_buf_shadow
+        g_live_bufs: list[torch.Tensor] = (
+            list(getattr(g_shadow, "_buffers", [])) if g_shadow is not None else []
+        )
+        g_backup: list[torch.Tensor] = [b.detach().clone() for b in g_live_bufs]
+
+        # Determine whether to preserve live frozen route_bias buffers
+        if keep_live_route_bias is not None:
+            preserve_rb = bool(keep_live_route_bias)
+        elif g_shadow is not None and callable(
+            getattr(g_shadow, "should_keep_live_route_bias", None)
+        ):
+            preserve_rb = bool(g_shadow.should_keep_live_route_bias())
+        else:
+            preserve_rb = False
+
+        try:
+            with torch.no_grad():
+                for k, p_dst in enumerate(local_params):
+                    nz_list = nz_expert if self._is_expert_local[k] else nz_dense
+                    if not nz_list:
+                        continue
+                    if not p_dst.is_floating_point():
+                        snap_i, sig_j, _ = nz_list[-1]
+                        p_dst.copy_(
+                            self.snapshots[snap_i]["shadows"][sig_j][k].to(
+                                device=p_dst.device, dtype=p_dst.dtype
+                            )
+                        )
+                        continue
+                    acc = torch.zeros(p_dst.shape, device=p_dst.device, dtype=torch.float32)
+                    for snap_i, sig_j, w_ij in nz_list:
+                        src_cpu = self.snapshots[snap_i]["shadows"][sig_j][k]
+                        acc.add_(
+                            src_cpu.to(device=p_dst.device, dtype=torch.float32),
+                            alpha=w_ij,
+                        )
+                    p_dst.copy_(acc.to(dtype=p_dst.dtype))
+
+                if bool(getattr(self.ema, "shard_ema", False)):
+                    sync_fn = getattr(self.ema, "_sync_sharded_params_fp32", None)
+                    if callable(sync_fn):
+                        sync_fn()
+
+                if g_live_bufs:
+                    if all(self.snapshots[i].get("gmoe_buffers") is not None for i in active_indices):
+                        rb_flags = getattr(g_shadow, "_is_route_bias", None) or [
+                            True for _ in g_live_bufs
+                        ]
+                        for b_idx, b_dst in enumerate(g_live_bufs):
+                            if preserve_rb and rb_flags[b_idx]:
+                                continue
+                            acc_b = torch.zeros(
+                                b_dst.shape, device=b_dst.device, dtype=torch.float32
+                            )
+                            for snap_i, sig_j, w_ij in nz_expert:
+                                src_b = self.snapshots[snap_i]["gmoe_buffers"][sig_j][b_idx]
+                                acc_b.add_(
+                                    src_b.to(device=b_dst.device, dtype=torch.float32),
+                                    alpha=w_ij,
+                                )
+                            b_dst.copy_(acc_b.to(dtype=b_dst.dtype))
+
+            self._invalidate_cache(invalidate_cache_fn)
+            yield {
+                "sigma_dense": sd,
+                "sigma_expert": se,
+                "err_dense": float(err_dense),
+                "err_expert": float(err_expert),
+                "n_snapshots": len(active_indices),
+                "n_basis": len(active_indices) * n_sig,
+                "nnz_dense": len(nz_dense),
+                "nnz_expert": len(nz_expert),
+                "has_expert_params": bool(self.has_expert_params),
+                "preserved_live_route_bias": bool(preserve_rb and bool(g_live_bufs)),
+                "weights_dense": w_dense,
+                "weights_expert": w_expert,
+            }
+        finally:
+            with torch.no_grad():
+                if all_params:
+                    torch._foreach_copy_(all_params, backup_params)
+                if g_live_bufs:
+                    for b_dst, b_src in zip(g_live_bufs, g_backup):
+                        b_dst.copy_(b_src)
+            self._invalidate_cache(invalidate_cache_fn)
+
+
 @torch.no_grad()
 def mock_all_gather_models_fp32(
     rank_models_and_plans: list[tuple[nn.Module, ShardingPlan]],
@@ -1280,6 +2054,14 @@ def mock_all_gather_models_fp32(
                 for src_spec, dst_spec in zip(
                     owner_aux.specs_by_rank[owner_rank],
                     dst_aux.specs_by_rank[owner_rank],
+                ):
+                    dst_spec.param.data.copy_(src_spec.param.data)
+            owner_exp = getattr(owner_plan, "gmoe_expert_sharding", None)
+            dst_exp = getattr(dst_plan, "gmoe_expert_sharding", None)
+            if owner_exp is not None and dst_exp is not None:
+                for src_spec, dst_spec in zip(
+                    owner_exp.specs_by_rank[owner_rank],
+                    dst_exp.specs_by_rank[owner_rank],
                 ):
                     dst_spec.param.data.copy_(src_spec.param.data)
 
@@ -1370,6 +2152,14 @@ class FusedGPUZClip:
     def last_total_norm(self) -> torch.Tensor:
         return self._total_norm_buf
 
+    @torch.no_grad()
+    def reset_stats(self) -> None:
+        """Reset online ZClip log-norm EMA statistics on stage transitions (preserving total `_step`)."""
+        self._step_buf.zero_()
+        self._mu.zero_()
+        self._var.fill_(0.25)
+        self._clip_scale_buf.fill_(1.0)
+
     def _refresh_schedule(self, fast_grads: list[torch.Tensor]) -> None:
         sizes = tuple(int(g.numel()) for g in fast_grads)
         ptrs = tuple(int(g.data_ptr()) for g in fast_grads)
@@ -1419,7 +2209,9 @@ class FusedGPUZClip:
 
     def _finalize_pytorch(self, total_norm: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         self._step += 1
-        self._step_buf.fill_(self._step)
+        prev_step_buf = self._step_buf.clone()
+        next_step_buf = prev_step_buf + 1
+        step_local = int(next_step_buf.item())
         is_nonfinite = (
             not bool(torch.isfinite(total_norm).item())
             if not total_norm.is_cuda
@@ -1428,11 +2220,11 @@ class FusedGPUZClip:
 
         log_gn = torch.log(total_norm.clamp_min(1e-8))
         warmup_clip = min(self.max_norm, 2.5)
-        if self._step == 1:
+        if step_local == 1:
             mu_new = log_gn
             var_new = self._var
             dyn_clip = torch.full((), warmup_clip, device=self.device, dtype=torch.float32)
-        elif self._step <= self.warmup_steps:
+        elif step_local <= self.warmup_steps:
             dyn_clip = torch.full((), warmup_clip, device=self.device, dtype=torch.float32)
             diff = log_gn - self._mu
             mu_new = self._mu + (1.0 - self.alpha) * diff
@@ -1453,13 +2245,16 @@ class FusedGPUZClip:
                 if is_nonfinite:
                     scale = torch.zeros((), device=self.device, dtype=torch.float32)
                 else:
+                    self._step_buf.copy_(next_step_buf)
                     self._mu.copy_(mu_new)
                     self._var.copy_(var_new)
             else:
+                self._step_buf.copy_(torch.where(is_nonfinite, prev_step_buf, next_step_buf))
                 self._mu.copy_(torch.where(is_nonfinite, self._mu, mu_new))
                 self._var.copy_(torch.where(is_nonfinite, self._var, var_new))
                 scale = torch.where(is_nonfinite, torch.zeros_like(scale), scale)
         else:
+            self._step_buf.copy_(next_step_buf)
             self._mu.copy_(mu_new)
             self._var.copy_(var_new)
 
@@ -2167,7 +2962,13 @@ __all__ = [
     "edm2_sigma_to_gamma",
     "parse_power_ema_sigmas",
     "parse_swa_tail_fracs",
+    "DEFAULT_EDM2_ARCHIVE_FRACS",
+    "parse_edm2_archive_fracs",
+    "parse_edm2_synth_pairs",
+    "compute_edm2_gram_and_rhs",
+    "solve_edm2_synthesis_weights",
     "ShardedPowerModelEMA",
+    "EDM2TailSnapshotArchive",
     "FusedGPUZClip",
     "DDPBF16ZClipHookState",
     "DDPBF16ZClipCppHookState",

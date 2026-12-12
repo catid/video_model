@@ -36,8 +36,12 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from .expert_ops import ACTS, expert_ffn
-from .fused_router_sort import MAX_TRITON_N, fused_grouped_topk_route
+from .expert_ops import ACTS, expert_ffn, fused_swiglu
+from .fused_router_sort import MAX_TRITON_N, fused_grouped_topk_route, fused_router_gemm
+
+# Private one-shot token stamped exclusively inside `VideoGroupedMoE.forward` immediately before
+# calling `self.experts(..., route=route_meta)` (popped on consumption; never touches `._version`).
+_INTERNAL_FRESH_ROUTE_TOKEN = object()
 from .routing import (
     _atleast_fp32,
     expert_counts,
@@ -138,6 +142,13 @@ class GMoEConfig:
     strict_fp32_router: bool = False
     router_init_std: float = 0.02
     z_loss_centered: bool = False
+    stabilize_v2: bool = False
+    yg_softcap_c: float = 12.0
+
+    def __post_init__(self) -> None:
+        c = float(self.yg_softcap_c)
+        if (not math.isfinite(c)) or c < 0.0:
+            raise ValueError(f"yg_softcap_c must be finite and >= 0.0, got {self.yg_softcap_c!r}")
 
     def to_kwargs(self) -> dict[str, Any]:
         return asdict(self)
@@ -295,7 +306,8 @@ def _resolve_act_id(act: str | int) -> tuple[str, int]:
 
 
 class SwiGLUMLP(nn.Module):
-    """Dense shared SwiGLU FFN kept on native `cuBLASLt 2CTA` (`nn.Linear`, `bias=False`)."""
+    """Dense shared SwiGLU FFN supporting MXFP8 (`FP8Linear`), Blackwell NVFP4 (`nvfp4_linear_q1`),
+    and 1-launch fused Triton SwiGLU activation."""
 
     def __init__(self, d_model: int, d_ff: int, out_std: float = 0.02):
         super().__init__()
@@ -311,8 +323,49 @@ class SwiGLUMLP(nn.Module):
         nn.init.normal_(self.fc2.weight, std=self.out_std)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        g, u = self.fc1(x).chunk(2, dim=-1)
-        return self.fc2(F.silu(g) * u)
+        if getattr(self, "_nvfp4_enabled", False) and getattr(self, "_nvfp4_active", False) and x.is_cuda:
+            from second_opt.vos.nvfp4_mlp import (
+                DEFAULT_SITE_HEADROOMS,
+                SITE_A,
+                SITE_DH,
+                SITE_DY,
+                SITE_W1,
+                SITE_W2,
+                SITE_X,
+                can_use_nvfp4_swiglu_mlp,
+            )
+
+            if can_use_nvfp4_swiglu_mlp(self, x):
+                from second_opt.vos.nvfp4_qkv import nvfp4_linear_q1
+
+                ring = getattr(self, "_nvfp4_amax_ring", None)
+                use_rht = bool(getattr(self, "_nvfp4_use_rht", True))
+                use_bwd_sr = bool(getattr(self, "_nvfp4_use_bwd_sr", True))
+                h = nvfp4_linear_q1(
+                    x,
+                    self.fc1.weight,
+                    amax_ring=ring,
+                    rotate_ring=True,
+                    use_rht=use_rht,
+                    use_bwd_sr=use_bwd_sr,
+                    headrooms=DEFAULT_SITE_HEADROOMS,
+                    site_x=SITE_X,
+                    site_w=SITE_W1,
+                    site_dy=SITE_DH,
+                )
+                return nvfp4_linear_q1(
+                    fused_swiglu(h),
+                    self.fc2.weight,
+                    amax_ring=ring,
+                    rotate_ring=False,
+                    use_rht=use_rht,
+                    use_bwd_sr=use_bwd_sr,
+                    headrooms=DEFAULT_SITE_HEADROOMS,
+                    site_x=SITE_A,
+                    site_w=SITE_W2,
+                    site_dy=SITE_DY,
+                )
+        return self.fc2(fused_swiglu(self.fc1(x)))
 
 
 class RoutedExperts(nn.Module):
@@ -349,11 +402,129 @@ class RoutedExperts(nn.Module):
         h_dim = 2 * self.d_ff if self.act == 0 else self.d_ff
         self.w1 = nn.Parameter(torch.empty(self.num_experts, h_dim, self.d_in))
         self.w2 = nn.Parameter(torch.empty(self.num_experts, self.d_out, self.d_ff))
+        # Optional persistent BF16 weight shadows refreshed directly from ZeRO-1 BF16 AG recv_buf
+        # (non-buffer attributes so state_dict() stays 100% untouched; guarded by version+ptr+invalidation).
+        self._w1_bf16_shadow: torch.Tensor | None = None
+        self._w2_bf16_shadow: torch.Tensor | None = None
+        self._bf16_shadow_valid: bool = False
+        self._bf16_shadow_meta: tuple[int, int, int, int] = (-1, -1, 0, 0)
         self.reset_parameters()
+        self._attach_owner_refs()
+
+    def _attach_owner_refs(self) -> None:
+        self.w1._gmoe_owner_experts = self  # type: ignore[attr-defined]
+        self.w2._gmoe_owner_experts = self  # type: ignore[attr-defined]
+
+    def invalidate_bf16_shadows(self) -> None:
+        self._bf16_shadow_valid = False
+        self._bf16_shadow_meta = (-1, -1, 0, 0)
+
+    def invalidate_eval_filter_cache(self) -> None:
+        """Hook automatically invoked by `ShardedPowerModelEMA.swap_in()` & soup evaluation."""
+        self.invalidate_bf16_shadows()
+
+    @torch.no_grad()
+    def allocate_bf16_shadows(self) -> tuple[torch.Tensor, torch.Tensor]:
+        """Allocate persistent contiguous BF16 shadows matching `(w1, w2)` on their current device."""
+        if (
+            self._w1_bf16_shadow is None
+            or self._w1_bf16_shadow.shape != self.w1.shape
+            or self._w1_bf16_shadow.device != self.w1.device
+            or self._w1_bf16_shadow.dtype != torch.bfloat16
+        ):
+            self._w1_bf16_shadow = torch.empty(
+                self.w1.shape, device=self.w1.device, dtype=torch.bfloat16
+            )
+            self._bf16_shadow_valid = False
+        if (
+            self._w2_bf16_shadow is None
+            or self._w2_bf16_shadow.shape != self.w2.shape
+            or self._w2_bf16_shadow.device != self.w2.device
+            or self._w2_bf16_shadow.dtype != torch.bfloat16
+        ):
+            self._w2_bf16_shadow = torch.empty(
+                self.w2.shape, device=self.w2.device, dtype=torch.bfloat16
+            )
+            self._bf16_shadow_valid = False
+        self.w1._gmoe_bf16_shadow = self._w1_bf16_shadow  # type: ignore[attr-defined]
+        self.w2._gmoe_bf16_shadow = self._w2_bf16_shadow  # type: ignore[attr-defined]
+        self.w1._gmoe_owner_experts = self  # type: ignore[attr-defined]
+        self.w2._gmoe_owner_experts = self  # type: ignore[attr-defined]
+        return self._w1_bf16_shadow, self._w2_bf16_shadow
+
+    @torch.no_grad()
+    def mark_bf16_shadows_valid(self) -> None:
+        if self._w1_bf16_shadow is None or self._w2_bf16_shadow is None:
+            return
+        self._bf16_shadow_meta = (
+            int(self.w1._version),
+            int(self.w2._version),
+            int(self.w1.data_ptr()),
+            int(self.w2.data_ptr()),
+        )
+        self._bf16_shadow_valid = True
+
+    @torch.no_grad()
+    def refresh_bf16_shadows_from_weights(self) -> None:
+        s1, s2 = self.allocate_bf16_shadows()
+        s1.copy_(self.w1.data)
+        s2.copy_(self.w2.data)
+        self.mark_bf16_shadows_valid()
+
+    def _get_valid_bf16_shadows(
+        self, device: torch.device, dtype: torch.dtype
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+        if (
+            not self._bf16_shadow_valid
+            or dtype != torch.bfloat16
+            or self._w1_bf16_shadow is None
+            or self._w2_bf16_shadow is None
+            or self._w1_bf16_shadow.device != device
+            or self._w2_bf16_shadow.device != device
+            or self._w1_bf16_shadow.shape != self.w1.shape
+            or self._w2_bf16_shadow.shape != self.w2.shape
+        ):
+            return None, None
+        cur_meta = (
+            int(self.w1._version),
+            int(self.w2._version),
+            int(self.w1.data_ptr()),
+            int(self.w2.data_ptr()),
+        )
+        if cur_meta != self._bf16_shadow_meta:
+            self._bf16_shadow_valid = False
+            return None, None
+        return self._w1_bf16_shadow, self._w2_bf16_shadow
+
+    def _apply(self, fn, recurse: bool = True):
+        res = super()._apply(fn, recurse=recurse)
+        self._w1_bf16_shadow = None
+        self._w2_bf16_shadow = None
+        self.w1._gmoe_bf16_shadow = None  # type: ignore[attr-defined]
+        self.w2._gmoe_bf16_shadow = None  # type: ignore[attr-defined]
+        self.invalidate_bf16_shadows()
+        self._attach_owner_refs()
+        return res
+
+    def _load_from_state_dict(
+        self,
+        state_dict,
+        prefix,
+        local_metadata,
+        strict,
+        missing_keys,
+        unexpected_keys,
+        error_msgs,
+    ):
+        super()._load_from_state_dict(
+            state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
+        )
+        self.invalidate_bf16_shadows()
 
     def reset_parameters(self) -> None:
         nn.init.normal_(self.w1, std=0.02)
         nn.init.normal_(self.w2, std=self.out_std)
+        self.invalidate_bf16_shadows()
 
     def forward(
         self,
@@ -363,13 +534,15 @@ class RoutedExperts(nn.Module):
         *,
         route: dict[str, torch.Tensor] | None = None,
     ) -> torch.Tensor:
-        w1 = self.w1.to(x.dtype) if self.w1.dtype != x.dtype else self.w1
-        w2 = self.w2.to(x.dtype) if self.w2.dtype != x.dtype else self.w2
+        w1_sh, w2_sh = self._get_valid_bf16_shadows(x.device, x.dtype)
+        # Gluon tcgen05 kernels target d_g <= 256 and F <= 256; at d_g=512 / F=384 every Gluon
+        # GEMM falls back to Triton while paying extra eager validation/masking kernels in bwd.
+        gluon_dims_ok = (self.d_in <= 256) and (self.d_out <= 256) and (self.d_ff <= 256)
 
-        # Opt-in Pillar-3 Expert-Resident inference kernel (no_grad eval BF16 CUDA only;
-        # note: resident decode fast path in 821b858 targets d_g <= 256, falling back cleanly for d_g=512).
+        # Opt-in Pillar-3 Expert-Resident inference kernel (no_grad eval BF16 CUDA, d_g/F <= 256).
         if (
             self.use_gluon_infer_resident
+            and gluon_dims_ok
             and (not self.training)
             and (not torch.is_grad_enabled())
             and x.is_cuda
@@ -377,16 +550,31 @@ class RoutedExperts(nn.Module):
         ):
             from .gluon_tcgen05_moe import expert_resident_infer_fwd
 
-            return expert_resident_infer_fwd(x, idx, gate, w1, w2, self.act, route=route)
+            w1_g = w1_sh if w1_sh is not None else (self.w1.to(x.dtype) if self.w1.dtype != x.dtype else self.w1)
+            w2_g = w2_sh if w2_sh is not None else (self.w2.to(x.dtype) if self.w2.dtype != x.dtype else self.w2)
+            return expert_resident_infer_fwd(x, idx, gate, w1_g, w2_g, self.act, route=route)
 
-        # Opt-in Pillar-2 Gluon tcgen05 training/eval kernel (821b858: fc1/dau/wgrad support d_g=512,
-        # while fc2+combine_tma / dgrad1_tma target d_g <= 256 and fall back cleanly to triton_grouped).
-        if self.use_gluon_fc2_combine_tma and x.is_cuda and x.dtype == torch.bfloat16:
+        # Opt-in Pillar-2 Gluon tcgen05 training/eval kernel (strictly when dims <= 256).
+        if self.use_gluon_fc2_combine_tma and gluon_dims_ok and x.is_cuda and x.dtype == torch.bfloat16:
             from .gluon_tcgen05_moe import gluon_expert_ffn
 
-            return gluon_expert_ffn(x, idx, gate, w1, w2, self.act, route=route)
+            # [P0 fix #1271/#1272] Never pass detached no_grad BF16 shadows when grad is enabled,
+            # or self.w1.grad / self.w2.grad remain None and experts silently freeze!
+            use_detached_sh = (not torch.is_grad_enabled()) and (w1_sh is not None) and (w2_sh is not None)
+            w1_g = w1_sh if use_detached_sh else (self.w1.to(x.dtype) if self.w1.dtype != x.dtype else self.w1)
+            w2_g = w2_sh if use_detached_sh else (self.w2.to(x.dtype) if self.w2.dtype != x.dtype else self.w2)
+            return gluon_expert_ffn(x, idx, gate, w1_g, w2_g, self.act, route=route)
 
-        # Default: 136/136-audited Triton sm_103 grouped path (`0/0 B` spills for SwiGLU F=192/256).
+        # Fast sm_103 Triton grouped path: preserves FP32 weights across autograd boundary so bwd
+        # writes FP32 dw1/dw2 directly (zero BF16->FP32 grad cast) + reuses valid BF16 shadows
+        # (zero FP32->BF16 fwd cast) + reuses pre-sorted route metadata!
+        if x.is_cuda:
+            return expert_ffn(
+                x, idx, gate, self.w1, self.w2, self.act, route=route, w1_bf16=w1_sh, w2_bf16=w2_sh
+            )
+
+        w1 = self.w1.to(x.dtype) if self.w1.dtype != x.dtype else self.w1
+        w2 = self.w2.to(x.dtype) if self.w2.dtype != x.dtype else self.w2
         return expert_ffn(x, idx, gate, w1, w2, self.act)
 
 
@@ -433,6 +621,11 @@ class VideoGroupedMoE(nn.Module):
         strict_fp32_router: bool = False,
         router_init_std: float = 0.02,
         z_loss_centered: bool = False,
+        per_group_norm: bool = False,
+        router_logit_scale: float = 1.0,
+        router_logit_softcap: float = 0.0,
+        stabilize_v2: bool = False,
+        yg_softcap_c: float = 12.0,
         layer_idx: int | None = None,
     ):
         super().__init__()
@@ -444,6 +637,9 @@ class VideoGroupedMoE(nn.Module):
             raise ValueError(f"unsupported bias_mode {bias_mode!r}; expected 'prop' or 'sign'")
         if score not in ("softmax", "sigmoid"):
             raise ValueError(f"unsupported score {score!r}; expected 'softmax' or 'sigmoid'")
+        yg_softcap_c_f = float(yg_softcap_c)
+        if (not math.isfinite(yg_softcap_c_f)) or yg_softcap_c_f < 0.0:
+            raise ValueError(f"yg_softcap_c must be finite and >= 0.0, got {yg_softcap_c!r}")
 
         self.d_model = int(d_model)
         self.groups = int(groups)
@@ -473,6 +669,11 @@ class VideoGroupedMoE(nn.Module):
         self.strict_fp32_router = bool(strict_fp32_router)
         self.router_init_std = float(router_init_std)
         self.z_loss_centered = bool(z_loss_centered)
+        self.per_group_norm = bool(per_group_norm)
+        self.router_logit_scale = float(router_logit_scale)
+        self.router_logit_softcap = float(router_logit_softcap)
+        self.stabilize_v2 = bool(stabilize_v2)
+        self.yg_softcap_c = yg_softcap_c_f
         self.layer_idx = None if layer_idx is None else int(layer_idx)
         self.scale_g = math.sqrt(float(self.groups))
 
@@ -558,6 +759,10 @@ class VideoGroupedMoE(nn.Module):
 
         for p in (self.experts.w1, self.experts.w2):
             p._gmoe_expert_param = True
+            if self.stabilize_v2:
+                p._cautious_wd = False
+            elif hasattr(p, "_cautious_wd"):
+                delattr(p, "_cautious_wd")
             if self.layer_idx is not None:
                 p._gmoe_layer_idx = self.layer_idx
 
@@ -577,29 +782,54 @@ class VideoGroupedMoE(nn.Module):
         dev_type = z_pre.device.type
         with torch.amp.autocast(device_type=dev_type, enabled=False):
             nw = self.inner_norm.weight
-            if nw is not None:
-                nw_scaled = (nw.to(z_pre.dtype) * self.scale_g)
-                z = F.rms_norm(z_pre, (self.d_model,), nw_scaled, self.inner_norm.eps)
+            if self.per_group_norm:
+                zg = z_pre.view(t, self.groups, self.d_g)
+                z_unit = F.rms_norm(zg, (self.d_g,), None, self.inner_norm.eps)
+                if nw is not None:
+                    nw_g = (nw.to(z_pre.dtype) * self.scale_g).view(1, self.groups, self.d_g)
+                    z = (z_unit * nw_g).reshape(t, self.d_model)
+                else:
+                    z = (z_unit * self.scale_g).reshape(t, self.d_model)
             else:
-                z = F.rms_norm(z_pre, (self.d_model,), None, self.inner_norm.eps) * self.scale_g
-            z_rtr = _atleast_fp32(z)
-            rin = z_rtr.view(t, self.groups, self.d_g)
-            rw_f = self.router_w.to(z_rtr.dtype)
-            if self.strict_fp32_router and dev_type == "cuda" and z_rtr.dtype == torch.float32:
-                prev_tf32 = torch.backends.cuda.matmul.allow_tf32
-                torch.backends.cuda.matmul.allow_tf32 = False
-                try:
+                if nw is not None:
+                    nw_scaled = (nw.to(z_pre.dtype) * self.scale_g)
+                    z = F.rms_norm(z_pre, (self.d_model,), nw_scaled, self.inner_norm.eps)
+                else:
+                    z = F.rms_norm(z_pre, (self.d_model,), None, self.inner_norm.eps) * self.scale_g
+            if (
+                (not self.strict_fp32_router)
+                and dev_type == "cuda"
+                and z.dtype == torch.bfloat16
+                and self.router_w.dtype == torch.float32
+                and self.d_g >= 16
+                and self.experts_per_group >= 16
+                and t >= 64
+            ):
+                logits = fused_router_gemm(z.view(t, self.groups, self.d_g), self.router_w)
+            else:
+                z_rtr = _atleast_fp32(z)
+                rin = z_rtr.view(t, self.groups, self.d_g)
+                rw_f = self.router_w.to(z_rtr.dtype)
+                if self.strict_fp32_router and dev_type == "cuda" and z_rtr.dtype == torch.float32:
+                    prev_tf32 = torch.backends.cuda.matmul.allow_tf32
+                    torch.backends.cuda.matmul.allow_tf32 = False
+                    try:
+                        logits = torch.einsum("tgd,gnd->tgn", rin, rw_f)
+                    finally:
+                        torch.backends.cuda.matmul.allow_tf32 = prev_tf32
+                else:
                     logits = torch.einsum("tgd,gnd->tgn", rin, rw_f)
-                finally:
-                    torch.backends.cuda.matmul.allow_tf32 = prev_tf32
-            else:
-                logits = torch.einsum("tgd,gnd->tgn", rin, rw_f)
+            if self.router_logit_scale != 1.0:
+                logits = logits * self.router_logit_scale
+            if self.router_logit_softcap > 0.0:
+                cap = self.router_logit_softcap
+                logits = cap * torch.tanh(logits / cap)
         return z, logits
 
     def _can_use_fused_router(self, logits: torch.Tensor) -> bool:
         return bool(
             self.use_fused_router
-            and self.score == "softmax"
+            and self.score in ("softmax", "sigmoid")
             and logits.is_cuda
             and logits.dtype != torch.float64
             and self.experts_per_group <= MAX_TRITON_N
@@ -618,13 +848,47 @@ class VideoGroupedMoE(nn.Module):
 
         x2 = x.reshape(-1, self.d_model)
         t = x2.shape[0]
-        z_pre = self.proj(x2)
+        use_nvfp4_pm = False
+        if getattr(self, "_nvfp4_enabled", False) and getattr(self, "_nvfp4_active", False) and x2.is_cuda:
+            from second_opt.vos.nvfp4_mlp import (
+                DEFAULT_SITE_HEADROOMS,
+                SITE_A,
+                SITE_DH,
+                SITE_DY,
+                SITE_W1,
+                SITE_W2,
+                SITE_X,
+                can_use_nvfp4_gmoe_proj_merge,
+            )
+
+            use_nvfp4_pm = can_use_nvfp4_gmoe_proj_merge(self, x2, M=t)
+        if use_nvfp4_pm:
+            from second_opt.vos.nvfp4_qkv import nvfp4_linear_q1
+
+            pm_ring = getattr(self, "_nvfp4_amax_ring", None)
+            pm_rht = bool(getattr(self, "_nvfp4_use_rht", True))
+            pm_sr = bool(getattr(self, "_nvfp4_use_bwd_sr", True))
+            z_pre = nvfp4_linear_q1(
+                x2,
+                self.proj.weight,
+                amax_ring=pm_ring,
+                rotate_ring=True,
+                use_rht=pm_rht,
+                use_bwd_sr=pm_sr,
+                headrooms=DEFAULT_SITE_HEADROOMS,
+                site_x=SITE_X,
+                site_w=SITE_W1,
+                site_dy=SITE_DH,
+            )
+        else:
+            z_pre = self.proj(x2)
         z, logits = self._router_logits(z_pre)
 
         record_train_counts = bool(self.training and torch.is_grad_enabled())
         need_stats = bool(record_train_counts or self.aux_coef > 0.0)
-        want_gluon_sort = bool(
-            self.use_gluon_fc2_combine_tma
+        want_sort = bool(
+            logits.is_cuda
+            or self.use_gluon_fc2_combine_tma
             or (self.use_gluon_infer_resident and (not self.training) and (not torch.is_grad_enabled()))
         )
 
@@ -640,7 +904,9 @@ class VideoGroupedMoE(nn.Module):
                 aux_coef_base=self.aux_coef,
                 recalibrate_aux=self.recalibrate_aux,
                 with_stats=need_stats,
-                compute_sort=want_gluon_sort,
+                compute_sort=want_sort,
+                score=self.score,
+                compute_lse=(self.router_z_loss_coef > 0.0),
             )
             flat_idx = r_out["flat_idx"]
             gate = r_out["gate"]
@@ -654,8 +920,18 @@ class VideoGroupedMoE(nn.Module):
                     center_n=(self.experts_per_group if self.z_loss_centered else None),
                 )
                 aux = aux + z_loss
-            if want_gluon_sort:
-                route_meta = r_out
+            if want_sort:
+                route_meta = dict(r_out)
+                if not torch.compiler.is_compiling():
+                    route_meta["_internal_fresh_route_token"] = (
+                        _INTERNAL_FRESH_ROUTE_TOKEN,
+                        flat_idx,
+                        r_out["sorted_tok"],
+                        r_out["sorted_slot"],
+                        r_out["inv"],
+                        r_out["offs"],
+                        int(self.groups * self.experts_per_group),
+                    )
         else:
             flat_idx, gate, probs = grouped_topk_route(
                 logits,
@@ -689,14 +965,43 @@ class VideoGroupedMoE(nn.Module):
                     # Cheap per-50-step telemetry only when explicitly requested (0 overhead otherwise).
                     p_tel = F.softmax(logits.detach().float(), dim=-1) if self.score == "softmax" else torch.sigmoid(logits.detach().float())
                     self.last_pmax = p_tel.max(dim=-1).values.mean()
-                    h_norm = -(p_tel * p_tel.clamp(min=1e-12).log()).sum(dim=-1).mean() / max(
+                    p_ent = p_tel if self.score == "softmax" else (p_tel / p_tel.sum(dim=-1, keepdim=True).clamp(min=1e-12))
+                    h_norm = -(p_ent * p_ent.clamp(min=1e-12).log()).sum(dim=-1).mean() / max(
                         math.log(float(self.experts_per_group)), 1e-6
                     )
                     self.last_entropy = h_norm
 
         gate_eff = gate * self.routed_scale if self.routed_scale != 1.0 else gate
-        yg = self.experts(z.view(t * self.groups, self.d_g), flat_idx, gate_eff, route=route_meta)
-        out = (self.merge(yg.view(t, self.d_model)) + self.shared(x2)).view(orig_shape)
+        z_exp = z * (1.0 / self.scale_g) if (self.stabilize_v2 and self.scale_g != 1.0) else z
+        yg = self.experts(z_exp.view(t * self.groups, self.d_g), flat_idx, gate_eff, route=route_meta)
+        if self.stabilize_v2 and self.yg_softcap_c > 0.0:
+            yg_g = yg.view(t, self.groups, self.d_g)
+            inv_c2 = 1.0 / (self.yg_softcap_c * self.yg_softcap_c)
+            yg_g_f = _atleast_fp32(yg_g)
+            yg = (
+                yg_g
+                * torch.rsqrt(
+                    1.0 + yg_g_f.pow(2).mean(dim=-1, keepdim=True) * inv_c2
+                ).to(yg.dtype)
+            ).view(t, self.d_model)
+        else:
+            yg = yg.view(t, self.d_model)
+        if use_nvfp4_pm:
+            y_merged = nvfp4_linear_q1(
+                yg,
+                self.merge.weight,
+                amax_ring=pm_ring,
+                rotate_ring=False,
+                use_rht=pm_rht,
+                use_bwd_sr=pm_sr,
+                headrooms=DEFAULT_SITE_HEADROOMS,
+                site_x=SITE_A,
+                site_w=SITE_W2,
+                site_dy=SITE_DY,
+            )
+        else:
+            y_merged = self.merge(yg)
+        out = (y_merged + self.shared(x2)).view(orig_shape)
 
         # Accumulate into explicit or thread-local `aux_z_loss` accumulator strictly on
         # training + grad-enabled forwards (`[G12-P2-1]`): prevents `no_grad` (e.g. Recycled-Top2

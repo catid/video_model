@@ -1420,6 +1420,7 @@ def _ic2pm_iter_corr_2pass_forward(
     from second_opt.vos.models import (
         _autocast_compute_dtype,
         _bilinear_keep_dtype,
+        _corrupt_ic2_pass1_probs,
         _dual_area_max_prompt,
         _extract_s4_fg_bg_masks,
         _get_corr_kernels,
@@ -1454,6 +1455,12 @@ def _ic2pm_iter_corr_2pass_forward(
 
     p1_bt = p1_raw.view(B, T, 1, H4, W4)
     u1_bt = u1_raw.view(B, T, 1, H4, W4)
+    if self.training and getattr(self, "_mem_corrupt_enabled", False) and T > 1:
+        p1_bt = _corrupt_ic2_pass1_probs(
+            p1_bt,
+            getattr(self, "_mem_corrupt_prob_buf", None),
+            noise_std=float(getattr(self, "_mem_corrupt_noise_std", 1.0)),
+        )
     if T > 1:
         p1_eff = torch.cat([m0_s4.unsqueeze(1), p1_bt[:, 1:]], dim=1)
         u1_eff = torch.cat([torch.zeros_like(u1_bt[:, :1]), u1_bt[:, 1:]], dim=1)

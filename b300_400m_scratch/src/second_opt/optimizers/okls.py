@@ -773,11 +773,11 @@ class _DimBucket:
     degenerate_mask: torch.Tensor | None = None
     cans_ws: _CansWorkspace | None = None
     dt: int = 0
-    dt_vec: list[int] = field(default_factory=list)
+    dt_dev: torch.Tensor | None = None  # (count,) int32 on db.device — zero-sync per-slice refresh age
+    _dt_vec_cache: list[int] = field(default_factory=list)
     stag_slices: list[slice] = field(default_factory=list)
     stag_cursor: int = 0
     stag_scalars_buf: torch.Tensor | None = None  # (3, count): [gamma_dt, eta_prev_dt, eta_cur_dt]
-    stag_ring: _EventGuardedPinnedRing | None = None
     stag_cg_warmed_keys: set[tuple[Any, ...]] = field(default_factory=set)
     stag_cg_graph: torch.cuda.CUDAGraph | None = None
     stag_cg_meta: tuple[Any, ...] | None = None
@@ -803,6 +803,32 @@ class _DimBucket:
     stag_bg_Q_bf16_buf: torch.Tensor | None = None
     stag_bg_s0_buf: torch.Tensor | None = None
     stag_bg_s0_rsqrt_buf: torch.Tensor | None = None
+
+    def advance_refresh_ages_(self, beta2: float) -> None:
+        """Prepare per-slice scales for the steady step without synchronizing the host."""
+        assert self.dt_dev is not None and self.stag_scalars_buf is not None
+        neg_log = -math.log(beta2)
+        prev = self.dt_dev.to(torch.float64) * neg_log
+        cur = prev + neg_log
+        self.stag_scalars_buf[0].copy_(cur.exp() * (1.0 - beta2))
+        self.stag_scalars_buf[1].copy_((0.5 * prev).exp())
+        self.stag_scalars_buf[2].copy_((0.5 * cur).exp())
+        self.dt_dev.add_(1)
+        self.dt += 1
+
+    @property
+    def dt_vec(self) -> list[int]:
+        if self.dt_dev is not None:
+            return [int(x) for x in self.dt_dev.detach().cpu().tolist()]
+        return list(self._dt_vec_cache)
+
+    @dt_vec.setter
+    def dt_vec(self, vals: list[int]) -> None:
+        self._dt_vec_cache = [int(x) for x in vals]
+        if self.dt_dev is not None and len(self._dt_vec_cache) == self.count:
+            self.dt_dev.copy_(
+                torch.tensor(self._dt_vec_cache, device=self.device, dtype=torch.int32)
+            )
 
 
 @dataclass
@@ -1695,16 +1721,10 @@ class OKLSOptimizer(torch.optim.Optimizer):
                         slice((i * total_count) // n_chunks, ((i + 1) * total_count) // n_chunks)
                         for i in range(n_chunks)
                     ]
-                    stag_scalars_buf: torch.Tensor | None = torch.empty(
-                        (3, total_count), device=dev, dtype=torch.float32
-                    )
-                    stag_ring: _EventGuardedPinnedRing | None = _EventGuardedPinnedRing(
-                        3 * total_count, torch.float32, dev, ring_size=64
-                    )
                 else:
                     stag_slices = []
-                    stag_scalars_buf = None
-                    stag_ring = None
+                # A full refresh may also reject individual slices.
+                stag_scalars_buf = torch.empty((3, total_count), device=dev, dtype=torch.float32)
             else:
                 P = torch.zeros((total_count, dim, dim), device=dev, dtype=torch.float32)
                 P_bf16 = None
@@ -1724,7 +1744,6 @@ class OKLSOptimizer(torch.optim.Optimizer):
                 deg_mask = None
                 stag_slices = []
                 stag_scalars_buf = None
-                stag_ring = None
                 cans_ws = (
                     _CansWorkspace.allocate(total_count, dim, dev)
                     if (self.decomp_mode == "cans" and dev.type == "cuda")
@@ -1753,11 +1772,11 @@ class OKLSOptimizer(torch.optim.Optimizer):
                 degenerate_mask=deg_mask,
                 cans_ws=cans_ws,
                 dt=0,
-                dt_vec=[0] * total_count,
+                dt_dev=torch.zeros((total_count,), device=dev, dtype=torch.int32),
+                _dt_vec_cache=[0] * total_count,
                 stag_slices=stag_slices,
                 stag_cursor=0,
                 stag_scalars_buf=stag_scalars_buf,
-                stag_ring=stag_ring,
             )
 
         matrix_buckets: list[_MatrixBucket] = []
@@ -2490,6 +2509,12 @@ class OKLSOptimizer(torch.optim.Optimizer):
                 Pb_v.copy_(P_v)
         if Q_bf16_new is not None and db.Q_bf16 is not None:
             self._guarded_copy_(Q_bf16_new, db.Q_bf16[sl], ok, ok_i)
+        # [P2-6] Reset refresh age ONLY for accepted (`ok`) slices; rejected slices keep their old age
+        # so subsequent `beta2^(-dt)` / `beta2^(-0.5*dt)` scaling matches the kept Woodbury factors
+        # (pure device op: 0 CUDA host syncs, CUDA-graph safe).
+        if db.dt_dev is not None:
+            dt_sl = db.dt_dev[sl]
+            torch.where(ok, torch.zeros_like(dt_sl), dt_sl, out=dt_sl)
         return (~ok).sum()
 
     @torch.no_grad()
@@ -2543,8 +2568,9 @@ class OKLSOptimizer(torch.optim.Optimizer):
             db.degenerate_mask.copy_(deg_mask)
             if plan.step == 0 or db.has_degenerate_anchor or plan.force_refresh:
                 db.has_degenerate_anchor = bool(deg_mask.any().item())
+            # [P2-6] Per-slice `dt_dev` reset is deferred into `_guarded_refresh_commit_` so
+            # any rejected slice preserves its prior age rather than resetting to 0.
             db.dt = 0
-            db.dt_vec = [0] * db.count
             db.stag_cursor = 0
 
         # Zero-sync steady-state refresh: when non-degenerate & pole-shifted (sigma_min >= 1e-5),
@@ -2814,9 +2840,6 @@ class OKLSOptimizer(torch.optim.Optimizer):
                 ),
             )
             self._add_refresh_rejects_(db.device, n_rej)
-            start, stop, _ = sl.indices(db.count)
-            for idx in range(start, stop):
-                db.dt_vec[idx] = 0
             return
 
         symmetrize_inplace_(S_sl)
@@ -2880,9 +2903,6 @@ class OKLSOptimizer(torch.optim.Optimizer):
                 out_dtype=torch.bfloat16,
                 out=Q_bf16_sl,
             )
-        start, stop, _ = sl.indices(db.count)
-        for idx in range(start, stop):
-            db.dt_vec[idx] = 0
 
     def _should_stagger_refresh(self, step_idx: int, n_chunks: int) -> bool:
         if step_idx <= 0 or n_chunks <= 0:
@@ -2993,9 +3013,6 @@ class OKLSOptimizer(torch.optim.Optimizer):
             ),
         )
         self._add_refresh_rejects_(db.device, n_rej)
-        start, stop, _ = sl.indices(db.count)
-        for idx in range(start, stop):
-            db.dt_vec[idx] = 0
 
     @torch.no_grad()
     def launch_pending_bg_refresh(
@@ -3813,7 +3830,9 @@ class OKLSOptimizer(torch.optim.Optimizer):
                 group_fallback_meta.append((lr_g, wd_eff_g, dec_g))
 
             cur_step = plan.step
-            force_refresh = bool(plan.force_refresh)
+            # Inverse decay powers are undefined at beta2=0. Re-anchor every step.
+            zero_decay = self.decomp_mode == "it_cancels" and beta2 == 0.0
+            force_refresh = bool(plan.force_refresh) or zero_decay
 
             all_grads = [p.grad for p in plan.all_params]
             all_group_grads_present = all(g is not None for g in all_grads)
@@ -3879,7 +3898,6 @@ class OKLSOptimizer(torch.optim.Optimizer):
                 if is_fast_steady:
                     if self.staggered_refresh:
                         for db in plan.dim_buckets:
-                            assert db.stag_scalars_buf is not None and db.stag_ring is not None
                             n_chunks = max(1, len(db.stag_slices))
                             do_stag = self._should_stagger_refresh(cur_step, n_chunks)
                             pend = db.stag_bg_pending
@@ -3911,21 +3929,8 @@ class OKLSOptimizer(torch.optim.Optimizer):
                                     self._refresh_it_cancels_slice_(
                                         plan, db, sl, eps, materialize_q=True
                                     )
-                            dt_prev_vec = list(db.dt_vec) if len(db.dt_vec) == db.count else [db.dt] * db.count
-                            dt_cur_vec = [d + 1 for d in dt_prev_vec]
-                            db.dt_vec = dt_cur_vec
-                            db.dt = max(dt_cur_vec) if dt_cur_vec else 0
-                            gamma_vec = [(1.0 - beta2) * (beta2 ** (-d)) for d in dt_cur_vec]
-                            eta_prev_vec = [beta2 ** (-0.5 * d) for d in dt_prev_vec]
-                            eta_cur_vec = [beta2 ** (-0.5 * d) for d in dt_cur_vec]
-                            db.stag_ring.copy_to_device(
-                                gamma_vec + eta_prev_vec + eta_cur_vec,
-                                db.stag_scalars_buf.view(-1),
-                            )
-                    else:
-                        for db in plan.dim_buckets:
-                            db.dt = dt_cur
-                            db.dt_vec = [dt_cur] * db.count
+                    for db in plan.dim_buckets:
+                        db.advance_refresh_ages_(beta2)
                     plan.rng_counter += 1
                     assert plan.rng_seed_buf is not None and plan.rng_seed_cpu is not None
                     step_seed = (
@@ -4312,12 +4317,10 @@ class OKLSOptimizer(torch.optim.Optimizer):
                                 )
                             if db.omega_bf16 is not None:
                                 db.omega_bf16.copy_(db.omega_buf)
-                        if self.staggered_refresh and len(db.dt_vec) == db.count:
-                            eta_prev = db.s0_rsqrt * torch.tensor(
-                                [beta2 ** (-0.5 * d) for d in db.dt_vec],
-                                device=db.device,
-                                dtype=torch.float32,
-                            )
+                        if db.dt_dev is not None:
+                            eta_prev = db.s0_rsqrt * (
+                                -0.5 * db.dt_dev.to(torch.float64) * (0.0 if zero_decay else math.log(beta2))
+                            ).exp().to(torch.float32)
                         else:
                             eta_prev = db.s0_rsqrt * (beta2 ** (-0.5 * db.dt))
                         if db.eta_prev_buf is not None:
@@ -4564,7 +4567,7 @@ class OKLSOptimizer(torch.optim.Optimizer):
                     plan.force_refresh = False
             else:
                 with recorder.record("decomp_ms"):
-                    scheduled_refresh = cur_step > 0 and (
+                    scheduled_refresh = zero_decay or cur_step > 0 and (
                         force_refresh
                         or (cur_step % self.refresh_freq == 0)
                         or any(db.dt >= self.refresh_freq for db in plan.dim_buckets)
@@ -4602,16 +4605,11 @@ class OKLSOptimizer(torch.optim.Optimizer):
                             and db.z_scale_buf is not None
                         )
                         db.dt += 1
-                        if len(db.dt_vec) == db.count:
-                            db.dt_vec = [d + 1 for d in db.dt_vec]
-                        else:
-                            db.dt_vec = [db.dt] * db.count
-                        if self.staggered_refresh:
-                            gamma_dt_t = torch.tensor(
-                                [(1.0 - beta2) * (beta2 ** (-d)) for d in db.dt_vec],
-                                device=db.device,
-                                dtype=torch.float32,
-                            )
+                        if db.dt_dev is not None:
+                            db.dt_dev.add_(1)
+                            gamma_dt_t = (
+                                (-db.dt_dev.to(torch.float64) * math.log(beta2)).exp() * (1.0 - beta2)
+                            ).to(torch.float32)
                             torch.sqrt(gamma_dt_t / db.s0, out=db.z_scale_buf.view(-1))
                         else:
                             gamma_dt = (1.0 - beta2) * (beta2 ** (-db.dt))
@@ -4627,12 +4625,10 @@ class OKLSOptimizer(torch.optim.Optimizer):
                 if self.decomp_mode == "it_cancels":
                     for db in plan.dim_buckets:
                         assert db.s0_rsqrt is not None
-                        if self.staggered_refresh and len(db.dt_vec) == db.count:
-                            eta_by_bucket[id(db)] = db.s0_rsqrt * torch.tensor(
-                                [beta2 ** (-0.5 * d) for d in db.dt_vec],
-                                device=db.device,
-                                dtype=torch.float32,
-                            )
+                        if db.dt_dev is not None:
+                            eta_by_bucket[id(db)] = db.s0_rsqrt * (
+                                -0.5 * db.dt_dev.to(torch.float64) * (0.0 if zero_decay else math.log(beta2))
+                            ).exp().to(torch.float32)
                         else:
                             eta_by_bucket[id(db)] = db.s0_rsqrt * (beta2 ** (-0.5 * db.dt))
                         if db.Q_bf16 is not None:

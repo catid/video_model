@@ -81,6 +81,33 @@ if _HAS_TRITON:
         ).to(tl.float32)
         tl.store(p_ptr + offs, val, mask=mask, eviction_policy="evict_first")
 
+    @triton.jit
+    def _bf16_scatter_shadow_kernel(
+        S_ptrs_ptr,
+        Offsets_ptr,
+        Sizes_ptr,
+        BlkTIdx_ptr,
+        BlkOff_ptr,
+        RecvBuf_ptr,
+        BLOCK: tl.constexpr,
+    ):
+        """1-launch multi-tensor BF16 `recv_buf` -> persistent BF16 shadow scatter (all ranks, 0 FP32 reads)."""
+        pid = tl.program_id(0)
+        t_idx = tl.load(BlkTIdx_ptr + pid)
+        start = tl.load(BlkOff_ptr + pid)
+        n_el = tl.load(Sizes_ptr + t_idx)
+        offs = start + tl.arange(0, BLOCK)
+        mask = offs < n_el
+        s_ptr = tl.load(S_ptrs_ptr + t_idx).to(tl.pointer_type(tl.bfloat16))
+        rb_off = tl.load(Offsets_ptr + t_idx)
+        val = tl.load(
+            RecvBuf_ptr + rb_off + offs.to(tl.int64),
+            mask=mask,
+            other=0.0,
+            eviction_policy="evict_first",
+        )
+        tl.store(s_ptr + offs, val, mask=mask, eviction_policy="evict_first")
+
     _DIST_TRITON_CK_CACHE: dict[Any, tuple[Any, Any, Any, Any]] = {}
 
     def _can_use_fast_dist_triton_launch(runtime_args: tuple[Any, ...]) -> bool:
@@ -296,6 +323,9 @@ class ShardingPlan:
         default=None, repr=False
     )
     _bf16_sync_plan: "_TypedPhasePlan | None" = field(default=None, repr=False)
+    slice_of: dict[int, tuple[int, int]] = field(default_factory=dict)
+    is_dim0_sliced: bool = False
+    parent_params: list[nn.Parameter] = field(default_factory=list, repr=False)
 
     @property
     def owned_specs(self) -> list[MatrixParamSpec]:
@@ -399,7 +429,14 @@ class ShardingPlan:
         if comm_dtype == torch.bfloat16:
             if self._bf16_sync_plan is None:
                 self._bf16_sync_plan = _build_typed_phase_plan(
-                    self.specs_by_rank, self.rank, self.world_size, torch.bfloat16
+                    self.specs_by_rank,
+                    self.rank,
+                    self.world_size,
+                    torch.bfloat16,
+                    refresh_bf16_shadows=bool(self.is_dim0_sliced or any(
+                        getattr(getattr(s.param, "_gmoe_parent_param", s.param), "_gmoe_expert_param", False)
+                        for s in self.all_specs
+                    )),
                 )
             plan = self._bf16_sync_plan
             if plan is None:
@@ -506,6 +543,18 @@ class _TypedPhasePlan:
     unpack_sizes_dev: torch.Tensor | None = None
     unpack_blk_tidx_dev: torch.Tensor | None = None
     unpack_blk_off_dev: torch.Tensor | None = None
+    # Optional persistent BF16 shadow scatter (GMoE experts: all ranks from recv_buf -> BF16 shadow)
+    shadow_views: list[torch.Tensor] = field(default_factory=list)
+    shadow_recv_views: list[torch.Tensor] = field(default_factory=list)
+    shadow_offsets: list[int] = field(default_factory=list)
+    shadow_owner_modules: list[Any] = field(default_factory=list)
+    shadow_can_triton: bool = False
+    shadow_blocks: int = 0
+    shadow_ptrs_dev: torch.Tensor | None = None
+    shadow_offs_dev: torch.Tensor | None = None
+    shadow_sizes_dev: torch.Tensor | None = None
+    shadow_blk_tidx_dev: torch.Tensor | None = None
+    shadow_blk_off_dev: torch.Tensor | None = None
     block_size: int = 2048
 
 
@@ -515,6 +564,8 @@ def _build_typed_phase_plan(
     world_size: int,
     comm_dtype: torch.dtype,
     block_size: int = 2048,
+    *,
+    refresh_bf16_shadows: bool = False,
 ) -> _TypedPhasePlan | None:
     rank_lists = [[spec.param for spec in specs] for specs in specs_by_rank]
     rank_counts = [sum(p.numel() for p in plist) for plist in rank_lists]
@@ -543,15 +594,42 @@ def _build_typed_phase_plan(
     remote_params: list[nn.Parameter] = []
     remote_offsets: list[int] = []
     recv_views: list[torch.Tensor] = []
+    shadow_views: list[torch.Tensor] = []
+    shadow_recv_views: list[torch.Tensor] = []
+    shadow_offsets: list[int] = []
+    shadow_owner_modules: list[Any] = []
+    seen_shadow_mods: set[int] = set()
+    want_shadow = bool(refresh_bf16_shadows and comm_dtype == torch.bfloat16)
+
     for r, plist in enumerate(rank_lists):
-        if r == rank:
-            continue
         cur = r * chunk_numel
         for p in plist:
             n = int(p.numel())
-            remote_params.append(p)
-            remote_offsets.append(cur)
-            recv_views.append(recv_buf[cur : cur + n])
+            if r != rank:
+                remote_params.append(p)
+                remote_offsets.append(cur)
+                recv_views.append(recv_buf[cur : cur + n])
+            if want_shadow:
+                parent = getattr(p, "_gmoe_parent_param", p)
+                owner_mod = getattr(parent, "_gmoe_owner_experts", None)
+                sh_full = getattr(parent, "_gmoe_bf16_shadow", None)
+                if sh_full is None and owner_mod is not None and device.type == "cuda":
+                    owner_mod.allocate_bf16_shadows()
+                    sh_full = getattr(parent, "_gmoe_bf16_shadow", None)
+                if (
+                    isinstance(sh_full, torch.Tensor)
+                    and sh_full.dtype == torch.bfloat16
+                    and sh_full.device == device
+                ):
+                    sr = getattr(p, "_gmoe_slice_range", None)
+                    sh_slice = sh_full[sr[0] : sr[1]] if sr is not None else sh_full
+                    if int(sh_slice.numel()) == n and _is_flat_contig(sh_slice):
+                        shadow_views.append(sh_slice)
+                        shadow_recv_views.append(recv_buf[cur : cur + n])
+                        shadow_offsets.append(cur)
+                        if owner_mod is not None and id(owner_mod) not in seen_shadow_mods:
+                            seen_shadow_mods.add(id(owner_mod))
+                            shadow_owner_modules.append(owner_mod)
             cur += n
 
     plan = _TypedPhasePlan(
@@ -566,6 +644,10 @@ def _build_typed_phase_plan(
         remote_offsets=remote_offsets,
         send_views=send_views,
         recv_views=recv_views,
+        shadow_views=shadow_views,
+        shadow_recv_views=shadow_recv_views,
+        shadow_offsets=shadow_offsets,
+        shadow_owner_modules=shadow_owner_modules,
         block_size=block_size,
     )
 
@@ -611,6 +693,26 @@ def _build_typed_phase_plan(
             plan.unpack_blk_tidx_dev = torch.tensor(bt, device=device, dtype=torch.int32)
             plan.unpack_blk_off_dev = torch.tensor(bo, device=device, dtype=torch.int32)
 
+        if shadow_views and all(
+            s.device == device and s.dtype == torch.bfloat16 and _is_flat_contig(s)
+            for s in shadow_views
+        ):
+            s_ptrs = [s.data_ptr() for s in shadow_views]
+            s_sizes = [int(s.numel()) for s in shadow_views]
+            bt = []
+            bo = []
+            for tidx, n_el in enumerate(s_sizes):
+                for b in range((n_el + block_size - 1) // block_size):
+                    bt.append(tidx)
+                    bo.append(b * block_size)
+            plan.shadow_can_triton = True
+            plan.shadow_blocks = len(bt)
+            plan.shadow_ptrs_dev = torch.tensor(s_ptrs, device=device, dtype=torch.int64)
+            plan.shadow_offs_dev = torch.tensor(shadow_offsets, device=device, dtype=torch.int64)
+            plan.shadow_sizes_dev = torch.tensor(s_sizes, device=device, dtype=torch.int32)
+            plan.shadow_blk_tidx_dev = torch.tensor(bt, device=device, dtype=torch.int32)
+            plan.shadow_blk_off_dev = torch.tensor(bo, device=device, dtype=torch.int32)
+
     return plan
 
 
@@ -629,43 +731,71 @@ class PipelinedAsyncSyncHandle:
         for work, plan in self._pending:
             if work is not None:
                 work.wait()
-            if not plan.remote_params:
-                continue
-            if plan.unpack_can_triton and plan.unpack_blocks > 0:
-                assert (
-                    plan.unpack_ptrs_dev is not None
-                    and plan.unpack_offs_dev is not None
-                    and plan.unpack_sizes_dev is not None
-                    and plan.unpack_blk_tidx_dev is not None
-                    and plan.unpack_blk_off_dev is not None
-                )
-                _fast_launch_dist_triton(
-                    _bf16_unpack_to_fp32_kernel,
-                    ("bf16_unpack", plan.device.index, int(plan.block_size), 4),
-                    (plan.unpack_blocks,),
-                    (
-                        plan.unpack_ptrs_dev,
-                        plan.unpack_offs_dev,
-                        plan.unpack_sizes_dev,
-                        plan.unpack_blk_tidx_dev,
-                        plan.unpack_blk_off_dev,
-                        plan.recv_buf,
-                    ),
-                    {"BLOCK": plan.block_size, "num_warps": 4},
-                    plan.device,
-                )
-            elif all(
-                p.dtype == plan.comm_dtype and _is_flat_contig(p.data)
-                for p in plan.remote_params
-            ):
-                remote_views = [_flat_storage_view(p.data) for p in plan.remote_params]
-                torch._foreach_copy_(remote_views, plan.recv_views)
-            else:
-                for p, rv in zip(plan.remote_params, plan.recv_views):
-                    if _is_flat_contig(p.data):
-                        _flat_storage_view(p.data).copy_(rv)
-                    else:
-                        p.data.copy_(rv.view_as(p.data))
+            if plan.remote_params:
+                if plan.unpack_can_triton and plan.unpack_blocks > 0:
+                    assert (
+                        plan.unpack_ptrs_dev is not None
+                        and plan.unpack_offs_dev is not None
+                        and plan.unpack_sizes_dev is not None
+                        and plan.unpack_blk_tidx_dev is not None
+                        and plan.unpack_blk_off_dev is not None
+                    )
+                    _fast_launch_dist_triton(
+                        _bf16_unpack_to_fp32_kernel,
+                        ("bf16_unpack", plan.device.index, int(plan.block_size), 4),
+                        (plan.unpack_blocks,),
+                        (
+                            plan.unpack_ptrs_dev,
+                            plan.unpack_offs_dev,
+                            plan.unpack_sizes_dev,
+                            plan.unpack_blk_tidx_dev,
+                            plan.unpack_blk_off_dev,
+                            plan.recv_buf,
+                        ),
+                        {"BLOCK": plan.block_size, "num_warps": 4},
+                        plan.device,
+                    )
+                elif all(
+                    p.dtype == plan.comm_dtype and _is_flat_contig(p.data)
+                    for p in plan.remote_params
+                ):
+                    remote_views = [_flat_storage_view(p.data) for p in plan.remote_params]
+                    torch._foreach_copy_(remote_views, plan.recv_views)
+                else:
+                    for p, rv in zip(plan.remote_params, plan.recv_views):
+                        if _is_flat_contig(p.data):
+                            _flat_storage_view(p.data).copy_(rv)
+                        else:
+                            p.data.copy_(rv.view_as(p.data))
+            if plan.shadow_views:
+                if plan.shadow_can_triton and plan.shadow_blocks > 0:
+                    assert (
+                        plan.shadow_ptrs_dev is not None
+                        and plan.shadow_offs_dev is not None
+                        and plan.shadow_sizes_dev is not None
+                        and plan.shadow_blk_tidx_dev is not None
+                        and plan.shadow_blk_off_dev is not None
+                    )
+                    _fast_launch_dist_triton(
+                        _bf16_scatter_shadow_kernel,
+                        ("bf16_shadow_scatter", plan.device.index, int(plan.block_size), 4),
+                        (plan.shadow_blocks,),
+                        (
+                            plan.shadow_ptrs_dev,
+                            plan.shadow_offs_dev,
+                            plan.shadow_sizes_dev,
+                            plan.shadow_blk_tidx_dev,
+                            plan.shadow_blk_off_dev,
+                            plan.recv_buf,
+                        ),
+                        {"BLOCK": plan.block_size, "num_warps": 4},
+                        plan.device,
+                    )
+                else:
+                    dst_views = [_flat_storage_view(s) for s in plan.shadow_views]
+                    torch._foreach_copy_(dst_views, plan.shadow_recv_views)
+                for mod in plan.shadow_owner_modules:
+                    mod.mark_bf16_shadows_valid()
 
 
 class SplitPhaseShardingPlan(ShardingPlan):
@@ -698,6 +828,7 @@ class SplitPhaseShardingPlan(ShardingPlan):
             world_size=base_plan.world_size,
             specs_by_rank=base_plan.specs_by_rank,
             owner_of=dict(base_plan.owner_of),
+            slice_of=dict(getattr(base_plan, "slice_of", {})),
         )
         self.default_comm_dtype: torch.dtype = default_comm_dtype
         self._all_gather_op = all_gather_op if all_gather_op is not None else base_plan._all_gather_op
@@ -773,6 +904,8 @@ class SplitPhaseShardingPlan(ShardingPlan):
                 id(s.param) for s in eff_gmoe.owned_specs
             }
             self.owner_of.update(self.gmoe_expert_owner_of)
+            if getattr(eff_gmoe, "slice_of", None):
+                self.slice_of.update(eff_gmoe.slice_of)
 
     @classmethod
     def from_optimizer(
@@ -812,7 +945,11 @@ class SplitPhaseShardingPlan(ShardingPlan):
             )
         if phase not in self._bf16_phase_plans:
             self._bf16_phase_plans[phase] = _build_typed_phase_plan(
-                self._phase_specs[phase], self.rank, self.world_size, torch.bfloat16
+                self._phase_specs[phase],
+                self.rank,
+                self.world_size,
+                torch.bfloat16,
+                refresh_bf16_shadows=(phase == "gmoe_experts"),
             )
         return self._bf16_phase_plans[phase]
 
@@ -1375,16 +1512,27 @@ def build_gmoe_expert_sharding_plan(
     world_size: int,
     *,
     all_gather_op: Callable[[torch.Tensor, torch.Tensor, Any, bool], Any] | None = None,
+    slice_mode: str = "auto",
 ) -> ShardingPlan:
-    """Whole-tensor FP32 ZeRO-1 sharding for GMoE routed expert banks (`experts.{w1,w2}`).
+    """FP32 ZeRO-1 sharding for GMoE routed expert banks (`experts.{w1,w2}`).
 
-    When `len(layers) >= world_size` and `len(layers) % world_size == 0` with identical per-layer
-    numel (e.g., `L=8` layers × `2` expert tensors across `8` GPUs -> exact `1×w1 + 1×w2` per GPU),
-    uses exact layer-contiguous ownership (`100%` uniform `rank_numel`). Otherwise uses greedy LPT
-    by `numel` for minimal memory & `all_gather` padding imbalance.
+    Modes (`slice_mode`):
+      - ``"auto"`` (default):
+          1. When whole-tensor layer sharding is already 100% uniform (`len(layers) >= world_size`
+             and `len(layers) % world_size == 0` with equal per-layer numel, e.g. 8L/8GPU or 4L/4GPU),
+             uses exact layer-contiguous whole-tensor ownership.
+          2. Otherwise, when `world_size > 1` and every expert tensor has `shape[0] % world_size == 0`
+             (e.g. hybrid **H2-K4** `[5,7]` and **H4-K4** `[4,5,6,7]` with `E=256` on 8 GPUs!),
+             partitions every expert tensor along Dim 0 into exact contiguous `[e0:e1]` slices (`32`
+             experts/rank -> exact **1.000x** balance, **-62.5%** AG bytes on H2-K4 / **-25%** on
+             H4-K4, **2.67x/1.33x** faster expert AdamW & smaller rank-0 EMA/AdamW VRAM!).
+          3. Fallback: greedy LPT by `numel`.
+      - ``"dim0"``: Force contiguous Dim-0 expert-slice sharding whenever `shape[0] % world_size == 0`.
+      - ``"whole"``: Force whole-tensor sharding (layer-contiguous or greedy LPT).
     """
     specs_by_rank: list[list[MatrixParamSpec]] = [[] for _ in range(world_size)]
     owner_of: dict[int, int] = {}
+    slice_of: dict[int, tuple[int, int]] = {}
     if not expert_specs:
         return ShardingPlan(
             rank=rank,
@@ -1395,13 +1543,78 @@ def build_gmoe_expert_sharding_plan(
         )
 
     ordered = sorted(expert_specs, key=lambda s: (int(s.layer_idx), str(s.role), str(s.name)))
+    parent_params = [s.param for s in ordered]
     layers = sorted({int(s.layer_idx) for s in ordered})
     by_layer: dict[int, list[MatrixParamSpec]] = {l: [] for l in layers}
     for s in ordered:
         by_layer[int(s.layer_idx)].append(s)
 
     layer_numels = {sum(s.numel for s in by_layer[l]) for l in layers}
-    if len(layers) >= world_size and len(layers) % world_size == 0 and len(layer_numels) == 1:
+    whole_uniform = bool(
+        len(layers) >= world_size and (len(layers) % world_size) == 0 and len(layer_numels) == 1
+    )
+    can_dim0_slice = bool(
+        world_size > 1
+        and all(
+            s.param.ndim >= 2
+            and int(s.param.shape[0]) >= world_size
+            and (int(s.param.shape[0]) % world_size) == 0
+            for s in ordered
+        )
+    )
+    mode = str(slice_mode).lower().strip()
+    use_dim0_slice = bool(
+        can_dim0_slice
+        and ((mode == "dim0") or (mode == "auto" and not whole_uniform))
+    )
+
+    if use_dim0_slice:
+        _copy_attrs = (
+            "_gmoe_layer_idx",
+            "_lr_scale",
+            "_weight_decay",
+            "_no_weight_decay",
+            "_eps",
+            "_cautious",
+            "_cautious_wd",
+        )
+        for spec in ordered:
+            parent = spec.param
+            e_tot = int(parent.shape[0])
+            chunk_e = e_tot // world_size
+            for r in range(world_size):
+                e0 = r * chunk_e
+                e1 = (r + 1) * chunk_e
+                slice_p = nn.Parameter(parent.data[e0:e1], requires_grad=bool(parent.requires_grad))
+                slice_p._gmoe_parent_param = parent  # type: ignore[attr-defined]
+                slice_p._gmoe_slice_range = (e0, e1)  # type: ignore[attr-defined]
+                slice_p._gmoe_expert_param = True  # type: ignore[attr-defined]
+                for attr in _copy_attrs:
+                    val = getattr(parent, attr, None)
+                    if val is not None:
+                        setattr(slice_p, attr, val)
+                s_spec = MatrixParamSpec(
+                    name=f"{spec.name}[{e0}:{e1}]",
+                    param=slice_p,
+                    layer_idx=spec.layer_idx,
+                    role=spec.role,
+                )
+                specs_by_rank[r].append(s_spec)
+                owner_of[id(slice_p)] = r
+            slice_of[id(parent)] = (rank * chunk_e, (rank + 1) * chunk_e)
+
+        return ShardingPlan(
+            rank=rank,
+            world_size=world_size,
+            specs_by_rank=specs_by_rank,
+            owner_of=owner_of,
+            _all_gather_op=all_gather_op,
+            slice_of=slice_of,
+            is_dim0_sliced=True,
+            parent_params=parent_params,
+        )
+
+    if whole_uniform:
         layers_per_rank = len(layers) // world_size
         for r in range(world_size):
             for l in layers[r * layers_per_rank : (r + 1) * layers_per_rank]:
@@ -1429,6 +1642,8 @@ def build_gmoe_expert_sharding_plan(
         specs_by_rank=specs_by_rank,
         owner_of=owner_of,
         _all_gather_op=all_gather_op,
+        is_dim0_sliced=False,
+        parent_params=parent_params,
     )
 
 
@@ -1436,10 +1651,10 @@ def register_gmoe_expert_sharding(
     base_plan: ShardingPlan,
     expert_plan: ShardingPlan,
 ) -> None:
-    """Register whole-tensor FP32 GMoE expert ownership into `base_plan` without mutating `specs_by_rank`.
+    """Register FP32 GMoE expert ownership (whole-tensor or Dim-0 slice) into `base_plan`.
 
-    Merges `expert_plan.owner_of` into `base_plan.owner_of` so `ShardedPowerModelEMA` automatically
-    shards GMoE expert EMA & SWA shadows identically to optimizer ownership, and attaches
+    Merges `expert_plan.owner_of` & `expert_plan.slice_of` into `base_plan` so `ShardedPowerModelEMA`
+    automatically shards GMoE expert EMA & SWA shadows identically to optimizer ownership, and attaches
     `base_plan.gmoe_expert_sharding` for FP32 `swap_in()` and `SplitPhaseShardingPlan` phase registration.
     """
     if int(base_plan.world_size) != int(expert_plan.world_size):
@@ -1449,6 +1664,8 @@ def register_gmoe_expert_sharding(
         )
     base_plan.gmoe_expert_sharding = expert_plan
     base_plan.owner_of.update(expert_plan.owner_of)
+    if expert_plan.slice_of:
+        base_plan.slice_of.update(expert_plan.slice_of)
     if isinstance(base_plan, SplitPhaseShardingPlan) and any(bool(s) for s in expert_plan.specs_by_rank):
         base_plan.has_gmoe_experts = True
         base_plan._phase_specs["gmoe_experts"] = expert_plan.specs_by_rank

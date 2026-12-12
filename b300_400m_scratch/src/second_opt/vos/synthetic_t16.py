@@ -333,10 +333,12 @@ if _HAS_TRITON:
         bbox_a_ptr,          # [B * T_in, 4] int32:   [H - ymin, ymax + 1, W - xmin, xmax + 1]
         stats_b_ptr,         # [B * T_b, 3] float32 (aliases stats_a_ptr when SAME_AB)
         valid_a_u8_ptr,      # [B * T_in] uint8
+        sup_a_u8_ptr,        # [B * T_in] uint8 (dummy when HAS_SUP == False)
         op_i32_ptr,          # [B * T_out, 4] int32: [op_type, src_a_t, src_b_t, b_donor]
         fp_ptr,              # [B * T_out, 12] float32
         mode_ids_ptr,        # [B] int64
         valid_out_u8_ptr,    # [B * T_out] uint8
+        sup_out_u8_ptr,      # [B * T_out] uint8 (dummy when HAS_SUP == False)
         occ_forced_u8_ptr,   # [B * T_out] uint8
         is_cross_u8_ptr,     # [B * T_out] uint8
         pre_area_ptr,        # [B * T_out] float32 (zero-initialized here!)
@@ -350,6 +352,7 @@ if _HAS_TRITON:
         g_pre, g_gap1, g_mid, g_g2s, g_g2e, g_nfwd, g_clo, g_chi, g_cutpre, g_cute,
         FORCE_MODE: tl.constexpr,
         IS_T16: tl.constexpr,
+        HAS_SUP: tl.constexpr = False,
     ):
         """Fused 1-warp per-clip recipe builder (replaces ~150 eager PyTorch ops, ~0.005 ms!)."""
         b = tl.program_id(0).to(tl.int32)
@@ -532,6 +535,13 @@ if _HAS_TRITON:
 
             sa = tl.minimum(tl.maximum(sa, zero_i32), T_in_i32 - 1)
             sb = tl.minimum(tl.maximum(sb, zero_i32), T_b_i32 - 1)
+            if HAS_SUP:
+                sa_sup_u8 = tl.load(sup_a_u8_ptr + b64 * T_in64 + sa.to(tl.int64))
+                # [CF-6] If a Mode-0 gap frame comes from an unannotated source frame, force
+                # deterministic donor cutaway (op=2) so pan/occluder cannot leak an unannotated frame.
+                op = tl.where((occ_f != 0) & (sa_sup_u8 == 0), tl.full((), 2, tl.int32), op)
+            else:
+                sa_sup_u8 = tl.full((), 1, tl.uint8)
 
             # Fallback empty donor frame to donor t=0 for crossing ops
             sb_stat_base = (b_donor64 * T_b64 + sb.to(tl.int64)) * 3
@@ -586,6 +596,13 @@ if _HAS_TRITON:
             va = tl.load(valid_a_u8_ptr + b64 * T_in64 + sa.to(tl.int64))
             v_out = tl.where((t == 0) | (occ_f != 0), tl.full((), 1, tl.uint8), va)
             tl.store(valid_out_u8_ptr + bt, v_out)
+            if HAS_SUP:
+                s_out = tl.where(
+                    (v_out != 0) & ((occ_f != 0) | (sa_sup_u8 != 0)),
+                    tl.full((), 1, tl.uint8),
+                    tl.full((), 0, tl.uint8),
+                )
+                tl.store(sup_out_u8_ptr + bt, s_out)
             tl.store(occ_forced_u8_ptr + bt, tl.where((t > 0) & (occ_f != 0), tl.full((), 1, tl.uint8), tl.full((), 0, tl.uint8)))
             tl.store(is_cross_u8_ptr + bt, tl.where((t > 0) & (cross_f != 0), tl.full((), 1, tl.uint8), tl.full((), 0, tl.uint8)))
 
@@ -1218,11 +1235,23 @@ def _synthesize_triton_cuda(
     pre_area = torch.empty((B * eff_t,), device=dev, dtype=torch.float32)
     post_area = torch.empty((B * eff_t,), device=dev, dtype=torch.float32)
 
+    has_sup = batch_a.supervise_frame_mask is not None
+    if has_sup:
+        assert batch_a.supervise_frame_mask is not None
+        sup_a_u8 = batch_a.supervise_frame_mask.to(device=dev, dtype=torch.bool).contiguous().view(torch.uint8)
+        sup_out: torch.Tensor | None = torch.empty((B, eff_t), device=dev, dtype=torch.bool)
+        sup_out_u8 = sup_out.view(torch.uint8)
+    else:
+        sup_a_u8 = torch.empty((1,), device=dev, dtype=torch.uint8)
+        sup_out = None
+        sup_out_u8 = torch.empty((1,), device=dev, dtype=torch.uint8)
+
     force_mode_val = -1 if cfg.force_mode is None else int(cfg.force_mode)
     _synth_t16_build_recipe_kernel[(B,)](
-        rand_u, stats_a, bbox_a, stats_b, valid_a_u8,
+        rand_u, stats_a, bbox_a, stats_b, valid_a_u8, sup_a_u8,
         op_i32, fp_tbl, mode_ids,
         valid_out.view(torch.uint8),
+        sup_out_u8,
         occ_forced.view(torch.uint8),
         is_cross_t.view(torch.uint8),
         pre_area, post_area,
@@ -1234,6 +1263,7 @@ def _synthesize_triton_cuda(
         g_pre, g_gap1, g_mid, g_g2s, g_g2e, g_nfwd, g_clo, g_chi, g_cutpre, g_cute,
         FORCE_MODE=force_mode_val,
         IS_T16=is_t16,
+        HAS_SUP=has_sup,
         num_warps=1,
     )
 
@@ -1270,6 +1300,9 @@ def _synthesize_triton_cuda(
     )
 
     # Launch #5: Finalize `present_mask` (& full reappearance metadata when requested)
+    # [CF-6] `sup_out` was already computed directly from exact `(sa, occ_f)` inside
+    # `_synth_t16_build_recipe_kernel` (0 extra kernels, 0 host syncs).
+    lw_out = batch_a.is_long_window.to(device=dev) if batch_a.is_long_window is not None else None
     if not return_metadata:
         present_out = post_area.view(B, eff_t) > 0.5
         return VOSBatch(
@@ -1283,6 +1316,8 @@ def _synthesize_triton_cuda(
             dataset_ids=batch_a.dataset_ids,
             is_pad=batch_a.is_pad,
             distractor_mask=dist_out,
+            supervise_frame_mask=sup_out,
+            is_long_window=lw_out,
         )
 
     present_out = torch.empty((B, eff_t), device=dev, dtype=torch.bool)
@@ -1319,6 +1354,8 @@ def _synthesize_triton_cuda(
         dataset_ids=batch_a.dataset_ids,
         is_pad=batch_a.is_pad,
         distractor_mask=dist_out,
+        supervise_frame_mask=sup_out,
+        is_long_window=lw_out,
     )
     meta = SyntheticT16Metadata(
         mode_ids=mode_ids,
@@ -1336,6 +1373,48 @@ def _synthesize_triton_cuda(
 # =============================================================================
 # 3. Pure-PyTorch CPU Reference Path (Exact Fallback & Parity Reference)
 # =============================================================================
+
+
+def _propagate_synth_supervise_mask(
+    sup_a: torch.Tensor | None,
+    is_lw_a: torch.Tensor | None,
+    valid_out: torch.Tensor,
+    *,
+    src_a_idx: torch.Tensor | None = None,
+    occ_forced: torch.Tensor | None = None,
+) -> torch.Tensor | None:
+    """Propagate per-frame `supervise_frame_mask` via exact synthetic recipe `(sa, occ_f)` (0 host syncs).
+
+    [CF-6] When `src_a_idx` is provided (always on CPU ref and recipe-driven callers), each output
+    frame `t` gathers `sup_a[b, sa]` from its actual source frame `sa` and marks deterministic
+    occlusion gap frames (`occ_forced`) as supervised known-absent frames, gated by `valid_out`.
+    """
+    if sup_a is None:
+        return None
+    sup_a_b = sup_a.to(device=valid_out.device, dtype=torch.bool)
+    valid_b = valid_out.to(dtype=torch.bool)
+    B, eff_t = valid_b.shape
+    t_in = int(sup_a_b.shape[1])
+    if src_a_idx is not None:
+        sa = src_a_idx.to(device=valid_b.device, dtype=torch.long).clamp(0, max(0, t_in - 1))
+        if sa.ndim == 1:
+            sa = sa.unsqueeze(0).expand(B, eff_t)
+        sup_gathered = sup_a_b.gather(1, sa)
+        if occ_forced is not None:
+            sup_gathered = sup_gathered | occ_forced.to(device=valid_b.device, dtype=torch.bool)
+        return (valid_b & sup_gathered).contiguous()
+    if t_in > 2:
+        is_ep = (~sup_a_b[:, 1:-1]).any(dim=1)
+    else:
+        is_ep = torch.zeros((B,), device=valid_b.device, dtype=torch.bool)
+    if is_lw_a is not None:
+        is_ep = is_ep | is_lw_a.to(device=valid_b.device, dtype=torch.bool)
+    sup_out = valid_b.clone()
+    if eff_t > 2:
+        sup_out[:, 1:-1] = sup_out[:, 1:-1] & (~is_ep).unsqueeze(1)
+    sup_out[:, 0] = sup_out[:, 0] & sup_a_b[:, 0]
+    sup_out[:, -1] = sup_out[:, -1] & sup_a_b[:, -1]
+    return sup_out.contiguous()
 
 
 def _apply_progressive_affine_drift(
@@ -1511,6 +1590,7 @@ def _build_3way_gap_frames(
     src_distractor: torch.Tensor | None = None,
     p_cutaway: float,
     p_pan_out: float,
+    force_cutaway: torch.Tensor | None = None,
     generator: torch.Generator | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None, torch.Tensor]:
     B, G, C, H, W = src_frames.shape
@@ -1566,6 +1646,10 @@ def _build_3way_gap_frames(
     u_style = torch.rand((B,), device=dev, generator=generator)
     is_cut = (u_style < p_cutaway).view(B, 1, 1, 1, 1)
     is_pan = ((u_style >= p_cutaway) & (u_style < (p_cutaway + p_pan_out))).view(B, 1, 1, 1, 1)
+    if force_cutaway is not None:
+        fc = force_cutaway.to(device=dev, dtype=torch.bool).view(B, G, 1, 1, 1)
+        is_cut = is_cut | fc
+        is_pan = is_pan & (~fc)
 
     gap_f = torch.where(is_cut, f_cut, torch.where(is_pan, f_pan, f_patch))
     gap_m = torch.where(is_cut, m_cut, torch.where(is_pan, m_pan, m_patch))
@@ -1618,7 +1702,7 @@ def _build_3way_gap_frames(
         ),
     )
     ones_cov = torch.ones((B, G), device=dev, dtype=torch.float32)
-    is_pan_2d = is_pan.view(B, 1)
+    is_pan_2d = is_pan.squeeze(-1).squeeze(-1).squeeze(-1)
     gap_cov = torch.where(is_pan_2d, cov_pan, ones_cov)
     return gap_f, gap_m, gap_ign, gap_dist, gap_cov
 
@@ -1703,6 +1787,11 @@ def _synthesize_pytorch_ref(
 
         gap1_src_idx = _idx([3, 3, 4])
         gap2_src_idx = _idx([7, 6])
+        sup_a_ref = (
+            batch_a.supervise_frame_mask.to(device=dev, dtype=torch.bool)
+            if batch_a.supervise_frame_mask is not None
+            else None
+        )
         gap1_f, gap1_m, gap1_ign, gap1_dist, gap1_cov = _build_3way_gap_frames(
             batch_a.frames.index_select(1, gap1_src_idx),
             batch_a.target_masks.index_select(1, gap1_src_idx),
@@ -1712,6 +1801,7 @@ def _synthesize_pytorch_ref(
             src_distractor=dist_a.index_select(1, gap1_src_idx) if dist_a is not None else None,
             p_cutaway=p_cut,
             p_pan_out=p_pan,
+            force_cutaway=(~sup_a_ref.index_select(1, gap1_src_idx)) if sup_a_ref is not None else None,
             generator=generator,
         )
         gap2_f, gap2_m, gap2_ign, gap2_dist, gap2_cov = _build_3way_gap_frames(
@@ -1723,6 +1813,7 @@ def _synthesize_pytorch_ref(
             src_distractor=dist_a.index_select(1, gap2_src_idx) if dist_a is not None else None,
             p_cutaway=p_cut,
             p_pan_out=p_pan,
+            force_cutaway=(~sup_a_ref.index_select(1, gap2_src_idx)) if sup_a_ref is not None else None,
             generator=generator,
         )
         idx_d654 = _drift_idx([6, 5, 4])
@@ -1747,16 +1838,6 @@ def _synthesize_pytorch_ref(
             [batch_a.target_masks.index_select(1, idx_a03), gap1_m, batch_a.target_masks.index_select(1, idx_a47), gap2_m, tail_m],
             dim=1,
         )
-        v_m0 = torch.cat(
-            [
-                batch_a.valid_frame_mask.index_select(1, idx_a03),
-                torch.ones((B, 3), device=dev, dtype=torch.bool),
-                batch_a.valid_frame_mask.index_select(1, idx_a47),
-                torch.ones((B, 2), device=dev, dtype=torch.bool),
-                batch_a.valid_frame_mask.index_select(1, _idx([6, 5, 4])),
-            ],
-            dim=1,
-        )
         occ_m0 = torch.zeros((B, 16), device=dev, dtype=torch.bool)
         occ_m0[:, 4:7] = gap1_m.sum(dim=(2, 3, 4)) <= 0.5
         occ_m0[:, 11:13] = gap2_m.sum(dim=(2, 3, 4)) <= 0.5
@@ -1770,13 +1851,6 @@ def _synthesize_pytorch_ref(
 
         f_m3 = torch.cat([batch_a.frames.index_select(1, idx_a_all), f_drift.index_select(1, idx_d_rev)], dim=1)
         m_m3 = torch.cat([batch_a.target_masks.index_select(1, idx_a_all), m_drift.index_select(1, idx_d_rev)], dim=1)
-        v_m3 = torch.cat(
-            [
-                batch_a.valid_frame_mask.index_select(1, idx_a_all),
-                batch_a.valid_frame_mask.index_select(1, _idx([7, 6, 5, 4, 3, 2, 1, 0])),
-            ],
-            dim=1,
-        )
         occ_m3 = torch.zeros((B, 16), device=dev, dtype=torch.bool)
         cross_m3 = torch.zeros((B, 16), device=dev, dtype=torch.bool)
         cov_m3 = torch.zeros((B, 16), device=dev, dtype=torch.float32)
@@ -1811,7 +1885,6 @@ def _synthesize_pytorch_ref(
         )
         f_m1 = torch.cat([f_m3[:, :6], sw_f, f_m3[:, 12:]], dim=1)
         m_m1 = torch.cat([m_m3[:, :6], sw_m, m_m3[:, 12:]], dim=1)
-        v_m1 = v_m3
         occ_m1 = torch.zeros((B, 16), device=dev, dtype=torch.bool)
         occ_m1[:, 6:12] = (sw_m.sum(dim=(2, 3, 4)) <= 0.5) & (m_m3[:, 6:12].sum(dim=(2, 3, 4)) > 0.5)
         cross_m1 = torch.zeros((B, 16), device=dev, dtype=torch.bool)
@@ -1827,10 +1900,6 @@ def _synthesize_pytorch_ref(
         )
         m_m2 = torch.cat(
             [batch_a.target_masks.index_select(1, idx_a_all), z_m4, m_drift.index_select(1, idx_d47)],
-            dim=1,
-        )
-        v_m2 = torch.cat(
-            [batch_a.valid_frame_mask.index_select(1, idx_a_all), torch.ones((B, 4), device=dev, dtype=torch.bool), batch_a.valid_frame_mask.index_select(1, idx_a47)],
             dim=1,
         )
         occ_m2 = torch.zeros((B, 16), device=dev, dtype=torch.bool)
@@ -1870,6 +1939,19 @@ def _synthesize_pytorch_ref(
             )
         else:
             dist_m0 = dist_m1 = dist_m2 = dist_m3 = None
+
+        # [CF-6] Exact per-mode source-frame index & deterministic forced-occlusion recipes
+        sa_m0 = _idx([0, 1, 2, 3, 3, 3, 4, 4, 5, 6, 7, 7, 6, 6, 5, 4]).unsqueeze(0).expand(B, 16)
+        sa_m3 = _idx([0, 1, 2, 3, 4, 5, 6, 7, 7, 6, 5, 4, 3, 2, 1, 0]).unsqueeze(0).expand(B, 16)
+        sa_m1 = sa_m3
+        sa_m2 = _idx([0, 1, 2, 3, 4, 5, 6, 7, 0, 0, 0, 0, 4, 5, 6, 7]).unsqueeze(0).expand(B, 16)
+        occ_f_m0 = torch.zeros((B, 16), device=dev, dtype=torch.bool)
+        occ_f_m0[:, 4:7] = True
+        occ_f_m0[:, 11:13] = True
+        occ_f_m1 = torch.zeros((B, 16), device=dev, dtype=torch.bool)
+        occ_f_m2 = torch.zeros((B, 16), device=dev, dtype=torch.bool)
+        occ_f_m2[:, 8:12] = True
+        occ_f_m3 = torch.zeros((B, 16), device=dev, dtype=torch.bool)
     else:
         gap1 = max(2, eff_t // 6)
         gap2 = max(1, eff_t // 8)
@@ -1889,8 +1971,6 @@ def _synthesize_pytorch_ref(
             [batch_a.target_masks.index_select(1, idx_pre), torch.zeros((B, gap1, 1, H, W), device=dev, dtype=batch_a.target_masks.dtype), batch_a.target_masks.index_select(1, idx_mid), torch.zeros((B, gap2, 1, H, W), device=dev, dtype=batch_a.target_masks.dtype), m_drift.index_select(1, idx_tail)],
             dim=1,
         )[:, :eff_t]
-        v_m0 = torch.ones((B, eff_t), device=dev, dtype=torch.bool)
-        v_m0[:, :pre] = batch_a.valid_frame_mask.index_select(1, idx_pre)
         occ_m0 = torch.zeros((B, eff_t), device=dev, dtype=torch.bool)
         occ_m0[:, pre : pre + gap1] = True
         occ_m0[:, pre + gap1 + mid : min(eff_t, pre + gap1 + mid + gap2)] = True
@@ -1903,8 +1983,6 @@ def _synthesize_pytorch_ref(
         idx_bwd = _drift_idx([max(0, T_in - 1 - (k % T_in)) for k in range(n_bwd)])
         f_m3 = torch.cat([batch_a.frames.index_select(1, idx_fwd), f_drift.index_select(1, idx_bwd)], dim=1) if n_bwd > 0 else batch_a.frames.index_select(1, idx_fwd)
         m_m3 = torch.cat([batch_a.target_masks.index_select(1, idx_fwd), m_drift.index_select(1, idx_bwd)], dim=1) if n_bwd > 0 else batch_a.target_masks.index_select(1, idx_fwd)
-        v_m3 = torch.ones((B, eff_t), device=dev, dtype=torch.bool)
-        v_m3[:, :n_fwd] = batch_a.valid_frame_mask.index_select(1, idx_fwd)
         occ_m3 = torch.zeros((B, eff_t), device=dev, dtype=torch.bool)
         cross_m3 = torch.zeros((B, eff_t), device=dev, dtype=torch.bool)
         cov_m3 = torch.zeros((B, eff_t), device=dev, dtype=torch.float32)
@@ -1947,7 +2025,6 @@ def _synthesize_pytorch_ref(
         )
         f_m1 = torch.cat([f_m3[:, :c_lo], sw_f, f_m3[:, c_hi:]], dim=1)
         m_m1 = torch.cat([m_m3[:, :c_lo], sw_m, m_m3[:, c_hi:]], dim=1)
-        v_m1 = v_m3
         occ_m1 = torch.zeros((B, eff_t), device=dev, dtype=torch.bool)
         occ_m1[:, c_lo:c_hi] = (sw_m.sum(dim=(2, 3, 4)) <= 0.5) & (m_m3[:, c_lo:c_hi].sum(dim=(2, 3, 4)) > 0.5)
         cross_m1 = torch.zeros((B, eff_t), device=dev, dtype=torch.bool)
@@ -1962,7 +2039,6 @@ def _synthesize_pytorch_ref(
         idx_cr = _drift_idx([min(T_in - 1, (T_in // 2) + k) for k in range(cut_post)])
         f_m2 = torch.cat([batch_a.frames.index_select(1, idx_cp), donor.frames.index_select(1, _idx(list(range(cut_len)))), f_drift.index_select(1, idx_cr)], dim=1)[:, :eff_t]
         m_m2 = torch.cat([batch_a.target_masks.index_select(1, idx_cp), torch.zeros((B, cut_len, 1, H, W), device=dev, dtype=batch_a.target_masks.dtype), m_drift.index_select(1, idx_cr)], dim=1)[:, :eff_t]
-        v_m2 = torch.ones((B, eff_t), device=dev, dtype=torch.bool)
         occ_m2 = torch.zeros((B, eff_t), device=dev, dtype=torch.bool)
         occ_m2[:, cut_pre : min(eff_t, cut_pre + cut_len)] = True
         cross_m2 = torch.zeros((B, eff_t), device=dev, dtype=torch.bool)
@@ -1983,6 +2059,35 @@ def _synthesize_pytorch_ref(
         else:
             dist_m1 = dist_m2 = None
 
+        sa_m0 = torch.cat(
+            [
+                idx_pre,
+                idx_pre[-1:].expand(gap1),
+                idx_mid,
+                idx_mid[-1:].expand(gap2),
+                _idx([max(0, T_in - 1 - k) for k in range(tail)]),
+            ],
+            dim=0,
+        )[:eff_t].unsqueeze(0).expand(B, eff_t)
+        sa_m3 = (
+            torch.cat([idx_fwd, _idx([max(0, T_in - 1 - (k % T_in)) for k in range(n_bwd)])], dim=0)[:eff_t]
+            if n_bwd > 0
+            else idx_fwd[:eff_t]
+        ).unsqueeze(0).expand(B, eff_t)
+        sa_m1 = sa_m3
+        sa_m2 = torch.cat(
+            [
+                idx_cp,
+                torch.zeros((cut_len,), device=dev, dtype=torch.long),
+                _idx([min(T_in - 1, (T_in // 2) + k) for k in range(cut_post)]),
+            ],
+            dim=0,
+        )[:eff_t].unsqueeze(0).expand(B, eff_t)
+        occ_f_m0 = occ_m0
+        occ_f_m1 = torch.zeros((B, eff_t), device=dev, dtype=torch.bool)
+        occ_f_m2 = occ_m2
+        occ_f_m3 = torch.zeros((B, eff_t), device=dev, dtype=torch.bool)
+
     def _sel5(t0: torch.Tensor, t1: torch.Tensor, t2: torch.Tensor, t3: torch.Tensor) -> torch.Tensor:
         m0 = (mode_ids == MODE_DOUBLE_OCC_REAPPEAR).view(B, 1, 1, 1, 1)
         m1 = (mode_ids == MODE_PINGPONG_CROSSING).view(B, 1, 1, 1, 1)
@@ -1997,12 +2102,23 @@ def _synthesize_pytorch_ref(
 
     frames_out = _sel5(f_m0, f_m1, f_m2, f_m3)
     masks_out = _sel5(m_m0, m_m1, m_m2, m_m3)
-    valid_out = _sel2(v_m0, v_m1, v_m2, v_m3)
+    src_a_out = _sel2(sa_m0, sa_m1, sa_m2, sa_m3)
+    occ_forced_out = _sel2(occ_f_m0, occ_f_m1, occ_f_m2, occ_f_m3)
+    # Match the fused recipe for reverse and re-entry frames at every horizon.
+    valid_out = batch_a.valid_frame_mask.gather(1, src_a_out).bool() | occ_forced_out
     valid_out[:, 0] = True
     ign_out = _sel5(ign_m0, ign_m1, ign_m2, ign_m3) if (has_ign and ign_m0 is not None and ign_m1 is not None and ign_m2 is not None and ign_m3 is not None) else None
     dist_out = _sel5(dist_m0, dist_m1, dist_m2, dist_m3) if (has_dist and dist_m0 is not None and dist_m1 is not None and dist_m2 is not None and dist_m3 is not None) else None
     present_out = masks_out.sum(dim=(2, 3, 4)) > 0.5
 
+    sup_out = _propagate_synth_supervise_mask(
+        batch_a.supervise_frame_mask,
+        batch_a.is_long_window,
+        valid_out,
+        src_a_idx=src_a_out,
+        occ_forced=occ_forced_out,
+    )
+    lw_out = batch_a.is_long_window.to(device=dev) if batch_a.is_long_window is not None else None
     batch_out = VOSBatch(
         frames=frames_out.contiguous(),
         prompt_mask=batch_a.prompt_mask.contiguous(),
@@ -2014,6 +2130,8 @@ def _synthesize_pytorch_ref(
         dataset_ids=batch_a.dataset_ids,
         is_pad=batch_a.is_pad,
         distractor_mask=dist_out.contiguous() if dist_out is not None else None,
+        supervise_frame_mask=sup_out,
+        is_long_window=lw_out,
     )
     if not return_metadata:
         return batch_out
@@ -2111,6 +2229,9 @@ def synthesize_long_horizon_clip_gpu(
             crossing_scale_max=cfg.crossing_scale_max,
             force_mode=cfg.force_mode,
         )
+
+    if batch_a.supervise_frame_mask is not None and batch_a.supervise_frame_mask.shape != batch_a.frames.shape[:2]:
+        raise ValueError("Expected supervise_frame_mask [B,T_in]")
 
     if (
         bool(use_triton)
@@ -2210,19 +2331,33 @@ def validate_mxfp8_t16_geometry(
     patch_size: int = 16,
     n_prefix: int = 8,
     fp8_enabled: bool = True,
+    strict_m_align: bool = True,
 ) -> dict[str, int]:
-    """Assert Blackwell MXFP8 32-row alignment (`M % 32 == 0`) for Stage-4 `T > 8` (`#668` / `#676`)."""
+    """Assert Blackwell MXFP8 32-row alignment (`M % 32 == 0`) for Stage-4 `T > 8` (`#668` / `#676`).
+
+    When `strict_m_align=False` (Blackwell `--allow-padded-mxfp8-m` opt-in, Task G23-A), permits
+    non-multiple-of-32 `M` (internally zero-padded by MXFP8/NVFP4 kernels) and returns `"m_mod32"`.
+    """
     mbs = int(micro_batch_size)
     sz = int(img_size)
     hp = sz // int(patch_size)
     l_tok = int(t_len) * (hp * hp) + int(n_prefix)
     m_tot = mbs * l_tok
-    if fp8_enabled and (m_tot % 32) != 0:
+    m_mod32 = m_tot % 32
+    if fp8_enabled and strict_m_align and m_mod32 != 0:
         raise ValueError(
             f"MXFP8 alignment violation at {sz}^2 T={t_len} mbs={mbs} n_prefix={n_prefix}: "
-            f"M={m_tot} (M % 32 == {m_tot % 32} != 0). Use micro_batch_size=4 (or a multiple of 4)!"
+            f"M={m_tot} (M % 32 == {m_mod32} != 0). Use micro_batch_size=4 (or a multiple of 4), "
+            "or pass --allow-padded-mxfp8-m for Blackwell internally padded-M kernels!"
         )
-    return {"mbs": mbs, "img_size": sz, "t_len": int(t_len), "L_tokens": l_tok, "M_total": m_tot}
+    return {
+        "mbs": mbs,
+        "img_size": sz,
+        "t_len": int(t_len),
+        "L_tokens": l_tok,
+        "M_total": m_tot,
+        "m_mod32": m_mod32,
+    }
 
 
 class SyntheticT16BatchAdapter:
@@ -2251,12 +2386,27 @@ class SyntheticT16BatchAdapter:
         self.config: SyntheticT16Config = (
             cap_reversed_clean_long(base_cfg) if enforce_clean_long_cap else base_cfg
         )
+        req_mix = float(real_t16_mix_prob)
+        if (not math.isfinite(req_mix)) or req_mix < 0.0 or req_mix > 1.0:
+            raise ValueError(
+                f"SyntheticT16BatchAdapter received invalid real_t16_mix_prob={real_t16_mix_prob!r}; "
+                "expected a finite float in [0.0, 1.0]."
+            )
+        if req_mix > 0.0 and real_t16_prefetcher is None:
+            raise ValueError(
+                f"SyntheticT16BatchAdapter received real_t16_mix_prob={req_mix:g} > 0 "
+                "with real_t16_prefetcher=None. Provide a native T>=target_t prefetcher or set real_t16_mix_prob=0.0."
+            )
         self.real_t16_prefetcher = real_t16_prefetcher
-        self.real_t16_mix_prob = max(0.0, min(1.0, float(real_t16_mix_prob))) if real_t16_prefetcher is not None else 0.0
+        self.real_t16_mix_prob = req_mix
         self.use_second_batch = bool(use_second_batch)
         self._seed = int(seed) + 10007 * int(rank)
+        self._mix_seed = int(seed) + 31337
         self._gen_by_dev: dict[tuple[str, int | None], torch.Generator] = {}
-        self._mix_gen = torch.Generator(device="cpu").manual_seed(self._seed + 31337)
+        # Rank-synchronized real-vs-synthetic batch selector so every DDP rank advances
+        # `real_t16_prefetcher` in lockstep prefix order (no per-rank cursor drift / repeat-cap breach).
+        self._mix_gen = torch.Generator(device="cpu").manual_seed(self._mix_seed)
+        self.legacy_mix_gen_resynced: bool = False
 
     def _get_generator(self, device: torch.device) -> torch.Generator:
         key = (device.type, device.index)
@@ -2271,6 +2421,8 @@ class SyntheticT16BatchAdapter:
         """Export rank-local `SyntheticT16BatchAdapter` RNG state (`weights_only=True`-safe, `[GB-P1-8]`)."""
         return {
             "seed": int(self._seed),
+            "mix_seed": int(self._mix_seed),
+            "mix_gen_rank_synced": True,
             "mix_gen": self._mix_gen.get_state().to(device="cpu", dtype=torch.uint8, copy=True),
             "gen_by_dev": {
                 f"{dev_type}:{'' if dev_idx is None else int(dev_idx)}": g.get_state().to(
@@ -2281,12 +2433,18 @@ class SyntheticT16BatchAdapter:
         }
 
     def load_state_dict(self, state: dict[str, Any] | None) -> bool:
-        """Restore rank-local `SyntheticT16BatchAdapter` RNG state (`[GB-P1-8]`)."""
+        """Restore `SyntheticT16BatchAdapter` RNG state (`[GB-P1-8]`), refusing legacy rank-divergent `mix_gen`."""
         if not isinstance(state, dict) or not state:
             return False
+        self.legacy_mix_gen_resynced = False
         mix_st = state.get("mix_gen")
-        if isinstance(mix_st, torch.Tensor):
+        if bool(state.get("mix_gen_rank_synced", False)) and isinstance(mix_st, torch.Tensor):
             self._mix_gen.set_state(mix_st.to(device="cpu", dtype=torch.uint8))
+        elif isinstance(mix_st, torch.Tensor):
+            # Legacy pre-Pass-4 fork saved rank-dependent `mix_gen`; re-seed deterministically identically across
+            # all ranks so post-resume real-vs-synth selection stays 100% rank-synchronized!
+            self._mix_gen.manual_seed(int(self._mix_seed) ^ 0x51A7E)
+            self.legacy_mix_gen_resynced = True
         gen_map = state.get("gen_by_dev")
         if isinstance(gen_map, dict):
             for k_str, g_st in gen_map.items():
@@ -2329,6 +2487,10 @@ class SyntheticT16BatchAdapter:
         if use_real:
             assert self.real_t16_prefetcher is not None
             rb: VOSBatch = self.real_t16_prefetcher.next_batch()
+            if rb.frames.shape[1] < int(target_t):
+                raise ValueError(
+                    f"Native T=16 prefetcher returned T={int(rb.frames.shape[1])} < requested target_t={int(target_t)}."
+                )
             if rb.frames.shape[1] > int(target_t):
                 tt = int(target_t)
                 rb = VOSBatch(
@@ -2362,6 +2524,12 @@ class SyntheticT16BatchAdapter:
                         if rb.present_masks_k is not None
                         else None
                     ),
+                    supervise_frame_mask=(
+                        rb.supervise_frame_mask[:, :tt].contiguous()
+                        if rb.supervise_frame_mask is not None
+                        else None
+                    ),
+                    is_long_window=rb.is_long_window,
                 )
             if resize_fn is not None and (rb.frames.shape[-1] != int(target_hw) or rb.frames.shape[-2] != int(target_hw)):
                 rb = resize_fn(rb, int(target_hw))

@@ -1118,6 +1118,7 @@ def _is_aux_conv_normuon_eligible(name: str, p: nn.Parameter) -> bool:
         getattr(p, "_lr_scale", None) is not None
         or getattr(p, "_weight_decay", None) is not None
         or bool(getattr(p, "_no_weight_decay", False))
+        or bool(getattr(p, "_no_muon", False))
         or bool(getattr(p, "_router_param", False))
         or bool(getattr(p, "_gmoe_router_param", False))
         or bool(getattr(p, "_gmoe_expert_param", False))
@@ -1248,6 +1249,19 @@ def _safe_scale_tensor(g: torch.Tensor, clip_scale: torch.Tensor) -> torch.Tenso
     return torch.where(s == 0.0, torch.zeros_like(g), g * s)
 
 
+def _is_packed_3d_expert(p: torch.Tensor, group: dict[str, Any] | None = None) -> bool:
+    """Return True ONLY for packed 3D routed-expert weight tensors `[E_local, d_out, d_in]`."""
+    if p.ndim != 3 or p.shape[0] <= 1:
+        return False
+    if bool(getattr(p, "_router_param", False)) or bool(getattr(p, "_gmoe_router_param", False)):
+        return False
+    if bool(getattr(p, "_gmoe_expert_param", False)):
+        return True
+    if group is not None and (group.get("group_name") == "aux_experts" or group.get("name") == "aux_experts"):
+        return True
+    return False
+
+
 if _HAS_TRITON:
 
     @triton.jit
@@ -1269,8 +1283,6 @@ if _HAS_TRITON:
         pid_t = tl.program_id(1).to(tl.int64)
         n_el = tl.load(Sizes_ptr + pid_t)
         start = pid_b * BLOCK
-        if start >= n_el:
-            return
         offs = start + tl.arange(0, BLOCK)
         mask = offs < n_el
 
@@ -1290,13 +1302,15 @@ if _HAS_TRITON:
         tl.store(v_ptr + offs, v_new, mask=mask)
         u = (m_new * inv_bc1) / (tl.sqrt(v_new * inv_bc2) + eps)
         aligned = tl.sum(tl.where(mask & ((u * g) > 0.0), 1.0, 0.0), axis=0)
-        tl.atomic_add(Cnt_ptr + pid_t, aligned)
+        has_nz_g = (tl.sum(tl.where(mask & (g != 0.0), 1, 0), axis=0) > 0).to(tl.float32)
+        tl.atomic_add(Cnt_ptr + 2 * pid_t, aligned, mask=start < n_el)
+        tl.atomic_add(Cnt_ptr + 2 * pid_t + 1, has_nz_g, mask=(start < n_el) & (has_nz_g > 0.0))
 
     @triton.jit
     def _cadamw_batched_pass2_kernel(
         Ptrs_ptr,  # (4, T) int64 table: row 0=P, 1=G, 2=M, 3=V
         Sizes_ptr,  # (T,) int64 tensor numels
-        Cnt_ptr,  # (T,) float32 aligned counts from pass 1
+        Cnt_ptr,  # (2*T,) float32 interleaved [aligned_cnt, nz_g_blocks] from pass 1
         ClipScale_ptr,  # (1,) float32 static clip scale (read iff HAS_CLIP_SCALE)
         n_tensors,
         inv_bc1,
@@ -1319,7 +1333,9 @@ if _HAS_TRITON:
         offs = start + tl.arange(0, BLOCK)
         mask = offs < n_el
 
-        phi_bar = tl.load(Cnt_ptr + pid_t) / n_el.to(tl.float32)
+        cnt = tl.load(Cnt_ptr + 2 * pid_t)
+        nz_g_cnt = tl.load(Cnt_ptr + 2 * pid_t + 1)
+        phi_bar = cnt / n_el.to(tl.float32)
         scale = tl.minimum(1.0 / tl.maximum(phi_bar, 1e-3), caut_cap)
 
         p_ptr = tl.load(Ptrs_ptr + pid_t).to(tl.pointer_type(tl.float32))
@@ -1338,7 +1354,7 @@ if _HAS_TRITON:
         u_tilde = tl.where((u * g) > 0.0, u * scale, 0.0)
         if HAS_WD:
             if CAUTIOUS_WD:
-                eff_wd = tl.where((u_tilde * p) > 0.0, wd_factor, 1.0)
+                eff_wd = tl.where(((u_tilde * p) > 0.0) | (nz_g_cnt == 0.0), wd_factor, 1.0)
             else:
                 eff_wd = wd_factor
             p = p * eff_wd
@@ -1370,12 +1386,12 @@ if _HAS_TRITON:
         offs = start + tl.arange(0, BLOCK)
         mask = offs < n_el
 
-        cs = tl.load(ClipScale_ptr)
         p_ptr = tl.load(Ptrs_ptr + pid_t).to(tl.pointer_type(tl.float32))
         g_ptr = tl.load(Ptrs_ptr + n_tensors + pid_t).to(tl.pointer_type(tl.float32))
         m_ptr = tl.load(Ptrs_ptr + 2 * n_tensors + pid_t).to(tl.pointer_type(tl.float32))
         v_ptr = tl.load(Ptrs_ptr + 3 * n_tensors + pid_t).to(tl.pointer_type(tl.float32))
 
+        cs = tl.load(ClipScale_ptr)
         p = tl.load(p_ptr + offs, mask=mask, other=0.0)
         g_raw = tl.load(g_ptr + offs, mask=mask, other=0.0)
         g = tl.where(cs == 0.0, 0.0, g_raw * cs)
@@ -1498,7 +1514,9 @@ if _HAS_TRITON:
         u = (m_new * inv_bc1) / (tl.sqrt(v_new * inv_bc2) + eps)
         aligned = mask & ((u * g) > 0.0)
         cnt = tl.sum(tl.where(aligned, 1.0, 0.0), axis=0)
-        tl.atomic_add(Cnt_ptr + tidx, cnt)
+        has_nz_g = (tl.sum(tl.where(mask & (g != 0.0), 1, 0), axis=0) > 0).to(tl.float32)
+        tl.atomic_add(Cnt_ptr + 2 * tidx, cnt)
+        tl.atomic_add(Cnt_ptr + 2 * tidx + 1, has_nz_g, mask=has_nz_g > 0.0)
 
     @triton.jit
     def _cadamw_caut_pass2_flat_block_kernel(
@@ -1510,7 +1528,7 @@ if _HAS_TRITON:
         Grp_idx_ptr,      # (N,) int32
         Blk_tidx_ptr,     # (total_blocks,) int32
         Blk_off_ptr,      # (total_blocks,) int32
-        Cnt_ptr,          # (N,) FP32
+        Cnt_ptr,          # (2*N,) FP32 interleaved [aligned_cnt, nz_g_blocks]
         Grp_scalars_ptr,  # (G, 10) FP32: [lr, wd_fac, b1, b2, inv_bc1, inv_bc2, eps, has_wd, caut_cap, cwd]
         Clip_scale_ptr,   # 0-D FP32 GPU scalar
         BLOCK: tl.constexpr,
@@ -1538,7 +1556,8 @@ if _HAS_TRITON:
         m_ptr = tl.load(M_ptrs_ptr + tidx).to(tl.pointer_type(tl.float32))
         v_ptr = tl.load(V_ptrs_ptr + tidx).to(tl.pointer_type(tl.float32))
 
-        cnt = tl.load(Cnt_ptr + tidx)
+        cnt = tl.load(Cnt_ptr + 2 * tidx)
+        nz_g_cnt = tl.load(Cnt_ptr + 2 * tidx + 1)
         frac = cnt / tl.maximum(n.to(tl.float32), 1.0)
         rescale = tl.minimum(1.0 / tl.maximum(frac, 1e-3), caut_cap)
 
@@ -1557,7 +1576,7 @@ if _HAS_TRITON:
         use_cwd = cwd_f > 0.5
         eff_wd = tl.where(
             has_wd > 0.5,
-            tl.where(use_cwd, tl.where((u_eff * p) > 0.0, wd_factor, 1.0), wd_factor),
+            tl.where(use_cwd, tl.where(((u_eff * p) > 0.0) | (nz_g_cnt == 0.0), wd_factor, 1.0), wd_factor),
             1.0,
         )
         p_new = p * eff_wd - lr * u_eff
@@ -1640,6 +1659,9 @@ class _FastCAdamWPlan:
     cached_all_p_ptrs: tuple[int, ...] = ()
     cached_all_g_ptrs: tuple[int, ...] = ()
     cached_group_steps: list[int] | None = None
+    caut_slice_counts: tuple[int, ...] = ()
+    caut_slice_bytes: tuple[int, ...] = ()
+    caut_has_packed: bool = False
 
 
 class CautiousAdamW(torch.optim.Optimizer):
@@ -1911,27 +1933,55 @@ class CautiousAdamW(torch.optim.Optimizer):
 
         if caut_items:
             c_ps = [x[0] for x in caut_items]
-            c_gs = [x[1] for x in caut_items]
             c_sts = [x[2] for x in caut_items]
-            c_sizes = [int(p.numel()) for p in c_ps]
+            c_slice_counts_list: list[int] = []
+            c_slice_bytes_list: list[int] = []
+            c_sizes: list[int] = []
+            c_gs_exp: list[int] = []
+            c_p_ptrs_list: list[int] = []
+            c_m_ptrs_list: list[int] = []
+            c_v_ptrs_list: list[int] = []
+            c_has_packed = False
+            for p, g_idx, st in caut_items:
+                group = self.param_groups[g_idx]
+                if _is_packed_3d_expert(p, group) and p.is_contiguous():
+                    n_slices = int(p.shape[0])
+                    slice_numel = int(p.numel()) // n_slices
+                    slice_nbytes = slice_numel * p.element_size()
+                    c_has_packed = True
+                else:
+                    n_slices = 1
+                    slice_numel = int(p.numel())
+                    slice_nbytes = 0
+                c_slice_counts_list.append(n_slices)
+                c_slice_bytes_list.append(slice_nbytes)
+                p_base = p.data_ptr()
+                m_base = st["exp_avg"].data_ptr()
+                v_base = st["exp_avg_sq"].data_ptr()
+                for s_i in range(n_slices):
+                    off_b = s_i * slice_nbytes
+                    c_sizes.append(slice_numel)
+                    c_gs_exp.append(g_idx)
+                    c_p_ptrs_list.append(p_base + off_b)
+                    c_m_ptrs_list.append(m_base + off_b)
+                    c_v_ptrs_list.append(v_base + off_b)
+            n_caut_entries = len(c_sizes)
             c_sizes_dev, c_btidx, c_boff, c_tot_blk = _build_flat_block_schedule(
                 c_sizes, _CADAMW_FLAT_BLOCK, dev
             )
-            c_p_ptrs = tuple(p.data_ptr() for p in c_ps)
+            c_p_ptrs = tuple(c_p_ptrs_list)
             c_p_dev = torch.tensor(c_p_ptrs, device=dev, dtype=torch.int64)
-            c_g_dev = torch.empty((len(c_ps),), device=dev, dtype=torch.int64)
-            c_m_dev = torch.tensor(
-                [st["exp_avg"].data_ptr() for st in c_sts], device=dev, dtype=torch.int64
-            )
-            c_v_dev = torch.tensor(
-                [st["exp_avg_sq"].data_ptr() for st in c_sts], device=dev, dtype=torch.int64
-            )
-            c_gidx_dev = torch.tensor(c_gs, device=dev, dtype=torch.int32)
-            c_cnt_buf = torch.zeros((len(c_ps),), device=dev, dtype=torch.float32)
-            c_g_ring = _EventGuardedPinnedRing(len(c_ps), torch.int64, dev, ring_size=64)
-            c_p_ring = _EventGuardedPinnedRing(len(c_ps), torch.int64, dev, ring_size=64)
+            c_g_dev = torch.empty((n_caut_entries,), device=dev, dtype=torch.int64)
+            c_m_dev = torch.tensor(c_m_ptrs_list, device=dev, dtype=torch.int64)
+            c_v_dev = torch.tensor(c_v_ptrs_list, device=dev, dtype=torch.int64)
+            c_gidx_dev = torch.tensor(c_gs_exp, device=dev, dtype=torch.int32)
+            c_cnt_buf = torch.zeros((2 * n_caut_entries,), device=dev, dtype=torch.float32)
+            c_g_ring = _EventGuardedPinnedRing(n_caut_entries, torch.int64, dev, ring_size=64)
+            c_p_ring = _EventGuardedPinnedRing(n_caut_entries, torch.int64, dev, ring_size=64)
             c_sc_dev = torch.empty((n_groups * 10,), device=dev, dtype=torch.float32)
             c_sc_ring = _EventGuardedPinnedRing(n_groups * 10, torch.float32, dev, ring_size=64)
+            c_slice_counts = tuple(c_slice_counts_list)
+            c_slice_bytes = tuple(c_slice_bytes_list)
         else:
             c_ps, c_sts = [], []
             c_p_dev = c_g_dev = c_m_dev = c_v_dev = c_sizes_dev = c_gidx_dev = None
@@ -1939,6 +1989,9 @@ class CautiousAdamW(torch.optim.Optimizer):
             c_tot_blk = 0
             c_g_ring = c_p_ring = c_sc_ring = None
             c_p_ptrs = ()
+            c_slice_counts = ()
+            c_slice_bytes = ()
+            c_has_packed = False
 
         return _FastCAdamWPlan(
             device=dev,
@@ -1985,6 +2038,9 @@ class CautiousAdamW(torch.optim.Optimizer):
             group_flags=tuple(grp_flags),
             group_state_lists=grp_state_lists,
             group_first_states=grp_first_states,
+            caut_slice_counts=c_slice_counts,
+            caut_slice_bytes=c_slice_bytes,
+            caut_has_packed=c_has_packed,
         )
 
     @staticmethod
@@ -2210,8 +2266,28 @@ class CautiousAdamW(torch.optim.Optimizer):
                 )
             plan.caut_scalars_ring.copy_to_device(c_sc, plan.caut_scalars_dev)
             if not fast_ptr_hit:
-                cur_p = tuple(p.data_ptr() for p in plan.caut_params)
-                cur_g = tuple(p.grad.data_ptr() for p in plan.caut_params if p.grad is not None)
+                if plan.caut_has_packed:
+                    cur_p_list: list[int] = []
+                    cur_g_list: list[int] = []
+                    for p, n_sl, sl_b in zip(
+                        plan.caut_params, plan.caut_slice_counts, plan.caut_slice_bytes
+                    ):
+                        pb = p.data_ptr()
+                        assert p.grad is not None
+                        gb = p.grad.data_ptr()
+                        if n_sl == 1:
+                            cur_p_list.append(pb)
+                            cur_g_list.append(gb)
+                        else:
+                            for s_i in range(n_sl):
+                                off_b = s_i * sl_b
+                                cur_p_list.append(pb + off_b)
+                                cur_g_list.append(gb + off_b)
+                    cur_p = tuple(cur_p_list)
+                    cur_g = tuple(cur_g_list)
+                else:
+                    cur_p = tuple(p.data_ptr() for p in plan.caut_params)
+                    cur_g = tuple(p.grad.data_ptr() for p in plan.caut_params if p.grad is not None)
                 if cur_p != plan.caut_cached_p_ptrs:
                     plan.caut_p_ring.copy_to_device(cur_p, plan.caut_p_ptrs_dev)
                     plan.caut_cached_p_ptrs = cur_p
@@ -2363,7 +2439,7 @@ class CautiousAdamW(torch.optim.Optimizer):
                                 inv_bc1 = 1.0 / (1.0 - (beta1**next_step))
                                 inv_bc2 = 1.0 / (1.0 - (beta2**next_step))
                                 n_t = fast_entry["n_t"]
-                                cnt_buf = self._get_cnt_buf(dev, n_t)
+                                cnt_buf = self._get_cnt_buf(dev, 2 * n_t)
                                 block = 1024
                                 grid = (triton.cdiv(fast_entry["max_n"], block), n_t)
                                 cs_arg = cs if use_cs and cs is not None else cnt_buf
@@ -2410,6 +2486,7 @@ class CautiousAdamW(torch.optim.Optimizer):
                 tuple[torch.device, int],
                 list[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]],
             ] = {}
+            triton_caut_src_g_ptrs: list[tuple[nn.Parameter, int]] = []
 
             cs = self._fused_clip_scale
             for p in params:
@@ -2445,7 +2522,7 @@ class CautiousAdamW(torch.optim.Optimizer):
                             g_f = _safe_scale_tensor(g_f, cs)
                         m.mul_(beta1).add_(g_f, alpha=1.0 - beta1)
                         v.mul_(beta2).addcmul_(g_f, g_f, value=1.0 - beta2)
-                        u = (m * inv_bc1) / ((v * inv_bc2).sqrt_() + eps)
+                        u = (m * inv_bc1) / ((v * inv_bc2).sqrt() + eps)
                         p_f = p.data.to(torch.float32)
                         if has_wd:
                             p_f.mul_(wd_factor)
@@ -2466,40 +2543,47 @@ class CautiousAdamW(torch.optim.Optimizer):
                 ):
                     g_al = self._align_grad_layout(p, g)
                     if same_flat_layout(p, g_al):
-                        triton_caut_by_dev_step.setdefault((p.device, step_t), []).append(
-                            (p.data, g_al, m, v)
-                        )
+                        bucket = triton_caut_by_dev_step.setdefault((p.device, step_t), [])
+                        if _is_packed_3d_expert(p, group) and p.is_contiguous():
+                            for e_idx in range(int(p.shape[0])):
+                                bucket.append((p.data[e_idx], g_al[e_idx], m[e_idx], v[e_idx]))
+                        else:
+                            bucket.append((p.data, g_al, m, v))
+                        triton_caut_src_g_ptrs.append((p, g_al.data_ptr()))
                         continue
 
                 # Exact PyTorch fallback (CPU / BF16 / exotic non-contiguous / non-cautious CWD)
+                is_packed_exp = _is_packed_3d_expert(p, group)
                 g_f = g.to(torch.float32)
                 if cs is not None:
                     g_f = _safe_scale_tensor(g_f, cs)
                 m.mul_(beta1).add_(g_f, alpha=1.0 - beta1)
                 v.mul_(beta2).addcmul_(g_f, g_f, value=1.0 - beta2)
-                u = (m * inv_bc1) / ((v * inv_bc2).sqrt_() + eps)
+                u = (m * inv_bc1) / ((v * inv_bc2).sqrt() + eps)
+                if is_packed_exp:
+                    reduce_dims = tuple(range(1, p.ndim))
+                    slice_starved: torch.Tensor | bool = (g_f == 0.0).all(dim=reduce_dims, keepdim=True)
+                else:
+                    slice_starved = (g_f == 0.0).all()
                 if use_caut_p:
                     mask = (u * g_f) > 0.0
-                    phi_bar = mask.to(torch.float32).mean()
+                    if is_packed_exp:
+                        phi_bar = mask.to(torch.float32).mean(dim=tuple(range(1, p.ndim)), keepdim=True)
+                    else:
+                        phi_bar = mask.to(torch.float32).mean()
                     scale = phi_bar.clamp_min(1e-3).reciprocal().clamp_max(caut_cap)
                     u_tilde = torch.where(mask, u * scale, torch.zeros_like(u))
                 else:
                     u_tilde = u
-                if p.dtype == torch.float32:
-                    if has_wd:
-                        if use_cwd_p:
-                            p.data.mul_(torch.where((u_tilde * p.data) > 0.0, wd_factor, 1.0))
-                        else:
-                            p.data.mul_(wd_factor)
-                    p.data.add_(u_tilde, alpha=-lr)
-                else:
-                    p_f = p.data.to(torch.float32)
-                    if has_wd:
-                        if use_cwd_p:
-                            p_f.mul_(torch.where((u_tilde * p_f) > 0.0, wd_factor, 1.0))
-                        else:
-                            p_f.mul_(wd_factor)
-                    p_f.add_(u_tilde, alpha=-lr)
+                p_f = p.data if p.dtype == torch.float32 else p.data.to(torch.float32)
+                if has_wd:
+                    if use_cwd_p:
+                        cwd_mask = ((u_tilde * p_f) > 0.0) | slice_starved
+                        p_f.mul_(torch.where(cwd_mask, wd_factor, 1.0))
+                    else:
+                        p_f.mul_(wd_factor)
+                p_f.add_(u_tilde, alpha=-lr)
+                if p.dtype != torch.float32:
                     p.data.copy_(p_f)
 
             # Fast single-launch fused AdamW on CUDA (or _foreach on CPU) for 0D/1D & excluded groups
@@ -2646,7 +2730,7 @@ class CautiousAdamW(torch.optim.Optimizer):
                 inv_bc1 = 1.0 / (1.0 - (beta1**step_t))
                 inv_bc2 = 1.0 / (1.0 - (beta2**step_t))
                 ptrs_dev, sizes_dev, max_n = self._get_batched_ptr_tables(group_idx, dev, items)
-                cnt_buf = self._get_cnt_buf(dev, n_t)
+                cnt_buf = self._get_cnt_buf(dev, 2 * n_t)
                 use_cs_dev = cs is not None and cs.device == dev
                 cs_arg = cs if use_cs_dev and cs is not None else cnt_buf
                 block = 1024
@@ -2686,12 +2770,12 @@ class CautiousAdamW(torch.optim.Optimizer):
                 )
                 if (
                     grp_caut
-                    and n_t == len(params)
+                    and len(triton_caut_src_g_ptrs) == len(params)
                     and len(triton_caut_by_dev_step) == 1
                     and not plain_by_dev
                     and all(
-                        p.grad is not None and it[1].data_ptr() == p.grad.data_ptr()
-                        for p, it in zip(params, items)
+                        p.grad is not None and g_ptr == p.grad.data_ptr()
+                        for p, (_, g_ptr) in zip(params, triton_caut_src_g_ptrs)
                     )
                 ):
                     self._fast_group_cache[group_idx] = {
@@ -2704,7 +2788,7 @@ class CautiousAdamW(torch.optim.Optimizer):
                         "max_n": max_n,
                         "states": [self.state[p] for p in params],
                         "p_ptrs": tuple(p.data_ptr() for p in params),
-                        "g_ptrs": tuple(it[1].data_ptr() for it in items),
+                        "g_ptrs": tuple(g_ptr for _, g_ptr in triton_caut_src_g_ptrs),
                     }
 
         return loss
@@ -2750,11 +2834,14 @@ class _CompositeAuxOptimizer:
         aux_conv_opt: torch.optim.Optimizer | None = None,
         pre_aux_conv_opt: torch.optim.Optimizer | None = None,
         post_aux_conv_opt: torch.optim.Optimizer | None = None,
+        post_aux_expert_opt: torch.optim.Optimizer | None = None,
         aux_conv_sharding: ShardingPlan | None = None,
         gmoe_expert_sharding: ShardingPlan | None = None,
+        gmoe_expert_parent_params: list[nn.Parameter] | None = None,
     ) -> None:
         self.sub_optimizers = list(sub_optimizers)
         self.post_aux_conv_opt = post_aux_conv_opt
+        self.post_aux_expert_opt = post_aux_expert_opt
         if pre_aux_conv_opt is not None:
             self.pre_aux_conv_opt: torch.optim.Optimizer | None = pre_aux_conv_opt
         elif post_aux_conv_opt is None:
@@ -2768,7 +2855,7 @@ class _CompositeAuxOptimizer:
                 (
                     opt
                     for opt in self.sub_optimizers
-                    if opt is not self.pre_aux_conv_opt and opt is not self.post_aux_conv_opt
+                    if opt not in (self.pre_aux_conv_opt, self.post_aux_conv_opt, self.post_aux_expert_opt)
                 ),
                 None,
             )
@@ -2777,14 +2864,36 @@ class _CompositeAuxOptimizer:
         )
         self.aux_conv_sharding = aux_conv_sharding
         self.gmoe_expert_sharding = gmoe_expert_sharding
-        self.has_post_trunk: bool = (self.post_aux_conv_opt is not None) or (
-            self.gmoe_expert_sharding is not None and int(self.gmoe_expert_sharding.world_size) > 1
+        if gmoe_expert_parent_params is not None:
+            self.gmoe_expert_parent_params: list[nn.Parameter] = list(gmoe_expert_parent_params)
+        elif gmoe_expert_sharding is not None and getattr(gmoe_expert_sharding, "parent_params", None):
+            self.gmoe_expert_parent_params = list(gmoe_expert_sharding.parent_params)
+        elif gmoe_expert_sharding is not None:
+            self.gmoe_expert_parent_params = [s.param for s in gmoe_expert_sharding.all_specs]
+        else:
+            self.gmoe_expert_parent_params = []
+        self.has_post_trunk: bool = (
+            (self.post_aux_conv_opt is not None)
+            or (self.post_aux_expert_opt is not None)
+            or (self.gmoe_expert_sharding is not None and int(self.gmoe_expert_sharding.world_size) > 1)
         )
         self._aux_side_stream: torch.cuda.Stream | None = None
         self._ev_aux_start: torch.cuda.Event | None = None
         self._ev_cadamw_done: torch.cuda.Event | None = None
         self._ev_cadamw_recorded: bool = False
         self._refresh_param_groups()
+
+    def _bind_expert_slice_grads(self) -> None:
+        """Bind zero-copy `parent.grad[e0:e1]` views onto Dim-0 sliced expert params before stepping."""
+        if self.post_aux_expert_opt is None:
+            return
+        for grp in self.post_aux_expert_opt.param_groups:
+            for p in grp["params"]:
+                parent = getattr(p, "_gmoe_parent_param", None)
+                sr = getattr(p, "_gmoe_slice_range", None)
+                if parent is not None and sr is not None:
+                    pg = parent.grad
+                    p.grad = None if pg is None else pg[sr[0] : sr[1]]
 
     @property
     def param_groups(self) -> list[dict[str, Any]]:
@@ -2810,16 +2919,27 @@ class _CompositeAuxOptimizer:
                 fn(clip_scale)
 
     def record_post_trunk_grad_stream(self, stream: torch.cuda.Stream) -> None:
-        """Record deferred `opt_stream` ownership for `post_aux_conv_opt` gradients."""
-        if self.post_aux_conv_opt is None:
-            return
-        for grp in self.post_aux_conv_opt.param_groups:
-            for p in grp["params"]:
-                if p.grad is not None and p.grad.is_cuda:
-                    p.grad.record_stream(stream)
+        """Record deferred `opt_stream`/`side_stream` ownership for Phase-2 aux gradients."""
+        if self.post_aux_conv_opt is not None:
+            for grp in self.post_aux_conv_opt.param_groups:
+                for p in grp["params"]:
+                    if p.grad is not None and p.grad.is_cuda:
+                        p.grad.record_stream(stream)
+        if self.post_aux_expert_opt is not None:
+            seen: set[int] = set()
+            for grp in self.post_aux_expert_opt.param_groups:
+                for p in grp["params"]:
+                    owner_p = getattr(p, "_gmoe_parent_param", p)
+                    if id(owner_p) not in seen and owner_p.grad is not None and owner_p.grad.is_cuda:
+                        seen.add(id(owner_p))
+                        owner_p.grad.record_stream(stream)
 
     def zero_grad_pre_trunk_only(self, set_to_none: bool = True) -> None:
-        """Clear ONLY Phase-1 (`CautiousAdamW` + `pre_aux_conv_opt` + sharded GMoE expert) gradients."""
+        """Clear ONLY Phase-1 (`CautiousAdamW` + `pre_aux_conv_opt`) gradients.
+
+        Leaves Phase-2 (`post_aux_conv_opt` + `post_aux_expert_opt` / sharded expert) grads
+        intact while deferred `side_stream`/`opt_stream` steps are in flight!
+        """
         for opt in (self.aux_adam_opt, self.pre_aux_conv_opt):
             if opt is not None:
                 opt.zero_grad(set_to_none=set_to_none)
@@ -2834,17 +2954,18 @@ class _CompositeAuxOptimizer:
                 elif spec.param.grad is not None:
                     spec.param.grad.zero_()
         if (
-            self.gmoe_expert_sharding is not None
+            self.post_aux_expert_opt is None
+            and self.gmoe_expert_sharding is not None
             and int(self.gmoe_expert_sharding.world_size) > 1
         ):
-            for spec in self.gmoe_expert_sharding.all_specs:
+            for p in self.gmoe_expert_parent_params:
                 if set_to_none:
-                    spec.param.grad = None
-                elif spec.param.grad is not None:
-                    spec.param.grad.zero_()
+                    p.grad = None
+                elif p.grad is not None:
+                    p.grad.zero_()
 
     def zero_grad_post_trunk(self, set_to_none: bool = True) -> None:
-        """Clear ONLY Phase-2 (`post_aux_conv_opt` owned + non-owned sharded) gradients."""
+        """Clear ONLY Phase-2 (`post_aux_conv_opt` + `post_aux_expert_opt` + sharded) gradients."""
         if self.post_aux_conv_opt is not None:
             self.post_aux_conv_opt.zero_grad(set_to_none=set_to_none)
         if (
@@ -2857,6 +2978,13 @@ class _CompositeAuxOptimizer:
                     spec.param.grad = None
                 elif spec.param.grad is not None:
                     spec.param.grad.zero_()
+        if self.post_aux_expert_opt is not None:
+            self.post_aux_expert_opt.zero_grad(set_to_none=set_to_none)
+            for p in self.gmoe_expert_parent_params:
+                if set_to_none:
+                    p.grad = None
+                elif p.grad is not None:
+                    p.grad.zero_()
 
     def zero_grad(self, set_to_none: bool = True) -> None:
         for opt in self.sub_optimizers:
@@ -2867,15 +2995,11 @@ class _CompositeAuxOptimizer:
                     spec.param.grad = None
                 elif spec.param.grad is not None:
                     spec.param.grad.zero_()
-        if (
-            self.gmoe_expert_sharding is not None
-            and int(self.gmoe_expert_sharding.world_size) > 1
-        ):
-            for spec in self.gmoe_expert_sharding.all_specs:
-                if set_to_none:
-                    spec.param.grad = None
-                elif spec.param.grad is not None:
-                    spec.param.grad.zero_()
+        for p in self.gmoe_expert_parent_params:
+            if set_to_none:
+                p.grad = None
+            elif p.grad is not None:
+                p.grad.zero_()
 
     def close(self) -> None:
         for opt in self.sub_optimizers:
@@ -2937,7 +3061,8 @@ class _CompositeAuxOptimizer:
         if not want_exp_sync or self.gmoe_expert_sharding is None:
             return None
         if (
-            self._ev_cadamw_recorded
+            self.post_aux_expert_opt is None
+            and self._ev_cadamw_recorded
             and self._ev_cadamw_done is not None
             and torch.cuda.is_available()
         ):
@@ -3036,7 +3161,7 @@ class _CompositeAuxOptimizer:
         sharding: Any | None = None,
         do_sync: bool = True,
     ) -> Any | None:
-        """Phase 2: run sharded `post_aux_conv_opt` on current stream (`side_stream`/`opt_stream`) + async AGs."""
+        """Phase 2: run sharded `post_aux_conv_opt` + `post_aux_expert_opt` on current stream (`side_stream`/`opt_stream`) + async AGs."""
         handles: list[Any] = []
         if self.post_aux_conv_opt is not None:
             self.post_aux_conv_opt.step()
@@ -3045,6 +3170,9 @@ class _CompositeAuxOptimizer:
             )
             if h_conv is not None:
                 handles.append(h_conv)
+        if self.post_aux_expert_opt is not None:
+            self._bind_expert_slice_grads()
+            self.post_aux_expert_opt.step()
         h_exp = self._launch_gmoe_expert_sync_async(sharding=sharding, do_sync=do_sync)
         if h_exp is not None:
             handles.append(h_exp)
@@ -3107,6 +3235,7 @@ def resolve_aux_opt_kwargs(
     default_aux_conv_ns_mode: str | None = None,
     default_aux_conv_ns_steps: int = 5,
     default_aux_conv_ns_precond: str = "none",
+    default_aux_conv_scale_mode: str = "mup_okls",
     default_aux_corr_lr_scale: float = 1.0,
 ) -> dict[str, Any]:
     """Parse shared auxiliary optimizer kwargs (including CLI aliases) across all optimizer builders."""
@@ -3157,6 +3286,9 @@ def resolve_aux_opt_kwargs(
         "aux_conv_ns_precond": str(
             kwargs.get("aux_conv_ns_precond", default_aux_conv_ns_precond)
         ),
+        "aux_conv_scale_mode": str(
+            kwargs.get("aux_conv_scale_mode", default_aux_conv_scale_mode)
+        ),
         "aux_conv_nesterov_alpha": float(
             kwargs.get("aux_conv_nesterov_alpha", kwargs.get("nesterov_alpha", 1.0))
         ),
@@ -3177,6 +3309,8 @@ def resolve_aux_opt_kwargs(
         "expert_wd": expert_wd,
         "expert_lr": expert_lr,
         "shard_gmoe_experts": bool(kwargs.get("shard_gmoe_experts", True)),
+        "gmoe_expert_slice_mode": str(kwargs.get("gmoe_expert_slice_mode", "auto")),
+        "split_post_aux_experts": bool(kwargs.get("split_post_aux_experts", True)),
     }
 
 
@@ -3200,6 +3334,7 @@ def build_hybrid_matrix_optimizer(
     aux_conv_ns_mode: str = "jordan",
     aux_conv_ns_steps: int = 5,
     aux_conv_ns_precond: str = "none",
+    aux_conv_scale_mode: str = "mup_okls",
     aux_conv_nesterov_alpha: float = 1.0,
     aux_corr_lr_scale: float = 1.0,
     aux_conv_max_padded_buckets: int = 4,
@@ -3212,6 +3347,8 @@ def build_hybrid_matrix_optimizer(
     expert_wd: float | None = None,
     expert_lr: float | None = None,
     shard_gmoe_experts: bool = True,
+    gmoe_expert_slice_mode: str = "auto",
+    split_post_aux_experts: bool = True,
 ) -> HybridOptimizer:
     """Wrap a custom 2D-matrix optimizer with auxiliary AdamW / C-AdamW+CWD (+ optional 4D-Conv NorMuon & GMoE ZeRO-1)."""
     conv_normuon_named: list[tuple[str, nn.Parameter]] = []
@@ -3239,14 +3376,17 @@ def build_hybrid_matrix_optimizer(
         expert_lr=expert_lr,
     )
 
-    # Gen 12 Whole-Tensor FP32 Expert ZeRO-1 (`experts.{w1,w2}`): shard across ranks so each rank
-    # allocates AdamW FP32 moments & steps ONLY its owned expert tensors, then broadcasts via BF16 AG.
+    # FP32 Expert ZeRO-1 (`experts.{w1,w2}`): layer-contiguous when uniform, else Dim-0 contiguous
+    # expert-slice sharding (1.000x exact balance on H2-K4 & H4-K4!). Splits `aux_experts` into
+    # Phase-2 `post_aux_expert_opt` so `main_stream` Phase-1 `opt` stays at 0.3 ms (Dense parity)!
     gmoe_expert_named = [
         (pname, p)
         for pname, p in effective_partition.embedding_params
         if bool(getattr(p, "_gmoe_expert_param", False))
     ]
     gmoe_expert_sharding: ShardingPlan | None = None
+    gmoe_expert_parent_params: list[nn.Parameter] = [p for _, p in gmoe_expert_named]
+    post_expert_groups: list[dict[str, Any]] = []
     if (
         shard_gmoe_experts
         and shard_optimizer
@@ -3274,54 +3414,84 @@ def build_hybrid_matrix_optimizer(
             rank=int(sharding.rank),
             world_size=int(sharding.world_size),
             all_gather_op=getattr(sharding, "_all_gather_op", None),
+            slice_mode=str(gmoe_expert_slice_mode),
         )
         register_gmoe_expert_sharding(sharding, gmoe_expert_sharding)
-        all_expert_ids = set(gmoe_expert_sharding.owner_of.keys())
-        owned_expert_ids = {id(s.param) for s in gmoe_expert_sharding.owned_specs}
-        sharded_aux_groups: list[dict[str, Any]] = []
-        for g in aux_groups:
-            kept = [
-                p
-                for p in g["params"]
-                if (id(p) not in all_expert_ids) or (id(p) in owned_expert_ids)
-            ]
-            if kept:
-                g["params"] = kept
-                sharded_aux_groups.append(g)
-        aux_groups = sharded_aux_groups
+
+        all_parent_ids = {id(p) for _, p in gmoe_expert_named}
+        if gmoe_expert_sharding.is_dim0_sliced:
+            owned_slice_by_parent: dict[int, nn.Parameter] = {}
+            for s in gmoe_expert_sharding.owned_specs:
+                par = getattr(s.param, "_gmoe_parent_param", None)
+                if par is not None:
+                    owned_slice_by_parent[id(par)] = s.param
+            sharded_aux_groups: list[dict[str, Any]] = []
+            for g in aux_groups:
+                non_exp = [p for p in g["params"] if id(p) not in all_parent_ids]
+                exp_slices = [
+                    owned_slice_by_parent[id(p)]
+                    for p in g["params"]
+                    if id(p) in owned_slice_by_parent
+                ]
+                if exp_slices:
+                    eg = dict(g)
+                    eg["params"] = exp_slices
+                    post_expert_groups.append(eg)
+                if non_exp:
+                    g["params"] = non_exp
+                    sharded_aux_groups.append(g)
+            aux_groups = sharded_aux_groups
+        else:
+            owned_expert_ids = {id(s.param) for s in gmoe_expert_sharding.owned_specs}
+            sharded_aux_groups = []
+            for g in aux_groups:
+                non_exp = [p for p in g["params"] if id(p) not in all_parent_ids]
+                owned_exp = [p for p in g["params"] if id(p) in owned_expert_ids]
+                if split_post_aux_experts:
+                    if owned_exp:
+                        eg = dict(g)
+                        eg["params"] = owned_exp
+                        post_expert_groups.append(eg)
+                    if non_exp:
+                        g["params"] = non_exp
+                        sharded_aux_groups.append(g)
+                else:
+                    kept = non_exp + owned_exp
+                    if kept:
+                        g["params"] = kept
+                        sharded_aux_groups.append(g)
+            aux_groups = sharded_aux_groups
 
     mode = str(aux_opt_mode).lower()
-    if mode in ("adamw", "default", "standard"):
-        use_fused = bool(
-            torch.cuda.is_available()
-            and aux_groups
-            and all(p.is_cuda for g in aux_groups for p in g["params"])
-        )
-        aux_adam_opt: torch.optim.Optimizer | None = (
-            torch.optim.AdamW(aux_groups, betas=aux_betas, eps=aux_eps, fused=use_fused)
-            if aux_groups
-            else None
-        )
-    elif mode in ("cautious_adamw", "c_adamw", "cadamw"):
-        for g in aux_groups:
-            gname = str(g.get("group_name", ""))
-            no_caut = gname in (
-                "aux_norms",
-                "aux_lr_scaled",
-                "aux_siren_pos",
-                "aux_no_wd",
-                "aux_router",
+
+    def _build_adam_like_opt(groups: list[dict[str, Any]]) -> torch.optim.Optimizer | None:
+        if not groups:
+            return None
+        if mode in ("adamw", "default", "standard"):
+            use_fused = bool(
+                torch.cuda.is_available()
+                and all(p.is_cuda for g in groups for p in g["params"])
             )
-            caut = bool(g.get("cautious", not no_caut))
-            g["cautious"] = caut
-            g["cautious_wd"] = (
-                bool(g.get("cautious_wd", bool(aux_cautious_wd) and caut))
-                and (float(g.get("weight_decay", 0.0)) > 0.0)
-            )
-            g["caut_cap"] = float(aux_caut_cap)
-        aux_adam_opt = (
-            CautiousAdamW(
-                aux_groups,
+            return torch.optim.AdamW(groups, betas=aux_betas, eps=aux_eps, fused=use_fused)
+        if mode in ("cautious_adamw", "c_adamw", "cadamw"):
+            for g in groups:
+                gname = str(g.get("group_name", ""))
+                no_caut = gname in (
+                    "aux_norms",
+                    "aux_lr_scaled",
+                    "aux_siren_pos",
+                    "aux_no_wd",
+                    "aux_router",
+                )
+                caut = bool(g.get("cautious", not no_caut))
+                g["cautious"] = caut
+                g["cautious_wd"] = (
+                    bool(g.get("cautious_wd", bool(aux_cautious_wd) and caut))
+                    and (float(g.get("weight_decay", 0.0)) > 0.0)
+                )
+                g["caut_cap"] = float(aux_caut_cap)
+            return CautiousAdamW(
+                groups,
                 lr=aux_lr,
                 betas=aux_betas,
                 eps=aux_eps,
@@ -3330,13 +3500,12 @@ def build_hybrid_matrix_optimizer(
                 caut_cap=aux_caut_cap,
                 use_cudagraph=aux_use_cudagraph,
             )
-            if aux_groups
-            else None
-        )
-    else:
         raise ValueError(
             f"Unknown aux_opt_mode {aux_opt_mode!r}. Expected 'adamw' or 'cautious_adamw'."
         )
+
+    aux_adam_opt: torch.optim.Optimizer | None = _build_adam_like_opt(aux_groups)
+    post_aux_expert_opt: torch.optim.Optimizer | None = _build_adam_like_opt(post_expert_groups)
 
     aux_opt: Any = aux_adam_opt
     if conv_normuon_named:
@@ -3407,7 +3576,7 @@ def build_hybrid_matrix_optimizer(
                 ns_steps=int(ns_steps),
                 ns_mode=str(ns_mode),
                 ns_precond=str(aux_conv_ns_precond),
-                scale_mode="mup_okls",
+                scale_mode=str(aux_conv_scale_mode),
                 mup_gamma=0.5,
                 cautious_wd=True,
                 adamc_wd=True,
@@ -3499,13 +3668,17 @@ def build_hybrid_matrix_optimizer(
                 sub_list.append(aux_adam_opt)
             sub_list.append(pre_aux_conv_opt)
             sub_list.append(post_aux_conv_opt)
+            if post_aux_expert_opt is not None:
+                sub_list.append(post_aux_expert_opt)
             aux_opt = _CompositeAuxOptimizer(
                 sub_list,
                 aux_adam_opt=aux_adam_opt,
                 pre_aux_conv_opt=pre_aux_conv_opt,
                 post_aux_conv_opt=post_aux_conv_opt,
+                post_aux_expert_opt=post_aux_expert_opt,
                 aux_conv_sharding=post_aux_conv_sharding,
                 gmoe_expert_sharding=gmoe_expert_sharding,
+                gmoe_expert_parent_params=gmoe_expert_parent_params,
             )
         else:
             aux_conv_sharding: ShardingPlan | None = None
@@ -3539,29 +3712,40 @@ def build_hybrid_matrix_optimizer(
                 max_buckets=int(aux_conv_max_padded_buckets),
             )
             aux_conv_opt._aux_conv_sharding = aux_conv_sharding  # type: ignore[attr-defined]
+            sub_unsplit: list[torch.optim.Optimizer] = []
             if aux_adam_opt is not None:
+                sub_unsplit.append(aux_adam_opt)
+            sub_unsplit.append(aux_conv_opt)
+            if post_aux_expert_opt is not None:
+                sub_unsplit.append(post_aux_expert_opt)
+            if (
+                len(sub_unsplit) > 1
+                or aux_conv_sharding is not None
+                or gmoe_expert_sharding is not None
+            ):
                 aux_opt = _CompositeAuxOptimizer(
-                    [aux_adam_opt, aux_conv_opt],
+                    sub_unsplit,
                     aux_adam_opt=aux_adam_opt,
                     aux_conv_opt=aux_conv_opt,
+                    post_aux_expert_opt=post_aux_expert_opt,
                     aux_conv_sharding=aux_conv_sharding,
                     gmoe_expert_sharding=gmoe_expert_sharding,
-                )
-            elif aux_conv_sharding is not None or gmoe_expert_sharding is not None:
-                aux_opt = _CompositeAuxOptimizer(
-                    [aux_conv_opt],
-                    aux_adam_opt=None,
-                    aux_conv_opt=aux_conv_opt,
-                    aux_conv_sharding=aux_conv_sharding,
-                    gmoe_expert_sharding=gmoe_expert_sharding,
+                    gmoe_expert_parent_params=gmoe_expert_parent_params,
                 )
             else:
                 aux_opt = aux_conv_opt
-    elif gmoe_expert_sharding is not None and aux_adam_opt is not None:
+    elif gmoe_expert_sharding is not None or post_aux_expert_opt is not None:
+        sub_no_conv: list[torch.optim.Optimizer] = []
+        if aux_adam_opt is not None:
+            sub_no_conv.append(aux_adam_opt)
+        if post_aux_expert_opt is not None:
+            sub_no_conv.append(post_aux_expert_opt)
         aux_opt = _CompositeAuxOptimizer(
-            [aux_adam_opt],
+            sub_no_conv,
             aux_adam_opt=aux_adam_opt,
+            post_aux_expert_opt=post_aux_expert_opt,
             gmoe_expert_sharding=gmoe_expert_sharding,
+            gmoe_expert_parent_params=gmoe_expert_parent_params,
         )
 
     return _RefreshableHybridOptimizer(

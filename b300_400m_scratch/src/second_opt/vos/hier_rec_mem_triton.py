@@ -93,8 +93,47 @@ def _gn_groups(channels: int, max_groups: int = 8) -> int:
     return 1
 
 
-def _safe_l2_normalize(x: torch.Tensor, dim: int = -1, eps: float = 1e-12) -> torch.Tensor:
-    return x * torch.rsqrt(x.square().sum(dim=dim, keepdim=True) + float(eps))
+class _SafeFP32Cast(torch.autograd.Function):
+    """Cast input tensor to FP32 while bounding FP16 backward grads so opposite-signed spatial pixels cannot overflow FP16 to ±inf -> NaN (`Astra Pass-7 P0 #3`)."""
+
+    @staticmethod
+    def forward(ctx: Any, x: torch.Tensor, max_fp16_grad: float) -> torch.Tensor:
+        ctx.orig_dtype = x.dtype
+        ctx.max_fp16_grad = float(max_fp16_grad)
+        return x.float()
+
+    @staticmethod
+    def backward(ctx: Any, grad_out: torch.Tensor) -> tuple[torch.Tensor, None]:
+        g = torch.where(torch.isfinite(grad_out), grad_out, torch.zeros_like(grad_out))
+        if ctx.orig_dtype == torch.float16:
+            lim = ctx.max_fp16_grad
+            g = g.clamp(-lim, lim)
+        elif ctx.orig_dtype == torch.bfloat16:
+            g = g.clamp(-1e18, 1e18)
+        return g.to(dtype=ctx.orig_dtype), None
+
+
+def _safe_l2_normalize(
+    x: torch.Tensor,
+    dim: int = -1,
+    eps: float = 1e-12,
+    *,
+    min_norm: float | None = None,
+) -> torch.Tensor:
+    x_f = x.float()
+    eff_min = float(min_norm) if min_norm is not None else (1e-3 if x.dtype == torch.float16 else max(float(eps) ** 0.5, 1e-6))
+    max_abs = x_f.detach().abs().amax(dim=dim, keepdim=True)
+    has_pos = torch.isfinite(max_abs) & (max_abs > 0.0)
+    safe_scale = torch.where(has_pos, max_abs, torch.ones_like(max_abs))
+    x_scaled = torch.where(has_pos, x_f / safe_scale, torch.zeros_like(x_f))
+    nsq = x_scaled.square().sum(dim=dim, keepdim=True)
+    scaled_norm = nsq.clamp_min(1e-12).sqrt()
+    # Threshold on true L2 norm `||x||_2 = scaled_norm * max_abs`, NOT on `max_abs` alone (`Astra Pass-7 P1 #24`).
+    true_norm = scaled_norm.detach() * max_abs
+    valid = has_pos & torch.isfinite(nsq) & (true_norm >= eff_min)
+    x_valid = torch.where(valid, x_scaled, torch.zeros_like(x_scaled))
+    inv = torch.where(valid, torch.rsqrt(nsq.clamp_min(1e-12)), torch.zeros_like(nsq))
+    return (x_valid * inv).to(dtype=x.dtype)
 
 
 def _downsample_prompt_mask(prompt_masks_k: torch.Tensor, hp: int, wp: int) -> torch.Tensor:
@@ -2020,6 +2059,8 @@ class ObjPtrCrossAttnMid(nn.Module):
         prompt_masks_k: torch.Tensor,              # [B, K, H, W]
         valid_objects: torch.Tensor | None = None, # [B, K] bool
         qual_ok: torch.Tensor | None = None,       # [B, K, T] bool
+        *,
+        causal_summary: bool = False,
     ) -> dict[str, torch.Tensor]:
         B, K, T, D, Hp, Wp = readout_k.shape
         N = Hp * Wp
@@ -2128,9 +2169,15 @@ class ObjPtrCrossAttnMid(nn.Module):
         ).to(dtype=st_dtype)
 
         src_w = src_admit.float()  # [B, K, T]
-        ptr_summary = (
-            (ptrs_all.float() * src_w.unsqueeze(-1)).sum(dim=2) / src_w.sum(dim=2, keepdim=True).clamp_min(1.0)
-        ).to(dtype=st_dtype) * valid_f.unsqueeze(-1)
+        if causal_summary:
+            # Inclusive, quality-gated mean. Only the prompt is admitted at t=0.
+            total = (ptrs_all.float() * src_w.unsqueeze(-1)).cumsum(dim=2)
+            count = src_w.cumsum(dim=2).clamp_min(1.0).unsqueeze(-1)
+            ptr_summary = (total / count).to(dtype=st_dtype)
+        else:
+            ptr_summary = (
+                (ptrs_all.float() * src_w.unsqueeze(-1)).sum(dim=2) / src_w.sum(dim=2, keepdim=True).clamp_min(1.0)
+            ).to(dtype=st_dtype) * valid_f.unsqueeze(-1)
 
         # 3. Masked `K`-Object Cross-Instance Attention (`ObjCrossAttn`, strictly per-frame `t`)
         rp_tok = rp_tok_5d.reshape(BKT, N, D)
@@ -2295,18 +2342,30 @@ class MemQualityHead(nn.Module):
         T: int,
         N: int,
         device: torch.device,
-    ) -> torch.Tensor:
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         if corr_cues is None or key not in corr_cues or corr_cues[key] is None:
-            return torch.zeros((B, K, T), device=device, dtype=torch.float32)
+            return (
+                torch.zeros((B, K, T), device=device, dtype=torch.float32),
+                torch.ones((B, K, T), device=device, dtype=torch.bool),
+            )
         val = corr_cues[key].float()
         if val.ndim == 3 and val.shape == (B, K, T):
-            return val
+            c_fin = torch.isfinite(val)
+            return torch.where(c_fin, val, torch.zeros_like(val)), c_fin
         if val.ndim == 5:
             val_flat = val.reshape(B, K, T, N)
-            return (val_flat * w_norm).sum(dim=-1) * has_m
+            c_fin = torch.isfinite(val_flat).all(dim=-1)
+            val_safe = torch.where(c_fin.unsqueeze(-1), val_flat, torch.zeros_like(val_flat))
+            out = (val_safe * w_norm).sum(dim=-1) * has_m
+            return torch.where(torch.isfinite(out), out, torch.zeros_like(out)), (c_fin & torch.isfinite(out))
         if val.ndim == 4 and val.shape[-1] == N:
-            return (val * w_norm).sum(dim=-1) * has_m
-        return val.reshape(B, K, T)
+            c_fin = torch.isfinite(val).all(dim=-1)
+            val_safe = torch.where(c_fin.unsqueeze(-1), val, torch.zeros_like(val))
+            out = (val_safe * w_norm).sum(dim=-1) * has_m
+            return torch.where(torch.isfinite(out), out, torch.zeros_like(out)), (c_fin & torch.isfinite(out))
+        val_r = val.reshape(B, K, T)
+        c_fin = torch.isfinite(val_r)
+        return torch.where(c_fin, val_r, torch.zeros_like(val_r)), c_fin
 
     def forward(
         self,
@@ -2329,27 +2388,58 @@ class MemQualityHead(nn.Module):
         valid_bkt = valid_b.unsqueeze(-1).expand(B, K, T)
         valid_bkt_f = valid_bkt.float()
 
-        w = probs_s16_k.float().clamp(0.0, 1.0).reshape(B, K, T, N) * valid_bkt_f.unsqueeze(-1)
+        # Sanitize all differentiable inputs per (B, K, T) BEFORE bmm / anchor broadcast / cue reductions so an
+        # invalid frame's NaN/Inf/finfo.max readout never poisons valid t=0 anchor grads, readout_k.grad, or probs_s16_k.grad!
+        # Guard magnitude <= 1e18 (1e18^2 = 1e36 < fp32.max) so bmm/square never overflow to Inf in FP32 (`Astra Pass-6 P0 #1`).
+        ro_fin = (
+            torch.isfinite(readout_k).flatten(3).all(dim=-1)
+            & (readout_k.detach().float().abs().flatten(3).amax(dim=-1) <= 1e18)
+        )  # [B, K, T]
+        pr_fin = torch.isfinite(probs_s16_k).flatten(3).all(dim=-1)  # [B, K, T]
+        ro_safe = torch.where(ro_fin[..., None, None, None], readout_k, torch.zeros_like(readout_k))
+        pr_safe = torch.where(pr_fin[..., None, None], probs_s16_k, torch.zeros_like(probs_s16_k))
+        if prompt_ptr is not None:
+            pp_fin = (
+                torch.isfinite(prompt_ptr).all(dim=-1)
+                & (prompt_ptr.detach().float().abs().amax(dim=-1) <= 1e18)
+            )  # [B, K]
+            pp_safe = torch.where(pp_fin.unsqueeze(-1), prompt_ptr, torch.zeros_like(prompt_ptr))
+            anc_fin = pp_fin.unsqueeze(-1).expand(B, K, T)
+        else:
+            pp_safe = None
+            anc_fin = ro_fin[:, :, 0:1].expand(B, K, T) & pr_fin[:, :, 0:1].expand(B, K, T)
+
+        pr_fp16_lim = 32768.0 / float(max(4, N * max(1, T)))
+        ro_fp16_lim = 32768.0 / float(max(4, D * N))
+        pr_safe_f32 = _SafeFP32Cast.apply(pr_safe, pr_fp16_lim)
+        ro_safe_f32 = _SafeFP32Cast.apply(ro_safe, ro_fp16_lim)
+        w = pr_safe_f32.clamp(0.0, 1.0).reshape(B, K, T, N) * valid_bkt_f.unsqueeze(-1)
         w_sum = w.sum(dim=-1, keepdim=True)                  # [B, K, T, 1]
         has_m_4d = (w_sum > 1e-4).float()                    # [B, K, T, 1]
         has_m = has_m_4d.squeeze(-1)                         # [B, K, T]
         w_norm = (w / w_sum.clamp_min(1e-4)).contiguous()    # [B, K, T, N]
 
-        # Mask-weighted foreground feature vector [B, K, T, D] (`[AMP-P1-5]`: FP32 bmm outside autocast)
-        r_tok = readout_k.float().reshape(BKT, D, N).transpose(1, 2).contiguous()
+        # Mask-weighted foreground feature vector [B, K, T, D] (`[AMP-P1-5]`: FP32 bmm outside autocast).
+        # Keep `r_tok` unscaled so `fg_vec` preserves exact foreground magnitude for LayerNorm/MLP checkpoints (`Astra Pass-8 P1 #19`);
+        # FP16 backward stability for extreme ±64000 activations is enforced by `_SafeFP32Cast` above.
+        r_tok = ro_safe_f32.reshape(BKT, D, N).transpose(1, 2).contiguous()
         with torch.amp.autocast(device_type=dev.type, enabled=False):
             fg_vec = (
                 torch.bmm(w_norm.reshape(BKT, 1, N), r_tok).squeeze(1).reshape(B, K, T, D) * has_m_4d
             )
+            fg_fin = torch.isfinite(fg_vec).all(dim=-1) & torch.isfinite(fg_vec.detach().square().sum(dim=-1))
+            fg_vec = torch.where(fg_fin.unsqueeze(-1), fg_vec, torch.zeros_like(fg_vec))
 
         # Appearance consistency vs permanent t=0 prompt pointer
-        if prompt_ptr is not None:
-            anc_ref = prompt_ptr.float().unsqueeze(2).expand(B, K, T, D)
+        if pp_safe is not None:
+            anc_ref = pp_safe.float().unsqueeze(2).expand(B, K, T, D)
         else:
             anc_ref = fg_vec[:, :, 0:1, :].expand(B, K, T, D)
+            anc_fin = anc_fin & fg_fin[:, :, 0:1].expand(B, K, T)
         seen_prev_f = (torch.arange(T, device=dev) > 0).float().view(1, 1, T)
-        fg_u = _safe_l2_normalize(fg_vec, dim=-1, eps=1e-12)
-        anc_u = _safe_l2_normalize(anc_ref, dim=-1, eps=1e-12)
+        min_norm_l2 = 1e-3 if out_dtype == torch.float16 else 1e-6
+        fg_u = _safe_l2_normalize(fg_vec, dim=-1, eps=1e-12, min_norm=min_norm_l2)
+        anc_u = _safe_l2_normalize(anc_ref, dim=-1, eps=1e-12, min_norm=min_norm_l2)
         ptr_cos = (fg_u * anc_u).sum(dim=-1) * seen_prev_f * has_m
         ptr_l2 = (fg_u - anc_u).square().sum(dim=-1).clamp_min(1e-8).sqrt() * seen_prev_f * has_m
 
@@ -2373,12 +2463,13 @@ class MemQualityHead(nn.Module):
             eff_cues.setdefault("disc_prob", d6[:, :, :, 4])
             eff_cues.setdefault("disc_agree", d6[:, :, :, 5])
 
-        anc_fg_cos = self._extract_cue(eff_cues, "anc_fg_cos", w_norm, has_m, B, K, T, N, dev)
-        anc_dust = self._extract_cue(eff_cues, "anc_dust", w_norm, has_m, B, K, T, N, dev)
-        prev_dust = self._extract_cue(eff_cues, "prev_dust", w_norm, has_m, B, K, T, N, dev)
-        disc_prob = self._extract_cue(eff_cues, "disc_prob", w_norm, has_m, B, K, T, N, dev)
-        disc_margin = self._extract_cue(eff_cues, "disc_margin", w_norm, has_m, B, K, T, N, dev)
-        disc_agree = self._extract_cue(eff_cues, "disc_agree", w_norm, has_m, B, K, T, N, dev)
+        anc_fg_cos, f_c1 = self._extract_cue(eff_cues, "anc_fg_cos", w_norm, has_m, B, K, T, N, dev)
+        anc_dust, f_c2 = self._extract_cue(eff_cues, "anc_dust", w_norm, has_m, B, K, T, N, dev)
+        prev_dust, f_c3 = self._extract_cue(eff_cues, "prev_dust", w_norm, has_m, B, K, T, N, dev)
+        disc_prob, f_c4 = self._extract_cue(eff_cues, "disc_prob", w_norm, has_m, B, K, T, N, dev)
+        disc_margin, f_c5 = self._extract_cue(eff_cues, "disc_margin", w_norm, has_m, B, K, T, N, dev)
+        disc_agree, f_c6 = self._extract_cue(eff_cues, "disc_agree", w_norm, has_m, B, K, T, N, dev)
+        in_fin_bkt = ro_fin & pr_fin & anc_fin & fg_fin & f_c1 & f_c2 & f_c3 & f_c4 & f_c5 & f_c6
 
         cues = torch.stack(
             [
@@ -2400,30 +2491,63 @@ class MemQualityHead(nn.Module):
             dim=-1,
         )  # [B, K, T, 14] FP32
 
-        feat_in = (torch.cat([fg_vec, cues], dim=-1) * valid_bkt_f.unsqueeze(-1)).reshape(BKT, self.in_dim)
-        feat_in = feat_in.to(dtype=out_dtype).contiguous()
-        h = F.gelu(self.fc1(self.norm(feat_in)))
-        h = F.gelu(self.fc2(h))
-        raw_iou = self.iou_head(h).reshape(B, K, T).float()
-        raw_occ = self.occ_head(h).reshape(B, K, T).float()
+        # Isolate non-finite or dtype-overflowing (B, K, T) rows in BOTH `out_dtype` and `compute_dt` BEFORE
+        # LayerNorm/Linear/GELU/sigmoid so an invalid frame never produces `0 * NaN = NaN` in parameter grads!
+        compute_dt = (
+            torch.get_autocast_dtype(dev.type)
+            if torch.is_autocast_enabled(dev.type)
+            else out_dtype
+        )
+        raw_feat = torch.cat([fg_vec, cues], dim=-1)  # [B, K, T, in_dim] FP32
+        feat_valid = torch.where(valid_bkt.unsqueeze(-1), raw_feat, torch.zeros_like(raw_feat))
+        feat_out = feat_valid.to(dtype=out_dtype)
+        feat_cast = feat_valid.to(dtype=compute_dt)
+        feat_sq_fin = torch.isfinite(feat_valid.square().sum(dim=-1))
+        row_fin_bkt = (
+            in_fin_bkt
+            & torch.isfinite(feat_valid).all(dim=-1)
+            & feat_sq_fin
+            & torch.isfinite(feat_out).all(dim=-1)
+            & torch.isfinite(feat_cast).all(dim=-1)
+        )
+        feat_in = torch.where(row_fin_bkt.unsqueeze(-1), feat_out, torch.zeros_like(feat_out)).reshape(BKT, self.in_dim).contiguous()
 
-        pred_iou = torch.sigmoid(raw_iou) * valid_bkt_f
-        pred_occ = torch.where(valid_bkt, raw_occ, raw_occ.new_full((), -10.0))
+        h0 = self.norm(feat_in)
+        h0_fin = torch.isfinite(h0).all(dim=-1) & torch.isfinite(h0.to(dtype=compute_dt)).all(dim=-1)
+        h0_safe = torch.where(h0_fin.unsqueeze(-1), h0, torch.zeros_like(h0))
+        h1_pre = self.fc1(h0_safe)
+        h1_fin = h0_fin & torch.isfinite(h1_pre).all(dim=-1) & torch.isfinite(h1_pre.to(dtype=compute_dt)).all(dim=-1)
+        h1 = F.gelu(torch.where(h1_fin.unsqueeze(-1), h1_pre, torch.zeros_like(h1_pre)))
+        h2_pre = self.fc2(h1)
+        h2_fin = h1_fin & torch.isfinite(h2_pre).all(dim=-1) & torch.isfinite(h2_pre.to(dtype=compute_dt)).all(dim=-1)
+        h2 = F.gelu(torch.where(h2_fin.unsqueeze(-1), h2_pre, torch.zeros_like(h2_pre)))
+        raw_iou = self.iou_head(h2).reshape(B, K, T).float()
+        raw_occ = self.occ_head(h2).reshape(B, K, T).float()
 
-        # Sign-safe Step-0 identity write modulation (`mem_qual_gate == 0 -> write_scale == 1.0, eff_thresh == 0.0`)
-        q_score = (pred_iou * torch.sigmoid(pred_occ)).clamp(0.0, 1.0) * valid_bkt_f
-        # Non-negative gate with leaky straight-through backward (`#970`/`#971`, Wave-19 fix). Forward value is exactly
-        # relu(tanh(g)), so a negative swing of the wd=0 scalar `g` can never invert the write weights (upweighting
-        # low-quality frames). Backward slope is 1 for tanh(g) >= 0 and MEM_QUAL_GATE_LEAK for tanh(g) < 0, so `g` keeps
-        # a non-zero gradient and can recover. At step 0 (g == 0) value AND gradient equal the old `tanh(g)` gate.
+        out_ok = (
+            row_fin_bkt
+            & h2_fin.reshape(B, K, T)
+            & torch.isfinite(raw_iou)
+            & torch.isfinite(raw_occ)
+        )
+        raw_iou_safe = torch.where(out_ok, raw_iou, torch.zeros_like(raw_iou))
+        raw_occ_safe = torch.where(out_ok, raw_occ, torch.zeros_like(raw_occ))
+        pred_iou_clean = torch.sigmoid(raw_iou_safe) * valid_bkt_f
+        pred_occ_clean = torch.where(valid_bkt, raw_occ_safe, raw_occ_safe.new_full((), -10.0))
+        nan_val = raw_iou.new_full((), float("nan"))
+        pred_iou = torch.where(out_ok | (~valid_bkt), pred_iou_clean, nan_val)
+        pred_occ = torch.where(out_ok | (~valid_bkt), pred_occ_clean, nan_val)
+
+        # Compute write_scale from clean tensors BEFORE re-injecting NaN so masked clean-frame write_scale
+        # reductions never poison `mem_qual_gate.grad` via `0 * NaN` on invalid frames!
+        q_score_clean = (pred_iou_clean * torch.sigmoid(pred_occ_clean)).clamp(0.0, 1.0) * valid_bkt_f
         gate_raw = torch.tanh(self.mem_qual_gate.float())
         gate_st = torch.where(gate_raw >= 0.0, gate_raw, self.MEM_QUAL_GATE_LEAK * gate_raw)
         gate_s = gate_raw.clamp_min(0.0).detach() + (gate_st - gate_st.detach())
-        # Pro6k Wave-22 pure monotone attenuation (`#1109`/`#1115`/`#1116`): strictly in [0.2, 1.0],
-        # exact 1.0 at init and clean frames (q_score == 1.0). No upper clamp at 1.0 (mathematically <= 1.0
-        # in forward since gate_pos >= 0 and 1 - q_score >= 0) so step-0 g==0 & leaky-STE g<0 stay live!
         gate_pos = gate_s.clamp_max(1.0)
-        write_scale = (1.0 - gate_pos * (1.0 - q_score)).clamp_min(0.2)
+        write_scale_clean = (1.0 - gate_pos * (1.0 - q_score_clean)).clamp_min(0.2)
+        q_score = torch.where(out_ok | (~valid_bkt), q_score_clean, nan_val)
+        write_scale = torch.where(out_ok | (~valid_bkt), write_scale_clean, nan_val)
         eff_thresh = (self.qual_write_thresh * gate_pos).detach()
         qual_ok = (q_score.detach() >= eff_thresh) & valid_bkt
         qual_logit = torch.logit(q_score.clamp(1e-4, 1.0 - 1e-4))

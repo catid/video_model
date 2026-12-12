@@ -245,17 +245,112 @@ if _HAS_TRITON:
             tl.debug_barrier()
             pos += TILE
 
+    @triton.jit
+    def _router_gemm_fwd_kernel(
+        z_ptr, w_ptr, out_ptr,
+        T, G, N, D: tl.constexpr,
+        stride_zt, stride_zg, stride_wg, stride_wn, stride_ot, stride_og,
+        BT: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr,
+    ):
+        """Zero-copy TF32 router GEMM: `z [T, G, D] (bf16) @ w [G, N, D]^T (fp32) -> out [T, G, N] (fp32)`."""
+        pid_t = tl.program_id(0).to(tl.int64)
+        g = tl.program_id(1).to(tl.int64)
+        pid_n = tl.program_id(2)
+        rows = pid_t * BT + tl.arange(0, BT).to(tl.int64)
+        cols = pid_n * BN + tl.arange(0, BN)
+        rm = rows < T
+        cm = cols < N
+        acc = tl.zeros([BT, BN], dtype=tl.float32)
+        z_base = z_ptr + g * stride_zg
+        w_base = w_ptr + g * stride_wg
+        for k0 in range(0, D, BK):
+            kk = k0 + tl.arange(0, BK)
+            km = kk < D
+            zt = tl.load(z_base + rows[:, None] * stride_zt + kk[None, :], mask=rm[:, None] & km[None, :], other=0.0).to(tl.float32)
+            wt = tl.load(w_base + cols[None, :] * stride_wn + kk[:, None], mask=km[:, None] & cm[None, :], other=0.0).to(tl.float32)
+            acc = tl.dot(zt, wt, acc, input_precision="tf32x3")
+        tl.store(out_ptr + rows[:, None] * stride_ot + g * stride_og + cols[None, :], acc, mask=rm[:, None] & cm[None, :])
+
+    @triton.jit
+    def _router_gemm_dz_kernel(
+        dl_ptr, w_ptr, dz_ptr,
+        T, G, N, D: tl.constexpr,
+        stride_dt, stride_dg, stride_wg, stride_wn, stride_zt, stride_zg,
+        BT: tl.constexpr, BD: tl.constexpr, BN: tl.constexpr,
+    ):
+        """Zero-copy TF32 router dZ: `dl [T, G, N] (fp32) @ w [G, N, D] (fp32) -> dz [T, G, D] (bf16)`."""
+        pid_t = tl.program_id(0).to(tl.int64)
+        g = tl.program_id(1).to(tl.int64)
+        pid_d = tl.program_id(2)
+        rows = pid_t * BT + tl.arange(0, BT).to(tl.int64)
+        cols = pid_d * BD + tl.arange(0, BD)
+        rm = rows < T
+        cm = cols < D
+        acc = tl.zeros([BT, BD], dtype=tl.float32)
+        d_base = dl_ptr + g * stride_dg
+        w_base = w_ptr + g * stride_wg
+        for n0 in range(0, N, BN):
+            nn = n0 + tl.arange(0, BN)
+            nm = nn < N
+            dt = tl.load(d_base + rows[:, None] * stride_dt + nn[None, :], mask=rm[:, None] & nm[None, :], other=0.0).to(tl.float32)
+            wt = tl.load(w_base + nn[:, None] * stride_wn + cols[None, :], mask=nm[:, None] & cm[None, :], other=0.0).to(tl.float32)
+            acc = tl.dot(dt, wt, acc, input_precision="tf32")
+        tl.store(
+            dz_ptr + rows[:, None] * stride_zt + g * stride_zg + cols[None, :],
+            acc.to(dz_ptr.dtype.element_ty),
+            mask=rm[:, None] & cm[None, :],
+        )
+
+    @triton.jit
+    def _router_gemm_dw_splitk_kernel(
+        dl_ptr, z_ptr, dw_part_ptr,
+        T, G, N, D: tl.constexpr,
+        stride_dt, stride_dg, stride_zt, stride_zg,
+        chunk_t,
+        BT: tl.constexpr, BN: tl.constexpr, BD: tl.constexpr,
+    ):
+        """Deterministic Split-K TF32 router dW: `dl^T @ z -> dw_part [C, G, N, D] (fp32)`."""
+        c = tl.program_id(0).to(tl.int64)
+        g = tl.program_id(1).to(tl.int64)
+        pid_nd = tl.program_id(2)
+        nt_d = tl.cdiv(D, BD)
+        pid_n = pid_nd // nt_d
+        pid_d = pid_nd % nt_d
+        nn = pid_n * BN + tl.arange(0, BN)
+        dd = pid_d * BD + tl.arange(0, BD)
+        nm = nn < N
+        dm = dd < D
+        t0 = c * chunk_t
+        t1 = tl.minimum(t0 + chunk_t, T)
+        acc = tl.zeros([BN, BD], dtype=tl.float32)
+        d_base = dl_ptr + g * stride_dg
+        z_base = z_ptr + g * stride_zg
+        tb = t0
+        while tb < t1:
+            rows = tb + tl.arange(0, BT).to(tl.int64)
+            rm = rows < t1
+            dt = tl.load(d_base + rows[None, :] * stride_dt + nn[:, None], mask=nm[:, None] & rm[None, :], other=0.0).to(tl.float32)
+            zt = tl.load(z_base + rows[:, None] * stride_zt + dd[None, :], mask=rm[:, None] & dm[None, :], other=0.0).to(tl.float32)
+            acc = tl.dot(dt, zt, acc, input_precision="tf32")
+            tb += BT
+        off = ((c * G + g) * N + nn[:, None].to(tl.int64)) * D + dd[None, :].to(tl.int64)
+        tl.store(dw_part_ptr + off, acc, mask=nm[:, None] & dm[None, :])
+
     # ---------------------------- router forward ----------------------------
 
     @triton.jit
     def _router_fwd_kernel(
         x_ptr, bias_ptr, idx_ptr, gate_ptr, lse_ptr, psum_ptr, pcnt_ptr,
         T, G, N, K, stride_xt, stride_xg, chunk_rows,
-        HAS_BIAS: tl.constexpr, SOFTMAX: tl.constexpr, NORM_TOPK: tl.constexpr,
+        HAS_BIAS: tl.constexpr, SCORE_MODE: tl.constexpr, NORM_TOPK: tl.constexpr,
         WITH_STATS: tl.constexpr, STORE_GATE: tl.constexpr, FLAT_IDS: tl.constexpr,
+        COMPUTE_LSE: tl.constexpr,
         BT: tl.constexpr, N_PAD: tl.constexpr,
     ):
-        """CTA (chunk c, group g): rows [c*chunk_rows, +chunk_rows) in [BT, N_PAD] tiles."""
+        """CTA (chunk c, group g): rows [c*chunk_rows, +chunk_rows) in [BT, N_PAD] tiles.
+
+        SCORE_MODE: 0 = raw scores, 1 = softmax, 2 = sigmoid.
+        """
         c64 = tl.program_id(0).to(tl.int64)
         g = tl.program_id(1)
         g64 = g.to(tl.int64)
@@ -284,12 +379,20 @@ if _HAS_TRITON:
             x = tl.load(x_ptr + rows64[:, None] * stride_xt + g64 * stride_xg + n[None, :],
                         mask=m2, other=-float("inf")).to(tl.float32)
             s_row = rows64 * G64 + g64
-            if SOFTMAX:
+            if SCORE_MODE == 1:
                 rmax = tl.where(rm, tl.max(x, axis=1), 0.0)
                 ex = tl.where(m2, tl.exp(x - rmax[:, None]), 0.0)
                 se = tl.where(rm, tl.sum(ex, axis=1), 1.0)
                 p = ex / se[:, None]
-                tl.store(lse_ptr + s_row, rmax + tl.log(se), mask=rm)
+                if COMPUTE_LSE:
+                    tl.store(lse_ptr + s_row, rmax + tl.log(se), mask=rm)
+            elif SCORE_MODE == 2:
+                p = tl.where(m2, tl.sigmoid(x), 0.0)
+                if COMPUTE_LSE:
+                    rmax_l = tl.where(rm, tl.max(x, axis=1), 0.0)
+                    ex_l = tl.where(m2, tl.exp(x - rmax_l[:, None]), 0.0)
+                    se_l = tl.where(rm, tl.sum(ex_l, axis=1), 1.0)
+                    tl.store(lse_ptr + s_row, rmax_l + tl.log(se_l), mask=rm)
             else:
                 p = tl.where(m2, x, 0.0)
             if WITH_STATS:
@@ -311,8 +414,10 @@ if _HAS_TRITON:
                 if STORE_GATE:
                     xg = tl.load(x_ptr + rows64 * stride_xt + g64 * stride_xg + bi.to(tl.int64),
                                  mask=rm, other=0.0).to(tl.float32)
-                    if SOFTMAX:
+                    if SCORE_MODE == 1:
                         gv = tl.where(rm, tl.exp(xg - rmax) / se, 0.0)
+                    elif SCORE_MODE == 2:
+                        gv = tl.where(rm, tl.sigmoid(xg), 0.0)
                     else:
                         gv = tl.where(rm, xg, 0.0)
                     tl.store(gate_ptr + out_row + j, gv, mask=rm)
@@ -364,9 +469,13 @@ if _HAS_TRITON:
     def _router_bwd_kernel(
         x_ptr, lse_ptr, idx_ptr, gate_ptr, dgate_ptr, dpm_ptr, dx_ptr,
         S, G, N, K, T_f, stride_xs, stride_dxs,
-        HAS_DPMEAN: tl.constexpr, NORM_TOPK: tl.constexpr, BS: tl.constexpr, N_PAD: tl.constexpr,
+        HAS_DPMEAN: tl.constexpr, NORM_TOPK: tl.constexpr, IS_SIGMOID: tl.constexpr,
+        BS: tl.constexpr, N_PAD: tl.constexpr,
     ):
-        """dx = p * (u - <p, u>), u = d(probs_mean)[frame, g]/T_f + scatter(dL/dp_selected)."""
+        """Softmax: dx = p * (u - <p, u>).  Sigmoid: dx = p * (1 - p) * u.
+
+        u = d(probs_mean)[frame, g]/T_f + scatter(dL/dp_selected).
+        """
         pid64 = tl.program_id(0).to(tl.int64)
         S64 = tl.full((), 0, tl.int64) + S
         G64 = tl.full((), 0, tl.int64) + G
@@ -381,9 +490,12 @@ if _HAS_TRITON:
         g_r = (rows64 % G64).to(tl.int32)
         f_r = (rows64 // G64) // Tf64
         x = tl.load(x_ptr + rows64[:, None] * stride_xs + n[None, :], mask=m2, other=-float("inf")).to(tl.float32)
-        rmax = tl.where(rm, tl.max(x, axis=1), 0.0)
-        ex = tl.where(m2, tl.exp(x - rmax[:, None]), 0.0)
-        p = ex / tl.where(rm, tl.sum(ex, axis=1), 1.0)[:, None]
+        if IS_SIGMOID:
+            p = tl.where(m2, tl.sigmoid(x), 0.0)
+        else:
+            rmax = tl.where(rm, tl.max(x, axis=1), 0.0)
+            ex = tl.where(m2, tl.exp(x - rmax[:, None]), 0.0)
+            p = ex / tl.where(rm, tl.sum(ex, axis=1), 1.0)[:, None]
         if HAS_DPMEAN:
             fg = f_r * G64 + g_r.to(tl.int64)
             u = tl.load(dpm_ptr + fg[:, None] * N64 + n[None, :], mask=m2, other=0.0).to(tl.float32)
@@ -410,8 +522,11 @@ if _HAS_TRITON:
                 loc = tl.load(idx_ptr + rows64 * K64 + j, mask=rm, other=0) - goff
                 dgv = tl.load(dgate_ptr + rows64 * K64 + j, mask=rm, other=0.0).to(tl.float32)
                 u = tl.where(n[None, :] == loc[:, None], u + dgv[:, None], u)
-        dpu = tl.sum(p * u, axis=1)
-        dx = p * (u - dpu[:, None])
+        if IS_SIGMOID:
+            dx = tl.where(m2, p * (1.0 - p) * u, 0.0)
+        else:
+            dpu = tl.sum(p * u, axis=1)
+            dx = p * (u - dpu[:, None])
         tl.store(dx_ptr + rows64[:, None] * stride_dxs + n[None, :], dx, mask=m2)
 
     # ---------------------------- GMoE-FS ----------------------------
@@ -674,6 +789,68 @@ def _ref_softmax_topk_bwd(dgate, d_pmean, has_dpmean, logits_3d, lse, flat_idx, 
     return dx.reshape(t, g, n).contiguous()
 
 
+def _ref_sigmoid_topk_fwd(logits_3d, bias, has_bias, k, norm_topk, with_stats=True, compute_lse=False):
+    t, g, n = logits_3d.shape
+    dev = logits_3d.device
+    wdt = _wdt(logits_3d)
+    sn = n if with_stats else 0
+    if t == 0 or g == 0:
+        return (
+            torch.empty((0, k), device=dev, dtype=torch.int32),
+            torch.empty((0, k), device=dev, dtype=wdt),
+            torch.empty((0,), device=dev, dtype=wdt),
+            torch.zeros((g, sn), device=dev, dtype=wdt),
+            torch.zeros((g, sn), device=dev, dtype=torch.int64),
+        )
+    lf = logits_3d.to(dtype=wdt)
+    lse = torch.logsumexp(lf, dim=-1).reshape(t * g).contiguous() if compute_lse else torch.empty((0,), device=dev, dtype=wdt)
+    probs = torch.sigmoid(lf)
+    sel = probs if not has_bias else probs + bias.to(dtype=wdt).reshape(1, g, n)
+    idx_loc = _stable_topk_idx(sel, k)
+    gate = probs.gather(-1, idx_loc)
+    if norm_topk:
+        gate = gate / gate.sum(-1, keepdim=True).clamp_min(1e-20)
+    g_offs = (torch.arange(g, device=dev, dtype=torch.int64) * n).view(1, g, 1)
+    flat_idx = (idx_loc + g_offs).to(torch.int32).reshape(t * g, k).contiguous()
+    if with_stats:
+        fl = flat_idx.reshape(-1).long()
+        counts = torch.zeros(g * n, device=dev, dtype=torch.int64).scatter_add_(0, fl, torch.ones_like(fl)).view(g, n)
+        probs_mean = (probs.sum(dim=0) / float(t)).contiguous()
+    else:
+        counts = torch.zeros((g, sn), device=dev, dtype=torch.int64)
+        probs_mean = torch.zeros((g, sn), device=dev, dtype=wdt)
+    return flat_idx, gate.reshape(t * g, k).contiguous(), lse, probs_mean, counts
+
+
+def _ref_sigmoid_topk_bwd(dgate, d_pmean, has_dpmean, logits_3d, flat_idx, gate, norm_topk, rows_per_frame):
+    t, g, n = logits_3d.shape
+    wdt = _wdt(logits_3d)
+    s = t * g
+    if s == 0:
+        return torch.empty((t, g, n), device=logits_3d.device, dtype=wdt)
+    lf = logits_3d.to(dtype=wdt).reshape(s, n)
+    p = torch.sigmoid(lf)
+    rows = torch.arange(s, device=lf.device, dtype=torch.int64)
+    g_ids = rows % g
+    f_ids = (rows // g) // max(rows_per_frame, 1)
+    loc = flat_idx.long() - (g_ids * n).unsqueeze(-1)
+    if has_dpmean:
+        u = (d_pmean.to(dtype=wdt).reshape(-1, g, n) / float(max(rows_per_frame, 1)))[f_ids, g_ids].clone()
+    else:
+        u = torch.zeros_like(p)
+    dg = dgate.to(dtype=wdt)
+    if norm_topk:
+        raw = p.gather(-1, loc).sum(-1, keepdim=True)
+        den = raw.clamp_min(1e-20)
+        dot = (dg * gate.to(dtype=wdt)).sum(-1, keepdim=True)
+        corr = torch.where(raw >= 1e-20, dot, torch.zeros_like(dot))
+        u = u.scatter_add(-1, loc, (dg - corr) / den)
+    else:
+        u = u.scatter_add(-1, loc, dg)
+    dx = p * (1.0 - p) * u
+    return dx.reshape(t, g, n).contiguous()
+
+
 def _ref_gmoe_fs_route_fwd(logits_4d, tok_bias, has_tok_bias, frame_bias, has_frame_bias, frame_m, k, norm_topk):
     bf, tf, g, n = logits_4d.shape
     dev = logits_4d.device
@@ -822,8 +999,15 @@ def _(flat_idx, num_experts, k):
             torch.empty((num_experts,), device=dev, dtype=i32), torch.empty((num_experts,), device=dev, dtype=i32))
 
 
-def _launch_router_fwd(x3, bias, has_bias, k, *, softmax, norm_topk, with_stats, store_gate, flat_ids):
-    """Shared launcher. x3 [T, G, N] with unit inner stride. Returns (idx, gate, lse, pmean, counts)."""
+def _launch_router_fwd(
+    x3, bias, has_bias, k, *,
+    score_mode: int, norm_topk: bool, with_stats: bool, store_gate: bool, flat_ids: bool,
+    compute_lse: bool = True,
+):
+    """Shared launcher. x3 [T, G, N] with unit inner stride. Returns (idx, gate, lse, pmean, counts).
+
+    ``score_mode``: 0 = raw scores, 1 = softmax, 2 = sigmoid.
+    """
     t, g, n = x3.shape
     dev = x3.device
     n_pad = max(16, _next_pow2(n))
@@ -835,7 +1019,9 @@ def _launch_router_fwd(x3, bias, has_bias, k, *, softmax, norm_topk, with_stats,
         c = max(1, _cdiv(t, bt))
     idx = torch.empty((t * g, k), device=dev, dtype=torch.int32)
     gate = torch.empty((t * g, k), device=dev, dtype=torch.float32) if store_gate else idx
-    lse = torch.empty((t * g,), device=dev, dtype=torch.float32) if softmax else idx
+    want_lse = bool(compute_lse and score_mode in (1, 2))
+    lse = torch.empty((t * g,), device=dev, dtype=torch.float32) if want_lse else torch.empty((0,), device=dev, dtype=torch.float32)
+    lse_arg = lse if want_lse else idx
     if with_stats:
         psum = torch.empty((c, g, n), device=dev, dtype=torch.float32)
         pcnt = torch.empty((c, g, n), device=dev, dtype=torch.int32)
@@ -843,13 +1029,13 @@ def _launch_router_fwd(x3, bias, has_bias, k, *, softmax, norm_topk, with_stats,
         psum = pcnt = idx
     bc = bias.float().contiguous() if has_bias else x3
     ck = _router_fwd_kernel[(c, g)](
-        x3, bc, idx, gate, lse, psum, pcnt, t, g, n, k, x3.stride(0), x3.stride(1), chunk_rows,
-        HAS_BIAS=bool(has_bias), SOFTMAX=bool(softmax), NORM_TOPK=bool(norm_topk), WITH_STATS=bool(with_stats),
-        STORE_GATE=bool(store_gate), FLAT_IDS=bool(flat_ids), BT=bt, N_PAD=n_pad,
+        x3, bc, idx, gate, lse_arg, psum, pcnt, t, g, n, k, x3.stride(0), x3.stride(1), chunk_rows,
+        HAS_BIAS=bool(has_bias), SCORE_MODE=int(score_mode), NORM_TOPK=bool(norm_topk), WITH_STATS=bool(with_stats),
+        STORE_GATE=bool(store_gate), FLAT_IDS=bool(flat_ids), COMPUTE_LSE=want_lse, BT=bt, N_PAD=n_pad,
         num_warps=nw,
     )
-    _record_compiled(("router_fwd", dev.index, x3.dtype, bool(has_bias), bool(softmax), bool(norm_topk),
-                      bool(with_stats), bool(store_gate), n_pad, bt, nw), ck)
+    _record_compiled(("router_fwd", dev.index, x3.dtype, bool(has_bias), int(score_mode), bool(norm_topk),
+                      bool(with_stats), bool(store_gate), want_lse, n_pad, bt, nw), ck)
     if with_stats:
         pmean = torch.empty((g, n), device=dev, dtype=torch.float32)
         counts = torch.empty((g, n), device=dev, dtype=torch.int64)
@@ -878,17 +1064,17 @@ def _validate_router_fwd_args(logits_3d: torch.Tensor, bias: torch.Tensor, has_b
 
 def _validate_router_bwd_args(
     dgate: torch.Tensor, d_pmean: torch.Tensor, has_dpmean: bool, logits_3d: torch.Tensor,
-    lse: torch.Tensor, flat_idx: torch.Tensor, gate: torch.Tensor,
+    lse: torch.Tensor | None, flat_idx: torch.Tensor, gate: torch.Tensor, op_name: str = "fused_softmax_topk_bwd",
 ):
     if logits_3d.ndim != 3:
-        raise ValueError(f"fused_softmax_topk_bwd expects logits_3d [T, G, N], got {tuple(logits_3d.shape)}")
+        raise ValueError(f"{op_name} expects logits_3d [T, G, N], got {tuple(logits_3d.shape)}")
     t, g, n = logits_3d.shape
     s = t * g
     if flat_idx.ndim != 2 or flat_idx.shape[0] != s:
         raise ValueError(f"flat_idx expects [{s}, K], got {tuple(flat_idx.shape)}")
     if dgate.shape != flat_idx.shape or gate.shape != flat_idx.shape:
         raise ValueError(f"dgate {tuple(dgate.shape)} and gate {tuple(gate.shape)} must match flat_idx {tuple(flat_idx.shape)}")
-    if lse.shape != (s,):
+    if lse is not None and lse.shape != (s,):
         raise ValueError(f"lse expects [{s}], got {tuple(lse.shape)}")
     if has_dpmean and g * n > 0 and (d_pmean.numel() == 0 or d_pmean.numel() % (g * n) != 0):
         raise ValueError(f"d_pmean numel {d_pmean.numel()} incompatible with G*N={g * n}")
@@ -918,8 +1104,8 @@ def _fused_softmax_topk_fwd_op(
     t, g, n = _validate_router_fwd_args(logits_3d, bias, has_bias, k, "fused_softmax_topk_fwd")
     if t == 0 or g == 0 or (not _use_triton_cuda(logits_3d)) or n > MAX_TRITON_N:
         return _ref_softmax_topk_fwd(logits_3d, bias, has_bias, k, norm_topk, with_stats)
-    return _launch_router_fwd(_x3_view(logits_3d), bias, has_bias, k, softmax=True, norm_topk=norm_topk,
-                              with_stats=with_stats, store_gate=True, flat_ids=True)
+    return _launch_router_fwd(_x3_view(logits_3d), bias, has_bias, k, score_mode=1, norm_topk=norm_topk,
+                              with_stats=with_stats, store_gate=True, flat_ids=True, compute_lse=True)
 
 
 @_fused_softmax_topk_fwd_op.register_fake
@@ -954,9 +1140,9 @@ def _fused_softmax_topk_bwd_op(
     ck = _router_bwd_kernel[(_cdiv(s, bs),)](
         xc, xc, flat_idx.contiguous(), gate.float().contiguous(), dgate.float().contiguous(),
         dpm, dx, s, g, n, k, max(int(rows_per_frame), 1), xc.stride(0), dx.stride(0),
-        HAS_DPMEAN=bool(has_dpmean), NORM_TOPK=bool(norm_topk), BS=bs, N_PAD=n_pad, num_warps=bw,
+        HAS_DPMEAN=bool(has_dpmean), NORM_TOPK=bool(norm_topk), IS_SIGMOID=False, BS=bs, N_PAD=n_pad, num_warps=bw,
     )
-    _record_compiled(("router_bwd", dev.index, xc.dtype, bool(has_dpmean), bool(norm_topk), n_pad, bs, bw), ck)
+    _record_compiled(("router_bwd", dev.index, xc.dtype, False, bool(has_dpmean), bool(norm_topk), n_pad, bs, bw), ck)
     return dx.view(t, g, n)
 
 
@@ -995,6 +1181,97 @@ def _softmax_topk_autograd_bwd(ctx, _didx, dgate, dlse, d_pmean, _dcnt):
 _fused_softmax_topk_fwd_op.register_autograd(_softmax_topk_autograd_bwd, setup_context=_softmax_topk_setup_ctx)
 
 
+@torch.library.custom_op(f"{NS}::gmoe_fused_sigmoid_topk_fwd", mutates_args=())
+def _fused_sigmoid_topk_fwd_op(
+    logits_3d: torch.Tensor, bias: torch.Tensor, has_bias: bool, k: int, norm_topk: bool,
+    with_stats: bool, compute_lse: bool,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    t, g, n = _validate_router_fwd_args(logits_3d, bias, has_bias, k, "fused_sigmoid_topk_fwd")
+    if t == 0 or g == 0 or (not _use_triton_cuda(logits_3d)) or n > MAX_TRITON_N:
+        return _ref_sigmoid_topk_fwd(logits_3d, bias, has_bias, k, norm_topk, with_stats, compute_lse)
+    return _launch_router_fwd(_x3_view(logits_3d), bias, has_bias, k, score_mode=2, norm_topk=norm_topk,
+                              with_stats=with_stats, store_gate=True, flat_ids=True, compute_lse=compute_lse)
+
+
+@_fused_sigmoid_topk_fwd_op.register_fake
+def _(logits_3d, bias, has_bias, k, norm_topk, with_stats, compute_lse):
+    t, g, n = _validate_router_fwd_args(logits_3d, bias, has_bias, k, "fused_sigmoid_topk_fwd")
+    dev = logits_3d.device
+    wdt = _wdt(logits_3d)
+    sn = n if with_stats else 0
+    lse_len = (t * g) if compute_lse else 0
+    return (torch.empty((t * g, k), device=dev, dtype=torch.int32), torch.empty((t * g, k), device=dev, dtype=wdt),
+            torch.empty((lse_len,), device=dev, dtype=wdt), torch.empty((g, sn), device=dev, dtype=wdt),
+            torch.empty((g, sn), device=dev, dtype=torch.int64))
+
+
+@torch.library.custom_op(f"{NS}::gmoe_fused_sigmoid_topk_bwd", mutates_args=())
+def _fused_sigmoid_topk_bwd_op(
+    dgate: torch.Tensor, d_pmean: torch.Tensor, has_dpmean: bool, logits_3d: torch.Tensor,
+    flat_idx: torch.Tensor, gate: torch.Tensor, norm_topk: bool, rows_per_frame: int,
+) -> torch.Tensor:
+    """d logits for sigmoid gate + probs_mean paths: ``dx = p * (1 - p) * u``."""
+    t, g, n = _validate_router_bwd_args(
+        dgate, d_pmean, has_dpmean, logits_3d, None, flat_idx, gate, op_name="fused_sigmoid_topk_bwd"
+    )
+    s = t * g
+    dev = logits_3d.device
+    if t == 0 or g == 0 or (not _use_triton_cuda(logits_3d)) or n > MAX_TRITON_N:
+        return _ref_sigmoid_topk_bwd(dgate, d_pmean, has_dpmean, logits_3d, flat_idx, gate, norm_topk, rows_per_frame)
+    k = flat_idx.shape[1]
+    xc = logits_3d.contiguous().view(s, n)
+    dx = torch.empty((s, n), device=dev, dtype=torch.float32)
+    dpm = (d_pmean.float() * (1.0 / float(max(rows_per_frame, 1)))).contiguous() if has_dpmean else dx
+    n_pad = max(16, _next_pow2(n))
+    bs, bw = BWD_CFG.get(n_pad, (_row_tile(n_pad), _num_warps(n_pad)))
+    ck = _router_bwd_kernel[(_cdiv(s, bs),)](
+        xc, xc, flat_idx.contiguous(), gate.float().contiguous(), dgate.float().contiguous(),
+        dpm, dx, s, g, n, k, max(int(rows_per_frame), 1), xc.stride(0), dx.stride(0),
+        HAS_DPMEAN=bool(has_dpmean), NORM_TOPK=bool(norm_topk), IS_SIGMOID=True, BS=bs, N_PAD=n_pad, num_warps=bw,
+    )
+    _record_compiled(("router_bwd", dev.index, xc.dtype, True, bool(has_dpmean), bool(norm_topk), n_pad, bs, bw), ck)
+    return dx.view(t, g, n)
+
+
+@_fused_sigmoid_topk_bwd_op.register_fake
+def _(dgate, d_pmean, has_dpmean, logits_3d, flat_idx, gate, norm_topk, rows_per_frame):
+    _validate_router_bwd_args(
+        dgate, d_pmean, has_dpmean, logits_3d, None, flat_idx, gate, op_name="fused_sigmoid_topk_bwd"
+    )
+    return torch.empty(logits_3d.shape, device=logits_3d.device, dtype=_wdt(logits_3d))
+
+
+def _sigmoid_topk_setup_ctx(ctx, inputs, output):
+    logits_3d, _b, _hb, _k, norm_topk, _ws, compute_lse = inputs
+    flat_idx, gate, _lse, _pm, _cnt = output
+    ctx.set_materialize_grads(False)
+    ctx.save_for_backward(logits_3d, flat_idx, gate)
+    ctx.norm_topk = bool(norm_topk)
+    ctx.compute_lse = bool(compute_lse)
+
+
+def _sigmoid_topk_autograd_bwd(ctx, _didx, dgate, dlse, d_pmean, _dcnt):
+    logits_3d, flat_idx, gate = ctx.saved_tensors
+    has_dlse = ctx.compute_lse and dlse is not None and dlse.numel() > 0
+    has_dp = d_pmean is not None and d_pmean.numel() > 0
+    if dgate is None and (not has_dlse) and (not has_dp):
+        return None, None, None, None, None, None, None
+    if dgate is not None or has_dp:
+        dg = dgate if dgate is not None else torch.zeros_like(gate)
+        dp = d_pmean if has_dp else logits_3d.new_empty((0,))
+        dx = _fused_sigmoid_topk_bwd_op(dg, dp, has_dp, logits_3d, flat_idx, gate, ctx.norm_topk,
+                                        int(logits_3d.shape[0]))
+    else:
+        dx = torch.zeros(logits_3d.shape, device=logits_3d.device, dtype=_wdt(logits_3d))
+    if has_dlse and logits_3d.numel() > 0:
+        p_sm = torch.softmax(logits_3d.to(dtype=dx.dtype), dim=-1)
+        dx = dx + dlse.to(dtype=dx.dtype).reshape(logits_3d.shape[:-1]).unsqueeze(-1) * p_sm
+    return dx.to(dtype=logits_3d.dtype), None, None, None, None, None, None
+
+
+_fused_sigmoid_topk_fwd_op.register_autograd(_sigmoid_topk_autograd_bwd, setup_context=_sigmoid_topk_setup_ctx)
+
+
 @torch.library.custom_op(f"{NS}::gmoe_select_topk", mutates_args=())
 def _select_topk_op(scores_3d: torch.Tensor, bias: torch.Tensor, has_bias: bool, k: int, softmax: bool,
                     flat_ids: bool) -> torch.Tensor:
@@ -1012,8 +1289,9 @@ def _select_topk_op(scores_3d: torch.Tensor, bias: torch.Tensor, has_bias: bool,
         if flat_ids:
             idx = idx + (torch.arange(g, device=dev, dtype=idx.dtype) * n).view(1, g, 1)
         return idx.to(dtype=torch.int32, memory_format=torch.contiguous_format).reshape(t * g, k).contiguous()
-    idx, *_ = _launch_router_fwd(_x3_view(scores_3d), bias, has_bias, k, softmax=softmax, norm_topk=False,
-                                 with_stats=False, store_gate=False, flat_ids=flat_ids)
+    idx, *_ = _launch_router_fwd(_x3_view(scores_3d), bias, has_bias, k, score_mode=(1 if softmax else 0),
+                                 norm_topk=False, with_stats=False, store_gate=False, flat_ids=flat_ids,
+                                 compute_lse=False)
     return idx
 
 
@@ -1142,6 +1420,20 @@ def _ac_bwd(dgate, d_pmean, has_dpmean, logits_3d, lse, flat_idx, gate, norm_top
                                           flat_idx, _f32(gate), norm_topk, rows_per_frame)
 
 
+def _ac_fwd_sig(logits_3d, bias, has_bias, k, norm_topk, with_stats, compute_lse):
+    with torch.amp.autocast("cuda", enabled=False):
+        return _fused_sigmoid_topk_fwd_op(
+            _f32(logits_3d), _f32(bias), has_bias, k, norm_topk, with_stats, compute_lse
+        )
+
+
+def _ac_bwd_sig(dgate, d_pmean, has_dpmean, logits_3d, flat_idx, gate, norm_topk, rows_per_frame):
+    with torch.amp.autocast("cuda", enabled=False):
+        return _fused_sigmoid_topk_bwd_op(
+            _f32(dgate), _f32(d_pmean), has_dpmean, _f32(logits_3d), flat_idx, _f32(gate), norm_topk, rows_per_frame
+        )
+
+
 def _ac_fs(logits_4d, tok_bias, has_tok_bias, frame_bias, has_frame_bias, frame_m, k, norm_topk):
     with torch.amp.autocast("cuda", enabled=False):
         return _gmoe_fs_route_fwd_op(_f32(logits_4d), _f32(tok_bias), has_tok_bias, _f32(frame_bias),
@@ -1161,8 +1453,137 @@ def _ac_sort(flat_idx, num_experts, k):
 _ROUTER_AUTOCAST_LIB.impl("gmoe_counting_sort_route_meta", _ac_sort, "AutocastCUDA")
 _ROUTER_AUTOCAST_LIB.impl("gmoe_fused_softmax_topk_fwd", _ac_fwd, "AutocastCUDA")
 _ROUTER_AUTOCAST_LIB.impl("gmoe_fused_softmax_topk_bwd", _ac_bwd, "AutocastCUDA")
+_ROUTER_AUTOCAST_LIB.impl("gmoe_fused_sigmoid_topk_fwd", _ac_fwd_sig, "AutocastCUDA")
+_ROUTER_AUTOCAST_LIB.impl("gmoe_fused_sigmoid_topk_bwd", _ac_bwd_sig, "AutocastCUDA")
 _ROUTER_AUTOCAST_LIB.impl("gmoe_fs_route_fwd", _ac_fs, "AutocastCUDA")
 _ROUTER_AUTOCAST_LIB.impl("gmoe_select_topk", _ac_sel, "AutocastCUDA")
+
+
+@torch.library.custom_op(f"{NS}::gmoe_router_gemm_fwd", mutates_args=())
+def _router_gemm_fwd_op(z: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+    t, g, d = z.shape
+    n = w.shape[1]
+    if t == 0 or g == 0 or n == 0:
+        return torch.empty((t, g, n), device=z.device, dtype=torch.float32 if z.dtype != torch.float64 else torch.float64)
+    if _use_triton_cuda(z) and z.dtype == torch.bfloat16 and w.dtype == torch.float32 and d >= 16 and n >= 16:
+        zc = z.contiguous()
+        wc = w.contiguous()
+        out = torch.empty((t, g, n), device=z.device, dtype=torch.float32)
+        bt, bn, bk = 64, min(64, max(16, _next_pow2(n))), 64
+        ck = _router_gemm_fwd_kernel[(_cdiv(t, bt), g, _cdiv(n, bn))](
+            zc, wc, out, t, g, n, d,
+            zc.stride(0), zc.stride(1), wc.stride(0), wc.stride(1), out.stride(0), out.stride(1),
+            BT=bt, BN=bn, BK=bk, num_warps=4, num_stages=2,
+        )
+        _record_compiled(("router_gemm_fwd", d, bn), ck)
+        return out
+    wdt = _wdt(z)
+    return torch.einsum("tgd,gnd->tgn", z.to(wdt), w.to(wdt)).contiguous()
+
+
+@_router_gemm_fwd_op.register_fake
+def _(z, w):
+    t, g, _d = z.shape
+    n = w.shape[1]
+    return torch.empty((t, g, n), device=z.device, dtype=_wdt(z))
+
+
+@torch.library.custom_op(f"{NS}::gmoe_router_gemm_bwd", mutates_args=())
+def _router_gemm_bwd_op(
+    dl: torch.Tensor, z: torch.Tensor, w: torch.Tensor, need_dz: bool, need_dw: bool
+) -> tuple[torch.Tensor, torch.Tensor]:
+    t, g, d = z.shape
+    n = w.shape[1]
+    if t == 0 or g == 0 or n == 0:
+        dz = torch.zeros_like(z) if need_dz else z.new_empty((0,))
+        dw = torch.zeros_like(w) if need_dw else w.new_empty((0,))
+        return dz, dw
+    if _use_triton_cuda(z) and z.dtype == torch.bfloat16 and w.dtype == torch.float32 and d >= 16 and n >= 16:
+        dlc = dl.float().contiguous()
+        zc = z.contiguous()
+        wc = w.contiguous()
+        if need_dz:
+            dz = torch.empty_like(zc)
+            bt, bd, bn = 64, min(64, max(16, _next_pow2(d))), min(64, max(16, _next_pow2(n)))
+            ck_z = _router_gemm_dz_kernel[(_cdiv(t, bt), g, _cdiv(d, bd))](
+                dlc, wc, dz, t, g, n, d,
+                dlc.stride(0), dlc.stride(1), wc.stride(0), wc.stride(1), dz.stride(0), dz.stride(1),
+                BT=bt, BD=bd, BN=bn, num_warps=4, num_stages=2,
+            )
+            _record_compiled(("router_gemm_dz", d, bn), ck_z)
+        else:
+            dz = z.new_empty((0,))
+        if need_dw:
+            c = min(32, max(1, _cdiv(t, 256)))
+            chunk_t = _cdiv(t, c)
+            bn = min(64, max(16, _next_pow2(n)))
+            bd = min(64, max(16, _next_pow2(d)))
+            part = torch.empty((c, g, n, d), device=z.device, dtype=torch.float32)
+            ck_w = _router_gemm_dw_splitk_kernel[(c, g, _cdiv(n, bn) * _cdiv(d, bd))](
+                dlc, zc, part, t, g, n, d,
+                dlc.stride(0), dlc.stride(1), zc.stride(0), zc.stride(1), chunk_t,
+                BT=64, BN=bn, BD=bd, num_warps=4, num_stages=2,
+            )
+            _record_compiled(("router_gemm_dw", d, bn), ck_w)
+            dw = part.sum(dim=0)
+        else:
+            dw = w.new_empty((0,))
+        return dz, dw
+    wdt = _wdt(z)
+    dlf = dl.to(wdt)
+    zf = z.to(wdt)
+    wf = w.to(wdt)
+    dz = torch.einsum("tgn,gnd->tgd", dlf, wf).to(z.dtype).contiguous() if need_dz else z.new_empty((0,))
+    dw = torch.einsum("tgn,tgd->gnd", dlf, zf).to(w.dtype).contiguous() if need_dw else w.new_empty((0,))
+    return dz, dw
+
+
+@_router_gemm_bwd_op.register_fake
+def _(dl, z, w, need_dz, need_dw):
+    return (
+        z.new_empty(z.shape) if need_dz else z.new_empty((0,)),
+        w.new_empty(w.shape) if need_dw else w.new_empty((0,)),
+    )
+
+
+def _router_gemm_setup_ctx(ctx, inputs, output):
+    z, w = inputs
+    ctx.set_materialize_grads(False)
+    ctx.save_for_backward(z, w)
+
+
+def _router_gemm_autograd_bwd(ctx, dl):
+    z, w = ctx.saved_tensors
+    if dl is None:
+        return None, None
+    need_dz = bool(ctx.needs_input_grad[0])
+    need_dw = bool(ctx.needs_input_grad[1])
+    if not (need_dz or need_dw):
+        return None, None
+    dz, dw = _router_gemm_bwd_op(dl, z, w, need_dz, need_dw)
+    return (dz if need_dz else None), (dw if need_dw else None)
+
+
+_router_gemm_fwd_op.register_autograd(_router_gemm_autograd_bwd, setup_context=_router_gemm_setup_ctx)
+
+
+def _ac_router_gemm_fwd(z, w):
+    with torch.amp.autocast("cuda", enabled=False):
+        return _router_gemm_fwd_op(z, _f32(w))
+
+
+def _ac_router_gemm_bwd(dl, z, w, need_dz, need_dw):
+    with torch.amp.autocast("cuda", enabled=False):
+        return _router_gemm_bwd_op(_f32(dl), z, _f32(w), need_dz, need_dw)
+
+
+_ROUTER_AUTOCAST_LIB.impl("gmoe_router_gemm_fwd", _ac_router_gemm_fwd, "AutocastCUDA")
+_ROUTER_AUTOCAST_LIB.impl("gmoe_router_gemm_bwd", _ac_router_gemm_bwd, "AutocastCUDA")
+
+
+def fused_router_gemm(z: torch.Tensor, router_w: torch.Tensor) -> torch.Tensor:
+    """Zero-copy TF32 router GEMM (`[T, G, d_g] bf16 @ [G, N', d_g]^T fp32 -> [T, G, N'] fp32`)."""
+    return _router_gemm_fwd_op(z, router_w)
 
 
 # =============================================================================
@@ -1201,25 +1622,37 @@ def select_topk(scores: torch.Tensor, k: int, bias: torch.Tensor | None = None, 
 
 def _aux(counts, pmean, t, coef, n):
     if coef > 0.0 and t > 0:
-        return (coef * float(n)) * ((counts.to(pmean.dtype) / float(t)) * pmean).sum()
+        # [P2-2] Normalize expert counts by total routed assignments (`sum_i c_i = k * T`, matching
+        # `routing.load_balance_aux_loss`), not `T` (which inflated aux loss by `k = 4x`).
+        total = counts.sum(dim=-1, keepdim=True).clamp_min(1).to(pmean.dtype)
+        return (coef * float(n)) * ((counts.to(pmean.dtype) / total) * pmean).sum()
     return pmean.new_zeros(())
 
 
 def fused_topk_route(logits: torch.Tensor, k: int, *, bias: torch.Tensor | None = None, norm_topk: bool = False,
-                     aux_coef: float = 0.0, with_stats: bool = True, compute_sort: bool = False) -> dict[str, Any]:
-    """LatentMoE / fine-grained routing over ``[T, E]`` logits (FP32 softmax + bias Top-K + aux loss).
+                     aux_coef: float = 0.0, with_stats: bool = True, compute_sort: bool = False,
+                     score: str = "softmax", compute_lse: bool = True) -> dict[str, Any]:
+    """LatentMoE / fine-grained routing over ``[T, E]`` logits (FP32 softmax/sigmoid + bias Top-K + aux loss).
 
-    ``aux_loss = aux_coef * E * sum_i f_i P_i`` with ``f = counts / T`` (matches
-    ``routing.load_balance_aux_loss``).  ``with_stats=False`` skips ``probs_mean`` / ``counts`` (inference).
+    ``aux_loss = aux_coef * E * sum_i f_i P_i`` with ``f = counts / counts.sum(-1, keepdim=True).clamp_min(1)``
+    (matches ``routing.load_balance_aux_loss``).  ``with_stats=False`` skips ``probs_mean`` / ``counts`` (inference).
     """
     if logits.ndim != 2:
         raise ValueError(f"fused_topk_route expects [T, E], got {tuple(logits.shape)}")
+    if score not in ("softmax", "sigmoid"):
+        raise ValueError(f"fused_topk_route unsupported score={score!r}; expected 'softmax' or 'sigmoid'")
     t, e = logits.shape
     has_bias = bias is not None
     b = bias.detach().reshape(1, e) if has_bias else logits.new_empty((0,))
     stats = bool(with_stats or aux_coef > 0.0)
-    idx, gate, lse, pm, cnt = _fused_softmax_topk_fwd_op(logits.unsqueeze(1), b, has_bias, int(k), bool(norm_topk),
-                                                         stats)
+    if score == "sigmoid":
+        idx, gate, lse, pm, cnt = _fused_sigmoid_topk_fwd_op(
+            logits.unsqueeze(1), b, has_bias, int(k), bool(norm_topk), stats, bool(compute_lse)
+        )
+    else:
+        idx, gate, lse, pm, cnt = _fused_softmax_topk_fwd_op(
+            logits.unsqueeze(1), b, has_bias, int(k), bool(norm_topk), stats
+        )
     out: dict[str, Any] = {"idx": idx, "gate": gate, "lse": lse}
     if stats:
         out.update(probs_mean=pm.squeeze(0), counts=cnt.squeeze(0),
@@ -1232,20 +1665,30 @@ def fused_topk_route(logits: torch.Tensor, k: int, *, bias: torch.Tensor | None 
 
 def fused_grouped_topk_route(logits: torch.Tensor, k: int, *, bias: torch.Tensor | None = None,
                              norm_topk: bool = False, aux_coef_base: float = 0.0, recalibrate_aux: bool = True,
-                             with_stats: bool = True, compute_sort: bool = False) -> dict[str, Any]:
+                             with_stats: bool = True, compute_sort: bool = False,
+                             score: str = "softmax", compute_lse: bool = True) -> dict[str, Any]:
     """GMoE routing over ``[T, G, N']`` logits; flat ids ``g*N' + i`` for source row ``t*G + g``.
 
+    Supports both ``score="softmax"`` and DeepSeek-V3 ``score="sigmoid"`` (with optional ``norm_topk=True``
+    and skippable ``compute_lse=False`` when ``router_z_loss_coef == 0``).
     ``aux_loss = (gamma/sqrt(G)) * N' * sum_{g,i} f^g_i P^g_i`` (``recalibrate_aux``), as in
     ``moe_layers.GroupedMoE``.
     """
     if logits.ndim != 3:
         raise ValueError(f"fused_grouped_topk_route expects [T, G, N'], got {tuple(logits.shape)}")
+    if score not in ("softmax", "sigmoid"):
+        raise ValueError(f"fused_grouped_topk_route unsupported score={score!r}; expected 'softmax' or 'sigmoid'")
     t, g, n = logits.shape
     has_bias = bias is not None
     b = bias.detach().reshape(g, n) if has_bias else logits.new_empty((0,))
     coef = (float(aux_coef_base) / math.sqrt(float(max(g, 1)))) if recalibrate_aux else float(aux_coef_base)
     stats = bool(with_stats or coef > 0.0)
-    idx, gate, lse, pm, cnt = _fused_softmax_topk_fwd_op(logits, b, has_bias, int(k), bool(norm_topk), stats)
+    if score == "sigmoid":
+        idx, gate, lse, pm, cnt = _fused_sigmoid_topk_fwd_op(
+            logits, b, has_bias, int(k), bool(norm_topk), stats, bool(compute_lse)
+        )
+    else:
+        idx, gate, lse, pm, cnt = _fused_softmax_topk_fwd_op(logits, b, has_bias, int(k), bool(norm_topk), stats)
     out: dict[str, Any] = {"flat_idx": idx, "gate": gate, "lse": lse}
     if stats:
         out.update(probs_mean=pm, counts=cnt, aux_loss=_aux(cnt, pm, t, coef, n))
@@ -1264,7 +1707,7 @@ def fused_gmoe_fs_route(logits: torch.Tensor, frame_m: int, k: int, *, tok_bias:
     ``compute_sort`` with ``sort_compact`` and ``B_f == 1`` sorts compact ids over ``G*M`` experts
     (``sort_is_compact=True``), so a grouped GEMM over the gathered active weights touches only ``G*M`` experts.
     When ``B_f > 1`` or ``sort_compact=False``, global ids over ``G*N'`` are sorted (``sort_is_compact=False``).
-    ``aux_loss`` uses ``f = tok_counts / (B_f*T_f)`` and ``P = mean_f frame_pbar``.
+    ``aux_loss`` uses ``f = tok_counts / tok_counts.sum(-1, keepdim=True).clamp_min(1)`` and ``P = mean_f frame_pbar``.
     """
     if logits.ndim != 4:
         raise ValueError(f"fused_gmoe_fs_route expects [B_f, T_f, G, N'], got {tuple(logits.shape)}")
@@ -1312,6 +1755,7 @@ __all__ = [
     "fused_counting_sort_route_meta",
     "fused_gmoe_fs_route",
     "fused_grouped_topk_route",
+    "fused_router_gemm",
     "fused_topk_route",
     "gather_active_expert_weights",
     "get_fused_router_compiled_kernels",

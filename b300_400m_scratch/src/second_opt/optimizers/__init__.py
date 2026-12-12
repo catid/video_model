@@ -260,6 +260,8 @@ def _is_mlp_matrix_spec(spec: MatrixParamSpec) -> bool:
         ".mlp.",
         ".ffn.",
         ".feed_forward.",
+        ".moe.",
+        ".gmoe.",
         ".w1.",
         ".w2.",
         ".w3.",

@@ -205,7 +205,8 @@ def _get_lwr_buffers(device: torch.device, s: int, k: int, d: int) -> tuple[torc
     key = (dk[0], dk[1], stream_id)
     o_buf = _LWR_WORKSPACE.get(key)
     if o_buf is None or o_buf.numel() < need_o:
-        o_buf = torch.empty((max(need_o, 1),), device=device, dtype=torch.bfloat16)
+        with torch.inference_mode(False):  # G18-C: never cache an inference tensor
+            o_buf = torch.empty((max(need_o, 1),), device=device, dtype=torch.bfloat16)
         _LWR_WORKSPACE[key] = o_buf
     return o_buf[:need_o].view(s, k, d), ready
 

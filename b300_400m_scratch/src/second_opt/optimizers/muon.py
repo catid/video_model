@@ -303,6 +303,7 @@ if _HAS_TRITON:
         Caut_ptr,       # (K,) FP32 cautious rescale factor (used iff CAUTIOUS)
         SendBuf_ptr,    # flat BF16 all_gather send_buf (written iff WRITE_SENDBUF)
         SendOffs_ptr,   # (K,) int64 offsets into SendBuf_ptr (used iff WRITE_SENDBUF)
+        ClipScale_ptr,  # (1,) FP32 static clip scale (read iff CAUTIOUS and HAS_CLIP_SCALE)
         m,
         n,
         MN,
@@ -313,6 +314,7 @@ if _HAS_TRITON:
         CAUTIOUS: tl.constexpr,
         CAUTIOUS_WD: tl.constexpr,
         WRITE_SENDBUF: tl.constexpr,
+        HAS_CLIP_SCALE: tl.constexpr,
         BLOCK: tl.constexpr,
     ):
         pid_b = tl.program_id(0)
@@ -336,6 +338,9 @@ if _HAS_TRITON:
         if CAUTIOUS:
             g_ptr = tl.load(G_ptrs_ptr + pid_k).to(tl.pointer_type(tl.float32))
             gv = tl.load(g_ptr + offs, mask=mask, other=0.0)
+            if HAS_CLIP_SCALE:
+                cs = tl.load(ClipScale_ptr)
+                gv = tl.where(cs == 0.0, 0.0, gv * cs)
             c_sc = tl.load(Caut_ptr + pid_k)
             uv = tl.where((uv * gv) > 0.0, uv * c_sc, 0.0)
         if CAUTIOUS_WD:
@@ -357,6 +362,7 @@ if _HAS_TRITON:
         Caut_ptr,       # (K,) FP32 cautious rescale factor (used iff CAUTIOUS)
         SendBuf_ptr,    # flat BF16 all_gather send_buf (written iff WRITE_SENDBUF)
         SendOffs_ptr,   # (K,) int64 offsets into SendBuf_ptr (used iff WRITE_SENDBUF)
+        ClipScale_ptr,  # (1,) FP32 static clip scale (read iff CAUTIOUS and HAS_CLIP_SCALE)
         m,
         n,
         mn,
@@ -366,6 +372,7 @@ if _HAS_TRITON:
         CAUTIOUS: tl.constexpr,
         CAUTIOUS_WD: tl.constexpr,
         WRITE_SENDBUF: tl.constexpr,
+        HAS_CLIP_SCALE: tl.constexpr,
         BLOCK_M: tl.constexpr,
         BLOCK_N: tl.constexpr,
     ):
@@ -403,6 +410,9 @@ if _HAS_TRITON:
                 mask=mask,
                 other=0.0,
             )
+            if HAS_CLIP_SCALE:
+                cs = tl.load(ClipScale_ptr)
+                g_tile = tl.where(cs == 0.0, 0.0, g_tile * cs)
             c_sc = tl.load(Caut_ptr + pid_k)
             u_tile = tl.where((u_tile * g_tile) > 0.0, u_tile * c_sc, 0.0)
 
@@ -628,7 +638,9 @@ if _HAS_TRITON:
         U_ptr,
         G_ptrs_ptr,
         Out_count_ptr,
+        ClipScale_ptr,
         MN,
+        HAS_CLIP_SCALE: tl.constexpr,
         BLOCK: tl.constexpr,
     ):
         """Accumulate count of aligned coords (U * G > 0) for non-transposed slice (atomic per CTA)."""
@@ -639,6 +651,9 @@ if _HAS_TRITON:
         g_ptr = tl.load(G_ptrs_ptr + pid_k).to(tl.pointer_type(tl.float32))
         uv = tl.load(U_ptr + pid_k.to(tl.int64) * MN + offs, mask=mask, other=0.0).to(tl.float32)
         gv = tl.load(g_ptr + offs, mask=mask, other=0.0)
+        if HAS_CLIP_SCALE:
+            cs = tl.load(ClipScale_ptr)
+            gv = tl.where(cs == 0.0, 0.0, gv * cs)
         cnt = tl.sum(tl.where(mask & ((uv * gv) > 0.0), 1.0, 0.0), axis=0)
         tl.atomic_add(Out_count_ptr + pid_k, cnt)
 
@@ -647,9 +662,11 @@ if _HAS_TRITON:
         U_ptr,
         G_ptrs_ptr,
         Out_count_ptr,
+        ClipScale_ptr,
         m,
         n,
         mn,
+        HAS_CLIP_SCALE: tl.constexpr,
         BLOCK_M: tl.constexpr,
         BLOCK_N: tl.constexpr,
     ):
@@ -671,6 +688,9 @@ if _HAS_TRITON:
             mask=mask,
             other=0.0,
         )
+        if HAS_CLIP_SCALE:
+            cs = tl.load(ClipScale_ptr)
+            g_tile = tl.where(cs == 0.0, 0.0, g_tile * cs)
         cnt = tl.sum(tl.where(mask & ((tl.trans(u_t) * g_tile) > 0.0), 1.0, 0.0))
         tl.atomic_add(Out_count_ptr + pid_k, cnt)
 
@@ -3037,6 +3057,10 @@ class MuonOptimizer(torch.optim.Optimizer):
             sb_buf_arg = sb_entry[0] if (write_sb and sb_entry is not None) else sub.M_buf
             sb_offs_arg = sb_entry[1] if (write_sb and sb_entry is not None) else sub.p_ptrs_dev
 
+            cs_apply = self._fused_clip_scale
+            use_cs_apply = cs_apply is not None and cs_apply.device == sub.M_buf.device
+            cs_apply_arg = cs_apply if (use_cs_apply and cs_apply is not None) else sub.M_buf
+
             if self.cautious:
                 assert sub.cautious_buf is not None and sub.g_ptrs_dev is not None
                 sub.cautious_buf.zero_()
@@ -3047,9 +3071,11 @@ class MuonOptimizer(torch.optim.Optimizer):
                         u_canon,
                         sub.g_ptrs_dev,
                         sub.cautious_buf,
+                        cs_apply_arg,
                         sub.m,
                         sub.n,
                         mn,
+                        HAS_CLIP_SCALE=use_cs_apply,
                         BLOCK_M=64,
                         BLOCK_N=64,
                         num_warps=8,
@@ -3059,7 +3085,9 @@ class MuonOptimizer(torch.optim.Optimizer):
                         u_canon,
                         sub.g_ptrs_dev,
                         sub.cautious_buf,
+                        cs_apply_arg,
                         mn,
+                        HAS_CLIP_SCALE=use_cs_apply,
                         BLOCK=1024,
                         num_warps=8,
                     )
@@ -3076,6 +3104,7 @@ class MuonOptimizer(torch.optim.Optimizer):
                     caut_arg,
                     sb_buf_arg,
                     sb_offs_arg,
+                    cs_apply_arg,
                     sub.m,
                     sub.n,
                     mn,
@@ -3085,6 +3114,7 @@ class MuonOptimizer(torch.optim.Optimizer):
                     CAUTIOUS=self.cautious,
                     CAUTIOUS_WD=self.cautious_wd,
                     WRITE_SENDBUF=write_sb,
+                    HAS_CLIP_SCALE=use_cs_apply,
                     BLOCK_M=64,
                     BLOCK_N=64,
                     num_warps=8,
@@ -3099,6 +3129,7 @@ class MuonOptimizer(torch.optim.Optimizer):
                     caut_arg,
                     sb_buf_arg,
                     sb_offs_arg,
+                    cs_apply_arg,
                     sub.m,
                     sub.n,
                     mn,
@@ -3109,6 +3140,7 @@ class MuonOptimizer(torch.optim.Optimizer):
                     CAUTIOUS=self.cautious,
                     CAUTIOUS_WD=self.cautious_wd,
                     WRITE_SENDBUF=write_sb,
+                    HAS_CLIP_SCALE=use_cs_apply,
                     BLOCK=block,
                     num_warps=8,
                 )
@@ -3123,6 +3155,7 @@ class MuonOptimizer(torch.optim.Optimizer):
 
         if self.cautious:
             u_masked = u_orient.clone()
+            cs_eager = self._fused_clip_scale
             for idx_p, p in enumerate(sub.params):
                 if active_mask is not None and not active_mask[idx_p]:
                     continue
@@ -3130,8 +3163,10 @@ class MuonOptimizer(torch.optim.Optimizer):
                 g_2d = param_as_2d(
                     p.grad.detach(), allow_conv2d=True, allow_conv3d=True, ref=p
                 ).to(torch.float32)
+                if cs_eager is not None:
+                    g_2d = _safe_scale_tensor(g_2d, cs_eager)
                 m_mask = (u_masked[idx_p] * g_2d) > 0.0
-                c_sc = 1.0 / max(float(m_mask.to(torch.float32).mean().item()), 1e-3)
+                c_sc = m_mask.to(torch.float32).mean().clamp_min(1e-3).reciprocal()
                 u_masked[idx_p] = torch.where(m_mask, u_masked[idx_p] * c_sc, torch.zeros_like(u_masked[idx_p]))
             u_orient = u_masked
 

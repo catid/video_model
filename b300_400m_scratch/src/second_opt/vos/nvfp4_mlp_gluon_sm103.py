@@ -40,9 +40,15 @@ from second_opt.vos.nvfp4_mlp import (
     SITE_W1,
     SITE_W2,
     SITE_X,
+    _advance_gpu_sr_seed,
+    _ckpt_pop,
+    _ckpt_record,
     _fwd_col_sr,
+    _get_gpu_sr_seed_buf,
     _is_blackwell_cuda,
+    _is_checkpoint_first_pass,
     _is_checkpoint_recomputing,
+    _is_effective_grad_enabled,
     _is_ring_site_seeded,
     _next_sr_seed,
     _nvfp4_quant_dual_auto_sr_v1,
@@ -186,9 +192,12 @@ if _HAS_GLUON_SM103:
         """Quantize `[128, 64]` slice across 8 warps (`32` cols/thread -> `0` spills) & store 1 `SWIZZLE_32_4_4` atom."""
         v3d = gl.reshape(val_64, (128, 4, 16))
         if USE_RHT:
-            v3d = _rht16_butterfly_packed_128x64(v3d)
-        bm = gl.max(gl.abs(v3d), axis=2)  # [128, 4]
-        bm_clean = gl.where((bm == bm) & (bm < 3.4e38), bm, 0.0)
+            v3d = _rht16_butterfly_packed_128x64(
+                gl.where(gl.abs(v3d) <= 3.4028234663852886e38, v3d, 0.0)
+            )
+        av = gl.abs(v3d)
+        bm = gl.max(gl.where(av <= 3.4028234663852886e38, av, 0.0), axis=2)  # [128, 4]
+        bm_clean = bm
         # E4M3 block scale rounded UP (`#990` Gap #2, CroissAttn `_ceil_e4m3`): RN can round the scale down by up to
         # 6.25%, pushing block maxima to ~6.38 > FP4_MAX and clipping inside `satfinite` (which biases SR).
         sb_tgt = gl.minimum(gl.maximum(bm * inv_6_sglob, 0.0), 448.0)  # [128, 4]
@@ -366,6 +375,7 @@ if _HAS_GLUON_SM103:
         amax_i32_ptr,
         next_amax_i32_ptr,
         s_out_g_ptr,
+        sr_seed_ptr,
         M,
         M_pad,
         N,
@@ -385,6 +395,7 @@ if _HAS_GLUON_SM103:
         NEED_COL: gl.constexpr,
         TRACK_NEXT_AMAX: gl.constexpr,
         GROUP_M: gl.constexpr,
+        USE_GPU_SEED: gl.constexpr = False,
     ):
         """8-warp zero-spill epilogue: `ReLU²`/`d(ReLU²)` + `f32x2` `Q16` RHT + hw `e2m1x4` + TMA store."""
         NUM_TILES = n_m_tiles * n_n_tiles
@@ -392,6 +403,12 @@ if _HAS_GLUON_SM103:
         amax_raw = gl.cast(gl.load(amax_i32_ptr), gl.float32, bitcast=True)
         s_glob = gl.where(amax_raw > 0.0, gl.maximum(amax_raw * scale_mult, 1e-12), 1.0 / 6.0)
         inv_6_sglob = 1.0 / (6.0 * s_glob)
+        base_seed_u32 = (
+            (gl.load(sr_seed_ptr).to(gl.uint32) ^ gl.to_tensor(sr_seed).to(gl.uint32))
+            if USE_GPU_SEED
+            else gl.to_tensor(sr_seed).to(gl.uint32)
+        )
+        col_seed_u32 = base_seed_u32 ^ gl.to_tensor(0x5A5A5A5A).to(gl.uint32)
         pid = gl.program_id(0)
         n_progs = gl.num_programs(0)
         if pid == 0 and FUSE_MODE != 0:
@@ -493,7 +510,7 @@ if _HAS_GLUON_SM103:
                             act64,
                             s_glob,
                             inv_6_sglob,
-                            gl.to_tensor(sr_seed).to(gl.uint32),
+                            base_seed_u32,
                             m_off.to(gl.uint32),
                             ((n_off + c_half) // 4).to(gl.uint32),
                             gl.to_tensor(N // 4).to(gl.uint32),
@@ -543,7 +560,7 @@ if _HAS_GLUON_SM103:
                             act_t64,
                             s_glob,
                             inv_6_sglob,
-                            gl.to_tensor(sr_seed).to(gl.uint32) ^ gl.to_tensor(0x5A5A5A5A).to(gl.uint32),
+                            col_seed_u32,
                             n_off.to(gl.uint32),
                             ((m_off + c_half) // 4).to(gl.uint32),
                             gl.to_tensor(M_pad // 4).to(gl.uint32),
@@ -609,6 +626,8 @@ if _HAS_GLUON_SM103:
         TRACK_NEXT_AMAX: gl.constexpr,
         GROUP_M: gl.constexpr = 8,
         USE_SR_COL: gl.constexpr = False,  # col-payload SR (independent of row `USE_SR`), `#990` Gap #1
+        sr_seed_ptr=None,
+        USE_GPU_SEED: gl.constexpr = False,
     ):
         """Warp-specialized persistent Blackwell `mxf4nvf4.block_scale.block16` + fused epilogue (`0` spills)."""
         BK_HALF: gl.constexpr = BK // 2
@@ -651,6 +670,7 @@ if _HAS_GLUON_SM103:
         sa_tmem_all = allocate_tensor_memory(gl.float8e4nv, [128, NUM_STAGES * BK_SCALES], sc_lay)
         sb_tmem_all = allocate_tensor_memory(gl.float8e4nv, [128, NUM_STAGES * BK_SCALES], sc_lay)
 
+        seed_ptr_arg = sr_seed_ptr if USE_GPU_SEED else amax_i32_ptr
         gl.warp_specialize(
             [
                 (
@@ -674,6 +694,7 @@ if _HAS_GLUON_SM103:
                         amax_i32_ptr,
                         next_amax_i32_ptr,
                         s_out_g_ptr,
+                        seed_ptr_arg,
                         M,
                         M_pad,
                         N,
@@ -693,6 +714,7 @@ if _HAS_GLUON_SM103:
                         NEED_COL,
                         TRACK_NEXT_AMAX,
                         GROUP_M,
+                        USE_GPU_SEED,
                     ),
                 ),
                 (
@@ -817,6 +839,11 @@ def nvfp4_gluon_w1_relu2_quant_fwd(
     num_stages_override: int | None = None,
     use_sr_col: bool = False,
     sr_seed: int | None = None,
+    amax_override: torch.Tensor | None = None,
+    sr_seed_override: torch.Tensor | None = None,
+    use_gpu_seed: bool | None = None,
+    advance_gpu_seed: bool = True,
+    _caller_managed_ckpt: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Fused Blackwell Gluon `tcgen05_mma_scaled` `w1 + ReLU² + RHT + Dual-Axis NVFP4 Quant`.
 
@@ -877,11 +904,43 @@ def nvfp4_gluon_w1_relu2_quant_fwd(
     q_row_desc = TensorDescriptor.from_tensor(a_row_u16, [128, 32], lay_q)
     q_col_desc = TensorDescriptor.from_tensor(a_col_u16, [128, 32], lay_q)
 
-    amax_active = amax_ring[SITE_A, 4:5]
     amax_next = amax_ring[SITE_A, 5:6]
     n_ctas = min(n_m_tiles * n_n_tiles, _get_sm_count(dev))
+    recomputing = _is_checkpoint_recomputing()
+    ckpt_pass1 = _is_checkpoint_first_pass()
     sr_col_on = bool(use_sr_col and need_col)
-    eff_seed = (_next_sr_seed() if sr_seed is None else int(sr_seed)) if sr_col_on else 0
+    gpu_sr_on = bool(sr_col_on and (sr_seed is None)) if use_gpu_seed is None else bool(use_gpu_seed and sr_col_on)
+    eff_track_next = bool(track_next_amax)
+    if not _caller_managed_ckpt:
+        replay_dir = _ckpt_pop("gluon_w1_direct") if recomputing else None
+        if replay_dir is not None:
+            r_seed, r_gpu_snap, r_amax_snap = replay_dir
+            eff_seed = (int(sr_seed) if sr_seed is not None else r_seed) if sr_col_on else 0
+            if sr_seed_override is None:
+                sr_seed_override = r_gpu_snap
+            if amax_override is None:
+                amax_override = r_amax_snap
+            eff_track_next = False
+        else:
+            if gpu_sr_on and advance_gpu_seed and (sr_seed_override is None) and (not recomputing):
+                _advance_gpu_sr_seed(dev)
+            eff_seed = (_next_sr_seed() if sr_seed is None else int(sr_seed)) if sr_col_on else 0
+            if recomputing:
+                eff_track_next = False
+            elif ckpt_pass1:
+                gpu_snap = (
+                    _get_gpu_sr_seed_buf(dev).clone()
+                    if (gpu_sr_on and sr_seed_override is None and dev.type == "cuda")
+                    else None
+                )
+                amax_snap = amax_ring[SITE_A, 4:5].clone() if (amax_override is None) else None
+                _ckpt_record("gluon_w1_direct", (eff_seed, gpu_snap, amax_snap))
+    else:
+        if gpu_sr_on and advance_gpu_seed and (sr_seed_override is None) and (not recomputing):
+            _advance_gpu_sr_seed(dev)
+        eff_seed = (_next_sr_seed() if sr_seed is None else int(sr_seed)) if sr_col_on else 0
+    amax_active = amax_override if amax_override is not None else amax_ring[SITE_A, 4:5]
+    sr_seed_buf = sr_seed_override if sr_seed_override is not None else (_get_gpu_sr_seed_buf(dev) if gpu_sr_on else amax_active)
 
     _nvfp4_fused_gemm_act_quant_gluon_kernel[(n_ctas,)](
         a_desc, b_desc, sa_desc, sb_desc, sx_g.view(-1), sw1_g.view(-1),
@@ -893,7 +952,8 @@ def nvfp4_gluon_w1_relu2_quant_fwd(
         K_ITERS=K_ITERS, BK=BK, NUM_STAGES=NUM_STAGES,
         FUSE_MODE=1, SAVE_HPRE=bool(save_hpre), SAVE_HPRE_FP8=bool(save_hpre_fp8), HPRE_IS_FP8=False,
         USE_RHT=bool(use_rht), USE_SR=False, USE_SR_COL=sr_col_on, NEED_ROW=bool(need_row), NEED_COL=bool(need_col),
-        TRACK_NEXT_AMAX=bool(track_next_amax),
+        TRACK_NEXT_AMAX=eff_track_next,
+        sr_seed_ptr=sr_seed_buf, USE_GPU_SEED=gpu_sr_on,
         num_warps=8,
     )
 
@@ -927,6 +987,10 @@ def nvfp4_gluon_da_drelu2_quant_bwd(
     track_next_amax: bool = True,
     bk_override: int | None = None,
     num_stages_override: int | None = None,
+    amax_override: torch.Tensor | None = None,
+    sr_seed_override: torch.Tensor | None = None,
+    use_gpu_seed: bool | None = None,
+    advance_gpu_seed: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Fused Blackwell Gluon `tcgen05_mma_scaled` `da (= dy @ w2_col_t^T) + d(ReLU²) + RHT + hw SR NVFP4 Quant`.
 
@@ -985,9 +1049,13 @@ def nvfp4_gluon_da_drelu2_quant_bwd(
     q_row_desc = TensorDescriptor.from_tensor(dh_row_u16, [128, 32], lay_q)
     q_col_desc = TensorDescriptor.from_tensor(dh_col_u16, [128, 32], lay_q)
 
-    amax_active = amax_ring[SITE_DH, 4:5]
+    amax_active = amax_override if amax_override is not None else amax_ring[SITE_DH, 4:5]
     amax_next = amax_ring[SITE_DH, 5:6]
     n_ctas = min(n_m_tiles * n_n_tiles, _get_sm_count(dev))
+    gpu_sr_on = bool(use_sr and (sr_seed is None)) if use_gpu_seed is None else bool(use_gpu_seed and use_sr)
+    if gpu_sr_on and advance_gpu_seed and (sr_seed_override is None) and (not _is_checkpoint_recomputing()):
+        _advance_gpu_sr_seed(dev)
+    sr_seed_buf = sr_seed_override if sr_seed_override is not None else (_get_gpu_sr_seed_buf(dev) if gpu_sr_on else amax_active)
     eff_seed = (_next_sr_seed() if sr_seed is None else int(sr_seed)) if use_sr else 0
 
     _nvfp4_fused_gemm_act_quant_gluon_kernel[(n_ctas,)](
@@ -1001,6 +1069,7 @@ def nvfp4_gluon_da_drelu2_quant_bwd(
         FUSE_MODE=2, SAVE_HPRE=False, SAVE_HPRE_FP8=False, HPRE_IS_FP8=bool(hpre_is_fp8),
         USE_RHT=bool(use_rht), USE_SR=bool(use_sr), USE_SR_COL=bool(use_sr), NEED_ROW=bool(need_row), NEED_COL=bool(need_col),
         TRACK_NEXT_AMAX=bool(track_next_amax),
+        sr_seed_ptr=sr_seed_buf, USE_GPU_SEED=gpu_sr_on,
         num_warps=8,
     )
 
@@ -1065,7 +1134,7 @@ def nvfp4_gluon_gemm_plain(
 
 
 def _can_use_gluon_nvfp4_mlp(
-    M_pad: int, K: int, N: int, amax_ring: torch.Tensor | None, site_idx: int
+    M_pad: int, K: int, N: int, amax_ring: torch.Tensor | None, site_idx: int, *, allow_cold: bool = False
 ) -> bool:
     if not _HAS_GLUON_SM103 or amax_ring is None:
         return False
@@ -1073,7 +1142,7 @@ def _can_use_gluon_nvfp4_mlp(
         return False
     if (M_pad % 64 != 0) or (K % 128 != 0) or (N % 128 != 0):
         return False
-    return _is_ring_site_seeded(amax_ring, site_idx)
+    return True if allow_cold else _is_ring_site_seeded(amax_ring, site_idx)
 
 
 class _NVFP4GluonReLU2MLPFn(torch.autograd.Function):
@@ -1114,17 +1183,17 @@ class _NVFP4GluonReLU2MLPFn(torch.autograd.Function):
                 x_row, sx_row, x_col_t, sx_col, sx_g = _nvfp4_single_load_delayed_v1(
                     x_2d, empty, amax_ring, SITE_X, float(headrooms[SITE_X]), 0,
                     bool(use_rht), False, True, 0, True, bool(need_dw1), False,
-                    use_sr_col=col_sr,
+                    use_sr_col=col_sr, advance_sr_seed=False,
                 )
                 w1_row, sw1_row, w1_col_t, sw1_col, sw1_g = _nvfp4_single_load_delayed_v1(
                     w1, empty, amax_ring, SITE_W1, float(headrooms[SITE_W1]), 0,
                     bool(use_rht), False, True, 0, True, bool(need_dx), False,
-                    use_sr_col=col_sr,
+                    use_sr_col=col_sr, advance_sr_seed=False,
                 )
                 w2_row, sw2_row, w2_col_t, sw2_col, sw2_g = _nvfp4_single_load_delayed_v1(
                     w2, empty, amax_ring, SITE_W2, float(headrooms[SITE_W2]), 0,
                     bool(use_rht), False, True, 0, True, need_dh, False,
-                    use_sr_col=col_sr,
+                    use_sr_col=col_sr, advance_sr_seed=False,
                 )
             else:
                 x_row, sx_row, x_col_t, sx_col, sx_g = _nvfp4_quant_dual_auto_sr_v1(
@@ -1141,16 +1210,43 @@ class _NVFP4GluonReLU2MLPFn(torch.autograd.Function):
                 )
 
             M_pad = x_row.shape[0]
-            if delayed and use_gluon_fwd and _can_use_gluon_nvfp4_mlp(M_pad, K, N_ff, amax_ring, SITE_A):
-                assert amax_ring is not None
+            recomputing_g = _is_checkpoint_recomputing()
+            ckpt_p1_g = _is_checkpoint_first_pass()
+            col_sr_a = bool(col_sr and need_dw2)
+            gluon_replay = _ckpt_pop("gluon_w1") if (recomputing_g and amax_ring is not None) else None
+            sr_ov_a: torch.Tensor | None = None
+            amax_ov_a: torch.Tensor | None = None
+            eff_seed_a: int | None = None
+            if gluon_replay is not None:
+                use_gluon_a, eff_seed_a, sr_ov_a, amax_ov_a = gluon_replay
+                track_amax_a = False
+            else:
+                use_gluon_a = bool(
+                    delayed
+                    and use_gluon_fwd
+                    and amax_ring is not None
+                    and _can_use_gluon_nvfp4_mlp(M_pad, K, N_ff, amax_ring, SITE_A)
+                )
+                track_amax_a = not recomputing_g
+                if use_gluon_a:
+                    eff_seed_a = _next_sr_seed() if col_sr_a else 0
+                    if col_sr_a and x_row.is_cuda and (not recomputing_g):
+                        _advance_gpu_sr_seed(x_row.device)
+                if ckpt_p1_g and amax_ring is not None:
+                    gpu_snap_a = _get_gpu_sr_seed_buf(x_row.device).clone() if (use_gluon_a and col_sr_a and x_row.is_cuda) else None
+                    amax_snap_a = amax_ring[SITE_A, 4:5].clone() if use_gluon_a else None
+                    _ckpt_record("gluon_w1", (use_gluon_a, eff_seed_a, gpu_snap_a, amax_snap_a))
+            if use_gluon_a and amax_ring is not None:
                 # Keep full [M_pad, N_ff] h_pre_pad so backward avoids any pad-copy!
                 h_pre_pad, a_row, sa_row, a_col_t, sa_col, sa_g = nvfp4_gluon_w1_relu2_quant_fwd(
                     x_row, sx_row, sx_g, w1_row, sw1_row, sw1_g, amax_ring,
                     M=M, headroom=float(headrooms[SITE_A]),
                     use_rht=bool(use_rht), need_row=True, need_col=bool(need_dw2),
                     save_hpre=need_dh, save_hpre_fp8=bool(save_hpre_fp8),
-                    return_padded_hpre=True, track_next_amax=True,
-                    use_sr_col=col_sr,
+                    return_padded_hpre=True, track_next_amax=track_amax_a,
+                    use_sr_col=col_sr, sr_seed=eff_seed_a,
+                    amax_override=amax_ov_a, sr_seed_override=sr_ov_a,
+                    use_gpu_seed=col_sr_a, advance_gpu_seed=False, _caller_managed_ckpt=True,
                 )
                 h_pre_saved = h_pre_pad
             else:
@@ -1161,7 +1257,7 @@ class _NVFP4GluonReLU2MLPFn(torch.autograd.Function):
                     a_row, sa_row, a_col_t, sa_col, sa_g = _nvfp4_single_load_delayed_v1(
                         h_pre, empty, amax_ring, SITE_A, float(headrooms[SITE_A]), 1,
                         bool(use_rht), False, True, 0, True, bool(need_dw2), False,
-                        use_sr_col=col_sr,
+                        use_sr_col=col_sr, advance_sr_seed=False,
                     )
                 else:
                     a_row, sa_row, a_col_t, sa_col, sa_g = _nvfp4_quant_dual_auto_sr_v1(
@@ -1223,6 +1319,7 @@ class _NVFP4GluonReLU2MLPFn(torch.autograd.Function):
                 dy_row, sdy_row, dy_col_t, sdy_col, sdy_g = _nvfp4_single_load_delayed_v1(
                     dy, empty, amax_ring, SITE_DY, float(headrooms[SITE_DY]), 0,
                     use_rht, use_bwd_sr, True, 0, need_dh, need_dw2, False,
+                    advance_sr_seed=False,
                 )
             else:
                 dy_row, sdy_row, dy_col_t, sdy_col, sdy_g = _nvfp4_quant_dual_auto_sr_v1(
@@ -1256,6 +1353,7 @@ class _NVFP4GluonReLU2MLPFn(torch.autograd.Function):
                         dh_row, sdh_row, dh_col_t, sdh_col, sdh_g = _nvfp4_single_load_delayed_v1(
                             h_pre_bf16, da, amax_ring, SITE_DH, float(headrooms[SITE_DH]), 2,
                             use_rht, use_bwd_sr, True, 0, need_dx, need_dw1, False,
+                            advance_sr_seed=False,
                         )
                     else:
                         dh_row, sdh_row, dh_col_t, sdh_col, sdh_g = _nvfp4_quant_dual_auto_sr_v1(
@@ -1294,9 +1392,10 @@ def nvfp4_gluon_relu2_mlp(
     """Drop-in Gluon Blackwell `NVFP4` `w2(relu²(w1(x)))` MLP with automatic safe fallback."""
     orig_shape = x.shape
     x_2d = x.reshape(-1, orig_shape[-1]).contiguous()
+    grad_en = _is_effective_grad_enabled()
     y_2d = _NVFP4GluonReLU2MLPFn.apply(
         x_2d, w1, w2, amax_ring, bool(use_rht), bool(use_bwd_sr), bool(save_hpre_fp8),
         bool(use_gluon_fwd), bool(use_gluon_bwd),
-        headrooms, bool(x.requires_grad), bool(w1.requires_grad), bool(w2.requires_grad),
+        headrooms, bool(grad_en and x.requires_grad), bool(grad_en and w1.requires_grad), bool(grad_en and w2.requires_grad),
     )
     return y_2d.view(*orig_shape[:-1], w2.shape[0])

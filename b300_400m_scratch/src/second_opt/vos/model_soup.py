@@ -27,6 +27,135 @@ import torch
 
 STATE_DICT_KEYS: dict[str, str] = {"ema": "ema_state_dict", "raw": "model_state_dict"}
 
+SOUP_COMPAT_CONFIG_KEYS: tuple[str, ...] = (
+    "img_size",
+    "t_len",
+    "fov_norm_rope",
+    "mfbank_causal_best",
+    "scale_norm_dustbin",
+    "s4_occ_scale_norm",
+    "use_v_rmsnorm",
+    "gmoe_stabilize_v2",
+    "gmoe_yg_softcap_c",
+    "gmoe_routed_scale",
+    "gmoe_router_logit_softcap",
+    "mfbank_inward_logit_scale",
+)
+_SOUP_BOOL_CONFIG_KEYS: frozenset[str] = frozenset(
+    {
+        "fov_norm_rope",
+        "mfbank_causal_best",
+        "scale_norm_dustbin",
+        "s4_occ_scale_norm",
+        "use_v_rmsnorm",
+        "gmoe_stabilize_v2",
+        "mfbank_inward_logit_scale",
+    }
+)
+_SOUP_FLOAT_CONFIG_KEYS: frozenset[str] = frozenset(
+    {
+        "gmoe_yg_softcap_c",
+        "gmoe_routed_scale",
+        "gmoe_router_logit_softcap",
+    }
+)
+# Outer checkpoint metadata keys that alter inference/training numerics and must match across donors.
+SOUP_STRICT_OUTER_META_KEYS: tuple[str, ...] = (
+    "rgb_norm",
+    "router_rev",
+    "tf32_mode",
+    "g3_qm_cfg",
+    "g5_alf_slim_cfg",
+)
+
+
+def validate_soup_donor_configs(
+    ref_cfg: Mapping[str, Any] | None,
+    donor_cfg: Mapping[str, Any] | None,
+    *,
+    donor_label: str = "",
+) -> None:
+    """Enforce compatible positional-gauge and architecture config across soup donors.
+
+    Prevents silent cross-gauge weight-averaging corruption (e.g. souping a 512^2-ref
+    `img_size=512` checkpoint with a 1024^2-ref `img_size=1024` checkpoint whose
+    non-persistent RoPE/Hyena buffers live in incompatible coordinate frames).
+    """
+    ref_is_map = isinstance(ref_cfg, Mapping)
+    don_is_map = isinstance(donor_cfg, Mapping)
+    if (not ref_is_map) and (not don_is_map):
+        return
+    ctx = f" ({donor_label})" if donor_label else ""
+    if ref_is_map != don_is_map:
+        raise ValueError(
+            f"model_config presence mismatch across soup donors{ctx}: "
+            f"ref_has_config={ref_is_map} vs donor_has_config={don_is_map}"
+        )
+    assert isinstance(ref_cfg, Mapping) and isinstance(donor_cfg, Mapping)
+    mismatches: list[str] = []
+    for k in SOUP_COMPAT_CONFIG_KEYS:
+        if k in _SOUP_BOOL_CONFIG_KEYS:
+            v0 = bool(ref_cfg.get(k, False))
+            vi = bool(donor_cfg.get(k, False))
+            if v0 != vi:
+                mismatches.append(f"{k}: {v0!r} vs {vi!r}")
+        elif k in _SOUP_FLOAT_CONFIG_KEYS:
+            raw0 = ref_cfg.get(k)
+            rawi = donor_cfg.get(k)
+            if raw0 is None and rawi is None:
+                continue
+            if (raw0 is None) != (rawi is None):
+                mismatches.append(f"{k}: {raw0!r} vs {rawi!r}")
+            else:
+                f0, fi = float(raw0), float(rawi)
+                if not math.isclose(f0, fi, rel_tol=1e-6, abs_tol=1e-9):
+                    mismatches.append(f"{k}: {f0!r} vs {fi!r}")
+        else:
+            raw0 = ref_cfg.get(k)
+            rawi = donor_cfg.get(k)
+            if raw0 is None and rawi is None:
+                continue
+            if (raw0 is None) != (rawi is None):
+                mismatches.append(f"{k}: {raw0!r} vs {rawi!r}")
+            elif int(raw0) != int(rawi):
+                mismatches.append(f"{k}: {int(raw0)} vs {int(rawi)}")
+    if mismatches:
+        raise ValueError(
+            f"Incompatible soup donor model_config{ctx}: {', '.join(mismatches)}. "
+            "Refusing to average weights trained under mismatched positional gauges or model configs."
+        )
+
+
+def _outer_meta_equal(a: Any, b: Any) -> bool:
+    if a == b:
+        return True
+    if isinstance(a, (int, float)) and isinstance(b, (int, float)) and not isinstance(a, bool) and not isinstance(b, bool):
+        return math.isclose(float(a), float(b), rel_tol=1e-6, abs_tol=1e-9)
+    return False
+
+
+def validate_soup_outer_metadata(
+    ref_ckpt: Mapping[str, Any],
+    donor_ckpt: Mapping[str, Any],
+    *,
+    donor_label: str = "",
+) -> None:
+    """Validate outer checkpoint metadata (`rgb_norm`, `router_rev`, `tf32_mode`, etc.) across soup donors."""
+    ctx = f" ({donor_label})" if donor_label else ""
+    mismatches: list[str] = []
+    for k in SOUP_STRICT_OUTER_META_KEYS:
+        v0 = ref_ckpt.get(k)
+        vi = donor_ckpt.get(k)
+        if v0 is None and vi is None:
+            continue
+        if (v0 is None) != (vi is None) or (not _outer_meta_equal(v0, vi)):
+            mismatches.append(f"{k}: {v0!r} vs {vi!r}")
+    if mismatches:
+        raise ValueError(
+            f"Incompatible soup donor outer metadata{ctx}: {', '.join(mismatches)}. "
+            "Refusing to average checkpoints trained under mismatched normalization or runtime metadata."
+        )
+
 
 def load_checkpoint_state_dict(ckpt: str | Path | Mapping[str, Any], which: str = "ema") -> dict[str, torch.Tensor]:
     """Return the ``which`` (``"ema"`` or ``"raw"``) state dict from a checkpoint path or loaded dict."""
@@ -103,18 +232,39 @@ def soup_checkpoints(
     *,
     which: str = "ema",
 ) -> tuple[dict[str, torch.Tensor], dict[str, Any]]:
-    """Soup checkpoints on disk. Returns ``(state_dict, meta)``; ``meta`` holds the first checkpoint's preset/config."""
+    """Soup checkpoints on disk. Returns ``(state_dict, meta)`` with validated preset, config, and outer metadata."""
     if not paths:
         raise ValueError("need at least one checkpoint")
     sds: list[dict[str, torch.Tensor]] = []
     meta: dict[str, Any] = {}
+    ref_ck: Mapping[str, Any] | None = None
+    donor_steps: list[int | None] = []
     for i, p in enumerate(paths):
         ck = torch.load(p, map_location="cpu", weights_only=True, mmap=True)
+        step_val = ck.get("step")
+        donor_steps.append(int(step_val) if isinstance(step_val, (int, float)) and not isinstance(step_val, bool) else None)
         if i == 0:
-            meta = {k: ck[k] for k in ("model_preset", "model_config") if k in ck}
-        elif "model_preset" in meta and ck.get("model_preset") != meta["model_preset"]:
-            raise ValueError(f"preset mismatch: {meta['model_preset']!r} vs {ck.get('model_preset')!r} ({p})")
+            ref_ck = ck
+            meta = {
+                k: ck[k]
+                for k in ("model_preset", "model_config", *SOUP_STRICT_OUTER_META_KEYS)
+                if k in ck and ck[k] is not None
+            }
+        else:
+            assert ref_ck is not None
+            if "model_preset" in meta and ck.get("model_preset") != meta["model_preset"]:
+                raise ValueError(f"preset mismatch: {meta['model_preset']!r} vs {ck.get('model_preset')!r} ({p})")
+            validate_soup_donor_configs(
+                meta.get("model_config") if isinstance(meta.get("model_config"), Mapping) else None,
+                ck.get("model_config") if isinstance(ck.get("model_config"), Mapping) else None,
+                donor_label=str(p),
+            )
+            validate_soup_outer_metadata(ref_ck, ck, donor_label=str(p))
         sds.append(load_checkpoint_state_dict(ck, which))
+    valid_steps = [s for s in donor_steps if s is not None]
+    if valid_steps:
+        meta["step"] = max(valid_steps)
+    meta["soup_donor_steps"] = donor_steps
     return weighted_soup(sds, weights), meta
 
 
@@ -127,17 +277,24 @@ def main(argv: Sequence[str] | None = None) -> None:
     args = ap.parse_args(argv)
     sd, meta = soup_checkpoints(args.ckpt, args.weight, which=args.which)
     ws = normalize_weights(args.weight, len(args.ckpt))
+    donor_steps = meta.pop("soup_donor_steps", None)
     args.out.parent.mkdir(parents=True, exist_ok=True)
-    torch.save(
-        {
-            **meta,
-            "model_state_dict": sd,
-            "ema_state_dict": sd,
-            "soup_meta": {"sources": [str(p) for p in args.ckpt], "weights": ws, "which": args.which},
+    payload: dict[str, Any] = {
+        **meta,
+        "model_state_dict": sd,
+        "soup_meta": {
+            "sources": [str(p) for p in args.ckpt],
+            "weights": ws,
+            "which": args.which,
+            "donor_steps": donor_steps,
+            "model_is_ema_alias": bool(args.which == "ema"),
         },
-        args.out,
-    )
-    print(f"wrote {args.out} ({len(sd)} tensors, weights={ws})")
+    }
+    # [CF-9b] Honest EMA/raw provenance: only emit `ema_state_dict` when actually souping EMA weights!
+    if args.which == "ema":
+        payload["ema_state_dict"] = sd
+    torch.save(payload, args.out)
+    print(f"wrote {args.out} ({len(sd)} tensors, which={args.which}, weights={ws})")
 
 
 if __name__ == "__main__":
