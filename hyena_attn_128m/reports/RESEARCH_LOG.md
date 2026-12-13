@@ -3927,3 +3927,23 @@ _(Live Fleet — Host 1 `acorn` upgrading & rebooting onto `7.0.0-48-generic` af
   - `ema_soup_candidates/power_s015.ckpt`: `1f861bcf1fb01a8c224b07b482bce86087f28062fb3b7999efed6e58877dfe5a`
   - `ema_soup_candidates/power_s02.ckpt`: `ad7ebc88d9aa685a02068d1beb98fdaf078ce97ac08f81e5dd62d2121bf019c4`
   - `ema_soup_candidates/swa_90.ckpt`: `dacad93115e6c399679f0d4149ad6f5abf1a6e9ab661c08b613a84c6737507c3`
+
+---
+
+### Finding #390 (`cashew_a #513`, `R154` — NEW ALL-TIME `100%` ZT `MOSE` WR `68.1056%`!)
+- **Run**: `cashew:/home/catid/distill_vos_env/runs/r154_w50_r127vnorm47a_s2_448p_6h_zt_v4mega_v2_mose35_al55_emw015_vp005_T8_hc0_l2sp010_s31415_server2g` (`6h 2G` Wave-50 `100%` ZT Gen-4 `#488` S2 `l2sp=0.10 s31415`; auto-resumed cleanly at `step=4,647` after `08:12Z` host reboot)
+- **Results (`winner=raw @ step 12,937`, `sel=78.0990%`; `best.ckpt @ step 6,851` `best_davis17=81.94%`)**:
+  - **`5-DS = 78.3963%`** (`+0.5489 pp > #488` S1 `77.8474%`, `-0.0668 pp` vs `#510` `l2sp=0.08` `78.4631%` — confirms `l2sp=0.08` is `5-DS` ZT peak while `l2sp=0.10` pushes `MOSE` higher!)
+  - **`MOSE = 68.1056%`** (**NEW ALL-TIME `100%` ZT `MOSE` WR!**, `+0.0767 pp > #510` `68.0289%`, `+0.2217 pp > 4G #492` `67.8839%`)
+  - `3-STD = 77.5023%` | `D17 = 81.1690%` | `YT = 83.2323%` | `AL1 = 81.5444%` | `AL2 = 77.9303%` | `fl5 = 0.08247` | `Jdec5 = 0.08134` | `fps5 = 26.37` | `12,937` stp (`103,496` clips, `4.91 c/s`, `ssr=1`).
+- **100% ZT Purity & Forensic Audit**: `DONE` clean exit, `teacher.enabled=False`, `model_id='none'`, `feat=0`, `aff=0`, `t_stop=0`, `523` valid rows `metrics.jsonl` (`0` NaN/Inf, `0/523` teacher losses; `\x00` padding at `08:12Z` reboot boundary); `5/5` ckpts `Wave-47A strict=True OK` (`0` bad tensors, `1,547` keys). **HOLD `last.ckpt`** (step-divergence guard: `summary.json` evaluated `raw @12,937` in `last.ckpt` vs `best.ckpt @6,851`).
+- **Verbatim 9/9 SHAs**:
+  - `best.ckpt`: `731f36e80bd05ab8569caa73b42619998ffa8907ec1f09d94fe9073cf3cdcb3b`
+  - `last.ckpt`: `a59102949f4990cb176e31d20cf7598099f6228b001db5a0f0b5ad060d0bac77`
+  - `summary.json`: `6a38e8d8f7666654037a9136bdee0ee762da04d066e69a6dd4b14b9fd8b567e2`
+  - `resolved_config.json`: `3927af223a88483761246bda79c1a958c4b6e2fb82ef94edf5315484641658d5`
+  - `effective_config.yaml`: `1b7c2ef72d4c11115a98b27080c97a6bc1c257ec86727ee7bccd75e4ec7c2c94`
+  - `metrics.jsonl`: `a2f42f300079582ebf6c3cc9defd50e5b710f90486ab20bfd5c6129d39451b0e`
+  - `ema_soup_candidates/power_s015.ckpt`: `e5747698628118a8681f5897bdf97b8b0c9c81b6e1292a3fbb881914cb2b8bb3`
+  - `ema_soup_candidates/swa_85.ckpt`: `3814ede50f8e28048342a9f95ca3d275a7e864e2b8c6b863b1ce0bb937de27db`
+  - `ema_soup_candidates/swa_90.ckpt`: `102cb5ac1d8042f3d3ea04c28224dc3b514ad796aee9658a37e41796df94f019`
