@@ -2507,6 +2507,7 @@ class _LongRecordingEntry:
     valid_query_indices: np.ndarray
     unknown_void_local: frozenset[int]
     weight: float
+    frame_valid: np.ndarray | None = None  # known labels, including history before the first full query
 
 
 class LongRecordingWindowSampler:
@@ -3008,6 +3009,7 @@ class LongRecordingWindowSampler:
             valid_query_indices=q_cands,
             unknown_void_local=unknown_void_local,
             weight=float(weight),
+            frame_valid=known,
         )
         self.entries.append(entry)
         self.entries_by_domain.setdefault(entry.dataset_name, []).append(entry)

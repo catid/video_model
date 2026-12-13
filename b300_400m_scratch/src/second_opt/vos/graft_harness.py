@@ -1046,6 +1046,8 @@ def validate_donor_optimizer_state_dict(
                     if mk in st_entry and (not isinstance(m_t, torch.Tensor) or not torch.isfinite(m_t).all()):
                         raise ValueError(f"Invalid or nonfinite moment {mk!r} on {path!r} parameter {pid}")
                     if adam and m_t is not None and mk in adam_moments:
+                        if m_t.numel() > 1 and 0 in m_t.stride():
+                            raise ValueError(f"Zero-stride Adam moment {mk!r} on {path!r} parameter {pid}")
                         dtype = p_live.dtype if p_live.is_floating_point() else torch.float32
                         if m_t.dtype != dtype and not torch.isfinite(m_t.to(dtype)).all():
                             raise ValueError(f"Nonfinite {mk} after cast to {dtype} on {path!r} parameter {pid}")
@@ -1932,7 +1934,7 @@ class MatchedSequentialChunkSampler:
         self._active_episodes: dict[int, tuple[VideoObjectRecord, int, int, tuple[tuple[int, ...], ...]]] = {}
 
     def _draw_episode(
-        self, slot_idx: int, episode_counter: int, multi_chunk: bool
+        self, slot_idx: int, episode_counter: int, multi_chunk: bool, remaining: Mapping[str, int] | None = None,
     ) -> tuple[VideoObjectRecord, int, tuple[tuple[int, ...], ...]]:
         gen = torch.Generator(device="cpu")
         mix_seed = (
@@ -1946,7 +1948,14 @@ class MatchedSequentialChunkSampler:
         pool = self._long_records if multi_chunk else self.records
         if self._domain_pools:
             groups, probs = self._domain_pools[multi_chunk]
+            if remaining is not None:
+                eligible = torch.tensor([remaining[g[0].domain()] > 0 for g in groups], device="cpu")
+                probs = probs * eligible
+                if not probs.any():
+                    probs = eligible.double()
             pool = groups[int(torch.multinomial(probs, 1, generator=gen).item())]
+        elif remaining is not None and min(remaining.values()) <= 0:
+            pool = tuple(r for r in pool if remaining[r.domain()] > 0)
         rec = pool[int(torch.randint(0, len(pool), (1,), generator=gen).item())]
         aug_id = int(torch.randint(1, 1_000_000, (1,), generator=gen).item())
 
@@ -1969,8 +1978,13 @@ class MatchedSequentialChunkSampler:
                       for c in range(n_c)]
         return rec, aug_id, tuple(chunks)
 
-    def next_batch_assignments(self) -> list[StreamChunkAssignment]:
-        """Advance one step and return `batch_size` deterministic `StreamChunkAssignment`s."""
+    def next_batch_assignments(self, remaining: dict[str, int] | None = None) -> list[StreamChunkAssignment]:
+        """Advance one step, allocating from a private snapshot of available quotas."""
+        if remaining is not None:
+            needed = Counter(ep[0].domain() for ep in self._active_episodes.values())
+            if any(remaining[d] < count for d, count in needed.items()):
+                # Carry rows must share one chunk index and one bank layout.
+                self._active_episodes.clear()
         step_idx = self._cursor
         self._cursor += 1
         out: list[StreamChunkAssignment] = []
@@ -1979,15 +1993,17 @@ class MatchedSequentialChunkSampler:
             is_carry_slot = slot < self.carry_slots and self.num_chunks > 1
             ep = self._active_episodes.get(slot)
             if ep is None:
-                rec, aug_id, chunks = self._draw_episode(slot, step_idx, is_carry_slot)
+                rec, aug_id, chunks = self._draw_episode(slot, step_idx, is_carry_slot, remaining)
                 c_idx = 0
             else:
                 rec, aug_id, prev_c_idx, chunks = ep
                 c_idx = prev_c_idx + 1
                 if c_idx >= len(chunks):
-                    rec, aug_id, chunks = self._draw_episode(slot, step_idx, is_carry_slot)
+                    rec, aug_id, chunks = self._draw_episode(slot, step_idx, is_carry_slot, remaining)
                     c_idx = 0
 
+            if remaining is not None:
+                remaining[rec.domain()] -= 1
             if len(chunks) > 1 and c_idx + 1 < len(chunks):
                 self._active_episodes[slot] = (rec, aug_id, c_idx, chunks)
             else:
@@ -2052,6 +2068,32 @@ def _map_bank_rows(states: Sequence[Any], combine: Callable[[list[torch.Tensor]]
     })
 
 
+def _carry_span(entry: Any) -> int:
+    """Count contiguous, known frames from the prompt through an eligible query."""
+    import numpy as np
+
+    start, stop = entry.prompt_idx, entry.length
+    if start < 0 or start >= stop:
+        return 0
+    valid = getattr(entry, "frame_valid", None)
+    if valid is not None:
+        invalid = np.flatnonzero(~np.asarray(valid[start:stop], dtype=bool))
+        if invalid.size:
+            stop = start + int(invalid[0])
+    gaps = np.diff(entry.frame_timestamps[start:stop])
+    breaks = np.flatnonzero((gaps <= 0) | (gaps > getattr(entry, "cadence_tol", np.inf)))
+    if breaks.size:
+        stop = start + int(breaks[0]) + 1
+    queries = getattr(entry, "valid_query_indices", None)
+    if queries is not None:
+        # The index lists full-window endpoints only, in increasing order.
+        n = np.searchsorted(queries, stop)
+        if not n:
+            return 0
+        stop = int(queries[n - 1]) + 1
+    return stop - start
+
+
 class SequentialTrainingChunks:
     """Matched K=1 T16 batches from the trainer's quarantined long-recording index.
 
@@ -2076,18 +2118,20 @@ class SequentialTrainingChunks:
         self.manager = SequentialChunkCarryManager(rank=rank, carry_state_enabled=mode != "none")
         length = _episode_length(self.t, chunks, frontier)
         self.source = dataset.get_long_window_sampler(min_frames=length, t_out=length)
-        self.entries = {
-            e.record_id: e for e in self.source.entries
-            if e.length - e.prompt_idx >= length and e.prompt_idx >= 0
-            and (quota_pool is None or quota_pool.can_consume_domain(e.dataset_name))
-        }
-        self.records = [
-            VideoObjectRecord(json.dumps([e.dataset_name, e.recording_key, e.video, e.track_id]),
-                              e.record_id, e.length - e.prompt_idx, dataset_name=e.dataset_name)
-            for e in self.entries.values()
-        ]
+        self.entries = {}
+        self.records = []
+        for e in self.source.entries:
+            span = _carry_span(e)
+            if span < length:
+                continue
+            self.entries[e.record_id] = e
+            self.records.append(VideoObjectRecord(
+                json.dumps([e.dataset_name, e.recording_key, e.video, e.track_id]),
+                e.record_id, span, dataset_name=e.dataset_name,
+            ))
         if not self.records:
             raise ValueError(f"No eligible recordings with {length} ordered observations")
+        self.domains = {r.domain() for r in self.records}
         self.samplers: dict[int, MatchedSequentialChunkSampler] = {}
         self.cursor = 0
         self.pending: dict[int, tuple[Any, ...]] = {}
@@ -2167,24 +2211,40 @@ class SequentialTrainingChunks:
         # Use the requested fraction of eligible steps, independently of model RNG.
         return int((self.cursor + 1) * self.fraction) > int(self.cursor * self.fraction)
 
-    def _check_quota(self, extra: Sequence[str] = (), *, commit: bool = False) -> None:
+    def _remaining_quota(self, batch_size: int) -> dict[str, int] | None:
+        pool = self.quota_pool
+        if pool is None:
+            return None
+        pending = Counter(d for _, _, domains in self.pending.values() for d in domains)
+        remaining = {}
+        with getattr(pool, "_lock", contextlib.nullcontext()):
+            for dom in self.domains:
+                available = 0
+                if pool.can_consume_domain(dom):
+                    available = batch_size
+                    if getattr(pool, "capped", False):
+                        available = max(0, pool._rem_cap[pool._dom_name_to_idx[dom]] - pending[dom])
+                remaining[dom] = available
+        if sum(remaining.values()) < batch_size:
+            raise RuntimeError("Sequential carry domain quota exhausted for this batch")
+        return remaining
+
+    def _commit_quota(self) -> None:
         pool = self.quota_pool
         if pool is None:
             return
-        names = [d for _, _, domains in self.pending.values() for d in domains]
-        names.extend(extra)
-        # SharedManifestDomainCapPool exposes a single-draw check. Check aggregate
-        # capacity under its RLock, including a fresh preflight against prefetch at commit.
         with getattr(pool, "_lock", contextlib.nullcontext()):
-            for dom, count in Counter(names).items():
-                if not pool.can_consume_domain(dom) or (
-                    getattr(pool, "capped", False) and pool._rem_cap[pool._dom_name_to_idx[dom]] < count
-                ):
-                    raise RuntimeError(f"Sequential carry domain quota exhausted for {dom}")
-            if commit:
-                for dom in names:
-                    if not pool.try_consume_domain(dom):
+            if not self.manager._staged and getattr(pool, "capped", False):
+                # Never partially charge an unstaged batch. It can still be retried.
+                counts = Counter(d for _, _, domains in self.pending.values() for d in domains)
+                for dom, count in counts.items():
+                    if 0 < pool._rem_cap[pool._dom_name_to_idx[dom]] < count:
                         raise RuntimeError(f"Sequential carry domain quota exhausted for {dom}")
+            # Staged training has already stepped the optimizer. Prefetch can
+            # win the last clip, so charge only available slots, never overdraft.
+            for _, _, domains in self.pending.values():
+                for dom in domains:
+                    pool.try_consume_domain(dom)
 
     def _occlude(self, batch: Any, micro: int, chunk: int, n_new: int, prob: float,
                  visible: Any) -> None:
@@ -2215,7 +2275,7 @@ class SequentialTrainingChunks:
                 batch.ignore_pixel_mask[i, f].zero_()
 
     def draw(self, micro: int, batch_size: int, device: torch.device,
-             occ_aug_prob: float = 0.0) -> tuple[Any, dict[str, Any]]:
+             occ_aug_prob: float = 0.0, *, occ_void_absent_guard: bool = False) -> tuple[Any, dict[str, Any]]:
         import numpy as np
         from second_opt.vos.data import VOSBatch, unpack_bitmasks_torch
 
@@ -2227,43 +2287,42 @@ class SequentialTrainingChunks:
         if sampler.batch_size != batch_size:
             raise ValueError("Carry episode batch geometry changed")
         snapshot = sampler.state_dict()
-        assignments = sampler.next_batch_assignments()
-        c0 = assignments[0].chunk_idx
-        quota_domains = [self.entries[a.key.obj_id].dataset_name for a in assignments]
         try:
+            assignments = sampler.next_batch_assignments(self._remaining_quota(batch_size))
+            c0 = assignments[0].chunk_idx
+            quota_domains = [self.entries[a.key.obj_id].dataset_name for a in assignments]
             if self.frontier and any(a.chunk_idx != c0 for a in assignments):
                 raise ValueError("Sliding carry requires a uniform chunk_idx across the microbatch")
-            self._check_quota(quota_domains)
-        except (ValueError, RuntimeError):
+            ds = self.source.source_dataset
+            b, t, h, w = batch_size, self.t, ds.height, ds.width
+            n_new = self.frontier if self.frontier and c0 else t - 1
+            rgb = np.empty((b, t, h, w, 3), dtype=np.uint8)
+            masks = np.zeros((b, t, h, ds.packed_w), dtype=np.uint8)
+            ignore = np.zeros_like(masks)
+            distractor = np.zeros_like(masks)
+            valid = np.empty((b, t), dtype=np.uint8)
+            present = np.empty_like(valid)
+            weights, domains, rows = [], [], []
+            for i, a in enumerate(assignments):
+                e = self.entries[a.key.obj_id]
+                idx = np.asarray(a.frame_indices, dtype=np.int64) + e.prompt_idx
+                idx[0] = e.prompt_idx
+                has_ig, has_dist, weight, domain = self.source.read_entry_window_into(
+                    e, idx, rgb[i], masks[i], valid[i], present[i], ignore[i], distractor_out=distractor[i]
+                )
+                if not has_ig:
+                    ignore[i].fill(0)
+                if not has_dist:
+                    distractor[i].fill(0)
+                weights.append(weight)
+                domains.append(domain)
+                key = ChunkStreamKey(a.key.video_id, a.key.obj_id, a.key.aug_id, self.rank, micro * b + i)
+                frontier_ts = e.frame_timestamps[idx[t - n_new:]].tolist()
+                rows.append((key, frontier_ts, a.chunk_idx))
+        except Exception:
             sampler.load_state_dict(snapshot)
             raise
-        ds = self.source.source_dataset
-        b, t, h, w = batch_size, self.t, ds.height, ds.width
-        n_new = self.frontier if self.frontier and c0 else t - 1
-        rgb = np.empty((b, t, h, w, 3), dtype=np.uint8)
-        masks = np.zeros((b, t, h, ds.packed_w), dtype=np.uint8)
-        ignore = np.zeros_like(masks)
-        distractor = np.zeros_like(masks)
-        valid = np.empty((b, t), dtype=np.uint8)
-        present = np.empty_like(valid)
-        weights, domains, rows = [], [], []
-        for i, assignment in enumerate(assignments):
-            a = assignment
-            e = self.entries[a.key.obj_id]
-            idx = np.asarray(a.frame_indices, dtype=np.int64) + e.prompt_idx
-            idx[0] = e.prompt_idx
-            has_ig, has_dist, weight, domain = self.source.read_entry_window_into(
-                e, idx, rgb[i], masks[i], valid[i], present[i], ignore[i], distractor_out=distractor[i]
-            )
-            if not has_ig:
-                ignore[i].fill(0)
-            if not has_dist:
-                distractor[i].fill(0)
-            weights.append(weight)
-            domains.append(domain)
-            key = ChunkStreamKey(a.key.video_id, a.key.obj_id, a.key.aug_id, self.rank, micro * b + i)
-            frontier_ts = e.frame_timestamps[idx[t - n_new:]].tolist()
-            rows.append((key, frontier_ts, a.chunk_idx))
+
         def unpack(x: Any) -> torch.Tensor:
             return unpack_bitmasks_torch(torch.as_tensor(x, device=device), width=w).unsqueeze(2)
 
@@ -2292,10 +2351,17 @@ class SequentialTrainingChunks:
             batch.supervise_frame_mask[:, 1:t - n_new] = False
         if occ_aug_prob and c0:
             # Select on the host from the source masks to avoid a device sync.
-            packed = masks[:, -n_new:]
+            ignored = ignore[:, -n_new:]
+            # Match the writer's foreground test. A label hidden entirely by
+            # void pixels is never evidence for a synthetic absence.
+            packed = masks[:, -n_new:] & ~ignored
             if w % 8:
-                packed[..., -1] &= (1 << (w % 8)) - 1
+                tail = (1 << (w % 8)) - 1
+                packed[..., -1] &= tail
+                ignored[..., -1] &= tail
             visible = present[:, -n_new:].astype(bool) & packed.any(axis=(2, 3))
+            if occ_void_absent_guard:
+                visible &= ~ignored.any(axis=(2, 3))
             self._occlude(batch, micro, c0, n_new, occ_aug_prob, visible)
         self.pending[micro] = (snapshot, rows, quota_domains)
         kwargs = {}
@@ -2320,7 +2386,16 @@ class SequentialTrainingChunks:
             for micro, (snapshot, _, _) in self.pending.items():
                 self.samplers[micro].load_state_dict(snapshot)
         else:
-            self._check_quota(commit=True)
+            self._commit_quota()
+            # Retire displaced episodes only on commit, keeping skipped draws retryable.
+            for snapshot, rows, _ in self.pending.values():
+                for slot, old in snapshot["active_episodes"].items():
+                    key, _, chunk = rows[slot]
+                    if chunk == 0:
+                        rec = old["record"]
+                        prior = ChunkStreamKey(rec["video_id"], rec["obj_id"], old["aug_id"], self.rank, key.stream_idx)
+                        if prior != key:
+                            self.manager.reset_stream(prior)
             self.manager.commit_step()
             self.cursor += 1
             for _, rows, _ in self.pending.values():

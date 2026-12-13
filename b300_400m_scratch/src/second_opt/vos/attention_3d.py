@@ -7495,6 +7495,11 @@ class FlashAttention3D(nn.Module, _RoPECacheMixin):
         # A packed value can have exactly the full grid length. A caller that
         # copied the tensor can supply the layout explicitly after the copy.
         layout = v0_layout if v0_layout is not None else getattr(v0_resid, "v0_layout", None)
+        geometry = getattr(v0_resid, "_topk_geometry", None)
+        if geometry is not None and (geometry[3] or layout == "packed_topk"):
+            if geometry != (thw, R, s, self.asym_kv_topk_k) or k_eff != min(geometry[3], HW):
+                raise ValueError("Packed v0_resid geometry differs from the current TopK layout")
+            layout = "packed_topk"
         if layout == "packed_topk":
             if L_v0 != L_topk:
                 raise ValueError(f"Packed v0_resid length {L_v0} != expected {L_topk}")
@@ -7713,10 +7718,11 @@ class FlashAttention3D(nn.Module, _RoPECacheMixin):
         def returned_kv(k_ret: torch.Tensor, v_ret: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
             # Keep the two-tensor API, including callers that retain only kv[1].
             # Save the producer geometry instead of retaining a quadratic mask.
-            if packed_topk or L_kv != L:
+            if thw is not None:
                 # Either tensor may be copied independently, losing its Python attributes.
                 topk = self.asym_kv_topk_k if packed_topk else 0
-                k_ret._topk_geometry = v_ret._topk_geometry = (thw, n_prefix_tokens, self.asym_kv_stride, topk)
+                stride = self.asym_kv_stride if packed_topk or L_kv != L else 1
+                k_ret._topk_geometry = v_ret._topk_geometry = (thw, n_prefix_tokens, stride, topk)
             if packed_topk:
                 v_ret.v0_layout = "packed_topk"
             return k_ret, v_ret
@@ -7932,7 +7938,8 @@ class FlashAttention3D(nn.Module, _RoPECacheMixin):
                 if geometry is not None and v_geometry is not None and geometry != v_geometry:
                     raise ValueError("Conflicting external_kv geometry")
                 geometry = geometry or v_geometry
-                if geometry is not None:
+                dense = geometry == (thw, n_prefix_tokens, 1, 0)
+                if geometry is not None and not dense:
                     grid, prefix, stride, topk = geometry
                     if (thw is not None and grid != thw) or prefix != n_prefix_tokens:
                         raise ValueError("Packed external_kv grid or prefix differs from the query")
@@ -7940,7 +7947,11 @@ class FlashAttention3D(nn.Module, _RoPECacheMixin):
                     if allowed.shape[-2:] != (L, k.shape[1]) or k.shape[1] != v.shape[1]:
                         raise ValueError("Packed external_kv lengths disagree with producer geometry")
                     attn_mask = self._restrict_mask(attn_mask, allowed)
-                elif L != k.shape[1] or L != v.shape[1] or getattr(v, "v0_layout", None) == "packed_topk":
+                elif (L != k.shape[1] or L != v.shape[1] or getattr(v, "v0_layout", None) == "packed_topk"
+                      or (not dense and self.asym_kv_pool and self.asym_kv_topk_k > 0
+                          and thw is not None and thw[0] > 1)):
+                    # A packed pair can be exactly as wide as the dense grid. Two
+                    # copies lose both tags, so token causality would be unsafe.
                     raise ValueError("Causal packed external_kv requires producer geometry")
                 elif attn_mask is not None:
                     allowed = self._dense_causal_mask(thw, n_prefix_tokens, L, x.device)
@@ -8009,7 +8020,7 @@ class FlashAttention3D(nn.Module, _RoPECacheMixin):
                         # to see later frames. Keep those masks unchanged per head.
                         first_end = n_prefix_tokens + thw[1] * thw[2]
                         future = attn_mask[..., n_prefix_tokens:first_end, first_end:]
-                        visible = future if future.dtype == torch.bool else (torch.isfinite(future) & (future > -1e4))
+                        visible = future if future.dtype == torch.bool else (torch.isfinite(future) & (future > -100.0))
                         allowed = allowed | visible.any(dim=(-2, -1), keepdim=True)
                     attn_mask = self._restrict_mask(attn_mask, allowed)
                 x_kv, kv_cos_sin, topk_idx = self.build_asym_kv_topk(

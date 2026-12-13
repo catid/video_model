@@ -2848,6 +2848,22 @@ def _resolve_max_t16_mbs(
 _ZCLIP_FORK_ATTRS: tuple[str, ...] = ("_step", "_step_buf", "_mu", "_var")
 
 
+def _snapshot_zclip_stats(zclip: Any) -> list[tuple[Any, int, torch.Tensor, torch.Tensor, torch.Tensor]]:
+    """Keep speculative running statistics on their original device until the rank vote."""
+    if zclip is None:
+        return []
+    sides = (zclip.muon, zclip.adamw) if getattr(zclip, "is_g18_decoupled", False) else (zclip,)
+    return [(z, z._step, z._step_buf.clone(), z._mu.clone(), z._var.clone()) for z in sides]
+
+
+def _restore_zclip_stats(snapshot: list[tuple[Any, int, torch.Tensor, torch.Tensor, torch.Tensor]]) -> None:
+    for z, step, step_buf, mu, var in snapshot:
+        z._step = step
+        z._step_buf.copy_(step_buf)
+        z._mu.copy_(mu)
+        z._var.copy_(var)
+
+
 def _zclip_fork_state(zclip: Any) -> dict[str, Any] | None:
     if zclip is None:
         return None
@@ -3135,12 +3151,17 @@ def _load_optimizer_fork_state(
     return loaded, fresh
 
 
+def _graft_schedule_signature(origin: int, args: argparse.Namespace) -> tuple[int, float, float, int, int]:
+    return (origin, args.graft_donor_lr_scale, args.graft_donor_router_lr_scale,
+            args.graft_phase1_freeze_steps, args.graft_cooldown_steps)
+
+
 def _assert_uniform_fork_optimizer_leaves(
     ctx: Any,
     opt_loaded: list[str],
     opt_fresh: list[str],
     *,
-    graft_schedule: tuple[int, float, int, int] | None = None,
+    graft_schedule: tuple[int, float, float, int, int] | None = None,
 ) -> None:
     """Verify every DDP rank restored the same optimizer leaves and active graft schedule."""
     if not (getattr(ctx, "is_distributed", False) and dist.is_available() and dist.is_initialized()):
@@ -17331,8 +17352,7 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                 opt_loaded, opt_fresh = _load_optimizer_fork_state(optimizer, raw_opt_leaves)
             _assert_uniform_fork_optimizer_leaves(
                 ctx, opt_loaded, opt_fresh,
-                graft_schedule=(graft_origin, args.graft_donor_lr_scale, args.graft_phase1_freeze_steps,
-                                args.graft_cooldown_steps) if fork_allow_graft_req else None,
+                graft_schedule=_graft_schedule_signature(graft_origin, args) if fork_allow_graft_req else None,
             )
             with _ForkSyncPhase(ctx, "resume state restore"):
                 # [Patch-P6C P1 #1] Resolve Continual-WSD retarget BEFORE `fork_progress_r`,
@@ -18951,6 +18971,7 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                 if carry_step:
                     batch, carry_kwargs = chunk_stream.draw(
                         micro_step, cur_target_mbs, ctx.device,
+                        occ_void_absent_guard=True,
                         occ_aug_prob=_compute_t16_occ_aug_prob_for_step(
                             carry_occ_prob, carry_occ_floor, in_aug_cd=in_aug_cd, remain=cd_remain,
                         ),
@@ -19427,6 +19448,9 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                     raw_model, ctx.world_size, bf16_compress=use_bf16_allreduce
                 )
 
+            graft_opt = getattr(optimizer, "graft_opt", None)
+            can_skip = graft_opt is not None or chunk_stream is not None
+            zclip_snapshot = _snapshot_zclip_stats(zclip) if can_skip else []
             grad_norm_t: torch.Tensor | None = None
             if zclip is not None:
                 if ddp_hook_state is not None and zclip_accepts_hook_state:
@@ -19527,8 +19551,7 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                 # F4 (`#670`) + Gen 9 A4 (`#808`): pre-capture W3-1a timed CG on step == 4 & profile on flush steps!
                 optimizer.set_profile_timings(profile_opt_this_step)  # type: ignore[attr-defined]
 
-            graft_opt = getattr(optimizer, "graft_opt", None)
-            _step_nonfinite = (graft_opt is not None or chunk_stream is not None) and _graft.skip_training_step(
+            _step_nonfinite = can_skip and _graft.skip_training_step(
                 graft_opt, raw_model, loss_accum, grad_norm_slot, clip_scale_slot, zclip, zclip_pass1_fused,
                 distributed=ctx.is_distributed,
             )
@@ -19540,6 +19563,7 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                 step, total_steps, ema_step_offset
             )
             if _step_nonfinite:
+                _restore_zclip_stats(zclip_snapshot)
                 if graft_opt is not None:
                     graft_opt.record_skip()
                 opt_resolver = lambda: {k: 0.0 for k in TIMING_KEYS}
