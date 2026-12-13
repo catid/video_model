@@ -48,7 +48,7 @@ def test_19_causal_topk(k, direct):
     x = torch.randn(1, 4, 2, 2, 16, requires_grad=True)
 
     def run(v):
-        kw = dict(salience_map=v[..., 0], return_kv=True, v0_resid=v.reshape(1, 16, 2, 8))
+        kw = dict(salience_map=v[..., 0], return_kv=True, v0_resid=v.reshape(1, 16, 2, 8), v0_layout="dense")
         if direct:
             mask = block._get_block_causal_mask(4, 4, v.device)
             if k != 3:

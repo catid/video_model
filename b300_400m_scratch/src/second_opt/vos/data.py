@@ -2508,6 +2508,7 @@ class _LongRecordingEntry:
     unknown_void_local: frozenset[int]
     weight: float
     frame_valid: np.ndarray | None = None  # known labels, including history before the first full query
+    frame_present: np.ndarray | None = None  # known visible frames (`present > 0 & known`) for valid carry prompts
 
 
 class LongRecordingWindowSampler:
@@ -3010,6 +3011,7 @@ class LongRecordingWindowSampler:
             unknown_void_local=unknown_void_local,
             weight=float(weight),
             frame_valid=known,
+            frame_present=pres,
         )
         self.entries.append(entry)
         self.entries_by_domain.setdefault(entry.dataset_name, []).append(entry)

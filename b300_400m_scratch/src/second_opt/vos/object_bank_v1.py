@@ -396,7 +396,8 @@ class RevisedTBank1MidBranch(nn.Module):
         drm_slots: int = 8,
         part_ema_rate: float = 0.03,
         margin_tau: float = 4.0,
-        prov_neg_weight: float = 0.15,
+        prov_neg_weight: float | None = None,
+        objbank_v11_gates: bool = False,
         init_seed: int = 20261211,
     ) -> None:
         super().__init__()
@@ -418,7 +419,12 @@ class RevisedTBank1MidBranch(nn.Module):
         self.drm_slots: int = int(drm_slots)
         self.part_ema_rate: float = float(part_ema_rate)
         self.margin_tau: float = float(margin_tau)
-        self.prov_neg_weight: float = float(prov_neg_weight)
+        self.objbank_v11_gates: bool = bool(objbank_v11_gates)
+        self.prov_neg_weight: float = (
+            (0.0 if self.objbank_v11_gates else 0.15)
+            if prov_neg_weight is None
+            else float(prov_neg_weight)
+        )
 
         self.enable_pos_bank: bool = norm_mode in ("pos_bank", "pos_provisional_drm", "pos_drm_presence")
         self.enable_drm_bank: bool = norm_mode in ("pos_provisional_drm", "pos_drm_presence")
@@ -651,9 +657,12 @@ class RevisedTBank1MidBranch(nn.Module):
                 drm_v = bank_state.drm_valid.detach().to(device=x_f.device, dtype=torch.bool)
                 drm_s = bank_state.drm_strength.detach().to(device=x_f.device, dtype=torch.float32).clamp(0.0, 1.0)
 
+                # When `prov_neg_weight <= 0.0`, mask provisional negatives completely out of both
+                # spherical margin and cross-attention so unconfirmed slots cannot dilute attention.
+                prov_v_eff = prov_v if self.prov_neg_weight > 0.0 else torch.zeros_like(prov_v)
                 neg_protos_all = torch.cat([prov_n, drm_n], dim=1)
-                neg_valid_all = torch.cat([prov_v, drm_v], dim=1)
-                prov_w = torch.full((BK, prov_n.shape[1]), self.prov_neg_weight, device=x_f.device, dtype=torch.float32)
+                neg_valid_all = torch.cat([prov_v_eff, drm_v], dim=1)
+                prov_w = torch.full((BK, prov_n.shape[1]), max(0.0, self.prov_neg_weight), device=x_f.device, dtype=torch.float32)
                 neg_weights_all = torch.cat([prov_w, drm_s], dim=1)
 
             s_pos_flat, s_neg_flat, margin_flat = _unit_margin(
@@ -1190,6 +1199,8 @@ def build_mid_object_bank(
     prov_neg_slots: int = 6,
     drm_slots: int = 8,
     part_ema_rate: float = 0.03,
+    prov_neg_weight: float | None = None,
+    objbank_v11_gates: bool = False,
 ) -> RevisedTBank1MidBranch | None:
     norm_mode = normalize_objbank_mode(mode)
     if not uses_mid_objbank(norm_mode):
@@ -1204,6 +1215,8 @@ def build_mid_object_bank(
         prov_neg_slots=prov_neg_slots,
         drm_slots=drm_slots,
         part_ema_rate=part_ema_rate,
+        prov_neg_weight=prov_neg_weight,
+        objbank_v11_gates=objbank_v11_gates,
     )
 
 
@@ -1226,12 +1239,22 @@ def build_decoder_object_bank(
 
 @torch.no_grad()
 def purge_anchor_colliding_negatives(
-    state: ObjectBankState, max_anchor_sim_cap: float = 0.80, *, anchor_mask: torch.Tensor | None = None,
+    state: ObjectBankState,
+    max_anchor_sim_cap: float = 0.80,
+    *,
+    anchor_mask: torch.Tensor | None = None,
+    include_live_positives: bool = False,
+    live_pos_sim_cap: float = 0.72,
 ) -> None:
-    """Clear negative slots matching immutable anchors, including their bookkeeping."""
+    """Clear negative slots colliding with immutable anchors (and optionally live recent/long positives)."""
     anchors = torch.cat((state.prompt_proto, state.immutable_part_protos), dim=1)
     if anchor_mask is None:
         anchor_mask = torch.cat((state.prompt_valid, state.part_valid), dim=1)
+    live_pos: torch.Tensor | None = None
+    live_mask: torch.Tensor | None = None
+    if include_live_positives:
+        live_pos = torch.cat((state.recent_protos, state.long_protos), dim=1)
+        live_mask = torch.cat((state.recent_valid, state.long_valid), dim=1)
     for protos, valid, strength, age, centroid in (
         (state.drm_protos, state.drm_valid, state.drm_strength, state.drm_age, None),
         (state.prov_neg_protos, state.prov_neg_valid, state.prov_neg_count,
@@ -1239,6 +1262,9 @@ def purge_anchor_colliding_negatives(
     ):
         sims = protos @ anchors.transpose(1, 2)
         purge = valid & ((sims > max_anchor_sim_cap) & anchor_mask[:, None, :]).any(dim=-1)
+        if live_pos is not None and live_mask is not None and live_pos.shape[1] > 0:
+            pos_sims = protos @ live_pos.transpose(1, 2)
+            purge = purge | (valid & ((pos_sims >= float(live_pos_sim_cap)) & live_mask[:, None, :]).any(dim=-1))
         valid &= ~purge
         protos.masked_fill_(purge.unsqueeze(-1), 0)
         strength.masked_fill_(purge, 0)
@@ -1274,24 +1300,34 @@ def update_object_bank_post_chunk(
     prov_neg_slots: int = 6,
     drm_slots: int = 8,
     part_ema_rate: float = 0.03,
-    min_confirm_obs: int = 2,
+    min_confirm_obs: int | None = None,
     prov_neg_ttl: int = 12,
     max_anchor_sim_cap: float = 0.80,
+    max_pos_sim_cap: float = 0.78,
     cancel_reacq_sim: float = 0.72,
-    drm_decay: float = 0.96,
+    drm_decay: float | None = None,
     min_long_gap: int = 4,
     objbank_update_last_n: int | None = None,
+    objbank_v11_gates: bool = False,
 ) -> ObjectBankState | None:
     """Chronological post-chunk bank writer returning a freshly cloned+detached `ObjectBankState`.
 
     Never mutates `incoming_state` in-place, never runs during activation-checkpoint replay,
-    and implements provisional multi-observation DRM confirmation + cancel-on-reacquisition.
+    and implements provisional multi-observation DRM confirmation + unconditional cancel-on-positive-write.
     Slot zero is always the GT prompt. Training defaults to all T-1 query frames.
     Streaming writes only [T-n, T) and counts new observations, never window positions.
     """
     norm_mode = normalize_objbank_mode(mode)
     if norm_mode == "none" or is_checkpoint_or_aux_replay_active():
         return clone_detached_tree(incoming_state) if incoming_state is not None else None
+
+    v11 = bool(objbank_v11_gates)
+    eff_min_confirm_obs = (3 if v11 else 2) if min_confirm_obs is None else int(min_confirm_obs)
+    eff_drm_decay = (0.90 if v11 else 0.96) if drm_decay is None else float(drm_decay)
+    eff_anchor_cap = min(float(max_anchor_sim_cap), 0.78) if v11 else float(max_anchor_sim_cap)
+    # Enforce symmetric live positive-vs-negative separation against `recent`/`long` positives
+    # so a negative cannot be re-staged/reinforced/promoted at or above the 0.72 purge threshold!
+    eff_pos_cap = min(eff_anchor_cap, float(max_pos_sim_cap), float(cancel_reacq_sim))
 
     # Keep only the frontier at full resolution. The smaller auxiliary tensors
     # retain window indices, so t_i = start + offset throughout the writer.
@@ -1371,7 +1407,7 @@ def update_object_bank_post_chunk(
         s_pos_dec = dec_out["s_pos_map"].detach().float().reshape(BK, T, H4 * W4)
         for offset, t_i in enumerate(range(start, T)):
             if state.dec_comp_strength is not None and state.dec_comp_valid is not None:
-                state.dec_comp_strength.mul_(drm_decay)
+                state.dec_comp_strength.mul_(eff_drm_decay)
                 state.dec_comp_valid &= state.dec_comp_strength >= 0.15
             bg_cand_w = (1.0 - p_s4[:, offset]) * (s_pos_dec[:, t_i] > 0.35).float()
             bg_mass = bg_cand_w.sum(dim=-1, keepdim=True)
@@ -1387,7 +1423,7 @@ def update_object_bank_post_chunk(
                         continue
                     cand = _safe_l2_norm_fp32(cand).squeeze(0)
                     if bool(state.dec_fg_valid[b_i, 0].item()) and state.dec_fg_proto is not None:
-                        if float(torch.dot(cand, state.dec_fg_proto[b_i, 0]).item()) > max_anchor_sim_cap:
+                        if float(torch.dot(cand, state.dec_fg_proto[b_i, 0]).item()) > eff_anchor_cap:
                             continue
                     # Insert into the lowest-strength competitor slot.
                     inval = (~state.dec_comp_valid[b_i]).nonzero(as_tuple=False)
@@ -1412,10 +1448,16 @@ def update_object_bank_post_chunk(
     state.immutable_part_protos = torch.where(seed_parts.unsqueeze(-1), parts, state.immutable_part_protos)
     state.slow_part_protos = torch.where(seed_parts.unsqueeze(-1), parts, state.slow_part_protos)
     state.part_valid |= seed_parts
-    # A previously missing anchor can invalidate older negatives even on a
-    # prompt-only call. Recheck only newly seeded anchors in each batch row.
+    # A previously missing anchor or pre-existing contradictory live positive can invalidate
+    # older negatives even on a prompt-only call.
     if incoming_state is not None and norm_mode in ("pos_provisional_drm", "pos_drm_presence"):
-        purge_anchor_colliding_negatives(state, max_anchor_sim_cap, anchor_mask=torch.cat((seed, seed_parts), dim=1))
+        purge_anchor_colliding_negatives(
+            state,
+            eff_anchor_cap,
+            anchor_mask=torch.cat((seed, seed_parts), dim=1),
+            include_live_positives=True,
+            live_pos_sim_cap=eff_pos_cap,
+        )
     if n == 0:
         return state
 
@@ -1459,6 +1501,13 @@ def update_object_bank_post_chunk(
     N = Hp * Wp
 
     p_s16 = F.interpolate(torch.sigmoid(ml_bkt).reshape(BK * n, 1, H, W), size=(Hp, Wp), mode="area").reshape(BK, n, N)
+    hard_fg_s16 = (
+        F.interpolate(
+            (ml_bkt > 0.0).float().reshape(BK * n, 1, H, W), size=(Hp, Wp), mode="area"
+        ).reshape(BK, n, N)
+        if v11
+        else None
+    )
     ys = torch.linspace(-1.0, 1.0, Hp, device=w_tok.device, dtype=torch.float32)
     xs = torch.linspace(-1.0, 1.0, Wp, device=w_tok.device, dtype=torch.float32)
     yy, xx = torch.meshgrid(ys, xs, indexing="ij")
@@ -1485,13 +1534,21 @@ def update_object_bank_post_chunk(
                         state.prov_neg_count[b_i] = torch.where(
                             expired, torch.zeros_like(state.prov_neg_count[b_i]), state.prov_neg_count[b_i]
                         )
+                        state.prov_neg_age[b_i] = torch.where(
+                            expired, torch.zeros_like(state.prov_neg_age[b_i]), state.prov_neg_age[b_i]
+                        )
+                        state.prov_neg_centroid[b_i] = torch.where(
+                            expired.unsqueeze(-1),
+                            torch.zeros_like(state.prov_neg_centroid[b_i]),
+                            state.prov_neg_centroid[b_i],
+                        )
                         state.prov_neg_protos[b_i] = torch.where(
                             expired.unsqueeze(-1),
                             torch.zeros_like(state.prov_neg_protos[b_i]),
                             state.prov_neg_protos[b_i],
                         )
                 if bool(state.drm_valid[b_i].any().item()):
-                    state.drm_strength[b_i].mul_(float(drm_decay))
+                    state.drm_strength[b_i].mul_(eff_drm_decay)
                     state.drm_age[b_i] = torch.where(
                         state.drm_valid[b_i], state.drm_age[b_i] + 1, state.drm_age[b_i]
                     )
@@ -1501,13 +1558,16 @@ def update_object_bank_post_chunk(
                         state.drm_strength[b_i] = torch.where(
                             evict_drm, torch.zeros_like(state.drm_strength[b_i]), state.drm_strength[b_i]
                         )
+                        state.drm_age[b_i] = torch.where(
+                            evict_drm, torch.zeros_like(state.drm_age[b_i]), state.drm_age[b_i]
+                        )
                         state.drm_protos[b_i] = torch.where(
                             evict_drm.unsqueeze(-1),
                             torch.zeros_like(state.drm_protos[b_i]),
                             state.drm_protos[b_i],
                         )
 
-            # 2. Evaluate foreground candidate & positive admission / cancel-on-reacquisition
+            # 2. Evaluate foreground candidate & positive admission / unconditional negative purge
             if not bool(frame_eligible[b_i, t_i]):
                 continue
             fg_w = p_s16[b_i, offset]
@@ -1517,11 +1577,20 @@ def update_object_bank_post_chunk(
             adm_p = float(admit_p[b_i, t_i].item())
             q_rel = 0.40 * occ_p + 0.35 * iou_p + 0.25 * adm_p
 
+            if hard_fg_s16 is not None:
+                hard_fg_cell = hard_fg_s16[b_i, offset]
+                hard_fg_mass = float(hard_fg_cell.sum().item())
+                has_fg_support = (hard_fg_mass >= 0.25) and (fg_mass >= 0.25)
+                fg_w_pool = fg_w * (hard_fg_cell > 0.0).float() if has_fg_support else fg_w
+            else:
+                has_fg_support = fg_mass > 1e-3
+                fg_w_pool = fg_w
+
             z_frame = w_tok[b_i, t_i].reshape(N, D_b)
             s_anc = -1.0
             c_pos = torch.zeros((D_b,), device=w_tok.device, dtype=torch.float32)
-            if fg_mass > 1e-3:
-                raw_pos = fg_w @ z_frame
+            if has_fg_support and float(fg_w_pool.sum().item()) > 1e-3:
+                raw_pos = fg_w_pool @ z_frame
                 if not bool(_valid_descriptor(raw_pos)):
                     continue
                 c_pos = _safe_l2_norm_fp32(raw_pos)
@@ -1534,12 +1603,35 @@ def update_object_bank_post_chunk(
                 if anc_sims:
                     s_anc = max(anc_sims)
 
-            if fg_mass > 1e-3 and occ_p >= 0.48 and q_rel >= 0.42 and s_anc >= 0.30:
+            if v11:
+                admit_recent = (
+                    has_fg_support
+                    and occ_p >= 0.55
+                    and iou_p >= 0.40
+                    and adm_p >= 0.35
+                    and q_rel >= 0.42
+                    and s_anc >= 0.30
+                )
+                admit_long = (
+                    occ_p >= 0.70
+                    and iou_p >= 0.55
+                    and adm_p >= 0.50
+                    and q_rel >= 0.50
+                    and s_anc >= 0.42
+                )
+            else:
+                admit_recent = fg_mass > 1e-3 and occ_p >= 0.48 and q_rel >= 0.42 and s_anc >= 0.30
+                admit_long = occ_p >= 0.58 and q_rel >= 0.50 and s_anc >= 0.42
+
+            pos_accepted = False
+            if admit_recent:
+                pos_accepted = True
                 state.occ_streak[b_i] = 0
 
-                # Cancel-on-reacquisition: immediately purge any provisional or confirmed negative
-                # that collides with a confidently reacquired positive target!
-                if enable_drm and occ_p >= 0.55 and s_anc >= 0.45:
+                # Unconditional cancel-on-positive-write (PR-2G): purge ANY colliding provisional
+                # or confirmed negative on every accepted positive write so contradictory live
+                # positive+negative memory is impossible!
+                if enable_drm:
                     if bool(state.prov_neg_valid[b_i].any().item()):
                         sims_pn = state.prov_neg_protos[b_i] @ c_pos
                         cancel_pn = state.prov_neg_valid[b_i] & (sims_pn >= float(cancel_reacq_sim))
@@ -1547,6 +1639,14 @@ def update_object_bank_post_chunk(
                             state.prov_neg_valid[b_i] = state.prov_neg_valid[b_i] & (~cancel_pn)
                             state.prov_neg_count[b_i] = torch.where(
                                 cancel_pn, torch.zeros_like(state.prov_neg_count[b_i]), state.prov_neg_count[b_i]
+                            )
+                            state.prov_neg_age[b_i] = torch.where(
+                                cancel_pn, torch.zeros_like(state.prov_neg_age[b_i]), state.prov_neg_age[b_i]
+                            )
+                            state.prov_neg_centroid[b_i] = torch.where(
+                                cancel_pn.unsqueeze(-1),
+                                torch.zeros_like(state.prov_neg_centroid[b_i]),
+                                state.prov_neg_centroid[b_i],
                             )
                             state.prov_neg_protos[b_i] = torch.where(
                                 cancel_pn.unsqueeze(-1),
@@ -1560,6 +1660,9 @@ def update_object_bank_post_chunk(
                             state.drm_valid[b_i] = state.drm_valid[b_i] & (~cancel_dn)
                             state.drm_strength[b_i] = torch.where(
                                 cancel_dn, torch.zeros_like(state.drm_strength[b_i]), state.drm_strength[b_i]
+                            )
+                            state.drm_age[b_i] = torch.where(
+                                cancel_dn, torch.zeros_like(state.drm_age[b_i]), state.drm_age[b_i]
                             )
                             state.drm_protos[b_i] = torch.where(
                                 cancel_dn.unsqueeze(-1),
@@ -1580,7 +1683,7 @@ def update_object_bank_post_chunk(
                     state.recent_valid[b_i, -1] = True
 
                 # Diversity-ranked long-term positive bank admission (with enforced `min_long_gap`)
-                if state.long_protos.shape[1] > 0 and occ_p >= 0.58 and q_rel >= 0.50 and s_anc >= 0.42:
+                if state.long_protos.shape[1] > 0 and admit_long:
                     lv = state.long_valid[b_i]
                     gap_ok = True
                     novelty = 1.0
@@ -1613,8 +1716,27 @@ def update_object_bank_post_chunk(
 
             # 3. Provisional multi-observation DRM hard-negative mining
             if enable_drm and state.prov_neg_protos.shape[1] > 0:
+                if v11 and not (occ_p >= 0.60 and has_fg_support):
+                    continue
                 sp_frame = s_pos_map[b_i, t_i].reshape(N)
-                bg_w = (1.0 - fg_w) * (sp_frame > 0.30).float() * torch.relu(sp_frame)
+                if v11:
+                    # Hard 5x5 binary exclusion around foreground support (`hard_fg_s16 > 0` or `fg_w >= 0.5`)
+                    # so moderate foreground logits (e.g. 4.0) NEVER leak positive weight inside the halo!
+                    fg_bin = (
+                        (hard_fg_s16[b_i, offset] > 0.0)
+                        if hard_fg_s16 is not None
+                        else (fg_w >= 0.5)
+                    ).float()
+                    fg_excl = F.max_pool2d(
+                        fg_bin.reshape(1, 1, Hp, Wp), kernel_size=5, stride=1, padding=2
+                    ).reshape(N) > 0.0
+                    bg_w = torch.where(
+                        fg_excl,
+                        torch.zeros_like(fg_w),
+                        (1.0 - fg_w).clamp_min(0.0) * (sp_frame > 0.30).float() * torch.relu(sp_frame),
+                    )
+                else:
+                    bg_w = (1.0 - fg_w) * (sp_frame > 0.30).float() * torch.relu(sp_frame)
                 bg_mass = float(bg_w.sum().item())
                 if bg_mass > 1e-2:
                     raw_neg = bg_w @ z_frame
@@ -1624,11 +1746,26 @@ def update_object_bank_post_chunk(
                     c_cent = (bg_w.unsqueeze(0) @ coords_flat).squeeze(0) / bg_mass
 
                     # Normalizing a blend can raise its cosine above BOTH inputs.
+                    # Reject collisions against ALL valid positive memory (anchors + recent + long)
+                    # AND preserve the legacy recognizable-foreground veto when admission fails!
                     anchors = torch.cat((state.prompt_proto[b_i], state.immutable_part_protos[b_i]))
                     anchors = anchors[torch.cat((state.prompt_valid[b_i], state.part_valid[b_i]))]
-                    if (not anchors.size(0) or not bool((anchors @ d_cand).amax() <= max_anchor_sim_cap)
-                            or (occ_p >= 0.55 and s_anc >= 0.45
-                                and float(torch.dot(d_cand, c_pos)) >= cancel_reacq_sim)):
+                    pos_mem = torch.cat((state.recent_protos[b_i], state.long_protos[b_i]))
+                    pos_mem = pos_mem[torch.cat((state.recent_valid[b_i], state.long_valid[b_i]))]
+                    has_recog_fg = bool(has_fg_support and occ_p >= 0.55 and s_anc >= 0.45)
+
+                    def _collides_positive(vec: torch.Tensor) -> bool:
+                        if not anchors.size(0):
+                            return True
+                        if not bool((anchors @ vec).amax() <= eff_anchor_cap):
+                            return True
+                        if pos_mem.size(0) > 0 and not bool((pos_mem @ vec).amax() < eff_pos_cap):
+                            return True
+                        if (pos_accepted or has_recog_fg) and float(torch.dot(vec, c_pos)) >= float(cancel_reacq_sim):
+                            return True
+                        return False
+
+                    if _collides_positive(d_cand):
                         continue
 
                     # If already in confirmed DRM, reinforce its strength
@@ -1642,7 +1779,7 @@ def update_object_bank_post_chunk(
                         best_d_idx = int(d_sims.argmax().item())
                         if float(d_sims[best_d_idx].item()) >= 0.84:
                             blended_d = _safe_l2_norm_fp32(0.8 * state.drm_protos[b_i, best_d_idx] + 0.2 * d_cand)
-                            if not bool((anchors @ blended_d).amax() <= max_anchor_sim_cap):
+                            if _collides_positive(blended_d):
                                 continue
                             state.drm_protos[b_i, best_d_idx].copy_(blended_d)
                             state.drm_strength[b_i, best_d_idx] = min(
@@ -1669,7 +1806,7 @@ def update_object_bank_post_chunk(
                         blended_p = _safe_l2_norm_fp32(
                             0.65 * state.prov_neg_protos[b_i, matched_prov_idx] + 0.35 * d_cand
                         )
-                        if not bool((anchors @ blended_p).amax() <= max_anchor_sim_cap):
+                        if _collides_positive(blended_p):
                             continue
                         state.prov_neg_protos[b_i, matched_prov_idx].copy_(blended_p)
                         state.prov_neg_centroid[b_i, matched_prov_idx].copy_(
@@ -1678,8 +1815,8 @@ def update_object_bank_post_chunk(
                         state.prov_neg_age[b_i, matched_prov_idx] = 0
                         state.prov_neg_count[b_i, matched_prov_idx] = new_cnt
 
-                        # Promote to confirmed DRM ONLY after `>= min_confirm_obs` independent confirmations!
-                        if new_cnt >= int(min_confirm_obs) and state.drm_protos.shape[1] > 0:
+                        # Promote to confirmed DRM ONLY after `>= eff_min_confirm_obs` independent confirmations!
+                        if new_cnt >= eff_min_confirm_obs and state.drm_protos.shape[1] > 0:
                             dv = state.drm_valid[b_i]
                             inval_d = (~dv).nonzero(as_tuple=False)
                             d_slot = (
@@ -1694,6 +1831,8 @@ def update_object_bank_post_chunk(
                             # Clear promoted provisional slot
                             state.prov_neg_valid[b_i, matched_prov_idx] = False
                             state.prov_neg_count[b_i, matched_prov_idx] = 0
+                            state.prov_neg_age[b_i, matched_prov_idx] = 0
+                            state.prov_neg_centroid[b_i, matched_prov_idx].zero_()
                             state.prov_neg_protos[b_i, matched_prov_idx].zero_()
                     else:
                         # Stage new candidate into provisional queue (`count = 1`, NEVER directly into confirmed DRM!)

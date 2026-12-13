@@ -18,6 +18,7 @@ Segmentation (VOS) architectures on 8x NVIDIA B300 (`sm_103`):
 from __future__ import annotations
 
 import ctypes
+import hashlib
 import math
 import os
 import sys
@@ -7131,6 +7132,668 @@ class _RoPECacheMixin:
         return pair
 
 
+_KV_SHAPE_PRESERVING_OPS: frozenset[Any] = frozenset(
+    {
+        torch.Tensor.clone,
+        torch.clone,
+        torch.Tensor.detach,
+        torch.detach,
+        torch.Tensor.contiguous,
+        torch.Tensor.to,
+        torch.Tensor.type,
+        torch.Tensor.float,
+        torch.Tensor.bfloat16,
+        torch.Tensor.half,
+        torch.Tensor.double,
+        torch.Tensor.cpu,
+        torch.Tensor.cuda,
+        torch.Tensor.type_as,
+        torch.Tensor.requires_grad_,
+    }
+)
+_KV_VIEW_OPS: frozenset[Any] = frozenset(
+    {
+        torch.Tensor.view,
+        torch.Tensor.reshape,
+        torch.reshape,
+    }
+)
+_KV_TRANSPOSE_OPS: frozenset[Any] = frozenset(
+    {
+        torch.Tensor.transpose,
+        torch.transpose,
+        torch.Tensor.swapaxes,
+        torch.swapaxes,
+        torch.Tensor.swapdims,
+        torch.swapdims,
+    }
+)
+_KV_PERMUTE_OPS: frozenset[Any] = frozenset(
+    {
+        torch.Tensor.permute,
+        torch.permute,
+    }
+)
+
+
+_VALID_EXPLICIT_V0_LAYOUTS: frozenset[str | None] = frozenset({None, "dense", "packed_topk"})
+_VALID_INTERNAL_V0_LAYOUTS: frozenset[str | None] = frozenset({None, "dense", "packed_topk", "asym_pool"})
+
+
+@torch.library.custom_op("second_opt::_kv_content_digest", mutates_args=())
+def _kv_content_digest(t: torch.Tensor) -> torch.Tensor:
+    if t.is_cuda:
+        return torch.empty(0, dtype=torch.uint8)
+    flat_u8 = t.detach().contiguous().reshape(-1).view(torch.uint8)
+    dig = hashlib.blake2b(memoryview(flat_u8.numpy()), digest_size=16).digest()
+    return torch.tensor(list(dig), dtype=torch.uint8)
+
+
+@_kv_content_digest.register_fake
+def _kv_content_digest_fake(t: torch.Tensor) -> torch.Tensor:
+    return torch.empty(0 if t.is_cuda else 16, dtype=torch.uint8)
+
+
+@torch.library.custom_op("second_opt::_kv_unmutated_flag", mutates_args=())
+def _kv_unmutated_flag(
+    t: torch.Tensor,
+    sentinel: torch.Tensor,
+    expected_version: int,
+    saved_digest: torch.Tensor,
+) -> torch.Tensor:
+    ok = (
+        int(t.untyped_storage().data_ptr()) == int(sentinel.untyped_storage().data_ptr())
+        and int(t.storage_offset()) == int(sentinel.storage_offset())
+        and tuple(t.stride()) == tuple(sentinel.stride())
+        and tuple(t.shape) == tuple(sentinel.shape)
+        and bool(t.is_conj()) == bool(sentinel.is_conj())
+        and bool(t.is_neg()) == bool(sentinel.is_neg())
+    )
+    if ok and expected_version >= 0 and not t.is_inference():
+        ok = int(t._version) == int(expected_version)
+    if ok and saved_digest.numel() == 16:
+        ok = bool(torch.equal(_kv_content_digest(t), saved_digest))
+    return torch.tensor(ok, dtype=torch.bool)
+
+
+@_kv_unmutated_flag.register_fake
+def _kv_unmutated_flag_fake(
+    t: torch.Tensor,
+    sentinel: torch.Tensor,
+    expected_version: int,
+    saved_digest: torch.Tensor,
+) -> torch.Tensor:
+    return torch.empty((), dtype=torch.bool)
+
+
+@torch.library.custom_op("second_opt::_assert_kv_flag", mutates_args=())
+def _assert_kv_flag(flag: torch.Tensor) -> None:
+    if not bool(flag.item()):
+        raise ValueError("KV tensor provenance was invalidated by in-place mutation")
+
+
+@_assert_kv_flag.register_fake
+def _assert_kv_flag_fake(flag: torch.Tensor) -> None:
+    return None
+
+
+def _validate_explicit_v0_layout(v0_layout: str | None) -> None:
+    if v0_layout not in _VALID_EXPLICIT_V0_LAYOUTS:
+        raise ValueError(f"Unsupported v0_layout: {v0_layout!r}")
+
+
+def _inference_tensor_digest(t: torch.Tensor) -> Any:
+    if torch.compiler.is_compiling():
+        return None
+    with torch._C.DisableTorchFunctionSubclass():
+        if not t.is_inference():
+            return None
+        flat_u8 = t.contiguous().reshape(-1).view(torch.uint8)
+        if not flat_u8.is_cuda:
+            return hashlib.blake2b(memoryview(flat_u8.numpy()), digest_size=16).digest()
+        f = t.reshape(-1).float()
+        idx = torch.arange(1, f.numel() + 1, device=f.device, dtype=torch.float32)
+        return torch.stack((f.sum(), (f * f).sum(), (f * idx).sum()))
+
+
+def _invalidate_kv_meta(t: "_TaggedKVTensor") -> None:
+    box = getattr(t, "_kv_epoch_box", None)
+    if box is not None:
+        box[0] += 1
+    t._topk_geometry = None
+    t.v0_layout = None
+    t._orig_shape = None
+    t._axis_perm = None
+    t._kv_version = -1
+    t._kv_data_ptr = -1
+    t._kv_invalidated = True
+    t._kv_sentinel = None
+    t._kv_my_epoch = -1
+    t._kv_inf_check = None
+    t._kv_digest = None
+    t._kv_valid_flag = None
+
+
+def _safe_tensor_version(t: torch.Tensor) -> int | None:
+    if torch.compiler.is_compiling():
+        return 0
+    with torch._C.DisableTorchFunctionSubclass():
+        if t.is_inference():
+            return None
+        return int(t._version)
+
+
+def _safe_tensor_data_ptr(t: torch.Tensor) -> int | None:
+    if torch.compiler.is_compiling():
+        return None
+    with torch._C.DisableTorchFunctionSubclass():
+        return int(t.data_ptr())
+
+
+def _same_storage_layout(a: torch.Tensor, b: torch.Tensor) -> bool:
+    return (
+        int(a.untyped_storage().data_ptr()) == int(b.untyped_storage().data_ptr())
+        and int(a.storage_offset()) == int(b.storage_offset())
+        and tuple(a.stride()) == tuple(b.stride())
+        and tuple(a.shape) == tuple(b.shape)
+        and bool(a.is_conj()) == bool(b.is_conj())
+        and bool(a.is_neg()) == bool(b.is_neg())
+    )
+
+
+def _compile_kv_flag(t: "_TaggedKVTensor") -> torch.Tensor:
+    with torch._C.DisableTorchFunctionSubclass():
+        sent = getattr(t, "_kv_sentinel", None)
+        if sent is None:
+            sent = t
+        kv_ver = getattr(t, "_kv_version", None)
+        exp_ver = -1 if kv_ver is None else int(kv_ver)
+        saved_dig = getattr(t, "_kv_digest", None)
+        if saved_dig is None:
+            saved_dig = torch.empty(0, dtype=torch.uint8)
+        cur = _kv_unmutated_flag(t, sent, exp_ver, saved_dig)
+        prev = getattr(t, "_kv_valid_flag", None)
+        if prev is not None:
+            cur = torch.logical_and(prev, cur)
+        return cur
+
+
+def _kv_provenance_fresh(t: torch.Tensor, *, enforce_compile_runtime: bool = False) -> bool:
+    if not isinstance(t, _TaggedKVTensor):
+        return True
+    if getattr(t, "_kv_invalidated", False):
+        return False
+    box = getattr(t, "_kv_epoch_box", None)
+    my_ep = getattr(t, "_kv_my_epoch", 0)
+    if box is not None and (my_ep < 0 or box[0] != my_ep):
+        return False
+    kv_ver = getattr(t, "_kv_version", None)
+    if kv_ver is not None and kv_ver < 0:
+        return False
+    if torch.compiler.is_compiling():
+        if enforce_compile_runtime:
+            _assert_kv_flag(_compile_kv_flag(t))
+        return True
+    kv_ptr = getattr(t, "_kv_data_ptr", None)
+    if kv_ptr is not None and kv_ptr < 0:
+        return False
+    with torch._C.DisableTorchFunctionSubclass():
+        sent = getattr(t, "_kv_sentinel", None)
+        if sent is not None and not _same_storage_layout(t, sent):
+            return False
+        if kv_ptr is not None and int(t.data_ptr()) != int(kv_ptr):
+            return False
+        saved_dig = getattr(t, "_kv_digest", None)
+        if saved_dig is not None and saved_dig.numel() == 16:
+            if not bool(torch.equal(_kv_content_digest(t), saved_dig)):
+                return False
+        inf_chk = getattr(t, "_kv_inf_check", None)
+        if inf_chk is not None:
+            ref_t, inf_dig = inf_chk
+            cur_dig = _inference_tensor_digest(ref_t)
+            if isinstance(inf_dig, bytes):
+                if cur_dig != inf_dig:
+                    return False
+            elif cur_dig is None or not bool(torch.equal(cur_dig, inf_dig)):
+                return False
+        if kv_ver is None or t.is_inference():
+            return True
+        return int(t._version) == int(kv_ver)
+
+
+def _read_kv_meta(
+    t: torch.Tensor | None,
+    *,
+    enforce_compile_runtime: bool = True,
+) -> tuple[tuple[Any, ...] | None, str | None]:
+    if t is None:
+        return None, None
+    if isinstance(t, _TaggedKVTensor):
+        geom = getattr(t, "_topk_geometry", None)
+        layout = getattr(t, "v0_layout", None)
+        if geom is None and layout is None:
+            return None, None
+        if not _kv_provenance_fresh(t, enforce_compile_runtime=enforce_compile_runtime):
+            return None, None
+        return geom, layout
+    return getattr(t, "_topk_geometry", None), getattr(t, "v0_layout", None)
+
+
+class _TaggedKVTensor(torch.Tensor):
+    """Lightweight Tensor subclass preserving producer KV geometry/layout across safe transforms (U-FV3-92/99).
+
+    Uses `torch._C.DisableTorchFunctionSubclass()` so non-preserving ops naturally yield plain
+    `torch.Tensor` without calling `.as_subclass(torch.Tensor)`, keeping `torch.compile(fullgraph=True)`
+    graph-break-free. In-place mutating ops (`copy_`, `fill_`, `zero_`, `add_`, `mul_`, `set_`,
+    `index_put_`, `scatter_`, `__setitem__`, `.data =`, `out=...`, and aliased views) invalidate or
+    safely transfer provenance across both eager (incl. `@torch.inference_mode()`) and `fullgraph=True`.
+    """
+
+    _topk_geometry: tuple[Any, ...] | None = None
+    v0_layout: str | None = None
+    _orig_shape: tuple[int, ...] | None = None
+    _axis_perm: tuple[int, ...] | None = None
+    _kv_version: int | None = None
+    _kv_data_ptr: int | None = None
+    _kv_invalidated: bool = False
+    _kv_sentinel: torch.Tensor | None = None
+    _kv_epoch_box: list[int] | None = None
+    _kv_my_epoch: int = 0
+    _kv_inf_check: tuple[torch.Tensor, Any] | None = None
+    _kv_digest: torch.Tensor | None = None
+    _kv_valid_flag: torch.Tensor | None = None
+
+    def set_(self, *args: Any, **kwargs: Any) -> "_TaggedKVTensor":
+        _invalidate_kv_meta(self)
+        with torch._C.DisableTorchFunctionSubclass():
+            super().set_(*args, **kwargs)
+        return self
+
+    def __copy__(self) -> torch.Tensor:
+        if not _kv_provenance_fresh(self):
+            with torch._C.DisableTorchFunctionSubclass():
+                return self.as_subclass(torch.Tensor).clone()
+        return _tag_kv_tensor(
+            self.clone(),
+            geometry=self._topk_geometry,
+            layout=self.v0_layout,
+            orig_shape=self._orig_shape,
+            axis_perm=self._axis_perm,
+        )
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> torch.Tensor:
+        return self.__copy__()
+
+    @classmethod
+    def __torch_function__(
+        cls,
+        func: Any,
+        types: tuple[type, ...],
+        args: tuple[Any, ...] = (),
+        kwargs: dict[str, Any] | None = None,
+    ) -> Any:
+        kw = kwargs if kwargs is not None else {}
+        fname = getattr(func, "__name__", "")
+        # Propagate provenance EXCLUSIVELY from the primary data operand (args[0] or input/self kwarg),
+        # NEVER from secondary dtype/device reference tensors such as `.to(ref)` or `.type_as(ref)`!
+        primary = args[0] if len(args) > 0 else kw.get("input", kw.get("self"))
+        src: _TaggedKVTensor | None = primary if isinstance(primary, cls) else None
+        is_copy = (fname == "copy_")
+        is_inplace_mut = (
+            (fname.endswith("_") and not fname.endswith("__") and fname != "requires_grad_")
+            or func is torch.Tensor.__setitem__
+            or fname in ("__setitem__", "__set__")
+            or func == torch.Tensor.data.__get__
+        )
+
+        with torch._C.DisableTorchFunctionSubclass():
+            compiling = torch.compiler.is_compiling()
+
+            # Snapshot compiled source validity BEFORE `func` executes (exact point-in-time capture!).
+            pre_src_flag: torch.Tensor | None = None
+            pre_copy_arg_flag: torch.Tensor | None = None
+            if compiling:
+                if is_copy and src is not None:
+                    src_arg_pre = args[1] if len(args) > 1 else kw.get("src", kw.get("other"))
+                    if isinstance(src_arg_pre, cls) and (
+                        getattr(src_arg_pre, "_topk_geometry", None) is not None
+                        or getattr(src_arg_pre, "v0_layout", None) is not None
+                    ):
+                        pre_copy_arg_flag = _compile_kv_flag(src_arg_pre)
+                elif (
+                    not is_inplace_mut
+                    and src is not None
+                    and (
+                        func in _KV_SHAPE_PRESERVING_OPS
+                        or func in _KV_VIEW_OPS
+                        or func in _KV_TRANSPOSE_OPS
+                        or func in _KV_PERMUTE_OPS
+                    )
+                    and (
+                        getattr(src, "_topk_geometry", None) is not None
+                        or getattr(src, "v0_layout", None) is not None
+                    )
+                ):
+                    pre_src_flag = _compile_kv_flag(src)
+
+            res = func(*args, **kw)
+
+            # Invalidate any `_TaggedKVTensor` written via `out=...`.
+            out_kw = kw.get("out")
+            if out_kw is not None:
+                out_items = out_kw if isinstance(out_kw, (tuple, list)) else (out_kw,)
+                for item in out_items:
+                    if isinstance(item, cls):
+                        _invalidate_kv_meta(item)
+
+            # Handle `dst.copy_(src)` in-place: bump `dst`'s shared epoch box to invalidate all
+            # pre-existing aliases/views, then adopt `src` provenance ONLY if `src` is fresh & canonical.
+            if is_copy and src is not None:
+                src_arg = args[1] if len(args) > 1 else kw.get("src", kw.get("other"))
+                can_adopt = False
+                if isinstance(src_arg, cls) and tuple(src_arg.shape) == tuple(src.shape):
+                    src_box = getattr(src_arg, "_kv_epoch_box", None)
+                    src_ep = getattr(src_arg, "_kv_my_epoch", 0)
+                    ep_ok = (src_box is None) or (src_ep >= 0 and src_box[0] == src_ep)
+                    sv = getattr(src_arg, "_kv_version", None)
+                    sv_ok = (
+                        not getattr(src_arg, "_kv_invalidated", False)
+                        and ep_ok
+                        and not (sv is not None and sv < 0)
+                    )
+                    if sv_ok and not compiling:
+                        sp = getattr(src_arg, "_kv_data_ptr", None)
+                        s_sent = getattr(src_arg, "_kv_sentinel", None)
+                        s_dig = getattr(src_arg, "_kv_digest", None)
+                        if sp is not None and sp < 0:
+                            sv_ok = False
+                        elif s_sent is not None and not _same_storage_layout(src_arg, s_sent):
+                            sv_ok = False
+                        elif sp is not None and int(src_arg.data_ptr()) != int(sp):
+                            sv_ok = False
+                        elif sv is not None and not src_arg.is_inference() and int(src_arg._version) != int(sv):
+                            sv_ok = False
+                        elif s_dig is not None and s_dig.numel() == 16 and not bool(torch.equal(_kv_content_digest(src_arg), s_dig)):
+                            sv_ok = False
+                        else:
+                            s_inf = getattr(src_arg, "_kv_inf_check", None)
+                            if s_inf is not None:
+                                ref_t, saved_dig = s_inf
+                                cur_dig = _inference_tensor_digest(ref_t)
+                                if isinstance(saved_dig, bytes):
+                                    sv_ok = (cur_dig == saved_dig)
+                                else:
+                                    sv_ok = cur_dig is not None and bool(torch.equal(cur_dig, saved_dig))
+                    src_perm = getattr(src_arg, "_axis_perm", None)
+                    src_orig = getattr(src_arg, "_orig_shape", None)
+                    src_geom = getattr(src_arg, "_topk_geometry", None)
+                    src_layout = getattr(src_arg, "v0_layout", None)
+                    if (
+                        sv_ok
+                        and src_perm is None
+                        and (src_orig is None or tuple(src_orig) == tuple(src_arg.shape))
+                        and (src_geom is not None or src_layout is not None)
+                    ):
+                        can_adopt = True
+                if can_adopt:
+                    assert isinstance(src_arg, cls)
+                    dst_box = getattr(src, "_kv_epoch_box", None)
+                    if dst_box is not None:
+                        dst_box[0] += 1
+                        src._kv_my_epoch = dst_box[0]
+                    else:
+                        src._kv_epoch_box = [0]
+                        src._kv_my_epoch = 0
+                    src._topk_geometry = getattr(src_arg, "_topk_geometry", None)
+                    src.v0_layout = getattr(src_arg, "v0_layout", None)
+                    src._orig_shape = getattr(src_arg, "_orig_shape", None)
+                    src._axis_perm = None
+                    src._kv_invalidated = False
+                    src._kv_digest = _kv_content_digest(src)
+                    if compiling:
+                        cur_v = getattr(src, "_kv_version", None)
+                        src._kv_version = (int(cur_v) + 1) if (cur_v is not None and cur_v >= 0) else 1
+                        src._kv_data_ptr = None
+                        src._kv_inf_check = None
+                        src._kv_valid_flag = pre_copy_arg_flag
+                    else:
+                        src._kv_version = None if src.is_inference() else int(src._version)
+                        src._kv_data_ptr = int(src.data_ptr())
+                        src._kv_sentinel = src.as_subclass(torch.Tensor).detach()
+                        src._kv_valid_flag = None
+                        if src.is_inference():
+                            raw_ref = src.as_subclass(torch.Tensor).detach()
+                            src._kv_inf_check = (raw_ref, _inference_tensor_digest(raw_ref))
+                        else:
+                            src._kv_inf_check = None
+                else:
+                    _invalidate_kv_meta(src)
+                return src
+
+            # Unconditionally clear provenance on all other in-place mutating ops.
+            if is_inplace_mut and src is not None:
+                _invalidate_kv_meta(src)
+                return src if res is src else res
+
+            if not isinstance(res, torch.Tensor) or src is None:
+                return res
+
+            # Never propagate provenance from a tensor whose metadata was already invalidated!
+            if getattr(src, "_kv_invalidated", False):
+                return res
+            src_box = getattr(src, "_kv_epoch_box", None)
+            src_ep = getattr(src, "_kv_my_epoch", 0)
+            if src_box is not None and (src_ep < 0 or src_box[0] != src_ep):
+                return res
+            src_ver = getattr(src, "_kv_version", None)
+            if src_ver is not None and src_ver < 0:
+                return res
+            if not compiling:
+                src_ptr = getattr(src, "_kv_data_ptr", None)
+                if src_ptr is not None and src_ptr < 0:
+                    return res
+                s_sent = getattr(src, "_kv_sentinel", None)
+                if s_sent is not None and not _same_storage_layout(src, s_sent):
+                    return res
+                if src_ptr is not None and int(src.data_ptr()) != int(src_ptr):
+                    return res
+                if src_ver is not None and not src.is_inference() and int(src._version) != int(src_ver):
+                    return res
+                s_dig = getattr(src, "_kv_digest", None)
+                if s_dig is not None and s_dig.numel() == 16 and not bool(torch.equal(_kv_content_digest(src), s_dig)):
+                    return res
+                s_inf = getattr(src, "_kv_inf_check", None)
+                if s_inf is not None:
+                    ref_t, saved_dig = s_inf
+                    cur_dig = _inference_tensor_digest(ref_t)
+                    if isinstance(saved_dig, bytes):
+                        if cur_dig != saved_dig:
+                            return res
+                    elif cur_dig is None or not bool(torch.equal(cur_dig, saved_dig)):
+                        return res
+
+            geom = getattr(src, "_topk_geometry", None)
+            layout = getattr(src, "v0_layout", None)
+            if geom is None and layout is None:
+                return res
+            orig_shape = getattr(src, "_orig_shape", None)
+            perm = getattr(src, "_axis_perm", None)
+            ndim = src.ndim
+
+            def _attach_meta(
+                out_t: torch.Tensor,
+                *,
+                o_orig_shape: tuple[int, ...] | None,
+                o_perm: tuple[int, ...] | None,
+                is_alias: bool,
+            ) -> "_TaggedKVTensor":
+                out = out_t.as_subclass(cls)
+                out._topk_geometry = geom
+                out.v0_layout = layout
+                out._orig_shape = o_orig_shape
+                out._axis_perm = o_perm
+                out._kv_invalidated = False
+                out._kv_digest = _kv_content_digest(out_t)
+                if compiling:
+                    if is_alias:
+                        out._kv_epoch_box = src_box if src_box is not None else [0]
+                        out._kv_my_epoch = out._kv_epoch_box[0]
+                        # Only inherit `src._kv_sentinel` when shape/stride/layout are unchanged;
+                        # view/transpose/permute outputs are created inside compile (`.data =` disallowed).
+                        out._kv_sentinel = (
+                            getattr(src, "_kv_sentinel", None)
+                            if (func in (torch.Tensor.detach, torch.detach, torch.Tensor.requires_grad_))
+                            else None
+                        )
+                        out._kv_version = src_ver
+                    else:
+                        out._kv_epoch_box = [0]
+                        out._kv_my_epoch = 0
+                        out._kv_sentinel = None
+                        out._kv_version = 0
+                    out._kv_data_ptr = None
+                    out._kv_inf_check = None
+                    out._kv_valid_flag = pre_src_flag
+                else:
+                    same_stor = int(out_t.untyped_storage().data_ptr()) == int(src.untyped_storage().data_ptr())
+                    if same_stor and src_box is not None:
+                        out._kv_epoch_box = src_box
+                        out._kv_my_epoch = src_box[0]
+                    else:
+                        out._kv_epoch_box = [0]
+                        out._kv_my_epoch = 0
+                    # Always record `out`'s own exact (storage, offset, stride, shape) sentinel!
+                    out._kv_sentinel = out_t.detach()
+                    out._kv_version = None if out.is_inference() else int(out._version)
+                    out._kv_data_ptr = int(out.data_ptr())
+                    out._kv_valid_flag = None
+                    if out.is_inference():
+                        if same_stor and getattr(src, "_kv_inf_check", None) is not None:
+                            out._kv_inf_check = getattr(src, "_kv_inf_check", None)
+                        else:
+                            raw_ref = out_t.detach()
+                            out._kv_inf_check = (raw_ref, _inference_tensor_digest(raw_ref))
+                    else:
+                        out._kv_inf_check = None
+                return out
+
+            if func in _KV_SHAPE_PRESERVING_OPS and tuple(res.shape) == tuple(src.shape):
+                if func in (torch.Tensor.clone, torch.clone):
+                    alias_flag = False
+                elif func in (torch.Tensor.detach, torch.detach, torch.Tensor.requires_grad_):
+                    alias_flag = True
+                elif func is torch.Tensor.contiguous:
+                    alias_flag = bool(src.is_contiguous())
+                else:
+                    alias_flag = (res.dtype == src.dtype and res.device == src.device and not bool(kw.get("copy", False)))
+                return _attach_meta(res, o_orig_shape=orig_shape, o_perm=perm, is_alias=alias_flag)
+
+            if func in _KV_VIEW_OPS:
+                o_orig = orig_shape if orig_shape is not None else tuple(src.shape)
+                # Viewing/reshaping while transposed scrambles axis order permanently.
+                o_perm = None if perm is None else (-1,)
+                alias_flag = True if func is torch.Tensor.view else bool(src.is_contiguous())
+                return _attach_meta(res, o_orig_shape=o_orig, o_perm=o_perm, is_alias=alias_flag)
+
+            if func in _KV_TRANSPOSE_OPS and res.ndim == ndim:
+                d0 = kw.get("dim0", kw.get("axis0", args[1] if len(args) > 1 else None))
+                d1 = kw.get("dim1", kw.get("axis1", args[2] if len(args) > 2 else None))
+                if d0 is not None and d1 is not None:
+                    if perm == (-1,):
+                        new_perm: tuple[int, ...] | None = (-1,)
+                    else:
+                        i0 = int(d0) % ndim
+                        i1 = int(d1) % ndim
+                        cur = list(range(ndim)) if perm is None else list(perm)
+                        cur[i0], cur[i1] = cur[i1], cur[i0]
+                        new_perm = None if tuple(cur) == tuple(range(ndim)) else tuple(cur)
+                    return _attach_meta(res, o_orig_shape=orig_shape, o_perm=new_perm, is_alias=True)
+
+            if func in _KV_PERMUTE_OPS and res.ndim == ndim:
+                if "dims" in kw:
+                    dims_arg = kw["dims"]
+                elif len(args) == 2 and isinstance(args[1], (tuple, list)):
+                    dims_arg = args[1]
+                else:
+                    dims_arg = args[1:]
+                if len(dims_arg) == ndim:
+                    if perm == (-1,):
+                        new_perm = (-1,)
+                    else:
+                        cur = list(range(ndim)) if perm is None else list(perm)
+                        composed = tuple(cur[int(d) % ndim] for d in dims_arg)
+                        new_perm = None if composed == tuple(range(ndim)) else composed
+                    return _attach_meta(res, o_orig_shape=orig_shape, o_perm=new_perm, is_alias=True)
+
+            return res
+
+
+def _tag_kv_tensor(
+    t: torch.Tensor,
+    *,
+    geometry: tuple[Any, ...] | None,
+    layout: str | None,
+    orig_shape: tuple[int, ...] | None = None,
+    axis_perm: tuple[int, ...] | None = None,
+) -> _TaggedKVTensor:
+    with torch._C.DisableTorchFunctionSubclass():
+        compiling = torch.compiler.is_compiling()
+        if compiling and isinstance(t, _TaggedKVTensor):
+            # Avoid calling `.as_subclass(_TaggedKVTensor)` on an existing `_TaggedKVTensor`
+            # inside Dynamo (triggers TensorWithTFOverrideVariable double-wrap TypeError).
+            if (
+                getattr(t, "_topk_geometry", None) == geometry
+                and getattr(t, "v0_layout", None) == layout
+                and getattr(t, "_axis_perm", None) == axis_perm
+                and not getattr(t, "_kv_invalidated", False)
+            ):
+                return t
+        tagged = t.as_subclass(_TaggedKVTensor)
+        tagged._topk_geometry = geometry
+        tagged.v0_layout = layout
+        tagged._orig_shape = tuple(t.shape) if orig_shape is None else orig_shape
+        tagged._axis_perm = axis_perm
+        tagged._kv_invalidated = False
+        tagged._kv_epoch_box = [0]
+        tagged._kv_my_epoch = 0
+        tagged._kv_valid_flag = None
+        tagged._kv_digest = _kv_content_digest(t)
+        if compiling:
+            tagged._kv_version = 0
+            tagged._kv_data_ptr = None
+            tagged._kv_sentinel = None
+            tagged._kv_inf_check = None
+        else:
+            tagged._kv_version = None if tagged.is_inference() else int(tagged._version)
+            tagged._kv_data_ptr = int(tagged.data_ptr())
+            raw_ref = t.detach()
+            tagged._kv_sentinel = raw_ref
+            tagged._kv_inf_check = (raw_ref, _inference_tensor_digest(raw_ref)) if tagged.is_inference() else None
+        return tagged
+
+
+def _unwrap_kv_tensor(t: torch.Tensor | None) -> torch.Tensor | None:
+    if isinstance(t, _TaggedKVTensor):
+        if torch.compiler.is_compiling():
+            return t
+        return t.as_subclass(torch.Tensor)
+    return t
+
+
+def _check_canonical_kv_provenance(t: torch.Tensor | None, *, label: str) -> None:
+    if t is None:
+        return
+    if isinstance(t, _TaggedKVTensor) and not _kv_provenance_fresh(t, enforce_compile_runtime=False):
+        return
+    perm = getattr(t, "_axis_perm", None)
+    orig_shape = getattr(t, "_orig_shape", None)
+    if perm is not None or (orig_shape is not None and tuple(t.shape) != tuple(orig_shape)):
+        raise ValueError(
+            f"{label} layout was transformed out of canonical [B, L_kv, H_kv, D] order "
+            f"(shape={tuple(t.shape)}, orig_shape={orig_shape}, axis_perm={perm})"
+        )
+
+
 class FlashAttention3D(nn.Module, _RoPECacheMixin):
     """B300-optimized 3D Self-Attention with optional 3D-RoPE / 2D-Spatial-RoPE / NoPE,
     per-head RMSNorm QK-Norm, GQA, CLA-2 KV sharing, ResFormer value residual,
@@ -7451,6 +8114,7 @@ class FlashAttention3D(nn.Module, _RoPECacheMixin):
         stride: int | None = None,
         mode: str = "parent_gather",
         v0_layout: str | None = None,
+        is_causal: bool = False,
     ) -> torch.Tensor | None:
         """Align ResFormer `v0_resid` to `AsymKV-TopK` `v` shape `[B, L_pool + (T-1)*k_eff, H_v, D]`.
 
@@ -7464,6 +8128,7 @@ class FlashAttention3D(nn.Module, _RoPECacheMixin):
             `v0_resid` is already pooled (`L_pool`).
           - `mode="off"`: returns `None` (disables `v0_resid` on TopK blocks).
         """
+        _validate_explicit_v0_layout(v0_layout)
         eff_mode = str(mode or "parent_gather").strip().lower()
         if eff_mode == "off":
             return None
@@ -7482,37 +8147,91 @@ class FlashAttention3D(nn.Module, _RoPECacheMixin):
         B_v, L_v0, H_v, D_v = v0_resid.shape
         if B_v != B:
             raise ValueError(f"v0_resid batch {B_v} != expected B={B}")
+
+        # Validate explicit layout allowlist, canonical provenance, and tag conflicts BEFORE any
+        # `topk_idx is None` / empty early return so equal-width packed residuals can NEVER be pooled as dense!
+        _check_canonical_kv_provenance(v0_resid, label="v0_resid")
+        geometry, tag_layout = _read_kv_meta(v0_resid)
+        if v0_layout is not None and tag_layout is not None and v0_layout != tag_layout:
+            raise ValueError(
+                f"Explicit v0_layout={v0_layout!r} conflicts with verified v0_resid layout={tag_layout!r}"
+            )
+        layout = v0_layout if v0_layout is not None else tag_layout
+        if layout not in _VALID_INTERNAL_V0_LAYOUTS:
+            raise ValueError(f"Unsupported v0_layout: {layout!r}")
+        v0_raw = _unwrap_kv_tensor(v0_resid)
+        assert v0_raw is not None
+
         if T <= 1 or topk_idx is None or topk_idx.numel() == 0:
+            if is_causal and layout is None and geometry is None:
+                raise ValueError("Causal TopK v0_resid requires verified producer geometry or explicit v0_layout")
+            if layout == "packed_topk" or (geometry is not None and geometry[3] > 0):
+                raise ValueError("Packed v0_resid cannot be used without matching non-empty TopK indices")
+            if geometry is not None and geometry[2] > 1 and geometry[3] == 0:
+                if geometry != (thw, R, s, 0):
+                    raise ValueError("Pooled v0_resid geometry differs from the current AsymKV layout")
+                layout = "asym_pool"
+            elif layout == "dense" and geometry is not None:
+                if geometry[2] != 1 or geometry[3] != 0 or (geometry[0] is not None and geometry[0] != thw) or geometry[1] != R:
+                    raise ValueError("Dense v0_resid geometry differs from the current grid")
+            if layout == "dense":
+                if L_v0 != L_full:
+                    raise ValueError(f"Dense v0_resid length {L_v0} != expected {L_full}")
+            elif layout == "asym_pool":
+                if L_v0 != L_pool:
+                    raise ValueError(f"Pooled v0_resid length {L_v0} != expected {L_pool}")
+                return v0_raw
             if L_v0 == L_full and L_full != L_pool and s > 1:
-                v0_p = self._pool_asym_kv_tokens(v0_resid.reshape(B, L_full, H_v * D_v), B, thw, R, s)
+                v0_p = self._pool_asym_kv_tokens(v0_raw.reshape(B, L_full, H_v * D_v), B, thw, R, s)
                 return v0_p.view(B, L_pool, H_v, D_v)
-            return v0_resid
+            if L_v0 != L_pool and L_v0 != L_full:
+                raise ValueError(f"v0_resid length L_v0={L_v0} does not match L_pool={L_pool} or L_full={L_full}")
+            return v0_raw
 
         if topk_idx.ndim != 3 or topk_idx.shape[0] != B or topk_idx.shape[1] != (T - 1):
             raise ValueError(f"topk_idx shape {tuple(topk_idx.shape)} != expected {(B, T - 1, 'k_eff')}")
         k_eff = int(topk_idx.shape[2])
         L_topk = L_pool + (T - 1) * k_eff
-        # A packed value can have exactly the full grid length. A caller that
-        # copied the tensor can supply the layout explicitly after the copy.
-        layout = v0_layout if v0_layout is not None else getattr(v0_resid, "v0_layout", None)
-        geometry = getattr(v0_resid, "_topk_geometry", None)
+        if is_causal and layout is None and geometry is None:
+            raise ValueError("Causal TopK v0_resid requires verified producer geometry or explicit v0_layout")
         if geometry is not None and (geometry[3] or layout == "packed_topk"):
             if geometry != (thw, R, s, self.asym_kv_topk_k) or k_eff != min(geometry[3], HW):
                 raise ValueError("Packed v0_resid geometry differs from the current TopK layout")
             layout = "packed_topk"
+        elif layout == "packed_topk":
+            if is_causal:
+                raise ValueError("Packed causal v0_resid requires verified producer geometry")
+        elif geometry is not None and geometry[2] > 1 and geometry[3] == 0:
+            if geometry != (thw, R, s, 0):
+                raise ValueError("Pooled v0_resid geometry differs from the current AsymKV layout")
+            layout = "asym_pool"
+        elif layout == "dense" and geometry is not None:
+            if geometry[2] != 1 or geometry[3] != 0 or (geometry[0] is not None and geometry[0] != thw) or geometry[1] != R:
+                raise ValueError("Dense v0_resid geometry differs from the current grid")
+        out_geom = (thw, R, s, self.asym_kv_topk_k if k_eff == min(self.asym_kv_topk_k, HW) else k_eff)
         if layout == "packed_topk":
             if L_v0 != L_topk:
                 raise ValueError(f"Packed v0_resid length {L_v0} != expected {L_topk}")
-            return v0_resid
-        if L_v0 == L_topk and L_v0 != L_full:
-            return v0_resid
+            if isinstance(v0_resid, _TaggedKVTensor) and geometry == out_geom and tag_layout == "packed_topk":
+                return v0_resid
+            return _tag_kv_tensor(v0_raw, geometry=out_geom, layout="packed_topk")
+        if layout == "dense":
+            if L_v0 != L_full:
+                raise ValueError(f"Dense v0_resid length {L_v0} != expected {L_full}")
+        elif layout == "asym_pool":
+            if L_v0 != L_pool:
+                raise ValueError(f"Pooled v0_resid length {L_v0} != expected {L_pool}")
+        elif L_v0 == L_topk and L_v0 != L_full:
+            if is_causal:
+                raise ValueError("Causal TopK v0_resid requires verified producer geometry")
+            return _tag_kv_tensor(v0_raw, geometry=out_geom, layout="packed_topk")
 
         if L_v0 == L_pool:
-            v0_pool = v0_resid
+            v0_pool = v0_raw
             v0_full: torch.Tensor | None = None
         elif L_v0 == L_full:
-            v0_full = v0_resid
-            v0_pool = self._pool_asym_kv_tokens(v0_resid.reshape(B, L_full, H_v * D_v), B, thw, R, s).view(
+            v0_full = v0_raw
+            v0_pool = self._pool_asym_kv_tokens(v0_raw.reshape(B, L_full, H_v * D_v), B, thw, R, s).view(
                 B, L_pool, H_v, D_v
             )
         else:
@@ -7526,9 +8245,9 @@ class FlashAttention3D(nn.Module, _RoPECacheMixin):
                 B, (T - 1) * k_eff
             )
             v0_topk = torch.gather(v0_full, 1, gather_idx[:, :, None, None].expand(-1, -1, H_v, D_v))
-            return torch.cat((v0_pool, v0_topk), dim=1).contiguous()
+            return _tag_kv_tensor(torch.cat((v0_pool, v0_topk), dim=1).contiguous(), geometry=out_geom, layout="packed_topk")
 
-        return _v0_asym_topk_parent_fwd_v1(v0_pool, topk_idx, T, H, W, R, s)
+        return _tag_kv_tensor(_v0_asym_topk_parent_fwd_v1(v0_pool, topk_idx, T, H, W, R, s), geometry=out_geom, layout="packed_topk")
 
     def _can_use_s15(
         self,
@@ -7685,6 +8404,94 @@ class FlashAttention3D(nn.Module, _RoPECacheMixin):
             return fused_bhld_out_proj_mxfp8(a_in, self.wo.weight)
         return self.wo(attn_out.transpose(1, 2).reshape(B, L, self.d_attn))
 
+    def _inspect_causal_attn_mask(
+        self,
+        attn_mask: torch.Tensor | None,
+        *,
+        thw: tuple[int, int, int] | None,
+        n_prefix_tokens: int,
+        L: int,
+        L_kv: int,
+    ) -> tuple[bool, torch.Tensor | None]:
+        """Inspect `attn_mask` per `(batch, head)` slice to detect causal/chronological slices.
+
+        Returns `(any_causal_slice, slice_has_future)` where `slice_has_future` is a bool Tensor
+        broadcastable to `attn_mask` (`True` where future frames/tokens remain visible, `False`
+        where a slice blocks future frames/tokens). Under `torch.compiler.is_compiling()`,
+        returns `any_causal_slice=True` fail-closed while keeping `slice_has_future` graph-break-free.
+        """
+        if attn_mask is None or attn_mask.ndim < 2 or int(attn_mask.shape[-2]) != int(L):
+            return False, None
+        if thw is not None and thw[0] > 1:
+            first_end = int(n_prefix_tokens) + thw[1] * thw[2]
+            if int(attn_mask.shape[-1]) > first_end:
+                future = attn_mask[..., int(n_prefix_tokens):first_end, first_end:]
+                visible = future if future.dtype == torch.bool else (torch.isfinite(future) & (future > -100.0))
+                slice_has_future = visible.any(dim=(-2, -1), keepdim=True)
+                if torch.compiler.is_compiling():
+                    return True, slice_has_future
+                return bool((~slice_has_future).any().item()), slice_has_future
+        elif thw is None and int(L) > 1 and int(attn_mask.shape[-1]) == int(L_kv) and int(L_kv) > 1:
+            visible = attn_mask if attn_mask.dtype == torch.bool else (torch.isfinite(attn_mask) & (attn_mask > -100.0))
+            # Detect BOTH strictly lower-triangular causal masks AND arbitrary block-causal masks
+            # (where query 0 cannot attend to the final key while the final query can).
+            block_has_future = visible[..., :1, -1:] | (~visible[..., -1:, -1:])
+            if int(L_kv) == int(L):
+                triu = torch.triu(torch.ones((int(L), int(L)), dtype=torch.bool, device=attn_mask.device), diagonal=1)
+                slice_has_future = (visible & triu).any(dim=(-2, -1), keepdim=True) & block_has_future
+            else:
+                slice_has_future = block_has_future
+            if torch.compiler.is_compiling():
+                return True, slice_has_future
+            return bool((~slice_has_future).any().item()), slice_has_future
+        return False, None
+
+    def _validate_v0_resid_layout(
+        self,
+        v0_resid: torch.Tensor | None,
+        *,
+        v0_layout: str | None,
+        packed_topk: bool,
+        causal_flag: bool,
+        thw: tuple[int, int, int] | None,
+        n_prefix_tokens: int,
+        L: int,
+        L_kv: int,
+        v0_validated_by_forward: bool = False,
+    ) -> None:
+        """Shared `v0_resid` layout validation for both `forward()` and fused `_forward_from_qkv()`."""
+        _validate_explicit_v0_layout(v0_layout)
+        if v0_resid is None:
+            return
+        _check_canonical_kv_provenance(v0_resid, label="v0_resid")
+        v0_geom, tag_layout = _read_kv_meta(v0_resid)
+        if v0_layout is not None and tag_layout is not None and v0_layout != tag_layout:
+            raise ValueError(
+                f"Explicit v0_layout={v0_layout!r} conflicts with verified v0_resid layout={tag_layout!r}"
+            )
+        v0_eff_layout = v0_layout if v0_layout is not None else tag_layout
+        if v0_eff_layout not in _VALID_INTERNAL_V0_LAYOUTS:
+            raise ValueError(f"Unsupported v0_layout: {v0_eff_layout!r}")
+        if not packed_topk:
+            if v0_eff_layout == "packed_topk" or (v0_geom is not None and v0_geom[3] > 0):
+                raise ValueError("packed_topk value residual requires active asymmetric TopK attention")
+            if L_kv == L and (v0_eff_layout == "asym_pool" or (v0_geom is not None and v0_geom[2] > 1)):
+                raise ValueError("asym_pool value residual requires active asymmetric attention")
+            if causal_flag and v0_eff_layout is None and v0_geom is None:
+                raise ValueError("Causal v0_resid requires verified producer layout or geometry")
+            if causal_flag and v0_geom is not None and thw is not None and v0_geom[0] is not None:
+                if v0_geom[0] != thw or v0_geom[1] != int(n_prefix_tokens):
+                    raise ValueError("v0_resid geometry differs from current attention grid")
+        elif not v0_validated_by_forward:
+            # Direct `_forward_from_qkv(..., packed_topk=True)` entry: validate packed residual provenance!
+            if causal_flag:
+                if v0_geom is None:
+                    raise ValueError("Causal packed_topk v0_resid requires verified producer geometry")
+                if thw is None or v0_geom != (thw, int(n_prefix_tokens), self.asym_kv_stride, self.asym_kv_topk_k):
+                    raise ValueError("Packed v0_resid geometry differs from the current TopK layout")
+            elif v0_eff_layout in ("dense", "asym_pool"):
+                raise ValueError(f"{v0_eff_layout} v0_resid cannot be blended directly into packed_topk values")
+
     def _forward_from_qkv(
         self,
         q_flat: torch.Tensor,
@@ -7700,11 +8507,13 @@ class FlashAttention3D(nn.Module, _RoPECacheMixin):
         n_prefix_tokens: int = 0,
         return_kv: bool = False,
         v0_resid: torch.Tensor | None = None,
+        v0_layout: str | None = None,
         v_resid_lambda: torch.Tensor | float | None = None,
         kv_cos_sin: tuple[torch.Tensor, torch.Tensor] | None = None,
         bhld_wo_fn: Callable[[torch.Tensor], torch.Tensor] | None = None,
         salience_map: torch.Tensor | None = None,
         packed_topk: bool = False,
+        _v0_validated_by_forward: bool = False,
     ) -> torch.Tensor | tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
         """Execute post-QKV 3D FlashAttention from pre-projected `[B, L_q, d_attn]` Q and `[B, L_kv, kv_dim]` K, V.
 
@@ -7714,21 +8523,68 @@ class FlashAttention3D(nn.Module, _RoPECacheMixin):
         fused QKV-prep->Direct cuDNN FP8 SDPA (zero BF16 Q/K/V round-trip, zero monkey-patching!).
         """
         _ = salience_map
+        _validate_explicit_v0_layout(v0_layout)
+        L_kv = k_flat.shape[1]
+        causal_flag = self.is_causal if is_causal is None else bool(is_causal)
+        any_causal_mask, slice_has_future = (
+            (False, None)
+            if causal_flag
+            else self._inspect_causal_attn_mask(
+                attn_mask, thw=thw, n_prefix_tokens=n_prefix_tokens, L=L, L_kv=L_kv
+            )
+        )
+        eff_causal_mask = bool(causal_flag or any_causal_mask)
+        # Enforce physical packed/pooled frame causality on direct `_forward_from_qkv()` calls too!
+        if packed_topk and eff_causal_mask:
+            if thw is None or thw[0] <= 1:
+                raise ValueError("Packed TopK causal attention requires 3D grid_thw with T > 1")
+            allowed = self.asym_topk_causal_mask(thw, n_prefix_tokens, q_flat.device)
+            if allowed.shape[-2:] != (L, L_kv):
+                raise ValueError(
+                    f"Packed TopK KV length {L_kv} disagrees with expected {int(allowed.shape[-1])} for grid {thw}"
+                )
+            if not causal_flag and slice_has_future is not None:
+                allowed = allowed | slice_has_future
+            attn_mask = self._restrict_mask(attn_mask, allowed)
+        elif not packed_topk and L_kv != L and eff_causal_mask and thw is not None and thw[0] > 1:
+            allowed = self._frame_causal_mask(thw, n_prefix_tokens, q_flat.device, self.asym_kv_stride)
+            if allowed.shape[-2:] == (L, L_kv):
+                if not causal_flag and slice_has_future is not None:
+                    allowed = allowed | slice_has_future
+                attn_mask = self._restrict_mask(attn_mask, allowed)
+        elif not packed_topk and L_kv == L and causal_flag and attn_mask is not None:
+            allowed = self._dense_causal_mask(thw, n_prefix_tokens, L, q_flat.device)
+            attn_mask = self._restrict_mask(attn_mask, allowed)
+        # Validate `v0_resid` layout BEFORE unwrapping so fused QKV entry points cannot bypass checks!
+        self._validate_v0_resid_layout(
+            v0_resid,
+            v0_layout=v0_layout,
+            packed_topk=packed_topk,
+            causal_flag=eff_causal_mask,
+            thw=thw,
+            n_prefix_tokens=n_prefix_tokens,
+            L=L,
+            L_kv=L_kv,
+            v0_validated_by_forward=_v0_validated_by_forward,
+        )
+        v0_resid = _unwrap_kv_tensor(v0_resid)
 
         def returned_kv(k_ret: torch.Tensor, v_ret: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-            # Keep the two-tensor API, including callers that retain only kv[1].
-            # Save the producer geometry instead of retaining a quadratic mask.
+            # Keep the two-tensor API, preserving producer geometry/layout across safe transforms.
             if thw is not None:
-                # Either tensor may be copied independently, losing its Python attributes.
                 topk = self.asym_kv_topk_k if packed_topk else 0
-                stride = self.asym_kv_stride if packed_topk or L_kv != L else 1
-                k_ret._topk_geometry = v_ret._topk_geometry = (thw, n_prefix_tokens, stride, topk)
-            if packed_topk:
-                v_ret.v0_layout = "packed_topk"
-            return k_ret, v_ret
+                stride = self.asym_kv_stride if (packed_topk or L_kv != L) else 1
+                geom: tuple[Any, ...] | None = (thw, n_prefix_tokens, stride, topk)
+                layout = "packed_topk" if packed_topk else ("asym_pool" if L_kv != L else "dense")
+            else:
+                geom = None
+                layout = "dense"
+            return (
+                _tag_kv_tensor(k_ret, geometry=geom, layout=layout),
+                _tag_kv_tensor(v_ret, geometry=geom, layout=layout),
+            )
 
         use_triton = (self.backend != "pytorch") and _HAS_TRITON and q_flat.is_cuda
-        L_kv = k_flat.shape[1]
         q = q_flat.view(B, L, self.n_heads, self.head_dim)
         k = k_flat.view(B, L_kv, self.n_kv_heads, self.head_dim)
         v = v_flat.view(B, L_kv, self.n_kv_heads, self.head_dim)
@@ -7920,6 +8776,7 @@ class FlashAttention3D(nn.Module, _RoPECacheMixin):
         if C_in != self.d_in:
             raise ValueError(f"Expected input channels C_in={self.d_in}, got {C_in}")
 
+        _validate_explicit_v0_layout(v0_layout)
         causal_req = self.is_causal if is_causal is None else bool(is_causal)
         q_flat = self.wq(x_flat)
         if external_kv is not None:
@@ -7932,34 +8789,72 @@ class FlashAttention3D(nn.Module, _RoPECacheMixin):
                 q = _apply_norm_and_3d_rope(q, self.q_norm_w, cos, sin, self.rms_norm_eps, use_triton, n_prefix_tokens)
             elif self.use_qk_norm:
                 q = _apply_norm_and_3d_rope(q, self.q_norm_w, None, None, self.rms_norm_eps, use_triton)
-            if causal_req:
-                geometry = getattr(k, "_topk_geometry", None)
-                v_geometry = getattr(v, "_topk_geometry", None)
-                if geometry is not None and v_geometry is not None and geometry != v_geometry:
+            any_causal_mask, slice_has_future = (
+                (False, None)
+                if causal_req
+                else self._inspect_causal_attn_mask(
+                    attn_mask, thw=thw, n_prefix_tokens=n_prefix_tokens, L=L, L_kv=int(k.shape[1])
+                )
+            )
+            if causal_req or any_causal_mask:
+                # Validate BOTH k and v independently (never allow one tagged tensor to stamp
+                # provenance onto an untagged peer!).
+                _check_canonical_kv_provenance(k, label="external_kv[0]")
+                _check_canonical_kv_provenance(v, label="external_kv[1]")
+                k_geometry, k_layout = _read_kv_meta(k)
+                v_geometry, v_layout = _read_kv_meta(v)
+                k_has_meta = (k_geometry is not None) or (k_layout is not None)
+                v_has_meta = (v_geometry is not None) or (v_layout is not None)
+                if not (k_has_meta and v_has_meta):
+                    raise ValueError("Causal packed external_kv requires producer geometry on both k and v")
+                if k_geometry != v_geometry:
                     raise ValueError("Conflicting external_kv geometry")
-                geometry = geometry or v_geometry
-                dense = geometry == (thw, n_prefix_tokens, 1, 0)
-                if geometry is not None and not dense:
+                if k_layout != v_layout:
+                    raise ValueError("Conflicting external_kv layout")
+                geometry = k_geometry
+                kv_layout = k_layout
+                # Detect dense producer geometry independently of consumer `thw` (U-FV3-99) so a
+                # gridless causal query reusing dense 5D KV preserves strict token causality.
+                is_dense_geom = (
+                    geometry is not None
+                    and geometry[2] == 1
+                    and geometry[3] == 0
+                    and kv_layout in (None, "dense")
+                )
+                if geometry is not None and not is_dense_geom:
                     grid, prefix, stride, topk = geometry
-                    if (thw is not None and grid != thw) or prefix != n_prefix_tokens:
+                    if grid != thw or prefix != n_prefix_tokens:
                         raise ValueError("Packed external_kv grid or prefix differs from the query")
                     allowed = self._frame_causal_mask(grid, prefix, x.device, stride, topk)
                     if allowed.shape[-2:] != (L, k.shape[1]) or k.shape[1] != v.shape[1]:
                         raise ValueError("Packed external_kv lengths disagree with producer geometry")
+                    if not causal_req and slice_has_future is not None:
+                        allowed = allowed | slice_has_future
                     attn_mask = self._restrict_mask(attn_mask, allowed)
-                elif (L != k.shape[1] or L != v.shape[1] or getattr(v, "v0_layout", None) == "packed_topk"
-                      or (not dense and self.asym_kv_pool and self.asym_kv_topk_k > 0
-                          and thw is not None and thw[0] > 1)):
-                    # A packed pair can be exactly as wide as the dense grid. Two
-                    # copies lose both tags, so token causality would be unsafe.
+                elif (
+                    L != k.shape[1]
+                    or L != v.shape[1]
+                    or kv_layout in ("packed_topk", "asym_pool")
+                    or (not is_dense_geom and kv_layout != "dense")
+                ):
+                    # Reject ANY ambiguous untagged causal external_kv (both 5D and gridless!)
+                    # so equal-width packed KV can NEVER leak future frames after tag loss.
                     raise ValueError("Causal packed external_kv requires producer geometry")
-                elif attn_mask is not None:
-                    allowed = self._dense_causal_mask(thw, n_prefix_tokens, L, x.device)
-                    attn_mask = self._restrict_mask(attn_mask, allowed)
+                else:
+                    if is_dense_geom and thw is not None:
+                        grid, prefix, _, _ = geometry
+                        if (grid is not None and grid != thw) or prefix != n_prefix_tokens:
+                            raise ValueError("Dense external_kv grid or prefix differs from the query")
+                    if causal_req and attn_mask is not None:
+                        allowed = self._dense_causal_mask(thw, n_prefix_tokens, L, x.device)
+                        attn_mask = self._restrict_mask(attn_mask, allowed)
+            k_raw = _unwrap_kv_tensor(k)
+            v_raw = _unwrap_kv_tensor(v)
+            assert k_raw is not None and v_raw is not None
             attn_out = F.scaled_dot_product_attention(
                 q.transpose(1, 2),
-                k.transpose(1, 2),
-                v.transpose(1, 2),
+                k_raw.transpose(1, 2),
+                v_raw.transpose(1, 2),
                 attn_mask=attn_mask,
                 is_causal=causal_req and attn_mask is None,
                 enable_gqa=self.enable_gqa,
@@ -8002,26 +8897,37 @@ class FlashAttention3D(nn.Module, _RoPECacheMixin):
             if attn_mask is not None and attn_mask.shape[-1] != L_kv_expected:
                 use_asym = False
 
-        if not (use_asym and use_topk) and (
-            v0_layout == "packed_topk" or getattr(v0_resid, "v0_layout", None) == "packed_topk"
-        ):
-            raise ValueError("packed_topk value residual requires active asymmetric TopK attention")
+        L_kv_cur = L_kv_expected if use_asym else L
+        any_causal_mask, slice_has_future = (
+            (False, None)
+            if causal_req
+            else self._inspect_causal_attn_mask(
+                attn_mask, thw=thw, n_prefix_tokens=n_prefix_tokens, L=L, L_kv=L_kv_cur
+            )
+        )
+        eff_causal = bool(causal_req or any_causal_mask)
+        self._validate_v0_resid_layout(
+            v0_resid,
+            v0_layout=v0_layout,
+            packed_topk=bool(use_asym and use_topk),
+            causal_flag=eff_causal,
+            thw=thw,
+            n_prefix_tokens=n_prefix_tokens,
+            L=L,
+            L_kv=L_kv_cur,
+            v0_validated_by_forward=bool(use_asym and use_topk),
+        )
         eff_v0_resid = v0_resid
         if use_asym:
             assert thw is not None
             if use_topk:
                 assert salience_map is not None
                 # A chronological block mask alone can expose pooled future keys.
-                # Preserve additional caller restrictions (including additive masks).
-                if causal_req or (attn_mask is not None and attn_mask.shape[-2] == L):
+                # Preserve additional caller restrictions (including additive masks) per (batch, head) slice.
+                if causal_req or any_causal_mask:
                     allowed = self.asym_topk_causal_mask(thw, n_prefix_tokens, x_flat.device)
-                    if not causal_req and attn_mask is not None:
-                        # Dense noncausal masks (e.g. padding) can allow the prompt
-                        # to see later frames. Keep those masks unchanged per head.
-                        first_end = n_prefix_tokens + thw[1] * thw[2]
-                        future = attn_mask[..., n_prefix_tokens:first_end, first_end:]
-                        visible = future if future.dtype == torch.bool else (torch.isfinite(future) & (future > -100.0))
-                        allowed = allowed | visible.any(dim=(-2, -1), keepdim=True)
+                    if not causal_req and slice_has_future is not None:
+                        allowed = allowed | slice_has_future
                     attn_mask = self._restrict_mask(attn_mask, allowed)
                 x_kv, kv_cos_sin, topk_idx = self.build_asym_kv_topk(
                     x_flat,
@@ -8043,10 +8949,13 @@ class FlashAttention3D(nn.Module, _RoPECacheMixin):
                         stride=self.asym_kv_stride,
                         mode=self.asym_kv_v0_resid_mode,
                         v0_layout=v0_layout,
+                        is_causal=eff_causal,
                     )
             else:
-                if causal_req:
+                if causal_req or any_causal_mask:
                     allowed = self._frame_causal_mask(thw, n_prefix_tokens, x.device, self.asym_kv_stride)
+                    if not causal_req and slice_has_future is not None:
+                        allowed = allowed | slice_has_future
                     attn_mask = self._restrict_mask(attn_mask, allowed)
                 x_kv = self._pool_asym_kv_tokens(x_flat, B, thw, n_prefix_tokens, self.asym_kv_stride)
                 if self.use_3d_rope:
@@ -8075,9 +8984,11 @@ class FlashAttention3D(nn.Module, _RoPECacheMixin):
             n_prefix_tokens=n_prefix_tokens,
             return_kv=return_kv,
             v0_resid=eff_v0_resid,
+            v0_layout=None if (use_asym and use_topk) else v0_layout,
             packed_topk=use_asym and use_topk,
             v_resid_lambda=v_resid_lambda,
             kv_cos_sin=kv_cos_sin,
+            _v0_validated_by_forward=bool(use_asym and use_topk),
         )
 
     def attention_param_group_tags(self, prefix: str = "") -> dict[str, Any]:

@@ -193,6 +193,7 @@ class HybridOptimizer:
         self.aux_opt = aux_opt
         self.graft_opt = graft_opt
         self.donor_update_enabled: bool = bool(donor_update_enabled)
+        self.router_update_enabled: bool = True
         self.partition = partition
         self.sharding = sharding
         self.shard_optimizer = shard_optimizer
@@ -214,6 +215,10 @@ class HybridOptimizer:
     def set_donor_update_enabled(self, enabled: bool) -> None:
         """Toggle DDP-safe Phase-1 donor freeze mask (skips donor weight/moment/WD updates when False)."""
         self.donor_update_enabled = bool(enabled)
+
+    def set_router_update_enabled(self, enabled: bool) -> None:
+        """Toggle GMoE `aux_router` optimizer state freeze (skips AdamW/CautiousAdamW moment & step updates when False)."""
+        self.router_update_enabled = bool(enabled)
 
     @property
     def param_groups(self) -> list[dict[str, Any]]:
@@ -438,15 +443,35 @@ class HybridOptimizer:
             ema.update(ema_step)
 
         donor_en = bool(self.donor_update_enabled)
+        router_en = bool(self.router_update_enabled)
+
+        def _call_with_router_gate(fn: Callable[[], None]) -> None:
+            if router_en or self.aux_opt is None:
+                fn()
+                return
+            saved_router_grads: list[tuple[torch.nn.Parameter, torch.Tensor]] = []
+            for pg in getattr(self.aux_opt, "param_groups", ()) or ():
+                if str(pg.get("group_name", "")) == "aux_router":
+                    for p in pg.get("params", ()) or ():
+                        if p.grad is not None:
+                            saved_router_grads.append((p, p.grad))
+                            p.grad = None
+            try:
+                fn()
+            finally:
+                for p, g in saved_router_grads:
+                    p.grad = g
 
         def _run_aux_step() -> None:
             if not donor_en or self.aux_opt is None:
                 return
             step_sync_fn = getattr(self.aux_opt, "step_with_sync", None)
             if callable(step_sync_fn):
-                step_sync_fn(sharding=self.sharding if do_sync else None, do_sync=do_sync)
+                _call_with_router_gate(
+                    lambda: step_sync_fn(sharding=self.sharding if do_sync else None, do_sync=do_sync)
+                )
             else:
-                self.aux_opt.step()
+                _call_with_router_gate(self.aux_opt.step)
 
         def _run_graft_step() -> None:
             if self.graft_opt is not None:
@@ -602,9 +627,11 @@ class HybridOptimizer:
                     a0.record(main_stream)
                 if donor_en and self.aux_opt is not None:
                     if has_post_aux and self.matrix_opt is not None:
-                        self.aux_opt.step_pre_trunk(  # type: ignore[union-attr]
-                            sharding=self.sharding if do_sync else None,
-                            do_sync=do_sync,
+                        _call_with_router_gate(
+                            lambda: self.aux_opt.step_pre_trunk(  # type: ignore[union-attr]
+                                sharding=self.sharding if do_sync else None,
+                                do_sync=do_sync,
+                            )
                         )
                     else:
                         _run_aux_step()

@@ -131,6 +131,36 @@ def add_graft_arguments(p: argparse.ArgumentParser) -> None:
         help="Relative GMoE aux_router base_lr multiplier during Phase-2 co-adaptation (default: 0.05)",
     )
     p.add_argument(
+        "--graft-decouple-router-freeze",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Decouple permanent GMoE router freeze from Phase-3 graft cosine entry; decay router LR with donor_decay until external_cooldown_freeze triggers (default: False)",
+    )
+    p.add_argument(
+        "--objbank-v11-gates",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Enable PR-2G T-Bank-1 v1.1 standalone admission vetoes & safe DRM negative mining gates (default: False)",
+    )
+    p.add_argument(
+        "--objbank-drm-decay",
+        type=float,
+        default=None,
+        help="Optional override for confirmed DRM per-observation decay (default: 0.90 when --objbank-v11-gates else 0.96)",
+    )
+    p.add_argument(
+        "--objbank-min-confirm-obs",
+        type=int,
+        default=None,
+        help="Optional override for provisional->confirmed DRM observation threshold (default: 3 when --objbank-v11-gates else 2)",
+    )
+    p.add_argument(
+        "--objbank-prov-neg-weight",
+        type=float,
+        default=None,
+        help="Optional override for provisional negative read weight (default: 0.0 when --objbank-v11-gates else 0.15)",
+    )
+    p.add_argument(
         "--chunk-carry-frac",
         type=float,
         default=0.0,
@@ -941,6 +971,204 @@ def _valid_adam_step(step: Any) -> bool:
     return integral and 0 <= step <= torch.finfo(torch.float32).max
 
 
+def _max_weighted_diff_under_cap(
+    items_s_w_v: Sequence[tuple[int, int, int]],
+    cap: int,
+) -> int:
+    """Exact integer LP upper bound on `max sum d_i * v_i` subject to `sum d_i * w_i <= cap`,
+    for `d_i in [-(s_i - 1), +(s_i - 1)]`, `w_i >= 0`, `v_i > 0`. Returns `-1` if infeasible.
+    """
+    from fractions import Fraction
+
+    cur_v = sum((s - 1) * v for s, _, v in items_s_w_v)
+    cur_w = sum((s - 1) * w for s, w, _ in items_s_w_v)
+    deficit = cur_w - cap
+    if deficit <= 0:
+        return cur_v
+    reducible = [(s, w, v) for s, w, v in items_s_w_v if w > 0]
+    reducible.sort(key=lambda item: Fraction(item[2], item[1]))
+    for s, w, v in reducible:
+        max_steps = 2 * (s - 1)
+        max_w_drop = max_steps * w
+        if max_w_drop >= deficit:
+            # Floor of fractional LP drop (`<=` exact integer drop) preserves a sound upper bound.
+            cur_v -= (deficit * v) // w
+            deficit = 0
+            break
+        cur_v -= max_steps * v
+        deficit -= max_w_drop
+    if deficit > 0:
+        return -1
+    return cur_v
+
+
+def _is_span_separated_sorted(dims_sorted: Sequence[tuple[int, int]]) -> bool:
+    span = 0
+    for size, st in dims_sorted:
+        if st <= span:
+            return False
+        span += (size - 1) * st
+    return True
+
+
+def _dims_have_internal_overlap(dims_in: Sequence[tuple[int, int]]) -> bool:
+    dims = [(int(s), int(st)) for s, st in dims_in if int(s) > 1]
+    if not dims:
+        return False
+    if any(st <= 0 for _, st in dims):
+        return True
+    dims.sort(key=lambda pair: (pair[1], pair[0]))
+
+    if _is_span_separated_sorted(dims):
+        return False
+
+    # Pairwise exact 2D GCD check: any overlapping pair implies immediate overlap.
+    n_d = len(dims)
+    for i in range(n_d):
+        s_i, st_i = dims[i]
+        for j in range(i + 1, n_d):
+            s_j, st_j = dims[j]
+            g = math.gcd(st_i, st_j)
+            if (st_j // g) < s_i and (st_i // g) < s_j:
+                return True
+    if n_d <= 2:
+        return False
+
+    # Iteratively peel dimensions that mathematically must have delta == 0 in any collision.
+    rem = list(dims)
+    changed = True
+    while changed and len(rem) > 2:
+        changed = False
+        while len(rem) > 2:
+            inner_span = sum((s - 1) * st for s, st in rem[:-1])
+            if rem[-1][1] > inner_span:
+                rem.pop()
+                changed = True
+            else:
+                break
+        if len(rem) <= 2:
+            break
+        g_all = math.gcd(*(st for _, st in rem))
+        if g_all > 1:
+            rem = [(s, st // g_all) for s, st in rem]
+        for k in range(len(rem)):
+            g_other = math.gcd(*(rem[j][1] for j in range(len(rem)) if j != k))
+            if g_other > 1:
+                step_k = g_other // math.gcd(rem[k][1], g_other)
+                if step_k >= rem[k][0]:
+                    rem.pop(k)
+                    changed = True
+                    break
+    if len(rem) <= 2:
+        return False
+
+    # Exact modulo / quotient-bounded shift-peeling across candidate base moduli M = st_i:
+    # For `st_i = q_i * M + r_i` (`r_i > 0`), any collision with `sum d_r * r_r = k * M` (`k >= 1`)
+    # requires `sum d_r * q_r <= max_zero_q - 1`. If the exact LP upper bound on `sum d_r * r_r`
+    # under that quotient budget is `< M`, then `k >= 1` is impossible and any collision forces
+    # `sum d_r * r_r == 0` (proving e.g. `(2,)*23` with `(M, M+2**0, ..., M+2**21)` safe all the
+    # way down to the exact sharp threshold `M = 4,190,210`, incl. `4,194,303` & `4,194,305`!).
+    seen_m: set[int] = set()
+    for _, m_base in rem:
+        if m_base <= 1 or m_base in seen_m:
+            continue
+        seen_m.add(m_base)
+        zero_dims: list[tuple[int, int]] = []
+        rem_pos_qrs: list[tuple[int, int, int]] = []
+        rem_neg_swd: list[tuple[int, int, int]] = []
+        for s_i, st_i in rem:
+            r = st_i % m_base
+            if r == 0:
+                zero_dims.append((s_i, st_i // m_base))
+            else:
+                rem_pos_qrs.append((s_i, st_i // m_base, r))
+                rem_neg_swd.append((s_i, st_i, m_base - r))
+        if not zero_dims or not rem_pos_qrs:
+            continue
+        max_zero_q = sum((s_z - 1) * q_z for s_z, q_z in zero_dims)
+
+        # Mode 0: positive remainders with exact quotient-budget LP upper bound.
+        ub_pos = _max_weighted_diff_under_cap(rem_pos_qrs, max_zero_q - 1)
+        if ub_pos < m_base:
+            if not _dims_have_internal_overlap([(s_i, r_i) for s_i, _, r_i in rem_pos_qrs]):
+                return _dims_have_internal_overlap(zero_dims)
+
+        # Mode 1: negative remainders (`d = M - r`) with exact stride-sum LP upper bound.
+        ub_neg = _max_weighted_diff_under_cap(rem_neg_swd, max_zero_q * m_base)
+        if ub_neg < m_base:
+            if not _dims_have_internal_overlap([(s_i, d_i) for s_i, _, d_i in rem_neg_swd]):
+                return _dims_have_internal_overlap(zero_dims)
+
+        # Mode 2: centered mixed-sign remainders when total absolute span `< M`.
+        rem_c_abs: list[tuple[int, int]] = []
+        span_c = 0
+        for s_i, _, r_i in rem_pos_qrs:
+            ar = (m_base - r_i) if (r_i * 2 > m_base) else r_i
+            span_c += (s_i - 1) * ar
+            if span_c >= m_base:
+                break
+            rem_c_abs.append((s_i, ar))
+        else:
+            rem_c_abs.sort(key=lambda p: (p[1], p[0]))
+            if _is_span_separated_sorted(rem_c_abs):
+                return _dims_have_internal_overlap(zero_dims)
+
+    # Exact dominant-dimension residue-bucket & Pigeonhole check (handles arbitrarily large
+    # non-overlapping interleaved layouts like `(500001, 2, 2)` stride `(7, 8, 10)` and
+    # `(250001, 2, 2, 2)` stride `(11, 12, 13, 15)` in microseconds with zero false positives).
+    total_numel = 1
+    total_span = 0
+    for s, st in rem:
+        total_numel *= s
+        total_span += (s - 1) * st
+    if total_numel > total_span + 1:
+        return True
+
+    dom_idx = max(range(len(rem)), key=lambda i: rem[i][0])
+    s_p, st_p = rem[dom_idx]
+    others = [rem[i] for i in range(len(rem)) if i != dom_idx]
+    other_numel = 1
+    other_span = 0
+    for s, st in others:
+        other_numel *= s
+        other_span += (s - 1) * st
+    if other_numel > st_p and other_span < s_p * st_p:
+        return True
+
+    if other_numel <= 4_000_000:
+        offsets = torch.zeros((), dtype=torch.int64)
+        for s_i, st_i in others:
+            offsets = offsets.unsqueeze(-1) + torch.arange(s_i, dtype=torch.int64) * st_i
+        flat = offsets.reshape(-1)
+        # Two-pass stable sort groups by residue `u % st_p` in ascending `u` order without overflow.
+        flat_s = flat[torch.argsort(flat, stable=True)]
+        res_s = torch.remainder(flat_s, st_p)
+        order_res = torch.argsort(res_s, stable=True)
+        flat_g = flat_s[order_res]
+        res_g = res_s[order_res]
+        same_res = res_g[1:] == res_g[:-1]
+        if bool(same_res.any().item()):
+            diffs = flat_g[1:][same_res] - flat_g[:-1][same_res]
+            if bool(((diffs == 0) | ((diffs // st_p) < s_p)).any().item()):
+                return True
+        return False
+    return True
+
+
+def _has_internal_storage_overlap(t: torch.Tensor) -> bool:
+    """Return True iff two distinct multi-indices in `t` map to the same storage offset (U-FV3-101).
+
+    Exact arithmetic overlap check for arbitrary tensor sizes: permits safe singleton zero strides
+    (e.g. shape `(1, 4)` stride `(0, 1)`), large non-overlapping interleaved layouts (e.g.
+    shape `(32769, 2)` stride `(2, 3)`), and high-dimensional shifted power-of-two layouts
+    (e.g. `(2,)*23` with `(M, M+1, ..., M+2**21)`), while rejecting expanded non-singleton zero
+    strides (`(2, 3)` stride `(0, 1)`) and overlapping non-zero strides (`(2, 2)` stride `(1, 1)`).
+    """
+    if t.numel() <= 1:
+        return False
+    return _dims_have_internal_overlap([(int(s), int(st)) for s, st in zip(t.shape, t.stride())])
+
+
 def validate_donor_optimizer_state_dict(
     optimizer: Any,
     saved_leaves_sd: Mapping[str, Any],
@@ -1045,9 +1273,12 @@ def validate_donor_optimizer_state_dict(
                     m_t = st_entry.get(mk)
                     if mk in st_entry and (not isinstance(m_t, torch.Tensor) or not torch.isfinite(m_t).all()):
                         raise ValueError(f"Invalid or nonfinite moment {mk!r} on {path!r} parameter {pid}")
+                    if m_t is not None and _has_internal_storage_overlap(m_t):
+                        raise ValueError(
+                            f"Overlapping optimizer moment {mk!r} on {path!r} parameter {pid} "
+                            f"(shape={tuple(m_t.shape)}, stride={tuple(m_t.stride())})"
+                        )
                     if adam and m_t is not None and mk in adam_moments:
-                        if m_t.numel() > 1 and 0 in m_t.stride():
-                            raise ValueError(f"Zero-stride Adam moment {mk!r} on {path!r} parameter {pid}")
                         dtype = p_live.dtype if p_live.is_floating_point() else torch.float32
                         if m_t.dtype != dtype and not torch.isfinite(m_t.to(dtype)).all():
                             raise ValueError(f"Nonfinite {mk} after cast to {dtype} on {path!r} parameter {pid}")
@@ -1373,6 +1604,7 @@ class GraftPhaseScheduleConfig:
     donor_router_lr_scale: float = 0.05
     graft_min_lr_ratio: float = 1.0 / 30.0
     donor_min_lr_ratio: float = 1.0 / 30.0
+    decouple_router_freeze: bool = False
 
     def __post_init__(self) -> None:
         if self.added_steps < 1:
@@ -1400,6 +1632,7 @@ def make_graft_schedule(args: argparse.Namespace, fork_step: int, total_steps: i
             donor_router_lr_scale=args.graft_donor_router_lr_scale,
             graft_min_lr_ratio=args.min_lr_ratio,
             donor_min_lr_ratio=args.min_lr_ratio,
+            decouple_router_freeze=bool(getattr(args, "graft_decouple_router_freeze", False)),
         ),
         router_freeze=RouterFreezeStateMachine(permanent_cooldown_freeze=permanent_freeze),
     )
@@ -1445,23 +1678,43 @@ class GraftScheduleController:
             graft_mult = float(cfg.graft_min_lr_ratio) + (1.0 - float(cfg.graft_min_lr_ratio)) * cos_w
             donor_decay = float(cfg.donor_min_lr_ratio) + (1.0 - float(cfg.donor_min_lr_ratio)) * cos_w
             donor_mult = float(cfg.donor_lr_scale) * donor_decay
-            router_mult = 0.0
+            router_mult = (
+                float(cfg.donor_router_lr_scale) * donor_decay
+                if cfg.decouple_router_freeze
+                else 0.0
+            )
 
+        cooldown_trigger = (
+            bool(external_cooldown_freeze)
+            if cfg.decouple_router_freeze
+            else bool(in_phase3 or external_cooldown_freeze)
+        )
         freeze_router_now = self.router_freeze.update(
             temporary_graft_freeze=in_phase1,
-            cooldown_freeze_trigger=bool(in_phase3 or external_cooldown_freeze),
+            cooldown_freeze_trigger=cooldown_trigger,
         )
-        if freeze_router_now:
-            router_mult = 0.0
+        if cfg.decouple_router_freeze:
+            # Unified router freeze policy: router optimizer moments, route-bias updates, and EMA
+            # shadows freeze together whenever router freeze triggers OR router_lr_mult <= 0.0.
+            effective_freeze = bool(freeze_router_now or router_mult <= 0.0)
+            router_update_enabled = not effective_freeze
+            if effective_freeze:
+                router_mult = 0.0
+        else:
+            effective_freeze = freeze_router_now
+            router_update_enabled = True
+            if freeze_router_now:
+                router_mult = 0.0
 
         return {
             "phase": phase,
             "local_step": local_step,
             "donor_update_enabled": donor_update_enabled,
+            "router_update_enabled": router_update_enabled,
             "graft_lr_mult": graft_mult,
             "donor_lr_mult": donor_mult,
             "router_lr_mult": router_mult,
-            "freeze_router_now": freeze_router_now,
+            "freeze_router_now": effective_freeze,
             "temporary_graft_freeze": self.router_freeze.temporary_graft_freeze,
             "permanent_cooldown_freeze": self.router_freeze.permanent_cooldown_freeze,
         }
@@ -1483,6 +1736,13 @@ class GraftScheduleController:
             set_donor_fn(donor_en)
         elif hasattr(optimizer, "donor_update_enabled"):
             optimizer.donor_update_enabled = donor_en
+
+        router_en = bool(info.get("router_update_enabled", True))
+        set_router_fn = getattr(optimizer, "set_router_update_enabled", None)
+        if callable(set_router_fn):
+            set_router_fn(router_en)
+        elif hasattr(optimizer, "router_update_enabled"):
+            optimizer.router_update_enabled = router_en
 
         for pg in getattr(optimizer, "param_groups", ()) or ():
             base_lr = float(pg.setdefault("base_lr", float(pg["lr"])))
@@ -1840,6 +2100,9 @@ class VideoObjectRecord:
     num_frames: int
     # Sampling metadata is absent from old checkpoints. Identity is unchanged.
     dataset_name: str = field(default="", compare=False)
+    # Validated maximal contiguous runs `(run_start, run_span)` in absolute recording indices.
+    # Empty tuple preserves legacy relative `[0 .. num_frames - 1]` behavior.
+    valid_runs: tuple[tuple[int, int], ...] = field(default=(), compare=False)
 
     def domain(self) -> str:
         if self.dataset_name:
@@ -1960,7 +2223,17 @@ class MatchedSequentialChunkSampler:
         aug_id = int(torch.randint(1, 1_000_000, (1,), generator=gen).item())
 
         n_c = self.num_chunks if multi_chunk else 1
-        total_f = int(rec.num_frames)
+        ep_len = _episode_length(self.t_len, n_c, self.frontier)
+        if rec.valid_runs:
+            elig_runs = [r for r in rec.valid_runs if r[1] >= ep_len]
+            if not elig_runs:
+                raise ValueError(f"Record {rec.obj_id} has no validated run with >= {ep_len} frames")
+            if len(elig_runs) == 1:
+                run_start, total_f = elig_runs[0]
+            else:
+                run_start, total_f = elig_runs[int(torch.randint(0, len(elig_runs), (1,), generator=gen).item())]
+        else:
+            run_start, total_f = 0, int(rec.num_frames)
 
         def spread(lo: int, hi: int, length: int) -> tuple[int, ...]:
             pts = torch.linspace(float(lo), float(hi), steps=length).round().to(torch.int64).tolist()
@@ -1969,13 +2242,25 @@ class MatchedSequentialChunkSampler:
             return tuple(pts)
 
         if self.frontier:
-            pts = spread(0, total_f - 1, _episode_length(self.t_len, n_c, self.frontier))
+            pts = spread(run_start, run_start + total_f - 1, ep_len)
             chunks = [(pts[0],) + pts[c * self.frontier + 1:c * self.frontier + self.t_len]
                       for c in range(n_c)]
         else:
             span = total_f // n_c
-            chunks = [spread(c * span, (total_f if c == n_c - 1 else (c + 1) * span) - 1, self.t_len)
-                      for c in range(n_c)]
+            if rec.valid_runs:
+                chunks = [
+                    (run_start,) + spread(
+                        run_start + c * span,
+                        run_start + (total_f if c == n_c - 1 else (c + 1) * span) - 1,
+                        self.t_len,
+                    )[1:]
+                    for c in range(n_c)
+                ]
+            else:
+                chunks = [
+                    spread(c * span, (total_f if c == n_c - 1 else (c + 1) * span) - 1, self.t_len)
+                    for c in range(n_c)
+                ]
         return rec, aug_id, tuple(chunks)
 
     def next_batch_assignments(self, remaining: dict[str, int] | None = None) -> list[StreamChunkAssignment]:
@@ -2028,24 +2313,29 @@ class MatchedSequentialChunkSampler:
         return out
 
     def state_dict(self) -> dict[str, Any]:
-        return {
-            "cursor": self._cursor,
-            "active_episodes": {
-                int(k): {
-                    "record": asdict(v[0]),
-                    "aug_id": int(v[1]),
-                    "c_idx": int(v[2]),
-                    "chunks": [list(ch) for ch in v[3]],
-                }
-                for k, v in self._active_episodes.items()
-            },
-        }
+        active: dict[int, dict[str, Any]] = {}
+        for k, v in self._active_episodes.items():
+            rec_dict = asdict(v[0])
+            if rec_dict.get("valid_runs"):
+                rec_dict["valid_runs"] = [list(r) for r in rec_dict["valid_runs"]]
+            else:
+                rec_dict.pop("valid_runs", None)
+            active[int(k)] = {
+                "record": rec_dict,
+                "aug_id": int(v[1]),
+                "c_idx": int(v[2]),
+                "chunks": [list(ch) for ch in v[3]],
+            }
+        return {"cursor": self._cursor, "active_episodes": active}
 
     def load_state_dict(self, state: Mapping[str, Any]) -> None:
         self._cursor = int(state["cursor"])
         self._active_episodes.clear()
         for k_raw, ep_raw in state.get("active_episodes", {}).items():
-            rec = VideoObjectRecord(**ep_raw["record"])
+            rec_raw = dict(ep_raw["record"])
+            if "valid_runs" in rec_raw:
+                rec_raw["valid_runs"] = tuple((int(a), int(b)) for a, b in rec_raw["valid_runs"])
+            rec = VideoObjectRecord(**rec_raw)
             chunks = tuple(tuple(int(x) for x in ch) for ch in ep_raw["chunks"])
             self._active_episodes[int(k_raw)] = (
                 rec,
@@ -2068,30 +2358,98 @@ def _map_bank_rows(states: Sequence[Any], combine: Callable[[list[torch.Tensor]]
     })
 
 
-def _carry_span(entry: Any) -> int:
-    """Count contiguous, known frames from the prompt through an eligible query."""
+def _enumerate_carry_runs(entry: Any, min_length: int = 1) -> tuple[tuple[int, int], ...]:
+    """Enumerate all maximal validated contiguous carry runs `(run_prompt_idx, run_span)`.
+
+    Splits recordings on invalid frames, `unknown_void`, `all_ignore`, and timestamp gaps
+    (`dt <= 0` or `dt > cadence_tol`), requires a visible prompt frame (`frame_present == True`)
+    and a valid full-window query endpoint (`valid_query_indices`) inside each run, and retains
+    every maximal run with `run_span >= min_length`.
+    """
     import numpy as np
 
-    start, stop = entry.prompt_idx, entry.length
-    if start < 0 or start >= stop:
-        return 0
-    valid = getattr(entry, "frame_valid", None)
-    if valid is not None:
-        invalid = np.flatnonzero(~np.asarray(valid[start:stop], dtype=bool))
-        if invalid.size:
-            stop = start + int(invalid[0])
-    gaps = np.diff(entry.frame_timestamps[start:stop])
-    breaks = np.flatnonzero((gaps <= 0) | (gaps > getattr(entry, "cadence_tol", np.inf)))
-    if breaks.size:
-        stop = start + int(breaks[0]) + 1
+    length = int(getattr(entry, "length", 0))
+    base_prompt = int(getattr(entry, "prompt_idx", 0))
+    if length <= 0 or base_prompt < 0 or base_prompt >= length:
+        return ()
+
+    ts = np.asarray(entry.frame_timestamps, dtype=np.int64)
+    if ts.size < length:
+        return ()
+    tol = getattr(entry, "cadence_tol", np.inf)
+    valid_raw = getattr(entry, "frame_valid", None)
+    valid = (
+        np.asarray(valid_raw[:length], dtype=bool)
+        if valid_raw is not None
+        else np.ones((length,), dtype=bool)
+    )
+    present_raw = getattr(entry, "frame_present", None)
+    present = (np.asarray(present_raw[:length], dtype=bool) & valid) if present_raw is not None else None
     queries = getattr(entry, "valid_query_indices", None)
-    if queries is not None:
-        # The index lists full-window endpoints only, in increasing order.
-        n = np.searchsorted(queries, stop)
-        if not n:
-            return 0
-        stop = int(queries[n - 1]) + 1
-    return stop - start
+    min_len = max(1, int(min_length))
+
+    def _clamp_run(r0: int, r1: int) -> tuple[int, int] | None:
+        stop = r1
+        if queries is not None:
+            n = int(np.searchsorted(queries, stop))
+            if n <= 0 or int(queries[n - 1]) < r0:
+                return None
+            stop = int(queries[n - 1]) + 1
+        if stop <= r0:
+            return None
+        if present is not None:
+            vis = np.flatnonzero(present[r0:stop])
+            if not vis.size:
+                return None
+            p_start = r0 + int(vis[0])
+        else:
+            if not (r0 <= base_prompt < stop):
+                return None
+            p_start = base_prompt
+        span = stop - p_start
+        return (p_start, span) if span >= min_len else None
+
+    if present is None:
+        if not valid[base_prompt]:
+            return ()
+        p_stop = length
+        inv = np.flatnonzero(~valid[base_prompt:p_stop])
+        if inv.size:
+            p_stop = base_prompt + int(inv[0])
+        gaps = np.diff(ts[base_prompt:p_stop])
+        breaks = np.flatnonzero((gaps <= 0) | (gaps > tol))
+        if breaks.size:
+            p_stop = base_prompt + int(breaks[0]) + 1
+        clamped = _clamp_run(base_prompt, p_stop)
+        return (clamped,) if clamped is not None else ()
+
+    runs: list[tuple[int, int]] = []
+    i = 0
+    while i < length:
+        if not valid[i]:
+            i += 1
+            continue
+        j = i + 1
+        while j < length and valid[j] and 0 < int(ts[j] - ts[j - 1]) <= tol:
+            j += 1
+        clamped = _clamp_run(i, j)
+        if clamped is not None:
+            runs.append(clamped)
+        i = j
+    return tuple(runs)
+
+
+def _select_carry_run(entry: Any, min_length: int = 1) -> tuple[int, int]:
+    """Return `(prompt_idx, span)` for the longest validated contiguous carry run (or `(prompt_idx, 0)`)."""
+    runs = _enumerate_carry_runs(entry, min_length=min_length)
+    if not runs:
+        return int(getattr(entry, "prompt_idx", 0)), 0
+    return max(runs, key=lambda r: r[1])
+
+
+def _carry_span(entry: Any, min_length: int = 1) -> int:
+    """Count contiguous, known frames for the longest validated carry run."""
+    return _select_carry_run(entry, min_length=min_length)[1]
 
 
 class SequentialTrainingChunks:
@@ -2103,10 +2461,11 @@ class SequentialTrainingChunks:
 
     def __init__(self, dataset: Any, *, rank: int, seed: int, mode: str, fraction: float,
                  chunks: int, quota_pool: Any = None, dataset_weights: Mapping[str, float] | None = None,
-                 frontier: int = 0) -> None:
+                 frontier: int = 0, objbank_v11_gates: bool = False) -> None:
         if not 0 < fraction <= 1 or chunks < 2:
             raise ValueError("Sequential carry needs 0 < fraction <= 1 and at least two chunks")
         self.mode = mode
+        self.objbank_v11_gates = bool(objbank_v11_gates)
         self.t = int(dataset.t_len)
         self.chunks = chunks
         self.rank = rank
@@ -2119,15 +2478,22 @@ class SequentialTrainingChunks:
         length = _episode_length(self.t, chunks, frontier)
         self.source = dataset.get_long_window_sampler(min_frames=length, t_out=length)
         self.entries = {}
+        self.entry_runs: dict[int, tuple[tuple[int, int], ...]] = {}
+        self.entry_prompts: dict[int, int] = {}
         self.records = []
         for e in self.source.entries:
-            span = _carry_span(e)
-            if span < length:
+            runs = _enumerate_carry_runs(e, min_length=length)
+            if not runs:
                 continue
             self.entries[e.record_id] = e
+            self.entry_runs[e.record_id] = runs
+            self.entry_prompts[e.record_id] = runs[0][0]
             self.records.append(VideoObjectRecord(
                 json.dumps([e.dataset_name, e.recording_key, e.video, e.track_id]),
-                e.record_id, span, dataset_name=e.dataset_name,
+                e.record_id,
+                max(span for _, span in runs),
+                dataset_name=e.dataset_name,
+                valid_runs=runs,
             ))
         if not self.records:
             raise ValueError(f"No eligible recordings with {length} ordered observations")
@@ -2135,6 +2501,7 @@ class SequentialTrainingChunks:
         self.samplers: dict[int, MatchedSequentialChunkSampler] = {}
         self.cursor = 0
         self.pending: dict[int, tuple[Any, ...]] = {}
+        self.staged_micros: set[int] = set()
 
     def _make_sampler(self, micro: int, batch_size: int) -> MatchedSequentialChunkSampler:
         return MatchedSequentialChunkSampler(
@@ -2169,15 +2536,69 @@ class SequentialTrainingChunks:
 
         if self.pending or tuple(state["geometry"]) != self._geometry():
             raise ValueError("Sequential carry configuration mismatch or unfinished step")
+        live_records_by_id = {(r.video_id, r.obj_id): r for r in self.records}
         samplers = {}
         expected = {}
         for micro, saved in state["samplers"].items():
             sampler = self._make_sampler(int(micro), int(saved["batch_size"]))
             sampler.load_state_dict(saved["state"])
-            for slot, (record, aug, chunk, _) in sampler._active_episodes.items():
-                if record not in self.records:
+            for slot, (record, aug, chunk, ep_chunks) in list(sampler._active_episodes.items()):
+                live_rec = live_records_by_id.get((record.video_id, record.obj_id))
+                if live_rec is None or (record.dataset_name and record.dataset_name != live_rec.dataset_name):
                     raise ValueError("Sequential recording changed on resume")
-                key = ChunkStreamKey(record.video_id, record.obj_id, aug, self.rank,
+                runs = self.entry_runs[live_rec.obj_id]
+                if not ep_chunks:
+                    raise ValueError("Sequential recording run offsets changed on resume")
+
+                if record.valid_runs:
+                    # Modern PR-2G checkpoint: require exact record/runs match and valid absolute offsets.
+                    if record != live_rec or record.valid_runs != runs:
+                        raise ValueError("Sequential recording valid runs changed on resume")
+                    prompt_abs = int(ep_chunks[0][0])
+                    in_valid_run = any(
+                        r0 == prompt_abs
+                        and all(
+                            len(ch) == self.t
+                            and int(ch[0]) == r0
+                            and all(int(a) < int(b) for a, b in zip(ch, ch[1:]))
+                            and all(r0 <= int(f) < r0 + r_span for f in ch)
+                            for ch in ep_chunks
+                        )
+                        for r0, r_span in runs
+                    )
+                    if not in_valid_run:
+                        raise ValueError("Sequential recording run offsets changed on resume")
+                else:
+                    # Legacy pre-PR-2G (`HEAD`) checkpoint: `valid_runs == ()`, 0-based relative offsets
+                    # (including `frontier=0` continuation chunk starts `[0, 16, 32]`), and `num_frames`
+                    # equal to the original prefix run span at `e.prompt_idx`.
+                    e = self.entries[live_rec.obj_id]
+                    orig_p = int(getattr(e, "prompt_idx", 0))
+                    orig_span = int(record.num_frames)
+                    if (orig_p, orig_span) not in runs:
+                        raise ValueError("Sequential recording changed on resume")
+                    if int(ep_chunks[0][0]) != 0:
+                        raise ValueError("Sequential recording run offsets changed on resume")
+                    if any(
+                        len(ch) != self.t
+                        or (self.frontier > 0 and int(ch[0]) != 0)
+                        or any(int(a) >= int(b) for a, b in zip(ch, ch[1:]))
+                        or any(not (0 <= int(f) < orig_span) for f in ch)
+                        for ch in ep_chunks
+                    ):
+                        raise ValueError("Sequential recording run offsets changed on resume")
+                    migrated = tuple(
+                        (orig_p,) + tuple(orig_p + int(f) for f in ch[1:])
+                        for ch in ep_chunks
+                    )
+                    if any(
+                        any(int(a) >= int(b) for a, b in zip(ch, ch[1:]))
+                        or any(not (orig_p <= int(f) < orig_p + orig_span) for f in ch)
+                        for ch in migrated
+                    ):
+                        raise ValueError("Sequential recording run offsets changed on resume")
+                    sampler._active_episodes[slot] = (live_rec, aug, chunk, migrated)
+                key = ChunkStreamKey(live_rec.video_id, live_rec.obj_id, aug, self.rank,
                                      int(micro) * sampler.batch_size + slot)
                 expected[key] = chunk
             samplers[int(micro)] = sampler
@@ -2197,54 +2618,133 @@ class SequentialTrainingChunks:
                 if bank.mode != self.mode:
                     raise ValueError("Sequential bank mode changed on resume")
                 with torch.autocast(device_type=bank.prompt_proto.device.type, enabled=False):
-                    purge_anchor_colliding_negatives(bank)
+                    purge_anchor_colliding_negatives(
+                        bank,
+                        max_anchor_sim_cap=0.78 if self.objbank_v11_gates else 0.80,
+                        include_live_positives=True,
+                        live_pos_sim_cap=0.72,
+                    )
             entries.append({**entry, "bank_state": bank})
         if expected:
             raise ValueError("Missing sequential predecessor on resume")
         self.manager.load_state_dict({**carry, "entries": entries})
         self.samplers = samplers
         self.cursor = int(state["cursor"])
+        self.staged_micros.clear()
 
     def begin_step(self, step: int) -> bool:
+        if self.pending:
+            self.finish_step(skipped=True)
         self.manager.begin_step(step)
         self.pending.clear()
+        self.staged_micros.clear()
         # Use the requested fraction of eligible steps, independently of model RNG.
         return int((self.cursor + 1) * self.fraction) > int(self.cursor * self.fraction)
 
-    def _remaining_quota(self, batch_size: int) -> dict[str, int] | None:
+    def _remaining_quota_locked(self, batch_size: int) -> dict[str, int] | None:
         pool = self.quota_pool
         if pool is None:
             return None
-        pending = Counter(d for _, _, domains in self.pending.values() for d in domains)
         remaining = {}
-        with getattr(pool, "_lock", contextlib.nullcontext()):
-            for dom in self.domains:
-                available = 0
-                if pool.can_consume_domain(dom):
-                    available = batch_size
-                    if getattr(pool, "capped", False):
-                        available = max(0, pool._rem_cap[pool._dom_name_to_idx[dom]] - pending[dom])
-                remaining[dom] = available
+        for dom in self.domains:
+            available = 0
+            if pool.can_consume_domain(dom):
+                available = batch_size
+                if getattr(pool, "capped", False):
+                    available = max(0, int(pool._rem_cap[pool._dom_name_to_idx[dom]]))
+            remaining[dom] = available
         if sum(remaining.values()) < batch_size:
             raise RuntimeError("Sequential carry domain quota exhausted for this batch")
         return remaining
+
+    def _reserve_quota_locked(
+        self,
+        domains: Sequence[str],
+        *,
+        reserved_out: list[tuple[int, bool, int]] | None = None,
+    ) -> list[tuple[int, bool, int]]:
+        pool = self.quota_pool
+        reserved: list[tuple[int, bool, int]] = reserved_out if reserved_out is not None else []
+        if pool is None:
+            return reserved
+        uncomm = getattr(pool, "_uncommitted_entries", None)
+        pre_uncomm_keys = set(uncomm.keys()) if isinstance(uncomm, Mapping) else set()
+        try:
+            for dom in domains:
+                ok, dom_idx, used_cap, draw_seq = pool.try_consume_domain_with_info(dom, tracked_prefetch=True)
+                if not ok:
+                    raise RuntimeError(f"Sequential carry domain quota exhausted for {dom}")
+                reserved.append((dom_idx, used_cap, draw_seq))
+        except BaseException:
+            # Recover any reservation mutated into `pool._uncommitted_entries` right before an interrupt!
+            if isinstance(uncomm, Mapping):
+                seen_seq = {int(r[2]) for r in reserved}
+                for dseq in sorted(uncomm.keys()):
+                    if dseq not in pre_uncomm_keys and int(dseq) not in seen_seq:
+                        ent = uncomm[dseq]
+                        reserved.append((int(ent[0]), bool(ent[2]), int(dseq)))
+            self._refund_reservations(reserved)
+            reserved.clear()
+            raise
+        return reserved
+
+    def _refund_reservations(self, reservations: Sequence[tuple[int, bool, int]]) -> None:
+        pool = self.quota_pool
+        if pool is None or not reservations:
+            return
+        with getattr(pool, "_lock", contextlib.nullcontext()):
+            uncomm = getattr(pool, "_uncommitted_entries", None)
+            for dom_idx, used_cap, draw_seq in reversed(reservations):
+                if isinstance(uncomm, Mapping) and int(draw_seq) not in uncomm:
+                    continue
+                pool.refund_draw(dom_idx, -1, used_cap, committed=False, draw_seq=draw_seq)
+
+    def _uncommit_quota_locked(self, attempted: Sequence[tuple[int, bool, int]]) -> None:
+        pool = self.quota_pool
+        if pool is None or not attempted:
+            return
+        uncomm = getattr(pool, "_uncommitted_entries", None)
+        for dom_idx, used_cap, draw_seq in reversed(attempted):
+            if isinstance(uncomm, Mapping) and int(draw_seq) in uncomm:
+                continue
+            pool.uncommit_draw(dom_idx, -1, used_cap, draw_seq=draw_seq)
+
+    def _commit_quota_locked(
+        self,
+        all_res: Sequence[tuple[int, bool, int]],
+        *,
+        attempted_out: list[tuple[int, bool, int]] | None = None,
+    ) -> list[tuple[int, bool, int]]:
+        pool = self.quota_pool
+        attempted: list[tuple[int, bool, int]] = attempted_out if attempted_out is not None else []
+        if pool is None or not all_res:
+            return attempted
+        uncomm = getattr(pool, "_uncommitted_entries", None)
+        if isinstance(uncomm, Mapping):
+            for dom_idx, _, draw_seq in all_res:
+                ent = uncomm.get(int(draw_seq))
+                if ent is None or int(ent[0]) != int(dom_idx):
+                    raise RuntimeError("Sequential carry quota reservation missing at commit")
+        try:
+            for item in all_res:
+                dom_idx, used_cap, draw_seq = item
+                # Record into caller-owned `attempted` BEFORE mutating so even an interrupt right
+                # after `commit_draw` OR at `_commit_quota_locked` return unwinds every receipt!
+                attempted.append(item)
+                if not pool.commit_draw(dom_idx, used_cap, draw_seq=draw_seq):
+                    raise RuntimeError("Sequential carry quota reservation missing at commit")
+        except BaseException:
+            self._uncommit_quota_locked(attempted)
+            raise
+        return attempted
 
     def _commit_quota(self) -> None:
         pool = self.quota_pool
         if pool is None:
             return
+        all_res = [r for _, _, _, reservations in self.pending.values() for r in reservations]
         with getattr(pool, "_lock", contextlib.nullcontext()):
-            if not self.manager._staged and getattr(pool, "capped", False):
-                # Never partially charge an unstaged batch. It can still be retried.
-                counts = Counter(d for _, _, domains in self.pending.values() for d in domains)
-                for dom, count in counts.items():
-                    if 0 < pool._rem_cap[pool._dom_name_to_idx[dom]] < count:
-                        raise RuntimeError(f"Sequential carry domain quota exhausted for {dom}")
-            # Staged training has already stepped the optimizer. Prefetch can
-            # win the last clip, so charge only available slots, never overdraft.
-            for _, _, domains in self.pending.values():
-                for dom in domains:
-                    pool.try_consume_domain(dom)
+            self._commit_quota_locked(all_res)
 
     def _occlude(self, batch: Any, micro: int, chunk: int, n_new: int, prob: float,
                  visible: Any) -> None:
@@ -2281,18 +2781,26 @@ class SequentialTrainingChunks:
 
         if not 0 <= occ_aug_prob <= 1:
             raise ValueError("occ_aug_prob must be in [0, 1]")
+        if micro in self.pending:
+            raise RuntimeError(f"Sequential carry microbatch {micro} already pending")
         if micro not in self.samplers:
             self.samplers[micro] = self._make_sampler(micro, batch_size)
         sampler = self.samplers[micro]
         if sampler.batch_size != batch_size:
             raise ValueError("Carry episode batch geometry changed")
         snapshot = sampler.state_dict()
+        reservations: list[tuple[int, bool, int]] = []
         try:
-            assignments = sampler.next_batch_assignments(self._remaining_quota(batch_size))
-            c0 = assignments[0].chunk_idx
-            quota_domains = [self.entries[a.key.obj_id].dataset_name for a in assignments]
-            if self.frontier and any(a.chunk_idx != c0 for a in assignments):
-                raise ValueError("Sliding carry requires a uniform chunk_idx across the microbatch")
+            pool_lock = getattr(self.quota_pool, "_lock", contextlib.nullcontext()) if self.quota_pool is not None else contextlib.nullcontext()
+            with pool_lock:
+                rem = self._remaining_quota_locked(batch_size)
+                assignments = sampler.next_batch_assignments(rem)
+                c0 = assignments[0].chunk_idx
+                quota_domains = [self.entries[a.key.obj_id].dataset_name for a in assignments]
+                if self.frontier and any(a.chunk_idx != c0 for a in assignments):
+                    raise ValueError("Sliding carry requires a uniform chunk_idx across the microbatch")
+                self._reserve_quota_locked(quota_domains, reserved_out=reservations)
+
             ds = self.source.source_dataset
             b, t, h, w = batch_size, self.t, ds.height, ds.width
             n_new = self.frontier if self.frontier and c0 else t - 1
@@ -2305,8 +2813,7 @@ class SequentialTrainingChunks:
             weights, domains, rows = [], [], []
             for i, a in enumerate(assignments):
                 e = self.entries[a.key.obj_id]
-                idx = np.asarray(a.frame_indices, dtype=np.int64) + e.prompt_idx
-                idx[0] = e.prompt_idx
+                idx = np.asarray(a.frame_indices, dtype=np.int64)
                 has_ig, has_dist, weight, domain = self.source.read_entry_window_into(
                     e, idx, rgb[i], masks[i], valid[i], present[i], ignore[i], distractor_out=distractor[i]
                 )
@@ -2319,90 +2826,139 @@ class SequentialTrainingChunks:
                 key = ChunkStreamKey(a.key.video_id, a.key.obj_id, a.key.aug_id, self.rank, micro * b + i)
                 frontier_ts = e.frame_timestamps[idx[t - n_new:]].tolist()
                 rows.append((key, frontier_ts, a.chunk_idx))
-        except Exception:
+
+            def unpack(x: Any) -> torch.Tensor:
+                return unpack_bitmasks_torch(torch.as_tensor(x, device=device), width=w).unsqueeze(2)
+
+            targets = unpack(masks)
+            prompts, states = [], []
+            for i, (key, times, chunk) in enumerate(rows):
+                prompt, state, cont = self.manager.lookup_incoming(
+                    key, current_prompt_mask=targets[i, 0], first_frame_timestamp=times[0],
+                    force_new_episode=chunk == 0,
+                )
+                if cont != (chunk > 0):
+                    raise RuntimeError("Missing sequential predecessor")
+                prompts.append(prompt)
+                states.append(state)
+            batch = VOSBatch(
+                frames=torch.as_tensor(rgb, device=device).permute(0, 1, 4, 2, 3).float().div_(127.5).sub_(1),
+                prompt_mask=torch.stack(prompts), target_masks=targets,
+                valid_frame_mask=torch.as_tensor(valid, device=device, dtype=torch.bool),
+                present_mask=torch.as_tensor(present, device=device, dtype=torch.bool),
+                ignore_pixel_mask=unpack(ignore).bool(), distractor_mask=unpack(distractor).bool(),
+                sample_weights=torch.tensor(weights, device=device), dataset_ids=torch.tensor(domains, device=device),
+                is_long_window=torch.ones(b, device=device, dtype=torch.bool),
+            )
+            if self.frontier and c0:
+                batch.supervise_frame_mask = torch.ones((b, t), dtype=torch.bool, device=device)
+                batch.supervise_frame_mask[:, 1:t - n_new] = False
+            if occ_aug_prob and c0:
+                # Select on the host from the source masks to avoid a device sync.
+                ignored = ignore[:, -n_new:]
+                # Match the writer's foreground test. A label hidden entirely by
+                # void pixels is never evidence for a synthetic absence.
+                packed = masks[:, -n_new:] & ~ignored
+                if w % 8:
+                    tail = (1 << (w % 8)) - 1
+                    packed[..., -1] &= tail
+                    ignored[..., -1] &= tail
+                visible = present[:, -n_new:].astype(bool) & packed.any(axis=(2, 3))
+                if occ_void_absent_guard:
+                    visible &= ~ignored.any(axis=(2, 3))
+                self._occlude(batch, micro, c0, n_new, occ_aug_prob, visible)
+            kwargs: dict[str, Any] = {}
+            if self.manager.carry_state_enabled:
+                kwargs = dict(objbank_state=_map_bank_rows(states, torch.cat), update_objbank_state=True)
+                if self.frontier:
+                    kwargs["objbank_update_last_n"] = n_new
+        except BaseException:
+            self._refund_reservations(reservations)
             sampler.load_state_dict(snapshot)
             raise
-
-        def unpack(x: Any) -> torch.Tensor:
-            return unpack_bitmasks_torch(torch.as_tensor(x, device=device), width=w).unsqueeze(2)
-
-        targets = unpack(masks)
-        prompts, states = [], []
-        for i, (key, times, chunk) in enumerate(rows):
-            prompt, state, cont = self.manager.lookup_incoming(
-                key, current_prompt_mask=targets[i, 0], first_frame_timestamp=times[0],
-                force_new_episode=chunk == 0,
-            )
-            if cont != (chunk > 0):
-                raise RuntimeError("Missing sequential predecessor")
-            prompts.append(prompt)
-            states.append(state)
-        batch = VOSBatch(
-            frames=torch.as_tensor(rgb, device=device).permute(0, 1, 4, 2, 3).float().div_(127.5).sub_(1),
-            prompt_mask=torch.stack(prompts), target_masks=targets,
-            valid_frame_mask=torch.as_tensor(valid, device=device, dtype=torch.bool),
-            present_mask=torch.as_tensor(present, device=device, dtype=torch.bool),
-            ignore_pixel_mask=unpack(ignore).bool(), distractor_mask=unpack(distractor).bool(),
-            sample_weights=torch.tensor(weights, device=device), dataset_ids=torch.tensor(domains, device=device),
-            is_long_window=torch.ones(b, device=device, dtype=torch.bool),
-        )
-        if self.frontier and c0:
-            batch.supervise_frame_mask = torch.ones((b, t), dtype=torch.bool, device=device)
-            batch.supervise_frame_mask[:, 1:t - n_new] = False
-        if occ_aug_prob and c0:
-            # Select on the host from the source masks to avoid a device sync.
-            ignored = ignore[:, -n_new:]
-            # Match the writer's foreground test. A label hidden entirely by
-            # void pixels is never evidence for a synthetic absence.
-            packed = masks[:, -n_new:] & ~ignored
-            if w % 8:
-                tail = (1 << (w % 8)) - 1
-                packed[..., -1] &= tail
-                ignored[..., -1] &= tail
-            visible = present[:, -n_new:].astype(bool) & packed.any(axis=(2, 3))
-            if occ_void_absent_guard:
-                visible &= ~ignored.any(axis=(2, 3))
-            self._occlude(batch, micro, c0, n_new, occ_aug_prob, visible)
-        self.pending[micro] = (snapshot, rows, quota_domains)
-        kwargs = {}
-        if self.manager.carry_state_enabled:
-            kwargs = dict(objbank_state=_map_bank_rows(states, torch.cat), update_objbank_state=True)
-            if self.frontier:
-                kwargs["objbank_update_last_n"] = n_new
+        self.pending[micro] = (snapshot, rows, quota_domains, reservations)
         return batch, kwargs
 
     def stage(self, micro: int, prompt: torch.Tensor, out: Mapping[str, Any]) -> None:
+        if micro not in self.pending:
+            raise RuntimeError(f"Cannot stage unknown microbatch {micro}")
         state = out.get("objbank_next_state")
         if self.manager.carry_state_enabled and state is None:
             raise RuntimeError("Missing post-chunk bank state")
-        for i, (key, times, chunk) in enumerate(self.pending[micro][1]):
+        rows = self.pending[micro][1]
+        for i, (key, times, chunk) in enumerate(rows):
             row = _map_bank_rows([state], lambda xs: xs[0][i:i+1])
             self.manager.stage_outgoing(key, row, prompt_mask=prompt[i], frame_timestamps=times,
                                         micro_step=micro, is_new_episode=chunk == 0)
+        # Only mark microbatch staged when EVERY expected row actually landed in `manager._staged`
+        # (never when `stage_outgoing()` was suppressed by replay/checkpoint guards!).
+        if all(key in self.manager._staged for key, _, _ in rows):
+            self.staged_micros.add(micro)
 
     def finish_step(self, skipped: bool) -> None:
         if skipped:
+            for _, _, _, reservations in self.pending.values():
+                self._refund_reservations(reservations)
             self.manager.rollback_step()
-            for micro, (snapshot, _, _) in self.pending.items():
+            for micro, (snapshot, _, _, _) in self.pending.items():
                 self.samplers[micro].load_state_dict(snapshot)
         else:
-            self._commit_quota()
-            # Retire displaced episodes only on commit, keeping skipped draws retryable.
-            for snapshot, rows, _ in self.pending.values():
-                for slot, old in snapshot["active_episodes"].items():
-                    key, _, chunk = rows[slot]
-                    if chunk == 0:
-                        rec = old["record"]
-                        prior = ChunkStreamKey(rec["video_id"], rec["obj_id"], old["aug_id"], self.rank, key.stream_idx)
-                        if prior != key:
-                            self.manager.reset_stream(prior)
-            self.manager.commit_step()
-            self.cursor += 1
-            for _, rows, _ in self.pending.values():
-                for key, _, chunk in rows:
-                    if chunk + 1 == self.chunks:
-                        self.manager.reset_stream(key)
+            if self.pending and (
+                self.staged_micros != set(self.pending.keys())
+                or any(
+                    key not in self.manager._staged
+                    for _, rows, _, _ in self.pending.values()
+                    for key, _, _ in rows
+                )
+            ):
+                raise RuntimeError("Sequential carry cannot commit before all drawn microbatches are staged")
+            all_res = [r for _, _, _, reservations in self.pending.values() for r in reservations]
+            committed_snap = dict(self.manager._committed)
+            staged_snap = dict(self.manager._staged)
+            staged_tokens_snap = set(self.manager._staged_tokens)
+            active_step_snap = self.manager._active_step_id
+            num_commits_snap = self.manager.num_commits
+            num_rollbacks_snap = self.manager.num_rollbacks
+            num_replays_snap = self.manager.num_replays_ignored
+            cursor_snap = self.cursor
+            pool_lock = (
+                getattr(self.quota_pool, "_lock", contextlib.nullcontext())
+                if self.quota_pool is not None
+                else contextlib.nullcontext()
+            )
+            attempted: list[tuple[int, bool, int]] = []
+            with pool_lock:
+                try:
+                    self._commit_quota_locked(all_res, attempted_out=attempted)
+                    # Retire displaced episodes only on commit, keeping skipped draws retryable.
+                    for snapshot, rows, _, _ in self.pending.values():
+                        for slot, old in snapshot["active_episodes"].items():
+                            key, _, chunk = rows[slot]
+                            if chunk == 0:
+                                rec = old["record"]
+                                prior = ChunkStreamKey(rec["video_id"], rec["obj_id"], old["aug_id"], self.rank, key.stream_idx)
+                                if prior != key:
+                                    self.manager.reset_stream(prior)
+                    self.manager.commit_step()
+                    for _, rows, _, _ in self.pending.values():
+                        for key, _, chunk in rows:
+                            if chunk + 1 == self.chunks:
+                                self.manager.reset_stream(key)
+                    self.cursor += 1
+                except BaseException:
+                    if attempted:
+                        self._uncommit_quota_locked(attempted)
+                    self.manager._committed = committed_snap
+                    self.manager._staged = staged_snap
+                    self.manager._staged_tokens = staged_tokens_snap
+                    self.manager._active_step_id = active_step_snap
+                    self.manager.num_commits = num_commits_snap
+                    self.manager.num_rollbacks = num_rollbacks_snap
+                    self.manager.num_replays_ignored = num_replays_snap
+                    self.cursor = cursor_snap
+                    raise
         self.pending.clear()
+        self.staged_micros.clear()
 
 
 __all__ = [

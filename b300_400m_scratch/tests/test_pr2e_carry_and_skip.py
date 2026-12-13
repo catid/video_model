@@ -148,7 +148,9 @@ def test_67_quota_commit_and_rollback():
         for micro in (0, 1):
             batch, _ = stream.draw(micro, 2, CPU)
             stream.stage(micro, batch.prompt_mask, {})
-        assert pool._rem_cap == pool._committed_rem_cap == [4] and pool._drawn == [0]
+        # Transactional reservation (U-FV3-100): `_rem_cap` is reserved at draw while
+        # `_committed_rem_cap` stays intact until `finish_step(skipped=False)`.
+        assert pool._rem_cap == [0] and pool._committed_rem_cap == [4] and pool._drawn == [4]
         stream.finish_step(skipped=skip)
         assert pool._rem_cap == pool._committed_rem_cap == ([4] if skip else [0])
         assert pool._drawn == ([0] if skip else [4])
@@ -176,11 +178,15 @@ def test_67_prefetch_consumption_rechecked_before_commit():
     stream = _stream(ds, quota_pool=pool)
     stream.begin_step(1)
     stream.draw(0, 2, CPU)
-    assert pool.try_consume_domain("sav_long")
-    with pytest.raises(RuntimeError, match="quota exhausted"):
+    # Transactional reservation blocks competing prefetch from stealing reserved cap (U-FV3-100).
+    assert not pool.try_consume_domain("sav_long")
+    # Unstaged microbatch cannot commit or advance cursor.
+    with pytest.raises(RuntimeError, match="staged"):
         stream.finish_step(False)
-    assert pool._rem_cap == [1] and pool._drawn == [1]
+    assert stream.cursor == 0 and pool._committed_rem_cap == [2]
     stream.finish_step(True)
+    assert pool._rem_cap == pool._committed_rem_cap == [2] and pool._drawn == [0]
+    assert pool.try_consume_domain("sav_long")
 
 
 @pytest.mark.parametrize("weights,share", [
@@ -466,13 +472,14 @@ def test_86_external_kv_geometry_survives_one_copy(topk):
     kw = dict(is_causal=True, attn_mask=mask)
     ref, (k, v) = attn(x, return_kv=True, salience_map=x[..., 0] if topk else None, **kw)
     assert k._topk_geometry == ((4, 2, 2), 0, 2, topk)
-    for pair in ((k.clone(), v), (k, v.clone())):
+    for pair in ((k.clone(), v), (k, v.clone()), (k.clone(), v.clone())):
         y = attn(x, external_kv=pair, **kw)
         _check_future(y, x)
         _exact(y, ref)
-    if k.size(1) != 16:
-        with pytest.raises(ValueError, match="geometry"):
-            attn(x, external_kv=(k.clone(), v.clone()), **kw)
+    k_untagged = k.as_subclass(torch.Tensor).clone()
+    v_untagged = v.as_subclass(torch.Tensor).clone()
+    with pytest.raises(ValueError, match="geometry"):
+        attn(x, external_kv=(k_untagged, v_untagged), **kw)
     k._topk_geometry = ((4, 2, 2), 0, 2, topk + 1)
     for value in (v, v.clone()):
         with pytest.raises(ValueError, match="geometry"):

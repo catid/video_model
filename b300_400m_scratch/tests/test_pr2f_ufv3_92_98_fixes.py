@@ -61,9 +61,13 @@ def test_92_equal_width_both_external_tags_lost(mask):
     x = torch.randn(1, 4, 2, 2, 16, requires_grad=True)
     _, (k, v) = attn(x, is_causal=True, salience_map=x[..., 0], return_kv=True)
     assert k.size(1) == v.size(1) == 16
-    with pytest.raises(ValueError, match="geometry"):
-        attn(x, is_causal=True, external_kv=(k.clone(), v.clone()), attn_mask=mask)
+    # PR-2G preserves layout metadata across `.clone()` safely, while genuinely untagged equal-width KV is rejected.
+    _check_future(attn(x, is_causal=True, external_kv=(k.clone(), v.clone()), attn_mask=mask), x)
     _check_future(attn(x, is_causal=True, external_kv=(k.clone(), v), attn_mask=mask), x)
+    k_raw = k.as_subclass(torch.Tensor).clone()
+    v_raw = v.as_subclass(torch.Tensor).clone()
+    with pytest.raises(ValueError, match="geometry"):
+        attn(x, is_causal=True, external_kv=(k_raw, v_raw), attn_mask=mask)
 
 
 def test_92_dense_fallback_can_still_share_kv():
@@ -191,6 +195,7 @@ def test_94_single_batch_spills_over_and_restarts_uniformly():
 
 @pytest.mark.parametrize("size,prefetched", [(1, 1), (2, 1), (2, 2)])
 def test_94_post_optimizer_quota_race(size, prefetched):
+    # Case 1: Cap == `size`: transactional reservation blocks competing prefetch theft.
     ds = _Recording()
     pool = _pool(ds, size)
     stream = _stream(ds, quota_pool=pool)
@@ -198,13 +203,26 @@ def test_94_post_optimizer_quota_race(size, prefetched):
     batch, _ = stream.draw(0, size, CPU)
     stream.stage(0, batch.prompt_mask, {})
     for _ in range(prefetched):
-        assert pool.try_consume_domain("sav_long")
+        assert not pool.try_consume_domain("sav_long")
     param = torch.nn.Parameter(torch.ones(()))
     param.grad = torch.ones_like(param)
     torch.optim.SGD([param], lr=1.).step()
     stream.finish_step(False)
     assert param.item() == 0 and stream.cursor == 1 and not stream.pending
     assert pool._drawn == [size] and pool._rem_cap == pool._committed_rem_cap == [0]
+
+    # Case 2: Cap == `size + prefetched`: competing prefetch consumes extra cap while carry
+    # still commits its full reserved `size` with ZERO undercharge (U-FV3-100).
+    pool2 = _pool(ds, size + prefetched)
+    stream2 = _stream(ds, quota_pool=pool2)
+    stream2.begin_step(1)
+    batch2, _ = stream2.draw(0, size, CPU)
+    stream2.stage(0, batch2.prompt_mask, {})
+    for _ in range(prefetched):
+        assert pool2.try_consume_domain("sav_long")
+    stream2.finish_step(False)
+    assert stream2.cursor == 1 and not stream2.pending
+    assert pool2._drawn == [size + prefetched] and pool2._rem_cap == pool2._committed_rem_cap == [0]
 
 
 @pytest.mark.parametrize("clip_cls", [train_vos.GPUZClip, FusedGPUZClip])
@@ -284,14 +302,66 @@ def test_96_real_index_contiguous_valid_span(kind, cut):
     ds.entries = index.entries
     assert ds.entries[0].valid_query_indices[-1] == 59
     if cut == 9:
+        # PR-2G recovers the validated post-cut contiguous run instead of collapsing LVOS 319 -> 35,
+        # while strictly forbidding invalid/unknown/all_ignore frames or crossing the gap at `cut`.
+        exp_start = 9 if kind == "gap" else 10
+        stream = _stream(ds)
+        assert stream.records[0].num_frames == 60 - exp_start
+        assert stream.entry_prompts[ds.entries[0].record_id] == exp_start
+        for step in (1, 2, 3):
+            _advance(stream, step)
+        drawn = {i for row in ds.indices for i in row}
+        assert min(drawn) == exp_start and max(drawn) <= 59
+        assert all(i >= exp_start for i in drawn)
+        if kind != "gap":
+            assert cut not in drawn
+        # When no post-cut contiguous run has a visible prompt, carry MUST still reject.
+        index.entries.clear()
+        index.entries_by_domain.clear()
+        present_prefix_only = present.copy()
+        present_prefix_only[exp_start:] = 0
+        index._register_entry(
+            dataset_id=0, dataset_name="sav_long", recording_key="r", video="v", track_id="1",
+            clip_idx=0, frame_sources=None, frame_timestamps=ts, valid_arr=valid, present_arr=present_prefix_only,
+            unknown_void_local=frozenset([cut]) if kind == "unknown" else frozenset(),
+            all_ignore_arr=ignored, weight=1.,
+        )
+        ds.entries = index.entries
         with pytest.raises(ValueError, match="No eligible recordings"):
             _stream(ds)
         return
+    # cut == 27: BOTH runs `(3, 24)` and `(27|28, 33|32)` are independently valid, and
+    # no sampled episode may ever cross the boundary at `cut`.
+    tail_start = 27 if kind == "gap" else 28
+    tail_span = 60 - tail_start
     stream = _stream(ds)
-    assert stream.records[0].num_frames == 24
+    assert stream.records[0].valid_runs == ((3, 24), (tail_start, tail_span))
+    assert stream.records[0].num_frames == tail_span
     for step in (1, 2, 3):
         _advance(stream, step)
-    assert {i for row in ds.indices for i in row} == set(range(3, 27))
+    drawn = {i for row in ds.indices for i in row}
+    assert drawn == set(range(3, 27)) or (min(drawn) == tail_start and max(drawn) <= 59)
+    if kind != "gap":
+        assert cut not in drawn
+    # Without a visible prompt in the tail, ONLY the prefix run `(3, 24)` is eligible.
+    index.entries.clear()
+    index.entries_by_domain.clear()
+    present_prefix_only = present.copy()
+    present_prefix_only[tail_start:] = 0
+    index._register_entry(
+        dataset_id=0, dataset_name="sav_long", recording_key="r", video="v", track_id="1",
+        clip_idx=0, frame_sources=None, frame_timestamps=ts, valid_arr=valid, present_arr=present_prefix_only,
+        unknown_void_local=frozenset([cut]) if kind == "unknown" else frozenset(),
+        all_ignore_arr=ignored, weight=1.,
+    )
+    ds2 = _Recording()
+    ds2.entries = index.entries
+    stream2 = _stream(ds2)
+    assert stream2.records[0].valid_runs == ((3, 24),)
+    assert stream2.records[0].num_frames == 24
+    for step in (1, 2, 3):
+        _advance(stream2, step)
+    assert {i for row in ds2.indices for i in row} == set(range(3, 27))
 
 
 def test_96_only_full_query_endpoints_are_eligible():

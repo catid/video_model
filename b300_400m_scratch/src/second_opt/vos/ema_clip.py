@@ -1351,7 +1351,14 @@ class ShardedPowerModelEMA:
             self._last_update_event.record(torch.cuda.current_stream(self._local_params[0].device))
 
     @torch.no_grad()
-    def apply_ema_prox_(self, w_pull: float, *, fast_key: float | None = None) -> None:
+    def apply_ema_prox_(
+        self,
+        w_pull: float,
+        *,
+        fast_key: float | None = None,
+        skip_param_ids: set[int] | None = None,
+        skip_data_ptrs: set[int] | None = None,
+    ) -> None:
         """Safe fast-weight pull toward fastest EMA shadow (re-syncs all ranks when sharded)."""
         wp = float(w_pull)
         if wp <= 0.0 or not self._local_params or not self.sigmas:
@@ -1359,7 +1366,23 @@ class ShardedPowerModelEMA:
         self._refresh_plan_ptrs_if_needed()
         key = float(min(self.sigmas) if fast_key is None else fast_key)
         sh = self.shadows[key]
-        if self._same_dtype:
+        if skip_param_ids or skip_data_ptrs:
+            param_objs = getattr(self, "_local_param_objs", None)
+            if param_objs is not None and len(param_objs) == len(self._local_params):
+                for p_obj, p_data, sh_t in zip(param_objs, self._local_params, sh):
+                    if (skip_param_ids and (id(p_obj) in skip_param_ids or id(p_data) in skip_param_ids)) or (
+                        skip_data_ptrs and (p_obj.data_ptr() in skip_data_ptrs or p_data.data_ptr() in skip_data_ptrs)
+                    ):
+                        continue
+                    p_data.lerp_(sh_t.to(dtype=p_data.dtype), wp)
+            else:
+                for p_data, sh_t in zip(self._local_params, sh):
+                    if (skip_param_ids and id(p_data) in skip_param_ids) or (
+                        skip_data_ptrs and p_data.data_ptr() in skip_data_ptrs
+                    ):
+                        continue
+                    p_data.lerp_(sh_t.to(dtype=p_data.dtype), wp)
+        elif self._same_dtype:
             torch._foreach_lerp_(self._local_params, sh, wp)
         else:
             for p_data, sh_t in zip(self._local_params, sh):

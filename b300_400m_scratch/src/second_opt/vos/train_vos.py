@@ -2407,7 +2407,7 @@ class _GMoEBufferShadow:
         return True
 
     @torch.no_grad()
-    def sync_step(self, step: int) -> None:
+    def sync_step(self, step: int, *, skip_route_bias: bool = False) -> None:
         """Apply the exact same EMA/SWA step weights to shadowed controller buffers (0-step lag after bias update)."""
         if not self.buffers:
             return
@@ -2424,10 +2424,14 @@ class _GMoEBufferShadow:
                 else:
                     w = 1.0 - float(k)
                 if w >= 1.0 - 1e-12:
-                    for dst, src in zip(sh_list, self.buffers):
+                    for is_rb, dst, src in zip(self._is_route_bias, sh_list, self.buffers):
+                        if skip_route_bias and is_rb:
+                            continue
                         dst.copy_(src.to(device=dst.device, dtype=dst.dtype))
                 elif w > 0.0:
-                    for dst, src in zip(sh_list, self.buffers):
+                    for is_rb, dst, src in zip(self._is_route_bias, sh_list, self.buffers):
+                        if skip_route_bias and is_rb:
+                            continue
                         dst.lerp_(src.to(device=dst.device, dtype=dst.dtype), w)
 
         cur_swa = getattr(ema, "swa_counts", None)
@@ -2439,10 +2443,14 @@ class _GMoEBufferShadow:
                     self._last_swa_counts[k] = c_now
                     swa_w = 1.0 / float(c_now)
                     if swa_w >= 1.0 - 1e-12:
-                        for dst, src in zip(sh_list, self.buffers):
+                        for is_rb, dst, src in zip(self._is_route_bias, sh_list, self.buffers):
+                            if skip_route_bias and is_rb:
+                                continue
                             dst.copy_(src.to(device=dst.device, dtype=dst.dtype))
                     else:
-                        for dst, src in zip(sh_list, self.buffers):
+                        for is_rb, dst, src in zip(self._is_route_bias, sh_list, self.buffers):
+                            if skip_route_bias and is_rb:
+                                continue
                             dst.lerp_(src.to(device=dst.device, dtype=dst.dtype), swa_w)
 
     def resolve_shadow(self, key: float | str) -> list[torch.Tensor] | None:
@@ -2828,6 +2836,105 @@ def _apply_gmoe_router_freeze_lr(optimizer: Any, freeze_bias: bool) -> int:
     return zeroed
 
 
+def _apply_non_graft_router_freeze_policy(
+    optimizer: Any,
+    gmoe_buf_shadow: Any | None,
+    *,
+    frozen: bool,
+    unified_policy: bool,
+) -> bool:
+    """Apply the opted-in unified router freeze gate identically to non-graft controls (e.g. `A0`).
+
+    Returns `router_update_enabled` (`False` iff `unified_policy` is active and `frozen` is True).
+    """
+    router_update_enabled = (not bool(frozen)) if unified_policy else True
+    if unified_policy and optimizer is not None:
+        set_fn = getattr(optimizer, "set_router_update_enabled", None)
+        if callable(set_fn):
+            set_fn(router_update_enabled)
+        elif hasattr(optimizer, "router_update_enabled"):
+            optimizer.router_update_enabled = router_update_enabled
+    if frozen:
+        _apply_gmoe_router_freeze_lr(optimizer, True)
+        if gmoe_buf_shadow is not None:
+            gmoe_buf_shadow.set_route_bias_frozen(True, permanent=True)
+    return router_update_enabled
+
+
+def _resolve_objbank_v11_gates(
+    raw_model: Any,
+    args: Any,
+    extra_model_kwargs: Mapping[str, Any] | None = None,
+) -> bool:
+    """Resolve effective `objbank_v11_gates` from built model config, `--model-kwargs`, or CLI flag."""
+    unwrapped = unwrap_vos_model(raw_model) if raw_model is not None else None
+    cfg = getattr(unwrapped, "config", None)
+    if cfg is not None and hasattr(cfg, "objbank_v11_gates"):
+        return bool(getattr(cfg, "objbank_v11_gates"))
+    if extra_model_kwargs and "objbank_v11_gates" in extra_model_kwargs:
+        return bool(extra_model_kwargs["objbank_v11_gates"])
+    return bool(getattr(args, "objbank_v11_gates", False))
+
+
+def _non_graft_router_freeze_signature(
+    total_steps: int,
+    router_freeze_policy: tuple[Any, ...],
+) -> tuple[Any, ...] | None:
+    """Return a DDP rank-uniformity signature for non-graft runs when unified router freezing is opted in."""
+    if not (router_freeze_policy and bool(router_freeze_policy[0])):
+        return None
+    return ("non_graft_unified_router_freeze", int(total_steps), tuple(router_freeze_policy))
+
+
+@torch.no_grad()
+def _apply_ema_prox_with_router_guard(
+    ema: Any,
+    optimizer: Any,
+    w_pull: float,
+    *,
+    freeze_router: bool,
+) -> None:
+    """Apply optional EMA proximal pull without touching frozen `aux_router` parameters."""
+    if w_pull <= 0.0:
+        return
+    saved_router: list[tuple[torch.Tensor, torch.Tensor]] = []
+    skip_ids: set[int] = set()
+    skip_ptrs: set[int] = set()
+    if freeze_router and optimizer is not None:
+        for pg in getattr(optimizer, "param_groups", ()) or ():
+            if str(pg.get("group_name", "")) == "aux_router":
+                for p in pg.get("params", ()) or ():
+                    if isinstance(p, torch.Tensor):
+                        skip_ids.add(id(p))
+                        skip_ptrs.add(p.data_ptr())
+                        saved_router.append((p.data, p.data.detach().clone()))
+    if hasattr(ema, "apply_ema_prox_"):
+        sig_params = inspect.signature(ema.apply_ema_prox_).parameters
+        kw_prox: dict[str, Any] = {}
+        if skip_ids and "skip_param_ids" in sig_params:
+            kw_prox["skip_param_ids"] = skip_ids
+        if skip_ptrs and "skip_data_ptrs" in sig_params:
+            kw_prox["skip_data_ptrs"] = skip_ptrs
+        ema.apply_ema_prox_(w_pull, **kw_prox)
+    else:
+        fast_key = min(ema.decays)
+        fast_shadow = ema.shadows[fast_key]
+        if hasattr(ema, "_refresh_params"):
+            ema._refresh_params()
+        if skip_ids or skip_ptrs:
+            for p_data, sh_t in zip(ema._params, fast_shadow):
+                if id(p_data) in skip_ids or p_data.data_ptr() in skip_ptrs:
+                    continue
+                p_data.lerp_(sh_t.to(dtype=p_data.dtype), w_pull)
+        elif getattr(ema, "_same_dtype", True):
+            torch._foreach_lerp_(ema._params, fast_shadow, w_pull)
+        else:
+            for p_data, sh_t in zip(ema._params, fast_shadow):
+                p_data.lerp_(sh_t.to(dtype=p_data.dtype), w_pull)
+    for p_data, snap in saved_router:
+        p_data.copy_(snap)
+
+
 def _resolve_max_t16_mbs(
     prog_stages_3d: Sequence[tuple[int, int, float]],
     prog_stage_mbs: Sequence[int],
@@ -3151,9 +3258,32 @@ def _load_optimizer_fork_state(
     return loaded, fresh
 
 
-def _graft_schedule_signature(origin: int, args: argparse.Namespace) -> tuple[int, float, float, int, int]:
-    return (origin, args.graft_donor_lr_scale, args.graft_donor_router_lr_scale,
-            args.graft_phase1_freeze_steps, args.graft_cooldown_steps)
+def _graft_schedule_signature(
+    origin: int,
+    args: argparse.Namespace,
+    *,
+    total_steps: int | None = None,
+    router_freeze_policy: tuple[Any, ...] | None = None,
+) -> tuple[Any, ...]:
+    resolved_total = int(total_steps) if total_steps is not None else getattr(args, "steps", None)
+    duration = (int(resolved_total) - int(origin)) if resolved_total is not None else None
+    min_lr = getattr(args, "min_lr_ratio", None)
+    decouple = bool(getattr(args, "graft_decouple_router_freeze", False))
+    policy = (
+        router_freeze_policy
+        if router_freeze_policy is not None
+        else (decouple, getattr(args, "gmoe_bias_freeze_frac", None))
+    )
+    return (
+        int(origin),
+        float(args.graft_donor_lr_scale),
+        float(args.graft_donor_router_lr_scale),
+        int(args.graft_phase1_freeze_steps),
+        int(args.graft_cooldown_steps),
+        duration,
+        float(min_lr) if min_lr is not None else None,
+        policy,
+    )
 
 
 def _assert_uniform_fork_optimizer_leaves(
@@ -3161,7 +3291,7 @@ def _assert_uniform_fork_optimizer_leaves(
     opt_loaded: list[str],
     opt_fresh: list[str],
     *,
-    graft_schedule: tuple[int, float, float, int, int] | None = None,
+    graft_schedule: tuple[Any, ...] | None = None,
 ) -> None:
     """Verify every DDP rank restored the same optimizer leaves and active graft schedule."""
     if not (getattr(ctx, "is_distributed", False) and dist.is_available() and dist.is_initialized()):
@@ -13080,6 +13210,14 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
             extra_model_kwargs["objbank_mode"] = _objbank_mode_cli
             if "objbank_dim" in model_cfg_fields:
                 extra_model_kwargs.setdefault("objbank_dim", int(getattr(args, "objbank_dim", 128)))
+            if bool(getattr(args, "objbank_v11_gates", False)) and "objbank_v11_gates" in model_cfg_fields:
+                if extra_model_kwargs.get("objbank_v11_gates") is False:
+                    raise ValueError("Conflicting objbank_v11_gates in --model-kwargs and --objbank-v11-gates")
+                extra_model_kwargs["objbank_v11_gates"] = True
+            for _ob_k in ("objbank_drm_decay", "objbank_min_confirm_obs", "objbank_prov_neg_weight"):
+                _ob_v = getattr(args, _ob_k, None)
+                if _ob_v is not None and _ob_k in model_cfg_fields:
+                    extra_model_kwargs.setdefault(_ob_k, _ob_v)
         if float(getattr(args, "vis_pre_occ_weight", 0.0) or 0.0) > 0.0 and not bool(
             getattr(args, "vis_pre_head", False) or extra_model_kwargs.get("vis_pre_head", False)
         ):
@@ -17350,10 +17488,6 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                     )
                 del model_blob
                 opt_loaded, opt_fresh = _load_optimizer_fork_state(optimizer, raw_opt_leaves)
-            _assert_uniform_fork_optimizer_leaves(
-                ctx, opt_loaded, opt_fresh,
-                graft_schedule=_graft_schedule_signature(graft_origin, args) if fork_allow_graft_req else None,
-            )
             with _ForkSyncPhase(ctx, "resume state restore"):
                 # [Patch-P6C P1 #1] Resolve Continual-WSD retarget BEFORE `fork_progress_r`,
                 # `_load_ema_fork_state`, and `edm2_archive.load_state_dict` so EMA/EDM2 cursors
@@ -18162,9 +18296,31 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                     if bool(_pf_obj.prime_from_fork_aug_snaps(_pf_saved_st)):
                         memmap_gpu_queues_primed.add(_pf_key)
                 resume_fork_meta["manifest_quotas_restored"] = manifest_quotas_restored
-            # End `resume state restore` `_ForkSyncPhase` BEFORE any legacy DDP resync collective so
-            # rank-local restore exceptions synchronize cleanly across all ranks and NEVER match against
-            # a peer's clip-count `all_gather_object` (`Astra Pass-8 P0 #4`).
+            # End `resume state restore` `_ForkSyncPhase` BEFORE any downstream DDP collective
+            # (both graft-schedule signature verification and legacy clip-count resync) so
+            # rank-local restore exceptions synchronize cleanly across all ranks and NEVER
+            # deadlock/mismatch against a peer's collective (`Astra Pass-8 P0 #4`, `PR-2G P1`).
+            _router_freeze_policy_sig = (
+                bool(getattr(args, "graft_decouple_router_freeze", False)),
+                gmoe_bias_freeze_frac_val,
+                bool(gmoe_bias_freeze_explicit),
+                bool(gmoe_bias_frozen_latched),
+            )
+            _assert_uniform_fork_optimizer_leaves(
+                ctx,
+                opt_loaded,
+                opt_fresh,
+                graft_schedule=(
+                    _graft_schedule_signature(
+                        graft_origin,
+                        args,
+                        total_steps=total_steps,
+                        router_freeze_policy=_router_freeze_policy_sig,
+                    )
+                    if fork_allow_graft_req
+                    else _non_graft_router_freeze_signature(total_steps, _router_freeze_policy_sig)
+                ),
+            )
             if ctx.is_distributed:
                 _all_leg_flags: list[bool] = [False] * ctx.world_size
                 dist.all_gather_object(_all_leg_flags, bool(t16_legacy_mix_resynced))
@@ -18449,6 +18605,7 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                 fraction=args.chunk_carry_frac, chunks=args.chunk_carry_len, quota_pool=t16_lw_quota_pool,
                 dataset_weights=t16_ds_weights if isinstance(t16_ds_weights, Mapping) else None,
                 frontier=args.chunk_carry_frontier,
+                objbank_v11_gates=_resolve_objbank_v11_gates(raw_model, args, extra_model_kwargs),
             )
             with _ForkSyncPhase(ctx, "sequential chunk restore"):
                 if saved_chunk_stream is not None:
@@ -18561,6 +18718,9 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                     explicit_freeze_frac=gmoe_bias_freeze_explicit,
                     suppress_fp8_cooldown=bool(is_short_calib_probe),
                 )
+            unified_router_freeze_policy = bool(getattr(args, "graft_decouple_router_freeze", False))
+            router_update_enabled_this_step = True
+            graft_step_info: dict[str, Any] | None = None
             if graft_sched_ctrl is not None:
                 graft_step_info = graft_sched_ctrl.apply_to_optimizer(
                     optimizer,
@@ -18571,13 +18731,16 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                 )
                 gmoe_bias_frozen_latched = graft_step_info["permanent_cooldown_freeze"]
                 gmoe_freeze_bias_step = graft_step_info["freeze_router_now"]
+                router_update_enabled_this_step = bool(graft_step_info.get("router_update_enabled", True))
                 cur_lr = float(optimizer.param_groups[0]["lr"])
             elif has_gmoe:
                 gmoe_bias_frozen_latched |= gmoe_freeze_bias_step
-                if gmoe_bias_frozen_latched:
-                    _apply_gmoe_router_freeze_lr(optimizer, True)
-                    if gmoe_buf_shadow is not None:
-                        gmoe_buf_shadow.set_route_bias_frozen(True, permanent=True)
+                router_update_enabled_this_step = _apply_non_graft_router_freeze_policy(
+                    optimizer,
+                    gmoe_buf_shadow,
+                    frozen=bool(gmoe_bias_frozen_latched),
+                    unified_policy=unified_router_freeze_policy,
+                )
 
             # Optional Gen 7 SPRINT-VOS -> 100% dense cooldown switch (`#668`, W3-4 & DDP safe!)
             if (
@@ -19624,7 +19787,14 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                 if gmoe_window_counts is not None:
                     gmoe_window_counts.add_(gmoe_packed_counts)
                 gmoe_freeze_bias = bool(_step_nonfinite or gmoe_bias_frozen_latched or gmoe_freeze_bias_step)
-                gmoe_eff_bias_rate = float(gmoe_base_bias_rate) * float(scale)
+                if (
+                    graft_sched_ctrl is not None
+                    and graft_sched_ctrl.config.decouple_router_freeze
+                    and graft_step_info is not None
+                ):
+                    gmoe_eff_bias_rate = float(gmoe_base_bias_rate) * float(graft_step_info["router_lr_mult"])
+                else:
+                    gmoe_eff_bias_rate = float(gmoe_base_bias_rate) * float(scale)
                 assert update_route_biases is not None
                 update_route_biases(
                     gmoe_layers,
@@ -19633,6 +19803,7 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                     freeze=gmoe_freeze_bias,
                 )
 
+            _skip_rb_shadow = bool(unified_router_freeze_policy and not router_update_enabled_this_step)
             ema_evs: tuple[torch.cuda.Event, torch.cuda.Event] | None = None
             cpu_ema_ms = 0.0
             if ema is not None and not ema_updated_in_opt and not _step_nonfinite:
@@ -19641,19 +19812,9 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                     if getattr(optimizer, "donor_update_enabled", True) and ema_prox_gamma > 0.0 and ema_progress_step >= 0.85 and ema_step > 1 and ema.decays:
                         w_pull = min(0.05, max(0.0, ema_prox_gamma * (1.0 - float(scale))))
                         if w_pull > 0.0:
-                            if hasattr(ema, "apply_ema_prox_"):
-                                ema.apply_ema_prox_(w_pull)
-                            else:
-                                fast_key = min(ema.decays)
-                                fast_shadow = ema.shadows[fast_key]
-                                if hasattr(ema, "_refresh_params"):
-                                    ema._refresh_params()
-                                with torch.no_grad():
-                                    if getattr(ema, "_same_dtype", True):
-                                        torch._foreach_lerp_(ema._params, fast_shadow, w_pull)
-                                    else:
-                                        for p_data, sh_t in zip(ema._params, fast_shadow):
-                                            p_data.lerp_(sh_t.to(dtype=p_data.dtype), w_pull)
+                            _apply_ema_prox_with_router_guard(
+                                ema, optimizer, w_pull, freeze_router=_skip_rb_shadow,
+                            )
                     if ema_update_accepts_progress:
                         ema.update(ema_step, progress=ema_progress_step)  # type: ignore[call-arg]
                     else:
@@ -19670,7 +19831,7 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                     _apply_ema_prox_and_update()
                     cpu_ema_ms = (time.perf_counter() - te0) * 1000.0
             if gmoe_buf_shadow is not None and not _step_nonfinite:
-                gmoe_buf_shadow.sync_step(ema_step)
+                gmoe_buf_shadow.sync_step(ema_step, skip_route_bias=_skip_rb_shadow)
             if edm2_archive is not None and not _step_nonfinite:
                 edm2_archive.maybe_capture(
                     progress=ema_progress_done,
@@ -19945,7 +20106,7 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                                 else:
                                     ema.update(ema_step)
                                 if gmoe_buf_shadow is not None:
-                                    gmoe_buf_shadow.sync_step(ema_step)
+                                    gmoe_buf_shadow.sync_step(ema_step, skip_route_bias=_skip_rb_shadow)
                             finally:
                                 ema.update_every = _ema_ue
                                 if _saved_swa_ue is not None:

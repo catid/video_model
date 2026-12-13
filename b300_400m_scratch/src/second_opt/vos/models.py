@@ -501,6 +501,11 @@ class VOSModelConfig:
     objbank_prov_neg_slots: int = 6
     objbank_drm_slots: int = 8
     objbank_part_ema_rate: float = 0.03
+    # PR-2G opt-in T-Bank-1 v1.1 admission vetoes & safe DRM mining gates (default False -> bit-exact PR-2B..2F)
+    objbank_v11_gates: bool = False
+    objbank_drm_decay: float | None = None
+    objbank_min_confirm_obs: int | None = None
+    objbank_prov_neg_weight: float | None = None
     # Patch-P6C opt-in features (all default False -> 100% backward-compatible)
     use_v_rmsnorm: bool = False
     vis_pre_into_mfbank: bool = False
@@ -9419,9 +9424,11 @@ class VOSHybridBlock(nn.Module):
         v0_layout: str | None = None,
         v_resid_lambda: torch.Tensor | None,
         return_kv: bool,
+        is_causal: bool | None = None,
     ) -> Any:
         """Execute `'A'`-block `AsymKV-TopK` (`salience_map != None`) with NVFP4 `wq` + `bhld_wo_fn` and MXFP8 `wk/wv`."""
         M = B * L
+        eff_causal = bool(self.causal_temporal and thw[0] > 1) if is_causal is None else bool(is_causal)
         x_kv, kv_cs, topk_idx = self.mixer.build_asym_kv_topk(
             h_flat,
             salience_map,
@@ -9443,6 +9450,7 @@ class VOSHybridBlock(nn.Module):
                 stride=self.mixer.asym_kv_stride,
                 mode=self.mixer.asym_kv_v0_resid_mode,
                 v0_layout=v0_layout,
+                is_causal=eff_causal,
             )
         nv4q = _get_nvfp4_qkv()
         if nv4q is not None and nv4q.can_use_nvfp4_qkv(self, h_flat, M, require_qkv=True):
@@ -9476,7 +9484,7 @@ class VOSHybridBlock(nn.Module):
             L=L,
             thw=thw,
             is_5d=is_5d,
-            is_causal=None,
+            is_causal=eff_causal,
             attn_mask=attn_mask,
             n_prefix_tokens=n_prefix_tokens,
             return_kv=return_kv,
@@ -9739,8 +9747,9 @@ class VOSHybridBlock(nn.Module):
                     h_cat, grid_thw=(T, H, W), n_prefix_tokens=R, prompt_mask=prompt_mask
                 )
         else:
+            eff_causal_r = bool(self.causal_temporal and T > 1)
             fa_kw_r: dict[str, Any] = {"grid_thw": (T, H, W), "n_prefix_tokens": R}
-            if self.causal_temporal and T > 1:
+            if eff_causal_r:
                 _kv_hw_r: int | None = None
                 if used_asym:
                     _s_r = int(getattr(self.mixer, "asym_kv_stride", 2))
@@ -9748,9 +9757,12 @@ class VOSHybridBlock(nn.Module):
                 fa_kw_r["attn_mask"] = self._attention_causal_mask(
                     (T, H, W), x_cat.device, salience_map, R, _kv_hw_r
                 )
+                fa_kw_r["is_causal"] = True
             if self.use_value_resid and v0_resid is not None:
                 fa_kw_r["v0_resid"] = v0_resid
                 fa_kw_r["v_resid_lambda"] = self.v_resid_logit
+                if v0_layout is not None:
+                    fa_kw_r["v0_layout"] = v0_layout
             if salience_map is not None and self._fa_accepts_salience:
                 fa_kw_r["salience_map"] = salience_map
             if q_flat is not None:
@@ -9769,11 +9781,12 @@ class VOSHybridBlock(nn.Module):
                     L=L_cat,
                     thw=(T, H, W),
                     is_5d=False,
-                    is_causal=None,
+                    is_causal=eff_causal_r,
                     attn_mask=fa_kw_r.get("attn_mask"),
                     n_prefix_tokens=R,
                     return_kv=return_kv,
                     v0_resid=fa_kw_r.get("v0_resid"),
+                    v0_layout=fa_kw_r.get("v0_layout"),
                     v_resid_lambda=fa_kw_r.get("v_resid_lambda"),
                     kv_cos_sin=kv_cs,
                     bhld_wo_fn=bhld_wo_fn,
@@ -9800,6 +9813,7 @@ class VOSHybridBlock(nn.Module):
                         v0_layout=v0_layout,
                         v_resid_lambda=fa_kw_r.get("v_resid_lambda"),
                         return_kv=return_kv,
+                        is_causal=eff_causal_r,
                     )
                     if return_kv:
                         mix_cat_raw, kv_out = fa_res_r
@@ -10042,12 +10056,16 @@ class VOSHybridBlock(nn.Module):
                 assert h_f is not None
                 mix_raw = self.mixer(h_f.view(B, T, H, W, C), prompt_mask=prompt_mask)
         else:
+            eff_causal = bool(self.causal_temporal and T > 1)
             fa_kw: dict[str, Any] = {}
-            if self.causal_temporal and T > 1:
+            if eff_causal:
                 fa_kw["attn_mask"] = self._attention_causal_mask((T, H, W), x.device, salience_map)
+                fa_kw["is_causal"] = True
             if self.use_value_resid and v0_resid is not None:
                 fa_kw["v0_resid"] = v0_resid
                 fa_kw["v_resid_lambda"] = self.v_resid_logit
+                if v0_layout is not None:
+                    fa_kw["v0_layout"] = v0_layout
             if salience_map is not None and self._fa_accepts_salience:
                 fa_kw["salience_map"] = salience_map
             x_sum_f, h_f, q_f, k_f, v_f, used_asym = self._run_norm1_qkv_pending(
@@ -10076,11 +10094,12 @@ class VOSHybridBlock(nn.Module):
                     L=L,
                     thw=(T, H, W),
                     is_5d=True,
-                    is_causal=None,
+                    is_causal=eff_causal,
                     attn_mask=fa_kw.get("attn_mask"),
                     n_prefix_tokens=0,
                     return_kv=return_kv,
                     v0_resid=fa_kw.get("v0_resid"),
+                    v0_layout=fa_kw.get("v0_layout"),
                     v_resid_lambda=fa_kw.get("v_resid_lambda"),
                     kv_cos_sin=kv_cs,
                     bhld_wo_fn=bhld_wo_fn,
@@ -10107,6 +10126,7 @@ class VOSHybridBlock(nn.Module):
                         v0_layout=v0_layout,
                         v_resid_lambda=fa_kw.get("v_resid_lambda"),
                         return_kv=return_kv,
+                        is_causal=eff_causal,
                     )
                     if return_kv:
                         mix_raw, kv_out = fa_res
@@ -10215,8 +10235,9 @@ class VOSHybridBlock(nn.Module):
                     h_cat, grid_thw=(T, H, W), n_prefix_tokens=R, prompt_mask=prompt_mask
                 )
         else:
+            eff_causal_r = bool(self.causal_temporal and T > 1)
             fa_kw_r: dict[str, Any] = {"grid_thw": (T, H, W), "n_prefix_tokens": R}
-            if self.causal_temporal and T > 1:
+            if eff_causal_r:
                 _kv_hw_r: int | None = None
                 if used_asym:
                     _s_r = int(getattr(self.mixer, "asym_kv_stride", 2))
@@ -10224,9 +10245,12 @@ class VOSHybridBlock(nn.Module):
                 fa_kw_r["attn_mask"] = self._attention_causal_mask(
                     (T, H, W), x_cat.device, salience_map, R, _kv_hw_r
                 )
+                fa_kw_r["is_causal"] = True
             if self.use_value_resid and v0_resid is not None:
                 fa_kw_r["v0_resid"] = v0_resid
                 fa_kw_r["v_resid_lambda"] = self.v_resid_logit
+                if v0_layout is not None:
+                    fa_kw_r["v0_layout"] = v0_layout
             if salience_map is not None and self._fa_accepts_salience:
                 fa_kw_r["salience_map"] = salience_map
             if q_flat is not None:
@@ -10245,11 +10269,12 @@ class VOSHybridBlock(nn.Module):
                     L=L_cat,
                     thw=(T, H, W),
                     is_5d=False,
-                    is_causal=None,
+                    is_causal=eff_causal_r,
                     attn_mask=fa_kw_r.get("attn_mask"),
                     n_prefix_tokens=R,
                     return_kv=return_kv,
                     v0_resid=fa_kw_r.get("v0_resid"),
+                    v0_layout=fa_kw_r.get("v0_layout"),
                     v_resid_lambda=fa_kw_r.get("v_resid_lambda"),
                     kv_cos_sin=kv_cs,
                     bhld_wo_fn=bhld_wo_fn,
@@ -10276,6 +10301,7 @@ class VOSHybridBlock(nn.Module):
                         v0_layout=v0_layout,
                         v_resid_lambda=fa_kw_r.get("v_resid_lambda"),
                         return_kv=return_kv,
+                        is_causal=eff_causal_r,
                     )
                     if return_kv:
                         mix_cat_raw, kv_out = fa_res_r
@@ -10387,12 +10413,16 @@ class VOSHybridBlock(nn.Module):
                 assert h_f is not None
                 mix_raw = self.mixer(h_f.view(B, T, H, W, C), prompt_mask=prompt_mask)
         else:
+            eff_causal = bool(self.causal_temporal and T > 1)
             fa_kw: dict[str, Any] = {}
-            if self.causal_temporal and T > 1:
+            if eff_causal:
                 fa_kw["attn_mask"] = self._attention_causal_mask((T, H, W), x.device, salience_map)
+                fa_kw["is_causal"] = True
             if self.use_value_resid and v0_resid is not None:
                 fa_kw["v0_resid"] = v0_resid
                 fa_kw["v_resid_lambda"] = self.v_resid_logit
+                if v0_layout is not None:
+                    fa_kw["v0_layout"] = v0_layout
             if salience_map is not None and self._fa_accepts_salience:
                 fa_kw["salience_map"] = salience_map
             x_sum_f, h_f, q_f, k_f, v_f, used_asym = self._run_norm1_qkv_pending(
@@ -10420,11 +10450,12 @@ class VOSHybridBlock(nn.Module):
                     L=L,
                     thw=(T, H, W),
                     is_5d=True,
-                    is_causal=None,
+                    is_causal=eff_causal,
                     attn_mask=fa_kw.get("attn_mask"),
                     n_prefix_tokens=0,
                     return_kv=return_kv,
                     v0_resid=fa_kw.get("v0_resid"),
+                    v0_layout=fa_kw.get("v0_layout"),
                     v_resid_lambda=fa_kw.get("v_resid_lambda"),
                     kv_cos_sin=kv_cs,
                     bhld_wo_fn=bhld_wo_fn,
@@ -10451,6 +10482,7 @@ class VOSHybridBlock(nn.Module):
                         v0_layout=v0_layout,
                         v_resid_lambda=fa_kw.get("v_resid_lambda"),
                         return_kv=return_kv,
+                        is_causal=eff_causal,
                     )
                     if return_kv:
                         mix_raw, kv_out = fa_res
@@ -22215,6 +22247,9 @@ def _update_objbank_output(
         prov_neg_slots=int(getattr(config, "objbank_prov_neg_slots", 6)),
         drm_slots=int(getattr(config, "objbank_drm_slots", 8)),
         part_ema_rate=float(getattr(config, "objbank_part_ema_rate", 0.03)),
+        min_confirm_obs=getattr(config, "objbank_min_confirm_obs", None),
+        drm_decay=getattr(config, "objbank_drm_decay", None),
+        objbank_v11_gates=bool(getattr(config, "objbank_v11_gates", False)),
     )
 
 
@@ -22352,6 +22387,8 @@ class CorrHyena4DV3(BaseVOSModel):
                     "prov_neg_slots": int(getattr(config, "objbank_prov_neg_slots", 6)),
                     "drm_slots": int(getattr(config, "objbank_drm_slots", 8)),
                     "part_ema_rate": float(getattr(config, "objbank_part_ema_rate", 0.03)),
+                    "prov_neg_weight": getattr(config, "objbank_prov_neg_weight", None),
+                    "objbank_v11_gates": bool(getattr(config, "objbank_v11_gates", False)),
                 },
             )
         else:
