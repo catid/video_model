@@ -1009,11 +1009,18 @@ class ShardedPowerModelEMA:
         self._blk_tidx_dev: torch.Tensor | None = None
         self._blk_off_dev: torch.Tensor | None = None
         self._cached_p_ptrs: tuple[int, ...] = ()
-        self._cached_local_ptrs: tuple[int, ...] | None = None
+        self._cached_local_ptrs: (
+            tuple[tuple[int, tuple[int, ...], torch.dtype, torch.Size, bool, bool, torch.device], ...] | None
+        ) = None
+        self._cached_shadow_sig: tuple[Any, ...] | None = None
+        self._plan_skip_indices: frozenset[int] = frozenset()
         self._last_edm2_step: int = 0
         self._last_update_event: torch.cuda.Event | None = None
         self._build_triton_plan()
-        self._cached_local_ptrs = tuple(p.data_ptr() for p in self._local_param_objs)
+        self._cached_local_ptrs = tuple(
+            (p.data_ptr(), p.stride(), p.dtype, p.shape, p.is_neg(), p.is_conj(), p.device)
+            for p in self._local_param_objs
+        )
 
     @property
     def is_sharded(self) -> bool:
@@ -1037,7 +1044,59 @@ class ShardedPowerModelEMA:
         """True iff `update()` can safely overlap inside `all_gather` without weight divergence."""
         return float(ema_prox_gamma) <= 0.0 or (not self.shard_ema)
 
-    def _build_triton_plan(self) -> None:
+    def _resolve_skip_indices(
+        self,
+        skip_param_ids: set[int] | None = None,
+        skip_data_ptrs: set[int] | None = None,
+    ) -> frozenset[int]:
+        if not skip_param_ids and not skip_data_ptrs:
+            return frozenset()
+        skipped: list[int] = []
+        param_objs = getattr(self, "_local_param_objs", None)
+        if param_objs is not None and len(param_objs) == len(self._local_params):
+            for i, (p_obj, p_data) in enumerate(zip(param_objs, self._local_params)):
+                if (
+                    skip_param_ids and id(p_obj) in skip_param_ids
+                ) or (
+                    skip_data_ptrs and (p_obj.data_ptr() in skip_data_ptrs or p_data.data_ptr() in skip_data_ptrs)
+                ):
+                    skipped.append(i)
+        else:
+            for i, p_data in enumerate(self._local_params):
+                if (skip_param_ids and id(p_data) in skip_param_ids) or (
+                    skip_data_ptrs and p_data.data_ptr() in skip_data_ptrs
+                ):
+                    skipped.append(i)
+        return frozenset(skipped)
+
+    def _shadow_plan_sig(self) -> tuple[Any, ...]:
+        from torch._subclasses.fake_tensor import FakeTensor
+
+        all_shadow_lists = list(self.shadows.values()) + list(self.swa_shadows.values())
+        return tuple(
+            (
+                id(sh),
+                tuple(
+                    (
+                        id(t),
+                        0 if isinstance(t, FakeTensor) else t.data_ptr(),
+                        t.device,
+                        t.dtype,
+                        t.stride(),
+                        t.shape,
+                        t.is_neg(),
+                        t.is_conj(),
+                    )
+                    for t in sh
+                ),
+            )
+            for sh in all_shadow_lists
+        )
+
+    def _build_triton_plan(self, skip_indices: frozenset[int] | None = None) -> None:
+        if skip_indices is not None:
+            self._plan_skip_indices = frozenset(skip_indices)
+        eff_skip = self._plan_skip_indices
         self._triton_indices = []
         self._fallback_indices = []
         self._triton_device = None
@@ -1048,9 +1107,10 @@ class ShardedPowerModelEMA:
         self._blk_tidx_dev = None
         self._blk_off_dev = None
         self._cached_p_ptrs = ()
+        self._cached_shadow_sig = self._shadow_plan_sig()
 
         if not (self.use_triton and _HAS_TRITON and self._local_params):
-            self._fallback_indices = list(range(len(self._local_params)))
+            self._fallback_indices = [i for i in range(len(self._local_params)) if i not in eff_skip]
             return
 
         first_cuda_dev: torch.device | None = None
@@ -1058,11 +1118,15 @@ class ShardedPowerModelEMA:
             self.swa_shadows.values()
         )
         for i, p in enumerate(self._local_params):
+            if i in eff_skip:
+                continue
             if (
                 p.is_cuda
                 and p.dtype == torch.float32
                 and 0 < p.numel() < (1 << 31) - self.block_size
                 and is_flat_contiguous(p)
+                and not p.is_neg()
+                and not p.is_conj()
             ):
                 if first_cuda_dev is None:
                     first_cuda_dev = p.device
@@ -1072,6 +1136,8 @@ class ShardedPowerModelEMA:
                     and sh[i].dtype == torch.float32
                     and is_flat_contiguous(sh[i])
                     and sh[i].stride() == p.stride()
+                    and not sh[i].is_neg()
+                    and not sh[i].is_conj()
                     for sh in all_shadow_lists
                 )
                 if same_dev and shadows_ok:
@@ -1114,26 +1180,54 @@ class ShardedPowerModelEMA:
             )
 
     def _refresh_plan_ptrs_if_needed(self, *, check_all: bool = False) -> None:
-        # Fast O(N_local) pointer check on hot update() avoiding per-step `.data` allocations
-        if not check_all:
+        # Fast O(N_local) pointer + shadow-layout check on hot update() avoiding per-step `.data` allocations
+        cur_sh_sig = self._shadow_plan_sig()
+        shadows_changed = cur_sh_sig != getattr(self, "_cached_shadow_sig", None)
+        if not check_all and not shadows_changed:
             cached = self._cached_local_ptrs
             if cached is not None and len(cached) == len(self._local_param_objs):
-                if all(p.data_ptr() == ptr for p, ptr in zip(self._local_param_objs, cached)):
+                if all(
+                    p.data_ptr() == ptr
+                    and p.stride() == st
+                    and p.dtype == dt
+                    and p.shape == sh
+                    and p.is_neg() == is_neg
+                    and p.is_conj() == is_conj
+                    and p.device == dev
+                    for p, (ptr, st, dt, sh, is_neg, is_conj, dev) in zip(self._local_param_objs, cached)
+                ):
                     return
         cur_all = [p.data for p in self._all_param_objs]
         rebound = any(
-            a.data_ptr() != b.data_ptr() or a.stride() != b.stride()
+            a.data_ptr() != b.data_ptr()
+            or a.stride() != b.stride()
+            or a.dtype != b.dtype
+            or a.shape != b.shape
+            or a.is_neg() != b.is_neg()
+            or a.is_conj() != b.is_conj()
+            or a.device != b.device
             for a, b in zip(cur_all, self._all_params)
         )
-        if rebound:
-            self._all_params = cur_all
-            self._local_params = [
-                (self._all_params[i][sr[0] : sr[1]] if sr is not None else self._all_params[i])
-                for i, sr in zip(self._local_indices, self._local_slice_ranges)
-            ]
-            self._params = self._local_params
+        if rebound or shadows_changed:
+            if rebound:
+                self._all_params = cur_all
+                self._local_params = [
+                    (self._all_params[i][sr[0] : sr[1]] if sr is not None else self._all_params[i])
+                    for i, sr in zip(self._local_indices, self._local_slice_ranges)
+                ]
+                self._params = self._local_params
+            all_sh_lists = list(self.shadows.values()) + list(self.swa_shadows.values())
+            if all_sh_lists and self._local_params:
+                self._same_dtype = all(
+                    p.dtype == sh[i].dtype and p.device == sh[i].device
+                    for sh in all_sh_lists
+                    for i, p in enumerate(self._local_params)
+                )
             self._build_triton_plan()
-        self._cached_local_ptrs = tuple(p.data_ptr() for p in self._local_param_objs)
+        self._cached_local_ptrs = tuple(
+            (p.data_ptr(), p.stride(), p.dtype, p.shape, p.is_neg(), p.is_conj(), p.device)
+            for p in self._local_param_objs
+        )
         if self._triton_indices and self._p_ptrs_dev is not None:
             cur_p_ptrs = tuple(self._local_params[i].data_ptr() for i in self._triton_indices)
             if cur_p_ptrs != self._cached_p_ptrs:
@@ -1267,13 +1361,26 @@ class ShardedPowerModelEMA:
             pos += take
 
     @torch.no_grad()
-    def update(self, step: int, *, progress: float | None = None) -> bool:
-        """Update due EDM2 sigmas and active Late-Tail SWA slots in 1 fused Triton launch."""
+    def update(
+        self,
+        step: int,
+        *,
+        progress: float | None = None,
+        skip_param_ids: set[int] | None = None,
+        skip_data_ptrs: set[int] | None = None,
+    ) -> bool:
+        """Update due EDM2 sigmas and active Late-Tail SWA slots in 1 fused Triton launch.
+
+        When `skip_param_ids` or `skip_data_ptrs` is provided (e.g., frozen GMoE router params),
+        existing EDM2 and active SWA shadows leave skipped entries bit-identically untouched across
+        both Triton and fallback paths, while newly activated SWA slots (`swa_counts[k]: 0 -> 1`)
+        are initialized cleanly from current live weights before freezing on subsequent steps.
+        """
         step_i = int(step)
         edm2_due = (step_i % self.update_every) == 0
 
         # Determine due SWA slots (sticky start latch once start_frac or start_step is crossed)
-        due_swa: list[tuple[str, float]] = []
+        due_swa: list[tuple[str, float, bool]] = []
         for k in self.swa_keys:
             if not self._swa_started[k]:
                 if k in self.swa_start_fracs:
@@ -1283,56 +1390,110 @@ class ShardedPowerModelEMA:
                     self._swa_started[k] = True
             if self._swa_started[k]:
                 if self.swa_counts[k] == 0 or (step_i % self.swa_update_every) == 0:
+                    is_init = self.swa_counts[k] == 0
                     self.swa_counts[k] += 1
-                    due_swa.append((k, 1.0 / float(self.swa_counts[k])))
+                    due_swa.append((k, 1.0 / float(self.swa_counts[k]), is_init))
 
         if not edm2_due and not due_swa:
             return False
 
         self._refresh_plan_ptrs_if_needed()
+        skip_indices = self._resolve_skip_indices(
+            skip_param_ids=skip_param_ids,
+            skip_data_ptrs=skip_data_ptrs,
+        )
+        if skip_indices != self._plan_skip_indices:
+            self._build_triton_plan(skip_indices=skip_indices)
 
+        init_swa_shadows: list[list[torch.Tensor]] = []
         active_pairs: list[tuple[list[torch.Tensor], float]] = []
         if edm2_due:
             for s in self.sigmas:
                 w = 1.0 - self.effective_decay(s, step_i)
                 active_pairs.append((self.shadows[s], w))
-        for k, swa_w in due_swa:
-            active_pairs.append((self.swa_shadows[k], swa_w))
+        for k, swa_w, is_init in due_swa:
+            if is_init:
+                init_swa_shadows.append(self.swa_shadows[k])
+            else:
+                active_pairs.append((self.swa_shadows[k], swa_w))
 
-        # Exact copy shortcut when every due shadow has weight == 1.0 (e.g. step <= k)
-        if all(w >= 1.0 - 1e-12 for _, w in active_pairs):
-            if self._local_params:
-                for sh, _ in active_pairs:
-                    if self._same_dtype:
-                        torch._foreach_copy_(sh, self._local_params)
-                    else:
-                        for dst, src in zip(sh, self._local_params):
-                            dst.copy_(src.to(dtype=dst.dtype))
+        # Initialize newly activated SWA slots cleanly from current live weights (including frozen params)
+        # so a newly activated SWA slot never stays stuck at stale step-0 router weights.
+        if init_swa_shadows and self._local_params:
+            for sh in init_swa_shadows:
+                if all(
+                    a.dtype == b.dtype and a.device == b.device and not a.is_neg() and not a.is_conj()
+                    for a, b in zip(sh, self._local_params)
+                ):
+                    torch._foreach_copy_(sh, self._local_params)
+                else:
+                    for dst, src in zip(sh, self._local_params):
+                        dst.copy_(src.to(device=dst.device, dtype=dst.dtype))
+
+        if not active_pairs:
             if edm2_due:
                 self._last_edm2_step = step_i
             self._record_update_event()
             return True
 
-        # Fast Triton path for all flat-contiguous FP32 CUDA parameters
+        # Exact copy shortcut when every due shadow has weight == 1.0 (e.g. step <= k)
+        if all(w >= 1.0 - 1e-12 for _, w in active_pairs):
+            if self._local_params:
+                if not skip_indices:
+                    for sh, _ in active_pairs:
+                        if all(
+                            a.dtype == b.dtype and a.device == b.device and not a.is_neg() and not a.is_conj()
+                            for a, b in zip(sh, self._local_params)
+                        ):
+                            torch._foreach_copy_(sh, self._local_params)
+                        else:
+                            for dst, src in zip(sh, self._local_params):
+                                dst.copy_(src.to(device=dst.device, dtype=dst.dtype))
+                else:
+                    act_idx = [i for i in range(len(self._local_params)) if i not in skip_indices]
+                    if act_idx:
+                        act_params = [self._local_params[i] for i in act_idx]
+                        for sh, _ in active_pairs:
+                            act_sh = [sh[i] for i in act_idx]
+                            if all(
+                                a.dtype == b.dtype and a.device == b.device and not a.is_neg() and not a.is_conj()
+                                for a, b in zip(act_sh, act_params)
+                            ):
+                                torch._foreach_copy_(act_sh, act_params)
+                            else:
+                                for dst, src in zip(act_sh, act_params):
+                                    dst.copy_(src.to(device=dst.device, dtype=dst.dtype))
+            if edm2_due:
+                self._last_edm2_step = step_i
+            self._record_update_event()
+            return True
+
+        # Fast Triton path for all non-skipped flat-contiguous FP32 CUDA parameters
         if self._triton_indices and self._total_blocks > 0:
             self._launch_triton_shadows(active_pairs)
 
-        # Fallback for CPU / non-FP32 / non-contiguous tensors
+        # Fallback for non-skipped CPU / non-FP32 / non-contiguous / cross-device tensors
         if self._fallback_indices:
             fb_params = [self._local_params[i] for i in self._fallback_indices]
             for sh, w in active_pairs:
                 fb_sh = [sh[i] for i in self._fallback_indices]
                 if w >= 1.0 - 1e-12:
-                    if all(a.dtype == b.dtype for a, b in zip(fb_sh, fb_params)):
+                    if all(
+                        a.dtype == b.dtype and a.device == b.device and not a.is_neg() and not a.is_conj()
+                        for a, b in zip(fb_sh, fb_params)
+                    ):
                         torch._foreach_copy_(fb_sh, fb_params)
                     else:
                         for dst, src in zip(fb_sh, fb_params):
-                            dst.copy_(src.to(dtype=dst.dtype))
-                elif all(a.dtype == b.dtype for a, b in zip(fb_sh, fb_params)):
+                            dst.copy_(src.to(device=dst.device, dtype=dst.dtype))
+                elif all(
+                    a.dtype == b.dtype and a.device == b.device and not a.is_neg() and not a.is_conj()
+                    for a, b in zip(fb_sh, fb_params)
+                ):
                     torch._foreach_lerp_(fb_sh, fb_params, w)
                 else:
                     for dst, src in zip(fb_sh, fb_params):
-                        dst.lerp_(src.to(dtype=dst.dtype), w)
+                        dst.lerp_(src.to(device=dst.device, dtype=dst.dtype), w)
 
         if edm2_due:
             self._last_edm2_step = step_i
@@ -1370,23 +1531,26 @@ class ShardedPowerModelEMA:
             param_objs = getattr(self, "_local_param_objs", None)
             if param_objs is not None and len(param_objs) == len(self._local_params):
                 for p_obj, p_data, sh_t in zip(param_objs, self._local_params, sh):
-                    if (skip_param_ids and (id(p_obj) in skip_param_ids or id(p_data) in skip_param_ids)) or (
+                    if (skip_param_ids and id(p_obj) in skip_param_ids) or (
                         skip_data_ptrs and (p_obj.data_ptr() in skip_data_ptrs or p_data.data_ptr() in skip_data_ptrs)
                     ):
                         continue
-                    p_data.lerp_(sh_t.to(dtype=p_data.dtype), wp)
+                    p_data.lerp_(sh_t.to(device=p_data.device, dtype=p_data.dtype), wp)
             else:
                 for p_data, sh_t in zip(self._local_params, sh):
                     if (skip_param_ids and id(p_data) in skip_param_ids) or (
                         skip_data_ptrs and p_data.data_ptr() in skip_data_ptrs
                     ):
                         continue
-                    p_data.lerp_(sh_t.to(dtype=p_data.dtype), wp)
-        elif self._same_dtype:
+                    p_data.lerp_(sh_t.to(device=p_data.device, dtype=p_data.dtype), wp)
+        elif all(
+            p.dtype == s.dtype and p.device == s.device and not p.is_neg() and not p.is_conj()
+            for p, s in zip(self._local_params, sh)
+        ):
             torch._foreach_lerp_(self._local_params, sh, wp)
         else:
             for p_data, sh_t in zip(self._local_params, sh):
-                p_data.lerp_(sh_t.to(dtype=p_data.dtype), wp)
+                p_data.lerp_(sh_t.to(device=p_data.device, dtype=p_data.dtype), wp)
         if self.shard_ema:
             self._sync_sharded_params_fp32()
         self._invalidate_model_eval_cache(None)
@@ -1467,18 +1631,28 @@ class ShardedPowerModelEMA:
         backup = [p.detach().clone() for p in self._all_params]
         try:
             if self._local_params:
-                if all(a.dtype == b.dtype for a, b in zip(self._local_params, sh)):
+                if all(
+                    a.dtype == b.dtype and a.device == b.device and not a.is_neg() and not a.is_conj()
+                    for a, b in zip(self._local_params, sh)
+                ):
                     torch._foreach_copy_(self._local_params, sh)
                 else:
                     for dst, src in zip(self._local_params, sh):
-                        dst.copy_(src.to(dtype=dst.dtype))
+                        dst.copy_(src.to(device=dst.device, dtype=dst.dtype))
             if self.shard_ema:
                 self._sync_sharded_params_fp32()
             self._invalidate_model_eval_cache(invalidate_cache_fn)
             yield
         finally:
             if self._all_params:
-                torch._foreach_copy_(self._all_params, backup)
+                if all(
+                    a.dtype == b.dtype and a.device == b.device and not a.is_neg() and not a.is_conj()
+                    for a, b in zip(self._all_params, backup)
+                ):
+                    torch._foreach_copy_(self._all_params, backup)
+                else:
+                    for dst, src in zip(self._all_params, backup):
+                        dst.copy_(src.to(device=dst.device, dtype=dst.dtype))
             self._invalidate_model_eval_cache(invalidate_cache_fn)
 
 
@@ -1928,6 +2102,8 @@ class EDM2TailSnapshotArchive:
         refresh_fn = getattr(self.ema, "_refresh_plan_ptrs_if_needed", None)
         if callable(refresh_fn):
             refresh_fn(check_all=True)
+        elif hasattr(self.ema, "_refresh_params"):
+            self.ema._refresh_params()
 
         # Fetch fresh local/all parameter views dynamically after ptr refresh so rebound `.data`
         # storages are always backed up, swapped, and restored identically.
@@ -2041,7 +2217,14 @@ class EDM2TailSnapshotArchive:
         finally:
             with torch.no_grad():
                 if all_params:
-                    torch._foreach_copy_(all_params, backup_params)
+                    if all(
+                        a.dtype == b.dtype and a.device == b.device and not a.is_neg() and not a.is_conj()
+                        for a, b in zip(all_params, backup_params)
+                    ):
+                        torch._foreach_copy_(all_params, backup_params)
+                    else:
+                        for dst, src in zip(all_params, backup_params):
+                            dst.copy_(src.to(device=dst.device, dtype=dst.dtype))
                 if g_live_bufs:
                     for b_dst, b_src in zip(g_live_bufs, g_backup):
                         b_dst.copy_(b_src)

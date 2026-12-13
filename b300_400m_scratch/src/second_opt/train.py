@@ -385,6 +385,9 @@ class HybridOptimizer:
         ema_step: int | None = None,
         ema_progress: float | None = None,
         ema_prox_gamma: float = 0.0,
+        ema_freeze_router: bool | None = None,
+        ema_skip_param_ids: set[int] | None = None,
+        ema_skip_data_ptrs: set[int] | None = None,
         defer_trunk_wait: bool = False,
     ) -> Callable[[], dict[str, float]]:
         """Launch Phase-1 aux update (`CautiousAdamW || sharded aux_conv + AG`) and Phase-2 trunk.
@@ -432,18 +435,44 @@ class HybridOptimizer:
         run_ema_here = ema is not None and ema_step is not None and float(ema_prox_gamma) <= 0.0
         can_overlap_ema = bool(run_ema_here and getattr(ema, "is_sharded", False))
 
+        donor_en = bool(self.donor_update_enabled)
+        router_en = bool(self.router_update_enabled)
+        freeze_router_ema = (not router_en) if ema_freeze_router is None else bool(ema_freeze_router)
+
+        eff_ema_skip_ids: set[int] = set(ema_skip_param_ids) if ema_skip_param_ids else set()
+        eff_ema_skip_ptrs: set[int] = set(ema_skip_data_ptrs) if ema_skip_data_ptrs else set()
+        if freeze_router_ema and run_ema_here:
+            for pg in getattr(self, "param_groups", ()) or ():
+                if str(pg.get("group_name", "")) == "aux_router":
+                    for p in pg.get("params", ()) or ():
+                        if isinstance(p, torch.Tensor):
+                            eff_ema_skip_ids.add(id(p))
+                            eff_ema_skip_ptrs.add(p.data_ptr())
+
         def _invoke_ema() -> None:
             assert ema is not None and ema_step is not None
+            upd_fn = ema.update
+            try:
+                upd_params = inspect.signature(upd_fn).parameters
+            except (TypeError, ValueError):
+                upd_params = {}
+            kw_ema: dict[str, Any] = {}
+            if ema_progress is not None and "progress" in upd_params:
+                kw_ema["progress"] = ema_progress
+            if eff_ema_skip_ids and "skip_param_ids" in upd_params:
+                kw_ema["skip_param_ids"] = eff_ema_skip_ids
+            if eff_ema_skip_ptrs and "skip_data_ptrs" in upd_params:
+                kw_ema["skip_data_ptrs"] = eff_ema_skip_ptrs
+            if kw_ema:
+                upd_fn(ema_step, **kw_ema)
+                return
             if ema_progress is not None:
                 try:
-                    ema.update(ema_step, progress=ema_progress)
+                    upd_fn(ema_step, progress=ema_progress)
                     return
                 except TypeError:
                     pass
-            ema.update(ema_step)
-
-        donor_en = bool(self.donor_update_enabled)
-        router_en = bool(self.router_update_enabled)
+            upd_fn(ema_step)
 
         def _call_with_router_gate(fn: Callable[[], None]) -> None:
             if router_en or self.aux_opt is None:
@@ -1084,10 +1113,12 @@ class ModelEMA:
 
         # Deduplicate tied weights (e.g. tok_emb.weight / lm_head.weight) by id
         seen: set[int] = set()
+        self._param_objs: list[nn.Parameter] = []
         self._params: list[torch.Tensor] = []
         for p in model.parameters():
             if id(p) not in seen:
                 seen.add(id(p))
+                self._param_objs.append(p)
                 self._params.append(p.data)
 
         self.shadows: dict[float, list[torch.Tensor]] = {
@@ -1097,13 +1128,57 @@ class ModelEMA:
         # Partition indices into large contiguous CUDA tensors (Triton single-pass) vs small/fallback
         self._large_indices: list[int] = []
         self._small_indices: list[int] = []
+        self._cached_shadow_sig: tuple[Any, ...] | None = None
+        self._rebuild_triton_plan()
+
+    def _shadow_plan_sig(self) -> tuple[Any, ...]:
+        from torch._subclasses.fake_tensor import FakeTensor
+
+        return tuple(
+            (
+                d,
+                id(self.shadows[d]),
+                tuple(
+                    (
+                        id(t),
+                        0 if isinstance(t, FakeTensor) else t.data_ptr(),
+                        t.device,
+                        t.dtype,
+                        t.stride(),
+                        t.shape,
+                        t.is_neg(),
+                        t.is_conj(),
+                    )
+                    for t in self.shadows[d]
+                ),
+            )
+            for d in self.decays
+        )
+
+    def _rebuild_triton_plan(self) -> None:
+        self._large_indices = []
+        self._small_indices = []
+        self._cached_shadow_sig = self._shadow_plan_sig()
         for idx, p in enumerate(self._params):
+            shadows_ok = all(
+                self.shadows[d][idx].is_cuda
+                and self.shadows[d][idx].device == p.device
+                and self.shadows[d][idx].dtype == p.dtype
+                and self.shadows[d][idx].is_contiguous()
+                and self.shadows[d][idx].stride() == p.stride()
+                and not self.shadows[d][idx].is_neg()
+                and not self.shadows[d][idx].is_conj()
+                for d in self.decays
+            )
             if (
                 _HAS_TRITON
                 and p.is_cuda
                 and p.is_contiguous()
+                and not p.is_neg()
+                and not p.is_conj()
                 and p.numel() >= self._TRITON_MIN_NUMEL
                 and len(self.decays) in (2, 3)
+                and shadows_ok
             ):
                 self._large_indices.append(idx)
             else:
@@ -1125,18 +1200,67 @@ class ModelEMA:
         denom = max(1.0 - d_t, 1e-12)
         return max(0.0, min(d_eff, (d_eff - d_t) / denom))
 
+    def _refresh_params(self) -> list[torch.Tensor]:
+        """Refresh live `.data` views and cached Triton plans if parameters or shadows changed."""
+        shadows_changed = self._shadow_plan_sig() != getattr(self, "_cached_shadow_sig", None)
+        p_objs = getattr(self, "_param_objs", None)
+        if p_objs is None or len(p_objs) != len(self._params):
+            if shadows_changed:
+                self._rebuild_triton_plan()
+            return self._params
+        cur = [p.data for p in p_objs]
+        rebound = any(
+            a.data_ptr() != b.data_ptr()
+            or a.stride() != b.stride()
+            or a.dtype != b.dtype
+            or a.shape != b.shape
+            or a.is_neg() != b.is_neg()
+            or a.is_conj() != b.is_conj()
+            or a.device != b.device
+            for a, b in zip(cur, self._params)
+        )
+        if rebound or shadows_changed:
+            if rebound:
+                self._params = cur
+            self._rebuild_triton_plan()
+        return self._params
+
     @torch.no_grad()
-    def update(self, step: int) -> bool:
+    def update(
+        self,
+        step: int,
+        *,
+        skip_param_ids: set[int] | None = None,
+        skip_data_ptrs: set[int] | None = None,
+    ) -> bool:
         if step % self.update_every != 0:
             return False
+        self._refresh_params()
+        skip_idx: set[int] = set()
+        if skip_param_ids or skip_data_ptrs:
+            p_objs = getattr(self, "_param_objs", None)
+            if p_objs is not None and len(p_objs) == len(self._params):
+                for idx, (p_obj, p_data) in enumerate(zip(p_objs, self._params)):
+                    if (skip_param_ids and id(p_obj) in skip_param_ids) or (
+                        skip_data_ptrs and (p_obj.data_ptr() in skip_data_ptrs or p_data.data_ptr() in skip_data_ptrs)
+                    ):
+                        skip_idx.add(idx)
+            else:
+                for idx, p_data in enumerate(self._params):
+                    if (skip_param_ids and id(p_data) in skip_param_ids) or (
+                        skip_data_ptrs and p_data.data_ptr() in skip_data_ptrs
+                    ):
+                        skip_idx.add(idx)
         n_decays = len(self.decays)
         if self._large_indices and n_decays in (2, 3):
             ombs = [1.0 - self.effective_decay(d, step) for d in self.decays]
+            large_idx = [i for i in self._large_indices if i not in skip_idx] if skip_idx else self._large_indices
+            small_idx = [i for i in self._small_indices if i not in skip_idx] if skip_idx else self._small_indices
             if n_decays == 2:
                 s1_list = self.shadows[self.decays[0]]
                 s2_list = self.shadows[self.decays[1]]
                 omb1, omb2 = ombs
-                for idx in self._large_indices:
+                for idx in large_idx:
                     w = self._params[idx]
                     n = w.numel()
                     _dual_ema_kernel[(triton.cdiv(n, 4096),)](
@@ -1147,7 +1271,7 @@ class ModelEMA:
                 s2_list = self.shadows[self.decays[1]]
                 s3_list = self.shadows[self.decays[2]]
                 omb1, omb2, omb3 = ombs
-                for idx in self._large_indices:
+                for idx in large_idx:
                     w = self._params[idx]
                     n = w.numel()
                     _triple_ema_kernel[(triton.cdiv(n, 4096),)](
@@ -1162,30 +1286,66 @@ class ModelEMA:
                         BLOCK=4096,
                         num_warps=8,
                     )
-            if self._small_indices:
-                small_params = [self._params[idx] for idx in self._small_indices]
+            if small_idx:
+                small_params = [self._params[idx] for idx in small_idx]
                 for d, omb in zip(self.decays, ombs):
-                    small_sh = [self.shadows[d][idx] for idx in self._small_indices]
-                    torch._foreach_lerp_(small_sh, small_params, omb)
+                    small_sh = [self.shadows[d][idx] for idx in small_idx]
+                    if all(
+                        s.dtype == p.dtype and s.device == p.device and not s.is_neg() and not s.is_conj()
+                        for s, p in zip(small_sh, small_params)
+                    ):
+                        torch._foreach_lerp_(small_sh, small_params, omb)
+                    else:
+                        for dst, src in zip(small_sh, small_params):
+                            dst.lerp_(src.to(device=dst.device, dtype=dst.dtype), omb)
             return True
 
+        act_idx = [i for i in range(len(self._params)) if i not in skip_idx] if skip_idx else None
         for d in self.decays:
             beta = self.effective_decay(d, step)
-            torch._foreach_lerp_(self.shadows[d], self._params, 1.0 - beta)
+            omb = 1.0 - beta
+            cur_sh = self.shadows[d] if act_idx is None else [self.shadows[d][i] for i in act_idx]
+            cur_p = self._params if act_idx is None else [self._params[i] for i in act_idx]
+            if not cur_p:
+                continue
+            if all(
+                s.dtype == p.dtype and s.device == p.device and not s.is_neg() and not s.is_conj()
+                for s, p in zip(cur_sh, cur_p)
+            ):
+                torch._foreach_lerp_(cur_sh, cur_p, omb)
+            else:
+                for dst, src in zip(cur_sh, cur_p):
+                    dst.lerp_(src.to(device=dst.device, dtype=dst.dtype), omb)
         return True
 
     @contextlib.contextmanager
     def swap_in(self, decay: float) -> Iterator[None]:
         """Temporarily copy EMA shadow weights into `model` and restore exact raw weights on exit."""
+        params = self._refresh_params()
         shadow = self.shadows[decay]
-        backup = [p.detach().clone() for p in self._params]
+        backup = [p.detach().clone() for p in params]
         with torch.no_grad():
-            torch._foreach_copy_(self._params, shadow)
+            if all(
+                p.dtype == s.dtype and p.device == s.device and not p.is_neg() and not p.is_conj()
+                for p, s in zip(params, shadow)
+            ):
+                torch._foreach_copy_(params, shadow)
+            else:
+                for dst, src in zip(params, shadow):
+                    dst.copy_(src.to(device=dst.device, dtype=dst.dtype))
         try:
             yield
         finally:
             with torch.no_grad():
-                torch._foreach_copy_(self._params, backup)
+                params_end = self._refresh_params()
+                if all(
+                    p.dtype == b.dtype and p.device == b.device and not p.is_neg() and not p.is_conj()
+                    for p, b in zip(params_end, backup)
+                ):
+                    torch._foreach_copy_(params_end, backup)
+                else:
+                    for dst, src in zip(params_end, backup):
+                        dst.copy_(src.to(device=dst.device, dtype=dst.dtype))
 
 
 def parse_ema_decays(ema_decay: float, ema_decays_csv: str) -> list[float]:

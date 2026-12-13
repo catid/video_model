@@ -52,7 +52,12 @@ VALID_OBJBANK_MODES: tuple[str, ...] = (
     "decoder_compic2",
 )
 
+AUX_ONLY_OBJBANK_MODES: tuple[str, ...] = ("writer_aux_only",)
+
+ALL_OBJBANK_MODES: tuple[str, ...] = VALID_OBJBANK_MODES + AUX_ONLY_OBJBANK_MODES
+
 MID_OBJBANK_MODES: tuple[str, ...] = (
+    "writer_aux_only",
     "prompt_parts",
     "pos_bank",
     "pos_provisional_drm",
@@ -71,6 +76,7 @@ def normalize_objbank_mode(mode: str | None) -> str:
         "": "none",
         "off": "none",
         "a0": "none",
+        "writer_only": "writer_aux_only",
         "a1a": "prompt_parts",
         "a1b": "pos_bank",
         "a1c": "pos_provisional_drm",
@@ -78,8 +84,8 @@ def normalize_objbank_mode(mode: str | None) -> str:
         "a2": "decoder_compic2",
     }
     m = aliases.get(m, m)
-    if m not in VALID_OBJBANK_MODES:
-        raise ValueError(f"Unknown objbank_mode={mode!r}; expected one of {VALID_OBJBANK_MODES}")
+    if m not in ALL_OBJBANK_MODES:
+        raise ValueError(f"Unknown objbank_mode={mode!r}; expected one of {ALL_OBJBANK_MODES}")
     return m
 
 
@@ -89,6 +95,56 @@ def uses_mid_objbank(mode: str | None) -> bool:
 
 def uses_decoder_objbank(mode: str | None) -> bool:
     return normalize_objbank_mode(mode) in DECODER_OBJBANK_MODES
+
+
+def is_writer_aux_only_mode(mode: str | None) -> bool:
+    return normalize_objbank_mode(mode) == "writer_aux_only"
+
+
+def uses_persistent_objbank_state(mode: str | None, *, zero_residual: bool = False) -> bool:
+    norm = normalize_objbank_mode(mode)
+    if norm in ("none", "writer_aux_only") or bool(zero_residual):
+        return False
+    return True
+
+
+def _is_objbank_state_key(key: str) -> bool:
+    return any(seg in ("objbank_mid", "objbank_dec") for seg in str(key).split("."))
+
+
+def strip_objbank_state_dict(ckpt_dict: Mapping[str, Any]) -> dict[str, Any]:
+    """Return a bank-free Soup5-compatible copy of a checkpoint dict or raw state_dict.
+
+    Removes all `objbank_mid.*` / `objbank_dec.*` parameter keys (including DDP `module.` and
+    compiled `_orig_mod.` prefixes) and resets `objbank_mode="none"` (and opt-in bank flags)
+    in `model_config` without mutating the input mapping.
+    """
+    container_sd_keys = ("model_state_dict", "ema_state_dict", "state_dict", "raw_state_dict")
+    is_ckpt_container = any(k in ckpt_dict for k in (*container_sd_keys, "model_config", "objbank_mode"))
+    if not is_ckpt_container:
+        return {k: v for k, v in ckpt_dict.items() if not _is_objbank_state_key(k)}
+
+    out: dict[str, Any] = dict(ckpt_dict)
+    for sk in container_sd_keys:
+        sd = out.get(sk)
+        if isinstance(sd, Mapping):
+            out[sk] = {k: v for k, v in sd.items() if not _is_objbank_state_key(k)}
+    for cfg_key in ("model_config", "resolved_model_kwargs"):
+        cfg = out.get(cfg_key)
+        if isinstance(cfg, Mapping):
+            cfg_copy = dict(cfg)
+            if cfg_key == "model_config" or "objbank_mode" in cfg_copy:
+                cfg_copy["objbank_mode"] = "none"
+            if "objbank_v11_gates" in cfg_copy:
+                cfg_copy["objbank_v11_gates"] = False
+            if "objbank_zero_residual" in cfg_copy:
+                cfg_copy["objbank_zero_residual"] = False
+            if "objbank_cosine_attn" in cfg_copy:
+                cfg_copy["objbank_cosine_attn"] = False
+            out[cfg_key] = cfg_copy
+    if "objbank_mode" in out:
+        out["objbank_mode"] = "none"
+    return out
 
 
 @contextlib.contextmanager
@@ -398,6 +454,8 @@ class RevisedTBank1MidBranch(nn.Module):
         margin_tau: float = 4.0,
         prov_neg_weight: float | None = None,
         objbank_v11_gates: bool = False,
+        zero_residual: bool = False,
+        objbank_cosine_attn: bool = False,
         init_seed: int = 20261211,
     ) -> None:
         super().__init__()
@@ -420,43 +478,72 @@ class RevisedTBank1MidBranch(nn.Module):
         self.part_ema_rate: float = float(part_ema_rate)
         self.margin_tau: float = float(margin_tau)
         self.objbank_v11_gates: bool = bool(objbank_v11_gates)
+        self.writer_aux_only: bool = norm_mode == "writer_aux_only"
+        self.zero_residual: bool = bool(zero_residual or self.writer_aux_only)
+        self.objbank_cosine_attn: bool = bool(objbank_cosine_attn)
         self.prov_neg_weight: float = (
             (0.0 if self.objbank_v11_gates else 0.15)
             if prov_neg_weight is None
             else float(prov_neg_weight)
         )
 
-        self.enable_pos_bank: bool = norm_mode in ("pos_bank", "pos_provisional_drm", "pos_drm_presence")
-        self.enable_drm_bank: bool = norm_mode in ("pos_provisional_drm", "pos_drm_presence")
+        self.enable_pos_bank: bool = (not self.zero_residual) and norm_mode in (
+            "pos_bank",
+            "pos_provisional_drm",
+            "pos_drm_presence",
+        )
+        self.enable_drm_bank: bool = (not self.zero_residual) and norm_mode in (
+            "pos_provisional_drm",
+            "pos_drm_presence",
+        )
 
         # Allocate parameters first, then initialize under isolated RNG if not on `meta` device
         self.encoder_proj = nn.Linear(self.d_in, self.d_bank, bias=False)
         self.part_seed_queries = nn.Parameter(torch.empty(self.num_parts, self.d_bank))
         self.part_assign_temp = nn.Parameter(torch.empty(()))
 
-        self.role_prompt = nn.Parameter(torch.empty(1, 1, self.d_bank))
-        self.role_part = nn.Parameter(torch.empty(1, 1, self.d_bank))
-        self.role_pos = nn.Parameter(torch.empty(1, 1, self.d_bank))
-        self.role_neg = nn.Parameter(torch.empty(1, 1, self.d_bank))
+        if not self.writer_aux_only:
+            self.role_prompt: nn.Parameter | None = nn.Parameter(torch.empty(1, 1, self.d_bank))
+            self.role_part: nn.Parameter | None = nn.Parameter(torch.empty(1, 1, self.d_bank))
+            self.role_pos: nn.Parameter | None = nn.Parameter(torch.empty(1, 1, self.d_bank))
+            self.role_neg: nn.Parameter | None = nn.Parameter(torch.empty(1, 1, self.d_bank))
 
-        self.read_q_proj = nn.Linear(self.d_bank, self.d_bank, bias=False)
-        self.read_k_proj = nn.Linear(self.d_bank, self.d_bank, bias=False)
-        self.read_v_proj = nn.Linear(self.d_bank, self.d_bank, bias=False)
+            self.read_q_proj: nn.Linear | None = nn.Linear(self.d_bank, self.d_bank, bias=False)
+            self.read_k_proj: nn.Linear | None = nn.Linear(self.d_bank, self.d_bank, bias=False)
+            self.read_v_proj: nn.Linear | None = nn.Linear(self.d_bank, self.d_bank, bias=False)
+        else:
+            self.register_parameter("role_prompt", None)
+            self.register_parameter("role_part", None)
+            self.register_parameter("role_pos", None)
+            self.register_parameter("role_neg", None)
+            self.read_q_proj = None
+            self.read_k_proj = None
+            self.read_v_proj = None
 
         # Writer & deployable admission scorer (also coupled into readout fuse so DDP & task grads reach it!)
         self.writer_proj = nn.Linear(self.d_in, self.d_bank, bias=False)
         self.admission_fc1 = nn.Linear(self.d_bank + 4, 32, bias=True)
         self.admission_fc2 = nn.Linear(32, 1, bias=True)
 
-        # Fuse `[attn_out (D_b), z_enc (D_b), writer_tok (D_b), cues (8)]` -> `D_b`
-        fuse_in_dim = self.d_bank * 3 + 8
-        self.read_norm = nn.LayerNorm(fuse_in_dim)
-        self.read_fuse = nn.Linear(fuse_in_dim, self.d_bank, bias=True)
+        if not self.writer_aux_only:
+            # Fuse `[attn_out (D_b), z_enc (D_b), writer_tok (D_b), cues (8)]` -> `D_b`
+            fuse_in_dim = self.d_bank * 3 + 8
+            self.read_norm: nn.LayerNorm | None = nn.LayerNorm(fuse_in_dim)
+            self.read_fuse: nn.Linear | None = nn.Linear(fuse_in_dim, self.d_bank, bias=True)
 
-        # ONLY `w_out` is zero-initialized -> exact 0.0 Step-0 residual + immediate Step-1 `w_out` grad!
-        self.w_out = nn.Linear(self.d_bank, self.d_in, bias=False)
+            # ONLY `w_out` is zero-initialized -> exact 0.0 Step-0 residual + immediate Step-1 `w_out` grad!
+            self.w_out: nn.Linear | None = nn.Linear(self.d_bank, self.d_in, bias=False)
 
-        is_meta = bool(self.w_out.weight.is_meta)
+            if self.objbank_cosine_attn:
+                self.read_attn_log_scale: nn.Parameter | None = nn.Parameter(torch.empty(self.num_heads))
+            else:
+                self.register_parameter("read_attn_log_scale", None)
+        else:
+            self.read_norm = None
+            self.read_fuse = None
+            self.register_parameter("read_attn_log_scale", None)
+
+        is_meta = bool(self.encoder_proj.weight.is_meta)
         with _isolated_init_rng(init_seed, is_meta=is_meta):
             if not is_meta:
                 nn.init.normal_(self.encoder_proj.weight, std=0.02)
@@ -465,23 +552,31 @@ class RevisedTBank1MidBranch(nn.Module):
                 else:
                     nn.init.normal_(self.part_seed_queries, std=0.02)
                 self.part_assign_temp.data.fill_(math.log(6.0))
-                nn.init.normal_(self.role_prompt, std=0.02)
-                nn.init.normal_(self.role_part, std=0.02)
-                nn.init.normal_(self.role_pos, std=0.02)
-                nn.init.normal_(self.role_neg, std=0.02)
-                nn.init.normal_(self.read_q_proj.weight, std=0.02)
-                nn.init.normal_(self.read_k_proj.weight, std=0.02)
-                nn.init.normal_(self.read_v_proj.weight, std=0.02)
+                if not self.writer_aux_only:
+                    assert self.role_prompt is not None and self.role_part is not None
+                    assert self.role_pos is not None and self.role_neg is not None
+                    assert self.read_q_proj is not None and self.read_k_proj is not None and self.read_v_proj is not None
+                    nn.init.normal_(self.role_prompt, std=0.02)
+                    nn.init.normal_(self.role_part, std=0.02)
+                    nn.init.normal_(self.role_pos, std=0.02)
+                    nn.init.normal_(self.role_neg, std=0.02)
+                    nn.init.normal_(self.read_q_proj.weight, std=0.02)
+                    nn.init.normal_(self.read_k_proj.weight, std=0.02)
+                    nn.init.normal_(self.read_v_proj.weight, std=0.02)
                 nn.init.normal_(self.writer_proj.weight, std=0.02)
                 nn.init.normal_(self.admission_fc1.weight, std=0.02)
                 nn.init.zeros_(self.admission_fc1.bias)
                 nn.init.normal_(self.admission_fc2.weight, std=0.02)
                 nn.init.zeros_(self.admission_fc2.bias)
-                nn.init.ones_(self.read_norm.weight)
-                nn.init.zeros_(self.read_norm.bias)
-                nn.init.normal_(self.read_fuse.weight, std=0.02)
-                nn.init.zeros_(self.read_fuse.bias)
-                nn.init.zeros_(self.w_out.weight)
+                if not self.writer_aux_only:
+                    assert self.read_norm is not None and self.read_fuse is not None and self.w_out is not None
+                    nn.init.ones_(self.read_norm.weight)
+                    nn.init.zeros_(self.read_norm.bias)
+                    nn.init.normal_(self.read_fuse.weight, std=0.02)
+                    nn.init.zeros_(self.read_fuse.bias)
+                    nn.init.zeros_(self.w_out.weight)
+                    if self.read_attn_log_scale is not None:
+                        self.read_attn_log_scale.data.fill_(math.log(8.0))
 
         tag_graft_module(self)
 
@@ -538,6 +633,7 @@ class RevisedTBank1MidBranch(nn.Module):
         H = self.num_heads
         Hd = self.head_dim
 
+        assert self.read_q_proj is not None and self.read_k_proj is not None and self.read_v_proj is not None
         q = self.read_q_proj(q_tok).reshape(BK, L, H, Hd).transpose(1, 2)  # [BK, H, L, Hd]
         if bank_tokens.shape[1] == 0:
             return torch.zeros((BK, L, D), device=q_tok.device, dtype=torch.float32)
@@ -549,6 +645,10 @@ class RevisedTBank1MidBranch(nn.Module):
 
         with torch.autocast(device_type=q_tok.device.type, enabled=False):
             q, k, v = q.float(), k.float(), v.float()
+            if self.objbank_cosine_attn:
+                assert self.read_attn_log_scale is not None
+                q = _safe_l2_norm_fp32(q)
+                k = _safe_l2_norm_fp32(k)
             # Append 1 guaranteed-valid zero sink slot: prevents all-`-inf` softmax NaNs when 100% of slots are empty!
             sink_k = torch.zeros((BK, H, 1, Hd), device=q_tok.device, dtype=torch.float32)
             sink_v = torch.zeros((BK, H, 1, Hd), device=q_tok.device, dtype=torch.float32)
@@ -558,7 +658,11 @@ class RevisedTBank1MidBranch(nn.Module):
             sink_valid = torch.ones((BK, 1), device=q_tok.device, dtype=torch.bool)
             valid_cat = torch.cat([bv, sink_valid], dim=1)  # [BK, M+1]
 
-            scale = 1.0 / math.sqrt(float(Hd))
+            if self.objbank_cosine_attn:
+                assert self.read_attn_log_scale is not None
+                scale: Any = self.read_attn_log_scale.float().clamp(-2.0, 4.0).exp().view(1, H, 1, 1)
+            else:
+                scale = 1.0 / math.sqrt(float(Hd))
             scores = torch.matmul(q, k_cat.transpose(-2, -1)) * scale  # [BK, H, L, M+1]
             scores = torch.where(valid_cat[:, None, None, :], scores, scores.new_full((), -1e4))
             attn = torch.softmax(scores, dim=-1)
@@ -602,7 +706,8 @@ class RevisedTBank1MidBranch(nn.Module):
             # snapshot, with live slot zero substituted only for rows lacking an anchor.
             # Neither the RGB history nor the new suffix is appended to those keys.
             # Only frontier predictions are emitted, then the writer advances the bank.
-            if bank_state is not None and bank_state.initialized:
+            # In `writer_aux_only` / `zero_residual` mode, cross-window bank state is disabled.
+            if (not self.zero_residual) and bank_state is not None and bank_state.initialized:
                 prompt_proto = bank_state.prompt_proto.detach().to(device=x_f.device, dtype=torch.float32)
                 prompt_valid = bank_state.prompt_valid.detach().to(device=x_f.device, dtype=torch.bool)
                 imm_parts = bank_state.immutable_part_protos.detach().to(device=x_f.device, dtype=torch.float32)
@@ -625,12 +730,16 @@ class RevisedTBank1MidBranch(nn.Module):
 
             pos_list = [prompt_proto, slow_parts]
             pos_val_list = [prompt_valid, part_valid]
-            role_list = [
-                self.role_prompt.float().expand(BK, 1, self.d_bank),
-                self.role_part.float().expand(BK, self.num_parts, self.d_bank),
-            ]
+            role_list: list[torch.Tensor] = []
+            if not self.zero_residual:
+                assert self.role_prompt is not None and self.role_part is not None
+                role_list = [
+                    self.role_prompt.float().expand(BK, 1, self.d_bank),
+                    self.role_part.float().expand(BK, self.num_parts, self.d_bank),
+                ]
 
             if self.enable_pos_bank and bank_state is not None and bank_state.initialized:
+                assert self.role_pos is not None
                 rec_p = bank_state.recent_protos.detach().to(device=x_f.device, dtype=torch.float32)
                 rec_v = bank_state.recent_valid.detach().to(device=x_f.device, dtype=torch.bool)
                 lng_p = bank_state.long_protos.detach().to(device=x_f.device, dtype=torch.float32)
@@ -678,23 +787,29 @@ class RevisedTBank1MidBranch(nn.Module):
             s_neg_map = s_neg_flat.reshape(BK, T, Hp, Wp)
             margin_map = margin_flat.reshape(BK, T, Hp, Wp)
 
-            if neg_protos_all is not None and neg_valid_all is not None:
-                assert neg_weights_all is not None
-                bank_tokens = torch.cat([pos_protos_all, neg_protos_all * neg_weights_all.unsqueeze(-1)], dim=1)
-                bank_valid = torch.cat([pos_valid_all, neg_valid_all], dim=1)
-                bank_roles = torch.cat(
-                    [*role_list, self.role_neg.float() * neg_weights_all.unsqueeze(-1)],
-                    dim=1,
-                )
-            else:
-                bank_tokens = pos_protos_all
-                bank_valid = pos_valid_all
-                bank_roles = torch.cat(role_list, dim=1)
+            bank_tokens: torch.Tensor | None = None
+            bank_valid: torch.Tensor | None = None
+            bank_roles: torch.Tensor | None = None
+            if not self.zero_residual:
+                if neg_protos_all is not None and neg_valid_all is not None:
+                    assert neg_weights_all is not None and self.role_neg is not None
+                    bank_tokens = torch.cat([pos_protos_all, neg_protos_all * neg_weights_all.unsqueeze(-1)], dim=1)
+                    bank_valid = torch.cat([pos_valid_all, neg_valid_all], dim=1)
+                    bank_roles = torch.cat(
+                        [*role_list, self.role_neg.float() * neg_weights_all.unsqueeze(-1)],
+                        dim=1,
+                    )
+                else:
+                    bank_tokens = pos_protos_all
+                    bank_valid = pos_valid_all
+                    bank_roles = torch.cat(role_list, dim=1)
 
-        attn_flat = self._safe_sink_cross_attention(z_flat, bank_tokens, bank_roles, bank_valid)
+        if not self.zero_residual:
+            assert bank_tokens is not None and bank_roles is not None and bank_valid is not None
+            attn_flat = self._safe_sink_cross_attention(z_flat, bank_tokens, bank_roles, bank_valid)
+        else:
+            attn_flat = None
         with torch.autocast(device_type=x_f.device.type, enabled=False):
-            attn_map = attn_flat.reshape(BK, T, Hp, Wp, self.d_bank)
-
             # Corrected re-entry trigger math (Astra-6.3 T3 §4.5.F: exact 0.0 when occ_streak == 0 or s_pos <= 0!)
             k_top = min(8, N)
             topk_margin = torch.topk(margin_map.reshape(BK, T, N), k=k_top, dim=-1).values.mean(dim=-1)  # [BK, T]
@@ -740,28 +855,38 @@ class RevisedTBank1MidBranch(nn.Module):
             admit_logit = self.admission_fc2(F.gelu(self.admission_fc1(admit_in))).squeeze(-1)  # [BK, T]
             admit_prob = torch.sigmoid(admit_logit)
 
-            cues_8 = torch.stack(
-                [
-                    s_pos_map,
-                    s_neg_map,
-                    margin_map / max(1.0, self.margin_tau),
-                    p_m_f,
-                    4.0 * p_m_f * (1.0 - p_m_f),
-                    r_trig[:, :, None, None].expand(BK, T, Hp, Wp),
-                    motion_relief_map / 12.0,
-                    admit_prob[:, :, None, None].expand(BK, T, Hp, Wp),
-                ],
-                dim=-1,
-            )  # [BK, T, Hp, Wp, 8]
+            if self.zero_residual:
+                h_bank = torch.zeros((BK, T, Hp, Wp, self.d_bank), device=x_norm_bk.device, dtype=torch.float32)
+            else:
+                assert attn_flat is not None and self.read_norm is not None and self.read_fuse is not None
+                attn_map = attn_flat.reshape(BK, T, Hp, Wp, self.d_bank)
+                cues_8 = torch.stack(
+                    [
+                        s_pos_map,
+                        s_neg_map,
+                        margin_map / max(1.0, self.margin_tau),
+                        p_m_f,
+                        4.0 * p_m_f * (1.0 - p_m_f),
+                        r_trig[:, :, None, None].expand(BK, T, Hp, Wp),
+                        motion_relief_map / 12.0,
+                        admit_prob[:, :, None, None].expand(BK, T, Hp, Wp),
+                    ],
+                    dim=-1,
+                )  # [BK, T, Hp, Wp, 8]
 
-            fuse_in = torch.cat([attn_map, z_enc, w_tok, cues_8], dim=-1)
-            h_bank = F.gelu(self.read_fuse(self.read_norm(fuse_in)))  # [BK, T, Hp, Wp, D_b]
+                fuse_in = torch.cat([attn_map, z_enc, w_tok, cues_8], dim=-1)
+                h_bank = F.gelu(self.read_fuse(self.read_norm(fuse_in)))  # [BK, T, Hp, Wp, D_b]
 
-            if valid_objects is not None and valid_objects.numel() == BK:
-                v_mask = valid_objects.reshape(BK, 1, 1, 1, 1).to(device=h_bank.device, dtype=torch.bool)
-                h_bank = torch.where(v_mask, h_bank, torch.zeros_like(h_bank))
+                if valid_objects is not None and valid_objects.numel() == BK:
+                    v_mask = valid_objects.reshape(BK, 1, 1, 1, 1).to(device=h_bank.device, dtype=torch.bool)
+                    h_bank = torch.where(v_mask, h_bank, torch.zeros_like(h_bank))
 
-        delta_x_bk = self.w_out(h_bank).to(dtype=out_dtype)
+        if self.zero_residual:
+            delta_x_bk = torch.zeros_like(x_norm_bk)
+        else:
+            w_out_mod = getattr(self, "w_out", None)
+            assert w_out_mod is not None
+            delta_x_bk = w_out_mod(h_bank).to(dtype=out_dtype)
         return {
             "delta_x_bk": delta_x_bk,
             "hidden_bank": h_bank,
@@ -808,10 +933,12 @@ class DecoupledPresenceHead(nn.Module):
         *,
         hidden_dim: int = 128,
         init_seed: int = 20261212,
+        zero_residual: bool = False,
     ) -> None:
         super().__init__()
         self.d_model: int = int(d_model)
         self.hidden_dim: int = int(hidden_dim)
+        self.zero_residual: bool = bool(zero_residual)
 
         self.tap_proj = nn.Linear(self.d_model, self.hidden_dim, bias=False)
         # Global avg + global max + ReID-top-k pooled `L7` (`3 * hidden`) + 6 ReID summary stats
@@ -901,10 +1028,17 @@ class DecoupledPresenceHead(nn.Module):
                 vm = valid_objects.reshape(BK, 1, 1).to(device=h_pres.device, dtype=torch.bool)
                 h_pres = torch.where(vm, h_pres, torch.zeros_like(h_pres))
 
-            delta_occ = self.pres_occ_out(h_pres)  # [BK, T, 1] == 0.0 at Step 0!
+            if self.zero_residual:
+                delta_occ = torch.zeros((BK, T, 1), device=last_tap.device, dtype=torch.float32)
+            else:
+                delta_occ = self.pres_occ_out(h_pres)  # [BK, T, 1] == 0.0 at Step 0!
             aux_pres_logit = self.pres_aux_head(h_pres)  # [BK, T, 1]
 
-        new_occ_logits = occ_logits + delta_occ.reshape_as(occ_logits).to(dtype=occ_logits.dtype)
+        new_occ_logits = (
+            occ_logits
+            if self.zero_residual
+            else occ_logits + delta_occ.reshape_as(occ_logits).to(dtype=occ_logits.dtype)
+        )
         return {
             "logits_full": logits_full,
             "occ_logits": new_occ_logits,
@@ -933,6 +1067,7 @@ class DecoderCompIC2Branch(nn.Module):
         hidden_dim: int = 48,
         comp_slots: int = 4,
         init_seed: int = 20261213,
+        zero_residual: bool = False,
     ) -> None:
         super().__init__()
         self.d4: int = int(d4)
@@ -940,6 +1075,7 @@ class DecoderCompIC2Branch(nn.Module):
         self.comp_dim: int = int(comp_dim)
         self.hidden_dim: int = int(hidden_dim)
         self.comp_slots: int = int(comp_slots)
+        self.zero_residual: bool = bool(zero_residual)
 
         self.s4_proj = nn.Conv2d(self.d4, self.comp_dim, kernel_size=1, bias=False)
         self.s8_proj = nn.Conv2d(self.dec_dim, self.comp_dim, kernel_size=1, bias=False)
@@ -997,6 +1133,10 @@ class DecoderCompIC2Branch(nn.Module):
         valid_objects: torch.Tensor | None = None,
     ) -> dict[str, Any]:
         del taps, objbank_mid_out
+        # In `zero_residual` / `writer_aux_only` mode, ignore all incoming cross-window bank state
+        # so auxiliary supervision depends strictly on the current window (`Spin-6 P1-8`).
+        if self.zero_residual:
+            bank_state = None
         BK = B * K
         H4, W4 = int(f4.shape[-2]), int(f4.shape[-1])
         N4 = H4 * W4
@@ -1156,14 +1296,23 @@ class DecoderCompIC2Branch(nn.Module):
                 vm4 = valid_objects.reshape(BK, 1, 1, 1, 1).expand(BK, T, 1, 1, 1).reshape(BK * T, 1, 1, 1)
                 h_comp = torch.where(vm4.to(device=h_comp.device, dtype=torch.bool), h_comp, torch.zeros_like(h_comp))
 
-            delta_mask_s4 = self.w_mask_out(h_comp)  # [BK*T, 1, H4, W4] == 0.0 at Step 0!
-            delta_mask_full = F.interpolate(delta_mask_s4, size=out_hw, mode="bilinear", align_corners=False)
+            if self.zero_residual:
+                delta_mask_full = None
+                delta_occ = None
+            else:
+                delta_mask_s4 = self.w_mask_out(h_comp)  # [BK*T, 1, H4, W4] == 0.0 at Step 0!
+                delta_mask_full = F.interpolate(delta_mask_s4, size=out_hw, mode="bilinear", align_corners=False)
 
-            h_pool = torch.cat([h_comp.mean(dim=(-2, -1)), h_comp.amax(dim=(-2, -1))], dim=-1)
-            delta_occ = self.w_occ_out(h_pool).reshape(BK, T, 1)  # == 0.0 at Step 0!
+                h_pool = torch.cat([h_comp.mean(dim=(-2, -1)), h_comp.amax(dim=(-2, -1))], dim=-1)
+                delta_occ = self.w_occ_out(h_pool).reshape(BK, T, 1)  # == 0.0 at Step 0!
 
-        new_logits_full = logits_full + delta_mask_full.to(dtype=logits_full.dtype)
-        new_occ_logits = occ_logits + delta_occ.reshape_as(occ_logits).to(dtype=occ_logits.dtype)
+        if self.zero_residual:
+            new_logits_full = logits_full
+            new_occ_logits = occ_logits
+        else:
+            assert delta_mask_full is not None and delta_occ is not None
+            new_logits_full = logits_full + delta_mask_full.to(dtype=logits_full.dtype)
+            new_occ_logits = occ_logits + delta_occ.reshape_as(occ_logits).to(dtype=occ_logits.dtype)
         return {
             "logits_full": new_logits_full,
             "occ_logits": new_occ_logits,
@@ -1201,6 +1350,8 @@ def build_mid_object_bank(
     part_ema_rate: float = 0.03,
     prov_neg_weight: float | None = None,
     objbank_v11_gates: bool = False,
+    zero_residual: bool = False,
+    objbank_cosine_attn: bool = False,
 ) -> RevisedTBank1MidBranch | None:
     norm_mode = normalize_objbank_mode(mode)
     if not uses_mid_objbank(norm_mode):
@@ -1217,6 +1368,8 @@ def build_mid_object_bank(
         part_ema_rate=part_ema_rate,
         prov_neg_weight=prov_neg_weight,
         objbank_v11_gates=objbank_v11_gates,
+        zero_residual=zero_residual,
+        objbank_cosine_attn=objbank_cosine_attn,
     )
 
 
@@ -1228,13 +1381,29 @@ def build_decoder_object_bank(
     d4: int,
     mode: str = "none",
     d_bank: int = 128,
+    zero_residual: bool = False,
 ) -> nn.Module | None:
     norm_mode = normalize_objbank_mode(mode)
     if norm_mode == "pos_drm_presence":
-        return DecoupledPresenceHead(d_model=d_model, hidden_dim=d_bank)
+        return DecoupledPresenceHead(d_model=d_model, hidden_dim=d_bank, zero_residual=bool(zero_residual))
     if norm_mode == "decoder_compic2":
-        return DecoderCompIC2Branch(d4=d4, dec_dim=dec_dim, comp_dim=48, hidden_dim=48)
+        return DecoderCompIC2Branch(
+            d4=d4, dec_dim=dec_dim, comp_dim=48, hidden_dim=48, zero_residual=bool(zero_residual)
+        )
     return None
+
+
+def resolve_drm_similarity_caps(
+    *,
+    objbank_v11_gates: bool = False,
+    max_anchor_sim_cap: float = 0.80,
+    max_pos_sim_cap: float = 0.78,
+    cancel_reacq_sim: float = 0.72,
+) -> tuple[float, float]:
+    """Return `(eff_anchor_cap, eff_pos_cap)` used consistently across DRM write, cancel, and restore paths."""
+    eff_anchor_cap = min(float(max_anchor_sim_cap), 0.78) if bool(objbank_v11_gates) else float(max_anchor_sim_cap)
+    eff_pos_cap = min(eff_anchor_cap, float(max_pos_sim_cap), float(cancel_reacq_sim))
+    return eff_anchor_cap, eff_pos_cap
 
 
 @torch.no_grad()
@@ -1247,6 +1416,7 @@ def purge_anchor_colliding_negatives(
     live_pos_sim_cap: float = 0.72,
 ) -> None:
     """Clear negative slots colliding with immutable anchors (and optionally live recent/long positives)."""
+    eff_live_pos_cap = min(float(max_anchor_sim_cap), float(live_pos_sim_cap))
     anchors = torch.cat((state.prompt_proto, state.immutable_part_protos), dim=1)
     if anchor_mask is None:
         anchor_mask = torch.cat((state.prompt_valid, state.part_valid), dim=1)
@@ -1264,7 +1434,7 @@ def purge_anchor_colliding_negatives(
         purge = valid & ((sims > max_anchor_sim_cap) & anchor_mask[:, None, :]).any(dim=-1)
         if live_pos is not None and live_mask is not None and live_pos.shape[1] > 0:
             pos_sims = protos @ live_pos.transpose(1, 2)
-            purge = purge | (valid & ((pos_sims >= float(live_pos_sim_cap)) & live_mask[:, None, :]).any(dim=-1))
+            purge = purge | (valid & ((pos_sims >= eff_live_pos_cap) & live_mask[:, None, :]).any(dim=-1))
         valid &= ~purge
         protos.masked_fill_(purge.unsqueeze(-1), 0)
         strength.masked_fill_(purge, 0)
@@ -1318,16 +1488,22 @@ def update_object_bank_post_chunk(
     Streaming writes only [T-n, T) and counts new observations, never window positions.
     """
     norm_mode = normalize_objbank_mode(mode)
+    if norm_mode == "writer_aux_only":
+        return None
     if norm_mode == "none" or is_checkpoint_or_aux_replay_active():
         return clone_detached_tree(incoming_state) if incoming_state is not None else None
 
     v11 = bool(objbank_v11_gates)
     eff_min_confirm_obs = (3 if v11 else 2) if min_confirm_obs is None else int(min_confirm_obs)
     eff_drm_decay = (0.90 if v11 else 0.96) if drm_decay is None else float(drm_decay)
-    eff_anchor_cap = min(float(max_anchor_sim_cap), 0.78) if v11 else float(max_anchor_sim_cap)
-    # Enforce symmetric live positive-vs-negative separation against `recent`/`long` positives
-    # so a negative cannot be re-staged/reinforced/promoted at or above the 0.72 purge threshold!
-    eff_pos_cap = min(eff_anchor_cap, float(max_pos_sim_cap), float(cancel_reacq_sim))
+    # Enforce symmetric live positive-vs-negative separation across provisional, confirmed,
+    # candidate collision, and restore paths (default 0.72 unchanged; tightened when max_pos_sim_cap < 0.72).
+    eff_anchor_cap, eff_pos_cap = resolve_drm_similarity_caps(
+        objbank_v11_gates=v11,
+        max_anchor_sim_cap=max_anchor_sim_cap,
+        max_pos_sim_cap=max_pos_sim_cap,
+        cancel_reacq_sim=cancel_reacq_sim,
+    )
 
     # Keep only the frontier at full resolution. The smaller auxiliary tensors
     # retain window indices, so t_i = start + offset throughout the writer.
@@ -1634,7 +1810,7 @@ def update_object_bank_post_chunk(
                 if enable_drm:
                     if bool(state.prov_neg_valid[b_i].any().item()):
                         sims_pn = state.prov_neg_protos[b_i] @ c_pos
-                        cancel_pn = state.prov_neg_valid[b_i] & (sims_pn >= float(cancel_reacq_sim))
+                        cancel_pn = state.prov_neg_valid[b_i] & (sims_pn >= eff_pos_cap)
                         if bool(cancel_pn.any().item()):
                             state.prov_neg_valid[b_i] = state.prov_neg_valid[b_i] & (~cancel_pn)
                             state.prov_neg_count[b_i] = torch.where(
@@ -1655,7 +1831,7 @@ def update_object_bank_post_chunk(
                             )
                     if bool(state.drm_valid[b_i].any().item()):
                         sims_dn = state.drm_protos[b_i] @ c_pos
-                        cancel_dn = state.drm_valid[b_i] & (sims_dn >= float(cancel_reacq_sim))
+                        cancel_dn = state.drm_valid[b_i] & (sims_dn >= eff_pos_cap)
                         if bool(cancel_dn.any().item()):
                             state.drm_valid[b_i] = state.drm_valid[b_i] & (~cancel_dn)
                             state.drm_strength[b_i] = torch.where(
@@ -1761,7 +1937,7 @@ def update_object_bank_post_chunk(
                             return True
                         if pos_mem.size(0) > 0 and not bool((pos_mem @ vec).amax() < eff_pos_cap):
                             return True
-                        if (pos_accepted or has_recog_fg) and float(torch.dot(vec, c_pos)) >= float(cancel_reacq_sim):
+                        if (pos_accepted or has_recog_fg) and float(torch.dot(vec, c_pos)) >= eff_pos_cap:
                             return True
                         return False
 
@@ -2060,6 +2236,8 @@ def compute_objbank_writer_aux_loss(
 
 
 __all__ = [
+    "ALL_OBJBANK_MODES",
+    "AUX_ONLY_OBJBANK_MODES",
     "DECODER_OBJBANK_MODES",
     "DecoupledPresenceHead",
     "DecoderCompIC2Branch",
@@ -2072,10 +2250,14 @@ __all__ = [
     "compute_finite_spherical_margin",
     "compute_objbank_writer_aux_loss",
     "concat_object_bank_states",
+    "is_writer_aux_only_mode",
     "make_empty_object_bank_state",
+    "resolve_drm_similarity_caps",
     "slice_object_bank_state",
+    "strip_objbank_state_dict",
     "normalize_objbank_mode",
     "update_object_bank_post_chunk",
     "uses_decoder_objbank",
     "uses_mid_objbank",
+    "uses_persistent_objbank_state",
 ]

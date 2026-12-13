@@ -472,14 +472,9 @@ class PowerModelEMA:
         self.shadows: dict[float, list[torch.Tensor]] = {
             s: [p.detach().clone() for p in self._params] for s in self.sigmas
         }
-        self._same_dtype = all(p.dtype == self.shadows[self.sigmas[0]][i].dtype for i, p in enumerate(self._params))
-        self._use_fused_triton = (
-            _TRAIN_HAS_TRITON
-            and self._same_dtype
-            and len(self.sigmas) in (2, 3)
-            and bool(self._params)
-            and all(p.is_cuda for p in self._params)
-        )
+        self._same_dtype: bool = True
+        self._use_fused_triton: bool = False
+        self._refresh_params()
         self._last_edm2_step: int = 0
         self._last_update_event: torch.cuda.Event | None = None
 
@@ -488,14 +483,30 @@ class PowerModelEMA:
         if hasattr(self, "_param_objs") and self._param_objs:
             self._params = [p.data for p in self._param_objs]
             if self.sigmas and self.shadows.get(self.sigmas[0]):
-                sh0 = self.shadows[self.sigmas[0]]
-                self._same_dtype = all(p.dtype == sh0[i].dtype for i, p in enumerate(self._params))
+                all_sh = [self.shadows[s] for s in self.sigmas if s in self.shadows]
+                self._same_dtype = all(
+                    p.dtype == sh[i].dtype and p.device == sh[i].device
+                    for sh in all_sh
+                    for i, p in enumerate(self._params)
+                )
                 self._use_fused_triton = (
                     _TRAIN_HAS_TRITON
                     and self._same_dtype
                     and len(self.sigmas) in (2, 3)
                     and bool(self._params)
-                    and all(p.is_cuda for p in self._params)
+                    and all(
+                        p.is_cuda and p.is_contiguous() and not p.is_neg() and not p.is_conj()
+                        for p in self._params
+                    )
+                    and all(
+                        sh[i].is_cuda
+                        and sh[i].device == p.device
+                        and sh[i].dtype == p.dtype
+                        and sh[i].is_contiguous()
+                        and sh[i].stride() == p.stride()
+                        for sh in all_sh
+                        for i, p in enumerate(self._params)
+                    )
                 )
         return self._params
 
@@ -520,14 +531,51 @@ class PowerModelEMA:
         return float((1.0 - float(k) / float(t)) ** (gamma + 1.0))
 
     @torch.no_grad()
-    def update(self, step: int) -> bool:
+    def update(
+        self,
+        step: int,
+        *,
+        skip_param_ids: set[int] | None = None,
+        skip_data_ptrs: set[int] | None = None,
+    ) -> bool:
         if step % self.update_every != 0:
             return False
         params = self._refresh_params()
+        skip_idx: set[int] = set()
+        if skip_param_ids or skip_data_ptrs:
+            p_objs = getattr(self, "_param_objs", None)
+            if p_objs is not None and len(p_objs) == len(params):
+                for idx, (p_obj, p_data) in enumerate(zip(p_objs, params)):
+                    if (skip_param_ids and id(p_obj) in skip_param_ids) or (
+                        skip_data_ptrs and (p_obj.data_ptr() in skip_data_ptrs or p_data.data_ptr() in skip_data_ptrs)
+                    ):
+                        skip_idx.add(idx)
+            else:
+                for idx, p_data in enumerate(params):
+                    if (skip_param_ids and id(p_data) in skip_param_ids) or (
+                        skip_data_ptrs and p_data.data_ptr() in skip_data_ptrs
+                    ):
+                        skip_idx.add(idx)
         weights = [1.0 - self.effective_decay(s, step) for s in self.sigmas]
+        act_idx = [i for i in range(len(params)) if i not in skip_idx] if skip_idx else None
         if all(w >= 1.0 - 1e-12 for w in weights):
-            for s in self.sigmas:
-                torch._foreach_copy_(self.shadows[s], params)
+            if act_idx is None:
+                for s in self.sigmas:
+                    sh = self.shadows[s]
+                    if all(a.dtype == b.dtype and a.device == b.device for a, b in zip(sh, params)):
+                        torch._foreach_copy_(sh, params)
+                    else:
+                        for dst, src in zip(sh, params):
+                            dst.copy_(src.to(device=dst.device, dtype=dst.dtype))
+            elif act_idx:
+                act_p = [params[i] for i in act_idx]
+                for s in self.sigmas:
+                    act_sh = [self.shadows[s][i] for i in act_idx]
+                    if all(a.dtype == b.dtype and a.device == b.device for a, b in zip(act_sh, act_p)):
+                        torch._foreach_copy_(act_sh, act_p)
+                    else:
+                        for dst, src in zip(act_sh, act_p):
+                            dst.copy_(src.to(device=dst.device, dtype=dst.dtype))
             self._mark_updated(step)
             return True
 
@@ -536,7 +584,9 @@ class PowerModelEMA:
             if len(self.sigmas) == 3:
                 sh0, sh1, sh2 = (self.shadows[s] for s in self.sigmas)
                 w0, w1, w2 = weights[0], weights[1], weights[2]
-                for p, s0, s1, s2 in zip(params, sh0, sh1, sh2):
+                for idx, (p, s0, s1, s2) in enumerate(zip(params, sh0, sh1, sh2)):
+                    if idx in skip_idx:
+                        continue
                     if p.is_contiguous() and s0.is_contiguous() and s1.is_contiguous() and s2.is_contiguous():
                         n = p.numel()
                         _triple_ema_kernel[(triton.cdiv(n, block),)](
@@ -549,7 +599,9 @@ class PowerModelEMA:
             else:
                 sh0, sh1 = (self.shadows[s] for s in self.sigmas)
                 w0, w1 = weights[0], weights[1]
-                for p, s0, s1 in zip(params, sh0, sh1):
+                for idx, (p, s0, s1) in enumerate(zip(params, sh0, sh1)):
+                    if idx in skip_idx:
+                        continue
                     if p.is_contiguous() and s0.is_contiguous() and s1.is_contiguous():
                         n = p.numel()
                         _dual_ema_kernel[(triton.cdiv(n, block),)](
@@ -563,13 +615,21 @@ class PowerModelEMA:
 
         for s, weight in zip(self.sigmas, weights):
             sh = self.shadows[s]
+            cur_p = params if act_idx is None else [params[i] for i in act_idx]
+            cur_sh = sh if act_idx is None else [sh[i] for i in act_idx]
+            if not cur_p:
+                continue
             if weight >= 1.0 - 1e-12:
-                torch._foreach_copy_(sh, params)
-            elif self._same_dtype:
-                torch._foreach_lerp_(sh, params, weight)
+                if all(a.dtype == b.dtype and a.device == b.device for a, b in zip(cur_sh, cur_p)):
+                    torch._foreach_copy_(cur_sh, cur_p)
+                else:
+                    for dst, src in zip(cur_sh, cur_p):
+                        dst.copy_(src.to(device=dst.device, dtype=dst.dtype))
+            elif all(a.dtype == b.dtype and a.device == b.device for a, b in zip(cur_sh, cur_p)):
+                torch._foreach_lerp_(cur_sh, cur_p, weight)
             else:
-                for dst, src in zip(sh, params):
-                    dst.lerp_(src.to(dtype=dst.dtype), weight)
+                for dst, src in zip(cur_sh, cur_p):
+                    dst.lerp_(src.to(device=dst.device, dtype=dst.dtype), weight)
         self._mark_updated(step)
         return True
 
@@ -582,15 +642,25 @@ class PowerModelEMA:
         backup = [p.detach().clone() for p in params]
         try:
             sh = self.shadows[key]
-            if self._same_dtype:
+            if all(
+                p.dtype == s.dtype and p.device == s.device and not p.is_neg() and not p.is_conj()
+                for p, s in zip(params, sh)
+            ):
                 torch._foreach_copy_(params, sh)
             else:
                 for dst, src in zip(params, sh):
-                    dst.copy_(src.to(dtype=dst.dtype))
+                    dst.copy_(src.to(device=dst.device, dtype=dst.dtype))
             yield
         finally:
             params_end = self._refresh_params()
-            torch._foreach_copy_(params_end, backup)
+            if all(
+                p.dtype == b.dtype and p.device == b.device and not p.is_neg() and not p.is_conj()
+                for p, b in zip(params_end, backup)
+            ):
+                torch._foreach_copy_(params_end, backup)
+            else:
+                for dst, src in zip(params_end, backup):
+                    dst.copy_(src.to(device=dst.device, dtype=dst.dtype))
 
 
 # =============================================================================
@@ -2886,6 +2956,186 @@ def _non_graft_router_freeze_signature(
     return ("non_graft_unified_router_freeze", int(total_steps), tuple(router_freeze_policy))
 
 
+def _collect_router_param_skip_sets(
+    optimizer: Any,
+) -> tuple[set[int], set[int]]:
+    """Return `(skip_param_ids, skip_data_ptrs)` for all `aux_router` parameters in `optimizer`."""
+    skip_ids: set[int] = set()
+    skip_ptrs: set[int] = set()
+    if optimizer is None:
+        return skip_ids, skip_ptrs
+    for pg in getattr(optimizer, "param_groups", ()) or ():
+        if str(pg.get("group_name", "")) == "aux_router":
+            for p in pg.get("params", ()) or ():
+                if isinstance(p, torch.Tensor):
+                    skip_ids.add(id(p))
+                    skip_ptrs.add(p.data_ptr())
+    return skip_ids, skip_ptrs
+
+
+@torch.no_grad()
+def _update_ema_with_router_guard(
+    ema: Any,
+    optimizer: Any,
+    step: int,
+    *,
+    progress: float | None = None,
+    freeze_router: bool = False,
+) -> bool:
+    """Invoke `ema.update(...)`, skipping frozen `aux_router` parameters when `freeze_router=True`."""
+    upd_fn = ema.update
+    try:
+        sig_params = inspect.signature(upd_fn).parameters
+    except (TypeError, ValueError):
+        sig_params = {}
+    kw: dict[str, Any] = {}
+    if progress is not None and "progress" in sig_params:
+        kw["progress"] = progress
+    if freeze_router:
+        skip_ids, skip_ptrs = _collect_router_param_skip_sets(optimizer)
+        if skip_ids and "skip_param_ids" in sig_params:
+            kw["skip_param_ids"] = skip_ids
+        if skip_ptrs and "skip_data_ptrs" in sig_params:
+            kw["skip_data_ptrs"] = skip_ptrs
+    return bool(upd_fn(step, **kw))
+
+
+def _is_finite_soup_recipe(
+    recipe: Sequence[tuple[Any, float]] | Sequence[Sequence[Any]] | None,
+) -> bool:
+    """True iff `recipe` is non-empty and every coefficient is finite."""
+    if not recipe:
+        return False
+    for item in recipe:
+        if not isinstance(item, (tuple, list)) or len(item) < 2:
+            return False
+        w = float(item[1])
+        if not math.isfinite(w):
+            return False
+    return True
+
+
+def _is_nonneg_soup_recipe(
+    recipe: Sequence[tuple[Any, float]] | Sequence[Sequence[Any]] | None,
+) -> bool:
+    """True iff `recipe` is non-empty and every coefficient is finite and >= 0.0."""
+    if not _is_finite_soup_recipe(recipe):
+        return False
+    assert recipe is not None
+    for item in recipe:
+        if float(item[1]) < 0.0:
+            return False
+    return True
+
+
+def _is_export_eligible_candidate(
+    kind: str,
+    name: str,
+    *,
+    recipe: Sequence[tuple[Any, float]] | Sequence[Sequence[Any]] | None = None,
+    allow_neg_extrap_export: bool = False,
+    allow_raw_export: bool = False,
+    has_valid_shadow_candidate: bool = True,
+) -> bool:
+    """Enforce PR-2H P0 export safety policy (negative-weight extrap & raw are diagnostic-only by default)."""
+    k = str(kind or "").strip().lower()
+    n = str(name or "").strip().lower()
+    if k == "soup":
+        if recipe is not None:
+            if not _is_finite_soup_recipe(recipe):
+                return False
+            if not _is_nonneg_soup_recipe(recipe):
+                return bool(allow_neg_extrap_export)
+        elif "extrap" in n:
+            return bool(allow_neg_extrap_export)
+        return True
+    if k == "raw":
+        if has_valid_shadow_candidate and not allow_raw_export:
+            return False
+        return True
+    if k in ("ema", "edm2_archive"):
+        return True
+    return False
+
+
+def _select_export_winner(
+    finalists: Sequence[tuple[str, str, float, dict[str, Any], bool]],
+    *,
+    soup_recipes_by_name: Mapping[str, Sequence[tuple[Any, float]]] | None = None,
+    allow_neg_extrap_export: bool = False,
+    allow_raw_export: bool = False,
+) -> tuple[str, str, float, dict[str, Any], bool]:
+    """Rank only export-eligible finalists; exclude negative-weight extrap & raw when valid shadows exist."""
+    if not finalists:
+        raise ValueError("Cannot select export winner from empty finalists")
+    recipes = soup_recipes_by_name or {}
+    has_valid_shadow = any(
+        str(f_kind).strip().lower() != "raw"
+        and _is_export_eligible_candidate(
+            f_kind,
+            f_name,
+            recipe=recipes.get(f_name) if str(f_kind).strip().lower() == "soup" else None,
+            allow_neg_extrap_export=allow_neg_extrap_export,
+            allow_raw_export=allow_raw_export,
+            has_valid_shadow_candidate=True,
+        )
+        for f_kind, f_name, _, _, _ in finalists
+    )
+    eligible = [
+        f
+        for f in finalists
+        if _is_export_eligible_candidate(
+            f[0],
+            f[1],
+            recipe=recipes.get(f[1]) if str(f[0]).strip().lower() == "soup" else None,
+            allow_neg_extrap_export=allow_neg_extrap_export,
+            allow_raw_export=allow_raw_export,
+            has_valid_shadow_candidate=has_valid_shadow,
+        )
+    ]
+    if not eligible:
+        raise ValueError(
+            f"No export-eligible finalist found among {[(f[0], f[1]) for f in finalists]}"
+        )
+    winner = eligible[0]
+    for cand in eligible[1:]:
+        if float(cand[2]) > float(winner[2]):
+            winner = cand
+    return winner
+
+
+def _assert_export_payload_eligible(
+    win_kind: str,
+    win_name: str,
+    *,
+    best_soup_recipe: Sequence[tuple[Any, float]] | Sequence[Sequence[Any]] | None = None,
+    has_ema: bool = True,
+    allow_neg_extrap_export: bool = False,
+    allow_raw_export: bool = False,
+) -> None:
+    """Pre-serialization safety assertion blocking negative-weight extrapolation or raw-over-shadow export."""
+    k = str(win_kind or "").strip().lower()
+    if k == "soup":
+        if not _is_export_eligible_candidate(
+            "soup",
+            win_name,
+            recipe=best_soup_recipe,
+            allow_neg_extrap_export=allow_neg_extrap_export,
+            allow_raw_export=allow_raw_export,
+            has_valid_shadow_candidate=has_ema,
+        ):
+            raise ValueError(
+                f"Export safety guard blocked negative-weight soup candidate {win_name!r} "
+                f"(recipe={best_soup_recipe!r}); pass --allow-neg-extrap-export to override."
+            )
+    elif k == "raw" and has_ema and not allow_raw_export:
+        raise ValueError(
+            "Export safety guard blocked diagnostic-only 'raw' winner from overwriting ema_state_dict "
+            "while valid EMA/SWA shadow weights exist (raw is preserved in model_state_dict); "
+            "pass --allow-raw-export to override."
+        )
+
+
 @torch.no_grad()
 def _apply_ema_prox_with_router_guard(
     ema: Any,
@@ -2922,15 +3172,25 @@ def _apply_ema_prox_with_router_guard(
         if hasattr(ema, "_refresh_params"):
             ema._refresh_params()
         if skip_ids or skip_ptrs:
-            for p_data, sh_t in zip(ema._params, fast_shadow):
-                if id(p_data) in skip_ids or p_data.data_ptr() in skip_ptrs:
-                    continue
-                p_data.lerp_(sh_t.to(dtype=p_data.dtype), w_pull)
-        elif getattr(ema, "_same_dtype", True):
+            p_objs = getattr(ema, "_param_objs", None)
+            if p_objs is not None and len(p_objs) == len(ema._params):
+                for p_obj, p_data, sh_t in zip(p_objs, ema._params, fast_shadow):
+                    if id(p_obj) in skip_ids or p_obj.data_ptr() in skip_ptrs or p_data.data_ptr() in skip_ptrs:
+                        continue
+                    p_data.lerp_(sh_t.to(device=p_data.device, dtype=p_data.dtype), w_pull)
+            else:
+                for p_data, sh_t in zip(ema._params, fast_shadow):
+                    if id(p_data) in skip_ids or p_data.data_ptr() in skip_ptrs:
+                        continue
+                    p_data.lerp_(sh_t.to(device=p_data.device, dtype=p_data.dtype), w_pull)
+        elif all(
+            p.dtype == s.dtype and p.device == s.device and not p.is_neg() and not p.is_conj()
+            for p, s in zip(ema._params, fast_shadow)
+        ):
             torch._foreach_lerp_(ema._params, fast_shadow, w_pull)
         else:
             for p_data, sh_t in zip(ema._params, fast_shadow):
-                p_data.lerp_(sh_t.to(dtype=p_data.dtype), w_pull)
+                p_data.lerp_(sh_t.to(device=p_data.device, dtype=p_data.dtype), w_pull)
     for p_data, snap in saved_router:
         p_data.copy_(snap)
 
@@ -6284,7 +6544,12 @@ def _eval_forward_chunked(
     """Microbatch independent episodes, with chronological carry only for bank arms."""
     raw = _graft.unwrap_raw_module(eval_model)
     config = getattr(raw, "config", None)
-    use_bank = getattr(config, "objbank_mode", "none") != "none"
+    from second_opt.vos.object_bank_v1 import uses_persistent_objbank_state
+
+    use_bank = uses_persistent_objbank_state(
+        getattr(config, "objbank_mode", "none"),
+        zero_residual=bool(getattr(config, "objbank_zero_residual", False)),
+    )
     window = int(getattr(config, "t_len", frames.size(1)))
     # A0 and its grafts must see identical temporal context at every query.
     if use_bank or (frames.size(1) > window and _is_corr_hyena_v3_model(raw)):
@@ -9996,6 +10261,8 @@ class _PendingVOSStep:
     self_kd_weight: float = 0.0
     self_kd_telemetry_tensor: torch.Tensor | None = None
     self_kd_window_stats: dict[str, float] | None = None
+    objbank_writer_aux_weight: float = 0.0
+    objbank_aux_telemetry_tensor: torch.Tensor | None = None
     skipped_nonfinite: bool = False
 
 
@@ -11221,6 +11488,18 @@ def build_vos_arg_parser() -> argparse.ArgumentParser:
         choices=["occ_gated_jf", "val_jf"],
         help="Uniform candidate selection & export ranking metric across raw/EMA/SWA/soup/EDM2 ('occ_gated_jf' fixed thresh=0.50 default, or 'val_jf')",
     )
+    p.add_argument(
+        "--allow-neg-extrap-export",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="PR-2H export guard: allow negative-weight extrapolation soup recipes (e.g. edm2_extrap_125_m25) to win export (default: False = diagnostic-only)",
+    )
+    p.add_argument(
+        "--allow-raw-export",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="PR-2H export guard: allow raw weights to win ema_state_dict export when valid non-negative EMA/SWA/interp shadows exist (default: False = diagnostic-only; raw is always preserved in model_state_dict)",
+    )
     p.add_argument("--ema-warmup", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument(
         "--ema-warmup-mode",
@@ -11949,7 +12228,14 @@ def _swap_in_ema_linear_combination(
     finally:
         with torch.no_grad():
             if all_params:
-                torch._foreach_copy_(all_params, backup)
+                if all(
+                    a.dtype == b.dtype and a.device == b.device and not a.is_neg() and not a.is_conj()
+                    for a, b in zip(all_params, backup)
+                ):
+                    torch._foreach_copy_(all_params, backup)
+                else:
+                    for dst, src in zip(all_params, backup):
+                        dst.copy_(src.to(device=dst.device, dtype=dst.dtype))
             if buf_shadow is not None and buf_backup is not None:
                 for b_dst, b_src in zip(buf_shadow.buffers, buf_backup):
                     b_dst.copy_(b_src)
@@ -13214,6 +13500,14 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                 if extra_model_kwargs.get("objbank_v11_gates") is False:
                     raise ValueError("Conflicting objbank_v11_gates in --model-kwargs and --objbank-v11-gates")
                 extra_model_kwargs["objbank_v11_gates"] = True
+            if bool(getattr(args, "objbank_zero_residual", False)) and "objbank_zero_residual" in model_cfg_fields:
+                if extra_model_kwargs.get("objbank_zero_residual") is False:
+                    raise ValueError("Conflicting objbank_zero_residual in --model-kwargs and --objbank-zero-residual")
+                extra_model_kwargs["objbank_zero_residual"] = True
+            if bool(getattr(args, "objbank_cosine_attn", False)) and "objbank_cosine_attn" in model_cfg_fields:
+                if extra_model_kwargs.get("objbank_cosine_attn") is False:
+                    raise ValueError("Conflicting objbank_cosine_attn in --model-kwargs and --objbank-cosine-attn")
+                extra_model_kwargs["objbank_cosine_attn"] = True
             for _ob_k in ("objbank_drm_decay", "objbank_min_confirm_obs", "objbank_prov_neg_weight"):
                 _ob_v = getattr(args, _ob_k, None)
                 if _ob_v is not None and _ob_k in model_cfg_fields:
@@ -15758,7 +16052,15 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                 best_ema_1pass_score = float(best_score)
 
                 # Gen 10A/23: Zero-disk in-eval co-basin PowerEMA+SWA soup (1-pass screening)
+                allow_neg_extrap_export = bool(getattr(args, "allow_neg_extrap_export", False))
+                allow_raw_export = bool(getattr(args, "allow_raw_export", False))
+                if not allow_raw_export:
+                    export_candidates["raw"]["export_eligible"] = False
+                    export_candidates["raw"]["diagnostic_only"] = True
+                else:
+                    export_candidates["raw"]["export_eligible"] = True
                 soup_by_name: dict[str, dict[str, Any]] = {}
+                soup_recipes_by_name: dict[str, list[tuple[float | str, float]]] = {}
                 best_soup_name: str | None = None
                 best_soup_jf = -1.0
                 best_soup_score = -1.0
@@ -15800,6 +16102,7 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                             )
                         )
                     for s_name, s_weights in soup_recipes:
+                        soup_recipes_by_name[s_name] = list(s_weights)
                         with _swap_in_ema_linear_combination(
                             ema, s_weights, invalidate_cache_fn=_invalidate_all_eval_caches
                         ):
@@ -15808,14 +16111,26 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                         sm_score = _candidate_select_score(
                             sm, export_select_metric, repassed=shadow_has_fused
                         )
-                        export_candidates[s_name] = _make_cand_entry(
+                        soup_eligible = _is_export_eligible_candidate(
+                            "soup",
+                            s_name,
+                            recipe=s_weights,
+                            allow_neg_extrap_export=allow_neg_extrap_export,
+                            allow_raw_export=allow_raw_export,
+                            has_valid_shadow_candidate=True,
+                        )
+                        cand_sm = _make_cand_entry(
                             sm,
                             sm_score,
                             one_pass_sc=sm_score,
                             repassed=False,
                             use_fused_metrics=shadow_has_fused,
                         )
-                        if sm_score > best_soup_score:
+                        cand_sm["export_eligible"] = bool(soup_eligible)
+                        if not soup_eligible:
+                            cand_sm["diagnostic_only"] = True
+                        export_candidates[s_name] = cand_sm
+                        if soup_eligible and sm_score > best_soup_score:
                             best_soup_score = sm_score
                             best_soup_jf = float(sm["J_and_F"])
                             best_soup_name = s_name
@@ -15960,7 +16275,7 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                         )
                         edm2_repassed = True
 
-                    if raw_missing_repass and raw_1pass_score > max(
+                    if allow_raw_export and raw_missing_repass and raw_1pass_score > max(
                         best_ema_1pass_score, best_soup_1pass_score, best_edm2_1pass_score
                     ):
                         raw_metrics = _eval_candidate_repass()
@@ -15968,9 +16283,11 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                         raw_select_score = _candidate_select_score(
                             raw_metrics, export_select_metric, repassed=True
                         )
-                        export_candidates["raw"] = _make_cand_entry(
+                        cand_raw_rp = _make_cand_entry(
                             raw_metrics, raw_select_score, one_pass_sc=raw_1pass_score, repassed=True
                         )
+                        cand_raw_rp["export_eligible"] = True
+                        export_candidates["raw"] = cand_raw_rp
                         raw_repassed = True
 
                 # Populate EMA / SWA / Soup / EDM2 result entries
@@ -15991,8 +16308,9 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                     entry["best_swa_frac"] = best_swa_frac
                     if best_swa_tail_frac is not None:
                         entry["best_swa_tail_frac"] = best_swa_tail_frac
-                if best_soup_name is not None and best_soup_metrics is not None:
+                if soup_by_name:
                     entry["shadow_soup_by_name"] = soup_by_name
+                if best_soup_name is not None and best_soup_metrics is not None:
                     entry["shadow_soup_best_name"] = best_soup_name
                     entry["shadow_soup_best_jf"] = float(best_soup_metrics["J_and_F"])
                     entry["shadow_soup_best_score"] = float(best_soup_score)
@@ -16010,7 +16328,7 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                     entry["edm2_synth_best_score"] = float(best_edm2_score)
                     entry["edm2_synth_best_metrics"] = best_edm2_metrics
 
-                # Phase 3: Apples-to-apples winner selection across equal-protocol finalists!
+                # Phase 3: Apples-to-apples winner selection across equal-protocol export-eligible finalists!
                 finalists: list[tuple[str, str, float, dict[str, Any], bool]] = []
                 if need_best_repass:
                     if raw_repassed or (not raw_missing_repass):
@@ -16042,16 +16360,12 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                                 bool(shadow_has_fused),
                             )
                         )
-                win_kind, win_name, win_score, win_metrics, win_used_fused = finalists[0]
-                for f_kind, f_name, f_score, f_metrics, f_fused in finalists[1:]:
-                    if f_score > win_score:
-                        win_kind, win_name, win_score, win_metrics, win_used_fused = (
-                            f_kind,
-                            f_name,
-                            f_score,
-                            f_metrics,
-                            f_fused,
-                        )
+                win_kind, win_name, win_score, win_metrics, win_used_fused = _select_export_winner(
+                    finalists,
+                    soup_recipes_by_name=soup_recipes_by_name,
+                    allow_neg_extrap_export=allow_neg_extrap_export,
+                    allow_raw_export=allow_raw_export,
+                )
 
             entry["export_winner_kind"] = win_kind
             entry["export_winner_name"] = win_name
@@ -16164,6 +16478,10 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
             inspect.signature(optimizer.step_async).parameters if has_step_async else {}
         )
         step_async_accepts_ema = "ema" in step_async_params
+        step_async_accepts_ema_freeze = "ema_freeze_router" in step_async_params
+        step_async_accepts_ema_skip = (
+            "ema_skip_param_ids" in step_async_params and "ema_skip_data_ptrs" in step_async_params
+        )
         step_async_accepts_defer = "defer_trunk_wait" in step_async_params
         has_set_profile_timings = hasattr(optimizer, "set_profile_timings") and callable(
             getattr(optimizer, "set_profile_timings")
@@ -16469,7 +16787,28 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                 dist.all_reduce(loss_vec, op=dist.ReduceOp.AVG)
             elif not local_finite:
                 raise RuntimeError(f"Non-finite VOS loss or grad_norm around step {pending[-1].step}")
-            loss_vals = loss_vec.detach().cpu().tolist()
+            waux_idxs = [
+                i for i, p in enumerate(pending) if p.is_log_step and p.objbank_aux_telemetry_tensor is not None
+            ]
+            if waux_idxs:
+                waux_mat = torch.stack(
+                    [
+                        pending[i].objbank_aux_telemetry_tensor.detach().to(  # type: ignore[union-attr]
+                            device=loss_vec.device, dtype=torch.float32
+                        )
+                        for i in waux_idxs
+                    ]
+                )
+                packed_vals = torch.cat([loss_vec.detach(), waux_mat.reshape(-1)]).cpu().tolist()
+                n_p = len(pending)
+                loss_vals = packed_vals[:n_p]
+                waux_flat = packed_vals[n_p:]
+                waux_vals_by_idx: dict[int, list[float]] = {
+                    i: waux_flat[pos * 5 : (pos + 1) * 5] for pos, i in enumerate(waux_idxs)
+                }
+            else:
+                loss_vals = loss_vec.detach().cpu().tolist()
+                waux_vals_by_idx = {}
             gn_vals = gn_vec.detach().cpu().tolist() if gn_vec is not None else [0.0] * len(pending)
             cs_vals = cs_vec.detach().cpu().tolist() if cs_vec is not None else [1.0] * len(pending)
 
@@ -16701,6 +17040,28 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                         )
                     if p.self_kd_window_stats:
                         rec["self_kd_window"] = {k: round(float(v), 6) for k, v in p.self_kd_window_stats.items()}
+                    waux_msg = ""
+                    if idx in waux_vals_by_idx:
+                        _ob_vals = waux_vals_by_idx[idx]
+                        rec["waux_weight"] = round(float(p.objbank_writer_aux_weight), 6)
+                        rec["waux_total"] = round(float(_ob_vals[0]), 6)
+                        rec["waux_contrastive"] = round(float(_ob_vals[1]), 6)
+                        rec["waux_margin"] = round(float(_ob_vals[2]), 6)
+                        rec["waux_admission"] = round(float(_ob_vals[3]), 6)
+                        rec["waux_presence"] = round(float(_ob_vals[4]), 6)
+                        rec["writer_aux"] = {
+                            "weight": rec["waux_weight"],
+                            "total": rec["waux_total"],
+                            "loss_contrastive": rec["waux_contrastive"],
+                            "loss_margin": rec["waux_margin"],
+                            "loss_admission": rec["waux_admission"],
+                            "loss_presence": rec["waux_presence"],
+                        }
+                        waux_msg = (
+                            f" waux(w={float(p.objbank_writer_aux_weight):.3f} tot={float(_ob_vals[0]):.4f} "
+                            f"c={float(_ob_vals[1]):.3f} m={float(_ob_vals[2]):.3f} "
+                            f"a={float(_ob_vals[3]):.3f} p={float(_ob_vals[4]):.3f})"
+                        )
                     _append_jsonl(rec)
                     if ctx.is_main:
                         gmoe_msg = ""
@@ -16720,7 +17081,7 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                             f"bwd+ar={bwd_ms:.1f} opt={opt_total_ms:.1f} "
                             f"[dec={opt_sub['decomp_ms']:.1f} sync={opt_sub['sync_ms']:.1f}]) "
                             f"clips/s={clips_per_s:.1f} ({frames_per_s:.0f} fr/s, {tflops_gpu:.0f} TF/G) "
-                            f"vram={peak_alloc_gb:.1f}GB wall={cum_train_wall_s:.1f}s{gmoe_msg}{kd_msg}",
+                            f"vram={peak_alloc_gb:.1f}GB wall={cum_train_wall_s:.1f}s{gmoe_msg}{kd_msg}{waux_msg}",
                             flush=True,
                         )
                 elif p.gmoe_telemetry_only and gmoe_tel_rec:
@@ -18606,6 +18967,9 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                 dataset_weights=t16_ds_weights if isinstance(t16_ds_weights, Mapping) else None,
                 frontier=args.chunk_carry_frontier,
                 objbank_v11_gates=_resolve_objbank_v11_gates(raw_model, args, extra_model_kwargs),
+                objbank_zero_residual=bool(
+                    getattr(getattr(unwrap_vos_model(raw_model), "config", None), "objbank_zero_residual", False)
+                ),
             )
             with _ForkSyncPhase(ctx, "sequential chunk restore"):
                 if saved_chunk_stream is not None:
@@ -19105,6 +19469,7 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                         flush=True,
                     )
             self_kd_tel_accum: torch.Tensor | None = None
+            objbank_aux_tel_accum: torch.Tensor | None = None
             if has_gmoe:
                 for _gl in gmoe_layers:
                     _gl.capture_router_telemetry = is_gmoe_tel_step
@@ -19508,6 +19873,22 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                                 sync_ddp_denoms=ws2_sync_ddp_denoms,
                             )
                             loss = loss + (objbank_writer_aux_w * _ob_aux_loss).to(dtype=loss.dtype)
+                            if is_log_step:
+                                _ob_vec = torch.stack(
+                                    [
+                                        _ob_aux_loss.detach().to(torch.float32),
+                                        _ob_aux_m["loss_contrastive"].detach().to(torch.float32),
+                                        _ob_aux_m["loss_margin"].detach().to(torch.float32),
+                                        _ob_aux_m["loss_admission"].detach().to(torch.float32),
+                                        _ob_aux_m["loss_presence"].detach().to(torch.float32),
+                                    ]
+                                )
+                                _ob_part = _ob_vec if ga_int == 1 else (_ob_vec / float(ga_int))
+                                objbank_aux_tel_accum = (
+                                    _ob_part
+                                    if objbank_aux_tel_accum is None
+                                    else (objbank_aux_tel_accum + _ob_part)
+                                )
                             del _ob_aux_loss, _ob_aux_m
                         if use_self_kd_step and self_kd_t_out is not None:
                             _skd_loss, _skd_m = compute_self_kd_loss(
@@ -19722,6 +20103,10 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
             opt_evs: tuple[torch.cuda.Event, torch.cuda.Event] | None = None
             cpu_opt_ms = 0.0
             ema_updated_in_opt = False
+            _skip_rb_shadow = bool(
+                (not router_update_enabled_this_step and (unified_router_freeze_policy or graft_sched_ctrl is not None))
+                or (graft_sched_ctrl is not None and bool(gmoe_freeze_bias_step))
+            )
             ema_step, ema_progress_step, ema_progress_done = _compute_ema_step_and_progress(
                 step, total_steps, ema_step_offset
             )
@@ -19742,6 +20127,12 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                             ema_progress=ema_progress_step,
                             ema_prox_gamma=ema_prox_gamma,
                         )
+                        if step_async_accepts_ema_freeze:
+                            step_async_kw["ema_freeze_router"] = _skip_rb_shadow
+                        if _skip_rb_shadow and step_async_accepts_ema_skip:
+                            _rb_skip_ids, _rb_skip_ptrs = _collect_router_param_skip_sets(optimizer)
+                            step_async_kw["ema_skip_param_ids"] = _rb_skip_ids
+                            step_async_kw["ema_skip_data_ptrs"] = _rb_skip_ptrs
                         ema_updated_in_opt = True
                     if step_async_accepts_defer:
                         step_async_kw["defer_trunk_wait"] = defer_this_step
@@ -19803,7 +20194,6 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                     freeze=gmoe_freeze_bias,
                 )
 
-            _skip_rb_shadow = bool(unified_router_freeze_policy and not router_update_enabled_this_step)
             ema_evs: tuple[torch.cuda.Event, torch.cuda.Event] | None = None
             cpu_ema_ms = 0.0
             if ema is not None and not ema_updated_in_opt and not _step_nonfinite:
@@ -19815,10 +20205,13 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                             _apply_ema_prox_with_router_guard(
                                 ema, optimizer, w_pull, freeze_router=_skip_rb_shadow,
                             )
-                    if ema_update_accepts_progress:
-                        ema.update(ema_step, progress=ema_progress_step)  # type: ignore[call-arg]
-                    else:
-                        ema.update(ema_step)
+                    _update_ema_with_router_guard(
+                        ema,
+                        optimizer,
+                        ema_step,
+                        progress=(ema_progress_step if ema_update_accepts_progress else None),
+                        freeze_router=_skip_rb_shadow,
+                    )
 
                 if use_cuda:
                     e0, e1 = _ema_ev_ring[ev_slot]
@@ -19905,6 +20298,8 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                         if (self_kd_window_acc is not None and is_log_step)
                         else None
                     ),
+                    objbank_writer_aux_weight=float(objbank_writer_aux_w),
+                    objbank_aux_telemetry_tensor=objbank_aux_tel_accum,
                 )
             )
 
@@ -20101,10 +20496,13 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                                 ema.update_every = 1
                                 if _saved_swa_ue is not None:
                                     ema.swa_update_every = ema_step + 1
-                                if ema_update_accepts_progress:
-                                    ema.update(ema_step, progress=ema_progress_step)  # type: ignore[call-arg]
-                                else:
-                                    ema.update(ema_step)
+                                _update_ema_with_router_guard(
+                                    ema,
+                                    optimizer,
+                                    ema_step,
+                                    progress=(ema_progress_step if ema_update_accepts_progress else None),
+                                    freeze_router=_skip_rb_shadow,
+                                )
                                 if gmoe_buf_shadow is not None:
                                     gmoe_buf_shadow.sync_step(ema_step, skip_route_bias=_skip_rb_shadow)
                             finally:
@@ -20261,12 +20659,27 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                     "step": completed_steps,
                     "dataset_version": dataset_version,
                 }
+                if last_eval_entry is not None:
+                    if "export_winner_kind" in last_eval_entry:
+                        ckpt_payload["export_winner_kind"] = str(last_eval_entry["export_winner_kind"])
+                    if "export_winner_name" in last_eval_entry:
+                        ckpt_payload["export_winner_name"] = str(last_eval_entry["export_winner_name"])
+                    if "export_winner_score" in last_eval_entry:
+                        ckpt_payload["export_winner_score"] = last_eval_entry["export_winner_score"]
             if ema is not None and last_eval_entry is not None and "best_ema_decay" in last_eval_entry:
                 best_d = last_eval_entry["best_ema_decay"]
                 best_soup_recipe_raw = last_eval_entry.get("shadow_soup_best_recipe")
                 best_edm2_pair_raw = last_eval_entry.get("edm2_synth_best_pair")
                 win_kind_exp = str(last_eval_entry.get("export_winner_kind", "ema") or "ema")
                 win_name_exp = str(last_eval_entry.get("export_winner_name", best_d))
+                _assert_export_payload_eligible(
+                    win_kind_exp,
+                    win_name_exp,
+                    best_soup_recipe=best_soup_recipe_raw,
+                    has_ema=True,
+                    allow_neg_extrap_export=bool(getattr(args, "allow_neg_extrap_export", False)),
+                    allow_raw_export=bool(getattr(args, "allow_raw_export", False)),
+                )
                 if win_kind_exp == "raw":
                     if ctx.is_main and ckpt_payload is not None:
                         ckpt_payload["best_ema_decay"] = "raw"

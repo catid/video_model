@@ -24,7 +24,7 @@ import os
 import sys
 import threading
 import weakref
-from typing import Any, Callable
+from typing import Any, Callable, Sequence
 
 import torch
 import torch.nn as nn
@@ -7180,50 +7180,559 @@ _VALID_EXPLICIT_V0_LAYOUTS: frozenset[str | None] = frozenset({None, "dense", "p
 _VALID_INTERNAL_V0_LAYOUTS: frozenset[str | None] = frozenset({None, "dense", "packed_topk", "asym_pool"})
 
 
+def _kv_s64(u: int) -> int:
+    return u - (1 << 64) if u >= (1 << 63) else u
+
+
+_KV_H_C1 = _kv_s64(0x9E3779B97F4A7C15)
+_KV_H_C2 = _kv_s64(0xBF58476D1CE4E5B9)
+_KV_H_C3 = _kv_s64(0x94D049BB133111EB)
+_KV_H_C4 = _kv_s64(0xD6E8FEB86659FD93)
+_KV_H_C5 = _kv_s64(0xA0761D6478BD642F)
+_KV_H_C6 = _kv_s64(0xE7037ED1A0B428DB)
+_KV_H_S1 = _kv_s64(0x243F6A8885A308D3)
+_KV_H_S2 = _kv_s64(0x13198A2E03707344)
+
+
+def _kv_lshr64(x: torch.Tensor, shift: int) -> torch.Tensor:
+    """Exact 64-bit unsigned logical right shift on signed `int64` tensors (zero-fills top bits)."""
+    mask = (1 << (64 - shift)) - 1
+    return torch.bitwise_right_shift(x, shift) & mask
+
+
+def _kv_device_content_digest(t: torch.Tensor) -> torch.Tensor:
+    """Device-resident 256-bit (4 x int64) order-sensitive raw-bit digest (zero host sync / H2D copies).
+
+    Hashes the exact IEEE-754 / raw byte representation (never converting floats or collapsing
+    NaNs/-0.0) using two independent SplitMix64 avalanche lanes with true unsigned logical right
+    shifts keyed by exact word position plus total byte count and dtype tag.
+    """
+    dev = t.device
+    flat_u8 = t.detach().contiguous().reshape(-1).view(torch.uint8)
+    n_bytes = int(flat_u8.numel())
+    pad = (-n_bytes) & 7
+    if pad:
+        flat_u8 = torch.cat((flat_u8, torch.zeros((pad,), dtype=torch.uint8, device=dev)), dim=0)
+    elif n_bytes > 0 and ((int(flat_u8.data_ptr()) & 7) != 0 or (int(flat_u8.storage_offset()) & 7) != 0):
+        # Materialize 8-byte-aligned storage for contiguous slices with non-8-byte byte offsets.
+        flat_u8 = flat_u8.clone()
+    if flat_u8.numel() == 0:
+        w = torch.zeros((1,), dtype=torch.int64, device=dev)
+    else:
+        w = flat_u8.view(torch.int64)
+    idx = torch.arange(1, int(w.numel()) + 1, dtype=torch.int64, device=dev)
+
+    # Non-linear addition + true logical unsigned shifts prevent complementary-word collisions.
+    z1 = (w + idx * _KV_H_C1 + _KV_H_S1) ^ (idx * _KV_H_C4)
+    z1 = (z1 ^ _kv_lshr64(z1, 30)) * _KV_H_C2
+    z1 = (z1 ^ _kv_lshr64(z1, 27)) * _KV_H_C3
+    z1 = z1 ^ _kv_lshr64(z1, 31)
+
+    z2 = (w + idx * _KV_H_C4 + _KV_H_S2) ^ (idx * _KV_H_C1)
+    z2 = (z2 ^ _kv_lshr64(z2, 29)) * _KV_H_C5
+    z2 = (z2 ^ _kv_lshr64(z2, 32)) * _KV_H_C6
+    z2 = z2 ^ _kv_lshr64(z2, 28)
+
+    dtype_tag = int.from_bytes(hashlib.blake2b(str(t.dtype).encode(), digest_size=8).digest(), "little", signed=True)
+    meta_i = (n_bytes ^ dtype_tag) & 0xFFFFFFFFFFFFFFFF
+    m0 = _kv_s64((meta_i * (_KV_H_C1 & 0xFFFFFFFFFFFFFFFF)) & 0xFFFFFFFFFFFFFFFF)
+    m1 = _kv_s64((meta_i * (_KV_H_C4 & 0xFFFFFFFFFFFFFFFF)) & 0xFFFFFFFFFFFFFFFF)
+    m2 = _kv_s64((meta_i * (_KV_H_C2 & 0xFFFFFFFFFFFFFFFF)) & 0xFFFFFFFFFFFFFFFF)
+    m3 = _kv_s64((meta_i * (_KV_H_C6 & 0xFFFFFFFFFFFFFFFF)) & 0xFFFFFFFFFFFFFFFF)
+    h0 = z1.sum(dtype=torch.int64) ^ m0
+    h1 = z2.sum(dtype=torch.int64) ^ m1
+    h2 = (z1 * (idx * _KV_H_C5 + _KV_H_S1)).sum(dtype=torch.int64) ^ m2
+    h3 = (z1 ^ (z2 * _KV_H_C3)).sum(dtype=torch.int64) ^ m3
+    return torch.stack((h0, h1, h2, h3))
+
+
+def _kv_digest_for_check(t: torch.Tensor) -> torch.Tensor:
+    """Compute exact 256-bit (4 x int64) raw-bit content digest on CPU (BLAKE2b-256) or CUDA."""
+    if t.is_cuda:
+        return _kv_device_content_digest(t)
+    flat_u8 = t.detach().contiguous().reshape(-1).view(torch.uint8)
+    h = hashlib.blake2b(digest_size=32)
+    h.update(str(t.dtype).encode())
+    h.update(b":")
+    h.update(memoryview(flat_u8.numpy()))
+    return torch.frombuffer(bytearray(h.digest()), dtype=torch.int64).clone()
+
+
 @torch.library.custom_op("second_opt::_kv_content_digest", mutates_args=())
 def _kv_content_digest(t: torch.Tensor) -> torch.Tensor:
-    if t.is_cuda:
-        return torch.empty(0, dtype=torch.uint8)
-    flat_u8 = t.detach().contiguous().reshape(-1).view(torch.uint8)
-    dig = hashlib.blake2b(memoryview(flat_u8.numpy()), digest_size=16).digest()
-    return torch.tensor(list(dig), dtype=torch.uint8)
+    return _kv_digest_for_check(t)
 
 
 @_kv_content_digest.register_fake
 def _kv_content_digest_fake(t: torch.Tensor) -> torch.Tensor:
-    return torch.empty(0 if t.is_cuda else 16, dtype=torch.uint8)
+    return torch.empty((4,), dtype=torch.int64, device=t.device)
+
+
+@torch.library.custom_op("second_opt::_kv_content_digest_after", mutates_args=())
+def _kv_content_digest_after(t: torch.Tensor, dep: torch.Tensor) -> torch.Tensor:
+    del dep
+    return _kv_digest_for_check(t)
+
+
+@_kv_content_digest_after.register_fake
+def _kv_content_digest_after_fake(t: torch.Tensor, dep: torch.Tensor) -> torch.Tensor:
+    del dep
+    return torch.empty((4,), dtype=torch.int64, device=t.device)
+
+
+@torch.library.custom_op("second_opt::_kv_layout_sig", mutates_args=())
+def _kv_layout_sig(t: torch.Tensor) -> torch.Tensor:
+    vals = [
+        int(t.untyped_storage().data_ptr()),
+        int(t.storage_offset()),
+        int(bool(t.is_conj())),
+        int(bool(t.is_neg())),
+        (-1 if t.is_inference() else int(t._version)),
+        int(t.ndim),
+        *(int(s) for s in t.shape),
+        *(int(s) for s in t.stride()),
+    ]
+    return torch.tensor(vals, dtype=torch.int64)
+
+
+@_kv_layout_sig.register_fake
+def _kv_layout_sig_fake(t: torch.Tensor) -> torch.Tensor:
+    return torch.empty((6 + 2 * t.ndim,), dtype=torch.int64)
+
+
+_KV_LIVE_TENSOR_LOCK = threading.Lock()
+_KV_LIVE_TENSOR_SEQ = 0
+_KV_LIVE_TENSOR_UIDS: dict[int, int] = {}
+
+
+@torch.library.custom_op("second_opt::_kv_tensor_uid", mutates_args=())
+def _kv_tensor_uid(t: torch.Tensor) -> torch.Tensor:
+    """Return a unique monotonic int64 UID bound to the lifetime of tensor object `t`."""
+    global _KV_LIVE_TENSOR_SEQ
+    tid = id(t)
+    with _KV_LIVE_TENSOR_LOCK:
+        uid = _KV_LIVE_TENSOR_UIDS.get(tid)
+        if uid is None:
+            _KV_LIVE_TENSOR_SEQ += 1
+            uid = _KV_LIVE_TENSOR_SEQ
+            _KV_LIVE_TENSOR_UIDS[tid] = uid
+            # Remove `tid` automatically when `t` is garbage-collected so a later tensor
+            # reusing the same memory/PyObject address ALWAYS receives a fresh UID.
+            def _cleanup(key: int = tid, expected: int = uid) -> None:
+                with _KV_LIVE_TENSOR_LOCK:
+                    if _KV_LIVE_TENSOR_UIDS.get(key) == expected:
+                        _KV_LIVE_TENSOR_UIDS.pop(key, None)
+            try:
+                weakref.finalize(t, _cleanup)
+            except TypeError:
+                _KV_LIVE_TENSOR_UIDS.pop(tid, None)
+    return torch.tensor(uid, dtype=torch.int64)
+
+
+@_kv_tensor_uid.register_fake
+def _kv_tensor_uid_fake(t: torch.Tensor) -> torch.Tensor:
+    return torch.empty((), dtype=torch.int64)
+
+
+@torch.library.custom_op("second_opt::_kv_next_writeback_sig", mutates_args=())
+def _kv_next_writeback_sig(
+    cur_sig: torch.Tensor,
+    saved_sig: torch.Tensor,
+    prev_wb_sig: torch.Tensor,
+    cur_uid: torch.Tensor,
+    saved_uid: torch.Tensor,
+) -> torch.Tensor:
+    has_prev_wb = prev_wb_sig.numel() >= 6 and cur_sig.shape == prev_wb_sig.shape
+    same_live_tensor = (
+        cur_uid.numel() == 1
+        and saved_uid.numel() == 1
+        and int(cur_uid.item()) == int(saved_uid.item())
+    )
+    # 1. Second `copy_()` on the exact same live functionalized temporary inside ONE AOTAutograd trace:
+    #    keep `prev_wb_sig` because AOTAutograd performs a single writeback at graph exit.
+    if has_prev_wb and same_live_tensor and int(cur_sig[0].item()) != int(prev_wb_sig[0].item()):
+        return prev_wb_sig.clone()
+    # 2. AOTAutograd autograd-enabled `copy_()` on a REUSED dst (separate call, new cloned input):
+    #    `cur_sig[0]` points to a fresh clone while the epilogue writes back into `prev_wb_sig[0]` with `ver + 1`.
+    if has_prev_wb and int(cur_sig[0].item()) != int(prev_wb_sig[0].item()):
+        out = prev_wb_sig.clone()
+        if out.numel() >= 5 and int(out[4].item()) >= 0:
+            out[4] = out[4] + 1
+        return out
+    # 3. AOTAutograd autograd-enabled `copy_()` on a FRESH dst (`prev_wb_sig` absent, cloned input):
+    #    `cur_sig[0]` points to a fresh clone while the epilogue writes back into `saved_sig[0]` with `ver + 1`.
+    if (
+        not has_prev_wb
+        and saved_sig.numel() >= 6
+        and cur_sig.shape == saved_sig.shape
+        and int(cur_sig[0].item()) != int(saved_sig[0].item())
+    ):
+        out = saved_sig.clone()
+        if out.numel() >= 5 and int(out[4].item()) >= 0:
+            out[4] = out[4] + 1
+        return out
+    # 4. Direct uncloned input (`eager`, or non-autograd `aot_eager` where `cur_sig[0]` IS the real dst).
+    out = cur_sig.clone()
+    if out.numel() >= 5 and int(out[4].item()) >= 0:
+        out[4] = out[4] + 1
+    return out
+
+
+@_kv_next_writeback_sig.register_fake
+def _kv_next_writeback_sig_fake(
+    cur_sig: torch.Tensor,
+    saved_sig: torch.Tensor,
+    prev_wb_sig: torch.Tensor,
+    cur_uid: torch.Tensor,
+    saved_uid: torch.Tensor,
+) -> torch.Tensor:
+    return torch.empty_like(cur_sig)
+
+
+def _device_int_id(dev: torch.device) -> int:
+    """Return a unique integer identifying a tensor's physical memory space `(device.type, index)`."""
+    t = dev.type
+    idx = 0 if dev.index is None else int(dev.index)
+    if t == "cpu":
+        return 0
+    if t == "cuda":
+        return 1_000_000 + idx
+    return 2_000_000 + (hash(t) & 0xFFFFF) * 1024 + idx
+
+
+def _block_offsets_unique(block: Sequence[tuple[int, int]]) -> bool:
+    """Exact offset uniqueness test for a multi-dim interleaved stride block."""
+    total = 1
+    for _, si in block:
+        total *= int(si)
+        if total > 1_048_576:
+            return False
+    offs = torch.zeros(1, dtype=torch.int64)
+    for sti, si in block:
+        step = torch.arange(int(si), dtype=torch.int64) * int(sti)
+        offs = (offs[:, None] + step[None, :]).reshape(-1)
+    return int(torch.unique(offs).numel()) == total
+
+
+def _layout_is_non_overlapping(shape: Sequence[int], strides: Sequence[int]) -> bool:
+    """Return True iff distinct tensor indices map to strictly distinct storage offsets."""
+    if len(shape) != len(strides):
+        return False
+    dims: list[tuple[int, int]] = []
+    for s, st in zip(shape, strides):
+        si = int(s)
+        sti = int(st)
+        if si == 0:
+            return True
+        if si > 1:
+            if sti <= 0:
+                return False
+            dims.append((sti, si))
+    if len(dims) <= 1:
+        return True
+    dims.sort(key=lambda x: x[0])
+    # Any outer dim `r > last_overlap_idx` satisfies `st_r > sum_{j < r} (s_j - 1) * st_j`, so distinct
+    # coordinates in `r > last_overlap_idx` can never collide with inner dims `0..r-1`. Conversely,
+    # dims `0..last_overlap_idx` can interact across any subset, so verify the complete prefix together.
+    cum_max = 0
+    last_overlap_idx = -1
+    for idx, (sti, si) in enumerate(dims):
+        if idx > 0 and sti <= cum_max:
+            last_overlap_idx = idx
+        cum_max += (si - 1) * sti
+    if last_overlap_idx >= 0:
+        return _block_offsets_unique(dims[: last_overlap_idx + 1])
+    return True
+
+
+def _copy_storage_safe(
+    dst_sig: torch.Tensor,
+    src_sig: torch.Tensor,
+    dst_elem_bytes: int,
+    src_elem_bytes: int,
+    dst_dev_id: int = 0,
+    src_dev_id: int = 0,
+) -> bool:
+    """Return True iff `dst.copy_(src)` has injective layouts and disjoint physical memory (or exact self-copy)."""
+    if dst_sig.numel() < 6 or src_sig.numel() < 6:
+        return False
+    d_vals = dst_sig.tolist()
+    s_vals = src_sig.tolist()
+    d_ndim = int(d_vals[5])
+    s_ndim = int(s_vals[5])
+    if len(d_vals) != 6 + 2 * d_ndim or len(s_vals) != 6 + 2 * s_ndim:
+        return False
+    d_shape = d_vals[6 : 6 + d_ndim]
+    d_stride = d_vals[6 + d_ndim :]
+    s_shape = s_vals[6 : 6 + s_ndim]
+    s_stride = s_vals[6 + s_ndim :]
+    if not _layout_is_non_overlapping(d_shape, d_stride) or not _layout_is_non_overlapping(s_shape, s_stride):
+        return False
+    if int(dst_dev_id) != int(src_dev_id):
+        return True
+    if any(int(x) == 0 for x in d_shape) or any(int(x) == 0 for x in s_shape):
+        return True
+    d_eb = int(dst_elem_bytes)
+    s_eb = int(src_elem_bytes)
+    # Compare absolute physical byte addresses (storage_base + storage_offset * elem_bytes) so
+    # distinct PyTorch storage objects aliasing overlapping regions of a NumPy/mmap allocation are caught!
+    d_lo = int(d_vals[0]) + int(d_vals[1]) * d_eb
+    s_lo = int(s_vals[0]) + int(s_vals[1]) * s_eb
+    if (
+        d_lo == s_lo
+        and d_eb == s_eb
+        and d_shape == s_shape
+        and d_stride == s_stride
+        and int(d_vals[2]) == int(s_vals[2])
+        and int(d_vals[3]) == int(s_vals[3])
+    ):
+        return True
+    d_span = sum((int(sh) - 1) * int(st) for sh, st in zip(d_shape, d_stride) if int(sh) > 1)
+    s_span = sum((int(sh) - 1) * int(st) for sh, st in zip(s_shape, s_stride) if int(sh) > 1)
+    d_hi = d_lo + (d_span + 1) * d_eb
+    s_hi = s_lo + (s_span + 1) * s_eb
+    if d_hi <= s_lo or s_hi <= d_lo:
+        return True
+    # Fast O(ndim^2) periodic-block congruence disjointness check (generalizes scalar GCD to
+    # arbitrary-size disjoint interleaved slices such as `buf[:, :, 0]` vs `buf[:, :, 1]`).
+    d_byte_dims = [(int(sh), int(st) * d_eb) for sh, st in zip(d_shape, d_stride) if int(sh) > 1]
+    s_byte_dims = [(int(sh), int(st) * s_eb) for sh, st in zip(s_shape, s_stride) if int(sh) > 1]
+    all_byte_strides = sorted({bs for _, bs in d_byte_dims} | {bs for _, bs in s_byte_dims})
+    if all_byte_strides:
+        mod_candidates: set[int] = set(all_byte_strides)
+        for i_bs, bs in enumerate(all_byte_strides):
+            g_suf = math.gcd(*all_byte_strides[i_bs:])
+            if g_suf > 0:
+                mod_candidates.add(g_suf)
+        for g in sorted(mod_candidates, reverse=True):
+            if g <= 0:
+                continue
+            d_inner = sum((sh - 1) * bs for sh, bs in d_byte_dims if bs % g != 0) + d_eb
+            s_inner = sum((sh - 1) * bs for sh, bs in s_byte_dims if bs % g != 0) + s_eb
+            if d_inner + s_inner <= g:
+                delta = (d_lo - s_lo) % g
+                if delta >= s_inner and (g - delta) >= d_inner:
+                    return True
+    # Exact occupied byte-interval intersection check (relative to `d_lo` to avoid int64 overflow).
+    d_numel = math.prod(int(x) for x in d_shape)
+    s_numel = math.prod(int(x) for x in s_shape)
+    if d_numel <= 131_072 and s_numel <= 131_072:
+        d_addrs = torch.zeros(1, dtype=torch.int64)
+        for sh, st in zip(d_shape, d_stride):
+            if int(sh) > 1:
+                step = torch.arange(int(sh), dtype=torch.int64) * (int(st) * d_eb)
+                d_addrs = (d_addrs[:, None] + step[None, :]).reshape(-1)
+        s_addrs = torch.tensor([s_lo - d_lo], dtype=torch.int64)
+        for sh, st in zip(s_shape, s_stride):
+            if int(sh) > 1:
+                step = torch.arange(int(sh), dtype=torch.int64) * (int(st) * s_eb)
+                s_addrs = (s_addrs[:, None] + step[None, :]).reshape(-1)
+        d_sorted = torch.sort(d_addrs).values
+        s_sorted = torch.sort(s_addrs).values
+        idx_r = torch.searchsorted(d_sorted, s_sorted)
+        m_r = idx_r < d_sorted.numel()
+        if bool(m_r.any()) and bool((d_sorted[idx_r[m_r]] < s_sorted[m_r] + s_eb).any().item()):
+            return False
+        m_l = idx_r > 0
+        if bool(m_l.any()) and bool((d_sorted[idx_r[m_l] - 1] + d_eb > s_sorted[m_l]).any().item()):
+            return False
+        return True
+    return False
+
+
+@torch.library.custom_op("second_opt::_kv_copy_safe_flag", mutates_args=())
+def _kv_copy_safe_flag(
+    dst_sig: torch.Tensor,
+    alt_dst_sig: torch.Tensor,
+    src_sig: torch.Tensor,
+    dst_elem_bytes: int,
+    src_elem_bytes: int,
+    dst_dev_id: int,
+    src_dev_id: int,
+) -> torch.Tensor:
+    ok = _copy_storage_safe(dst_sig, src_sig, dst_elem_bytes, src_elem_bytes, dst_dev_id, src_dev_id)
+    if ok and alt_dst_sig.numel() >= 6:
+        ok = _copy_storage_safe(alt_dst_sig, src_sig, dst_elem_bytes, src_elem_bytes, dst_dev_id, src_dev_id)
+    # Keep flag CPU-resident: zero host->CUDA scalar transfers inside compiled tagged copies!
+    return torch.tensor(bool(ok), dtype=torch.bool)
+
+
+@_kv_copy_safe_flag.register_fake
+def _kv_copy_safe_flag_fake(
+    dst_sig: torch.Tensor,
+    alt_dst_sig: torch.Tensor,
+    src_sig: torch.Tensor,
+    dst_elem_bytes: int,
+    src_elem_bytes: int,
+    dst_dev_id: int,
+    src_dev_id: int,
+) -> torch.Tensor:
+    return torch.empty((), dtype=torch.bool)
+
+
+@torch.library.custom_op("second_opt::_kv_alias_writeback_sig", mutates_args=())
+def _kv_alias_writeback_sig(
+    out_sig: torch.Tensor,
+    src_saved_sig: torch.Tensor,
+    src_wb_sig: torch.Tensor,
+    op_kind: int,
+    arg0: int,
+    arg1: int,
+    perm_dims: list[int],
+) -> torch.Tensor:
+    if (
+        src_wb_sig.numel() < 6
+        or out_sig.numel() < 6
+        or src_saved_sig.numel() < 6
+        or int(out_sig[0].item()) != int(src_saved_sig[0].item())
+    ):
+        return out_sig.clone()
+    out = out_sig.clone()
+    out[0] = src_wb_sig[0]
+    out[1] = src_wb_sig[1] + (out_sig[1] - src_saved_sig[1])
+    out[4] = src_wb_sig[4]
+    # When AOTAutograd functionalized a strided input into a contiguous temporary,
+    # replay the exact view/transpose/permute geometry onto the real writeback strides.
+    if (
+        src_saved_sig.shape != src_wb_sig.shape
+        or not bool(torch.equal(src_saved_sig[5:], src_wb_sig[5:]))
+    ):
+        wb_vals = src_wb_sig.tolist()
+        out_vals = out_sig.tolist()
+        wb_ndim = int(wb_vals[5])
+        out_ndim = int(out_vals[5])
+        if len(wb_vals) == 6 + 2 * wb_ndim and len(out_vals) == 6 + 2 * out_ndim:
+            wb_shape = tuple(int(x) for x in wb_vals[6 : 6 + wb_ndim])
+            wb_stride = tuple(int(x) for x in wb_vals[6 + wb_ndim :])
+            out_shape = tuple(int(x) for x in out_vals[6 : 6 + out_ndim])
+            if int(op_kind) == 0:
+                if out_ndim == wb_ndim and out_shape == wb_shape:
+                    for i_s, st_v in enumerate(wb_stride):
+                        out[6 + out_ndim + i_s] = st_v
+            else:
+                try:
+                    m = torch.empty_strided(wb_shape, wb_stride, device="meta")
+                    if int(op_kind) == 1:
+                        m_out = m.view(out_shape)
+                    elif int(op_kind) == 2:
+                        m_out = m.transpose(int(arg0), int(arg1))
+                    elif int(op_kind) == 3:
+                        m_out = m.permute([int(d) for d in perm_dims])
+                    else:
+                        return out
+                except RuntimeError:
+                    return out_sig.clone()
+                if tuple(m_out.shape) == out_shape:
+                    for i_s, st_v in enumerate(m_out.stride()):
+                        out[6 + out_ndim + i_s] = int(st_v)
+    return out
+
+
+@_kv_alias_writeback_sig.register_fake
+def _kv_alias_writeback_sig_fake(
+    out_sig: torch.Tensor,
+    src_saved_sig: torch.Tensor,
+    src_wb_sig: torch.Tensor,
+    op_kind: int,
+    arg0: int,
+    arg1: int,
+    perm_dims: list[int],
+) -> torch.Tensor:
+    del src_saved_sig, src_wb_sig, op_kind, arg0, arg1, perm_dims
+    return torch.empty_like(out_sig)
+
+
+@torch.library.custom_op("second_opt::_kv_synth_base_flag", mutates_args=())
+def _kv_synth_base_flag(
+    cur_src_sig: torch.Tensor,
+    saved_src_sig: torch.Tensor,
+    cur_dst_sig: torch.Tensor,
+    saved_dst_sig: torch.Tensor,
+    post_dst_sig: torch.Tensor,
+    pre_src_dig: torch.Tensor,
+    saved_src_dig: torch.Tensor,
+) -> torch.Tensor:
+    """Verify AOTAutograd's aliased-input prologue version bump (+1) ONLY when `dst` was functionalized."""
+    ok = (
+        cur_src_sig.numel() >= 6
+        and saved_src_sig.numel() >= 6
+        and cur_dst_sig.numel() >= 6
+        and saved_dst_sig.numel() >= 6
+        and post_dst_sig.numel() >= 6
+        and cur_src_sig.shape == saved_src_sig.shape
+        and int(saved_src_sig[0].item()) == int(saved_dst_sig[0].item())
+        and int(cur_src_sig[0].item()) == int(cur_dst_sig[0].item())
+        and int(cur_src_sig[0].item()) == int(saved_src_sig[0].item())
+        and int(post_dst_sig[0].item()) != int(cur_dst_sig[0].item())
+        and int(saved_src_sig[4].item()) >= 0
+        and int(saved_dst_sig[4].item()) >= 0
+        and int(cur_src_sig[4].item()) == int(saved_src_sig[4].item()) + 1
+        and int(cur_dst_sig[4].item()) == int(saved_dst_sig[4].item()) + 1
+        and bool(torch.equal(cur_src_sig[1:4], saved_src_sig[1:4]))
+        and bool(torch.equal(cur_src_sig[5:], saved_src_sig[5:]))
+        and pre_src_dig.numel() == 4
+        and saved_src_dig.numel() == 4
+    )
+    if not ok:
+        return torch.zeros((), dtype=torch.bool, device=pre_src_dig.device)
+    return torch.all(pre_src_dig == saved_src_dig.to(device=pre_src_dig.device))
+
+
+@_kv_synth_base_flag.register_fake
+def _kv_synth_base_flag_fake(
+    cur_src_sig: torch.Tensor,
+    saved_src_sig: torch.Tensor,
+    cur_dst_sig: torch.Tensor,
+    saved_dst_sig: torch.Tensor,
+    post_dst_sig: torch.Tensor,
+    pre_src_dig: torch.Tensor,
+    saved_src_dig: torch.Tensor,
+) -> torch.Tensor:
+    del cur_src_sig, saved_src_sig, cur_dst_sig, saved_dst_sig, post_dst_sig, saved_src_dig
+    return torch.empty((), dtype=torch.bool, device=pre_src_dig.device)
 
 
 @torch.library.custom_op("second_opt::_kv_unmutated_flag", mutates_args=())
 def _kv_unmutated_flag(
     t: torch.Tensor,
-    sentinel: torch.Tensor,
+    saved_layout_sig: torch.Tensor,
+    writeback_sig: torch.Tensor,
     expected_version: int,
     saved_digest: torch.Tensor,
+    extra_cpu_flag: torch.Tensor,
 ) -> torch.Tensor:
-    ok = (
-        int(t.untyped_storage().data_ptr()) == int(sentinel.untyped_storage().data_ptr())
-        and int(t.storage_offset()) == int(sentinel.storage_offset())
-        and tuple(t.stride()) == tuple(sentinel.stride())
-        and tuple(t.shape) == tuple(sentinel.shape)
-        and bool(t.is_conj()) == bool(sentinel.is_conj())
-        and bool(t.is_neg()) == bool(sentinel.is_neg())
-    )
-    if ok and expected_version >= 0 and not t.is_inference():
-        ok = int(t._version) == int(expected_version)
-    if ok and saved_digest.numel() == 16:
-        ok = bool(torch.equal(_kv_content_digest(t), saved_digest))
-    return torch.tensor(ok, dtype=torch.bool)
+    meta_ok = True
+    if extra_cpu_flag.numel() > 0 and not bool(extra_cpu_flag.item()):
+        meta_ok = False
+    if meta_ok:
+        cur_sig = _kv_layout_sig(t)
+        matched_saved = saved_layout_sig.numel() == 0 or bool(torch.equal(cur_sig, saved_layout_sig))
+        matched_wb = (
+            (not matched_saved)
+            and writeback_sig.numel() >= 6
+            and cur_sig.shape == writeback_sig.shape
+            and bool(torch.equal(cur_sig, writeback_sig))
+        )
+        meta_ok = matched_saved or matched_wb
+        if meta_ok and (not matched_wb) and expected_version >= 0 and not t.is_inference():
+            meta_ok = int(t._version) == int(expected_version)
+    if (not meta_ok) or saved_digest.numel() != 4:
+        return torch.zeros((), dtype=torch.bool, device=t.device)
+    # Device-resident comparison: ZERO host sync and ZERO host->CUDA scalar copy!
+    cur_dig = _kv_digest_for_check(t)
+    return torch.all(cur_dig == saved_digest.to(device=cur_dig.device))
 
 
 @_kv_unmutated_flag.register_fake
 def _kv_unmutated_flag_fake(
     t: torch.Tensor,
-    sentinel: torch.Tensor,
+    saved_layout_sig: torch.Tensor,
+    writeback_sig: torch.Tensor,
     expected_version: int,
     saved_digest: torch.Tensor,
+    extra_cpu_flag: torch.Tensor,
 ) -> torch.Tensor:
-    return torch.empty((), dtype=torch.bool)
+    return torch.empty((), dtype=torch.bool, device=t.device)
 
 
 @torch.library.custom_op("second_opt::_assert_kv_flag", mutates_args=())
@@ -7235,6 +7744,33 @@ def _assert_kv_flag(flag: torch.Tensor) -> None:
 @_assert_kv_flag.register_fake
 def _assert_kv_flag_fake(flag: torch.Tensor) -> None:
     return None
+
+
+@torch.library.custom_op("second_opt::_guard_kv_tensor", mutates_args=())
+def _guard_kv_tensor(t: torch.Tensor, flag: torch.Tensor) -> torch.Tensor:
+    if not bool(flag.item()):
+        raise ValueError("KV tensor provenance was invalidated by in-place mutation")
+    return t.clone()
+
+
+@_guard_kv_tensor.register_fake
+def _guard_kv_tensor_fake(t: torch.Tensor, flag: torch.Tensor) -> torch.Tensor:
+    return torch.empty_like(t)
+
+
+def _guard_kv_tensor_setup_context(ctx: Any, inputs: tuple[Any, ...], output: Any) -> None:
+    del ctx, inputs, output
+
+
+def _guard_kv_tensor_backward(ctx: Any, grad_output: torch.Tensor) -> tuple[torch.Tensor, None]:
+    del ctx
+    return grad_output, None
+
+
+_guard_kv_tensor.register_autograd(
+    _guard_kv_tensor_backward,
+    setup_context=_guard_kv_tensor_setup_context,
+)
 
 
 def _validate_explicit_v0_layout(v0_layout: str | None) -> None:
@@ -7267,11 +7803,15 @@ def _invalidate_kv_meta(t: "_TaggedKVTensor") -> None:
     t._kv_version = -1
     t._kv_data_ptr = -1
     t._kv_invalidated = True
-    t._kv_sentinel = None
+    t._kv_layout_sig = None
+    t._kv_writeback_sig = None
+    t._kv_storage_pin = None
     t._kv_my_epoch = -1
     t._kv_inf_check = None
     t._kv_digest = None
     t._kv_valid_flag = None
+    t._kv_cpu_flag = None
+    t._kv_uid = None
 
 
 def _safe_tensor_version(t: torch.Tensor) -> int | None:
@@ -7290,31 +7830,63 @@ def _safe_tensor_data_ptr(t: torch.Tensor) -> int | None:
         return int(t.data_ptr())
 
 
-def _same_storage_layout(a: torch.Tensor, b: torch.Tensor) -> bool:
-    return (
-        int(a.untyped_storage().data_ptr()) == int(b.untyped_storage().data_ptr())
-        and int(a.storage_offset()) == int(b.storage_offset())
-        and tuple(a.stride()) == tuple(b.stride())
-        and tuple(a.shape) == tuple(b.shape)
-        and bool(a.is_conj()) == bool(b.is_conj())
-        and bool(a.is_neg()) == bool(b.is_neg())
-    )
+def _eager_kv_valid_flag_ok(t: torch.Tensor) -> bool:
+    cflag = getattr(t, "_kv_cpu_flag", None)
+    if cflag is not None:
+        if isinstance(cflag, torch.Tensor):
+            if not bool(cflag.detach().item()):
+                return False
+        elif not bool(cflag):
+            return False
+    vflag = getattr(t, "_kv_valid_flag", None)
+    if vflag is None:
+        return True
+    if isinstance(vflag, torch.Tensor):
+        return bool(vflag.detach().item())
+    return bool(vflag)
+
+
+def _layout_sig_matches(t: torch.Tensor, saved_sig: torch.Tensor | None, wb_sig: torch.Tensor | None) -> bool:
+    if saved_sig is None or saved_sig.numel() == 0:
+        return True
+    cur_sig = _kv_layout_sig(t)
+    if bool(torch.equal(cur_sig, saved_sig)):
+        return True
+    if wb_sig is not None and wb_sig.numel() >= 6 and cur_sig.shape == wb_sig.shape:
+        # Exact match on storage, offset, conj/neg flags, `_version`, shape, and strides:
+        # zero version slack so post-return identical-byte autograd mutations are rejected.
+        return bool(torch.equal(cur_sig, wb_sig))
+    return False
 
 
 def _compile_kv_flag(t: "_TaggedKVTensor") -> torch.Tensor:
     with torch._C.DisableTorchFunctionSubclass():
-        sent = getattr(t, "_kv_sentinel", None)
-        if sent is None:
-            sent = t
+        saved_sig = getattr(t, "_kv_layout_sig", None)
+        if saved_sig is None:
+            saved_sig = torch.empty(0, dtype=torch.int64)
+        wb_sig = getattr(t, "_kv_writeback_sig", None)
+        if wb_sig is None:
+            wb_sig = torch.empty(0, dtype=torch.int64)
         kv_ver = getattr(t, "_kv_version", None)
         exp_ver = -1 if kv_ver is None else int(kv_ver)
         saved_dig = getattr(t, "_kv_digest", None)
         if saved_dig is None:
-            saved_dig = torch.empty(0, dtype=torch.uint8)
-        cur = _kv_unmutated_flag(t, sent, exp_ver, saved_dig)
+            saved_dig = torch.empty(0, dtype=torch.int64, device=t.device)
+        extra_cpu = getattr(t, "_kv_cpu_flag", None)
         prev = getattr(t, "_kv_valid_flag", None)
+        # Never transfer a CPU validity scalar to CUDA via `aten._to_copy`; fold CPU flags on host.
+        if isinstance(prev, torch.Tensor) and prev.device.type == "cpu" and t.device.type != "cpu":
+            extra_cpu = torch.logical_and(extra_cpu, prev) if isinstance(extra_cpu, torch.Tensor) else prev
+            prev = None
+        if not isinstance(extra_cpu, torch.Tensor):
+            extra_cpu = torch.empty(0, dtype=torch.bool)
+        cur = _kv_unmutated_flag(t, saved_sig, wb_sig, exp_ver, saved_dig, extra_cpu)
         if prev is not None:
-            cur = torch.logical_and(prev, cur)
+            if isinstance(prev, torch.Tensor):
+                prev_dev = prev if prev.device == cur.device else prev.to(device=cur.device)
+                cur = torch.logical_and(prev_dev, cur)
+            elif not bool(prev):
+                cur = torch.zeros((), dtype=torch.bool, device=cur.device)
         return cur
 
 
@@ -7330,6 +7902,9 @@ def _kv_provenance_fresh(t: torch.Tensor, *, enforce_compile_runtime: bool = Fal
     kv_ver = getattr(t, "_kv_version", None)
     if kv_ver is not None and kv_ver < 0:
         return False
+    vflag_static = getattr(t, "_kv_valid_flag", None)
+    if isinstance(vflag_static, bool) and not vflag_static:
+        return False
     if torch.compiler.is_compiling():
         if enforce_compile_runtime:
             _assert_kv_flag(_compile_kv_flag(t))
@@ -7338,15 +7913,19 @@ def _kv_provenance_fresh(t: torch.Tensor, *, enforce_compile_runtime: bool = Fal
     if kv_ptr is not None and kv_ptr < 0:
         return False
     with torch._C.DisableTorchFunctionSubclass():
-        sent = getattr(t, "_kv_sentinel", None)
-        if sent is not None and not _same_storage_layout(t, sent):
+        if not _eager_kv_valid_flag_ok(t):
+            return False
+        saved_sig = getattr(t, "_kv_layout_sig", None)
+        wb_sig = getattr(t, "_kv_writeback_sig", None)
+        if not _layout_sig_matches(t, saved_sig, wb_sig):
             return False
         if kv_ptr is not None and int(t.data_ptr()) != int(kv_ptr):
             return False
         saved_dig = getattr(t, "_kv_digest", None)
-        if saved_dig is not None and saved_dig.numel() == 16:
-            if not bool(torch.equal(_kv_content_digest(t), saved_dig)):
-                return False
+        if saved_dig is None or saved_dig.numel() != 4:
+            return False
+        if not bool(torch.all(_kv_digest_for_check(t) == saved_dig.to(device=t.device)).item()):
+            return False
         inf_chk = getattr(t, "_kv_inf_check", None)
         if inf_chk is not None:
             ref_t, inf_dig = inf_chk
@@ -7379,6 +7958,28 @@ def _read_kv_meta(
     return getattr(t, "_topk_geometry", None), getattr(t, "v0_layout", None)
 
 
+def _read_kv_meta_guarded(
+    t: torch.Tensor | None,
+) -> tuple[tuple[Any, ...] | None, str | None, torch.Tensor | None]:
+    """Read KV provenance and thread a non-DCE-able compiled data guard when compiling."""
+    if t is None:
+        return None, None, None
+    if isinstance(t, _TaggedKVTensor):
+        geom = getattr(t, "_topk_geometry", None)
+        layout = getattr(t, "v0_layout", None)
+        if geom is None and layout is None:
+            return None, None, t
+        if not _kv_provenance_fresh(t, enforce_compile_runtime=False):
+            return None, None, t
+        if torch.compiler.is_compiling():
+            flag = _compile_kv_flag(t)
+            with torch._C.DisableTorchFunctionSubclass():
+                guarded = _guard_kv_tensor(t, flag)
+            return geom, layout, guarded
+        return geom, layout, t
+    return getattr(t, "_topk_geometry", None), getattr(t, "v0_layout", None), t
+
+
 class _TaggedKVTensor(torch.Tensor):
     """Lightweight Tensor subclass preserving producer KV geometry/layout across safe transforms (U-FV3-92/99).
 
@@ -7396,12 +7997,16 @@ class _TaggedKVTensor(torch.Tensor):
     _kv_version: int | None = None
     _kv_data_ptr: int | None = None
     _kv_invalidated: bool = False
-    _kv_sentinel: torch.Tensor | None = None
+    _kv_layout_sig: torch.Tensor | None = None
+    _kv_writeback_sig: torch.Tensor | None = None
+    _kv_storage_pin: Any = None
     _kv_epoch_box: list[int] | None = None
     _kv_my_epoch: int = 0
     _kv_inf_check: tuple[torch.Tensor, Any] | None = None
     _kv_digest: torch.Tensor | None = None
     _kv_valid_flag: torch.Tensor | None = None
+    _kv_cpu_flag: torch.Tensor | None = None
+    _kv_uid: torch.Tensor | None = None
 
     def set_(self, *args: Any, **kwargs: Any) -> "_TaggedKVTensor":
         _invalidate_kv_meta(self)
@@ -7449,32 +8054,149 @@ class _TaggedKVTensor(torch.Tensor):
         with torch._C.DisableTorchFunctionSubclass():
             compiling = torch.compiler.is_compiling()
 
-            # Snapshot compiled source validity BEFORE `func` executes (exact point-in-time capture!).
+            # Snapshot compiled source validity & same-device pre-copy digests BEFORE `func` executes.
             pre_src_flag: torch.Tensor | None = None
             pre_copy_arg_flag: torch.Tensor | None = None
-            if compiling:
-                if is_copy and src is not None:
-                    src_arg_pre = args[1] if len(args) > 1 else kw.get("src", kw.get("other"))
-                    if isinstance(src_arg_pre, cls) and (
-                        getattr(src_arg_pre, "_topk_geometry", None) is not None
-                        or getattr(src_arg_pre, "v0_layout", None) is not None
-                    ):
+            pre_copy_cpu_flag: torch.Tensor | None = None
+            pre_dst_writeback_sig: torch.Tensor | None = None
+            pre_copy_src_dig: torch.Tensor | None = None
+            pre_copy_exp_dst_dig: torch.Tensor | None = None
+            pre_copy_cur_dst_sig: torch.Tensor | None = None
+            pre_copy_saved_dst_sig: torch.Tensor | None = None
+            pre_copy_cur_src_sig: torch.Tensor | None = None
+            pre_copy_saved_src_sig: torch.Tensor | None = None
+            eager_pre_copy_ok = False
+            if is_copy and src is not None:
+                src_arg_pre = args[1] if len(args) > 1 else kw.get("src", kw.get("other"))
+                src_arg_tagged = isinstance(src_arg_pre, cls) and (
+                    getattr(src_arg_pre, "_topk_geometry", None) is not None
+                    or getattr(src_arg_pre, "v0_layout", None) is not None
+                )
+                same_shape = src_arg_tagged and tuple(src_arg_pre.shape) == tuple(src.shape)
+                same_dev_same_shape = same_shape and src.device == src_arg_pre.device
+                if compiling:
+                    cur_dst_sig = _kv_layout_sig(src)
+                    cur_dst_uid = _kv_tensor_uid(src)
+                    saved_dst_sig = getattr(src, "_kv_layout_sig", None)
+                    if saved_dst_sig is None:
+                        saved_dst_sig = torch.empty(0, dtype=torch.int64)
+                    saved_dst_uid = getattr(src, "_kv_uid", None)
+                    if saved_dst_uid is None:
+                        saved_dst_uid = torch.empty(0, dtype=torch.int64)
+                    prev_wb = getattr(src, "_kv_writeback_sig", None)
+                    if prev_wb is None:
+                        prev_wb = torch.empty(0, dtype=torch.int64)
+                    pre_dst_writeback_sig = _kv_next_writeback_sig(
+                        cur_dst_sig, saved_dst_sig, prev_wb, cur_dst_uid, saved_dst_uid
+                    )
+                    if src_arg_tagged:
+                        cur_src_sig = _kv_layout_sig(src_arg_pre)
+                        saved_src_sig = getattr(src_arg_pre, "_kv_layout_sig", None)
+                        if saved_src_sig is None:
+                            saved_src_sig = torch.empty(0, dtype=torch.int64)
+                        pre_copy_cur_dst_sig = cur_dst_sig
+                        pre_copy_saved_dst_sig = saved_dst_sig
+                        pre_copy_cur_src_sig = cur_src_sig
+                        pre_copy_saved_src_sig = saved_src_sig
                         pre_copy_arg_flag = _compile_kv_flag(src_arg_pre)
-                elif (
-                    not is_inplace_mut
-                    and src is not None
-                    and (
-                        func in _KV_SHAPE_PRESERVING_OPS
-                        or func in _KV_VIEW_OPS
-                        or func in _KV_TRANSPOSE_OPS
-                        or func in _KV_PERMUTE_OPS
-                    )
-                    and (
-                        getattr(src, "_topk_geometry", None) is not None
-                        or getattr(src, "v0_layout", None) is not None
-                    )
-                ):
-                    pre_src_flag = _compile_kv_flag(src)
+                        copy_safe_cpu = _kv_copy_safe_flag(
+                            cur_dst_sig,
+                            pre_dst_writeback_sig,
+                            cur_src_sig,
+                            int(src.element_size()),
+                            int(src_arg_pre.element_size()),
+                            _device_int_id(src.device),
+                            _device_int_id(src_arg_pre.device),
+                        )
+                        src_cpu_flag = getattr(src_arg_pre, "_kv_cpu_flag", None)
+                        if isinstance(src_cpu_flag, torch.Tensor):
+                            pre_copy_cpu_flag = torch.logical_and(src_cpu_flag, copy_safe_cpu)
+                        else:
+                            pre_copy_cpu_flag = copy_safe_cpu
+                        # Keep CPU validity flags host-resident across CPU->CUDA copies (zero H2D scalar copy).
+                        if (
+                            isinstance(pre_copy_arg_flag, torch.Tensor)
+                            and pre_copy_arg_flag.device.type == "cpu"
+                            and src.device.type != "cpu"
+                        ):
+                            pre_copy_cpu_flag = torch.logical_and(pre_copy_cpu_flag, pre_copy_arg_flag)
+                            pre_copy_arg_flag = None
+                        if same_dev_same_shape:
+                            src_pre_det = src_arg_pre.detach()
+                            pre_copy_src_dig = _kv_content_digest(src_pre_det)
+                            pre_copy_exp_dst_dig = (
+                                pre_copy_src_dig
+                                if src_pre_det.dtype == src.dtype
+                                else _kv_content_digest(src_pre_det.to(dtype=src.dtype))
+                            )
+                elif same_shape:
+                    # Validate eager `src_arg_pre` freshness BEFORE `copy_()` runs so disjoint views
+                    # sharing a storage (whose shared `_version` bumps on `dst.copy_(src)`) validate cleanly!
+                    sp = getattr(src_arg_pre, "_kv_data_ptr", None)
+                    sv_pre = getattr(src_arg_pre, "_kv_version", None)
+                    s_sig = getattr(src_arg_pre, "_kv_layout_sig", None)
+                    s_wb = getattr(src_arg_pre, "_kv_writeback_sig", None)
+                    s_dig = getattr(src_arg_pre, "_kv_digest", None)
+                    ok_pre = True
+                    if not _copy_storage_safe(
+                        _kv_layout_sig(src),
+                        _kv_layout_sig(src_arg_pre),
+                        int(src.element_size()),
+                        int(src_arg_pre.element_size()),
+                        _device_int_id(src.device),
+                        _device_int_id(src_arg_pre.device),
+                    ):
+                        ok_pre = False
+                    elif not _eager_kv_valid_flag_ok(src_arg_pre):
+                        ok_pre = False
+                    elif sp is not None and sp < 0:
+                        ok_pre = False
+                    elif not _layout_sig_matches(src_arg_pre, s_sig, s_wb):
+                        ok_pre = False
+                    elif sp is not None and int(src_arg_pre.data_ptr()) != int(sp):
+                        ok_pre = False
+                    elif sv_pre is not None and not src_arg_pre.is_inference() and int(src_arg_pre._version) != int(sv_pre):
+                        ok_pre = False
+                    elif s_dig is None or s_dig.numel() != 4:
+                        ok_pre = False
+                    else:
+                        src_pre_det = src_arg_pre.detach()
+                        pre_dig = _kv_digest_for_check(src_pre_det)
+                        if not bool(torch.all(pre_dig == s_dig.to(device=src_arg_pre.device)).item()):
+                            ok_pre = False
+                        else:
+                            s_inf = getattr(src_arg_pre, "_kv_inf_check", None)
+                            if s_inf is not None:
+                                ref_t, saved_dig = s_inf
+                                cur_dig = _inference_tensor_digest(ref_t)
+                                if isinstance(saved_dig, bytes):
+                                    ok_pre = (cur_dig == saved_dig)
+                                else:
+                                    ok_pre = cur_dig is not None and bool(torch.equal(cur_dig, saved_dig))
+                            if ok_pre and same_dev_same_shape:
+                                pre_copy_src_dig = pre_dig
+                                pre_copy_exp_dst_dig = (
+                                    pre_dig
+                                    if src_pre_det.dtype == src.dtype
+                                    else _kv_digest_for_check(src_pre_det.to(dtype=src.dtype))
+                                )
+                    eager_pre_copy_ok = ok_pre
+            elif (
+                compiling
+                and not is_inplace_mut
+                and src is not None
+                and (
+                    func in _KV_SHAPE_PRESERVING_OPS
+                    or func in _KV_VIEW_OPS
+                    or func in _KV_TRANSPOSE_OPS
+                    or func in _KV_PERMUTE_OPS
+                )
+                and (
+                    getattr(src, "_topk_geometry", None) is not None
+                    or getattr(src, "v0_layout", None) is not None
+                )
+            ):
+                pre_src_flag = _compile_kv_flag(src)
 
             res = func(*args, **kw)
 
@@ -7491,6 +8213,7 @@ class _TaggedKVTensor(torch.Tensor):
             if is_copy and src is not None:
                 src_arg = args[1] if len(args) > 1 else kw.get("src", kw.get("other"))
                 can_adopt = False
+                eager_post_dst_dig: torch.Tensor | None = None
                 if isinstance(src_arg, cls) and tuple(src_arg.shape) == tuple(src.shape):
                     src_box = getattr(src_arg, "_kv_epoch_box", None)
                     src_ep = getattr(src_arg, "_kv_my_epoch", 0)
@@ -7502,28 +8225,15 @@ class _TaggedKVTensor(torch.Tensor):
                         and not (sv is not None and sv < 0)
                     )
                     if sv_ok and not compiling:
-                        sp = getattr(src_arg, "_kv_data_ptr", None)
-                        s_sent = getattr(src_arg, "_kv_sentinel", None)
-                        s_dig = getattr(src_arg, "_kv_digest", None)
-                        if sp is not None and sp < 0:
+                        if not eager_pre_copy_ok:
                             sv_ok = False
-                        elif s_sent is not None and not _same_storage_layout(src_arg, s_sent):
-                            sv_ok = False
-                        elif sp is not None and int(src_arg.data_ptr()) != int(sp):
-                            sv_ok = False
-                        elif sv is not None and not src_arg.is_inference() and int(src_arg._version) != int(sv):
-                            sv_ok = False
-                        elif s_dig is not None and s_dig.numel() == 16 and not bool(torch.equal(_kv_content_digest(src_arg), s_dig)):
-                            sv_ok = False
-                        else:
-                            s_inf = getattr(src_arg, "_kv_inf_check", None)
-                            if s_inf is not None:
-                                ref_t, saved_dig = s_inf
-                                cur_dig = _inference_tensor_digest(ref_t)
-                                if isinstance(saved_dig, bytes):
-                                    sv_ok = (cur_dig == saved_dig)
-                                else:
-                                    sv_ok = cur_dig is not None and bool(torch.equal(cur_dig, saved_dig))
+                        elif pre_copy_src_dig is not None and pre_copy_exp_dst_dig is not None:
+                            post_src_dig = _kv_digest_for_check(src_arg)
+                            eager_post_dst_dig = _kv_digest_for_check(src)
+                            if not bool(torch.all(post_src_dig == pre_copy_src_dig).item()) or not bool(
+                                torch.all(eager_post_dst_dig == pre_copy_exp_dst_dig).item()
+                            ):
+                                sv_ok = False
                     src_perm = getattr(src_arg, "_axis_perm", None)
                     src_orig = getattr(src_arg, "_orig_shape", None)
                     src_geom = getattr(src_arg, "_topk_geometry", None)
@@ -7549,18 +8259,76 @@ class _TaggedKVTensor(torch.Tensor):
                     src._orig_shape = getattr(src_arg, "_orig_shape", None)
                     src._axis_perm = None
                     src._kv_invalidated = False
-                    src._kv_digest = _kv_content_digest(src)
+                    src._kv_layout_sig = _kv_layout_sig(src)
+                    post_dst_dig = (
+                        eager_post_dst_dig if (not compiling and eager_post_dst_dig is not None) else _kv_content_digest(src)
+                    )
+                    src._kv_digest = post_dst_dig
                     if compiling:
-                        cur_v = getattr(src, "_kv_version", None)
-                        src._kv_version = (int(cur_v) + 1) if (cur_v is not None and cur_v >= 0) else 1
+                        # `_kv_content_digest` produces a device-resident 256-bit raw-bit digest
+                        # (zero host sync), while `_kv_writeback_sig` tracks AOT writeback versions,
+                        # `_kv_cpu_flag` tracks CPU-side safety flags (zero H2D copy), and
+                        # `preserved_ok` verifies content preservation across shared-memory mappings.
+                        src._kv_writeback_sig = pre_dst_writeback_sig
+                        src._kv_uid = _kv_tensor_uid(src)
+                        src._kv_version = None
                         src._kv_data_ptr = None
+                        src._kv_storage_pin = None
                         src._kv_inf_check = None
-                        src._kv_valid_flag = pre_copy_arg_flag
+                        valid_flag = pre_copy_arg_flag
+                        if (
+                            pre_copy_src_dig is not None
+                            and pre_copy_cur_dst_sig is not None
+                            and pre_copy_saved_dst_sig is not None
+                            and pre_copy_cur_src_sig is not None
+                            and pre_copy_saved_src_sig is not None
+                        ):
+                            saved_src_dig = getattr(src_arg, "_kv_digest", None)
+                            prev_src_vf = getattr(src_arg, "_kv_valid_flag", None)
+                            if (
+                                isinstance(saved_src_dig, torch.Tensor)
+                                and saved_src_dig.numel() == 4
+                                and not (isinstance(prev_src_vf, bool) and not prev_src_vf)
+                            ):
+                                synth_ok = _kv_synth_base_flag(
+                                    pre_copy_cur_src_sig,
+                                    pre_copy_saved_src_sig,
+                                    pre_copy_cur_dst_sig,
+                                    pre_copy_saved_dst_sig,
+                                    src._kv_layout_sig,
+                                    pre_copy_src_dig,
+                                    saved_src_dig,
+                                )
+                                if isinstance(prev_src_vf, torch.Tensor) and prev_src_vf.device == synth_ok.device:
+                                    synth_ok = torch.logical_and(synth_ok, prev_src_vf)
+                                elif isinstance(prev_src_vf, torch.Tensor):
+                                    synth_ok = torch.zeros((), dtype=torch.bool, device=synth_ok.device)
+                                valid_flag = (
+                                    synth_ok
+                                    if valid_flag is None
+                                    else torch.logical_or(valid_flag, synth_ok)
+                                )
+                        if pre_copy_src_dig is not None and pre_copy_exp_dst_dig is not None:
+                            post_src_dig_c = _kv_content_digest_after(src_arg.detach(), src.detach())
+                            preserved_ok = torch.logical_and(
+                                torch.all(post_dst_dig == pre_copy_exp_dst_dig),
+                                torch.all(post_src_dig_c == pre_copy_src_dig),
+                            )
+                            valid_flag = (
+                                preserved_ok
+                                if valid_flag is None
+                                else torch.logical_and(valid_flag, preserved_ok)
+                            )
+                        src._kv_valid_flag = valid_flag
+                        src._kv_cpu_flag = pre_copy_cpu_flag
                     else:
+                        src._kv_writeback_sig = None
+                        src._kv_uid = None
                         src._kv_version = None if src.is_inference() else int(src._version)
                         src._kv_data_ptr = int(src.data_ptr())
-                        src._kv_sentinel = src.as_subclass(torch.Tensor).detach()
+                        src._kv_storage_pin = src.untyped_storage()
                         src._kv_valid_flag = None
+                        src._kv_cpu_flag = None
                         if src.is_inference():
                             raw_ref = src.as_subclass(torch.Tensor).detach()
                             src._kv_inf_check = (raw_ref, _inference_tensor_digest(raw_ref))
@@ -7580,37 +8348,42 @@ class _TaggedKVTensor(torch.Tensor):
 
             # Never propagate provenance from a tensor whose metadata was already invalidated!
             if getattr(src, "_kv_invalidated", False):
-                return res
+                return res.as_subclass(torch.Tensor) if (not compiling and isinstance(res, cls)) else res
             src_box = getattr(src, "_kv_epoch_box", None)
             src_ep = getattr(src, "_kv_my_epoch", 0)
             if src_box is not None and (src_ep < 0 or src_box[0] != src_ep):
-                return res
+                return res.as_subclass(torch.Tensor) if (not compiling and isinstance(res, cls)) else res
             src_ver = getattr(src, "_kv_version", None)
             if src_ver is not None and src_ver < 0:
-                return res
+                return res.as_subclass(torch.Tensor) if (not compiling and isinstance(res, cls)) else res
             if not compiling:
+                if not _eager_kv_valid_flag_ok(src):
+                    return res.as_subclass(torch.Tensor) if isinstance(res, cls) else res
                 src_ptr = getattr(src, "_kv_data_ptr", None)
                 if src_ptr is not None and src_ptr < 0:
-                    return res
-                s_sent = getattr(src, "_kv_sentinel", None)
-                if s_sent is not None and not _same_storage_layout(src, s_sent):
-                    return res
+                    return res.as_subclass(torch.Tensor) if isinstance(res, cls) else res
+                s_sig = getattr(src, "_kv_layout_sig", None)
+                s_wb = getattr(src, "_kv_writeback_sig", None)
+                if not _layout_sig_matches(src, s_sig, s_wb):
+                    return res.as_subclass(torch.Tensor) if isinstance(res, cls) else res
                 if src_ptr is not None and int(src.data_ptr()) != int(src_ptr):
-                    return res
+                    return res.as_subclass(torch.Tensor) if isinstance(res, cls) else res
                 if src_ver is not None and not src.is_inference() and int(src._version) != int(src_ver):
-                    return res
+                    return res.as_subclass(torch.Tensor) if isinstance(res, cls) else res
                 s_dig = getattr(src, "_kv_digest", None)
-                if s_dig is not None and s_dig.numel() == 16 and not bool(torch.equal(_kv_content_digest(src), s_dig)):
-                    return res
+                if s_dig is None or s_dig.numel() != 4:
+                    return res.as_subclass(torch.Tensor) if isinstance(res, cls) else res
+                if not bool(torch.all(_kv_digest_for_check(src) == s_dig.to(device=src.device)).item()):
+                    return res.as_subclass(torch.Tensor) if isinstance(res, cls) else res
                 s_inf = getattr(src, "_kv_inf_check", None)
                 if s_inf is not None:
                     ref_t, saved_dig = s_inf
                     cur_dig = _inference_tensor_digest(ref_t)
                     if isinstance(saved_dig, bytes):
                         if cur_dig != saved_dig:
-                            return res
+                            return res.as_subclass(torch.Tensor) if isinstance(res, cls) else res
                     elif cur_dig is None or not bool(torch.equal(cur_dig, saved_dig)):
-                        return res
+                        return res.as_subclass(torch.Tensor) if isinstance(res, cls) else res
 
             geom = getattr(src, "_topk_geometry", None)
             layout = getattr(src, "v0_layout", None)
@@ -7625,7 +8398,12 @@ class _TaggedKVTensor(torch.Tensor):
                 *,
                 o_orig_shape: tuple[int, ...] | None,
                 o_perm: tuple[int, ...] | None,
-                is_alias: bool,
+                shares_epoch: bool,
+                check_wb_alias: bool,
+                op_kind: int = 0,
+                arg0: int = 0,
+                arg1: int = 0,
+                perm_dims: list[int] | None = None,
             ) -> "_TaggedKVTensor":
                 out = out_t.as_subclass(cls)
                 out._topk_geometry = geom
@@ -7634,26 +8412,51 @@ class _TaggedKVTensor(torch.Tensor):
                 out._axis_perm = o_perm
                 out._kv_invalidated = False
                 out._kv_digest = _kv_content_digest(out_t)
+                out._kv_layout_sig = _kv_layout_sig(out_t)
+                out._kv_writeback_sig = None
                 if compiling:
-                    if is_alias:
+                    if shares_epoch:
                         out._kv_epoch_box = src_box if src_box is not None else [0]
                         out._kv_my_epoch = out._kv_epoch_box[0]
-                        # Only inherit `src._kv_sentinel` when shape/stride/layout are unchanged;
-                        # view/transpose/permute outputs are created inside compile (`.data =` disallowed).
-                        out._kv_sentinel = (
-                            getattr(src, "_kv_sentinel", None)
-                            if (func in (torch.Tensor.detach, torch.detach, torch.Tensor.requires_grad_))
-                            else None
-                        )
-                        out._kv_version = src_ver
                     else:
                         out._kv_epoch_box = [0]
                         out._kv_my_epoch = 0
-                        out._kv_sentinel = None
-                        out._kv_version = 0
+                    if check_wb_alias:
+                        src_wb = getattr(src, "_kv_writeback_sig", None)
+                        if src_wb is not None and src_wb.numel() >= 6:
+                            src_saved_s = getattr(src, "_kv_layout_sig", None)
+                            if src_saved_s is None:
+                                src_saved_s = torch.empty(0, dtype=torch.int64)
+                            out._kv_writeback_sig = _kv_alias_writeback_sig(
+                                out._kv_layout_sig,
+                                src_saved_s,
+                                src_wb,
+                                int(op_kind),
+                                int(arg0),
+                                int(arg1),
+                                list(perm_dims) if perm_dims is not None else [],
+                            )
+                    # `_kv_layout_sig` captures the exact runtime `_version` (e.g. `1` for autograd.Function outputs).
+                    out._kv_version = None
                     out._kv_data_ptr = None
+                    out._kv_storage_pin = None
                     out._kv_inf_check = None
-                    out._kv_valid_flag = pre_src_flag
+                    out_vflag = pre_src_flag
+                    out_cflag = getattr(src, "_kv_cpu_flag", None)
+                    if (
+                        isinstance(out_vflag, torch.Tensor)
+                        and out_vflag.device.type == "cpu"
+                        and out_t.device.type != "cpu"
+                    ):
+                        out_cflag = (
+                            torch.logical_and(out_cflag, out_vflag)
+                            if isinstance(out_cflag, torch.Tensor)
+                            else out_vflag
+                        )
+                        out_vflag = None
+                    out._kv_valid_flag = out_vflag
+                    out._kv_cpu_flag = out_cflag
+                    out._kv_uid = None
                 else:
                     same_stor = int(out_t.untyped_storage().data_ptr()) == int(src.untyped_storage().data_ptr())
                     if same_stor and src_box is not None:
@@ -7662,11 +8465,12 @@ class _TaggedKVTensor(torch.Tensor):
                     else:
                         out._kv_epoch_box = [0]
                         out._kv_my_epoch = 0
-                    # Always record `out`'s own exact (storage, offset, stride, shape) sentinel!
-                    out._kv_sentinel = out_t.detach()
+                    out._kv_storage_pin = out_t.untyped_storage()
                     out._kv_version = None if out.is_inference() else int(out._version)
                     out._kv_data_ptr = int(out.data_ptr())
                     out._kv_valid_flag = None
+                    out._kv_cpu_flag = None
+                    out._kv_uid = None
                     if out.is_inference():
                         if same_stor and getattr(src, "_kv_inf_check", None) is not None:
                             out._kv_inf_check = getattr(src, "_kv_inf_check", None)
@@ -7679,35 +8483,99 @@ class _TaggedKVTensor(torch.Tensor):
 
             if func in _KV_SHAPE_PRESERVING_OPS and tuple(res.shape) == tuple(src.shape):
                 if func in (torch.Tensor.clone, torch.clone):
-                    alias_flag = False
+                    shares_ep = False
+                    check_wb = False
                 elif func in (torch.Tensor.detach, torch.detach, torch.Tensor.requires_grad_):
-                    alias_flag = True
+                    shares_ep = True
+                    check_wb = True
                 elif func is torch.Tensor.contiguous:
-                    alias_flag = bool(src.is_contiguous())
+                    mf_c = kw.get("memory_format", args[1] if len(args) > 1 else torch.contiguous_format)
+                    shares_ep = bool(src.is_contiguous(memory_format=mf_c))
+                    check_wb = True
                 else:
-                    alias_flag = (res.dtype == src.dtype and res.device == src.device and not bool(kw.get("copy", False)))
-                return _attach_meta(res, o_orig_shape=orig_shape, o_perm=perm, is_alias=alias_flag)
+                    # `.to(...)` / `.type(...)` / `.float()` / `.double()` / `.half()` / `.bfloat16()` /
+                    # `.cpu()` / `.cuda()` / `.type_as(...)`: only aliases when dtype, device, copy=False,
+                    # and requested memory_format all already match `src`.
+                    copy_req = bool(kw.get("copy", False))
+                    if not copy_req and func is torch.Tensor.to:
+                        if len(args) >= 4 and isinstance(args[1], (torch.dtype, torch.Tensor)):
+                            copy_req = bool(args[3])
+                        elif len(args) >= 5:
+                            copy_req = bool(args[4])
+                    mf_to = kw.get("memory_format", torch.preserve_format)
+                    mf_ok = (
+                        mf_to is None
+                        or mf_to == torch.preserve_format
+                        or bool(src.is_contiguous(memory_format=mf_to))
+                    )
+                    shares_ep = (
+                        res.dtype == src.dtype
+                        and res.device == src.device
+                        and (not copy_req)
+                        and mf_ok
+                    )
+                    check_wb = True
+                return _attach_meta(
+                    res,
+                    o_orig_shape=orig_shape,
+                    o_perm=perm,
+                    shares_epoch=shares_ep,
+                    check_wb_alias=check_wb,
+                    op_kind=0,
+                )
 
             if func in _KV_VIEW_OPS:
                 o_orig = orig_shape if orig_shape is not None else tuple(src.shape)
                 # Viewing/reshaping while transposed scrambles axis order permanently.
                 o_perm = None if perm is None else (-1,)
-                alias_flag = True if func is torch.Tensor.view else bool(src.is_contiguous())
-                return _attach_meta(res, o_orig_shape=o_orig, o_perm=o_perm, is_alias=alias_flag)
+                if func is torch.Tensor.view:
+                    shares_ep_v = True
+                elif tuple(res.shape) == tuple(src.shape) or bool(src.is_contiguous()):
+                    shares_ep_v = True
+                elif all(not isinstance(x, torch.SymInt) for x in (*src.shape, *src.stride(), *res.shape)):
+                    try:
+                        _m_view = torch.empty_strided(
+                            tuple(int(x) for x in src.shape),
+                            tuple(int(x) for x in src.stride()),
+                            device="meta",
+                        )
+                        _m_view.view(tuple(int(x) for x in res.shape))
+                        shares_ep_v = True
+                    except RuntimeError:
+                        shares_ep_v = False
+                else:
+                    shares_ep_v = True
+                return _attach_meta(
+                    res,
+                    o_orig_shape=o_orig,
+                    o_perm=o_perm,
+                    shares_epoch=shares_ep_v,
+                    check_wb_alias=True,
+                    op_kind=1,
+                )
 
             if func in _KV_TRANSPOSE_OPS and res.ndim == ndim:
                 d0 = kw.get("dim0", kw.get("axis0", args[1] if len(args) > 1 else None))
                 d1 = kw.get("dim1", kw.get("axis1", args[2] if len(args) > 2 else None))
                 if d0 is not None and d1 is not None:
+                    i0 = int(d0) % ndim
+                    i1 = int(d1) % ndim
                     if perm == (-1,):
                         new_perm: tuple[int, ...] | None = (-1,)
                     else:
-                        i0 = int(d0) % ndim
-                        i1 = int(d1) % ndim
                         cur = list(range(ndim)) if perm is None else list(perm)
                         cur[i0], cur[i1] = cur[i1], cur[i0]
                         new_perm = None if tuple(cur) == tuple(range(ndim)) else tuple(cur)
-                    return _attach_meta(res, o_orig_shape=orig_shape, o_perm=new_perm, is_alias=True)
+                    return _attach_meta(
+                        res,
+                        o_orig_shape=orig_shape,
+                        o_perm=new_perm,
+                        shares_epoch=True,
+                        check_wb_alias=True,
+                        op_kind=2,
+                        arg0=i0,
+                        arg1=i1,
+                    )
 
             if func in _KV_PERMUTE_OPS and res.ndim == ndim:
                 if "dims" in kw:
@@ -7717,13 +8585,22 @@ class _TaggedKVTensor(torch.Tensor):
                 else:
                     dims_arg = args[1:]
                 if len(dims_arg) == ndim:
+                    perm_list = [int(d) % ndim for d in dims_arg]
                     if perm == (-1,):
                         new_perm = (-1,)
                     else:
                         cur = list(range(ndim)) if perm is None else list(perm)
-                        composed = tuple(cur[int(d) % ndim] for d in dims_arg)
+                        composed = tuple(cur[p] for p in perm_list)
                         new_perm = None if composed == tuple(range(ndim)) else composed
-                    return _attach_meta(res, o_orig_shape=orig_shape, o_perm=new_perm, is_alias=True)
+                    return _attach_meta(
+                        res,
+                        o_orig_shape=orig_shape,
+                        o_perm=new_perm,
+                        shares_epoch=True,
+                        check_wb_alias=True,
+                        op_kind=3,
+                        perm_dims=perm_list,
+                    )
 
             return res
 
@@ -7757,17 +8634,22 @@ def _tag_kv_tensor(
         tagged._kv_epoch_box = [0]
         tagged._kv_my_epoch = 0
         tagged._kv_valid_flag = None
+        tagged._kv_cpu_flag = None
+        tagged._kv_uid = None
         tagged._kv_digest = _kv_content_digest(t)
+        tagged._kv_layout_sig = _kv_layout_sig(t)
+        tagged._kv_writeback_sig = None
         if compiling:
-            tagged._kv_version = 0
+            # `_kv_layout_sig` captures exact runtime `_version` (works for both 0 and autograd.Function 1).
+            tagged._kv_version = None
             tagged._kv_data_ptr = None
-            tagged._kv_sentinel = None
+            tagged._kv_storage_pin = None
             tagged._kv_inf_check = None
         else:
             tagged._kv_version = None if tagged.is_inference() else int(tagged._version)
             tagged._kv_data_ptr = int(tagged.data_ptr())
+            tagged._kv_storage_pin = t.untyped_storage()
             raw_ref = t.detach()
-            tagged._kv_sentinel = raw_ref
             tagged._kv_inf_check = (raw_ref, _inference_tensor_digest(raw_ref)) if tagged.is_inference() else None
         return tagged
 
@@ -8151,7 +9033,7 @@ class FlashAttention3D(nn.Module, _RoPECacheMixin):
         # Validate explicit layout allowlist, canonical provenance, and tag conflicts BEFORE any
         # `topk_idx is None` / empty early return so equal-width packed residuals can NEVER be pooled as dense!
         _check_canonical_kv_provenance(v0_resid, label="v0_resid")
-        geometry, tag_layout = _read_kv_meta(v0_resid)
+        geometry, tag_layout, v0_guarded = _read_kv_meta_guarded(v0_resid)
         if v0_layout is not None and tag_layout is not None and v0_layout != tag_layout:
             raise ValueError(
                 f"Explicit v0_layout={v0_layout!r} conflicts with verified v0_resid layout={tag_layout!r}"
@@ -8159,7 +9041,7 @@ class FlashAttention3D(nn.Module, _RoPECacheMixin):
         layout = v0_layout if v0_layout is not None else tag_layout
         if layout not in _VALID_INTERNAL_V0_LAYOUTS:
             raise ValueError(f"Unsupported v0_layout: {layout!r}")
-        v0_raw = _unwrap_kv_tensor(v0_resid)
+        v0_raw = _unwrap_kv_tensor(v0_guarded)
         assert v0_raw is not None
 
         if T <= 1 or topk_idx is None or topk_idx.numel() == 0:
@@ -8212,8 +9094,13 @@ class FlashAttention3D(nn.Module, _RoPECacheMixin):
         if layout == "packed_topk":
             if L_v0 != L_topk:
                 raise ValueError(f"Packed v0_resid length {L_v0} != expected {L_topk}")
-            if isinstance(v0_resid, _TaggedKVTensor) and geometry == out_geom and tag_layout == "packed_topk":
-                return v0_resid
+            if (
+                not torch.compiler.is_compiling()
+                and isinstance(v0_guarded, _TaggedKVTensor)
+                and geometry == out_geom
+                and tag_layout == "packed_topk"
+            ):
+                return v0_guarded
             return _tag_kv_tensor(v0_raw, geometry=out_geom, layout="packed_topk")
         if layout == "dense":
             if L_v0 != L_full:
@@ -8458,13 +9345,19 @@ class FlashAttention3D(nn.Module, _RoPECacheMixin):
         L: int,
         L_kv: int,
         v0_validated_by_forward: bool = False,
-    ) -> None:
+        guard_output: bool = False,
+        defer_compile_guard: bool = False,
+    ) -> torch.Tensor | None:
         """Shared `v0_resid` layout validation for both `forward()` and fused `_forward_from_qkv()`."""
         _validate_explicit_v0_layout(v0_layout)
         if v0_resid is None:
-            return
+            return None
         _check_canonical_kv_provenance(v0_resid, label="v0_resid")
-        v0_geom, tag_layout = _read_kv_meta(v0_resid)
+        if guard_output:
+            v0_geom, tag_layout, v0_guarded = _read_kv_meta_guarded(v0_resid)
+        else:
+            v0_geom, tag_layout = _read_kv_meta(v0_resid, enforce_compile_runtime=not defer_compile_guard)
+            v0_guarded = v0_resid
         if v0_layout is not None and tag_layout is not None and v0_layout != tag_layout:
             raise ValueError(
                 f"Explicit v0_layout={v0_layout!r} conflicts with verified v0_resid layout={tag_layout!r}"
@@ -8491,6 +9384,7 @@ class FlashAttention3D(nn.Module, _RoPECacheMixin):
                     raise ValueError("Packed v0_resid geometry differs from the current TopK layout")
             elif v0_eff_layout in ("dense", "asym_pool"):
                 raise ValueError(f"{v0_eff_layout} v0_resid cannot be blended directly into packed_topk values")
+        return _unwrap_kv_tensor(v0_guarded) if guard_output else v0_guarded
 
     def _forward_from_qkv(
         self,
@@ -8556,7 +9450,7 @@ class FlashAttention3D(nn.Module, _RoPECacheMixin):
             allowed = self._dense_causal_mask(thw, n_prefix_tokens, L, q_flat.device)
             attn_mask = self._restrict_mask(attn_mask, allowed)
         # Validate `v0_resid` layout BEFORE unwrapping so fused QKV entry points cannot bypass checks!
-        self._validate_v0_resid_layout(
+        v0_resid = self._validate_v0_resid_layout(
             v0_resid,
             v0_layout=v0_layout,
             packed_topk=packed_topk,
@@ -8566,8 +9460,8 @@ class FlashAttention3D(nn.Module, _RoPECacheMixin):
             L=L,
             L_kv=L_kv,
             v0_validated_by_forward=_v0_validated_by_forward,
+            guard_output=True,
         )
-        v0_resid = _unwrap_kv_tensor(v0_resid)
 
         def returned_kv(k_ret: torch.Tensor, v_ret: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
             # Keep the two-tensor API, preserving producer geometry/layout across safe transforms.
@@ -8796,13 +9690,18 @@ class FlashAttention3D(nn.Module, _RoPECacheMixin):
                     attn_mask, thw=thw, n_prefix_tokens=n_prefix_tokens, L=L, L_kv=int(k.shape[1])
                 )
             )
+            k_for_sdpa: torch.Tensor = k
+            v_for_sdpa: torch.Tensor = v
             if causal_req or any_causal_mask:
                 # Validate BOTH k and v independently (never allow one tagged tensor to stamp
                 # provenance onto an untagged peer!).
                 _check_canonical_kv_provenance(k, label="external_kv[0]")
                 _check_canonical_kv_provenance(v, label="external_kv[1]")
-                k_geometry, k_layout = _read_kv_meta(k)
-                v_geometry, v_layout = _read_kv_meta(v)
+                k_geometry, k_layout, k_guarded = _read_kv_meta_guarded(k)
+                v_geometry, v_layout, v_guarded = _read_kv_meta_guarded(v)
+                assert k_guarded is not None and v_guarded is not None
+                k_for_sdpa = k_guarded
+                v_for_sdpa = v_guarded
                 k_has_meta = (k_geometry is not None) or (k_layout is not None)
                 v_has_meta = (v_geometry is not None) or (v_layout is not None)
                 if not (k_has_meta and v_has_meta):
@@ -8848,8 +9747,8 @@ class FlashAttention3D(nn.Module, _RoPECacheMixin):
                     if causal_req and attn_mask is not None:
                         allowed = self._dense_causal_mask(thw, n_prefix_tokens, L, x.device)
                         attn_mask = self._restrict_mask(attn_mask, allowed)
-            k_raw = _unwrap_kv_tensor(k)
-            v_raw = _unwrap_kv_tensor(v)
+            k_raw = _unwrap_kv_tensor(k_for_sdpa)
+            v_raw = _unwrap_kv_tensor(v_for_sdpa)
             assert k_raw is not None and v_raw is not None
             attn_out = F.scaled_dot_product_attention(
                 q.transpose(1, 2),
@@ -8916,6 +9815,7 @@ class FlashAttention3D(nn.Module, _RoPECacheMixin):
             L=L,
             L_kv=L_kv_cur,
             v0_validated_by_forward=bool(use_asym and use_topk),
+            defer_compile_guard=True,
         )
         eff_v0_resid = v0_resid
         if use_asym:

@@ -30,8 +30,11 @@ from collections import Counter
 import contextlib
 from dataclasses import asdict, dataclass, field, is_dataclass
 import hashlib
+import inspect
+import itertools
 import json
 import math
+import operator
 import os
 from pathlib import Path
 import threading
@@ -84,8 +87,8 @@ def add_graft_arguments(p: argparse.ArgumentParser) -> None:
         "--objbank-mode",
         type=str,
         default="none",
-        choices=("none", "prompt_parts", "pos_bank", "pos_provisional_drm", "pos_drm_presence", "decoder_compic2"),
-        help="PR-2 Object-Bank ablation switch (none=A0, prompt_parts=A1a, pos_bank=A1b, pos_provisional_drm=A1c, pos_drm_presence=A1d, decoder_compic2=A2)",
+        choices=("none", "writer_aux_only", "prompt_parts", "pos_bank", "pos_provisional_drm", "pos_drm_presence", "decoder_compic2"),
+        help="PR-2 Object-Bank ablation switch (none=A0, writer_aux_only=train-only writer aux w/ 0 residual & no cross-window state, prompt_parts=A1a, pos_bank=A1b, pos_provisional_drm=A1c, pos_drm_presence=A1d, decoder_compic2=A2)",
     )
     p.add_argument("--objbank-dim", type=int, default=128, help="Object-Bank descriptor bottleneck width (default: 128)")
     p.add_argument(
@@ -159,6 +162,18 @@ def add_graft_arguments(p: argparse.ArgumentParser) -> None:
         type=float,
         default=None,
         help="Optional override for provisional negative read weight (default: 0.0 when --objbank-v11-gates else 0.15)",
+    )
+    p.add_argument(
+        "--objbank-zero-residual",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="PR-2H opt-in: keep encoder/writer/admission + writer_aux active while hard-zeroing delta_x_bk and disabling cross-window bank carry (default: False)",
+    )
+    p.add_argument(
+        "--objbank-cosine-attn",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="PR-2H opt-in: normalized Q/K cosine cross-attention with learned per-head log-temperature init log(8.0) in RevisedTBank1MidBranch (default: False)",
     )
     p.add_argument(
         "--chunk-carry-frac",
@@ -1789,12 +1804,16 @@ class ChunkStreamKey:
 
     @classmethod
     def from_tuple(cls, tup: Sequence[Any]) -> "ChunkStreamKey":
+        if not isinstance(tup, (tuple, list)) or len(tup) != 5:
+            raise ValueError("ChunkStreamKey tuple must have exact arity 5")
+        if not isinstance(tup[0], str):
+            raise ValueError("ChunkStreamKey video_id must be a string")
         return cls(
-            video_id=str(tup[0]),
-            obj_id=int(tup[1]),
-            aug_id=int(tup[2]),
-            rank=int(tup[3]),
-            stream_idx=int(tup[4]),
+            video_id=tup[0],
+            obj_id=_require_strict_int(tup[1], "ChunkStreamKey obj_id must be an integer"),
+            aug_id=_require_strict_int(tup[2], "ChunkStreamKey aug_id must be an integer"),
+            rank=_require_strict_int(tup[3], "ChunkStreamKey rank must be an integer"),
+            stream_idx=_require_strict_int(tup[4], "ChunkStreamKey stream_idx must be an integer"),
         )
 
 
@@ -2071,24 +2090,45 @@ class SequentialChunkCarryManager:
         }
 
     def load_state_dict(self, state: Mapping[str, Any]) -> None:
-        if int(state.get("rank", self.rank)) != self.rank:
+        saved_rank = _require_strict_int(state.get("rank", self.rank), "Carry manager rank invalid on resume")
+        if saved_rank != self.rank:
             raise ValueError(
                 f"Carry manager rank mismatch: saved={state.get('rank')} vs current={self.rank}"
             )
-        self.clear()
-        self.num_commits = int(state.get("num_commits", 0))
-        self.num_rollbacks = int(state.get("num_rollbacks", 0))
+        num_commits = _require_strict_int(
+            state.get("num_commits", 0), "Carry manager num_commits invalid on resume"
+        )
+        num_rollbacks = _require_strict_int(
+            state.get("num_rollbacks", 0), "Carry manager num_rollbacks invalid on resume"
+        )
+        if num_commits < 0 or num_rollbacks < 0:
+            raise ValueError("Carry manager counters must be non-negative")
+        parsed_entries: list[tuple[ChunkStreamKey, CarriedStreamEntry]] = []
         for raw_ent in state.get("entries", ()):
             key = ChunkStreamKey.from_tuple(raw_ent["key"])
             self._validate_key_rank(key)
-            self._committed[key] = CarriedStreamEntry(
-                key=key,
-                orig_prompt_mask=raw_ent["orig_prompt_mask"].detach().clone(),
-                bank_state=clone_detached_tree(raw_ent.get("bank_state")),
-                chunk_idx=int(raw_ent["chunk_idx"]),
-                last_timestamp=int(raw_ent["last_timestamp"]),
-                updated_at_step=int(raw_ent["updated_at_step"]),
+            parsed_entries.append(
+                (
+                    key,
+                    CarriedStreamEntry(
+                        key=key,
+                        orig_prompt_mask=raw_ent["orig_prompt_mask"].detach().clone(),
+                        bank_state=clone_detached_tree(raw_ent.get("bank_state")),
+                        chunk_idx=_require_strict_int(raw_ent["chunk_idx"], "Carry entry chunk_idx invalid"),
+                        last_timestamp=_require_strict_int(
+                            raw_ent["last_timestamp"], "Carry entry last_timestamp invalid"
+                        ),
+                        updated_at_step=_require_strict_int(
+                            raw_ent["updated_at_step"], "Carry entry updated_at_step invalid"
+                        ),
+                    ),
+                )
             )
+        self.clear()
+        self.num_commits = num_commits
+        self.num_rollbacks = num_rollbacks
+        for key, ent in parsed_entries:
+            self._committed[key] = ent
 
 
 @dataclass(frozen=True)
@@ -2118,6 +2158,53 @@ def _episode_length(t: int, chunks: int, frontier: int) -> int:
     if not isinstance(frontier, int) or not 0 <= frontier < t:
         raise ValueError(f"Expected 0 <= frontier < {t}, got {frontier}")
     return t + (chunks - 1) * (frontier or t)
+
+
+def _build_episode_chunks(
+    run_start: int,
+    total_f: int,
+    *,
+    t_len: int,
+    num_chunks: int,
+    frontier: int,
+    absolute_runs: bool,
+) -> tuple[tuple[int, ...], ...]:
+    """Deterministically build the exact chunk index schedule for a run `(run_start, total_f)`."""
+    ep_len = _episode_length(t_len, num_chunks, frontier)
+    if total_f < ep_len:
+        raise ValueError(f"Run span {total_f} < required episode length {ep_len}")
+
+    def spread(lo: int, hi: int, length: int) -> tuple[int, ...]:
+        pts = torch.linspace(float(lo), float(hi), steps=length).round().to(torch.int64).tolist()
+        for j in range(1, length):
+            pts[j] = max(pts[j], pts[j - 1] + 1)
+        return tuple(pts)
+
+    if frontier:
+        pts = spread(run_start, run_start + total_f - 1, ep_len)
+        return tuple(
+            (pts[0],) + pts[c * frontier + 1 : c * frontier + t_len]
+            for c in range(num_chunks)
+        )
+    span = total_f // num_chunks
+    if absolute_runs:
+        return tuple(
+            (run_start,)
+            + spread(
+                run_start + c * span,
+                run_start + (total_f if c == num_chunks - 1 else (c + 1) * span) - 1,
+                t_len,
+            )[1:]
+            for c in range(num_chunks)
+        )
+    return tuple(
+        spread(
+            c * span,
+            (total_f if c == num_chunks - 1 else (c + 1) * span) - 1,
+            t_len,
+        )
+        for c in range(num_chunks)
+    )
 
 
 @dataclass(frozen=True)
@@ -2194,6 +2281,9 @@ class MatchedSequentialChunkSampler:
                 self._domain_pools[multi] = (tuple(groups.values()), weights / weights.sum())
 
         self._cursor: int = 0
+        self._last_chunk_idx: int | None = None
+        self._quota_resets: int = 0
+        self._reset_cursors: list[int] = []
         self._active_episodes: dict[int, tuple[VideoObjectRecord, int, int, tuple[tuple[int, ...], ...]]] = {}
 
     def _draw_episode(
@@ -2235,33 +2325,15 @@ class MatchedSequentialChunkSampler:
         else:
             run_start, total_f = 0, int(rec.num_frames)
 
-        def spread(lo: int, hi: int, length: int) -> tuple[int, ...]:
-            pts = torch.linspace(float(lo), float(hi), steps=length).round().to(torch.int64).tolist()
-            for j in range(1, length):
-                pts[j] = max(pts[j], pts[j - 1] + 1)
-            return tuple(pts)
-
-        if self.frontier:
-            pts = spread(run_start, run_start + total_f - 1, ep_len)
-            chunks = [(pts[0],) + pts[c * self.frontier + 1:c * self.frontier + self.t_len]
-                      for c in range(n_c)]
-        else:
-            span = total_f // n_c
-            if rec.valid_runs:
-                chunks = [
-                    (run_start,) + spread(
-                        run_start + c * span,
-                        run_start + (total_f if c == n_c - 1 else (c + 1) * span) - 1,
-                        self.t_len,
-                    )[1:]
-                    for c in range(n_c)
-                ]
-            else:
-                chunks = [
-                    spread(c * span, (total_f if c == n_c - 1 else (c + 1) * span) - 1, self.t_len)
-                    for c in range(n_c)
-                ]
-        return rec, aug_id, tuple(chunks)
+        chunks = _build_episode_chunks(
+            run_start,
+            total_f,
+            t_len=self.t_len,
+            num_chunks=n_c,
+            frontier=self.frontier,
+            absolute_runs=bool(rec.valid_runs),
+        )
+        return rec, aug_id, chunks
 
     def next_batch_assignments(self, remaining: dict[str, int] | None = None) -> list[StreamChunkAssignment]:
         """Advance one step, allocating from a private snapshot of available quotas."""
@@ -2269,6 +2341,9 @@ class MatchedSequentialChunkSampler:
             needed = Counter(ep[0].domain() for ep in self._active_episodes.values())
             if any(remaining[d] < count for d, count in needed.items()):
                 # Carry rows must share one chunk index and one bank layout.
+                if self._active_episodes:
+                    self._quota_resets += 1
+                    self._reset_cursors.append(int(self._cursor))
                 self._active_episodes.clear()
         step_idx = self._cursor
         self._cursor += 1
@@ -2310,6 +2385,8 @@ class MatchedSequentialChunkSampler:
                     is_continuation=(c_idx > 0),
                 )
             )
+        if out and self.carry_slots > 0:
+            self._last_chunk_idx = int(out[0].chunk_idx)
         return out
 
     def state_dict(self) -> dict[str, Any]:
@@ -2326,23 +2403,117 @@ class MatchedSequentialChunkSampler:
                 "c_idx": int(v[2]),
                 "chunks": [list(ch) for ch in v[3]],
             }
-        return {"cursor": self._cursor, "active_episodes": active}
+        return {
+            "cursor": self._cursor,
+            "last_chunk_idx": self._last_chunk_idx,
+            "quota_resets": self._quota_resets,
+            "reset_cursors": list(self._reset_cursors),
+            "active_episodes": active,
+        }
 
     def load_state_dict(self, state: Mapping[str, Any]) -> None:
-        self._cursor = int(state["cursor"])
+        self._cursor = _require_strict_int(state["cursor"], "Sequential carry sampler cursor invalid on resume")
+        if self._cursor < 0:
+            raise ValueError("Sequential carry sampler cursor invalid on resume")
+        if "last_chunk_idx" in state and state["last_chunk_idx"] is not None:
+            self._last_chunk_idx = _require_strict_int(
+                state["last_chunk_idx"], "Sequential carry sampler last_chunk_idx invalid on resume"
+            )
+            if not (0 <= self._last_chunk_idx < self.num_chunks):
+                raise ValueError("Sequential carry sampler last_chunk_idx out of range on resume")
+        else:
+            self._last_chunk_idx = None
+        if "quota_resets" in state:
+            self._quota_resets = _require_strict_int(
+                state["quota_resets"], "Sequential carry sampler quota_resets invalid on resume"
+            )
+            if self._quota_resets < 0 or self._quota_resets > self._cursor:
+                raise ValueError("Sequential carry sampler quota_resets out of range on resume")
+        else:
+            self._quota_resets = 0
+        if "reset_cursors" in state:
+            raw_rc = state["reset_cursors"]
+            if not isinstance(raw_rc, (list, tuple)):
+                raise ValueError("Sequential carry sampler reset_cursors invalid on resume")
+            parsed_rc: list[int] = []
+            prev_start = 0
+            for r_raw in raw_rc:
+                r_val = _require_strict_int(r_raw, "Sequential carry sampler reset_cursors invalid on resume")
+                if self.num_chunks <= 1 or not (prev_start < r_val < self._cursor):
+                    raise ValueError("Sequential carry sampler reset_cursors out of range on resume")
+                if (r_val - prev_start) % self.num_chunks == 0:
+                    raise ValueError("Sequential carry sampler reset_cursors at episode boundary on resume")
+                parsed_rc.append(r_val)
+                prev_start = r_val
+            if "quota_resets" in state and len(parsed_rc) != self._quota_resets:
+                raise ValueError("Sequential carry sampler quota_resets disagrees with reset_cursors on resume")
+            self._reset_cursors = parsed_rc
+            self._quota_resets = len(parsed_rc)
+        else:
+            self._reset_cursors = []
         self._active_episodes.clear()
         for k_raw, ep_raw in state.get("active_episodes", {}).items():
+            slot_i = _require_strict_int(k_raw, "Sequential carry slot key invalid on resume")
             rec_raw = dict(ep_raw["record"])
+            if not isinstance(rec_raw.get("video_id"), str):
+                raise ValueError("Sequential recording video_id invalid on resume")
+            if "dataset_name" in rec_raw and not isinstance(rec_raw["dataset_name"], str):
+                raise ValueError("Sequential recording dataset_name invalid on resume")
+            rec_raw["obj_id"] = _require_strict_int(rec_raw["obj_id"], "Sequential recording obj_id invalid on resume")
+            rec_raw["num_frames"] = _require_strict_int(
+                rec_raw["num_frames"], "Sequential recording num_frames invalid on resume"
+            )
             if "valid_runs" in rec_raw:
-                rec_raw["valid_runs"] = tuple((int(a), int(b)) for a, b in rec_raw["valid_runs"])
+                rec_raw["valid_runs"] = tuple(
+                    (
+                        _require_strict_int(a, "Sequential recording valid_runs invalid on resume"),
+                        _require_strict_int(b, "Sequential recording valid_runs invalid on resume"),
+                    )
+                    for a, b in rec_raw["valid_runs"]
+                )
             rec = VideoObjectRecord(**rec_raw)
-            chunks = tuple(tuple(int(x) for x in ch) for ch in ep_raw["chunks"])
-            self._active_episodes[int(k_raw)] = (
+            chunks = tuple(
+                tuple(_require_strict_int(x, "Sequential recording run offsets invalid on resume") for x in ch)
+                for ch in ep_raw["chunks"]
+            )
+            self._active_episodes[slot_i] = (
                 rec,
-                int(ep_raw["aug_id"]),
-                int(ep_raw["c_idx"]),
+                _require_strict_int(ep_raw["aug_id"], "Sequential recording aug_id invalid on resume"),
+                _require_strict_int(ep_raw["c_idx"], "Sequential recording chunk index invalid on resume"),
                 chunks,
             )
+
+
+def _strict_geometry_equal(a: Sequence[Any], b: Sequence[Any]) -> bool:
+    """Strict type-safe geometry tuple equality (rejects bool-vs-int and float-vs-int coercions)."""
+    if len(a) != len(b):
+        return False
+    for x, y in zip(a, b):
+        if isinstance(y, bool):
+            if not isinstance(x, bool) or x != y:
+                return False
+        elif isinstance(y, int):
+            if isinstance(x, bool) or not isinstance(x, int) or x != y:
+                return False
+        elif isinstance(y, float):
+            if isinstance(x, bool) or not isinstance(x, (int, float)) or float(x) != float(y):
+                return False
+        else:
+            if type(x) is not type(y) or x != y:
+                return False
+    return True
+
+
+def _require_strict_int(val: Any, msg: str) -> int:
+    """Require an exact scalar integer (accepting `int` / `np.integer`, rejecting `bool` / `float` / `Tensor`)."""
+    if isinstance(val, (bool, torch.Tensor)) or type(val).__name__ == "bool_":
+        raise ValueError(msg)
+    if isinstance(val, int):
+        return val
+    try:
+        return operator.index(val)
+    except TypeError as exc:
+        raise ValueError(msg) from exc
 
 
 def _map_bank_rows(states: Sequence[Any], combine: Callable[[list[torch.Tensor]], torch.Tensor]) -> Any:
@@ -2452,6 +2623,9 @@ def _carry_span(entry: Any, min_length: int = 1) -> int:
     return _select_carry_run(entry, min_length=min_length)[1]
 
 
+_SEQ_QUOTA_TX_COUNTER = itertools.count(1)
+
+
 class SequentialTrainingChunks:
     """Matched K=1 T16 batches from the trainer's quarantined long-recording index.
 
@@ -2461,11 +2635,20 @@ class SequentialTrainingChunks:
 
     def __init__(self, dataset: Any, *, rank: int, seed: int, mode: str, fraction: float,
                  chunks: int, quota_pool: Any = None, dataset_weights: Mapping[str, float] | None = None,
-                 frontier: int = 0, objbank_v11_gates: bool = False) -> None:
+                 frontier: int = 0, objbank_v11_gates: bool = False,
+                 objbank_zero_residual: bool = False,
+                 max_anchor_sim_cap: float = 0.80, max_pos_sim_cap: float = 0.78,
+                 cancel_reacq_sim: float = 0.72) -> None:
+        from second_opt.vos.object_bank_v1 import uses_persistent_objbank_state
+
         if not 0 < fraction <= 1 or chunks < 2:
             raise ValueError("Sequential carry needs 0 < fraction <= 1 and at least two chunks")
         self.mode = mode
         self.objbank_v11_gates = bool(objbank_v11_gates)
+        self.objbank_zero_residual = bool(objbank_zero_residual)
+        self.max_anchor_sim_cap = float(max_anchor_sim_cap)
+        self.max_pos_sim_cap = float(max_pos_sim_cap)
+        self.cancel_reacq_sim = float(cancel_reacq_sim)
         self.t = int(dataset.t_len)
         self.chunks = chunks
         self.rank = rank
@@ -2474,7 +2657,8 @@ class SequentialTrainingChunks:
         self.quota_pool = quota_pool
         self.dataset_weights = dataset_weights
         self.frontier = frontier
-        self.manager = SequentialChunkCarryManager(rank=rank, carry_state_enabled=mode != "none")
+        carry_enabled = uses_persistent_objbank_state(mode, zero_residual=self.objbank_zero_residual)
+        self.manager = SequentialChunkCarryManager(rank=rank, carry_state_enabled=carry_enabled)
         length = _episode_length(self.t, chunks, frontier)
         self.source = dataset.get_long_window_sampler(min_frames=length, t_out=length)
         self.entries = {}
@@ -2502,6 +2686,99 @@ class SequentialTrainingChunks:
         self.cursor = 0
         self.pending: dict[int, tuple[Any, ...]] = {}
         self.staged_micros: set[int] = set()
+        self._pending_commit_rollback: tuple[tuple[tuple[int, bool, int], ...], dict[str, Any]] | None = None
+        self._pending_reserve_tx_tags: set[int] = set()
+        self._pending_in_flight_dseqs: set[int] = set()
+        self._rollback_in_progress: bool = False
+
+    def _usable_domain_caps(self) -> dict[str, int] | None:
+        """Return `{domain: static_cap}` for capped pools exposing `_local_caps`, else `None`."""
+        pool = self.quota_pool
+        if pool is None or not bool(getattr(pool, "capped", False)):
+            return None
+        dom_map = getattr(pool, "_dom_name_to_idx", None)
+        local_caps = getattr(pool, "_local_caps", None)
+        if not (isinstance(dom_map, Mapping) and isinstance(local_caps, Sequence)):
+            return None
+        caps: dict[str, int] = {}
+        for d in self.domains:
+            if d in dom_map:
+                idx = int(dom_map[d])
+                if 0 <= idx < len(local_caps) and int(local_caps[idx]) > 0:
+                    caps[d] = int(local_caps[idx])
+        return caps
+
+    def _can_quota_reset(self) -> bool:
+        """Return True iff quota exhaustion can physically force mid-episode domain replacement."""
+        pool = self.quota_pool
+        if pool is None or not bool(getattr(pool, "capped", False)):
+            return False
+        if len(self.domains) <= 1:
+            return False
+        caps = self._usable_domain_caps()
+        if caps is not None:
+            return len(caps) > 1
+        return True
+
+    def _validate_quota_reset_history(
+        self,
+        sampler: MatchedSequentialChunkSampler,
+        expected_draws: int,
+        caps_map: dict[str, int] | None,
+    ) -> None:
+        """Reject saved quota-reset histories unreachable under the pool's static domain caps."""
+        if caps_map is None:
+            return
+        if expected_draws > 0 and sum(caps_map.values()) < expected_draws * sampler.batch_size:
+            raise ValueError("Sequential carry cursor exceeds pool domain quota capacity on resume")
+        if sampler._active_episodes:
+            act_counts = Counter(ep[0].domain() for ep in sampler._active_episodes.values())
+            act_chunks = int(next(iter(sampler._active_episodes.values()))[2]) + 1
+            for dom, cnt in act_counts.items():
+                if dom not in caps_map or caps_map[dom] < cnt * act_chunks:
+                    raise ValueError("Sequential carry active episode exceeds domain quota cap on resume")
+        if not sampler._reset_cursors:
+            return
+        if len(caps_map) <= 1:
+            raise ValueError("Sequential carry quota_resets impossible for current pool/domain configuration")
+        # Exact conservation-law DP over `reset_cursors` (sound even under arbitrary peer prefetch+refunds!).
+        # Let `d_big` be the largest-cap domain and `other_cap = sum(caps) - max(caps)` be total capacity of
+        # all other domains (with max single other-domain cap `max_other_cap`). At each reset `r_j`:
+        # - Resetting a non-`d_big` domain requires `max_other_cap >= len_j` and consumes `len_j` of `other_cap`
+        #   (except when immediately preceded by a `d_big` reset in the same episode, whose fallback already paid).
+        # - Resetting `d_big` itself forces at least one fallback draw from non-`d_big` domains at `r_j`,
+        #   and if all batch slots are carry slots (`carry_slots == batch_size`), that episode runs `after_len_j`
+        #   draws without resetting, requiring `max_other_cap >= after_len_j` and consuming `after_len_j`.
+        sorted_caps = sorted(caps_map.values())
+        other_cap = sum(sorted_caps[:-1])
+        max_other_cap = sorted_caps[-2]
+        rcs = sampler._reset_cursors
+        all_carry = sampler.carry_slots == sampler.batch_size
+        ep_start = 0
+        reset_info: list[tuple[int, int, bool]] = []
+        for idx_r, r_cur in enumerate(rcs):
+            len_j = (r_cur - ep_start) % self.chunks
+            next_end = rcs[idx_r + 1] if (idx_r + 1 < len(rcs)) else expected_draws
+            after_len_j = min(self.chunks, next_end - r_cur) if all_carry else 1
+            same_ep_as_prev = idx_r > 0 and (r_cur - rcs[idx_r - 1]) < self.chunks
+            reset_info.append((len_j, after_len_j, same_ep_as_prev))
+            ep_start = r_cur
+
+        inf_cost = other_cap + 1
+        cost_other = 0  # min `other_cap` committed if previous reset was NOT a `d_big` reset in same episode
+        cost_dbig = inf_cost  # min `other_cap` committed if previous reset WAS a `d_big` reset in same episode
+        for len_j, after_len_j, same_ep_as_prev in reset_info:
+            next_other = inf_cost
+            if len_j <= max_other_cap:
+                cand_a = cost_other + len_j
+                cand_b = cost_dbig if same_ep_as_prev else (cost_dbig + len_j)
+                next_other = min(cand_a, cand_b)
+            next_dbig = inf_cost
+            if after_len_j <= max_other_cap:
+                next_dbig = min(cost_other, cost_dbig) + after_len_j
+            cost_other, cost_dbig = next_other, next_dbig
+        if min(cost_other, cost_dbig) > other_cap:
+            raise ValueError("Sequential carry quota_resets unreachable under domain quota caps on resume")
 
     def _make_sampler(self, micro: int, batch_size: int) -> MatchedSequentialChunkSampler:
         return MatchedSequentialChunkSampler(
@@ -2510,13 +2787,38 @@ class SequentialTrainingChunks:
             dataset_weights=self.dataset_weights, frontier=self.frontier,
         )
 
-    def _geometry(self) -> tuple[Any, ...]:
-        geometry = self.rank, self.seed, self.mode, self.fraction, self.chunks, self.t
+    def _base_geometry(self) -> tuple[Any, ...]:
+        geometry: tuple[Any, ...] = (self.rank, self.seed, self.mode, self.fraction, self.chunks, self.t)
         return geometry + (self.frontier,) if self.frontier else geometry
+
+    def _geometry(self) -> tuple[Any, ...]:
+        geometry = self._base_geometry()
+        if self.objbank_v11_gates:
+            geometry = geometry + ("v11_gates", True)
+        if self.objbank_zero_residual:
+            geometry = geometry + ("zero_residual", True)
+        if (
+            self.max_anchor_sim_cap != 0.80
+            or self.max_pos_sim_cap != 0.78
+            or self.cancel_reacq_sim != 0.72
+        ):
+            geometry = geometry + (
+                "drm_caps",
+                float(self.max_anchor_sim_cap),
+                float(self.max_pos_sim_cap),
+                float(self.cancel_reacq_sim),
+            )
+        return geometry
 
     def state_dict(self) -> dict[str, Any]:
         """Snapshot a committed step using only weights_only-safe CPU tensors and primitives."""
-        if self.pending:
+        if (
+            self.pending
+            or self._pending_commit_rollback is not None
+            or self._pending_reserve_tx_tags
+            or self._pending_in_flight_dseqs
+            or self._rollback_in_progress
+        ):
             raise RuntimeError("Finish the sequential step before checkpointing")
         carry = self.manager.state_dict()
         for entry in carry["entries"]:
@@ -2525,49 +2827,212 @@ class SequentialTrainingChunks:
                 entry["bank_state"] = {
                     k: v.cpu() if isinstance(v, torch.Tensor) else v for k, v in vars(bank).items()
                 }
+        ser_samplers = (
+            {i: s for i, s in self.samplers.items() if s._cursor > 0}
+            if int(self.cursor * self.fraction) == 0
+            else self.samplers
+        )
         return {
-            "geometry": self._geometry(), "cursor": self.cursor, "carry": carry,
-            "samplers": {i: {"batch_size": s.batch_size, "state": s.state_dict()}
-                         for i, s in self.samplers.items()},
+            "geometry": self._geometry(),
+            "cursor": self.cursor,
+            "num_samplers": len(ser_samplers),
+            "carry": carry,
+            "samplers": {
+                i: {"batch_size": s.batch_size, "state": s.state_dict()}
+                for i, s in ser_samplers.items()
+            },
         }
 
     def load_state_dict(self, state: Mapping[str, Any], *, device: torch.device | str = "cpu") -> None:
-        from second_opt.vos.object_bank_v1 import ObjectBankState, purge_anchor_colliding_negatives
+        from second_opt.vos.object_bank_v1 import (
+            ObjectBankState,
+            purge_anchor_colliding_negatives,
+            resolve_drm_similarity_caps,
+        )
 
-        if self.pending or tuple(state["geometry"]) != self._geometry():
+        raw_geom = state["geometry"]
+        if not isinstance(raw_geom, (tuple, list)):
             raise ValueError("Sequential carry configuration mismatch or unfinished step")
+        saved_geom = tuple(raw_geom)
+        cur_geom = self._geometry()
+        # Allow strictly-tightening one-way upgrade from an unversioned pre-v1.1 checkpoint
+        # (matching exact base geometry) into `objbank_v11_gates=True` with default caps,
+        # where restore-time `purge_anchor_colliding_negatives` enforces the stricter v1.1 cap.
+        # Downgrades (`v11_gates=True` -> `False`) and all other geometry mismatches fail closed.
+        legacy_v11_upgrade = bool(
+            self.objbank_v11_gates
+            and not self.objbank_zero_residual
+            and self.max_anchor_sim_cap == 0.80
+            and self.max_pos_sim_cap == 0.78
+            and self.cancel_reacq_sim == 0.72
+            and _strict_geometry_equal(saved_geom, self._base_geometry())
+        )
+        if (
+            self.pending
+            or self._pending_commit_rollback is not None
+            or self._pending_reserve_tx_tags
+            or self._pending_in_flight_dseqs
+            or self._rollback_in_progress
+            or (not _strict_geometry_equal(saved_geom, cur_geom) and not legacy_v11_upgrade)
+        ):
+            raise ValueError("Sequential carry configuration mismatch or unfinished step")
+        saved_cursor = _require_strict_int(state["cursor"], "Sequential carry cursor invalid on resume")
+        if saved_cursor < 0:
+            raise ValueError("Sequential carry cursor invalid on resume")
+        expected_draws = int(saved_cursor * self.fraction)
+        if expected_draws > 0 and not state["samplers"]:
+            raise ValueError("Sequential carry samplers missing for non-zero cursor on resume")
+        saved_num_samplers: int | None = None
+        if "num_samplers" in state:
+            saved_num_samplers = _require_strict_int(
+                state["num_samplers"], "Sequential carry sampler count invalid on resume"
+            )
+            if saved_num_samplers < 0:
+                raise ValueError("Sequential carry sampler count invalid on resume")
+        caps_map = self._usable_domain_caps()
+        can_reset = self._can_quota_reset()
+        ep_len = _episode_length(self.t, self.chunks, self.frontier)
+        eff_anchor_cap, eff_pos_cap = resolve_drm_similarity_caps(
+            objbank_v11_gates=self.objbank_v11_gates,
+            max_anchor_sim_cap=self.max_anchor_sim_cap,
+            max_pos_sim_cap=self.max_pos_sim_cap,
+            cancel_reacq_sim=self.cancel_reacq_sim,
+        )
         live_records_by_id = {(r.video_id, r.obj_id): r for r in self.records}
         samplers = {}
-        expected = {}
-        for micro, saved in state["samplers"].items():
-            sampler = self._make_sampler(int(micro), int(saved["batch_size"]))
-            sampler.load_state_dict(saved["state"])
+        expected: dict[ChunkStreamKey, tuple[int, int]] = {}
+        for micro_raw, saved in state["samplers"].items():
+            micro = _require_strict_int(micro_raw, "Sequential carry micro index invalid on resume")
+            bsz = _require_strict_int(saved["batch_size"], "Sequential carry batch_size invalid on resume")
+            if micro < 0 or bsz < 1:
+                raise ValueError("Sequential carry sampler geometry invalid on resume")
+            sampler_state = saved["state"]
+            s_cursor = _require_strict_int(sampler_state["cursor"], "Sequential carry sampler cursor invalid on resume")
+            if s_cursor < 0:
+                raise ValueError("Sequential carry sampler cursor invalid on resume")
+            sampler = self._make_sampler(micro, bsz)
+            sampler.load_state_dict(sampler_state)
+            if sampler._cursor != expected_draws:
+                raise ValueError("Sequential carry cursor mismatch on resume")
+            if expected_draws == 0 and sampler._active_episodes:
+                raise ValueError("Sequential carry active episodes present at cursor 0")
+            if expected_draws == 0 and sampler._last_chunk_idx is not None:
+                raise ValueError("Sequential carry last_chunk_idx present at cursor 0")
+            if self.chunks > 1 and 0 < expected_draws < self.chunks and not sampler._active_episodes:
+                raise ValueError("Sequential carry missing active episodes before episode completion on resume")
+
+            is_modern_ckpt = (
+                saved_num_samplers is not None
+                or "last_chunk_idx" in sampler_state
+                or "quota_resets" in sampler_state
+                or "reset_cursors" in sampler_state
+            )
+            expected_chunk_exact: int | None = None
+            if is_modern_ckpt:
+                if (
+                    saved_num_samplers is None
+                    or "last_chunk_idx" not in sampler_state
+                    or "quota_resets" not in sampler_state
+                    or "reset_cursors" not in sampler_state
+                ):
+                    raise ValueError("Sequential carry sampler missing required schedule metadata on resume")
+                if not can_reset and (sampler._quota_resets != 0 or sampler._reset_cursors):
+                    raise ValueError("Sequential carry quota_resets impossible for current pool/domain configuration")
+                if expected_draws == 0:
+                    if sampler._quota_resets != 0 or sampler._reset_cursors:
+                        raise ValueError("Sequential carry quota_resets non-zero at cursor 0")
+                else:
+                    if sampler._last_chunk_idx is None:
+                        raise ValueError("Sequential carry sampler missing last_chunk_idx for non-zero cursor")
+                    ep_start = 0
+                    for r_cur in sampler._reset_cursors:
+                        if not (ep_start < r_cur < expected_draws):
+                            raise ValueError("Sequential carry reset_cursors out of range on resume")
+                        if self.chunks > 1 and (r_cur - ep_start) % self.chunks == 0:
+                            raise ValueError("Sequential carry reset_cursors at episode boundary on resume")
+                        ep_start = r_cur
+                    expected_chunk_exact = (expected_draws - 1 - ep_start) % self.chunks
+                    if sampler._last_chunk_idx != expected_chunk_exact:
+                        raise ValueError("Sequential carry last_chunk_idx schedule mismatch on resume")
+                    if self.chunks > 1:
+                        if expected_chunk_exact == self.chunks - 1:
+                            if sampler._active_episodes:
+                                raise ValueError("Sequential carry active episodes should be empty at episode boundary")
+                        elif not sampler._active_episodes:
+                            raise ValueError("Sequential carry missing active episodes for cursor on resume")
+            elif (not can_reset) and self.chunks > 1 and expected_draws > 0:
+                # Legacy pre-PR-2H checkpoint where quota resets cannot occur (no pool, uncapped, or <=1 domain).
+                expected_chunk_exact = (expected_draws - 1) % self.chunks
+                if expected_chunk_exact == self.chunks - 1:
+                    if sampler._active_episodes:
+                        raise ValueError("Sequential carry active episodes should be empty at episode boundary")
+                elif not sampler._active_episodes:
+                    raise ValueError("Sequential carry missing active episodes for cursor on resume")
+            self._validate_quota_reset_history(sampler, expected_draws, caps_map)
+
+            if sampler._active_episodes and set(sampler._active_episodes.keys()) != set(range(sampler.carry_slots)):
+                raise ValueError("Sequential carry active slots incomplete on resume")
+            active_chunk: int | None = None
             for slot, (record, aug, chunk, ep_chunks) in list(sampler._active_episodes.items()):
+                if not (0 <= int(slot) < sampler.carry_slots):
+                    raise ValueError("Sequential recording slot out of range on resume")
+                if not (0 <= int(chunk) < self.chunks - 1) or sampler._cursor < int(chunk) + 1:
+                    raise ValueError("Sequential carry chunk cursor mismatch on resume")
+                if sampler._last_chunk_idx is not None and int(chunk) != sampler._last_chunk_idx:
+                    raise ValueError("Sequential carry active chunk disagrees with last_chunk_idx on resume")
+                if expected_chunk_exact is not None and int(chunk) != expected_chunk_exact:
+                    raise ValueError("Sequential carry chunk cursor mismatch on resume")
+                if active_chunk is None:
+                    active_chunk = int(chunk)
+                elif int(chunk) != active_chunk:
+                    raise ValueError("Sequential carry chunk mismatch across slots on resume")
                 live_rec = live_records_by_id.get((record.video_id, record.obj_id))
                 if live_rec is None or (record.dataset_name and record.dataset_name != live_rec.dataset_name):
                     raise ValueError("Sequential recording changed on resume")
                 runs = self.entry_runs[live_rec.obj_id]
-                if not ep_chunks:
+                if len(ep_chunks) != self.chunks or any(len(ch) != self.t for ch in ep_chunks):
                     raise ValueError("Sequential recording run offsets changed on resume")
+                saved_chunks = tuple(tuple(int(f) for f in ch) for ch in ep_chunks)
 
                 if record.valid_runs:
-                    # Modern PR-2G checkpoint: require exact record/runs match and valid absolute offsets.
+                    # Modern PR-2G/2H checkpoint: require exact record/runs match AND exact reconstructed offsets
+                    # (also accepting the exact deterministic migrated schedule for the original prefix run
+                    # so two-generation legacy -> modern -> modern resume never fails at half-integer ties).
                     if record != live_rec or record.valid_runs != runs:
                         raise ValueError("Sequential recording valid runs changed on resume")
-                    prompt_abs = int(ep_chunks[0][0])
-                    in_valid_run = any(
-                        r0 == prompt_abs
-                        and all(
-                            len(ch) == self.t
-                            and int(ch[0]) == r0
-                            and all(int(a) < int(b) for a, b in zip(ch, ch[1:]))
-                            and all(r0 <= int(f) < r0 + r_span for f in ch)
-                            for ch in ep_chunks
-                        )
-                        for r0, r_span in runs
-                    )
-                    if not in_valid_run:
+                    e = self.entries[live_rec.obj_id]
+                    orig_p = int(getattr(e, "prompt_idx", 0))
+                    expected_by_run: dict[int, set[tuple[tuple[int, ...], ...]]] = {}
+                    for r0, r_span in runs:
+                        if r_span < ep_len:
+                            continue
+                        valid_scheds = {
+                            _build_episode_chunks(
+                                r0,
+                                r_span,
+                                t_len=self.t,
+                                num_chunks=self.chunks,
+                                frontier=self.frontier,
+                                absolute_runs=True,
+                            )
+                        }
+                        if r0 == orig_p:
+                            leg_sched = _build_episode_chunks(
+                                0,
+                                r_span,
+                                t_len=self.t,
+                                num_chunks=self.chunks,
+                                frontier=self.frontier,
+                                absolute_runs=False,
+                            )
+                            valid_scheds.add(
+                                tuple((orig_p,) + tuple(orig_p + int(f) for f in ch[1:]) for ch in leg_sched)
+                            )
+                        expected_by_run[r0] = valid_scheds
+                    prompt_abs = saved_chunks[0][0]
+                    if saved_chunks not in expected_by_run.get(prompt_abs, ()):
                         raise ValueError("Sequential recording run offsets changed on resume")
+                    actual_chunks = saved_chunks
                 else:
                     # Legacy pre-PR-2G (`HEAD`) checkpoint: `valid_runs == ()`, 0-based relative offsets
                     # (including `frontier=0` continuation chunk starts `[0, 16, 32]`), and `num_frames`
@@ -2575,40 +3040,75 @@ class SequentialTrainingChunks:
                     e = self.entries[live_rec.obj_id]
                     orig_p = int(getattr(e, "prompt_idx", 0))
                     orig_span = int(record.num_frames)
-                    if (orig_p, orig_span) not in runs:
+                    if (orig_p, orig_span) not in runs or orig_span < ep_len:
                         raise ValueError("Sequential recording changed on resume")
-                    if int(ep_chunks[0][0]) != 0:
-                        raise ValueError("Sequential recording run offsets changed on resume")
-                    if any(
-                        len(ch) != self.t
-                        or (self.frontier > 0 and int(ch[0]) != 0)
-                        or any(int(a) >= int(b) for a, b in zip(ch, ch[1:]))
-                        or any(not (0 <= int(f) < orig_span) for f in ch)
-                        for ch in ep_chunks
-                    ):
+                    expected_legacy = _build_episode_chunks(
+                        0,
+                        orig_span,
+                        t_len=self.t,
+                        num_chunks=self.chunks,
+                        frontier=self.frontier,
+                        absolute_runs=False,
+                    )
+                    if saved_chunks != expected_legacy:
                         raise ValueError("Sequential recording run offsets changed on resume")
                     migrated = tuple(
                         (orig_p,) + tuple(orig_p + int(f) for f in ch[1:])
-                        for ch in ep_chunks
+                        for ch in expected_legacy
                     )
-                    if any(
-                        any(int(a) >= int(b) for a, b in zip(ch, ch[1:]))
-                        or any(not (orig_p <= int(f) < orig_p + orig_span) for f in ch)
-                        for ch in migrated
-                    ):
-                        raise ValueError("Sequential recording run offsets changed on resume")
                     sampler._active_episodes[slot] = (live_rec, aug, chunk, migrated)
+                    actual_chunks = migrated
                 key = ChunkStreamKey(live_rec.video_id, live_rec.obj_id, aug, self.rank,
-                                     int(micro) * sampler.batch_size + slot)
-                expected[key] = chunk
-            samplers[int(micro)] = sampler
+                                     micro * sampler.batch_size + slot)
+                exp_last_ts = int(self.entries[live_rec.obj_id].frame_timestamps[actual_chunks[chunk][-1]])
+                expected[key] = (chunk, exp_last_ts)
+            if not is_modern_ckpt and expected_draws > 0:
+                cur_chunk = active_chunk if active_chunk is not None else (self.chunks - 1)
+                sampler._last_chunk_idx = cur_chunk
+                if self.chunks > 1 and cur_chunk != (expected_draws - 1) % self.chunks:
+                    inferred_start = expected_draws - 1 - cur_chunk
+                    sampler._reset_cursors = [inferred_start]
+                    sampler._quota_resets = 1
+                else:
+                    sampler._reset_cursors = []
+                    sampler._quota_resets = 0
+            samplers[micro] = sampler
+
+        if saved_num_samplers is not None and len(samplers) != saved_num_samplers:
+            raise ValueError("Sequential carry samplers incomplete on resume")
+        if samplers and set(samplers.keys()) != set(range(len(samplers))):
+            raise ValueError("Sequential carry sampler indices must be contiguous starting at 0")
 
         carry = state["carry"]
+        if "rank" in carry:
+            _require_strict_int(carry["rank"], "Inconsistent sequential carry rank")
+        if carry.get("active_step_id") is not None:
+            _require_strict_int(carry["active_step_id"], "Inconsistent sequential carry active_step_id")
+        if "num_replays_ignored" in carry:
+            _require_strict_int(carry["num_replays_ignored"], "Inconsistent sequential carry replay count")
+        if "num_commits" in carry:
+            saved_num_commits = _require_strict_int(carry["num_commits"], "Inconsistent sequential carry commit count")
+            if saved_num_commits != saved_cursor:
+                raise ValueError(
+                    f"Sequential carry cursor ({saved_cursor}) disagrees with carry num_commits ({saved_num_commits})"
+                )
+        elif saved_num_samplers is not None:
+            raise ValueError("Sequential carry missing num_commits on resume")
         entries = []
         for entry in carry["entries"]:
             key = ChunkStreamKey.from_tuple(entry["key"])
             raw = entry["bank_state"]
-            if expected.pop(key, None) != entry["chunk_idx"] or (raw is not None) != self.manager.carry_state_enabled:
+            entry_chunk = _require_strict_int(entry["chunk_idx"], "Inconsistent sequential episode or bank")
+            entry_ts = _require_strict_int(entry["last_timestamp"], "Inconsistent sequential episode or bank")
+            if "updated_at_step" in entry:
+                _require_strict_int(entry["updated_at_step"], "Inconsistent sequential episode or bank")
+            exp_pair = expected.pop(key, None)
+            if (
+                exp_pair is None
+                or entry_chunk != exp_pair[0]
+                or entry_ts != exp_pair[1]
+                or (raw is not None) != self.manager.carry_state_enabled
+            ):
                 raise ValueError("Inconsistent sequential episode or bank")
             bank = None
             if raw is not None:
@@ -2620,20 +3120,34 @@ class SequentialTrainingChunks:
                 with torch.autocast(device_type=bank.prompt_proto.device.type, enabled=False):
                     purge_anchor_colliding_negatives(
                         bank,
-                        max_anchor_sim_cap=0.78 if self.objbank_v11_gates else 0.80,
+                        max_anchor_sim_cap=eff_anchor_cap,
                         include_live_positives=True,
-                        live_pos_sim_cap=0.72,
+                        live_pos_sim_cap=eff_pos_cap,
                     )
             entries.append({**entry, "bank_state": bank})
         if expected:
             raise ValueError("Missing sequential predecessor on resume")
+        if caps_map is not None and expected_draws > 0:
+            total_committed_draws = sum(s.batch_size * expected_draws for s in samplers.values())
+            if sum(caps_map.values()) < total_committed_draws:
+                raise ValueError("Sequential carry total draws exceed pool domain quota capacity on resume")
+        if self.manager.max_streams < len(entries):
+            self.manager.max_streams = len(entries)
         self.manager.load_state_dict({**carry, "entries": entries})
+        if "num_commits" not in carry:
+            self.manager.num_commits = saved_cursor
         self.samplers = samplers
-        self.cursor = int(state["cursor"])
+        self.cursor = saved_cursor
         self.staged_micros.clear()
 
     def begin_step(self, step: int) -> bool:
-        if self.pending:
+        if (
+            self._pending_commit_rollback is not None
+            or self._pending_reserve_tx_tags
+            or self._pending_in_flight_dseqs
+            or self._rollback_in_progress
+            or self.pending
+        ):
             self.finish_step(skipped=True)
         self.manager.begin_step(step)
         self.pending.clear()
@@ -2657,6 +3171,38 @@ class SequentialTrainingChunks:
             raise RuntimeError("Sequential carry domain quota exhausted for this batch")
         return remaining
 
+    def _recover_pending_reserve_orphans_locked(self, reserved: list[tuple[int, bool, int]] | None = None) -> None:
+        pool = self.quota_pool
+        if pool is None or (not self._pending_reserve_tx_tags and not self._pending_in_flight_dseqs):
+            self._pending_reserve_tx_tags.clear()
+            self._pending_in_flight_dseqs.clear()
+            return
+        uncomm = getattr(pool, "_uncommitted_entries", None)
+        if isinstance(uncomm, Mapping):
+            tracked: set[int] = set()
+            if reserved is not None:
+                tracked.update(int(r[2]) for r in reserved)
+            for _, _, _, res_list in self.pending.values():
+                tracked.update(int(r[2]) for r in res_list)
+            orphans: list[tuple[int, bool, int]] = []
+            for dseq in sorted(uncomm.keys()):
+                dseq_i = int(dseq)
+                if dseq_i in tracked:
+                    continue
+                ent = uncomm[dseq]
+                ent_cid = ent[3] if (isinstance(ent, tuple) and len(ent) >= 4) else None
+                owned_by_tx = bool(self._pending_reserve_tx_tags) and (ent_cid in self._pending_reserve_tx_tags)
+                # `_pending_in_flight_dseqs` only retains sequences confirmed in `uncomm` while
+                # this transaction held `pool._lock`, so it is safe even when a wrapper injects
+                # its own `consumer_id` while never touching peer threads' reservations.
+                owned_by_dseq = dseq_i in self._pending_in_flight_dseqs
+                if owned_by_tx or owned_by_dseq:
+                    orphans.append((int(ent[0]), bool(ent[2]), dseq_i))
+            if orphans:
+                self._refund_reservations_locked(orphans)
+        self._pending_reserve_tx_tags.clear()
+        self._pending_in_flight_dseqs.clear()
+
     def _reserve_quota_locked(
         self,
         domains: Sequence[str],
@@ -2668,36 +3214,82 @@ class SequentialTrainingChunks:
         if pool is None:
             return reserved
         uncomm = getattr(pool, "_uncommitted_entries", None)
-        pre_uncomm_keys = set(uncomm.keys()) if isinstance(uncomm, Mapping) else set()
+        consume_fn = pool.try_consume_domain_with_info
+        accepts_cid = False
+        try:
+            sig_params = inspect.signature(consume_fn).parameters
+            accepts_cid = ("consumer_id" in sig_params) or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig_params.values()
+            )
+        except (TypeError, ValueError):
+            accepts_cid = False
+        tx_tag: int | None = None
+        if accepts_cid and isinstance(uncomm, Mapping):
+            tx_tag = -next(_SEQ_QUOTA_TX_COUNTER)
+            self._pending_reserve_tx_tags.add(tx_tag)
         try:
             for dom in domains:
-                ok, dom_idx, used_cap, draw_seq = pool.try_consume_domain_with_info(dom, tracked_prefetch=True)
-                if not ok:
-                    raise RuntimeError(f"Sequential carry domain quota exhausted for {dom}")
-                reserved.append((dom_idx, used_cap, draw_seq))
+                pre_dseq = getattr(pool, "_draw_seq", None)
+                pre_keys = set(uncomm.keys()) if isinstance(uncomm, Mapping) else None
+                tentative_dseq: int | None = (
+                    (pre_dseq + 1)
+                    if (isinstance(uncomm, Mapping) and isinstance(pre_dseq, int))
+                    else None
+                )
+                added_to_reserved = False
+                # Durably claim `pre_dseq + 1` BEFORE calling `consume_fn` (under `pool._lock`)
+                # so even a `KeyboardInterrupt` inside exception recovery never orphans a published draw.
+                if tentative_dseq is not None:
+                    self._pending_in_flight_dseqs.add(tentative_dseq)
+                try:
+                    if tx_tag is not None:
+                        ok, dom_idx, used_cap, draw_seq = consume_fn(
+                            dom, tracked_prefetch=True, consumer_id=tx_tag
+                        )
+                    else:
+                        ok, dom_idx, used_cap, draw_seq = consume_fn(dom, tracked_prefetch=True)
+                    if not ok:
+                        raise RuntimeError(f"Sequential carry domain quota exhausted for {dom}")
+                    reserved.append((dom_idx, used_cap, draw_seq))
+                    added_to_reserved = True
+                except BaseException:
+                    if not added_to_reserved and isinstance(uncomm, Mapping) and pre_keys is not None:
+                        for dk in uncomm.keys():
+                            if dk not in pre_keys:
+                                self._pending_in_flight_dseqs.add(int(dk))
+                    raise
+                finally:
+                    if tentative_dseq is not None and (
+                        added_to_reserved
+                        or not (isinstance(uncomm, Mapping) and tentative_dseq in uncomm)
+                    ):
+                        self._pending_in_flight_dseqs.discard(tentative_dseq)
+            if tx_tag is not None:
+                self._pending_reserve_tx_tags.discard(tx_tag)
         except BaseException:
-            # Recover any reservation mutated into `pool._uncommitted_entries` right before an interrupt!
-            if isinstance(uncomm, Mapping):
-                seen_seq = {int(r[2]) for r in reserved}
-                for dseq in sorted(uncomm.keys()):
-                    if dseq not in pre_uncomm_keys and int(dseq) not in seen_seq:
-                        ent = uncomm[dseq]
-                        reserved.append((int(ent[0]), bool(ent[2]), int(dseq)))
-            self._refund_reservations(reserved)
+            # Refund ONLY this transaction's tracked/tagged reservations; never touch peer threads.
+            self._recover_pending_reserve_orphans_locked(reserved)
+            self._refund_reservations_locked(reserved)
             reserved.clear()
             raise
         return reserved
+
+    def _refund_reservations_locked(self, reservations: Sequence[tuple[int, bool, int]]) -> None:
+        pool = self.quota_pool
+        if pool is None or not reservations:
+            return
+        uncomm = getattr(pool, "_uncommitted_entries", None)
+        for dom_idx, used_cap, draw_seq in reversed(reservations):
+            if isinstance(uncomm, Mapping) and int(draw_seq) not in uncomm:
+                continue
+            pool.refund_draw(dom_idx, -1, used_cap, committed=False, draw_seq=draw_seq)
 
     def _refund_reservations(self, reservations: Sequence[tuple[int, bool, int]]) -> None:
         pool = self.quota_pool
         if pool is None or not reservations:
             return
         with getattr(pool, "_lock", contextlib.nullcontext()):
-            uncomm = getattr(pool, "_uncommitted_entries", None)
-            for dom_idx, used_cap, draw_seq in reversed(reservations):
-                if isinstance(uncomm, Mapping) and int(draw_seq) not in uncomm:
-                    continue
-                pool.refund_draw(dom_idx, -1, used_cap, committed=False, draw_seq=draw_seq)
+            self._refund_reservations_locked(reservations)
 
     def _uncommit_quota_locked(self, attempted: Sequence[tuple[int, bool, int]]) -> None:
         pool = self.quota_pool
@@ -2728,13 +3320,28 @@ class SequentialTrainingChunks:
         try:
             for item in all_res:
                 dom_idx, used_cap, draw_seq = item
-                # Record into caller-owned `attempted` BEFORE mutating so even an interrupt right
-                # after `commit_draw` OR at `_commit_quota_locked` return unwinds every receipt!
-                attempted.append(item)
-                if not pool.commit_draw(dom_idx, used_cap, draw_seq=draw_seq):
-                    raise RuntimeError("Sequential carry quota reservation missing at commit")
+                try:
+                    ok = bool(pool.commit_draw(dom_idx, used_cap, draw_seq=draw_seq))
+                    if not ok:
+                        raise RuntimeError("Sequential carry quota reservation missing at commit")
+                    attempted.append(item)
+                except BaseException:
+                    # Recover `item` if `commit_draw` already moved it out of `_uncommitted_entries`
+                    # before an interrupt landed anywhere before `attempted.append(item)` completed.
+                    if (not attempted or attempted[-1] != item) and not (
+                        isinstance(uncomm, Mapping) and int(draw_seq) in uncomm
+                    ):
+                        attempted.append(item)
+                    raise
         except BaseException:
-            self._uncommit_quota_locked(attempted)
+            # When `_uncommitted_entries` exists, uncommit directly against the complete `all_res` set
+            # (idempotently skipping still-uncommitted items) so even an interrupt inside receipt
+            # recovery BEFORE `attempted.append(item)` never leaves a committed draw orphaned.
+            if isinstance(uncomm, Mapping):
+                self._uncommit_quota_locked(all_res)
+            else:
+                self._uncommit_quota_locked(attempted)
+            attempted.clear()
             raise
         return attempted
 
@@ -2781,15 +3388,30 @@ class SequentialTrainingChunks:
 
         if not 0 <= occ_aug_prob <= 1:
             raise ValueError("occ_aug_prob must be in [0, 1]")
+        if self._rollback_in_progress:
+            raise RuntimeError("Complete interrupted sequential carry rollback via finish_step(True) before drawing")
+        micro = _require_strict_int(micro, "Sequential carry microbatch index must be a non-negative integer")
+        if micro < 0:
+            raise ValueError("Sequential carry microbatch index must be non-negative")
+        if int((self.cursor + 1) * self.fraction) <= int(self.cursor * self.fraction):
+            raise RuntimeError("Sequential carry cannot draw on an unscheduled step")
         if micro in self.pending:
             raise RuntimeError(f"Sequential carry microbatch {micro} already pending")
         if micro not in self.samplers:
+            if int(self.cursor * self.fraction) > 0:
+                raise ValueError(
+                    f"Sequential carry microbatch {micro} missing from samplers after prior committed draws"
+                )
             self.samplers[micro] = self._make_sampler(micro, batch_size)
         sampler = self.samplers[micro]
         if sampler.batch_size != batch_size:
             raise ValueError("Carry episode batch geometry changed")
         snapshot = sampler.state_dict()
         reservations: list[tuple[int, bool, int]] = []
+        # Register rollback receipt BEFORE mutating sampler or reserving quota so even a
+        # KeyboardInterrupt during error cleanup leaves the snapshot + reservations tracked
+        # in `self.pending[micro]` for idempotent recovery via `finish_step(True)`.
+        self.pending[micro] = (snapshot, [], [], reservations)
         try:
             pool_lock = getattr(self.quota_pool, "_lock", contextlib.nullcontext()) if self.quota_pool is not None else contextlib.nullcontext()
             with pool_lock:
@@ -2872,11 +3494,17 @@ class SequentialTrainingChunks:
                 kwargs = dict(objbank_state=_map_bank_rows(states, torch.cat), update_objbank_state=True)
                 if self.frontier:
                     kwargs["objbank_update_last_n"] = n_new
+            self.pending[micro] = (snapshot, rows, quota_domains, reservations)
         except BaseException:
+            # Refund and restore BEFORE popping `self.pending[micro]` so an interrupt anywhere in
+            # exception cleanup keeps the receipt tracked for idempotent `finish_step(True)` recovery.
+            if (self._pending_reserve_tx_tags or self._pending_in_flight_dseqs) and self.quota_pool is not None:
+                with getattr(self.quota_pool, "_lock", contextlib.nullcontext()):
+                    self._recover_pending_reserve_orphans_locked(reservations)
             self._refund_reservations(reservations)
             sampler.load_state_dict(snapshot)
+            self.pending.pop(micro, None)
             raise
-        self.pending[micro] = (snapshot, rows, quota_domains, reservations)
         return batch, kwargs
 
     def stage(self, micro: int, prompt: torch.Tensor, out: Mapping[str, Any]) -> None:
@@ -2886,6 +3514,8 @@ class SequentialTrainingChunks:
         if self.manager.carry_state_enabled and state is None:
             raise RuntimeError("Missing post-chunk bank state")
         rows = self.pending[micro][1]
+        if not rows:
+            raise RuntimeError(f"Cannot stage incomplete draw for microbatch {micro}")
         for i, (key, times, chunk) in enumerate(rows):
             row = _map_bank_rows([state], lambda xs: xs[0][i:i+1])
             self.manager.stage_outgoing(key, row, prompt_mask=prompt[i], frame_timestamps=times,
@@ -2895,70 +3525,163 @@ class SequentialTrainingChunks:
         if all(key in self.manager._staged for key, _, _ in rows):
             self.staged_micros.add(micro)
 
+    def _restore_failed_commit(self, *, lock_held: bool = False) -> None:
+        """Idempotently uncommit published quota and restore manager/stream state after an aborted commit."""
+        rec = self._pending_commit_rollback
+        if rec is None:
+            return
+        all_res_commit, snap = rec
+        pool_ctx = (
+            contextlib.nullcontext()
+            if lock_held or self.quota_pool is None
+            else getattr(self.quota_pool, "_lock", contextlib.nullcontext())
+        )
+        with pool_ctx:
+            if all_res_commit:
+                self._uncommit_quota_locked(all_res_commit)
+        self.manager._committed = dict(snap["committed"])
+        self.manager._staged = dict(snap["staged"])
+        self.manager._staged_tokens = set(snap["staged_tokens"])
+        self.manager._active_step_id = snap["active_step"]
+        self.manager.num_commits = snap["num_commits"]
+        self.manager.num_rollbacks = snap["num_rollbacks"]
+        self.manager.num_replays_ignored = snap["num_replays"]
+        self.manager.max_streams = snap["max_streams"]
+        self.cursor = snap["cursor"]
+        if self.samplers != snap["samplers"]:
+            self.samplers.clear()
+            self.samplers.update(snap["samplers"])
+        if self.pending != snap["pending"]:
+            self.pending.clear()
+            self.pending.update(snap["pending"])
+        if self.staged_micros != snap["staged_micros"]:
+            self.staged_micros.clear()
+            self.staged_micros.update(snap["staged_micros"])
+        self._pending_commit_rollback = None
+
     def finish_step(self, skipped: bool) -> None:
+        if self._pending_commit_rollback is not None:
+            self._restore_failed_commit(lock_held=False)
         if skipped:
-            for _, _, _, reservations in self.pending.values():
+            self._rollback_in_progress = True
+            if (self._pending_reserve_tx_tags or self._pending_in_flight_dseqs) and self.quota_pool is not None:
+                with getattr(self.quota_pool, "_lock", contextlib.nullcontext()):
+                    self._recover_pending_reserve_orphans_locked()
+            # Refund and restore each microbatch before popping it so an interrupt anywhere
+            # leaves remaining reservations tracked in `self.pending` for idempotent retry.
+            for micro in list(self.pending.keys()):
+                snapshot, _, _, reservations = self.pending[micro]
                 self._refund_reservations(reservations)
+                reservations.clear()
+                if micro in self.samplers:
+                    self.samplers[micro].load_state_dict(snapshot)
+                self.pending.pop(micro, None)
+                self.staged_micros.discard(micro)
+            # Prune non-contiguous never-committed initial samplers (e.g., aborted `draw(1)` without `0`)
+            # while keeping contiguous `0..` samplers intact for retryable initial-step tests.
+            if int(self.cursor * self.fraction) == 0 and self.samplers:
+                contig = 0
+                while contig in self.samplers:
+                    contig += 1
+                for m_gap in [m for m, sp in self.samplers.items() if m >= contig and sp._cursor == 0]:
+                    self.samplers.pop(m_gap, None)
             self.manager.rollback_step()
-            for micro, (snapshot, _, _, _) in self.pending.items():
-                self.samplers[micro].load_state_dict(snapshot)
-        else:
-            if self.pending and (
-                self.staged_micros != set(self.pending.keys())
-                or any(
-                    key not in self.manager._staged
-                    for _, rows, _, _ in self.pending.values()
-                    for key, _, _ in rows
-                )
-            ):
-                raise RuntimeError("Sequential carry cannot commit before all drawn microbatches are staged")
-            all_res = [r for _, _, _, reservations in self.pending.values() for r in reservations]
-            committed_snap = dict(self.manager._committed)
-            staged_snap = dict(self.manager._staged)
-            staged_tokens_snap = set(self.manager._staged_tokens)
-            active_step_snap = self.manager._active_step_id
-            num_commits_snap = self.manager.num_commits
-            num_rollbacks_snap = self.manager.num_rollbacks
-            num_replays_snap = self.manager.num_replays_ignored
-            cursor_snap = self.cursor
-            pool_lock = (
-                getattr(self.quota_pool, "_lock", contextlib.nullcontext())
-                if self.quota_pool is not None
-                else contextlib.nullcontext()
+            self.staged_micros.clear()
+            self._rollback_in_progress = False
+            return
+        if self._rollback_in_progress:
+            raise RuntimeError("Cannot commit while a previous sequential carry rollback is incomplete")
+        is_scheduled = int((self.cursor + 1) * self.fraction) > int(self.cursor * self.fraction)
+        if is_scheduled and not self.pending:
+            raise RuntimeError("Sequential carry cannot commit a scheduled carry step with zero drawn microbatches")
+        if not is_scheduled and self.pending:
+            raise RuntimeError("Sequential carry cannot commit drawn microbatches on an unscheduled step")
+        if self.pending:
+            if int(self.cursor * self.fraction) > 0:
+                if set(self.pending.keys()) != set(self.samplers.keys()):
+                    raise RuntimeError(
+                        f"Sequential carry commit missing established microbatches: "
+                        f"pending={sorted(self.pending.keys())} != samplers={sorted(self.samplers.keys())}"
+                    )
+            else:
+                expected_init_micros = set(range(len(self.pending)))
+                if set(self.pending.keys()) != expected_init_micros:
+                    raise RuntimeError(
+                        f"Sequential carry initial commit requires contiguous microbatch indices "
+                        f"{sorted(expected_init_micros)}, got {sorted(self.pending.keys())}"
+                    )
+        if self.pending and (
+            self.staged_micros != set(self.pending.keys())
+            or any(not rows for _, rows, _, _ in self.pending.values())
+            or any(
+                key not in self.manager._staged
+                for _, rows, _, _ in self.pending.values()
+                for key, _, _ in rows
             )
-            attempted: list[tuple[int, bool, int]] = []
-            with pool_lock:
-                try:
-                    self._commit_quota_locked(all_res, attempted_out=attempted)
-                    # Retire displaced episodes only on commit, keeping skipped draws retryable.
-                    for snapshot, rows, _, _ in self.pending.values():
-                        for slot, old in snapshot["active_episodes"].items():
-                            key, _, chunk = rows[slot]
-                            if chunk == 0:
-                                rec = old["record"]
-                                prior = ChunkStreamKey(rec["video_id"], rec["obj_id"], old["aug_id"], self.rank, key.stream_idx)
-                                if prior != key:
-                                    self.manager.reset_stream(prior)
-                    self.manager.commit_step()
-                    for _, rows, _, _ in self.pending.values():
-                        for key, _, chunk in rows:
-                            if chunk + 1 == self.chunks:
-                                self.manager.reset_stream(key)
-                    self.cursor += 1
-                except BaseException:
-                    if attempted:
-                        self._uncommit_quota_locked(attempted)
-                    self.manager._committed = committed_snap
-                    self.manager._staged = staged_snap
-                    self.manager._staged_tokens = staged_tokens_snap
-                    self.manager._active_step_id = active_step_snap
-                    self.manager.num_commits = num_commits_snap
-                    self.manager.num_rollbacks = num_rollbacks_snap
-                    self.manager.num_replays_ignored = num_replays_snap
-                    self.cursor = cursor_snap
-                    raise
-        self.pending.clear()
-        self.staged_micros.clear()
+        ):
+            raise RuntimeError("Sequential carry cannot commit before all drawn microbatches are staged")
+        all_res = [r for _, _, _, reservations in self.pending.values() for r in reservations]
+        pending_snap = dict(self.pending)
+        rollback_snap = {
+            "committed": dict(self.manager._committed),
+            "staged": dict(self.manager._staged),
+            "staged_tokens": set(self.manager._staged_tokens),
+            "active_step": self.manager._active_step_id,
+            "num_commits": self.manager.num_commits,
+            "num_rollbacks": self.manager.num_rollbacks,
+            "num_replays": self.manager.num_replays_ignored,
+            "max_streams": self.manager.max_streams,
+            "cursor": self.cursor,
+            "pending": pending_snap,
+            "staged_micros": set(self.staged_micros),
+            "samplers": dict(self.samplers),
+        }
+        pool_lock = (
+            getattr(self.quota_pool, "_lock", contextlib.nullcontext())
+            if self.quota_pool is not None
+            else contextlib.nullcontext()
+        )
+        with pool_lock:
+            # Verify ALL reservations are still uncommitted BEFORE arming commit-rollback so a
+            # missing/already-refunded draw can never be erroneously uncommitted during recovery.
+            if self.quota_pool is not None and all_res:
+                uncomm = getattr(self.quota_pool, "_uncommitted_entries", None)
+                if isinstance(uncomm, Mapping):
+                    for dom_idx, _, draw_seq in all_res:
+                        ent = uncomm.get(int(draw_seq))
+                        if ent is None or int(ent[0]) != int(dom_idx):
+                            raise RuntimeError("Sequential carry quota reservation missing at commit")
+            self._pending_commit_rollback = (tuple(all_res), rollback_snap)
+            try:
+                self._commit_quota_locked(all_res)
+                # Retire displaced episodes only on commit, keeping skipped draws retryable.
+                for snapshot, rows, _, _ in pending_snap.values():
+                    for slot, old in snapshot["active_episodes"].items():
+                        key, _, chunk = rows[slot]
+                        if chunk == 0:
+                            rec = old["record"]
+                            prior = ChunkStreamKey(rec["video_id"], rec["obj_id"], old["aug_id"], self.rank, key.stream_idx)
+                            if prior != key:
+                                self.manager.reset_stream(prior)
+                # Auto-grow manager capacity so >256 active carry rows never silently evict required predecessors.
+                req_entries = len(self.manager._committed) + len(self.manager._staged)
+                if self.manager.max_streams < req_entries:
+                    self.manager.max_streams = req_entries
+                self.manager.commit_step()
+                for _, rows, _, _ in pending_snap.values():
+                    for key, _, chunk in rows:
+                        if chunk + 1 == self.chunks:
+                            self.manager.reset_stream(key)
+                self.cursor += 1
+                if int(self.cursor * self.fraction) > 0:
+                    for m_dead in [m for m, sp in self.samplers.items() if sp._cursor == 0 and m not in pending_snap]:
+                        self.samplers.pop(m_dead, None)
+                self.pending.clear()
+                self.staged_micros.clear()
+                self._pending_commit_rollback = None
+            except BaseException:
+                self._restore_failed_commit(lock_held=True)
+                raise
 
 
 __all__ = [

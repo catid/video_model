@@ -506,6 +506,9 @@ class VOSModelConfig:
     objbank_drm_decay: float | None = None
     objbank_min_confirm_obs: int | None = None
     objbank_prov_neg_weight: float | None = None
+    # PR-2H opt-in enhancements (default False -> bit-exact B7a / PR-2G)
+    objbank_zero_residual: bool = False
+    objbank_cosine_attn: bool = False
     # Patch-P6C opt-in features (all default False -> 100% backward-compatible)
     use_v_rmsnorm: bool = False
     vis_pre_into_mfbank: bool = False
@@ -12705,6 +12708,7 @@ class SimpleFPNSkipDecoder(nn.Module):
         s8_glm_head_dim: int = 16,
         objbank_mode: str = "none",
         objbank_dim: int = 128,
+        objbank_zero_residual: bool = False,
         use_multi_obj_idbank: bool = False,
         use_s4_occ_iou_head: bool = False,
         s4_occ_scale_norm: bool = False,
@@ -12931,6 +12935,7 @@ class SimpleFPNSkipDecoder(nn.Module):
                     d4=d4,
                     mode=self.objbank_mode,
                     d_bank=int(objbank_dim),
+                    zero_residual=bool(objbank_zero_residual),
                 )
 
     @torch.no_grad()
@@ -13340,7 +13345,7 @@ class SimpleFPNSkipDecoder(nn.Module):
                 T=T,
                 out_hw=out_hw,
                 objbank_mid_out=objbank_mid_out,
-                bank_state=objbank_state,
+                bank_state=None if getattr(self.objbank_dec, "zero_residual", False) else objbank_state,
                 valid_objects=valid_objects,
             )
             logits_full = objbank_dec_out["logits_full"]
@@ -13493,6 +13498,7 @@ class SimpleFPNSkipDecoderV2(SimpleFPNSkipDecoder):
         s8_glm_head_dim: int = 16,
         objbank_mode: str = "none",
         objbank_dim: int = 128,
+        objbank_zero_residual: bool = False,
         use_multi_obj_idbank: bool = False,
         use_s4_occ_iou_head: bool = False,
         s4_occ_scale_norm: bool = False,
@@ -13540,6 +13546,7 @@ class SimpleFPNSkipDecoderV2(SimpleFPNSkipDecoder):
             s8_glm_head_dim=s8_glm_head_dim,
             objbank_mode=objbank_mode,
             objbank_dim=objbank_dim,
+            objbank_zero_residual=objbank_zero_residual,
             use_multi_obj_idbank=use_multi_obj_idbank,
             use_s4_occ_iou_head=use_s4_occ_iou_head,
             s4_occ_scale_norm=s4_occ_scale_norm,
@@ -21306,7 +21313,8 @@ class MidTrunkDualCorrBlockV3(nn.Module):
                 bank_state=objbank_state,
                 valid_objects=valid_objects,
             )
-            delta_x_bk = delta_x_bk + objbank_mid_out["delta_x_bk"]
+            if not bool(getattr(self.objbank_mid, "zero_residual", False)):
+                delta_x_bk = delta_x_bk + objbank_mid_out["delta_x_bk"]
 
         p_mid_k = p_mid.view(B, K, T, Hp, Wp)
         mid_readout_k: torch.Tensor | None = None
@@ -22228,7 +22236,14 @@ def _update_objbank_output(
     config: VOSModelConfig, out: dict[str, Any], objbank_state: Any, objbank_update_last_n: int | None,
 ) -> None:
     """Shared by eager and G1 forwards, before any query-only output trimming."""
-    from second_opt.vos.object_bank_v1 import update_object_bank_post_chunk
+    from second_opt.vos.object_bank_v1 import update_object_bank_post_chunk, uses_persistent_objbank_state
+
+    if not uses_persistent_objbank_state(
+        str(getattr(config, "objbank_mode", "none")),
+        zero_residual=bool(getattr(config, "objbank_zero_residual", False)),
+    ):
+        out["objbank_next_state"] = None
+        return
 
     obj_aux = out.get("objbank_aux") or {}
     out["objbank_next_state"] = update_object_bank_post_chunk(
@@ -22389,6 +22404,8 @@ class CorrHyena4DV3(BaseVOSModel):
                     "part_ema_rate": float(getattr(config, "objbank_part_ema_rate", 0.03)),
                     "prov_neg_weight": getattr(config, "objbank_prov_neg_weight", None),
                     "objbank_v11_gates": bool(getattr(config, "objbank_v11_gates", False)),
+                    "zero_residual": bool(getattr(config, "objbank_zero_residual", False)),
+                    "objbank_cosine_attn": bool(getattr(config, "objbank_cosine_attn", False)),
                 },
             )
         else:
@@ -22623,6 +22640,7 @@ class CorrHyena4DV3(BaseVOSModel):
             s8_glm_head_dim=int(config.s8_glm_head_dim),
             objbank_mode=str(getattr(config, "objbank_mode", "none")),
             objbank_dim=int(getattr(config, "objbank_dim", 128)),
+            objbank_zero_residual=bool(getattr(config, "objbank_zero_residual", False)),
             use_multi_obj_idbank=bool(config.use_multi_obj_idbank),
             use_s4_occ_iou_head=bool(config.use_s4_occ_iou_head),
             s4_occ_scale_norm=bool(config.s4_occ_scale_norm),
