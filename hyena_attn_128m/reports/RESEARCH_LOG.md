@@ -3947,3 +3947,23 @@ _(Live Fleet — Host 1 `acorn` upgrading & rebooting onto `7.0.0-48-generic` af
   - `ema_soup_candidates/power_s015.ckpt`: `e5747698628118a8681f5897bdf97b8b0c9c81b6e1292a3fbb881914cb2b8bb3`
   - `ema_soup_candidates/swa_85.ckpt`: `3814ede50f8e28048342a9f95ca3d275a7e864e2b8c6b863b1ce0bb937de27db`
   - `ema_soup_candidates/swa_90.ckpt`: `102cb5ac1d8042f3d3ea04c28224dc3b514ad796aee9658a37e41796df94f019`
+
+---
+
+### Finding #391 (`foureyes_4g #515`, `R156` — FIRST Gen-5 `#511` `100%` ZT S2 `3h 4G`, `5-DS 78.0137%`)
+- **Run**: `foureyes:/home/catid/distill_vos_env/runs/r156_w50_r150gen5_s2_448p_3h_zt_v4mega_v2_mose35_al55_emw015_vp005_T8_hc0_l2sp008_s777_4g` (`3h 4G` Wave-50 `100%` ZT Gen-5 `#511` S2 `l2sp=0.08 s777`)
+- **Results (`winner=swa_85`, `sel=77.9420%`)**:
+  - **`5-DS = 78.0137%`** (`+0.1598 pp > #511` S1 `77.8539%`, `-0.4494 pp` vs `#510` `78.4631%`, `-0.5560 pp` vs `#492` `78.5697%`)
+  - `3-STD = 76.8736%` | `D17 = 80.3376%` | `MOSE = 67.2789%` | `YT = 83.0043%` | `AL1 = 81.4865%` | `AL2 = 77.9612%`
+  - `fl5 = 0.08108`, `Jdec5 = 0.09144`, `fps5 = 64.48`, `steps = 11,693`, `clips = 93,544`, `8.66 c/s`, `compile = 403.09s`, `ssr = 1`, `470` rows `metrics.jsonl` (`0` NaN/Inf, `0/470` teacher losses).
+- **100% ZT Purity & Forensic Audit**: `DONE` clean exit, `teacher.enabled=False`, `model_id='none'`, `feat=0`, `aff=0`, `t_stop=0`, `0/470` teacher losses; `5/5` ckpts (`best.ckpt`, `last.ckpt`, `power_s015.ckpt`, `swa_85.ckpt`, `swa_90.ckpt`) `Wave-47A strict=True OK`, `step=11693`, `0` bad tensors, `1,547` keys.
+- **Verbatim 9/9 SHAs**:
+  - `best.ckpt`: `b216502652412f4419803182469d45fe9f3091adb5ff7639f4acd9b2eea105d7`
+  - `last.ckpt`: `1874721e998b8bd570a03cf8293ba0dfeca16332d94b45e650843812e63a8ea5`
+  - `summary.json`: `6a01f9e854aca2b70ee20a6546082f4a1a2b4e6d5e98cc9692e2c94f913ef147`
+  - `resolved_config.json`: `394edd4dc8b537d02e5f035b79d07e86f3e81fcc34c578ca9139f2490c1c0ba7`
+  - `effective_config.yaml`: `40f54480ee72d6421310ce29d627f3bfb9858e4b995e04db751c6794878b1a76`
+  - `metrics.jsonl`: `d5fe0cb11be22ae9ae36a20d42cfb58c1a9de930143906978bf2a8c093f2cc99`
+  - `ema_soup_candidates/power_s015.ckpt`: `d25626bb55362130923f4ef8359c4ca55ae39d97ff80ef8d66a0a5ef968a40c2`
+  - `ema_soup_candidates/swa_85.ckpt`: `da26e9315a4f3346e9518c3d9c726471868176e6f225c727e7a8bd8957696305`
+  - `ema_soup_candidates/swa_90.ckpt`: `19a8e9f7ca08f849be0c3805089239881b066a4b42db8c654cff9d74cde0836d`
