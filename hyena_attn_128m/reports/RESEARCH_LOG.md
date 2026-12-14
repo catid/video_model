@@ -4077,3 +4077,22 @@ _(Live Fleet — Host 1 `acorn` upgrading & rebooting onto `7.0.0-48-generic` af
   - **`gen5_soup3_ctr`** (`0.50 #514 + 0.25 #512 + 0.25 #518`): **`5-DS 79.7954%` (`+0.2381pp > #514`)** | `3-STD 78.9883%` | `D17 82.6765%` | `MOSE 69.6100%` | **`YT 84.6784%`** | `AL1 82.7512%` | `AL2 79.2610%` | SHA `d0d9c9d12bcde81f71b3b83487db15ca6d0d832a3ffbd2f695e6509733fdccf7`
   - **`gen5_soup3_eq`** (`1/3 #514 + 1/3 #512 + 1/3 #518`): **`5-DS 79.7902%` (`+0.2329pp > #514`)** | **`3-STD 78.9940%`** | `D17 82.6819%` | `MOSE 69.6254%` | `YT 84.6749%` | `AL1 82.6988%` | `AL2 79.2700%` | SHA `fdc47bff1f04105c317a04e5c21f4e03f2eba9d52ad766992abe17d903a38809`
   - **`gen5_soup4_eq`** (`1/4 #514 + 1/4 #512 + 1/4 #518 + 1/4 #509`): **`5-DS 79.7632%` (`+0.2059pp > #514`)** | `3-STD 78.9086%` | `D17 82.4881%` | **`MOSE 69.7122%`** | `YT 84.5257%` | **`AL1 82.7979%`** | **`AL2 79.2923%`** | SHA `6f787267d9f3a90177fd86295962f813cee3ad346d0abc2ae1e49b581ac0d0b7`
+
+### Finding #398: `cashew_a #520` (`R161`, `6h 2G` Wave-50 `100%` ZT Gen-5 `#511` S2 `l2sp=0.10 s4096`) — `5-DS 78.1522%` (`0/509` ZT PURE); Confirms Universal `l2sp=0.08 > 0.10` Peak on Gen-5 `#511` ZT (`HOLD last.ckpt` — `raw @12,588` vs `best.ckpt @10,453`)
+- **Host / Run**: `cashew.stratabaremetal.com` (`2×` RTX PRO 6000 Blackwell 96 GB, `server_2g`), `/home/catid/distill_vos_env/runs/r161_w50_r150gen5_s2_448p_6h_zt_v4mega_v2_mose35_al55_emw015_vp005_T8_hc0_l2sp010_s4096_server2g`
+- **Config / Donor**: Gen-5 `#511` (`R150` `12h 4G` `100%` ZT S1 Foundation, `5-DS 77.8539%`) -> `6h 2G` `100%` ZT S2 (`mose:3.5`, `al55`, `emw015`, `vp005`, `T=8`, `hc=0`, `l2sp=0.10`, `seed=4096`, `teacher=none`)
+- **Result (`winner=raw @12,588`, `sel=78.1690%`, `EC=0`, `0/509` ZT PURE)**:
+  - **`5-DS = 78.1522%`** (`-0.2371pp` vs `#516` `l2sp=0.08 s2026` `78.3893%`, `+0.1385pp` vs `#515` `3h 4G l2sp=0.08` `78.0137%`, `+0.2983pp` vs `#511` S1 `77.8539%`)
+  - `3-STD = 77.0282%` | `D17 = 80.7642%` | `MOSE = 67.3075%` | `YT = 83.0127%` | `AL1 = 81.6455%` | `AL2 = 78.0311%` | `fps5 = 26.56`
+  - `12,588` steps (`100,704` clips, `4.66 c/s`, `compile 457.03s`, `ssr=1`, `nan_skips=0`, `509` rows `metrics.jsonl`, `0` NaN/Inf, `0/509` teacher rows)
+- **Key Takeaway**: Confirms the universal `l2sp=0.08 > 0.10` peak holds on Gen-5 `#511` `100%` ZT S2 (`#516` `78.3893%` > `#520` `78.1522%`), matching Gen-4 `#488` ZT (`#510` `78.4631%` > `#513` `78.3963%`) and Gen-5 `#500` Distilled (`#514` `79.5573%`). **HOLD `last.ckpt`** (`winner=raw @12,588` in `last.ckpt`, `best.ckpt @10,453`).
+- **Forensic Audit (`5/5` Ckpts `Wave-47A strict=True OK`, `0` bad tensors, `1,547` keys) — Verbatim `9/9` SHA-256**:
+  - `best.ckpt` (`@10,453`): `42f0ff178d78ee44cc038a9805f7bc7ddc00a59a34c521b1428947af165cab17`
+  - `last.ckpt` (`@12,588`, **HOLD**): `b3d1d13d28cb36517afed8320a8985feee0eaaa8729d614dc3e318b307fc3e3a`
+  - `summary.json`: `c42bf507f39a01f57ab24045b14d96d88a7fe9cb2aabe80a524df1e60ecce5ff`
+  - `resolved_config.json`: `208b0ade5a9f9071996c9d70c299984e988379b51c7a06cc1b6ae942ed707fd6`
+  - `effective_config.yaml`: `45b732b2cac56f80f38742170a4386e8ad66112090cafc85bc87de9954648251`
+  - `metrics.jsonl`: `e919cc788db49814cc30b4f7aefd3ce8ae4963126c8d1c8c94f4c49bd88b01f7`
+  - `ema_soup_candidates/power_s015.ckpt`: `0d6a5595ee35d97bcdc5138586f3b8ee947876121c19387dba8873a7fa39ebda`
+  - `ema_soup_candidates/swa_90.ckpt`: `ac250f8441d29e39c7a2cd7ca533700bf95c2e7b18d8437d39bcc0740a167d8e`
+  - `ema_soup_candidates/power_s03.ckpt`: `4dbab8afb25343cb8e40514484861655384c9064971ed2c0f41765304ba63958`
