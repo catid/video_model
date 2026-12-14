@@ -1,0 +1,458 @@
+"""G66A CLI tests and guarded Soup7 integration with the native DAVIS evaluator."""
+from __future__ import annotations
+
+import hashlib
+import importlib.util
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+from types import SimpleNamespace
+
+import pytest
+
+
+_MODULE = Path(__file__).resolve().parents[1] / "run_g63a_eval_vos_streaming.py"
+_CACHE = _MODULE.parents[3] / "cache"
+_SOUP = _CACHE / "soup7_b1_b5_a1b4k_b7a.pt"
+_VIDEO = Path("/home/catid/video_data")
+_FROZEN = Path("/home/catid/gb300_vos_backup")
+_CLIPS = ("car-shadow", "motocross-jump")
+
+# Exercise the script's standalone import without preloading the lab or G63A.
+_spec = importlib.util.spec_from_file_location("run_g63a_eval_vos_streaming", _MODULE)
+runner = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(runner)
+
+# Pytest imports the enclosing lab package before module fixtures run. Its
+# __init__ imports second_opt even when the CLI itself is loaded by filename.
+try:
+    _ROOT = runner._discover_root(None)
+except ValueError:
+    _ROOT = runner._discover_root(_CACHE / "walnut_pr2i_src")
+if importlib.util.find_spec("second_opt") is None:
+    with pytest.MonkeyPatch.context() as _paths:
+        _paths.syspath_prepend(str(_ROOT / "src"))
+        import second_opt
+
+
+@pytest.fixture(scope="module")
+def ev():
+    with pytest.MonkeyPatch.context() as paths:
+        paths.syspath_prepend(str(_ROOT))
+        paths.syspath_prepend(str(_ROOT / "src"))
+        from results_vos import eval_vos_streaming
+        assert Path(eval_vos_streaming.__file__).resolve().parents[1] == _ROOT
+        yield eval_vos_streaming
+
+
+def test_root_discovery_and_explicit_precedence(ev, tmp_path, monkeypatch):
+    root = Path(ev.__file__).resolve().parents[1]
+    assert runner._discover_root(root / "src") == root
+    assert runner._discover_root(None) == root
+    with pytest.raises(ValueError, match="pr2i-root"):
+        runner._discover_root(tmp_path)
+    monkeypatch.setattr(sys, "path", [])
+    monkeypatch.setattr(runner, "_DEFAULT_ROOT", root)
+    assert runner._discover_root(None) == root
+
+
+def test_wrong_evaluator_is_rejected_before_execution(tmp_path):
+    path = tmp_path / "results_vos/eval_vos_streaming.py"
+    path.parent.mkdir()
+    path.write_text("raise AssertionError('must never execute')")
+    with pytest.raises(RuntimeError, match="b920b5e"), runner._evaluator(tmp_path):
+        pytest.fail("unverified evaluator")
+
+
+@pytest.mark.parametrize("mode", ["strict", "chunk4"])
+def test_main_forwards_verbatim_and_out_alias(ev, monkeypatch, mode):
+    argv = ["--shard", "5/8", "--window=24", "--tta", "hflip_ms1152", "--video-subset-manifest",
+            "sub set.json", "--mode", mode, "--ckpt", "soup.pt", "--out-dir=some dir", "--no-rgb-stem-cache"]
+    before = ev.build_arg_parser, ev.load_streaming_model, sys.path[:], sys.dont_write_bytecode
+
+    def check(received):
+        assert received == argv
+        parsed = ev.build_arg_parser().parse_args(received)
+        assert parsed.out == Path("some dir") and parsed.mode == mode
+        return 17
+
+    monkeypatch.setattr(ev, "main", check)
+    assert runner.main(["--pr2i-root", str(Path(ev.__file__).parents[1]),
+                        *argv[:2], "--g63a-mode=bf16_hyena", *argv[2:]]) == 17
+    assert (ev.build_arg_parser, ev.load_streaming_model, sys.path, sys.dont_write_bytecode) == before
+
+
+def test_unknown_flags_help_and_invalid_mode(ev, capsys):
+    argv = ["--g63a-m", "foo", "--future-option", "a b", "--", "--g63a-mode", "off"]
+    opts, tail = runner._parse_args(argv)
+    assert tail == argv and opts.g63a_mode == "bf16_exact"
+    with pytest.raises(SystemExit) as exc:
+        runner.main(["--help"])
+    assert exc.value.code == 0
+    help_text = capsys.readouterr().out
+    assert all(s in help_text for s in ("--shard", "--out-dir", "--g63a-mode", "--g63a-require-eligible"))
+    with pytest.raises(SystemExit, match="2"):
+        runner.main(["--g63a-mode", "fp16"])
+
+
+def _unexpected(*args, **kwargs):
+    pytest.fail("unexpected model, accelerator or GPU setup")
+
+
+def test_real_merge_only_no_gpu(ev, monkeypatch, tmp_path):
+    monkeypatch.setattr(ev.torch.cuda, "is_available", _unexpected)
+    monkeypatch.setattr(ev.torch.cuda, "_lazy_init", _unexpected)
+    monkeypatch.setattr(ev, "load_streaming_model", _unexpected)
+    monkeypatch.setattr(runner, "_install", _unexpected)
+    for rank in range(2):
+        shard = dict(config=dict(config_hash=ev.compute_config_hash({})), shard_idx=rank,
+                     num_shards=2, object_records=[], total_forwards=0)
+        (tmp_path / f"shard_{rank}_of_2.objects.json").write_text(json.dumps(shard))
+    ev.merge_shard_outputs(tmp_path)
+    expected = (tmp_path / "summary.json").read_bytes()
+    (tmp_path / "summary.json").unlink()
+    stats = tmp_path / "merge.stats.json"
+    runner.main(["--merge-shards", str(tmp_path), "--g63a-require-eligible", "--g63a-stats-json", str(stats)])
+    assert (tmp_path / "summary.json").read_bytes() == expected
+    report = json.loads(stats.read_text())
+    assert report["success"] and report["models_loaded"] == report["replays"] == 0 and report["leases"] == []
+
+
+@pytest.mark.parametrize("name", ["summary.json", "shard_0_of_2.objects.json", "per_frame.shard_1_of_2.jsonl"])
+def test_sidecar_cannot_replace_official_output(ev, tmp_path, name):
+    with pytest.raises(ValueError, match="separate"):
+        runner.main(["--g63a-stats-json", str(tmp_path / name), "--merge-shards", str(tmp_path)])
+
+
+class Lease:
+    def __init__(self, eligible=True, **counts):
+        self.state = SimpleNamespace(eligible=lambda: eligible)
+        self.counts = counts
+        self.closed = False
+
+    def close(self):
+        assert not self.closed
+        self.closed = True
+
+    def stats(self):
+        return dict(self.counts, retained_graphs=int(not self.closed))
+
+
+@pytest.fixture
+def loader(ev, monkeypatch):
+    output = object(), {"which": "ema"}
+
+    def native(path, *, which):
+        assert (path, which) == ("soup.pt", "ema")
+        return output
+
+    def evaluate(argv):
+        assert ev.load_streaming_model("soup.pt", which="ema") is output
+
+    monkeypatch.setattr(ev, "load_streaming_model", native)
+    monkeypatch.setattr(ev, "main", evaluate)
+    yield output[0]
+    assert ev.load_streaming_model is native
+
+
+@pytest.mark.parametrize("mode", [None, "off", "bf16_exact", "bf16_hyena", "fp8_fast"])
+def test_install_mode_and_stats(ev, loader, monkeypatch, tmp_path, mode):
+    from gb300_speedup_lab.walnut_h4k4_lab import g63a_pr2i_w24_soup7_streaming_eval_accel_sm103 as g
+
+    calls = []
+    lease = Lease(captures=2, replays=7)
+
+    def install(model, **kwargs):
+        calls.append((model, kwargs))
+        return lease
+
+    monkeypatch.setattr(g, "install_pr2i_w24_streaming_eval_accel", install)
+    path = tmp_path / "stats" / "rank.json"
+    flags = ["--g63a-mode", mode] if mode else []
+    runner.main([*flags, "--g63a-stats-json", str(path)])
+    report = json.loads(path.read_text())
+    assert report["mode"] == (mode or "bf16_exact") and report["models_loaded"] == 1
+    assert report["success"] and report["version"] == "v1"
+    if mode == "off":
+        assert calls == report["leases"] == []
+    else:
+        assert calls == [(loader, dict(mode=mode or "bf16_exact", allow_live_repo=True))]
+        assert lease.closed and report["leases"] == [lease.stats()]
+        assert (report["captures"], report["replays"]) == (2, 7)
+
+
+@pytest.mark.parametrize("counts", [{}, {"captures": 1}, {"replays": 2}])
+def test_require_eligible_checks_each_model(ev, loader, monkeypatch, tmp_path, counts):
+    leases = [Lease(captures=1, replays=3), Lease(**counts)]
+    pending = iter(leases)
+    monkeypatch.setattr(runner, "_install", lambda *_: next(pending))
+    evaluate = ev.main
+    monkeypatch.setattr(ev, "main", lambda args: (evaluate(args), evaluate(args)))
+    stats = tmp_path / "failed.json"
+    with pytest.raises(RuntimeError, match="ineligible"):
+        runner.main(["--g63a-require-eligible", "--g63a-stats-json", str(stats)])
+    assert all(lease.closed for lease in leases)
+    assert not json.loads(stats.read_text())["success"]
+
+
+def test_off_cannot_satisfy_required_acceleration(ev, loader):
+    with pytest.raises(RuntimeError, match="off"):
+        runner.main(["--g63a-mode=off", "--g63a-require-eligible"])
+
+
+def test_ineligible_model_is_released_before_inference(ev, loader, monkeypatch):
+    lease = Lease(eligible=False)
+    monkeypatch.setattr(runner, "_install", lambda *_: lease)
+    with pytest.raises(RuntimeError, match="ineligible model"):
+        runner.main(["--g63a-require-eligible"])
+    assert lease.closed
+
+
+@pytest.mark.parametrize("failure", ["install", "evaluate", "close"])
+def test_teardown_even_on_exception(ev, loader, monkeypatch, failure):
+    leases = []
+    evaluate = ev.main
+
+    def fail():
+        raise LookupError(failure)
+
+    def install(*args):
+        if leases and failure == "install":
+            fail()
+        lease = Lease()
+        if leases and failure == "close":
+            lease.close = fail
+        leases.append(lease)
+        return lease
+
+    def twice(argv):
+        evaluate(argv)
+        evaluate(argv)
+        if failure == "evaluate":
+            fail()
+
+    monkeypatch.setattr(runner, "_install", install)
+    monkeypatch.setattr(ev, "main", twice)
+    before = ev.build_arg_parser, ev.load_streaming_model, sys.path[:]
+    with pytest.raises(LookupError, match=failure):
+        runner.main(["--g63a-require-eligible"])
+    assert (ev.build_arg_parser, ev.load_streaming_model, sys.path) == before
+    assert all(lease.closed for lease in (leases[:-1] if failure == "close" else leases))
+
+
+def _sha(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def _prepare_davis(ev, work):
+    """Rebuild native palette PNGs from the full-resolution validation RLEs."""
+    import numpy as np
+    from PIL import Image
+    from pycocotools import mask
+
+    source = _FROZEN / "manifests/val_videos.json"
+    assert _sha(source) == source.with_suffix(".sha256").read_text().split()[0]
+    # The backup has the original 16 metadata shards under a relocated cache root.
+    manifest = json.loads(source.read_text())
+    manifest["cache_root"] = str(_FROZEN / "vos_cache")
+    local = work / "val_videos.json"
+    local.write_text(json.dumps(manifest, indent=2))
+    local.with_suffix(".sha256").write_text(_sha(local))
+    davis = work / "davis2017/DAVIS"
+    split = davis / "ImageSets/2017/val.txt"
+    split.parent.mkdir(parents=True)
+    split.write_text("".join(name + "\n" for name in _CLIPS))
+    jpeg = davis / "JPEGImages/Full-Resolution"
+    jpeg.mkdir(parents=True)
+    entries = []
+    with (_VIDEO / "unified/davis2017/val.jsonl").open() as handle:
+        for clip in map(json.loads, handle):
+            name = clip["video"]
+            if name not in _CLIPS:
+                continue
+            assert clip["dataset"] == "davis2017" and clip["split"] == "val"
+            frames = _VIDEO / clip["media"]["dir"]
+            assert sorted(int(p.stem) for p in frames.glob("*.jpg")) == list(range(clip["frames"]))
+            (jpeg / name).symlink_to(frames, target_is_directory=True)
+            ann = davis / "Annotations/Full-Resolution" / name
+            ann.mkdir(parents=True)
+            for i in range(clip["frames"]):
+                labels = np.zeros((clip["height"], clip["width"]), dtype=np.uint8)
+                for track in clip["tracks"]:
+                    counts = track["masks"][track["frames"].index(i)]
+                    pixels = mask.decode(dict(size=list(labels.shape), counts=counts)).astype(bool)
+                    assert not labels[pixels].any()
+                    labels[pixels] = track["id"]
+                Image.fromarray(labels).save(ann / f"{i:05d}.png")
+            n = len(clip["tracks"])
+            entries.append(dict(recording_key=f"davis2017:{name}", n_objects=n,
+                                n_scored_frames=n * (clip["frames"] - 1)))
+    assert len(entries) == len(_CLIPS)
+    subset = dict(videos=entries, source_val_manifest_sha256=_sha(local),
+                  canonical_subset_sha256=ev.compute_subset_manifest_sha256(entries))
+    (work / "subset.json").write_text(json.dumps(subset, indent=2))
+
+
+@pytest.fixture(scope="module")
+def davis(ev, tmp_path_factory):
+    work = tmp_path_factory.mktemp("davis")
+    _prepare_davis(ev, work)
+    return work
+
+
+def _tasks(ev, davis):
+    tasks, firewall = ev.discover_val_videos(
+        ["davis2017"], data_root=davis, val_manifest_path=davis / "val_videos.json")
+    assert len(firewall.allowed_recording_keys) == 325
+    tasks, meta = ev.apply_video_subset_manifest(tasks, davis / "subset.json", firewall)
+    assert (meta["n_videos"], meta["n_objects"], meta["n_scored_frames"]) == (2, 3, 117)
+    return tasks
+
+
+def test_frozen_validation_shards(ev, davis):
+    tasks = _tasks(ev, davis)
+    shards = [ev.partition_tasks_lpt(tasks, rank, 2) for rank in range(2)]
+    assert [len(shard) for shard in shards] == [1, 1]
+    assert {shard[0].video_id for shard in shards} == set(_CLIPS)
+    for task, in shards:
+        video, gt = task.build_inputs()
+        assert len(video.frame_paths) == 40 and video.orig_hw == (1080, 1920)
+        assert all(o.prompt_mask.any() for o in video.objects) and gt.read_count == 0
+
+
+@pytest.fixture(scope="module")
+def gpu(ev):
+    if not ev.torch.cuda.is_available():
+        pytest.skip("Requires guarded GB300 GPU1")
+    assert os.environ["CUDA_VISIBLE_DEVICES"] == "1" and ev.torch.cuda.device_count() == 1
+    assert ev.torch.cuda.get_device_capability() == (10, 3)
+    from gb300_speedup_lab.walnut_h4k4_lab import g63a_pr2i_w24_soup7_streaming_eval_accel_sm103 as g
+    g.verify_pr2i_hashes(allow_live_repo=True)
+    assert _sha(_SOUP) == g._SOUP
+    return g
+
+
+def test_real_sharded_infer_video_parity(ev, davis, gpu, tmp_path):
+    """Strict, single-query inference on both real shards, down to packed masks."""
+    import numpy as np
+
+    tasks = _tasks(ev, davis)
+    opts, _ = runner._parse_args(["--g63a-require-eligible"])
+    report = dict(models_loaded=0)
+    native = ev.load_streaming_model
+
+    def run():
+        model, meta = ev.load_streaming_model(_SOUP, which="ema", device="cuda", hyena_backend="triton")
+        assert meta["ckpt_sha256"] == gpu._SOUP and meta["ckpt_rgb_norm"] == "minus1_1"
+        cfg = ev.SlidingWindowConfig(window_size=24, img_size=768, rgb_norm=meta["ckpt_rgb_norm"])
+        results = []
+        with ev.eval_eager_guard(model):
+            for rank in range(2):
+                task, = ev.partition_tasks_lpt(tasks, rank, 2)
+                video, gt = task.build_inputs()
+                result = ev.infer_video(video, lambda: ev.SlidingWindowStreamingAdapter(model, cfg, device="cuda"),
+                                        mode="strict", img_size=cfg.img_size)
+                assert gt.read_count == 0 and result.n_forwards == 39 * task.n_objects
+                results.append(result)
+        return results
+
+    reference = run()
+    with runner._hook_loader(ev, opts, report):
+        candidate = run()
+    assert ev.load_streaming_model is native
+    assert report["graph_hits"] > 0 and report["replays"] == 78
+    assert report["leases"][0]["retained_graphs"] == 0
+    report["videos"] = {}
+    for left, right in zip(reference, candidate, strict=True):
+        assert left.frame_meta == right.frame_meta
+        lengths = [meta.window_len for track in left.frame_meta.values() for meta in track.values()]
+        assert max(lengths) == 24
+        video = report["videos"][left.video_id] = dict(forwards=left.n_forwards, full_windows=lengths.count(24))
+        for key in ("indep_masks_packed", "merged_masks_packed"):
+            digest = hashlib.sha256()
+            expected, actual = getattr(left, key), getattr(right, key)
+            assert expected.keys() == actual.keys() == left.frame_meta.keys()
+            for oid, masks in sorted(expected.items()):
+                assert masks.keys() == actual[oid].keys() == set(range(1, 40))
+                for i, data in sorted(masks.items()):
+                    np.testing.assert_array_equal(data, actual[oid][i])
+                    digest.update(data.tobytes())
+            video[key + "_sha256"] = digest.hexdigest()
+    (tmp_path / "strict.json").write_text(json.dumps(report, indent=2))
+
+
+def _read(path):
+    return json.loads(path.read_text())
+
+
+def _pipeline(ev, davis, mode, work):
+    """Time each fresh process through exit, including imports and graph setup."""
+    out = work / mode
+    calls = []
+    for step in ("0", "1", "merge"):
+        cmd = [sys.executable, "-B"]
+        if mode == "vanilla":
+            cmd += [ev.__file__]
+        else:
+            stats = work / f"{mode}-{step}.json"
+            cmd += [str(_MODULE), "--pr2i-root", str(Path(ev.__file__).parents[1]),
+                    "--g63a-mode", mode, "--g63a-stats-json", str(stats), "--g63a-require-eligible"]
+        if step == "merge":
+            cmd += ["--merge-shards", str(out)]
+        else:
+            cmd += ["--ckpt", str(_SOUP), "--which", "ema", "--datasets", "davis2017",
+                    "--mode", "chunk4", "--window", "24", "--img-size", "1024", "--tta", "hflip_ms1152",
+                    "--tta-fusion", "hellinger", "--hyena-backend", "triton", "--data-root", str(davis),
+                    "--val-manifest", str(davis / "val_videos.json"),
+                    "--video-subset-manifest", str(davis / "subset.json"),
+                    "--shard", f"{step}/2", "--out", str(out)]
+        log = work / f"{mode}-{step}.log"
+        with log.open("w") as stream:
+            start = time.perf_counter()
+            process = subprocess.run(cmd, stdout=stream, stderr=subprocess.STDOUT)
+            elapsed = time.perf_counter() - start
+        assert process.returncode == 0, log.read_text()
+        calls.append(dict(argv=cmd, wall_s=elapsed, returncode=process.returncode))
+        if mode == "vanilla":
+            continue
+        report = _read(stats)
+        assert report["success"] and report["mode"] == mode
+        if step == "merge":
+            assert report["models_loaded"] == 0 and report["leases"] == []
+            continue
+        lease, = report["leases"]
+        assert lease["retained_graphs"] == lease["retained_views"] == 0
+        assert lease["replays"] > lease["captures"] > 0 and lease["graph_hits"] > 0
+        if mode in ("bf16_hyena", "fp8_fast"):
+            assert lease["g29_fft"] > 0 and lease["g28c_fft"] > 0
+        if mode == "fp8_fast":
+            assert lease["fp8_sdpa"] == 4 * lease["replays"]
+    (work / f"{mode}-timing.json").write_text(json.dumps(calls, indent=2))
+    return out
+
+
+def test_real_sharded_cli(ev, davis, gpu, tmp_path):
+    """Four complete CLI runs with two populated shards and a real merge each."""
+    ev.torch.cuda.empty_cache()
+    vanilla = _pipeline(ev, davis, "vanilla", tmp_path)
+    reference = _read(vanilla / "summary.json")
+    assert reference["config"]["expected_cohort"]["n_scored_frames"] == 117
+    assert reference["config"]["ckpt_sha256"] == gpu._SOUP
+    for mode in ("bf16_exact", "bf16_hyena", "fp8_fast"):
+        out = _pipeline(ev, davis, mode, tmp_path)
+        assert sorted(p.name for p in out.iterdir()) == sorted(p.name for p in vanilla.iterdir())
+        summary = _read(out / "summary.json")
+        assert summary.keys() == reference.keys()
+        assert summary["config"].keys() == reference["config"].keys()
+        assert summary["config"]["config_hash"] == reference["config"]["config_hash"]
+        assert summary["config"]["cohort_verified"] and summary["config"]["merged_from_shards"] == 2
+        if mode == "bf16_exact":
+            for rank in range(2):
+                name = f"shard_{rank}_of_2.objects.json"
+                assert _read(out / name)["object_records"] == _read(vanilla / name)["object_records"]
+            assert (out / "per_frame.jsonl").read_bytes() == (vanilla / "per_frame.jsonl").read_bytes()
+            assert summary["datasets"] == reference["datasets"] and summary["macro"] == reference["macro"]

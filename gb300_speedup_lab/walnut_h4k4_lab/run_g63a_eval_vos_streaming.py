@@ -1,0 +1,191 @@
+#!/usr/bin/env python3
+r"""Run PR-2I streaming VOS evaluation with an optional G63A lease per model.
+
+    python -B run_g63a_eval_vos_streaming.py --pr2i-root /path/to/second \
+        --ckpt soup7.pt --window 24 --img-size 1024 --tta hflip_ms1152 \
+        --shard 0/8 --out results --g63a-stats-json stats/rank0.json
+    python -B run_g63a_eval_vos_streaming.py --merge-shards results
+
+Use distinct sidecars per rank. The default retains BF16 rounding. Both
+bf16_hyena and fp8_fast can change predictions. PR-2I owns all scoring,
+checkpoint loading, sharding, and official output files. With
+--g63a-require-eligible every loaded model must capture and replay a graph.
+Runtime dispatch can only be verified after evaluation, so check the exit
+status before consuming a shard.
+"""
+from __future__ import annotations
+
+import argparse
+from contextlib import ExitStack, contextmanager
+from functools import wraps
+import hashlib
+import importlib.util
+import json
+from pathlib import Path
+import sys
+import tempfile
+import time
+from unittest.mock import patch
+
+
+_WAVE = "G66A-Run-G63A-Eval-VOS-Streaming-Runner"
+_VERSION = "v1"
+_COMMIT = "b920b5e87d2b0d5c9c77d8aea907c2b636063322"
+_EVAL_SHA256 = "59e2f02bfe918ec32b88988fca10c90dae511ddb9d815649496cde7df720bcb7"
+_REPO = Path(__file__).resolve().parents[2]
+_DEFAULT_ROOT = Path("/home/catid/second")
+
+
+def _parse_args(argv):
+    parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    parser.add_argument("--pr2i-root", type=Path)
+    parser.add_argument("--g63a-mode", choices=("off", "bf16_exact", "bf16_hyena", "fp8_fast"),
+                        default="bf16_exact")
+    parser.add_argument("--g63a-stats-json", type=Path)
+    parser.add_argument("--g63a-require-eligible", action="store_true")
+    return parser.parse_known_args(argv)
+
+
+def _discover_root(explicit):
+    candidates = [explicit] if explicit is not None else [*sys.path, _DEFAULT_ROOT]
+    for candidate in candidates:
+        path = Path(candidate).expanduser().resolve()
+        root = path.parent if (path / "second_opt/__init__.py").is_file() else path
+        if ((root / "src/second_opt/__init__.py").is_file()
+                and (root / "results_vos/eval_vos_streaming.py").is_file()):
+            return root
+    raise ValueError(f"Cannot find PR-2I b920b5e at {explicit or 'PYTHONPATH or /home/catid/second'}. "
+                     "Pass --pr2i-root /path/to/second")
+
+
+@contextmanager
+def _evaluator(root):
+    # Import the checkout before the lab package, which itself imports second_opt.
+    path = root / "results_vos/eval_vos_streaming.py"
+    if path.is_symlink() or hashlib.sha256(path.read_bytes()).hexdigest() != _EVAL_SHA256:
+        raise RuntimeError(f"Expected PR-2I b920b5e streaming evaluator at {path}")
+    original = sys.path[:]
+    try:
+        sys.path[:0] = [str(root / "src"), str(root), str(_REPO)]
+        spec = importlib.util.find_spec("second_opt")
+        if not spec or not spec.origin or Path(spec.origin).resolve() != root / "src/second_opt/__init__.py":
+            raise RuntimeError(f"second_opt already loaded from a different checkout than {root}")
+        from results_vos import eval_vos_streaming as ev
+
+        if Path(ev.__file__).resolve() != path:
+            raise RuntimeError(f"Mixed streaming evaluators, expected {path}")
+        # b920b5e spells this --out. Extend only its temporary parser so main
+        # receives the exact original argument vector, including --out-dir=...
+        build = ev.build_arg_parser
+
+        def build_parser():
+            parser = build()
+            parser.add_argument("--out-dir", dest="out", type=Path, help="Alias for --out")
+            # argparse interpolates help with %, including b920b5e's literal "0.000%".
+            for action in parser._actions:
+                if action.help:
+                    action.help = action.help.replace("0.000%", "0.000%%")
+            parser.epilog = ("Runner options include --pr2i-root PATH, --g63a-mode "
+                             "{off,bf16_exact,bf16_hyena,fp8_fast} (default bf16_exact), "
+                             "--g63a-stats-json PATH and --g63a-require-eligible "
+                             "(require CUDA graph capture and replay for every loaded model).")
+            return parser
+
+        with patch.object(ev, "build_arg_parser", build_parser):
+            yield ev
+    finally:
+        sys.path[:] = original
+
+
+def _install(model, mode):
+    # Merge, help and off never import the accelerator or query a CUDA device.
+    from gb300_speedup_lab.walnut_h4k4_lab import g63a_pr2i_w24_soup7_streaming_eval_accel_sm103 as g63a
+
+    if g63a._COMMIT != _COMMIT:
+        raise RuntimeError("G63A and runner target different PR-2I commits")
+    return g63a.install_pr2i_w24_streaming_eval_accel(model, mode=mode, allow_live_repo=True)
+
+
+@contextmanager
+def _hook_loader(ev, opts, report):
+    native = ev.load_streaming_model
+    leases = []
+
+    @wraps(native)
+    def load(*args, **kwargs):
+        if opts.g63a_require_eligible and opts.g63a_mode == "off":
+            raise RuntimeError("--g63a-require-eligible cannot run a model in off mode")
+        result = native(*args, **kwargs)
+        report["models_loaded"] += 1
+        if opts.g63a_mode != "off":
+            lease = _install(result[0], opts.g63a_mode)
+            stack.callback(lease.close)
+            leases.append(lease)
+            if opts.g63a_require_eligible and not lease.state.eligible():
+                raise RuntimeError("G63A ineligible model architecture")
+        return result
+
+    try:
+        with ExitStack() as stack, patch.object(ev, "load_streaming_model", load):
+            yield
+    finally:
+        # G63A retains final counters after close, with no retained graphs.
+        report["leases"] = [lease.stats() for lease in leases]
+        for key in ("captures", "replays", "graph_hits"):
+            report[key] = sum(row.get(key, 0) for row in report["leases"])
+        report["eligible"] = bool(leases) and all(
+            row.get("captures", 0) > 0 and row.get("replays", 0) > 0 for row in report["leases"])
+
+    # Installation can succeed with only eager dispatch on CPU or unsupported
+    # shapes. Check every lease, leaving model-free merge and self-test alone.
+    if opts.g63a_require_eligible and leases and not report["eligible"]:
+        raise RuntimeError(f"G63A ineligible, expected graph capture and replay, got {report['leases']}")
+
+
+def _check_sidecar(path, root):
+    if (path.resolve().is_relative_to(root) or path.name == "summary.json"
+            or path.match("shard_*_of_*.objects.json") or path.match("per_frame*.jsonl")):
+        raise ValueError("Use a separate --g63a-stats-json path outside PR-2I and its official outputs")
+
+
+def _write_stats(path, report):
+    payload = json.dumps(report, indent=2, allow_nan=False) + "\n"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    handle = tempfile.NamedTemporaryFile("w", dir=path.parent, delete=False)
+    tmp = Path(handle.name)
+    try:
+        with handle:
+            handle.write(payload)
+        tmp.replace(path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def main(argv=None):
+    opts, forwarded = _parse_args(argv)
+    root = _discover_root(opts.pr2i_root)
+    sidecar = opts.g63a_stats_json
+    if sidecar is not None:
+        _check_sidecar(sidecar, root)
+    report = dict(wave=_WAVE, version=_VERSION, commit=_COMMIT, pr2i_root=str(root),
+                  mode=opts.g63a_mode, models_loaded=0, success=False)
+    start = time.perf_counter()
+    try:
+        with patch.object(sys, "dont_write_bytecode", True), _evaluator(root) as ev:
+            with _hook_loader(ev, opts, report):
+                result = ev.main(forwarded)
+        report["success"] = True
+        return result
+    finally:
+        if sidecar is not None:
+            report["wall_s"] = time.perf_counter() - start
+            try:
+                _write_stats(sidecar, report)
+            except OSError as exc:
+                if report["success"]:
+                    raise
+                print(f"Could not write G63A stats to {sidecar}: {exc}", file=sys.stderr)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
