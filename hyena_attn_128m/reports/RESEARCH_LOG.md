@@ -4048,3 +4048,24 @@ _(Live Fleet — Host 1 `acorn` upgrading & rebooting onto `7.0.0-48-generic` af
   - `ema_soup_candidates/power_s015.ckpt`: `73bd90b3f46e70caa837dd4e8618cfe27fa8f4d3ff935095e67aeb8df3b76705`
   - `ema_soup_candidates/power_s02.ckpt`: `2de2efef922926352f99a9a39bf722be1d0acd410c9a830390c8b3cde5c18bce`
   - `ema_soup_candidates/swa_90.ckpt`: `e3f8946a1da2e8455c490db9e73f9799b505137eeffe4ff3d33b653b6ad7a0e4`
+
+### Finding #396: `acorn_a #518` (`R159`, `6h 2G` Wave-50 Gen-5 `#500` S2 `mose:3.5 al55 tstop50 l2sp=0.12 s7007`) — NEW ALL-TIME SINGLE-MODEL `YT 84.5286%` WR; Confirms Sharp U-Shaped `6h` Gen-5 L2-SP Peak at `l2sp=0.08` (`5-DS 79.3898%`)
+- **Host / Run**: `acorn.stratabaremetal.com` (`2×` RTX PRO 6000 Blackwell 96 GB, `server_2g`), `/home/catid/distill_vos_env/runs/r159_w50_r140gen5_s2_448p_6h_distill_v4mega_v2_mose35_al55_tstop50_T8_hc0_l2sp012_s7007_server2g`
+- **Config / Donor**: Gen-5 `#500` (`R140` `12h 4G` S1 Foundation, `5-DS 78.9139%`) -> `6h 2G` S2 (`mose:3.5`, `al55`, `tstop50`, `T=8`, `hc=0`, `l2sp=0.12`, `seed=7007`, `v4_mega_v2`)
+- **Result (`winner=swa_85`, `sel=79.4230%`, `EC=0`)**:
+  - **`5-DS = 79.3898%`** (`-0.1675pp` vs `#514` `l2sp=0.08` `79.5573%`, `-0.1293pp` vs `#512` `l2sp=0.05` `79.5191%`, `+0.4759pp` vs `#500` S1 `78.9139%`)
+  - **`YT = 84.5286%`** (**NEW ALL-TIME SINGLE-MODEL `YT` WR**, `+0.0550pp` vs `#519` `84.4736%`)
+  - `3-STD = 78.4866%` | `D17 = 82.2319%` | `MOSE = 68.6994%` | `AL1 = 82.5192%` | `AL2 = 78.9698%`
+  - `fl5 = 0.07763` | `Jdec5 = 0.08444` | `fps5 = 26.47`
+  - `12,307` steps (`98,456` clips, `4.56 c/s`, `compile 487.52s`, `ssr=1`, `498` rows `metrics.jsonl`, `0` NaN/Inf)
+- **Key Takeaway**: Confirms sharp U-shaped `6h` Gen-5 Distilled L2-SP peak at `l2sp=0.08` (`0.05: 79.5191% < 0.08: 79.5573% > 0.12: 79.3898%`), mirroring the universal `l2sp=0.08` `100%` ZT peak (`#510`), while stronger regularization (`0.12`) pushed `YT` to a new all-time single-model record (`84.5286%`).
+- **Forensic Audit (`5/5` Ckpts `Wave-47A strict=True OK`, `step=12,307`, `0` bad tensors, `1,547` keys) — Verbatim `9/9` SHA-256**:
+  - `best.ckpt`: `ecbfeab213dd2e3db3b4d4b47718152fa8328fcec2b9b62f3b8765705156ac14`
+  - `last.ckpt`: `7a8d1feedf82c6e02cca3c4501480c4f8b08aa1bda704340de455cfd5814f4b8` (HELD pending `@auditor` PASS)
+  - `summary.json`: `9a19e09002943095e51a4dbfa3d97f522aceeb53171a49fbaeda6f577d3160f7`
+  - `resolved_config.json`: `d80ec6e3e2248118205f6a41f30d989dbe27501e6a285fe7b5be1c9ea3d1a701`
+  - `effective_config.yaml`: `dbb278f6ce1772a8fc72b4b9f350c836537983ec254ced19b7baaf9c22536935`
+  - `metrics.jsonl`: `ac5fd096d2505a5f27c3902994e97a788f12502cab8a952115edc9eac5c59509`
+  - `ema_soup_candidates/power_s015.ckpt`: `a6552a231406e58a65b55a929cc4c626f3900768107f0f67691be612e2102aae`
+  - `ema_soup_candidates/swa_85.ckpt`: `164c4d73f83fdb2fd188f7960d811bbab235349589fb2bbcae576a5a078834fc`
+  - `ema_soup_candidates/swa_90.ckpt`: `85f364702192362bb062d622c5942ce8f17428f34e1d713cb5e079e0e04579ff`
