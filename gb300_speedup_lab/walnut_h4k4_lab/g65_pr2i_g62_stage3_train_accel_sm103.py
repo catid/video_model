@@ -1,0 +1,1830 @@
+"""Wave G65-PR2I-G62-Stage3-Train-Accel-SM103 v3.
+
+Put PR-2I src on PYTHONPATH. For NCCL graph replay, create both reducers
+on one non-default stream. The bridge retains that stream for train_step.
+
+    with g65_ddp_stream(device):
+        model = DDP(prepare_g65_student_for_ddp(student), device_ids=[device.index],
+                    bucket_cap_mb=25, static_graph=True)
+        bridge = install_g65_stage3_train_accel(teacher, model)
+
+Use static_graph=False for accumulation. Keep the lease through backward
+and the optimizer step.
+
+    with build_g65_stage3_train_accel_bridge(checkpoint=path, device="cuda") as b:
+        opt = b.make_optimizer(lr=1e-4)
+        opt.zero_grad(set_to_none=True)
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            result = b(frames, prompt, target_masks=masks)
+        result.loss.backward()
+        norm = b.finish_step(opt)
+    clean = b.export_clean_student()
+
+For a dense update, replace zero_grad through finish_step with
+    metrics = b.train_step(frames, prompt, target_masks=masks, optimizer=opt)
+
+Static NCCL DDP records the student, writer and reductions together after
+side-stream warmup. Use the same update schedule on all ranks. A change
+of input shape restarts warmup. Accumulation runs eagerly. The default
+checkpoint_large_blocks="auto" applies at 1024 pixels and four clips or
+larger. True and False override the automatic policy.
+
+The frozen teacher must stay immutable during a lease. The graph owns only
+one shape at a time. No video features survive as inputs to the next call.
+
+The release CLI uses --ddp --rank 0 on gemini1 and --ddp --rank 1 on
+gemini2, each with only GPU 1 visible. --bench runs the single-GPU arm.
+Use three warmups for one GPU and at least twelve for DDP, including
+the first graph replay. Time three steps per execution order by default.
+"""
+from __future__ import annotations
+
+import argparse
+from collections import defaultdict
+from contextlib import ExitStack, contextmanager, nullcontext
+import gc
+import json
+import math
+import os
+from pathlib import Path
+import socket
+import statistics
+import sys
+import tempfile
+import time
+from unittest.mock import patch
+
+import torch
+import torch.distributed as dist
+import triton
+import triton.language as tl
+from torch.nn.parallel import DistributedDataParallel as DDP
+
+_WAVE = "G65-PR2I-G62-Stage3-Train-Accel-SM103"
+_VERSION = "v3"
+_COMMIT = "b920b5e87d2b0d5c9c77d8aea907c2b636063322"
+_MODULE = Path(__file__).resolve()
+_TESTS = _MODULE.parent / "tests" / ("test_" + _MODULE.name)
+_ROOT = _MODULE.parents[3]
+_WORK = _ROOT / "cache/tmp_g65"
+_SIM = _WORK / "sim_live_walnut_pr2i"
+_SRC = _ROOT / "cache/walnut_pr2i_src/src"
+BENCH_JSON = _ROOT / "walnut_h4k4_runs/g65_pr2i_g62_stage3_train_accel_gb300_bench.json"
+_MODES = ("bf16_exact", "fp8_fast")
+_CASES = ((512, 4), (512, 8), (512, 12), (1024, 2), (1024, 4))
+_SEED = 5900
+_MIN_COSINE = .999
+_DDP_TARGET = 1.25
+# DDP samples CUDA timing events for its first ten iterations. Run one
+# more eager step to consume those events before entering stream capture.
+_DDP_WARMUP = 11
+_SINGLE_WARMUP = 2
+_HOSTS = (("gemini1", "192.168.200.1"), ("gemini2", "192.168.200.2"))
+_REGIONS = ("stem", "patch_embed", "corr_enc", "mid_corr_block", "decoder", "writer_aux")
+# Only these two regions reduced the steady-state time of NCCL replay.
+_DDP_REGIONS = ("mid_corr_block", "decoder")
+_LOGITS = ("teacher_mask_logits", "teacher_occ_logits")
+
+if __name__ == "__main__":
+    sys.path.insert(0, str(_MODULE.parents[2]))
+
+from gb300_speedup_lab.walnut_h4k4_lab import (
+    g61_pr2i_walnut_native_master_stack_and_cosine_sm103 as g61,
+    g62_pr2i_stage3_realsoup_repin_sm103 as g62,
+    g63a_pr2i_w24_soup7_streaming_eval_accel_sm103 as g63a,
+    g63b_pr2i_g62_128m_o1_cudagraph_fps_sm103 as g63b,
+)
+
+SOUP7 = g62.SOUP7
+g59 = g62.g59
+_sha = g62.g57._sha
+
+
+def _raw(module):
+    return module.module if isinstance(module, DDP) else module
+
+
+def _sm103(device):
+    return device.type == "cuda" and torch.cuda.get_device_capability(device) == (10, 3)
+
+
+def _verify(allow_live_repo=True):
+    if (g62._COMMIT, g62._VERSION, g61._VERSION, g63a._VERSION, g63b._VERSION) != (
+            _COMMIT, "v1", "v2", "v4", "v2"):
+        raise RuntimeError("incompatible Stage-3 release")
+    g62.verify_pr2i_stage3_hashes(_COMMIT, allow_live_repo=allow_live_repo)
+    g63a.verify_pr2i_hashes(_COMMIT, allow_live_repo=allow_live_repo)
+
+
+class _Stage3:
+    @staticmethod
+    def build_pr2h_stage3_bridge(teacher, student, *, pin, **kwargs):
+        if pin != _COMMIT:
+            raise ValueError("expected PR-2I")
+        # G61 supplies G57's lease, G54 hook and native PR-2I attention.
+        # Install the causal student separately so the full-clip-only G52
+        # decoder hook is never installed on the suffix-decoding teacher.
+        return g61.build_pr2i_stage3_bridge(teacher, student, **kwargs)
+
+
+_init_bridge = g62._bind(g59.CausalEndpointStage3Bridge.__init__, g57=_Stage3, _PIN=_COMMIT)
+
+
+# Each program owns one disjoint tile. A small deterministic reduction
+# across tiles precedes gating so neither endpoint borrows the other's
+# denominator. The backward recomputes two sigmoids instead of saving maps.
+_PTX = {}
+
+
+@triton.jit
+def _g65_kl_fwd(S, T, Y, Partial, N: tl.constexpr, BLOCK: tl.constexpr):
+    tile = tl.program_id(0)
+    row = tl.program_id(1)
+    j = tile * BLOCK + tl.arange(0, BLOCK)
+    idx = row * N + j
+    s = tl.load(S + idx, j < N, 0.).to(tl.float32) * 0.5
+    t = tl.load(T + idx, j < N, 0.).to(tl.float32)
+    truth = tl.load(Y + idx, j < N, 0).to(tl.int1)
+    pred = t > 0.
+    bad = (t != t) | (tl.abs(t) == float("inf"))
+    z = t * 0.5
+    # Remove the linear parts before subtracting. At |z|=5e7, forming
+    # softplus(s) - softplus(z) first can erase the entire student loss.
+    p = tl.sigmoid(z)
+    cross = tl.where(s >= 0., 1. - p, -p) * s + tl.log(1. + tl.exp(-tl.abs(s)))
+    entropy = tl.where(z >= 0., 1. - p, -p) * z + tl.log(1. + tl.exp(-tl.abs(z)))
+    kl = cross - entropy
+    out = Partial + (row * tl.num_programs(0) + tile) * 5
+    tl.store(out, tl.sum(kl, 0))
+    tl.store(out + 1, tl.sum(truth.to(tl.int32), 0))
+    tl.store(out + 2, tl.sum(pred.to(tl.int32), 0))
+    tl.store(out + 3, tl.sum((truth & pred).to(tl.int32), 0))
+    tl.store(out + 4, tl.sum(bad.to(tl.int32), 0))
+
+
+@triton.jit
+def _g65_kl_bwd(S, T, Grad, DS, N: tl.constexpr, BLOCK: tl.constexpr):
+    row = tl.program_id(1)
+    j = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    idx = row * N + j
+    s = tl.load(S + idx, j < N, 0.).to(tl.float32) * 0.5
+    t = tl.load(T + idx, j < N, 0.).to(tl.float32) * 0.5
+    weight = tl.load(Grad + row)
+    delta = (tl.sigmoid(s) - tl.sigmoid(t)) * (2. / N) * weight
+    tl.store(DS + idx, tl.where(weight != 0., delta, 0.), j < N)
+
+
+def _remember(kernel):
+    if kernel.name not in _PTX or kernel.hash not in _PTX[kernel.name]:
+        _PTX.setdefault(kernel.name, {})[kernel.hash] = kernel
+
+
+class _MaskKL(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, s, t, y):
+        n = s.size(-1) * s.size(-2)
+        grid = (triton.cdiv(n, 256), s.numel() // n)
+        partial = s.new_empty((grid[1], grid[0], 5), dtype=torch.float32)
+        _remember(_g65_kl_fwd[grid](s, t, y, partial, n, 256, num_warps=1))
+        ctx.save_for_backward(s, t)
+        ctx.grid, ctx.n = grid, n
+        totals = partial.sum(1).view(*s.shape[:3], 5)
+        counts = totals[..., 1:]
+        ctx.mark_non_differentiable(counts)
+        return totals[..., 0] * (4. / n), counts
+
+    @staticmethod
+    def backward(ctx, dkl, unused):
+        s, t = ctx.saved_tensors
+        ds = torch.empty_like(s)
+        _remember(_g65_kl_bwd[ctx.grid](s, t, dkl.contiguous(), ds, ctx.n, 256, num_warps=1))
+        return ds, None, None
+
+
+def _endpoint_kd(mask, occ, tm, to, truth, *, group=None, valid_objects=None,
+                 valid_frame_mask=None, supervise_frame_mask=None, ignore_pixel_mask=None,
+                 unknown_void_frames=None, sample_weights=None):
+    # Partial void and continuous labels retain the exact G62 pixel policy.
+    if (not _sm103(mask.device) or truth.dtype != torch.bool or ignore_pixel_mask is not None
+            or sample_weights is not None or torch.compiler.is_compiling()):
+        return g62.endpoint_kd_loss(mask, occ, tm, to, truth, group=group, valid_objects=valid_objects,
+                                    valid_frame_mask=valid_frame_mask, supervise_frame_mask=supervise_frame_mask,
+                                    ignore_pixel_mask=ignore_pixel_mask, unknown_void_frames=unknown_void_frames,
+                                    sample_weights=sample_weights)
+    if (mask.ndim != 5 or mask.shape[1] != 16 or truth.shape != mask.shape or occ.shape != mask.shape[:3]
+            or tm.shape != mask[:, 7::8].shape or to.shape != occ[:, 7::8].shape
+            or not (mask.device == tm.device == to.device == truth.device == occ.device)):
+        raise ValueError("misaligned endpoint tensors")
+    with torch.autocast("cuda", enabled=False), torch.cuda.device(mask.device):
+        kl, counts = _MaskKL.apply(mask[:, 7::8].contiguous(), tm.detach().contiguous(),
+                                    truth[:, 7::8].contiguous())
+        o = occ[:, 7::8].float()
+        gt, pred, inter, bad = counts.unbind(-1)
+        union = gt + pred - inter
+        iou = torch.where(union == 0, 1., inter / union.clamp_min(1))
+        prob = to.detach().float().sigmoid()
+        eligible = (bad == 0) & to.isfinite()
+        if valid_objects is not None:
+            eligible &= valid_objects[:, None].bool()
+        for flag in (valid_frame_mask, supervise_frame_mask):
+            if flag is not None:
+                eligible &= flag[:, 7::8, None].bool()
+        if unknown_void_frames is not None:
+            eligible &= ~unknown_void_frames[:, 7::8, None].bool()
+        visible = gt > 0
+        mg = eligible & visible & (iou >= g62.MIN_IOU) & (prob >= g62.OCC_VIS_MIN)
+        absent = (eligible & ~visible & (prob <= g62.OCC_ABS_MAX)
+                  & (pred / (mask.size(-1)*mask.size(-2)) < g62.ABS_FG_AREA_MAX))
+        og = (mg | absent) & o.isfinite() & (visible | (o.detach() > to))
+        bce = torch.nn.functional.binary_cross_entropy_with_logits(
+            torch.where(og, o, 0.), torch.where(og, prob, 0.), reduction="none")
+        gates = torch.stack((mg, og))
+        sums = torch.where(gates, torch.stack((kl, bce)), 0.).sum((1, 3))
+        den = gates.float().sum((1, 3))
+        if group is not None:
+            packed = torch.cat((sums.detach(), den))
+            dist.all_reduce(packed, group=group)
+            sums = packed[:2] + (sums - sums.detach()) * dist.get_world_size(group)
+            den = packed[2:]
+        return g59.EndpointKD(*(sums / den.clamp_min(1)).unbind(), iou, mg, og)
+
+
+def audit_sm103a():
+    """Assemble the actual G65 runtime specializations under all three policies."""
+    audit = g62._bind(g63b._audit_ptx, _WORK=_WORK)
+    if set(_PTX) != {"_g65_kl_fwd", "_g65_kl_bwd"}:
+        raise RuntimeError("missing G65 kernel executions")
+    rows = []
+    for name, variants in sorted(_PTX.items()):
+        for obj in variants.values():
+            if obj.n_spills:
+                raise RuntimeError(f"{name} runtime spills")
+            rows.append(audit(name, obj.asm["ptx"]))
+    return rows
+
+
+class _Call:
+    """Keep prepared endpoints local to this invocation of the G62 objective."""
+
+    def __init__(self, bridge, targets=None):
+        self.targets = targets
+        self.bridge = bridge
+        self._lease, self._group = bridge._lease, bridge._group
+        self.student, self.writer_aux = bridge.student, bridge.writer_aux
+        self.q4, self._writer_loss = bridge.q4, bridge._writer_loss
+
+    def _prepare_chunk(self, *args):
+        frames, prompt, objects, context = self.bridge._prepare_chunk(*args)
+        if self.targets is None:
+            self.targets = self.bridge._targets(frames, prompt, objects)
+        return frames, prompt, objects, context
+
+    def _prefix(self, frames, prompt, valid_objects):
+        return self.targets[frames.shape[1] // 8 - 1]
+
+    _objective = g62._bind(g62.CausalEndpointStage3Bridge.__call__, endpoint_kd_loss=_endpoint_kd)
+
+    def __call__(self, frames, prompt, **kwargs):
+        # Decide from the original clip batch, before expansion over objects
+        # or teacher chunking. This scope includes static step recording.
+        with self._lease._lock, ExitStack() as stack:
+            if self.bridge.accelerated and _use_checkpoint(
+                    self.bridge.checkpoint_large_blocks, frames.size(-1), frames.size(0)):
+                _checkpoint_large_blocks(stack, _raw(self.student),
+                                         force=self.bridge.checkpoint_large_blocks is True)
+                self.bridge.stats["checkpoint_calls"] += 1
+            return self._objective(frames, prompt, **kwargs)
+
+
+def _expand(x, k):
+    return x if k == 1 else x.repeat_interleave(k, 0)
+
+
+def _teacher_cap(size, batch_size):
+    # Two 1024 clips amortize the prefix launches at MBS 2. At MBS 4
+    # the second clip's private graph pool crowds out student activations.
+    if size == 512:
+        return 4
+    return 1 if batch_size >= 4 else 2
+
+
+def _pair(model, frames, prompt, objects):
+    """Only the frame-separable encoder sees the unsliced RGB tensor."""
+    b, k, h, w = prompt.shape
+    pm = prompt.reshape(b * k, 1, h, w)
+    # G62 prepares each expanded K=1 clip again. An invalid object
+    # therefore sees a blank video as well as a blank prompt.
+    if objects is not None:
+        valid = objects.reshape(b * k, 1, 1, 1)
+        frames = _expand(frames, k).masked_fill(~valid.unsqueeze(1), 0.)
+        pm = pm.masked_fill(~valid, 0.)
+        k_expand = 1
+    else:
+        k_expand = k
+    rgb = model.encode_rgb_stem_2d(frames)
+    rows = []
+    for n in (8, 16):
+        clip = _expand(frames[:, :n], k_expand)
+        # f2 feeds only the last decoded frame. All correspondence, MoE,
+        # SDPA and temporal filters are recomputed on the physical prefix.
+        payload = {key: _expand(v[:, n-1:n] if key == "f2_rgb" else v[:, :n], k_expand)
+                   for key, v in rgb.items()}
+        out = model(clip, pm, cached_rgb_stem=payload, query_only_last_n=1)
+        if out["mask_logits"].shape[1] != 1:
+            raise RuntimeError("Soup7 did not honor endpoint-only decoding")
+        rows.append((out["mask_logits"][:, -1].reshape(b, k, h, w).float(),
+                     out["occ_logits"][:, -1].reshape(b, k).float()))
+    return tuple(rows)
+
+
+@contextmanager
+def _capture_graph(graph, **kwargs):
+    # Cyclic collection can finalize an old Inductor Triton kernel, whose
+    # CUDA module unload invalidates an in-progress stream capture.
+    enabled = gc.isenabled()
+    try:
+        gc.disable()
+        with torch.cuda.graph(graph, **kwargs):
+            yield
+    finally:
+        if enabled:
+            gc.enable()
+
+
+class _Plan:
+    """One ordered CUDA graph for the shared encoder and both prefix DAGs."""
+
+    def __init__(self, model, inputs, mode):
+        # Keep packed spatial weights alive for this graph only. The source
+        # teacher retains its exact parameter storage and version signature.
+        self.packed = model = g63b._pack_convolutions(model)
+        self.inputs = tuple(x.contiguous().clone() if x is not None else None for x in inputs)
+        self.graph = torch.cuda.CUDAGraph()
+        self.pins = []
+        counts = defaultdict(int)
+        size = inputs[0].shape[-1]
+        stream = torch.cuda.Stream(device=inputs[0].device)
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream), torch.autocast("cuda", dtype=torch.bfloat16, cache_enabled=False), \
+                g63a._engines(model, size, g63a._MODES[mode], self.pins, counts):
+            _pair(model, *self.inputs)
+            counts.clear()
+            with _capture_graph(self.graph, stream=stream):
+                self.outputs = _pair(model, *self.inputs)
+        torch.cuda.current_stream().wait_stream(stream)
+        self.calls = dict(counts)
+        if counts["g26_qkv"] != 8 or (mode == "fp8_fast" and (
+                counts["fp8_sdpa"] != 8 or (size == 1024 and counts["g29_fft"] != 8))):
+            raise RuntimeError(f"incomplete teacher engines {self.calls}")
+
+    def replay(self, inputs):
+        for dst, src in zip(self.inputs, inputs, strict=True):
+            if dst is not None:
+                dst.copy_(src)
+        self.graph.replay()
+        return self.outputs
+
+
+def prepare_g65_student_for_ddp(student):
+    """Set PR-2I convolution strides before DDP snapshots the bucket layout.
+
+    Use the native conversion to include the stem and preserve the upstream
+    exception for the decoder's sliced convolution. Return the same module.
+    """
+    if isinstance(student, DDP):
+        raise ValueError("prepare the bare student before constructing DDP")
+    student.enable_channels_last_conv()
+    return student
+
+
+@contextmanager
+def g65_ddp_stream(device):
+    """Construct both DDP reducers on the stream that will record backward."""
+    caller = torch.cuda.current_stream(device)
+    stream = torch.cuda.Stream(device=device)
+    stream.wait_stream(caller)
+    try:
+        with torch.cuda.stream(stream):
+            yield stream
+    finally:
+        caller.wait_stream(stream)
+
+
+@contextmanager
+def _channels_last(raw, ddp):
+    # Changing parameter strides after DDP construction breaks its reducer
+    # contract. For a prewrapped model change only the activation layout.
+    flag = raw.stem._channels_last_input
+    weights = [] if ddp else [(m.weight, m.weight.detach()) for m in raw.modules()
+                              if isinstance(m, torch.nn.Conv2d)]
+    try:
+        if ddp:
+            convs = [m for m in raw.stem.modules() if isinstance(m, torch.nn.Conv2d)]
+            raw.stem._channels_last_input = bool(convs) and all(
+                m.weight.is_contiguous(memory_format=torch.channels_last) for m in convs)
+        else:
+            raw.enable_channels_last_conv()
+        yield
+    finally:
+        raw.stem._channels_last_input = flag
+        with torch.no_grad():
+            for param, old in weights:
+                if param.data_ptr() != old.data_ptr() or param.stride() != old.stride():
+                    old.copy_(param)
+                    param.data = old
+
+
+def _use_checkpoint(policy, img_size, batch_size):
+    return policy is True or (policy == "auto" and img_size >= 1024 and batch_size >= 4)
+
+
+def _checkpoint_large_blocks(stack, raw, *, force=False):
+    """Recompute deterministic expansion layers for the current microbatch."""
+    from torch.utils.checkpoint import checkpoint
+
+    def wrap(fn):
+        def forward(x):
+            if (force or x.numel() >= 2**29) and torch.is_grad_enabled():
+                return checkpoint(fn, x, use_reentrant=False, preserve_rng_state=False)
+            return fn(x)
+        return forward
+
+    for path in ("stem.s2_blk", "stem.s4_blk", "decoder.fuse_s4.1", "decoder.iter_corr.iter_fb_s4.1"):
+        try:
+            mod = raw.get_submodule(path)
+        except AttributeError:
+            continue
+        stack.enter_context(patch.object(mod, "forward", wrap(mod.forward)))
+
+
+def _decoder_region(forward):
+    def decode(*args, **kwargs):
+        out = forward(*args, **kwargs)
+        # The single-GPU G62 loss ignores these two diagnostic outputs.
+        # Detach inside the region so AOTAutograd does not materialize zero
+        # grads (and hence AdamW weight decay) for otherwise unused heads.
+        for key in ("pass1_mask_logits_s4", "unc_logits"):
+            if out.get(key) is not None:
+                out[key] = out[key].detach()
+        return out
+    return decode
+
+
+def _anchor_unused_aux(module, args, out):
+    # return_aux=False never reads these heads. Keep the dynamic reducer
+    # complete without depending on their values (even when non-finite).
+    for p in module.decoder.aux_heads.parameters():
+        # SliceBackward makes a contiguous zero. Slice in physical order
+        # so the inverse permutation restores the exact bucket strides.
+        physical = p.permute(0, 2, 3, 1) if p.ndim == 4 and p.stride(3) > 1 else p
+        out["occ_logits"] = out["occ_logits"] + physical[:0].sum().to(out["occ_logits"].dtype)
+    return out
+
+
+def _install_student(stack, raw, allow_live_repo):
+    from second_opt.vos.attention_3d import FlashAttention3D
+    from gb300_speedup_lab.walnut_h4k4_lab import (
+        g29_128m_fp8_staircase_and_fast_teacher_v2_sm103 as g29,
+        g52_pr2g_stage3_live_kd_sm103 as g52,
+    )
+    master = stack.enter_context(g61.install_pr2i_production_stack(
+        raw, enable_bank=False, enable_g46=True, allow_live_repo=allow_live_repo))
+    stack.enter_context(g52._decoder_scope())
+    from second_opt.vos.sm103_speedups import query_mask_k2_sm103 as qm
+    if (isinstance(getattr(raw, "qm_refiner", None), qm.G3QueryMaskRefinerLoop)
+            and not any(getattr(m, "_g1_save_qkv_spatial_installed", False) for m in raw.modules())):
+        stack.callback(qm._g1.unpatch_walnut_h4k4_g1_fusions, raw)
+        qm.apply_g1_fusions_preserving_g3_order(raw)
+    stack.enter_context(g29.install_g29_student(raw, use_fp8_staircase=True, enable_strict_causal_guard=True))
+    for block in raw.blocks:
+        if isinstance(block.mixer, FlashAttention3D):
+            g52._adapt_student_attention(block.mixer, stack, g29)
+    return master
+
+
+class Stage3TrainAccelBridge(g62.CausalEndpointStage3Bridge):
+    """Opt-in G62 objective with independent prefix graphs and a reversible student stack."""
+
+    def __init__(self, teacher, student, *, teacher_mode="bf16_exact", cuda_graph=True,
+                 compile_student=True, checkpoint_large_blocks="auto", allow_live_repo=True):
+        if teacher_mode not in _MODES:
+            raise ValueError(f"teacher_mode must be one of {_MODES}")
+        if type(cuda_graph) is not bool or type(compile_student) is not bool:
+            raise TypeError("cuda_graph and compile_student must be bool")
+        if type(checkpoint_large_blocks) is not bool and checkpoint_large_blocks != "auto":
+            raise ValueError("checkpoint_large_blocks must be 'auto', True or False")
+        self.checkpoint_large_blocks = checkpoint_large_blocks
+        _verify(allow_live_repo)
+        raw, teacher = _raw(student), _raw(teacher)
+        device = next(raw.parameters()).device
+        if next(teacher.parameters()).device != device:
+            raise ValueError("student and teacher must share a device")
+        self.teacher_mode = teacher_mode
+        self.accelerated = _sm103(device)
+        self.cuda_graph = cuda_graph and self.accelerated
+        self.stats = defaultdict(int)
+        self.compiled_regions = ()
+        self._plan = self._signature = self._stack = self.master = None
+        self._training_plan = self._training_key = None
+        self._train_stream = None
+        ddp = isinstance(student, DDP)
+        if (self.cuda_graph and ddp and student.static_graph
+                and torch.cuda.current_stream(device) != torch.cuda.default_stream(device)
+                and dist.get_backend(student.process_group) == "nccl"):
+            self._train_stream = torch.cuda.current_stream(device)
+        self._warm = 0
+        with ExitStack() as stack:
+            # G59 accepts only static DDP and G54 unconditionally builds a
+            # static writer reducer. Acquire the bare lease for accumulation
+            # and give the writer its own matching reducer exactly once.
+            dynamic = ddp and not student.static_graph
+            _init_bridge(self, teacher, raw if dynamic else student, fast=False, allow_live_repo=allow_live_repo)
+            stack.callback(super().close)
+            if dynamic:
+                self._group = student.process_group
+                if dist.get_world_size(self._group) != dist.get_world_size():
+                    raise ValueError("writer denominator reduction requires world-size DDP")
+                self.student = student
+                self.writer_aux = DDP(self.writer_aux, process_group=self._group, static_graph=False)
+                if not student.find_unused_parameters and getattr(raw.decoder, "aux_heads", None) is not None:
+                    stack.enter_context(raw.register_forward_hook(_anchor_unused_aux))
+            if self.accelerated:
+                self._window = g63a._RGBWindows(teacher, teacher_mode)
+                self.master = _install_student(stack, raw, allow_live_repo)
+                stack.enter_context(_channels_last(raw, ddp))
+                if compile_student and (not ddp or self._train_stream is not None):
+                    self.compiled_regions = _DDP_REGIONS if ddp else _REGIONS
+                    for name in self.compiled_regions:
+                        mod = _raw(self.writer_aux) if name == "writer_aux" else getattr(raw, name)
+                        forward = mod.forward
+                        if name == "decoder" and not ddp:
+                            forward = _decoder_region(forward)
+                        compiled = torch.compile(forward, backend="inductor", mode="default",
+                                                 fullgraph=True, dynamic=False)
+                        if ddp:
+                            # The reducer is already part of the training graph.
+                            # Avoid DDPOptimizer re-partitioning individual regions.
+                            compiled = torch._dynamo.config.patch(optimize_ddp=False)(compiled)
+                        stack.enter_context(patch.object(mod, "forward", compiled))
+            self._stack = stack.pop_all()
+
+    @property
+    def active(self):
+        return self._stack is not None
+
+    def _drop_graph(self):
+        if self._plan is not None:
+            torch.cuda.synchronize(self._plan.inputs[0].device)
+            self._training_plan = self._training_key = None
+            self._warm = 0
+            self._plan = self._signature = None
+            g29 = g63a._providers().g29
+            with g29._LOCK:
+                g29._drain_dead_eval_kf_locked()
+
+    def close(self):
+        with self._lease._lock:
+            stack, self._stack = self._stack, None
+            if stack is not None:
+                try:
+                    self._drop_graph()
+                finally:
+                    stack.close()
+
+    restore = uninstall = close
+
+    @torch.no_grad()
+    def _targets(self, frames, prompt, objects):
+        model = self.teacher
+        if model.training:
+            raise RuntimeError("frozen teacher must stay in eval mode")
+        if not hasattr(model, "encode_rgb_stem_2d") or not self._lease._teacher_single_object:
+            return tuple(self._teacher_endpoint(frames[:, :n], prompt, valid_objects=objects)
+                         for n in g62.PREFIXES)
+        inputs = frames.detach(), prompt.detach(), objects
+        size = frames.shape[-1]
+        eligible = (self.accelerated and size in (512, 1024) and frames.size(-2) == size
+                 and torch.is_autocast_enabled("cuda") and torch.get_autocast_dtype("cuda") == torch.bfloat16
+                 and model.config.d_model == 2048)
+        # Bound the persistent private graph pool independently of student
+        # batch size. Each RGB frame is encoded once across prompts and both
+        # prefixes. Split only independent clips, never tokens or timesteps.
+        graph = eligible and self.cuda_graph
+        cap = _teacher_cap(size, frames.size(0))
+        if graph and frames.size(0) > cap:
+            chunk = math.gcd(cap, frames.size(0))
+            parts = [self._targets(frames[i:i+chunk], prompt[i:i+chunk],
+                                   None if objects is None else objects[i:i+chunk])
+                     for i in range(0, frames.size(0), chunk)]
+            return tuple(tuple(torch.cat([part[i][j] for part in parts]) for j in (0, 1)) for i in (0, 1))
+        if graph:
+            with torch.cuda.device(frames.device), torch.inference_mode():
+                signature = (tuple((x.shape, x.dtype, x.device) if x is not None else None for x in inputs),
+                             g63a._RGBWindows._signature(self._window, frames.device))
+                if signature[1] is None:
+                    raise RuntimeError("Soup7 graph requires versioned tensors on one device")
+                if signature != self._signature:
+                    self._drop_graph()
+                    self._plan = _Plan(model, inputs, self.teacher_mode)
+                    self._signature = signature
+                    self.stats["captures"] += 1
+                outputs = self._plan.replay(inputs)
+                self.stats["replays"] += 1
+                for key, count in self._plan.calls.items():
+                    self.stats[key] += count
+        elif eligible:
+            counts = defaultdict(int)
+            with torch.cuda.device(frames.device), torch.inference_mode(), g63a._engines(
+                    model, size, g63a._MODES[self.teacher_mode], [], counts):
+                outputs = _pair(model, *inputs)
+            for key, count in counts.items():
+                self.stats[key] += count
+        else:
+            outputs = _pair(model, *inputs)
+        self.stats["stem_calls"] += 1
+        self.stats["prefix_calls"] += 2
+        return tuple(tuple(t.clone(memory_format=torch.contiguous_format) for t in row) for row in outputs)
+
+    def __call__(self, frames, prompt, *, target_masks, **kwargs):
+        return _Call(self)(frames, prompt, target_masks=target_masks, **kwargs)
+
+    def train_step(self, frames, prompt, *, target_masks, optimizer, zero_grad=True,
+                   step_optimizer=True, loss_scale=1.0):
+        """Train on one microbatch and return unscaled losses and the gradient norm.
+
+        For N equal-weight microbatches use loss_scale=1/N, zero_grad on
+        the first and step_optimizer on the last. Enclose nonfinal calls
+        in student.no_sync() with static_graph=False. The writer follows
+        the student. Clipping and AdamW run only at the end of the update.
+        """
+        if not torch.is_grad_enabled():
+            raise RuntimeError("train_step requires autograd")
+        if type(zero_grad) is not bool or type(step_optimizer) is not bool:
+            raise TypeError("zero_grad and step_optimizer must be bool")
+        if not math.isfinite(loss_scale) or loss_scale <= 0:
+            raise ValueError("loss_scale must be positive and finite")
+        if target_masks.dtype != torch.bool or frames.requires_grad or prompt.requires_grad:
+            raise ValueError("expected dense boolean labels and detached inputs")
+        ddp = isinstance(self.student, DDP)
+        batch = frames, prompt, target_masks
+        with self._lease._lock, torch.cuda.device(frames.device) if frames.is_cuda else nullcontext():
+            if not self.active or not self.student.training or not self.writer_aux.training:
+                raise RuntimeError("train_step requires an active training bridge")
+            if self.teacher.training:
+                raise RuntimeError("train_step requires a frozen Soup7 teacher")
+            graph = self._can_capture(frames, zero_grad, step_optimizer, loss_scale)
+            key = self._training_signature(batch) if graph else None
+            if ddp and self._train_stream is not None and self.student.require_backward_grad_sync:
+                # Even a rank-local change must retire both NCCL graphs.
+                # 0 = eager only, 1 = restart warmup, 2 = keep current plan.
+                status = 0 if not graph else 1 + int(key == self._training_key)
+                vote = torch.full((), status, dtype=torch.int32, device=frames.device)
+                dist.all_reduce(vote, op=dist.ReduceOp.MIN, group=self._group)
+                status = vote.item()
+                graph = status != 0
+                if status == 1 and self._training_key is not None:
+                    self._drop_graph()
+            if graph:
+                metrics, _ = self._update(optimizer, batch, key=key)
+            else:
+                unsynced = ddp and not self.student.require_backward_grad_sync
+                if unsynced and (self.student.static_graph or step_optimizer):
+                    raise ValueError("no_sync requires static_graph=False and step_optimizer=False")
+                if self._training_key is not None:
+                    self._drop_graph()
+                with self.writer_aux.no_sync() if unsynced else nullcontext():
+                    out, norm, _ = _train_step(self, optimizer, batch, zero_grad=zero_grad,
+                                               step_optimizer=step_optimizer, loss_scale=loss_scale)
+                metrics = _metrics(out, norm)
+            return dict(zip(_FIELDS, metrics.unbind(), strict=True))
+
+    def _can_capture(self, frames, zero_grad, step_optimizer, loss_scale):
+        if not (self.cuda_graph and zero_grad and step_optimizer and loss_scale == 1.
+                and frames.ndim == 5 and frames.shape[-1] in (512, 1024)
+                and frames.shape[-1] == frames.shape[-2] and self._lease._teacher_single_object
+                and getattr(self.teacher.config, "d_model", None) == 2048):
+            return False
+        if not isinstance(self.student, DDP):
+            return True
+        # DDP pins AccumulateGrad to its construction stream. The default
+        # stream cannot join capture. Keep such pre-wrapped models eager.
+        return (self.student.static_graph and self.writer_aux.static_graph
+                and self.student.require_backward_grad_sync and self.writer_aux.require_backward_grad_sync
+                and self._train_stream is not None and self._train_stream != torch.cuda.default_stream(frames.device)
+                and dist.get_backend(self._group) == "nccl")
+
+    def _training_signature(self, batch):
+        return (tuple((x.device, x.dtype, x.shape, x.stride()) for x in batch),
+                torch.cuda.current_stream().cuda_stream, self.checkpoint_large_blocks,
+                tuple((id(p), p.data_ptr(), p.requires_grad) for p in self.trainable.parameters()))
+
+    def _update(self, opt, batch, reference=None, *, key=None):
+        if key is None:
+            key = self._training_signature(batch)
+        if key != self._training_key:
+            self._drop_graph()
+            self._training_key = key
+        # Keep the teacher signature stable across warmup and replay. Both
+        # reducers and the NCCL communicator warm up on the capture stream.
+        if self._train_stream is None:
+            self._train_stream = torch.cuda.Stream()
+        caller = torch.cuda.current_stream()
+        if caller == self._train_stream:
+            return self._update_on_stream(opt, batch, reference)
+        self._train_stream.wait_stream(caller)
+        try:
+            with torch.cuda.stream(self._train_stream):
+                values, parity = self._update_on_stream(opt, batch, reference)
+                values.record_stream(caller)
+                return values, parity
+        finally:
+            caller.wait_stream(self._train_stream)
+
+    def _update_on_stream(self, opt, batch, reference):
+        warmup = _DDP_WARMUP if isinstance(self.student, DDP) else _SINGLE_WARMUP
+        if self._warm < warmup:
+            out, norm, parity = _train_step(self, opt, batch, reference=reference)
+            if self._plan is None:
+                raise ValueError("train_step requires a supported Soup7 shape")
+            self._warm += 1
+            return _metrics(out, norm), parity
+        self._training_plan, values = _static_update(self, opt, batch, self._training_plan)
+        return values, None
+
+    def trainable_parameters(self):
+        """Yield each trainable student and writer parameter once."""
+        return (p for p in self.trainable.parameters() if p.requires_grad)
+
+    def state_dict_with_aux(self):
+        """Return a standard shallow state dict independent of the DDP wrappers."""
+        return self.trainable.state_dict()
+
+    def load_state_dict_with_aux(self, state_dict, *, strict=True):
+        """Copy both sets of weights in place, preserving optimizer and DDP references."""
+        with self._lease._lock:
+            self._drop_graph()
+            return self.trainable.load_state_dict(state_dict, strict=strict)
+
+    def make_optimizer(self, lr=1e-4, **kwargs):
+        kwargs.setdefault("fused", next(self.trainable.parameters()).is_cuda)
+        return torch.optim.AdamW(self.trainable_parameters(), lr=lr, **kwargs)
+
+    def finish_step(self, optimizer, max_norm=1.):
+        if self.accelerated:
+            g63a._providers().g29.finalize_g29_qm_grads(_raw(self.student))
+        norm = torch.nn.utils.clip_grad_norm_(self.trainable.parameters(), max_norm)
+        optimizer.step()
+        return norm
+
+    def export_clean_student(self, *, bare=None):
+        raw = _raw(self.student)
+        if bare is None:
+            bare = g63b._student(next(raw.parameters()).device, raw.config.img_size)
+        return super().export_clean_student(bare=bare)
+
+
+def _student(device, size):
+    # G54 initializes the backbone on CPU, then creates the refiner on
+    # the target device. Keep both RNG streams aligned for paired updates.
+    from second_opt.vos import models
+    from second_opt.vos.sm103_speedups import query_mask_k2_sm103 as qm
+
+    raw = models.build_vos_model(
+        g63b._PRESET, d_model=1024, d_ff=5120, kernel_groups=128, img_size=size, t_len=16,
+        causal_temporal=True, spatial_temporal_mode="2d_plus_1d_causal", num_registers=0,
+        delta_num_anchors=0, mfbank_causal_best=True, ic2_causal_proto=True,
+        hyena_backend="triton" if device.type == "cuda" else "pytorch", grad_checkpoint=False).to(device)
+    qm.patch_walnut_h4k4_query_mask_k2(raw, strict_pattern=False, iter1_aux=False)
+    return raw.train()
+
+
+def install_g65_stage3_train_accel(teacher, student, *, teacher_mode="bf16_exact", **options):
+    return Stage3TrainAccelBridge(teacher, student, teacher_mode=teacher_mode, **options)
+
+
+def build_g65_stage3_train_accel_bridge(teacher=None, student=None, *, checkpoint=None, device=None,
+                                       size=512, teacher_mode="bf16_exact", allow_live_repo=True, **options):
+    if (teacher is None) == (checkpoint is None):
+        raise ValueError("provide exactly one teacher or checkpoint")
+    if teacher is None:
+        if device is None:
+            device = "cpu" if student is None else next(student.parameters()).device
+        teacher = g62.load_pr2i_frozen_soup_teacher(checkpoint, device, allow_live_repo=allow_live_repo)
+    if student is None:
+        _verify(allow_live_repo)
+        student = _student(next(teacher.parameters()).device, size)
+    return install_g65_stage3_train_accel(teacher, student, teacher_mode=teacher_mode,
+                                          allow_live_repo=allow_live_repo, **options)
+
+
+class _Profile:
+    """Stream events and absolute allocator high-water marks per stage."""
+
+    def __init__(self):
+        self.events = []
+        self.memory = {}
+
+    def split(self, name):
+        if self.events:
+            last = self.events[-1][0]
+            self.memory[last] = torch.cuda.max_memory_allocated()
+        torch.cuda.reset_peak_memory_stats()
+        event = torch.cuda.Event(enable_timing=True)
+        event.record()
+        self.events.append((name, event))
+
+    @contextmanager
+    def instrument(self, bridge):
+        prefix, q4 = bridge._prefix, bridge.q4
+
+        def timed_prefix(x, *args):
+            self.split(f"teacher_t{x.shape[1]}_fwd")
+            return prefix(x, *args)
+
+        def timed_q4(*args, **kwargs):
+            self.split("q4_loss")
+            return q4(*args, **kwargs)
+
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(bridge, "_prefix", timed_prefix))
+            stack.enter_context(patch.object(bridge, "q4", timed_q4))
+            stack.enter_context(bridge.student.register_forward_pre_hook(lambda *_: self.split("student_fwd")))
+            stack.enter_context(bridge.student.register_forward_hook(lambda *_: self.split("loss_setup")))
+            stack.enter_context(bridge.writer_aux.register_forward_pre_hook(lambda *_: self.split("g54_writer_aux")))
+            writer_loss = bridge._writer_loss
+
+            def timed_writer(*args, **kwargs):
+                result = writer_loss(*args, **kwargs)
+                self.split("self_kd")
+                return result
+
+            stack.enter_context(patch.object(bridge, "_writer_loss", timed_writer))
+            yield
+
+    def result(self):
+        return {key: dict(ms=event.elapsed_time(stop), peak_vram_gib=self.memory[key] / 2**30)
+                for (key, event), (_, stop) in zip(self.events, self.events[1:])}
+
+
+def _metrics(out, norm):
+    return torch.stack((out.loss, out.endpoints.mask_kl.mean(), out.endpoints.occ_bce.mean(),
+                        out.hard_loss, out.writer_aux_loss, norm)).detach().float()
+
+
+_FIELDS = ("loss", "mask_kd", "occ_kd", "q4_loss", "writer_aux", "grad_norm")
+
+
+def _values(tensor):
+    values = tensor.tolist()
+    if not all(map(math.isfinite, values)) or values[-1] <= 0:
+        raise RuntimeError(f"invalid training metrics {values}")
+    return dict(zip(_FIELDS, values, strict=True))
+
+
+def _match_pointwise_grad_strides(raw):
+    # cuDNN may return (C,1,C,C) for a vanilla (C,1,1,1) kernel.
+    # Only the singleton axes differ. Keep the original weights, buckets
+    # and gradient storage, and let DDP report any real layout mismatch.
+    for p in raw.parameters():
+        if p.requires_grad and p.ndim == 4 and p.shape[2:] == (1, 1):
+            def match(grad, stride=p.stride()):
+                if grad.stride() != stride and grad.stride()[:2] == stride[:2]:
+                    return grad.as_strided(grad.shape, stride)
+                return grad
+            p.register_hook(match)
+
+
+def _make(teacher, size, mode, distributed):
+    torch.manual_seed(_SEED)
+    device = next(teacher.parameters()).device
+    if mode == "g62":
+        student = None
+        if distributed:
+            from gb300_speedup_lab.walnut_h4k4_lab import g54_stage3_student_writer_aux_live_kd_sm103 as g54
+            raw = g54.build_student(device, size=size, t_len=16).train()
+            student = DDP(raw, device_ids=[device.index], bucket_cap_mb=25, static_graph=True)
+            _match_pointwise_grad_strides(raw)
+        return g62.build_pr2i_realsoup_stage3_bridge(teacher, student, size=size, fast=True)
+    with g65_ddp_stream(device) if distributed and device.type == "cuda" else nullcontext():
+        student = None
+        if distributed:
+            raw = prepare_g65_student_for_ddp(_student(device, size))
+            student = DDP(raw, device_ids=[device.index], bucket_cap_mb=25, static_graph=True)
+        return build_g65_stage3_train_accel_bridge(teacher, student, size=size, teacher_mode=mode)
+
+
+def _backward(bridge, out, loss_scale=1.):
+    (out.loss if loss_scale == 1. else out.loss * loss_scale).backward()
+    if out.loss.is_cuda:
+        g63a._providers().g29.finalize_g29_qm_grads(_raw(bridge.student))
+
+
+class _Offload:
+    """Bounded saved-tensor copies for the separately labelled G62 OOM retry.
+
+    No change to model math, batch, or loss normalizations. Avoid offloading
+    views, parameters and small tensors. Pinned copies use the caller stream.
+    """
+    def __init__(self, gib):
+        self.budget = gib * 2**30
+        self.used = 0
+
+    def pack(self, x):
+        if (x.is_cuda and not x.is_leaf and x.nbytes >= 128 * 2**20 and x._base is None
+                and x.nbytes <= self.budget - self.used and x.is_contiguous()):
+            host = torch.empty_like(x, device="cpu", pin_memory=True)
+            host.copy_(x.detach(), non_blocking=True)
+            self.used += x.nbytes
+            return x.device, host
+        return x.detach()
+
+    @staticmethod
+    def unpack(item):
+        if isinstance(item, tuple):
+            device, host = item
+            return host.to(device, non_blocking=True)
+        return item
+
+
+def _train_step(bridge, opt, batch, profile=None, reference=None, *, zero_grad=True,
+                step_optimizer=True, loss_scale=1.):
+    frames, prompt, truth = batch
+    if profile:
+        profile.split("prepare")
+    if zero_grad:
+        opt.zero_grad(set_to_none=True)
+    with torch.autocast("cuda", dtype=torch.bfloat16, enabled=frames.is_cuda):
+        out = bridge(frames, prompt, target_masks=truth)
+    if profile:
+        profile.split("student_bwd")
+    _backward(bridge, out, loss_scale)
+    if reference is not None or not step_optimizer:
+        norm = torch.nn.utils.get_total_norm([p.grad for p in bridge.trainable.parameters() if p.grad is not None])
+        if reference is not None:
+            parity = _step1(bridge, out, norm, reference)
+    if profile:
+        profile.split("optimizer")
+    if step_optimizer:
+        norm = torch.nn.utils.clip_grad_norm_(bridge.trainable.parameters(), 1.)
+        opt.step()
+    if profile:
+        profile.split("end")
+    return out, norm, parity if reference is not None else None
+
+
+def _breaks():
+    from torch._dynamo.utils import counters, graph_break_reasons
+    return (len(graph_break_reasons), sum(counters["graph_break"].values()), counters["stats"]["unique_graphs"])
+
+
+def _check_graphs(start):
+    a, b, c = (v - old for v, old in zip(_breaks(), start))
+    if a or b:
+        raise RuntimeError(f"graph breaks detected {a}, {b}")
+    return dict(graph_breaks=max(a, b), unique_graphs=c)
+
+
+def _measure(teacher, size, mbs, mode, warmup, iters, profile=False, reference=None, offload=0,
+             distributed=False):
+    if profile and mode != "g62":
+        raise ValueError("profile the vanilla arm only")
+    gc.collect()
+    torch.cuda.empty_cache()
+    times, samples, rows, peaks = [], [], [], []
+    allocated, reserved = [], []
+    before = _breaks()
+    rank = dist.get_rank() if distributed else 0
+    world = dist.get_world_size() if distributed else 1
+    with _make(teacher, size, mode, distributed) as bridge:
+        if mode == "g62":
+            opt = torch.optim.AdamW(bridge.trainable.parameters(), lr=1e-4, foreach=True)
+        else:
+            opt = bridge.make_optimizer()
+        for i in range(warmup + iters):
+            batch = g62.procedural_batch(mbs, size, 2, seed=_SEED+i+1000*rank, device="cuda")
+            timer = _Profile() if profile and i >= warmup else None
+            copy = _Offload(offload)
+            hooks = torch.autograd.graph.saved_tensors_hooks(copy.pack, copy.unpack) if offload else nullcontext()
+            with (timer.instrument(bridge) if timer else nullcontext()), hooks:
+                if distributed:
+                    dist.barrier()
+                torch.cuda.synchronize()
+                torch.cuda.reset_peak_memory_stats()
+                start = time.perf_counter()
+                ref = reference if i == 0 else None
+                if mode == "g62":
+                    out, norm, check = _train_step(bridge, opt, batch, timer, ref)
+                    metrics = _metrics(out, norm)
+                    del out, norm
+                elif ref is not None:
+                    metrics, check = bridge._update(opt, batch, ref)
+                else:
+                    values = bridge.train_step(*batch[:2], target_masks=batch[2], optimizer=opt)
+                    metrics, check = torch.stack(list(values.values())), None
+                if i == 0:
+                    parity = check
+                torch.cuda.synchronize()
+                elapsed = (time.perf_counter() - start) * 1000
+            if i >= warmup:
+                times.append(elapsed)
+                if timer:
+                    samples.append(timer.result())
+                peaks.append(max(timer.memory.values()) / 2**30 if timer else torch.cuda.max_memory_allocated() / 2**30)
+            allocated.append(torch.cuda.max_memory_allocated() / 2**30)
+            reserved.append(torch.cuda.max_memory_reserved() / 2**30)
+            rows.append(_values(metrics))
+            del metrics, batch
+        stats = dict(getattr(bridge, "stats", {}))
+        chunks = mbs // math.gcd(mbs, _teacher_cap(size, mbs))
+        eager = _DDP_WARMUP if distributed else _SINGLE_WARMUP
+        if mode != "g62" and (stats.get("replays") != (warmup + iters) * chunks
+                              or stats.get("captures") != 1
+                              or stats.get("train_captures") != 1
+                              or stats.get("train_replays") != warmup + iters - eager):
+            raise RuntimeError(f"unexpected CUDA graph replay counts {stats}")
+        opt.zero_grad(set_to_none=True)
+        sync = _sync_max_abs(bridge) if distributed else None
+    ranks = None
+    graphs = _check_graphs(before)
+    if distributed:
+        ranks = _gather(dict(rank=rank, step_ms=times, sync_max_abs=sync, peak_vram_gib=max(allocated), engines=stats,
+                             compiled_regions=list(getattr(bridge, "compiled_regions", ())),
+                             accelerated=getattr(bridge, "accelerated", False), parity=parity, **graphs))
+        times = [max(pair) for pair in zip(*(r["step_ms"] for r in ranks), strict=True)]
+        allocated.extend(r["peak_vram_gib"] for r in ranks)
+    median = statistics.median(times)
+    result = dict(mode=mode, hw=size, mbs=mbs, frames=16, objects=2, warmup=warmup, iters=iters,
+                  world_size=world, ranks=ranks, step_ms=times, ms_per_step=median, clips_per_s=1000*world*mbs/median,
+                  peak_vram_gib=max(peaks + allocated), peak_reserved_gib=max(reserved),
+                  timed_allocated_gib=peaks, optimizer="AdamW", fused=opt.defaults["fused"] is True,
+                  metrics=rows, engines=stats, parity=parity, offload_gib=copy.used/2**30, **graphs)
+    if profile:
+        result["samples"] = samples
+        result["stages"] = {
+            key: dict(ms=statistics.median(row[key]["ms"] for row in samples),
+                      peak_vram_gib=max(row[key]["peak_vram_gib"] for row in samples))
+            for key in samples[0]}
+    if result["peak_vram_gib"] >= 256:
+        raise RuntimeError("training peak exceeded 256 GiB")
+    return result
+
+
+def _step1(bridge, out, norm, reference):
+    """Compare all unscaled student gradients by name, including absent grads."""
+    params = dict(_raw(bridge.student).named_parameters())
+    values = _values(_metrics(out, norm))
+    sig = {k: tuple(p.shape) if p.grad is not None else None for k, p in params.items()}
+    if not reference:
+        reference.update({k: getattr(out, k).detach().cpu() for k in _LOGITS})
+        reference.update(signature=sig, grads={k: p.grad.detach().cpu() for k, p in params.items()
+                                              if p.grad is not None}, values=values)
+        return dict(metrics=values, gradient_tensors=len(reference["grads"]))
+    if sig != reference["signature"]:
+        raise RuntimeError("step-1 student gradient coverage changed")
+    terms = []
+    for name, cpu in reference["grads"].items():
+        grad = params[name].grad.detach().flatten().float()
+        base = cpu.to(grad.device).flatten().float()
+        terms.append(torch.stack((base @ grad, base @ base, grad @ grad)))
+    dot, left, right = torch.stack(terms).double().sum(0).tolist()
+    cosine = dot / math.sqrt(left * right)
+    delta = {k: abs(v - reference["values"][k]) for k, v in values.items()}
+    logits = {}
+    for k in _LOGITS:
+        x, y = getattr(out, k).detach(), reference[k]
+        diff = x - y.to(x.device)
+        logits[k] = dict(max_abs=diff.abs().amax().item(), mean_abs=diff.abs().mean().item(),
+                         rmse=diff.square().mean().sqrt().item())
+    return dict(metrics=values, abs_delta=delta, student_gradient_cosine=cosine, **logits,
+                gradient_tensors=len(terms), student_grad_norm=math.sqrt(right),
+                reference_student_grad_norm=math.sqrt(left))
+
+
+def _causal(bridge, batch):
+    """Embed the clip in a longer video. Perturb and differentiate its suffix.
+
+    The bridge contract is T=16. The t=15 test exercises the input window
+    boundary while t=7 also probes isolation *within* the training window.
+    """
+    frames, prompt, truth = batch
+    x = torch.cat((frames, frames[:, :8]), 1).requires_grad_()
+    gt = torch.cat((truth, truth[:, :8]), 1)
+
+    def run(video, labels, i):
+        n = (i+1)*8
+        with torch.random.fork_rng(devices=[frames.device]), torch.autocast("cuda", dtype=torch.bfloat16):
+            out = bridge(video[:, :16].contiguous(), prompt, target_masks=labels[:, :16].contiguous())
+        values = (out.mask_logits[:, n-1], out.occ_logits[:, n-1],
+                  out.teacher_mask_logits[:, i], out.teacher_occ_logits[:, i],
+                  out.endpoints.mask_kl[i], out.endpoints.occ_bce[i],
+                  *(out.writer_aux[k][:, n-1] for k in ("admit_logit", "writer_fg_frame", "writer_tok")))
+        signal = sum(values[j].float().sum() for j in (0, 1, 4, 5, 6))
+        return [v.detach() for v in values], signal
+
+    result = {}
+    for i, n in enumerate((8, 16)):
+        ref, signal = run(x, gt, i)
+        grad, = torch.autograd.grad(signal, x)
+        changed, labels = x.detach().clone(), gt.clone()
+        changed[:, n:].neg_()
+        labels[:, n:] = ~labels[:, n:]
+        got, _ = run(changed.requires_grad_(), labels, i)
+        forward = torch.stack([(a.float()-b.float()).abs().amax() for a, b in zip(ref, got, strict=True)])
+        diff, suffix, active = torch.stack((forward.max(), grad[:, n:].abs().max(),
+                                            grad[:, n-1].abs().max())).tolist()
+        if diff != 0 or suffix != 0 or not 0 < active < math.inf:
+            raise RuntimeError(f"causality failed at t={n-1} {diff=} {suffix=} {active=}")
+        result[f"t{n-1}"] = dict(future_frame_max_abs=diff, future_frame_grad_max_abs=suffix,
+                                 endpoint_grad_max_abs=active, changed_frames=24-n)
+        del got, grad, ref, signal, _
+    return result
+
+
+def _sync_max_abs(bridge):
+    """Compare both parameter sets without assuming contiguous NCHW strides."""
+    flat = torch.cat([p.detach().reshape(-1) for p in bridge.trainable.parameters()])
+    expected = flat.clone()
+    dist.broadcast(expected, src=0)
+    delta = (expected - flat).abs().amax().item()
+    if delta != 0.:
+        raise RuntimeError(f"DDP replicas diverged by {delta}")
+    return delta
+
+
+def _gradients(bridge):
+    return {n: p.grad.detach().clone() for n, p in bridge.trainable.named_parameters() if p.grad is not None}
+
+
+def _gradient_cosines(bridge, reference):
+    live = {n: p.grad.detach() for n, p in bridge.trainable.named_parameters() if p.grad is not None}
+    if reference.keys() != live.keys():
+        raise RuntimeError("gradient coverage changed")
+    result = {}
+    for component in ("student", "writer_aux"):
+        terms = []
+        for name, grad in live.items():
+            if name.startswith(component + "."):
+                x, y = reference[name].flatten().double(), grad.flatten().double()
+                terms.append(torch.stack((x @ y, x @ x, y @ y)))
+        dot, left, right = torch.stack(terms).double().sum(0).tolist()
+        result[component + "_gradient_cosine"] = dot / math.sqrt(left * right)
+    return result
+
+
+def _accumulation_parity(bridge, opt, device, rank):
+    # Interchange the two clips across ranks for the second microbatch.
+    # This keeps every global gate denominator identical on both passes.
+    micro = [g62.procedural_batch(1, 512, 2, seed=_SEED + (rank ^ i), device=device) for i in range(2)]
+    full = [torch.cat(xs) for xs in zip(*micro, strict=True)]
+    ref = bridge.train_step(*full[:2], target_masks=full[2], optimizer=opt, step_optimizer=False)
+    grads = _gradients(bridge)
+    with bridge.student.no_sync():
+        a = bridge.train_step(*micro[0][:2], target_masks=micro[0][2], optimizer=opt,
+                              step_optimizer=False, loss_scale=.5)
+    b = bridge.train_step(*micro[1][:2], target_masks=micro[1][2], optimizer=opt,
+                          zero_grad=False, loss_scale=.5)
+    # The optimizer clips the accumulated gradients by one common factor.
+    # Compare direction by component and total magnitude before clipping.
+    result = dict(grad_accum=2, microbatch=1, reference_mbs=2,
+                  loss_abs_delta=abs(((a["loss"] + b["loss"]) / 2 - ref["loss"]).item()),
+                  grad_norm_relative_error=abs((b["grad_norm"] / ref["grad_norm"]).item() - 1.))
+    result.update(_gradient_cosines(bridge, grads))
+    _check_accumulation(result)
+    return result
+
+
+def _check_accumulation(result):
+    if (result["reference_mbs"] != 2 or result["microbatch"] != 1 or result["grad_accum"] != 2
+            or not 0 <= result["loss_abs_delta"] <= .02 or not 0 <= result["grad_norm_relative_error"] <= .02
+            or not all(_MIN_COSINE <= result[k + "_gradient_cosine"] <= 1.00001 for k in ("student", "writer_aux"))):
+        raise RuntimeError(f"accumulation mismatch {result}")
+
+
+def _check_replay(result):
+    if (not 0 <= result["loss_abs_delta"] <= .01
+            or not all(_MIN_COSINE <= result[k + "_gradient_cosine"] <= 1.00001 for k in ("student", "writer_aux"))):
+        raise RuntimeError(f"DDP replay mismatch {result}")
+
+
+def _smoke(teacher, mode, *, steps=None, size=512, distributed=False, static_graph=True):
+    if steps is None:
+        steps = _DDP_WARMUP + 3 if distributed and static_graph else 4
+    torch._dynamo.reset()
+    rank = dist.get_rank() if distributed else 0
+    world = dist.get_world_size() if distributed else 1
+    device = next(teacher.parameters()).device
+    torch.manual_seed(_SEED)
+    with g65_ddp_stream(device) if distributed and static_graph else nullcontext():
+        raw = _student(device, size)
+        student = (DDP(prepare_g65_student_for_ddp(raw), device_ids=[device.index],
+                       bucket_cap_mb=25, static_graph=static_graph) if distributed else raw)
+        lease = install_g65_stage3_train_accel(teacher, student, teacher_mode=mode)
+    accum = 2 if distributed and not static_graph else 1
+    rows = []
+    before = _breaks()
+    torch.cuda.reset_peak_memory_stats()
+    with lease as bridge, torch.cuda.stream(lease._train_stream):
+        if not bridge.accelerated:
+            raise RuntimeError("expected SM103 acceleration")
+        opt = bridge.make_optimizer()
+        parity = _accumulation_parity(bridge, opt, device, rank) if accum > 1 else None
+        replay = None
+        fallback = False
+        for i in range(steps):
+            for j in range(accum):
+                seed = _SEED + (i * accum + j) * world + rank
+                change = distributed and static_graph and i == steps - 1 and i >= _DDP_WARMUP + 2
+                batch = g62.procedural_batch(1 + rank if change else 1, size, 2,
+                                              device=device, seed=seed, occlusions=True)
+                if distributed:
+                    last = j + 1 == accum
+                    # Compare a real replay with an eager backward at the same
+                    # weights on a fresh, rank-specific batch. Do not step twice.
+                    check_replay = static_graph and i == steps - 2 and i > _DDP_WARMUP
+                    if check_replay:
+                        with torch.random.fork_rng(devices=[device]):
+                            ref, _, _ = _train_step(bridge, opt, batch, step_optimizer=False)
+                            ref_loss = ref.loss.detach()
+                            del ref
+                            grads = _gradients(bridge)
+                        count = bridge.stats["train_replays"]
+                    with nullcontext() if last else student.no_sync():
+                        values = bridge.train_step(*batch[:2], target_masks=batch[2], optimizer=opt,
+                                                   zero_grad=j == 0, step_optimizer=last, loss_scale=1. / accum)
+                    metrics = torch.stack(list(values.values()))
+                    if change:
+                        fallback = bridge._training_plan is None and bridge._warm == 1
+                        if not fallback:
+                            raise RuntimeError("rank-local shape change did not restart DDP warmup")
+                    if check_replay:
+                        if bridge.stats["train_replays"] != count + 1:
+                            raise RuntimeError("missing NCCL graph replay")
+                        replay = dict(loss_abs_delta=(ref_loss - values["loss"]).abs().item(),
+                                      **_gradient_cosines(bridge, grads))
+                        _check_replay(replay)
+                        del grads
+                else:
+                    out, norm, _ = _train_step(bridge, opt, batch)
+                    metrics = _metrics(out, norm)
+                    del out
+                rows.append(_values(metrics))
+        opt.zero_grad(set_to_none=True)
+        result = dict(rank=rank, world_size=world, gpu=torch.cuda.get_device_name(device), hw=size,
+                      compiled_regions=list(bridge.compiled_regions),
+                      accelerated=bridge.accelerated, frames=16, grad_accum=accum, steps=steps,
+                      metrics=rows, engines=dict(bridge.stats), mode=mode, gpu_index=1,
+                      peak_vram_gib=torch.cuda.max_memory_allocated()/2**30)
+        if distributed:
+            if student.static_graph != static_graph or bridge.writer_aux.static_graph != static_graph:
+                raise RuntimeError("mismatched reducers")
+            result.update(static_graph=static_graph, writer_static_graph=bridge.writer_aux.static_graph,
+                          sync_max_abs=_sync_max_abs(bridge), accumulation_parity=parity, replay_parity=replay,
+                          shape_change_fallback=fallback,
+                          no_sync_steps=steps * (accum - 1), hostname=socket.gethostname(),
+                          address=_HOSTS[rank][1], backend=dist.get_backend(), optimize_ddp=torch._dynamo.config.optimize_ddp)
+        else:
+            result["causality"] = _causal(bridge, batch)
+        result.update(_check_graphs(before))
+        if not distributed and result["unique_graphs"] < len(_REGIONS):
+            raise RuntimeError("incomplete regional capture")
+    if not distributed:
+        clean = bridge.export_clean_student()
+        certify = g62._bind(g63b._certify_export, _WORK=_WORK)
+        result["export"] = certify(raw, clean, batch.frames, batch.prompt)
+    return result
+
+
+def _gpu1():
+    if os.environ.get("CUDA_VISIBLE_DEVICES") != "1" or os.environ.get("CUDA_DEVICE_ORDER") != "PCI_BUS_ID":
+        raise RuntimeError("G65 requires the guarded GPU1 environment")
+    device, name = g62._gb300()
+    if "GB300" not in name or torch.cuda.device_count() != 1:
+        raise RuntimeError("expected one visible GB300")
+    return device, name
+
+
+@contextmanager
+def _reducer_audit():
+    """Count C++ reducer diagnostics on fd 2 and retain the complete stderr log."""
+    counts = {}
+    with tempfile.TemporaryFile(dir=_WORK) as log:
+        sys.stderr.flush()
+        saved = os.dup(2)
+        try:
+            os.dup2(log.fileno(), 2)
+            yield counts
+        finally:
+            sys.stderr.flush()
+            os.dup2(saved, 2)
+            os.close(saved)
+            log.seek(0)
+            lines = log.read().decode(errors="replace")
+            sys.stderr.write(lines)
+            counts["reducer_warnings"] = sum("reducer.cpp:337" in line or "Grad strides do not match" in line
+                                             for line in lines.splitlines())
+    if counts["reducer_warnings"]:
+        raise RuntimeError("DDP gradient stride mismatch")
+
+
+def _gather(value):
+    rows = [None, None]
+    dist.all_gather_object(rows, value)
+    return rows
+
+
+def _ddp(rank, port, warmup, iters):
+    """Run one guarded NCCL worker on each member of the GB300 pair."""
+    from datetime import timedelta
+    warmup = max(warmup, _DDP_WARMUP + 1)
+    device, _ = _gpu1()
+    host, address = _HOSTS[rank]
+    if socket.gethostname() != host:
+        raise RuntimeError(f"rank {rank} requires {host}")
+    with socket.socket() as check:
+        check.bind((address, 0))
+    hashes = files_sha256()
+    dist.init_process_group("nccl", rank=rank, world_size=2, device_id=device,
+                            init_method=f"tcp://{_HOSTS[0][1]}:{port}", timeout=timedelta(minutes=20))
+    try:
+        if any(h != hashes for h in _gather(hashes)):
+            raise RuntimeError("DDP sources differ")
+        teacher = g62.load_pr2i_frozen_soup_teacher(SOUP7, device)
+        smoke = {}
+        for static, key in ((True, "static"), (False, "accumulation")):
+            with _reducer_audit() as audit:
+                row = _smoke(teacher, "bf16_exact", distributed=True, static_graph=static)
+            row.update(audit)
+            smoke[key] = _gather(row)
+            print(key, json.dumps(row, allow_nan=False), flush=True)
+        cases = {}
+        for size, mbs in _CASES:
+            key = f"{size}:16_mbs{mbs}"
+            with _reducer_audit() as audit:
+                cases[key] = _bench_case(teacher, size, mbs, warmup, iters, distributed=True)
+            cases[key]["reducer_warnings"] = sum(_gather(audit["reducer_warnings"]))
+            (_WORK / f"ddp_progress_{rank}.json").write_text(json.dumps(cases, allow_nan=False))
+        if any(h != hashes for h in _gather(files_sha256())):
+            raise RuntimeError("DDP sources changed")
+        warnings = sum(r["reducer_warnings"] for ranks in smoke.values() for r in ranks)
+        warnings += sum(case["reducer_warnings"] for case in cases.values())
+        data = dict(backend=dist.get_backend(), world_size=2, hw=512, frames=16,
+                    compiled_regions=list(_DDP_REGIONS), checkpoint_large_blocks="auto",
+                    ranks=smoke["static"], accumulation_ranks=smoke["accumulation"], reducer_warnings=warnings,
+                    warmup=warmup, iters=iters, cases=cases, max_mbs=_rollup(cases),
+                    target_speedup=_DDP_TARGET, min_gradient_cosine=_MIN_COSINE,
+                    min_speedup=min(c["summary"][m]["speedup"] for c in cases.values() for m in _MODES),
+                    paired_statistic="Median of per-step max rank times, mean of both orders. MBS per rank.")
+        if rank == 0:
+            _validate_cases(data, 2)
+            _save_section("ddp", data, hashes)
+    finally:
+        dist.destroy_process_group()
+
+
+def files_sha256():
+    _verify()
+    hashes = g63b.files_sha256(SOUP7)
+    hashes["g63b"] = hashes.pop("module")
+    hashes["g63b_tests"] = hashes.pop("tests")
+    if hashes["soup7"] != g63a._SOUP:
+        raise RuntimeError("unexpected Soup7 checkpoint digest")
+    paths = dict(module=_MODULE, tests=_TESTS, g61=Path(g61.__file__), g63a=Path(g63a.__file__),
+                 g58=Path(g61.g58.__file__), g60=Path(g61.g60.__file__),
+                 **g63a._PROVIDERS)
+    g51 = g62.g57._providers()[0]
+    for key in ("g24", "g26a", "g26b", "g30", "g35", "g36", "g37", "g42", "g45"):
+        paths[key] = Path(getattr(g51.g46, key).__file__)
+    for key, pattern in (("g28a", "g28_flagship_v3_compat*"), ("g29_trunk", "g29_400m*"),
+                         ("g25b", "g25_1024_anchorcv*"), ("g31", "g31_pr2b*"), ("g32", "g32_pr2b*")):
+        paths[key], = _MODULE.parent.glob(pattern + ".py")
+    paths["alf_module"] = _MODULE.parents[1] / "alf_128m/alf_module.py"
+    hashes.update({key: _sha(path) for key, path in paths.items()})
+    return hashes
+
+
+def _save_section(name, result, hashes):
+    if hashes != files_sha256() or g61._source() != _SIM / "src":
+        raise RuntimeError("requires unchanged inputs in sim_live_walnut_pr2i")
+    report = dict(wave=_WAVE, version=_VERSION, stale_sections=[], commit=_COMMIT,
+                  source=str(g61._source()), files_sha256=hashes, checkpoint=str(SOUP7),
+                  torch=torch.__version__, triton=triton.__version__, seed=_SEED,
+                  kd_frames=[7, 15], teacher_prefixes=[8, 16], hard_frames=list(range(1, 16)),
+                  writer_aux_weight=g62.WRITER_WEIGHT, occ_kd_weight=g62.OCC_WEIGHT)
+    if BENCH_JSON.exists():
+        previous = json.loads(BENCH_JSON.read_text())
+        if all(previous.get(k) == v for k, v in report.items()):
+            report.update(previous)
+    report[name] = result
+    if "bench" in report and "ddp" in report:
+        report["bench"]["speedups"] = _speedups(report)
+    if _MODULE.stat().st_mtime_ns >= _TESTS.stat().st_mtime_ns:
+        raise RuntimeError("tests must be newer than module")
+    with tempfile.NamedTemporaryFile(dir=_WORK, mode="w", delete=False) as tmp:
+        json.dump(report, tmp, indent=2, allow_nan=False)
+        tmp.write("\n")
+    Path(tmp.name).replace(BENCH_JSON)
+    return report
+
+
+def _summary(table):
+    same = {}
+    for mode in ("g62", *_MODES):
+        pairs = [table[order][mode] for order in ("forward", "reverse")]
+        ms = statistics.fmean(r["ms_per_step"] for r in pairs)
+        same[mode] = dict(ms_per_step=ms, clips_per_s=1000 * pairs[0].get("world_size", 1) * pairs[0]["mbs"] / ms,
+                          peak_vram_gib=max(r["peak_vram_gib"] for r in pairs))
+        same[mode]["speedup"] = same["g62"]["ms_per_step"] / ms
+    return same
+
+
+def _rollup(tables):
+    results = {}
+    for size in (512, 1024):
+        rows = [v for v in tables.values() if v["hw"] == size]
+        if not rows:
+            continue
+        by_mode = {}
+        for mode in ("g62", *_MODES):
+            fits = [r for r in rows if mode != "g62" or not (r.get("vanilla_oom") or r.get("comparison_baseline") == "g62_saved_tensor_offload")]
+            if not fits:
+                continue
+            largest = max(fits, key=lambda r: r["mbs"])
+            best = max(fits, key=lambda r: r["summary"][mode]["clips_per_s"])
+            by_mode[mode] = dict(mbs=largest["mbs"], **largest["summary"][mode],
+                                 best_clips_per_s=best["summary"][mode]["clips_per_s"], best_mbs=best["mbs"])
+            if "g62" in by_mode:
+                ratio = by_mode[mode]["clips_per_s"] / by_mode["g62"]["clips_per_s"]
+                by_mode[mode].update(speedup=ratio, native_speedup=ratio, baseline_mbs=by_mode["g62"]["mbs"])
+                if mode != "g62":
+                    by_mode[mode]["meets_native_1_4x"] = ratio >= 1.4
+            else:
+                by_mode[mode].update(speedup=None, native_speedup=None, meets_native_1_4x=None)
+        results[str(size)] = by_mode
+    return results
+
+
+def _bench_case(teacher, size, mbs, warmup, iters, *, distributed=False):
+    result = dict(hw=size, frames=16, mbs=mbs, objects=2)
+    # Avoid a rank-local allocation failure while its peer is in a collective.
+    # Native G62 at 1024x4 exceeds one GB300. Only the single-GPU arm
+    # attempts it and records the actual allocator failure before retrying.
+    offload = 32 if distributed and (size, mbs) == (1024, 4) else 0
+    if not distributed:
+        try:
+            result["profile"] = _measure(teacher, size, mbs, "g62", warmup, iters, profile=True)
+        except torch.cuda.OutOfMemoryError as exc:
+            result["vanilla_oom"] = dict(error=str(exc), peak_vram_gib=torch.cuda.max_memory_allocated()/2**30)
+            offload = 32
+        if offload:
+            result["profile"] = _measure(teacher, size, mbs, "g62", warmup, iters, profile=True, offload=offload)
+    result["comparison_baseline"] = "g62_saved_tensor_offload" if offload else "g62"
+    modes = ("g62", *_MODES)
+    for order, variants in (("forward", modes), ("reverse", modes[::-1])):
+        arms = result[order] = {}
+        reference = {} if order == "forward" else None
+        for mode in variants:
+            row = _measure(teacher, size, mbs, mode, warmup, iters, reference=reference,
+                           offload=offload if mode == "g62" else 0, distributed=distributed)
+            arms[mode] = row
+            print(size, mbs, order, mode, row["ms_per_step"], row["peak_vram_gib"], row["parity"], flush=True)
+        for row in arms.values():
+            row["speedup"] = arms["g62"]["ms_per_step"] / row["ms_per_step"]
+    result["summary"] = _summary(result)
+    for mode in _MODES:
+        summary = result["summary"][mode]
+        summary["native_speedup"] = None if offload else summary["speedup"]
+        summary["meets_native_1_4x"] = None if offload else summary["speedup"] >= 1.4
+    return result
+
+
+def _gate_parity(row):
+    if not _MIN_COSINE <= row["student_gradient_cosine"] <= 1.00001:
+        raise RuntimeError(f"gradient mismatch {row}")
+    for name, delta in row["abs_delta"].items():
+        if (not 0 <= delta < math.inf or not math.isfinite(row["metrics"][name])
+                or delta > .01 + .02 * abs(row["metrics"][name])):
+            raise RuntimeError(f"step-1 {name} mismatch {row}")
+    if set(row["abs_delta"]) != set(_FIELDS) or row["gradient_tensors"] <= 0:
+        raise RuntimeError("incomplete step-1 metrics")
+    for name in _LOGITS:
+        diff = row[name]
+        if (not 0 <= diff["mean_abs"] <= diff["rmse"] + 1e-6
+                or not 0 <= diff["rmse"] <= min(.5, diff["max_abs"] + 1e-6)
+                or not 0 <= diff["max_abs"] < math.inf):
+            raise RuntimeError(f"step-1 {name} mismatch {diff}")
+
+
+def benchmark(*, warmup=3, iters=4):
+    if warmup < 3 or iters < 1:
+        raise ValueError("three warmups include graph recording, followed by at least one timed step")
+    device, name = _gpu1()
+    hashes = files_sha256()
+    teacher = g62.load_pr2i_frozen_soup_teacher(SOUP7, device)
+    tables = {}
+    smoke = {}
+    with torch._dynamo.config.patch(recompile_limit=64, optimize_ddp=True):
+        for mode in _MODES:
+            smoke[mode] = _smoke(teacher, mode)
+            print("smoke", mode, smoke[mode], flush=True)
+        for size, mbs in _CASES:
+            key = f"{size}:16_mbs{mbs}"
+            row = tables[key] = _bench_case(teacher, size, mbs, warmup, iters)
+            partial = dict(files_sha256=hashes, warmup=warmup, iters=iters, cases=tables,
+                           smoke=smoke, audit_sm103a=audit_sm103a())
+            (_WORK / "bench_progress.json").write_text(json.dumps(partial, allow_nan=False))
+            for mode in _MODES:
+                _gate_parity(row["forward"][mode]["parity"])
+    data = dict(gpu=name, gpu_index=1, device_capacity_gib=torch.cuda.get_device_properties(device).total_memory/2**30,
+                warmup=warmup, iters=iters, smoke=smoke, cases=tables, max_mbs=_rollup(tables),
+                capability=list(torch.cuda.get_device_capability(device)), cuda=torch.version.cuda,
+                compile_scope=dict(backend="inductor", mode="default", dynamic=False, fullgraph=True,
+                                   optimize_ddp=True, regions=list(_REGIONS)),
+                optimizer=dict(name="AdamW", lr=1e-4, max_grad_norm=1., g62="foreach", g65="fused"),
+                native_target_met_on_all_cases=all(
+                    row["summary"][mode]["meets_native_1_4x"] is True for row in tables.values() for mode in _MODES),
+                audit_sm103a=audit_sm103a(), allocation_policy=os.environ.get("PYTORCH_ALLOC_CONF"),
+                batch_source="G62 procedural two-object clips, seed 5900 + step, real frozen Soup7",
+                paired_statistic="Arithmetic mean of forward and reverse medians, synchronized wall clock",
+                profile_statistic="CUDA event median and maximum allocated GiB by stage, separate run",
+                memory_statistic="Max allocated GiB including graph capture. Reserved GiB also provided.",
+                target_speedup=1.4, parity_gate=dict(min_student_gradient_cosine=_MIN_COSINE, atol=.01,
+                                                        rtol=.02, max_teacher_logit_rmse=.5))
+    _validate_cases(data, 1)
+    return _save_section("bench", data, hashes)
+
+
+class _CaptureDispatch(torch.utils._python_dispatch.TorchDispatchMode):
+    """Keep ATen dispatch visible during recording and reject device scalar reads.
+
+    PyTorch 2.15 otherwise takes a synchronizing autograd fast path on this
+    graph. No Python dispatch runs in the replayed training step.
+    """
+
+    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+        if func == torch.ops.aten._local_scalar_dense.default and args[0].is_cuda:
+            raise RuntimeError("synchronous scalar read inside G65 graph")
+        return func(*args, **(kwargs or {}))
+
+
+class _StaticTrainStep:
+    """Fixed-shape dense-mask path. Replay student and loss backward together.
+
+    Capture after eager warmup. Gradients have dedicated graph
+    addresses. AdamW remains outside the graph and consumes them once, with
+    no accumulation across replays. Use one stream for each such lease.
+    """
+
+    def __init__(self, bridge, batch, targets):
+        self.graph = torch.cuda.CUDAGraph()
+        self.inputs = tuple(x.clone() for x in batch)
+        self.targets = tuple(tuple(t.clone() for t in pair) for pair in targets)
+        self.stream = torch.cuda.current_stream()
+        self.plan = bridge._plan
+        self.parameters = list(bridge.trainable.parameters())
+        with g61._kv_scope(), _capture_graph(self.graph, stream=self.stream, pool=self.plan.graph.pool()):
+            with torch.autocast("cuda", dtype=torch.bfloat16):
+                out = _Call(bridge, self.targets)(*self.inputs[:2], target_masks=self.inputs[2])
+            with _CaptureDispatch():
+                _backward(bridge, out)
+            self.norm = torch.nn.utils.clip_grad_norm_(self.parameters, 1.)
+            self.metrics = _metrics(out, self.norm)
+        self.grads = [p.grad for p in self.parameters]
+
+    def step(self, bridge, opt, batch, targets):
+        if self.stream != torch.cuda.current_stream() or self.plan is not bridge._plan:
+            raise RuntimeError("changed training stream or frozen teacher graph")
+        for dst, src in zip(self.inputs, batch, strict=True):
+            dst.copy_(src)
+        for fixed, new in zip(self.targets, targets, strict=True):
+            for dst, src in zip(fixed, new, strict=True):
+                dst.copy_(src)
+        self.graph.replay()
+        for p, grad in zip(self.parameters, self.grads, strict=True):
+            p.grad = grad
+        opt.step()
+        bridge.stats["train_replays"] += 1
+        return self.metrics.clone()
+
+
+def _static_update(bridge, opt, batch, plan):
+    opt.zero_grad(set_to_none=True)
+    frames, prompt, _ = batch
+    with torch.autocast("cuda", dtype=torch.bfloat16):
+        targets = bridge._targets(frames, torch.where(g59._valid_pixels(prompt, None), prompt, 0.), None)
+    if plan is None:
+        plan = _StaticTrainStep(bridge, batch, targets)
+        bridge.stats["train_captures"] += 1
+    return plan, plan.step(bridge, opt, batch, targets)
+
+
+def _pytest(*, cpu=False):
+    import subprocess
+
+    hashes = files_sha256()
+    gpu = not cpu and os.environ.get("CUDA_VISIBLE_DEVICES") != ""
+    if gpu:
+        _gpu1()
+    args = [sys.executable, "-B", "-m", "pytest", "-q", "-p", "no:cacheprovider", str(_TESTS)]
+    result = subprocess.run(args, stdout=subprocess.PIPE, text=True,
+                            env=dict(os.environ, G65_TEST_DEVICE="cuda" if gpu else "cpu"))
+    print(result.stdout, flush=True)
+    result.check_returncode()
+    summary = result.stdout.strip().splitlines()[-1]
+    if "passed" not in summary or gpu and "skipped" in summary:
+        raise RuntimeError(summary)
+    _save_section("pytest_gpu1" if gpu else "pytest_cpu",
+                  dict(passed=True, summary=summary, args=args), hashes)
+
+
+def _speedups(report):
+    """Same-MBS G62 ratios. The two device counts have independent baselines."""
+    return {key: {mode: {label: report[section]["cases"][key]["summary"][mode]["speedup"]
+                         for label, section in (("ddp_graphed", "ddp"), ("single_gpu_graphed", "bench"))}
+                  for mode in _MODES} for key in report["bench"]["cases"]}
+
+
+def _check_ddp_speed(case):
+    for mode in _MODES:
+        paired = case["summary"][mode]["speedup"]
+        worst = min(case[order][mode]["speedup"] for order in ("forward", "reverse"))
+        if paired < _DDP_TARGET or worst < 1.:
+            raise RuntimeError(f"DDP speed gate failed for {case['hw']} mbs={case['mbs']} {mode}, "
+                               f"paired {paired:.4f}x, slower order {worst:.4f}x")
+
+
+def _validate_cases(section, world):
+    cases = section["cases"]
+    warmup, iters = section["warmup"], section["iters"]
+    eager = _DDP_WARMUP if world == 2 else _SINGLE_WARMUP
+    if (warmup <= eager or iters < 1 or set(cases) != {f"{s}:16_mbs{b}" for s, b in _CASES}
+            or section["max_mbs"] != _rollup(cases)):
+        raise RuntimeError("incomplete timing matrix or invalid rollup")
+    for size, mbs in _CASES:
+        case = cases[f"{size}:16_mbs{mbs}"]
+        if (case["hw"], case["frames"], case["mbs"], case["objects"]) != (size, 16, mbs, 2):
+            raise RuntimeError("invalid case dimensions")
+        offload = case["comparison_baseline"] == "g62_saved_tensor_offload"
+        if world == 2 and case["reducer_warnings"]:
+            raise RuntimeError("DDP reducer warnings")
+        if world == 1:
+            stages = {"teacher_t8_fwd", "teacher_t16_fwd", "student_fwd", "student_bwd",
+                      "q4_loss", "g54_writer_aux", "self_kd", "optimizer"}
+            if not stages.issubset(case["profile"]["stages"]) or bool(case.get("vanilla_oom")) != offload:
+                raise RuntimeError("invalid baseline profile")
+        if case["comparison_baseline"] not in ("g62", "g62_saved_tensor_offload"):
+            raise RuntimeError("unknown baseline")
+        if any(case["summary"][m][k] != v for m, r in _summary(case).items() for k, v in r.items()):
+            raise RuntimeError("paired summary mismatch")
+        if world == 2:
+            _check_ddp_speed(case)
+        for order in ("forward", "reverse"):
+            arms = case[order]
+            for mode in ("g62", *_MODES):
+                arm = arms[mode]
+                times = arm["step_ms"]
+                ms = arm["ms_per_step"]
+                if ((arm["mode"], arm["hw"], arm["frames"], arm["mbs"], arm["world_size"])
+                        != (mode, size, 16, mbs, world) or arm["graph_breaks"]
+                        or arm["warmup"] != warmup or arm["iters"] != iters
+                        or len(times) != iters or not all(0 < t < math.inf for t in times)
+                        or ms != statistics.median(times) or arm["clips_per_s"] != 1000 * world * mbs / ms
+                        or arm["speedup"] != arms["g62"]["ms_per_step"] / ms
+                        or not 0 < arm["peak_vram_gib"] < 256 or len(arm["metrics"]) != warmup + iters
+                        or (arm["offload_gib"] > 0) != (mode == "g62" and offload)):
+                    raise RuntimeError(f"invalid training benchmark {size} {mbs} {order} {mode}")
+                if any(set(values) != set(_FIELDS) or not all(map(math.isfinite, values.values()))
+                       or values["grad_norm"] <= 0 for values in arm["metrics"]):
+                    raise RuntimeError("invalid training metrics")
+                if mode != "g62":
+                    engines = arm["engines"]
+                    chunks = mbs // math.gcd(mbs, _teacher_cap(size, mbs))
+                    if (engines["captures"] != 1 or engines["replays"] != chunks * (warmup + iters)
+                            or engines.get("train_captures") != 1
+                            or engines.get("checkpoint_calls", 0) != (eager + 1 if _use_checkpoint("auto", size, mbs) else 0)
+                            or engines.get("train_replays", 0) != warmup + iters - eager):
+                        raise RuntimeError("invalid replay counts")
+                    if order == "forward":
+                        _gate_parity(arm["parity"])
+                if world == 2:
+                    ranks = arm["ranks"]
+                    if ([r["rank"] for r in ranks] != [0, 1] or any(
+                            r["graph_breaks"] or r["sync_max_abs"] or r["accelerated"] != (mode != "g62")
+                            or r["engines"] != arm["engines"]
+                            or r["compiled_regions"] != ([] if mode == "g62" else list(_DDP_REGIONS))
+                            for r in ranks) or times != [max(ts) for ts in zip(*(r["step_ms"] for r in ranks), strict=True)]):
+                        raise RuntimeError("invalid DDP timing")
+                    if mode != "g62" and order == "forward":
+                        for r in ranks:
+                            _gate_parity(r["parity"])
+
+
+def _validate(report):
+    if (report["files_sha256"] != files_sha256() or report["stale_sections"] != []
+            or report["version"] != _VERSION or report["commit"] != _COMMIT or report["wave"] != _WAVE
+            or report["source"] != str(_SIM / "src") or report["checkpoint"] != str(SOUP7)):
+        raise RuntimeError("stale G65 report")
+    for key in ("pytest_cpu", "pytest_gpu1"):
+        gate = report[key]
+        if (gate["passed"] is not True or "passed" not in gate["summary"]
+                or key == "pytest_gpu1" and "skipped" in gate["summary"]):
+            raise RuntimeError("missing pytest gates")
+    ddp = report["ddp"]
+    if ddp["backend"] != "nccl" or ddp["world_size"] != 2 or ddp["reducer_warnings"]:
+        raise RuntimeError("requires two NCCL ranks without reducer warnings")
+    if (ddp["target_speedup"] != _DDP_TARGET or ddp["min_gradient_cosine"] != _MIN_COSINE
+            or ddp["compiled_regions"] != list(_DDP_REGIONS) or ddp["checkpoint_large_blocks"] != "auto"
+            or ddp["min_speedup"] != min(c["summary"][m]["speedup"] for c in ddp["cases"].values() for m in _MODES)):
+        raise RuntimeError("incorrect DDP performance summary")
+    for key, static in (("ranks", True), ("accumulation_ranks", False)):
+        ranks = ddp[key]
+        if len(ranks) != 2:
+            raise RuntimeError("missing DDP rank")
+        for i, row in enumerate(ranks):
+            if ((row["rank"], row["world_size"], row["hw"], row["frames"], row["gpu_index"]) != (i, 2, 512, 16, 1)
+                    or (row["hostname"], row["address"]) != _HOSTS[i] or "GB300" not in row["gpu"]
+                    or row["backend"] != "nccl" or row["accelerated"] is not True or row["optimize_ddp"] is not False
+                    or row["static_graph"] is not static or row["writer_static_graph"] is not static
+                    or row["grad_accum"] != (1 if static else 2) or row["steps"] < (_DDP_WARMUP + 3 if static else 4)
+                    or row["shape_change_fallback"] is not static
+                    or row["compiled_regions"] != (list(_DDP_REGIONS) if static else [])
+                    or (row["unique_graphs"] < len(_DDP_REGIONS) if static else row["unique_graphs"] != 0)
+                    or row["no_sync_steps"] != (0 if static else row["steps"])
+                    or row["sync_max_abs"] != 0. or row["graph_breaks"] or row["reducer_warnings"]
+                    or row["engines"].get("train_captures", 0) != int(static)
+                    or row["engines"].get("train_replays", 0) != (row["steps"] - _DDP_WARMUP - 1 if static else 0)
+                    or len(row["metrics"]) != row["steps"] * row["grad_accum"]):
+                raise RuntimeError("invalid DDP smoke")
+            if static:
+                _check_replay(row["replay_parity"])
+            else:
+                _check_accumulation(row["accumulation_parity"])
+    bench = report["bench"]
+    if (bench["gpu_index"] != 1 or bench["capability"] != [10, 3] or "GB300" not in bench["gpu"]
+            or bench["compile_scope"] != dict(backend="inductor", mode="default", dynamic=False, fullgraph=True,
+                                             optimize_ddp=True, regions=list(_REGIONS))):
+        raise RuntimeError("wrong hardware or compiler configuration")
+    for mode in _MODES:
+        row = bench["smoke"][mode]
+        cert = row["export"]
+        if (row["graph_breaks"] or not row["accelerated"] or row["unique_graphs"] < len(_REGIONS)
+                or row["steps"] < 2 or cert["extra_tensors"] or cert["bitwise_max_abs"]
+                or not cert["build_vos_model_strict"] or not cert["eval_vos_streaming_strict"]):
+            raise RuntimeError("training or strict export gate")
+        for t in ("t7", "t15"):
+            check = row["causality"][t]
+            if (check["future_frame_max_abs"] or check["future_frame_grad_max_abs"]
+                    or not 0 < check["endpoint_grad_max_abs"] < math.inf):
+                raise RuntimeError("future leakage")
+    _validate_cases(bench, 1)
+    _validate_cases(ddp, 2)
+    if bench["speedups"] != _speedups(report):
+        raise RuntimeError("mismatched speedups")
+    audit = bench["audit_sm103a"]
+    if {r["kernel"] for r in audit} != {"_g65_kl_fwd", "_g65_kl_bwd"}:
+        raise RuntimeError("missing kernel audit")
+    for row in audit:
+        if row["atomics"] or row["div64"] or row["pred_barriers"] or row["target"] != "sm_103a":
+            raise RuntimeError("PTX gate")
+        for policy in ("O3", "RA2", "RUL2"):
+            stats = row["by_mode"][policy]
+            if stats["registers"] <= 0 or stats["stack_B"] or stats["spill_loads_B"] or stats["spill_stores_B"]:
+                raise RuntimeError("ptxas gate")
+    return report
+
+
+def validate_report():
+    if not (_MODULE.stat().st_mtime_ns < _TESTS.stat().st_mtime_ns < BENCH_JSON.stat().st_mtime_ns):
+        raise RuntimeError("stale file timestamps")
+    return _validate(json.loads(BENCH_JSON.read_text()))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    command = parser.add_mutually_exclusive_group(required=True)
+    for name in ("bench", "ddp", "pytest", "validate"):
+        command.add_argument("--" + name, action="store_true")
+    parser.add_argument("--warmup", type=int, default=3)
+    parser.add_argument("--iters", type=int, default=3)
+    parser.add_argument("--rank", type=int, choices=(0, 1))
+    parser.add_argument("--port", type=int, default=29655)
+    parser.add_argument("--cpu", action="store_true", help="run CPU pytest while retaining GPU visibility settings")
+    args = parser.parse_args()
+    if args.cpu and not args.pytest:
+        parser.error("--cpu requires --pytest")
+    if args.bench:
+        benchmark(warmup=args.warmup, iters=args.iters)
+    elif args.pytest:
+        _pytest(cpu=args.cpu)
+    elif args.ddp:
+        if args.rank is None or args.warmup < 3 or args.iters < 1:
+            parser.error("--ddp needs --rank 0 or 1, at least three warmups and a timed step")
+        with torch._dynamo.config.patch(recompile_limit=64, optimize_ddp=False):
+            _ddp(args.rank, args.port, args.warmup, args.iters)
+    else:
+        report = validate_report()
+        print("Validated", BENCH_JSON, report["bench"]["max_mbs"])
+
+
+if __name__ == "__main__":
+    main()
+
