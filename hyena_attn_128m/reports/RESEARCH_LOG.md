@@ -4263,3 +4263,10 @@ _(Live Fleet — Host 1 `acorn` upgrading & rebooting onto `7.0.0-48-generic` af
   - `ema_soup_candidates/power_s015.ckpt`: `34ebfe95854316ddf6959c5ba26c44a80dcd03f59801f4f6b21be61039c89488`
   - `ema_soup_candidates/swa_85.ckpt`: `b7d8097f704f6892119ce4e4089082dc21166c19f12f2b7486d1ce2eeff5ad22`
   - `ema_soup_candidates/swa_90.ckpt`: `82b05a56b8eb12431761a75dfec792f011b487c9263ae3781ab7fecba60c179e`
+
+### Finding #411: `gen6_r521_4g_v1` (`foureyes 4G`, Gen-6 `#521` `4G` 2-Donor Intra-Basin Soups) — **`gen6_4g_soup2_win` `5-DS 79.6507%`, FIRST `>83.0%` `AL1` EVER (`83.1251%`), & `AL2 79.4089%` (`swa90` `79.4162%`)!**
+- **Dir**: `foureyes:/home/catid/distill_vos_env/soups/gen6_r521_4g_v1/` (`summary.json` SHA `7fa7123f283fb358f31e5024596ca7ae9fb2646bc31181c2e147fbcbd5f68229`)
+- **Donors (all `@auditor`-certified, `129,019,634` params, `Wave-47A strict=True`, `0` non-finite, FP32 linear average)**: `#525 swa_90` (`f5015ec1…`), `#528 best/raw` (`60e7a9df…`), `#528 swa_90` (`82b05a56…`)
+- **Full `5-DS` (`384p` standard eval)**:
+  - **`gen6_4g_soup2_win`** (`1/2 #525 swa_90 + 1/2 #528 best`): **`5-DS 79.6507%` (`+0.1293pp > #525`)** | `3-STD 78.5732%` | `D17 82.8130%` | `MOSE 68.5099%` | `YT 84.3968%` | **`AL1 83.1251%` (FIRST `>83%` AL1 EVER!)** | **`AL2 79.4089%`** | SHA `ca3c9a51a15bb243d2e4ea2ee7fb4e4c4d5699649672518ad6021be58f0032c7`
+  - **`gen6_4g_soup2_swa90`** (`1/2 #525 swa_90 + 1/2 #528 swa_90`): **`5-DS 79.6473%`** | `3-STD 78.5775%` | `D17 82.8134%` | `MOSE 68.5146%` | `YT 84.4045%` | `AL1 83.0877%` | **`AL2 79.4162%`** | SHA `7c23423be020b733486610baf937a05653a5a68e434b3ba9cc39b66ca9863db8`
