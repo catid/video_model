@@ -102,6 +102,7 @@ from second_opt.vos.data import (
     _exact_repeat_cap,
     _refund_draw_receipt,
     compute_file_sha256,
+    verify_manifest_sha256,
     compute_v4_balanced_hard_weights,
     compute_v6_natocc_balanced_weights,
     compute_v6b_lvos_balanced_weights,
@@ -1011,30 +1012,57 @@ def _open_quarantined_aux_vos_dataset(
     exclude_recording_keys: frozenset[str] = frozenset(),
     cache_root: str | Path | None = None,
     load_siblings: bool = False,
-    verify_sha256: bool = False,
+    verify_sha256: bool = True,
     rank: int = 0,
     flag_name: str = "--long-window-manifest",
 ) -> VOSMemmapDataset:
     """Open an auxiliary VOSMemmapDataset while strictly applying primary quarantine & held-out exclusions."""
+    from second_opt.vos.self_kd import validate_cleanroom_source, validate_cleanroom_training_manifest
+
     aux_path = Path(manifest_path).expanduser()
     if not aux_path.is_file():
         raise FileNotFoundError(f"{flag_name} not found: {aux_path}")
+    validate_cleanroom_source(aux_path, None, context=flag_name)
     ds_init_sig = inspect.signature(VOSMemmapDataset.__init__).parameters
     ds_kw: dict[str, Any] = {"verify_sha256": bool(verify_sha256), "cache_root": cache_root}
+    has_enforce_cleanroom = "enforce_cleanroom" in ds_init_sig
+    if has_enforce_cleanroom:
+        ds_kw["enforce_cleanroom"] = True
     if load_siblings and "load_siblings" in ds_init_sig:
         ds_kw["load_siblings"] = True
     if not exclude_recording_keys:
-        return VOSMemmapDataset(aux_path, **ds_kw)
-    if "exclude_recording_keys" in ds_init_sig:
+        if not has_enforce_cleanroom:
+            validate_cleanroom_training_manifest(
+                aux_path, cache_root=cache_root, exclude_recording_keys=(), context=flag_name
+            )
+        ds_out = VOSMemmapDataset(aux_path, **ds_kw)
+    elif "exclude_recording_keys" in ds_init_sig:
+        if not has_enforce_cleanroom:
+            validate_cleanroom_training_manifest(
+                aux_path, cache_root=cache_root, exclude_recording_keys=exclude_recording_keys, context=flag_name
+            )
         ds_kw["exclude_recording_keys"] = exclude_recording_keys
-        return VOSMemmapDataset(aux_path, **ds_kw)
-    if "extra_exclude_recording_keys" in ds_init_sig:
+        ds_out = VOSMemmapDataset(aux_path, **ds_kw)
+    elif "extra_exclude_recording_keys" in ds_init_sig:
+        if not has_enforce_cleanroom:
+            validate_cleanroom_training_manifest(
+                aux_path, cache_root=cache_root, exclude_recording_keys=exclude_recording_keys, context=flag_name
+            )
         ds_kw["extra_exclude_recording_keys"] = exclude_recording_keys
-        return VOSMemmapDataset(aux_path, **ds_kw)
+        ds_out = VOSMemmapDataset(aux_path, **ds_kw)
+    else:
+        ds_out = None
+    if ds_out is not None:
+        validate_cleanroom_source(
+            aux_path,
+            {"dataset_version": ds_out.manifest_version, "datasets": list(ds_out.dataset_names)},
+            context=flag_name,
+        )
+        return ds_out
     # Fallback when VOSMemmapDataset.__init__ does not expose an exclude kwarg:
-    # apply Option-A manifest-level `exclude_recording_keys` BEFORE indexing via a private temp manifest.
+    # verify sidecar SHA-256 + cleanroom provenance BEFORE indexing via a private temp manifest.
     aux_resolved = aux_path.resolve()
-    raw_sha = compute_file_sha256(aux_resolved)
+    raw_sha = verify_manifest_sha256(aux_resolved) if verify_sha256 else compute_file_sha256(aux_resolved)
     raw_obj = json.loads(aux_resolved.read_text(encoding="utf-8"))
     existing_ex = raw_obj.get("exclude_recording_keys") or []
     merged_ex = sorted(set(str(k) for k in existing_ex) | set(exclude_recording_keys))
@@ -1045,16 +1073,34 @@ def _open_quarantined_aux_vos_dataset(
         cr_p = Path(str(raw_obj["cache_root"]))
         if not cr_p.is_absolute():
             raw_obj["cache_root"] = str((aux_resolved.parent / cr_p).resolve())
-    tmp_dir = Path("/home/catid/second/.cache/tmp")
-    if not tmp_dir.parent.exists():
-        tmp_dir = aux_resolved.parent
+    validate_cleanroom_training_manifest(
+        aux_resolved,
+        manifest_data=raw_obj,
+        cache_root=cache_root,
+        exclude_recording_keys=merged_ex,
+        context=flag_name,
+    )
+    _env_tmp = os.environ.get("SECOND_AUX_TMP_DIR") or os.environ.get("TMPDIR")
+    if _env_tmp:
+        tmp_dir = Path(_env_tmp)
+    else:
+        tmp_dir = Path("/home/catid/second/.cache/tmp")
+        if not tmp_dir.parent.exists():
+            tmp_dir = aux_resolved.parent
     tmp_dir.mkdir(parents=True, exist_ok=True)
     tmp_manifest = tmp_dir / f".aux_quarantine_r{int(rank)}_{os.getpid()}_{id(raw_obj)}.json"
+    tmp_ds_kw = dict(ds_kw)
+    tmp_ds_kw["verify_sha256"] = False
     try:
         tmp_manifest.write_text(json.dumps(raw_obj), encoding="utf-8")
-        ds = VOSMemmapDataset(tmp_manifest, **ds_kw)
+        ds = VOSMemmapDataset(tmp_manifest, **tmp_ds_kw)
         ds.manifest_path = aux_resolved
         ds.manifest_sha256 = raw_sha
+        validate_cleanroom_source(
+            aux_resolved,
+            {"dataset_version": ds.manifest_version, "datasets": list(ds.dataset_names)},
+            context=flag_name,
+        )
         return ds
     finally:
         try:
@@ -2956,6 +3002,12 @@ def _non_graft_router_freeze_signature(
     return ("non_graft_unified_router_freeze", int(total_steps), tuple(router_freeze_policy))
 
 
+def _safe_tensor_data_ptr(t: torch.Tensor) -> int:
+    from torch._subclasses.fake_tensor import FakeTensor
+
+    return 0 if (isinstance(t, FakeTensor) or t.is_meta) else int(t.data_ptr())
+
+
 def _collect_router_param_skip_sets(
     optimizer: Any,
 ) -> tuple[set[int], set[int]]:
@@ -2969,7 +3021,9 @@ def _collect_router_param_skip_sets(
             for p in pg.get("params", ()) or ():
                 if isinstance(p, torch.Tensor):
                     skip_ids.add(id(p))
-                    skip_ptrs.add(p.data_ptr())
+                    ptr = _safe_tensor_data_ptr(p)
+                    if ptr != 0:
+                        skip_ptrs.add(ptr)
     return skip_ids, skip_ptrs
 
 
@@ -3156,7 +3210,9 @@ def _apply_ema_prox_with_router_guard(
                 for p in pg.get("params", ()) or ():
                     if isinstance(p, torch.Tensor):
                         skip_ids.add(id(p))
-                        skip_ptrs.add(p.data_ptr())
+                        ptr = _safe_tensor_data_ptr(p)
+                        if ptr != 0:
+                            skip_ptrs.add(ptr)
                         saved_router.append((p.data, p.data.detach().clone()))
     if hasattr(ema, "apply_ema_prox_"):
         sig_params = inspect.signature(ema.apply_ema_prox_).parameters
@@ -3175,12 +3231,19 @@ def _apply_ema_prox_with_router_guard(
             p_objs = getattr(ema, "_param_objs", None)
             if p_objs is not None and len(p_objs) == len(ema._params):
                 for p_obj, p_data, sh_t in zip(p_objs, ema._params, fast_shadow):
-                    if id(p_obj) in skip_ids or p_obj.data_ptr() in skip_ptrs or p_data.data_ptr() in skip_ptrs:
+                    obj_ptr = _safe_tensor_data_ptr(p_obj) if skip_ptrs else 0
+                    data_ptr = _safe_tensor_data_ptr(p_data) if skip_ptrs else 0
+                    if (
+                        id(p_obj) in skip_ids
+                        or (obj_ptr != 0 and obj_ptr in skip_ptrs)
+                        or (data_ptr != 0 and data_ptr in skip_ptrs)
+                    ):
                         continue
                     p_data.lerp_(sh_t.to(device=p_data.device, dtype=p_data.dtype), w_pull)
             else:
                 for p_data, sh_t in zip(ema._params, fast_shadow):
-                    if id(p_data) in skip_ids or p_data.data_ptr() in skip_ptrs:
+                    data_ptr = _safe_tensor_data_ptr(p_data) if skip_ptrs else 0
+                    if id(p_data) in skip_ids or (data_ptr != 0 and data_ptr in skip_ptrs):
                         continue
                     p_data.lerp_(sh_t.to(device=p_data.device, dtype=p_data.dtype), w_pull)
         elif all(
@@ -3193,6 +3256,28 @@ def _apply_ema_prox_with_router_guard(
                 p_data.lerp_(sh_t.to(device=p_data.device, dtype=p_data.dtype), w_pull)
     for p_data, snap in saved_router:
         p_data.copy_(snap)
+
+
+def _intersect_supervise_frame_mask(
+    valid_frame_mask: torch.Tensor | None,
+    sup_fm: torch.Tensor | None,
+) -> torch.Tensor | None:
+    """Boolean-intersect `valid_frame_mask` with `sup_fm` while supporting fractional float supervision weights."""
+    if sup_fm is None:
+        return valid_frame_mask
+    if sup_fm.dtype == torch.bool:
+        sup_bool = sup_fm
+    else:
+        sup_f = sup_fm.float()
+        sup_bool = torch.isfinite(sup_f) & (sup_f > 0.0)
+    if valid_frame_mask is None:
+        return sup_bool
+    if valid_frame_mask.dtype == torch.bool:
+        vfm_bool = valid_frame_mask
+    else:
+        vfm_f = valid_frame_mask.float()
+        vfm_bool = torch.isfinite(vfm_f) & (vfm_f > 0.0)
+    return vfm_bool & sup_bool
 
 
 def _resolve_max_t16_mbs(
@@ -12653,10 +12738,22 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                 extra_val_ds=extra_val_ds,
                 train_manifest_path=args.train_manifest,
             )
+            from second_opt.vos.self_kd import validate_cleanroom_source, validate_cleanroom_training_manifest
+
+            validate_cleanroom_source(args.train_manifest, None, context="--train-manifest")
             train_ds_kw: dict[str, Any] = {
-                "verify_sha256": False,
+                "verify_sha256": True,
                 "cache_root": args.cache_root,
             }
+            if "enforce_cleanroom" in ds_init_sig:
+                train_ds_kw["enforce_cleanroom"] = True
+            else:
+                validate_cleanroom_training_manifest(
+                    args.train_manifest,
+                    cache_root=args.cache_root,
+                    exclude_recording_keys=primary_quarantine_keys,
+                    context="--train-manifest",
+                )
             if need_siblings_ds and "load_siblings" in ds_init_sig:
                 train_ds_kw["load_siblings"] = True
             if primary_quarantine_keys:
@@ -12667,6 +12764,11 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
             train_ds = VOSMemmapDataset(
                 args.train_manifest,
                 **train_ds_kw,
+            )
+            validate_cleanroom_source(
+                args.train_manifest,
+                {"dataset_version": train_ds.manifest_version, "datasets": list(train_ds.dataset_names)},
+                context="--train-manifest",
             )
             if bool(getattr(args, "lw_fallback_empty_domain", False)):
                 train_ds.long_window_fallback_empty_domain = True
@@ -12744,7 +12846,7 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                         exclude_recording_keys=primary_quarantine_keys,
                         cache_root=args.cache_root,
                         load_siblings=need_siblings_ds,
-                        verify_sha256=False,
+                        verify_sha256=True,
                         rank=ctx.rank,
                         flag_name="--long-window-manifest",
                     )
@@ -12771,7 +12873,7 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                     exclude_recording_keys=primary_quarantine_keys,
                     cache_root=args.cache_root,
                     load_siblings=need_siblings_ds,
-                    verify_sha256=False,
+                    verify_sha256=True,
                     rank=ctx.rank,
                     flag_name="--train-manifest (implicit long-window quarantine)",
                 )
@@ -15092,7 +15194,7 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                     exclude_recording_keys=primary_quarantine_keys,
                     cache_root=args.cache_root,
                     load_siblings=need_siblings_ds,
-                    verify_sha256=False,
+                    verify_sha256=True,
                     rank=ctx.rank,
                     flag_name="--t16-manifest",
                 )
@@ -15388,7 +15490,7 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                         exclude_recording_keys=primary_quarantine_keys,
                         cache_root=args.cache_root,
                         load_siblings=need_siblings_ds,
-                        verify_sha256=False,
+                        verify_sha256=True,
                         rank=ctx.rank,
                         flag_name="--t16-manifest",
                     )
@@ -19688,11 +19790,7 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                                 crit_extra[proto_f16_arg_name] = f16_t
                         sup_fm = getattr(batch, "supervise_frame_mask", None)
                         if sup_fm is not None:
-                            eff_aux_valid_fm = (
-                                (batch.valid_frame_mask & sup_fm)
-                                if batch.valid_frame_mask is not None
-                                else sup_fm
-                            )
+                            eff_aux_valid_fm = _intersect_supervise_frame_mask(batch.valid_frame_mask, sup_fm)
                             if criterion_accepts_supervise_mask:
                                 crit_extra["supervise_frame_mask"] = sup_fm
                                 crit_valid_fm = batch.valid_frame_mask

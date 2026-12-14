@@ -1018,9 +1018,15 @@ class ShardedPowerModelEMA:
         self._last_update_event: torch.cuda.Event | None = None
         self._build_triton_plan()
         self._cached_local_ptrs = tuple(
-            (p.data_ptr(), p.stride(), p.dtype, p.shape, p.is_neg(), p.is_conj(), p.device)
+            (self._safe_data_ptr(p), p.stride(), p.dtype, p.shape, p.is_neg(), p.is_conj(), p.device)
             for p in self._local_param_objs
         )
+
+    @staticmethod
+    def _safe_data_ptr(t: torch.Tensor) -> int:
+        from torch._subclasses.fake_tensor import FakeTensor
+
+        return 0 if (isinstance(t, FakeTensor) or t.is_meta) else int(t.data_ptr())
 
     @property
     def is_sharded(self) -> bool:
@@ -1055,23 +1061,25 @@ class ShardedPowerModelEMA:
         param_objs = getattr(self, "_local_param_objs", None)
         if param_objs is not None and len(param_objs) == len(self._local_params):
             for i, (p_obj, p_data) in enumerate(zip(param_objs, self._local_params)):
+                obj_ptr = self._safe_data_ptr(p_obj) if skip_data_ptrs else 0
+                data_ptr = self._safe_data_ptr(p_data) if skip_data_ptrs else 0
                 if (
                     skip_param_ids and id(p_obj) in skip_param_ids
                 ) or (
-                    skip_data_ptrs and (p_obj.data_ptr() in skip_data_ptrs or p_data.data_ptr() in skip_data_ptrs)
+                    skip_data_ptrs
+                    and ((obj_ptr != 0 and obj_ptr in skip_data_ptrs) or (data_ptr != 0 and data_ptr in skip_data_ptrs))
                 ):
                     skipped.append(i)
         else:
             for i, p_data in enumerate(self._local_params):
+                data_ptr = self._safe_data_ptr(p_data) if skip_data_ptrs else 0
                 if (skip_param_ids and id(p_data) in skip_param_ids) or (
-                    skip_data_ptrs and p_data.data_ptr() in skip_data_ptrs
+                    skip_data_ptrs and data_ptr != 0 and data_ptr in skip_data_ptrs
                 ):
                     skipped.append(i)
         return frozenset(skipped)
 
     def _shadow_plan_sig(self) -> tuple[Any, ...]:
-        from torch._subclasses.fake_tensor import FakeTensor
-
         all_shadow_lists = list(self.shadows.values()) + list(self.swa_shadows.values())
         return tuple(
             (
@@ -1079,7 +1087,7 @@ class ShardedPowerModelEMA:
                 tuple(
                     (
                         id(t),
-                        0 if isinstance(t, FakeTensor) else t.data_ptr(),
+                        self._safe_data_ptr(t),
                         t.device,
                         t.dtype,
                         t.stride(),
@@ -1092,6 +1100,25 @@ class ShardedPowerModelEMA:
             )
             for sh in all_shadow_lists
         )
+
+    @staticmethod
+    def _is_writable_non_overlapping_shadow(t: torch.Tensor) -> bool:
+        """Return False for broadcast/expanded (zero-stride) or memory-overlapping shadow tensors."""
+        if t.numel() <= 1:
+            return True
+        nz_dims: list[tuple[int, int]] = []
+        for sz, st in zip(t.shape, t.stride()):
+            if sz > 1:
+                if st <= 0:
+                    return False
+                nz_dims.append((int(st), int(sz)))
+        nz_dims.sort()
+        max_reach = 0
+        for st, sz in nz_dims:
+            if st <= max_reach:
+                return False
+            max_reach += (sz - 1) * st
+        return True
 
     def _build_triton_plan(self, skip_indices: frozenset[int] | None = None) -> None:
         if skip_indices is not None:
@@ -1107,16 +1134,31 @@ class ShardedPowerModelEMA:
         self._blk_tidx_dev = None
         self._blk_off_dev = None
         self._cached_p_ptrs = ()
-        self._cached_shadow_sig = self._shadow_plan_sig()
+        # Invalidate cached signature BEFORE validation so a failed rebuild never poisons retries.
+        self._cached_shadow_sig = None
 
-        if not (self.use_triton and _HAS_TRITON and self._local_params):
-            self._fallback_indices = [i for i in range(len(self._local_params)) if i not in eff_skip]
-            return
-
-        first_cuda_dev: torch.device | None = None
         all_shadow_lists: list[list[torch.Tensor]] = list(self.shadows.values()) + list(
             self.swa_shadows.values()
         )
+        # Validate ALL shadows (including skipped parameters) for exact shape AND writable non-overlapping layout!
+        for i, p in enumerate(self._local_params):
+            for sh in all_shadow_lists:
+                if sh[i].shape != p.shape:
+                    raise ValueError(
+                        f"EMA shadow shape mismatch at index {i}: shadow {tuple(sh[i].shape)} != param {tuple(p.shape)}"
+                    )
+                if not self._is_writable_non_overlapping_shadow(sh[i]):
+                    raise ValueError(
+                        f"EMA shadow at index {i} has non-writable or overlapping layout "
+                        f"(shape={tuple(sh[i].shape)}, stride={tuple(sh[i].stride())})"
+                    )
+
+        if not (self.use_triton and _HAS_TRITON and self._local_params):
+            self._fallback_indices = [i for i in range(len(self._local_params)) if i not in eff_skip]
+            self._cached_shadow_sig = self._shadow_plan_sig()
+            return
+
+        first_cuda_dev: torch.device | None = None
         for i, p in enumerate(self._local_params):
             if i in eff_skip:
                 continue
@@ -1134,6 +1176,7 @@ class ShardedPowerModelEMA:
                 shadows_ok = all(
                     sh[i].device == first_cuda_dev
                     and sh[i].dtype == torch.float32
+                    and sh[i].shape == p.shape
                     and is_flat_contiguous(sh[i])
                     and sh[i].stride() == p.stride()
                     and not sh[i].is_neg()
@@ -1146,6 +1189,7 @@ class ShardedPowerModelEMA:
             self._fallback_indices.append(i)
 
         if not self._triton_indices or first_cuda_dev is None:
+            self._cached_shadow_sig = self._shadow_plan_sig()
             return
 
         self._triton_device = first_cuda_dev
@@ -1159,7 +1203,7 @@ class ShardedPowerModelEMA:
             t = self._local_params[orig_i]
             n = int(t.numel())
             sizes.append(n)
-            p_ptrs.append(t.data_ptr())
+            p_ptrs.append(self._safe_data_ptr(t))
             n_blks = (n + block - 1) // block
             for b in range(n_blks):
                 blk_tidx.append(local_tidx)
@@ -1174,10 +1218,11 @@ class ShardedPowerModelEMA:
 
         for sh in all_shadow_lists:
             self._shadow_ptrs_dev[id(sh)] = torch.tensor(
-                [sh[orig_i].data_ptr() for orig_i in self._triton_indices],
+                [self._safe_data_ptr(sh[orig_i]) for orig_i in self._triton_indices],
                 device=first_cuda_dev,
                 dtype=torch.int64,
             )
+        self._cached_shadow_sig = self._shadow_plan_sig()
 
     def _refresh_plan_ptrs_if_needed(self, *, check_all: bool = False) -> None:
         # Fast O(N_local) pointer + shadow-layout check on hot update() avoiding per-step `.data` allocations
@@ -1187,7 +1232,7 @@ class ShardedPowerModelEMA:
             cached = self._cached_local_ptrs
             if cached is not None and len(cached) == len(self._local_param_objs):
                 if all(
-                    p.data_ptr() == ptr
+                    self._safe_data_ptr(p) == ptr
                     and p.stride() == st
                     and p.dtype == dt
                     and p.shape == sh
@@ -1199,7 +1244,8 @@ class ShardedPowerModelEMA:
                     return
         cur_all = [p.data for p in self._all_param_objs]
         rebound = any(
-            a.data_ptr() != b.data_ptr()
+            self._safe_data_ptr(a) != self._safe_data_ptr(b)
+            or (self._safe_data_ptr(a) == 0 and id(a) != id(b))
             or a.stride() != b.stride()
             or a.dtype != b.dtype
             or a.shape != b.shape
@@ -1225,11 +1271,11 @@ class ShardedPowerModelEMA:
                 )
             self._build_triton_plan()
         self._cached_local_ptrs = tuple(
-            (p.data_ptr(), p.stride(), p.dtype, p.shape, p.is_neg(), p.is_conj(), p.device)
+            (self._safe_data_ptr(p), p.stride(), p.dtype, p.shape, p.is_neg(), p.is_conj(), p.device)
             for p in self._local_param_objs
         )
         if self._triton_indices and self._p_ptrs_dev is not None:
-            cur_p_ptrs = tuple(self._local_params[i].data_ptr() for i in self._triton_indices)
+            cur_p_ptrs = tuple(self._safe_data_ptr(self._local_params[i]) for i in self._triton_indices)
             if cur_p_ptrs != self._cached_p_ptrs:
                 self._cached_p_ptrs = cur_p_ptrs
                 self._p_ptrs_dev.copy_(
@@ -1252,6 +1298,13 @@ class ShardedPowerModelEMA:
             and self._blk_tidx_dev is not None
             and self._blk_off_dev is not None
         )
+        for sh, _ in active_pairs:
+            for orig_i in self._triton_indices:
+                if sh[orig_i].shape != self._local_params[orig_i].shape:
+                    raise ValueError(
+                        f"EMA Triton shadow shape mismatch at index {orig_i}: "
+                        f"shadow {tuple(sh[orig_i].shape)} != param {tuple(self._local_params[orig_i].shape)}"
+                    )
         grid = (self._total_blocks,)
         block = self.block_size
         pos = 0
@@ -1379,22 +1432,29 @@ class ShardedPowerModelEMA:
         step_i = int(step)
         edm2_due = (step_i % self.update_every) == 0
 
-        # Determine due SWA slots (sticky start latch once start_frac or start_step is crossed)
+        # Determine due SWA slots WITHOUT mutating `_swa_started`/`swa_counts` until validation passes!
+        pending_swa_starts: list[str] = []
         due_swa: list[tuple[str, float, bool]] = []
         for k in self.swa_keys:
-            if not self._swa_started[k]:
+            started_k = bool(self._swa_started[k])
+            if not started_k:
                 if k in self.swa_start_fracs:
                     if progress is not None and float(progress) >= self.swa_start_fracs[k]:
-                        self._swa_started[k] = True
+                        started_k = True
+                        pending_swa_starts.append(k)
                 elif self.swa_start_step is not None and step_i >= self.swa_start_step:
-                    self._swa_started[k] = True
-            if self._swa_started[k]:
-                if self.swa_counts[k] == 0 or (step_i % self.swa_update_every) == 0:
-                    is_init = self.swa_counts[k] == 0
-                    self.swa_counts[k] += 1
-                    due_swa.append((k, 1.0 / float(self.swa_counts[k]), is_init))
+                    started_k = True
+                    pending_swa_starts.append(k)
+            if started_k:
+                cur_cnt = int(self.swa_counts[k])
+                if cur_cnt == 0 or (step_i % self.swa_update_every) == 0:
+                    is_init = cur_cnt == 0
+                    next_cnt = cur_cnt + 1
+                    due_swa.append((k, 1.0 / float(next_cnt), is_init))
 
         if not edm2_due and not due_swa:
+            for k in pending_swa_starts:
+                self._swa_started[k] = True
             return False
 
         self._refresh_plan_ptrs_if_needed()
@@ -1404,6 +1464,12 @@ class ShardedPowerModelEMA:
         )
         if skip_indices != self._plan_skip_indices:
             self._build_triton_plan(skip_indices=skip_indices)
+
+        def _commit_swa_counters() -> None:
+            for k in pending_swa_starts:
+                self._swa_started[k] = True
+            for k, _, _ in due_swa:
+                self.swa_counts[k] += 1
 
         init_swa_shadows: list[list[torch.Tensor]] = []
         active_pairs: list[tuple[list[torch.Tensor], float]] = []
@@ -1431,6 +1497,7 @@ class ShardedPowerModelEMA:
                         dst.copy_(src.to(device=dst.device, dtype=dst.dtype))
 
         if not active_pairs:
+            _commit_swa_counters()
             if edm2_due:
                 self._last_edm2_step = step_i
             self._record_update_event()
@@ -1463,6 +1530,7 @@ class ShardedPowerModelEMA:
                             else:
                                 for dst, src in zip(act_sh, act_params):
                                     dst.copy_(src.to(device=dst.device, dtype=dst.dtype))
+            _commit_swa_counters()
             if edm2_due:
                 self._last_edm2_step = step_i
             self._record_update_event()
@@ -1495,6 +1563,7 @@ class ShardedPowerModelEMA:
                     for dst, src in zip(fb_sh, fb_params):
                         dst.lerp_(src.to(device=dst.device, dtype=dst.dtype), w)
 
+        _commit_swa_counters()
         if edm2_due:
             self._last_edm2_step = step_i
         self._record_update_event()
@@ -1527,19 +1596,29 @@ class ShardedPowerModelEMA:
         self._refresh_plan_ptrs_if_needed()
         key = float(min(self.sigmas) if fast_key is None else fast_key)
         sh = self.shadows[key]
+        for idx_p, (p_data, sh_t) in enumerate(zip(self._local_params, sh)):
+            if sh_t.shape != p_data.shape:
+                raise ValueError(
+                    f"EMA prox shadow shape mismatch at index {idx_p}: "
+                    f"shadow {tuple(sh_t.shape)} != param {tuple(p_data.shape)}"
+                )
         if skip_param_ids or skip_data_ptrs:
             param_objs = getattr(self, "_local_param_objs", None)
             if param_objs is not None and len(param_objs) == len(self._local_params):
                 for p_obj, p_data, sh_t in zip(param_objs, self._local_params, sh):
+                    obj_ptr = self._safe_data_ptr(p_obj) if skip_data_ptrs else 0
+                    data_ptr = self._safe_data_ptr(p_data) if skip_data_ptrs else 0
                     if (skip_param_ids and id(p_obj) in skip_param_ids) or (
-                        skip_data_ptrs and (p_obj.data_ptr() in skip_data_ptrs or p_data.data_ptr() in skip_data_ptrs)
+                        skip_data_ptrs
+                        and ((obj_ptr != 0 and obj_ptr in skip_data_ptrs) or (data_ptr != 0 and data_ptr in skip_data_ptrs))
                     ):
                         continue
                     p_data.lerp_(sh_t.to(device=p_data.device, dtype=p_data.dtype), wp)
             else:
                 for p_data, sh_t in zip(self._local_params, sh):
+                    data_ptr = self._safe_data_ptr(p_data) if skip_data_ptrs else 0
                     if (skip_param_ids and id(p_data) in skip_param_ids) or (
-                        skip_data_ptrs and p_data.data_ptr() in skip_data_ptrs
+                        skip_data_ptrs and data_ptr != 0 and data_ptr in skip_data_ptrs
                     ):
                         continue
                     p_data.lerp_(sh_t.to(device=p_data.device, dtype=p_data.dtype), wp)

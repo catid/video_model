@@ -1687,13 +1687,20 @@ def verify_manifest_sha256(manifest_path: str | Path, sha_path: str | Path | Non
     """Verify `manifest_path` against its `.sha256` lockfile (if present or provided)."""
     mpath = Path(manifest_path)
     actual = compute_file_sha256(mpath)
-    spath = Path(sha_path) if sha_path is not None else mpath.with_suffix(".sha256")
+    if sha_path is not None:
+        spath = Path(sha_path)
+    else:
+        spath = mpath.with_suffix(".sha256")
+        if not spath.is_file():
+            alt = Path(f"{mpath}.sha256")
+            if alt.is_file():
+                spath = alt
     if spath.is_file():
         expected = spath.read_text().strip().split()[0]
         if actual != expected:
             raise RuntimeError(
                 f"Manifest SHA-256 mismatch for {mpath}: expected {expected}, got {actual}. "
-                "Refusing to run on a modified frozen validation manifest!"
+                "Refusing to run on a modified manifest!"
             )
     return actual
 
@@ -3689,6 +3696,7 @@ class VOSMemmapDataset:
         long_window_dataset: "VOSMemmapDataset | None" = None,
         long_window_seed: int = 42,
         exclude_recording_keys: Iterable[str] | None = None,
+        enforce_cleanroom: bool = False,
     ) -> None:
         _raise_nofile_limit(65536)
         self.manifest_path = Path(manifest_path).resolve()
@@ -3730,6 +3738,28 @@ class VOSMemmapDataset:
 
         base_root = Path(cache_root).resolve() if cache_root is not None else Path(data.get("cache_root", self.manifest_path.parent)).resolve()
         self.shards: list[VOSShardHandle] = []
+        pending_shards: list[tuple[Path, int]] = []
+        cleanroom_checked: set[str] | None = None
+        if enforce_cleanroom:
+            from second_opt.vos.self_kd import (
+                _scan_text_for_forbidden_cleanroom,
+                _validate_cleanroom_dataset_version,
+                _validate_cleanroom_split,
+                validate_cleanroom_source,
+            )
+
+            validate_cleanroom_source(Path(manifest_path).expanduser(), None, context="VOSMemmapDataset")
+            if cache_root is not None:
+                validate_cleanroom_source(Path(cache_root).expanduser(), None, context="VOSMemmapDataset.cache_root")
+            _validate_cleanroom_dataset_version(self.manifest_version, context="VOSMemmapDataset")
+            _validate_cleanroom_split(self.split, context="VOSMemmapDataset")
+            if data.get("dataset_version"):
+                _validate_cleanroom_dataset_version(str(data["dataset_version"]), context="VOSMemmapDataset")
+            for _tf in ("source", "annotation_source", "dataset"):
+                if data.get(_tf):
+                    _scan_text_for_forbidden_cleanroom(str(data[_tf]), context=f"VOSMemmapDataset.{_tf}")
+            _scan_text_for_forbidden_cleanroom(str(base_root), context="VOSMemmapDataset.cache_root")
+            cleanroom_checked = set()
 
         # [ASTRA-P0-1 / #1028] Option-A manifest-level & caller-supplied `exclude_recording_keys` quarantine filter:
         # keep every `VOSShardHandle` at full on-disk `s_entry["num_clips"]` for exact `rgb.bin` row
@@ -3797,8 +3827,50 @@ class VOSMemmapDataset:
                     self.num_clips_excluded += 1
                     continue
                 if s_idx is None:
-                    s_idx = len(self.shards)
-                    self.shards.append(VOSShardHandle(s_dir, n_c, self.t_len, self.height, self.width))
+                    if cleanroom_checked is not None:
+                        for _cand, _ctx in (
+                            (str(s_entry["path"]), "VOSMemmapDataset.shard.path"),
+                            (str(s_dir), "VOSMemmapDataset.shard.dir"),
+                            (str(s_dir.resolve()), "VOSMemmapDataset.shard.resolved_dir"),
+                        ):
+                            if _cand and _cand not in cleanroom_checked:
+                                _scan_text_for_forbidden_cleanroom(_cand, context=_ctx)
+                                cleanroom_checked.add(_cand)
+                        for _sf in ("dataset", "source", "annotation_source"):
+                            _sv = s_entry.get(_sf)
+                            if _sv:
+                                _svs = str(_sv)
+                                if _svs not in cleanroom_checked:
+                                    _scan_text_for_forbidden_cleanroom(_svs, context=f"VOSMemmapDataset.shard.{_sf}")
+                                    cleanroom_checked.add(_svs)
+                        if s_entry.get("split"):
+                            _validate_cleanroom_split(str(s_entry["split"]), context="VOSMemmapDataset.shard")
+                    s_idx = len(pending_shards)
+                    pending_shards.append((s_dir, n_c))
+                if cleanroom_checked is not None:
+                    for _cand, _ctx in (
+                        (ds_name, "VOSMemmapDataset.clip.dataset"),
+                        (rk, "VOSMemmapDataset.clip.recording_key"),
+                    ):
+                        if _cand and _cand not in cleanroom_checked:
+                            _scan_text_for_forbidden_cleanroom(_cand, context=_ctx)
+                            cleanroom_checked.add(_cand)
+                    for _cf in ("video", "source", "annotation_source"):
+                        _cv = cinfo.get(_cf)
+                        if _cv:
+                            _cvs = str(_cv)
+                            if _cvs not in cleanroom_checked:
+                                _scan_text_for_forbidden_cleanroom(_cvs, context=f"VOSMemmapDataset.clip.{_cf}")
+                                cleanroom_checked.add(_cvs)
+                    _cid_chk = cinfo.get("clip_id")
+                    if _cid_chk:
+                        _scan_text_for_forbidden_cleanroom(str(_cid_chk), context="VOSMemmapDataset.clip.clip_id")
+                    if cinfo.get("split"):
+                        _validate_cleanroom_split(str(cinfo["split"]), context="VOSMemmapDataset.clip")
+                    if cinfo.get("dataset_version"):
+                        _validate_cleanroom_dataset_version(
+                            str(cinfo["dataset_version"]), context="VOSMemmapDataset.clip"
+                        )
                 if ds_name not in ds_to_id:
                     ds_to_id[ds_name] = len(self.dataset_names)
                     self.dataset_names.append(ds_name)
@@ -3876,6 +3948,10 @@ class VOSMemmapDataset:
                     f"exclude_keys={len(exclude_keys)})"
                 )
 
+        self.shards = [
+            VOSShardHandle(sd, nc, self.t_len, self.height, self.width)
+            for sd, nc in pending_shards
+        ]
         self.shard_ids = np.asarray(shard_ids, dtype=np.int32)
         self.local_ids = np.asarray(local_ids, dtype=np.int32)
         self.dataset_ids = np.asarray(dataset_ids, dtype=np.int32)

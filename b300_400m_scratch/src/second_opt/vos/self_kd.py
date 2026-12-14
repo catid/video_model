@@ -31,11 +31,12 @@ from __future__ import annotations
 import contextlib
 import dataclasses
 import gc
+import json
 import math
 import re
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterator, Mapping, Sequence
+from typing import Any, Iterable, Iterator, Mapping, Sequence
 
 import torch
 import torch.distributed as dist
@@ -57,7 +58,24 @@ from second_opt.vos.pre_mem_vis import unknown_void_to_flags
 # are NEVER falsely rejected while every forbidden SAM/VLM/non-cleanroom token is blocked.
 _FORBIDDEN_CLEANROOM_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("sam2_or_sam3", re.compile(r"(?<![a-z0-9])sam[_\-.]?[23](?:\.[0-9]+)?(?![a-z0-9])", re.IGNORECASE)),
+    ("sam", re.compile(r"(?<!zero_)(?<!zero-)(?<![a-z0-9])sam(?:[_\-.]?[0-9]+(?:\.[0-9]+)?)?(?![a-z0-9])", re.IGNORECASE)),
     ("segment_anything", re.compile(r"(?<![a-z0-9])segment[_\-\s]?anything(?![a-z0-9])", re.IGNORECASE)),
+    ("xmem", re.compile(r"(?<![a-z0-9])xmem(?:[_\-.]?v?[0-9]+)?(?![a-z0-9])", re.IGNORECASE)),
+    ("cutie", re.compile(r"(?<![a-z0-9])cutie(?:[_\-.]?v?[0-9]+)?(?![a-z0-9])", re.IGNORECASE)),
+    ("dino", re.compile(r"(?<![a-z0-9])dino(?:v[0-9]+|[_\-.]?[0-9]+)?(?![a-z0-9])", re.IGNORECASE)),
+    (
+        "clip",
+        re.compile(
+            r"(?<![a-z0-9])(?:open[_\-]?clip|openai[_\-]?clip|eva[_\-]?clip|siglip|"
+            r"clip[_\-.]?(?:vit(?:[_\-.]?[blhg](?:[_\-.]?[0-9]+)?)?|rn[0-9]*|"
+            r"b[0-9]+|l[0-9]+|h[0-9]+|g[0-9]+|teacher|pseudo|backbone|encoder|"
+            r"model|weights|ckpt|base|large|huge|giant))(?![a-z0-9])",
+            re.IGNORECASE,
+        ),
+    ),
+    ("pillar_b", re.compile(r"(?<![a-z0-9])pillar[_\-]?b(?![a-z0-9])", re.IGNORECASE)),
+    ("eval_only", re.compile(r"(?<![a-z0-9])eval[_\-]?only(?![a-z0-9])", re.IGNORECASE)),
+    ("sav_val_or_test", re.compile(r"(?<![a-z0-9])sav[_\-]?(?:val|test)(?![a-z0-9])", re.IGNORECASE)),
     ("sav_auto", re.compile(r"(?<![a-z0-9])sav[_\-]?auto(?![a-z0-9])", re.IGNORECASE)),
     ("train_v2", re.compile(r"(?<![a-z0-9])train[_\-]?v2(?![a-z0-9])", re.IGNORECASE)),
     ("exp_4k_v1", re.compile(r"(?<![a-z0-9])exp[_\-]?4k[_\-]?v1(?![a-z0-9])", re.IGNORECASE)),
@@ -66,8 +84,33 @@ _FORBIDDEN_CLEANROOM_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("youtube_vos", re.compile(r"(?<![a-z0-9])(?:youtube[_\-]?vos|yt[_\-]?vos|ytvos)(?![a-z0-9])", re.IGNORECASE)),
     ("vlm", re.compile(r"(?<![a-z0-9])vlm(?:[_\-]?(?:mask|masks|teacher|pseudo))?(?![a-z0-9])", re.IGNORECASE)),
 )
-_FORBIDDEN_DATASET_VERSIONS: frozenset[str] = frozenset({"v2", "train_v2", "exp_4k_v1", "sav_auto"})
+# Lookbehind-free C-level superset pre-filter: every match of `_FORBIDDEN_CLEANROOM_PATTERNS`
+# is guaranteed to match this fast pattern, accelerating 200k-clip manifest scans by >10x.
+_FORBIDDEN_CLEANROOM_FAST_RE: re.Pattern[str] = re.compile(
+    r"sam|segment|xmem|cutie|dino|clip|siglip|pillar[_\-]?b|eval[_\-]?only|"
+    r"sav[_\-]?(?:val|test|auto)|train[_\-]?v2|exp[_\-]?4k|pvsg|visor|"
+    r"youtube|yt[_\-]?vos|ytvos|vlm",
+    re.IGNORECASE,
+)
+_FORBIDDEN_DATASET_VERSIONS: frozenset[str] = frozenset(
+    {"v2", "train_v2", "exp_4k_v1", "sav_auto", "sav_val", "sav_test", "eval_only", "pillar_b"}
+)
+_FORBIDDEN_TRAINING_SPLITS: frozenset[str] = frozenset(
+    {"val", "validation", "test", "eval", "eval_only", "sav_val", "sav_test", "heldout", "held_out"}
+)
+_CLEANROOM_MAX_RECURSION_DEPTH: int = 16
 _STATE_DICT_SKIP_KEYS: frozenset[str] = frozenset({"model_state_dict", "ema_state_dict", "optimizer", "ema"})
+_SOURCE_KEY_CONTAINERS: frozenset[str] = frozenset({
+    "sources",
+    "dataset_weights",
+    "datasets",
+    "donors",
+    "parents",
+    "manifests",
+    "source_weights",
+    "weights_by_source",
+    "teacher_weights",
+})
 
 
 @dataclass
@@ -221,7 +264,7 @@ class SelfKDConfig:
 
 
 def _scan_text_for_forbidden_cleanroom(text: str, *, context: str) -> None:
-    if not text:
+    if not text or _FORBIDDEN_CLEANROOM_FAST_RE.search(text) is None:
         return
     for label, pat in _FORBIDDEN_CLEANROOM_PATTERNS:
         m = pat.search(text)
@@ -233,29 +276,244 @@ def _scan_text_for_forbidden_cleanroom(text: str, *, context: str) -> None:
             )
 
 
-def _scan_metadata_recursive(obj: Any, *, context: str, depth: int = 0) -> None:
-    if depth > 6 or obj is None or isinstance(obj, (torch.Tensor, int, float, bool)):
+def _is_tensor_payload_mapping(obj: Any) -> bool:
+    """Return True only when `obj` is a non-empty state-dict mapping whose values are tensors."""
+    if not isinstance(obj, Mapping) or len(obj) == 0:
+        return False
+    return all(isinstance(v, torch.Tensor) for v in obj.values())
+
+
+def _validate_cleanroom_split(split_val: str | None, *, context: str) -> None:
+    if not split_val:
         return
+    sp = str(split_val).strip().lower()
+    if not sp or sp == "unknown":
+        return
+    if sp in _FORBIDDEN_TRAINING_SPLITS:
+        raise ValueError(
+            f"Cleanroom Tier-1 Zero-SAM violation in {context}.split={split_val!r}: "
+            f"non-training/eval split is forbidden for training."
+        )
+    _scan_text_for_forbidden_cleanroom(str(split_val), context=f"{context}.split")
+
+
+def _validate_cleanroom_dataset_version(ver_val: str | None, *, context: str) -> None:
+    if not ver_val:
+        return
+    dv = str(ver_val).strip().lower()
+    if dv in _FORBIDDEN_DATASET_VERSIONS:
+        raise ValueError(
+            f"Cleanroom Tier-1 Zero-SAM violation in {context}.dataset_version={ver_val!r}: "
+            f"forbidden non-cleanroom dataset version."
+        )
+    _scan_text_for_forbidden_cleanroom(str(ver_val), context=f"{context}.dataset_version")
+
+
+def _scan_metadata_recursive(
+    obj: Any,
+    *,
+    context: str,
+    depth: int = 0,
+    parent_key: str = "",
+    in_source_ctx: bool = False,
+    seen: set[int] | None = None,
+) -> None:
+    if obj is None or isinstance(obj, (torch.Tensor, int, float, bool)):
+        return
+    if depth > _CLEANROOM_MAX_RECURSION_DEPTH:
+        raise ValueError(
+            f"Cleanroom Tier-1 Zero-SAM violation in {context}: metadata lineage depth "
+            f"exceeded maximum allowed depth ({_CLEANROOM_MAX_RECURSION_DEPTH})."
+        )
     if isinstance(obj, str):
         _scan_text_for_forbidden_cleanroom(obj, context=context)
         return
-    if isinstance(obj, Mapping):
-        for k, v in obj.items():
-            ks = str(k)
-            if ks in _STATE_DICT_SKIP_KEYS:
-                continue
-            if ks == "dataset_version" and isinstance(v, str):
-                dv = v.strip().lower()
-                if dv in _FORBIDDEN_DATASET_VERSIONS:
-                    raise ValueError(
-                        f"Cleanroom Tier-1 Zero-SAM violation in {context}.dataset_version={v!r}: "
-                        f"forbidden non-cleanroom dataset version."
-                    )
-            _scan_metadata_recursive(v, context=f"{context}.{ks}", depth=depth + 1)
+    if isinstance(obj, Path):
+        _scan_text_for_forbidden_cleanroom(str(obj), context=context)
         return
-    if isinstance(obj, (list, tuple, set)):
-        for i, item in enumerate(obj):
-            _scan_metadata_recursive(item, context=f"{context}[{i}]", depth=depth + 1)
+    if seen is None:
+        seen = set()
+    obj_id = id(obj)
+    if obj_id in seen:
+        return
+    if isinstance(obj, Mapping):
+        if parent_key in _STATE_DICT_SKIP_KEYS and _is_tensor_payload_mapping(obj):
+            return
+        seen.add(obj_id)
+        try:
+            cur_in_source = bool(in_source_ctx or (parent_key in _SOURCE_KEY_CONTAINERS))
+            for k, v in obj.items():
+                ks = str(k)
+                if ks in _STATE_DICT_SKIP_KEYS and _is_tensor_payload_mapping(v):
+                    continue
+                if cur_in_source or (
+                    "/" in ks
+                    or "\\" in ks
+                    or ks.lower().endswith((".pt", ".pth", ".ckpt", ".json", ".safetensors"))
+                ):
+                    _scan_text_for_forbidden_cleanroom(ks, context=f"{context}.key[{ks!r}]")
+                if ks == "dataset_version" and isinstance(v, str):
+                    _validate_cleanroom_dataset_version(v, context=context)
+                _scan_metadata_recursive(
+                    v,
+                    context=f"{context}.{ks}",
+                    depth=depth + 1,
+                    parent_key=ks.lower(),
+                    in_source_ctx=cur_in_source,
+                    seen=seen,
+                )
+        finally:
+            seen.discard(obj_id)
+        return
+    if isinstance(obj, (list, tuple, set, frozenset)):
+        seen.add(obj_id)
+        try:
+            for i, item in enumerate(obj):
+                _scan_metadata_recursive(
+                    item,
+                    context=f"{context}[{i}]",
+                    depth=depth + 1,
+                    parent_key=parent_key,
+                    in_source_ctx=in_source_ctx,
+                    seen=seen,
+                )
+        finally:
+            seen.discard(obj_id)
+
+
+def validate_cleanroom_source(
+    source_path: str | Path,
+    metadata: Mapping[str, Any] | None = None,
+    *,
+    context: str = "source",
+) -> None:
+    """Centralized Tier-1 Zero-SAM Cleanroom validator for checkpoints, soups, and training manifests."""
+    raw_str = str(source_path)
+    _scan_text_for_forbidden_cleanroom(raw_str, context=f"{context} path")
+    try:
+        resolved_str = str(Path(source_path).expanduser().resolve())
+    except OSError:
+        resolved_str = raw_str
+    if resolved_str != raw_str:
+        _scan_text_for_forbidden_cleanroom(resolved_str, context=f"{context} resolved path")
+    if metadata is not None:
+        _scan_metadata_recursive(metadata, context=context)
+
+
+def validate_cleanroom_training_manifest(
+    manifest_path: str | Path,
+    *,
+    manifest_data: Mapping[str, Any] | None = None,
+    cache_root: str | Path | None = None,
+    exclude_recording_keys: Iterable[str] | None = None,
+    context: str = "train_manifest",
+) -> None:
+    """Validate training manifest split, cache_root, resolved shard paths & included clips before opening shards."""
+    mp = Path(manifest_path).expanduser()
+    validate_cleanroom_source(mp, None, context=context)
+    if cache_root is not None:
+        validate_cleanroom_source(Path(cache_root).expanduser(), None, context=f"{context}.cache_root")
+    if manifest_data is None:
+        if not mp.is_file():
+            return
+        manifest_data = json.loads(mp.read_text(encoding="utf-8"))
+    _validate_cleanroom_dataset_version(
+        str(manifest_data.get("version", "")) if manifest_data.get("version") is not None else None,
+        context=context,
+    )
+    _validate_cleanroom_split(
+        str(manifest_data.get("split", "")) if manifest_data.get("split") is not None else None,
+        context=context,
+    )
+    if manifest_data.get("dataset_version"):
+        _validate_cleanroom_dataset_version(str(manifest_data["dataset_version"]), context=context)
+    for top_f in ("source", "annotation_source", "dataset"):
+        if manifest_data.get(top_f):
+            _scan_text_for_forbidden_cleanroom(str(manifest_data[top_f]), context=f"{context}.{top_f}")
+    raw_cr = manifest_data.get("cache_root")
+    if cache_root is not None:
+        base_root = Path(cache_root).expanduser().resolve()
+    elif raw_cr:
+        cr_p = Path(str(raw_cr)).expanduser()
+        base_root = cr_p.resolve() if cr_p.is_absolute() else (mp.resolve().parent / cr_p).resolve()
+    else:
+        base_root = mp.resolve().parent
+    _scan_text_for_forbidden_cleanroom(str(base_root), context=f"{context}.cache_root")
+
+    ex_set: set[str] = set()
+    for meta_key in ("exclude_recording_keys", "quarantine_recording_keys", "heldout_recording_keys"):
+        raw_vals = manifest_data.get(meta_key)
+        if raw_vals:
+            ex_set.update(str(k) for k in raw_vals)
+    if exclude_recording_keys is not None:
+        ex_set.update(str(k) for k in exclude_recording_keys)
+
+    checked_ok: set[str] = set()
+
+    def _check_str(val: Any, ctx: str) -> None:
+        if not val:
+            return
+        s = str(val)
+        if s in checked_ok:
+            return
+        _scan_text_for_forbidden_cleanroom(s, context=ctx)
+        checked_ok.add(s)
+
+    for s_idx, s_entry in enumerate(manifest_data.get("shards") or ()):
+        if not isinstance(s_entry, Mapping):
+            continue
+        n_c = int(s_entry.get("num_clips", 0))
+        if n_c <= 0:
+            continue
+        raw_rel = str(s_entry.get("path", ""))
+        rel = Path(raw_rel)
+        s_dir = rel if rel.is_absolute() else (base_root / rel)
+        meta_clips = s_entry.get("clips")
+        if meta_clips is None:
+            meta_file = s_dir / "meta.json"
+            if meta_file.is_file():
+                meta_clips = json.loads(meta_file.read_text(encoding="utf-8")).get("clips", ())
+            else:
+                meta_clips = ()
+        shard_included = False
+        shard_clip_ids: list[str] = []
+        for cinfo in meta_clips:
+            if not isinstance(cinfo, Mapping):
+                continue
+            ds_name = str(cinfo.get("dataset", ""))
+            rk = str(cinfo.get("recording_key", f"{ds_name}:{cinfo.get('video', '')}"))
+            if ex_set and rk in ex_set:
+                continue
+            shard_included = True
+            _check_str(ds_name, f"{context}.shards[{s_idx}].dataset")
+            _check_str(rk, f"{context}.shards[{s_idx}].recording_key")
+            cid_v = cinfo.get("clip_id")
+            if cid_v:
+                shard_clip_ids.append(str(cid_v))
+            for cfield in ("video", "source", "annotation_source"):
+                if cinfo.get(cfield):
+                    _check_str(cinfo[cfield], f"{context}.shards[{s_idx}].{cfield}")
+            if cinfo.get("split"):
+                _validate_cleanroom_split(str(cinfo["split"]), context=f"{context}.shards[{s_idx}]")
+            if cinfo.get("dataset_version"):
+                _validate_cleanroom_dataset_version(
+                    str(cinfo["dataset_version"]), context=f"{context}.shards[{s_idx}]"
+                )
+        if shard_clip_ids and _FORBIDDEN_CLEANROOM_FAST_RE.search("\n".join(shard_clip_ids)) is not None:
+            for cid_s in shard_clip_ids:
+                _scan_text_for_forbidden_cleanroom(cid_s, context=f"{context}.shards[{s_idx}].clip_id")
+        if shard_included or not meta_clips:
+            _check_str(raw_rel, f"{context}.shards[{s_idx}].path")
+            _check_str(str(s_dir), f"{context}.shards[{s_idx}].dir")
+            try:
+                _check_str(str(s_dir.resolve()), f"{context}.shards[{s_idx}].resolved_dir")
+            except OSError:
+                pass
+            for sfield in ("dataset", "source", "annotation_source"):
+                if s_entry.get(sfield):
+                    _check_str(s_entry[sfield], f"{context}.shards[{s_idx}].{sfield}")
+            if s_entry.get("split"):
+                _validate_cleanroom_split(str(s_entry["split"]), context=f"{context}.shards[{s_idx}]")
 
 
 def validate_cleanroom_teacher_source(
@@ -263,16 +521,7 @@ def validate_cleanroom_teacher_source(
     ckpt_obj: Mapping[str, Any] | None = None,
 ) -> None:
     """Enforce strict 100% Tier-1 Zero-SAM Cleanroom provenance on a teacher checkpoint path & metadata."""
-    raw_str = str(ckpt_path)
-    _scan_text_for_forbidden_cleanroom(raw_str, context="teacher_ckpt path")
-    try:
-        resolved_str = str(Path(ckpt_path).expanduser().resolve())
-    except OSError:
-        resolved_str = raw_str
-    if resolved_str != raw_str:
-        _scan_text_for_forbidden_cleanroom(resolved_str, context="teacher_ckpt resolved path")
-    if ckpt_obj is not None:
-        _scan_metadata_recursive(ckpt_obj, context="checkpoint")
+    validate_cleanroom_source(ckpt_path, ckpt_obj, context="teacher_ckpt")
 
 
 def _strip_state_dict_prefixes(sd: Mapping[str, torch.Tensor]) -> dict[str, torch.Tensor]:
@@ -1533,5 +1782,6 @@ __all__ = [
     "compute_self_kd_loss",
     "compute_self_kd_weight",
     "load_self_kd_teacher",
+    "validate_cleanroom_source",
     "validate_cleanroom_teacher_source",
 ]

@@ -171,7 +171,7 @@ def load_checkpoint_state_dict(ckpt: str | Path | Mapping[str, Any], which: str 
 
 
 def normalize_weights(weights: Sequence[float] | None, n: int) -> list[float]:
-    """Validate and normalize weights to sum to 1. ``None`` means uniform."""
+    """Validate and normalize weights to sum to 1 (overflow/underflow-safe via max scaling). ``None`` means uniform."""
     if n <= 0:
         raise ValueError("need at least one state dict")
     if weights is None:
@@ -181,10 +181,12 @@ def normalize_weights(weights: Sequence[float] | None, n: int) -> list[float]:
         raise ValueError(f"got {len(w)} weights for {n} state dicts")
     if any((not math.isfinite(x)) or x < 0.0 for x in w):
         raise ValueError(f"weights must be finite and non-negative, got {w}")
-    total = sum(w)
-    if total <= 0.0:
+    max_w = max(w)
+    if max_w <= 0.0:
         raise ValueError("weights must not all be zero")
-    return [x / total for x in w]
+    scaled = [x / max_w for x in w]
+    total = sum(scaled)
+    return [x / total for x in scaled]
 
 
 @torch.no_grad()
@@ -239,8 +241,12 @@ def soup_checkpoints(
     meta: dict[str, Any] = {}
     ref_ck: Mapping[str, Any] | None = None
     donor_steps: list[int | None] = []
+    from second_opt.vos.self_kd import validate_cleanroom_source
+
     for i, p in enumerate(paths):
+        validate_cleanroom_source(p, None, context="soup_donor")
         ck = torch.load(p, map_location="cpu", weights_only=True, mmap=True)
+        validate_cleanroom_source(p, ck, context="soup_donor")
         step_val = ck.get("step")
         donor_steps.append(int(step_val) if isinstance(step_val, (int, float)) and not isinstance(step_val, bool) else None)
         if i == 0:

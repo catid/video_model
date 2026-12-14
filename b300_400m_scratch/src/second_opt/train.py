@@ -447,7 +447,9 @@ class HybridOptimizer:
                     for p in pg.get("params", ()) or ():
                         if isinstance(p, torch.Tensor):
                             eff_ema_skip_ids.add(id(p))
-                            eff_ema_skip_ptrs.add(p.data_ptr())
+                            ptr = ModelEMA._safe_data_ptr(p)
+                            if ptr != 0:
+                                eff_ema_skip_ptrs.add(ptr)
 
         def _invoke_ema() -> None:
             assert ema is not None and ema_step is not None
@@ -1131,9 +1133,13 @@ class ModelEMA:
         self._cached_shadow_sig: tuple[Any, ...] | None = None
         self._rebuild_triton_plan()
 
-    def _shadow_plan_sig(self) -> tuple[Any, ...]:
+    @staticmethod
+    def _safe_data_ptr(t: torch.Tensor) -> int:
         from torch._subclasses.fake_tensor import FakeTensor
 
+        return 0 if (isinstance(t, FakeTensor) or t.is_meta) else int(t.data_ptr())
+
+    def _shadow_plan_sig(self) -> tuple[Any, ...]:
         return tuple(
             (
                 d,
@@ -1141,7 +1147,7 @@ class ModelEMA:
                 tuple(
                     (
                         id(t),
-                        0 if isinstance(t, FakeTensor) else t.data_ptr(),
+                        self._safe_data_ptr(t),
                         t.device,
                         t.dtype,
                         t.stride(),
@@ -1155,15 +1161,46 @@ class ModelEMA:
             for d in self.decays
         )
 
+    @staticmethod
+    def _is_writable_non_overlapping_shadow(t: torch.Tensor) -> bool:
+        if t.numel() <= 1:
+            return True
+        nz_dims: list[tuple[int, int]] = []
+        for sz, st in zip(t.shape, t.stride()):
+            if sz > 1:
+                if st <= 0:
+                    return False
+                nz_dims.append((int(st), int(sz)))
+        nz_dims.sort()
+        max_reach = 0
+        for st, sz in nz_dims:
+            if st <= max_reach:
+                return False
+            max_reach += (sz - 1) * st
+        return True
+
     def _rebuild_triton_plan(self) -> None:
         self._large_indices = []
         self._small_indices = []
-        self._cached_shadow_sig = self._shadow_plan_sig()
+        # Invalidate cached signature BEFORE validation so failed shape checks never poison retries.
+        self._cached_shadow_sig = None
         for idx, p in enumerate(self._params):
+            for d in self.decays:
+                if self.shadows[d][idx].shape != p.shape:
+                    raise ValueError(
+                        f"ModelEMA shadow shape mismatch at index {idx} (decay={d}): "
+                        f"shadow {tuple(self.shadows[d][idx].shape)} != param {tuple(p.shape)}"
+                    )
+                if not self._is_writable_non_overlapping_shadow(self.shadows[d][idx]):
+                    raise ValueError(
+                        f"ModelEMA shadow at index {idx} (decay={d}) has non-writable or overlapping layout "
+                        f"(shape={tuple(self.shadows[d][idx].shape)}, stride={tuple(self.shadows[d][idx].stride())})"
+                    )
             shadows_ok = all(
                 self.shadows[d][idx].is_cuda
                 and self.shadows[d][idx].device == p.device
                 and self.shadows[d][idx].dtype == p.dtype
+                and self.shadows[d][idx].shape == p.shape
                 and self.shadows[d][idx].is_contiguous()
                 and self.shadows[d][idx].stride() == p.stride()
                 and not self.shadows[d][idx].is_neg()
@@ -1183,6 +1220,7 @@ class ModelEMA:
                 self._large_indices.append(idx)
             else:
                 self._small_indices.append(idx)
+        self._cached_shadow_sig = self._shadow_plan_sig()
 
     def effective_decay(self, decay: float, step: int) -> float:
         d_eff = float(decay) ** self.update_every
@@ -1210,7 +1248,8 @@ class ModelEMA:
             return self._params
         cur = [p.data for p in p_objs]
         rebound = any(
-            a.data_ptr() != b.data_ptr()
+            self._safe_data_ptr(a) != self._safe_data_ptr(b)
+            or (self._safe_data_ptr(a) == 0 and id(a) != id(b))
             or a.stride() != b.stride()
             or a.dtype != b.dtype
             or a.shape != b.shape
@@ -1241,14 +1280,18 @@ class ModelEMA:
             p_objs = getattr(self, "_param_objs", None)
             if p_objs is not None and len(p_objs) == len(self._params):
                 for idx, (p_obj, p_data) in enumerate(zip(p_objs, self._params)):
+                    obj_ptr = self._safe_data_ptr(p_obj) if skip_data_ptrs else 0
+                    data_ptr = self._safe_data_ptr(p_data) if skip_data_ptrs else 0
                     if (skip_param_ids and id(p_obj) in skip_param_ids) or (
-                        skip_data_ptrs and (p_obj.data_ptr() in skip_data_ptrs or p_data.data_ptr() in skip_data_ptrs)
+                        skip_data_ptrs
+                        and ((obj_ptr != 0 and obj_ptr in skip_data_ptrs) or (data_ptr != 0 and data_ptr in skip_data_ptrs))
                     ):
                         skip_idx.add(idx)
             else:
                 for idx, p_data in enumerate(self._params):
+                    data_ptr = self._safe_data_ptr(p_data) if skip_data_ptrs else 0
                     if (skip_param_ids and id(p_data) in skip_param_ids) or (
-                        skip_data_ptrs and p_data.data_ptr() in skip_data_ptrs
+                        skip_data_ptrs and data_ptr != 0 and data_ptr in skip_data_ptrs
                     ):
                         skip_idx.add(idx)
         n_decays = len(self.decays)
@@ -1262,6 +1305,8 @@ class ModelEMA:
                 omb1, omb2 = ombs
                 for idx in large_idx:
                     w = self._params[idx]
+                    if s1_list[idx].shape != w.shape or s2_list[idx].shape != w.shape:
+                        raise ValueError(f"ModelEMA Triton shadow shape mismatch at index {idx}")
                     n = w.numel()
                     _dual_ema_kernel[(triton.cdiv(n, 4096),)](
                         w, s1_list[idx], s2_list[idx], n, omb1, omb2, BLOCK=4096, num_warps=16
@@ -1273,6 +1318,12 @@ class ModelEMA:
                 omb1, omb2, omb3 = ombs
                 for idx in large_idx:
                     w = self._params[idx]
+                    if (
+                        s1_list[idx].shape != w.shape
+                        or s2_list[idx].shape != w.shape
+                        or s3_list[idx].shape != w.shape
+                    ):
+                        raise ValueError(f"ModelEMA Triton shadow shape mismatch at index {idx}")
                     n = w.numel()
                     _triple_ema_kernel[(triton.cdiv(n, 4096),)](
                         w,

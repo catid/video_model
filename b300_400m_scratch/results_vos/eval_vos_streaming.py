@@ -1022,17 +1022,53 @@ def compute_expected_cohort_meta(tasks: Sequence[VideoTask]) -> dict[str, Any]:
     }
 
 
+def _validate_track_record(
+    track: Any,
+    *,
+    expected_n_scored: int | None,
+    context: str,
+    obj_label: str,
+    view_name: str,
+) -> int:
+    if not isinstance(track, Mapping):
+        raise RuntimeError(
+            f"SU-7a completeness violation ({context}): missing {view_name} track for {obj_label}"
+        )
+    n_sc = int(track.get("n_scored", 0))
+    if n_sc <= 0:
+        raise RuntimeError(
+            f"SU-7a completeness violation ({context}): {view_name} track for {obj_label} has n_scored={n_sc}"
+        )
+    if expected_n_scored is not None and n_sc != expected_n_scored:
+        raise RuntimeError(
+            f"SU-7a completeness violation ({context}): {view_name} n_scored={n_sc} != "
+            f"independent n_scored={expected_n_scored} for {obj_label}"
+        )
+    for k in ("J", "F"):
+        val = float(track.get(k, float("nan")))
+        if not math.isfinite(val):
+            raise RuntimeError(
+                f"SU-7a completeness violation ({context}): non-finite {view_name}.{k}={val!r} for {obj_label}"
+            )
+    return n_sc
+
+
 def verify_cohort_completeness(
     object_records: Sequence[Mapping[str, Any]],
     expected_cohort: Mapping[str, Any],
     *,
     context: str = "cohort",
+    require_hmm: bool | None = None,
 ) -> None:
-    """`SU-7a`: Strict assertion that actual scored videos, objects, frames, and key digest match expected."""
+    """`SU-7a` + `PR-2I I-04`: Strict assertion that videos, objects, frames, keys, and ALL enabled views match."""
     actual_vids = {(str(r["dataset"]), str(r["video_id"])) for r in object_records}
     actual_obj_keys = sorted(
         f"{r['dataset']}:{r['video_id']}:{int(r['object_id'])}" for r in object_records
     )
+    if len(set(actual_obj_keys)) != len(actual_obj_keys):
+        raise RuntimeError(
+            f"SU-7a completeness violation ({context}): duplicate object records detected"
+        )
     actual_frames = int(sum(int(r["independent"]["n_scored"]) for r in object_records))
     actual_digest = hashlib.sha256(
         json.dumps(actual_obj_keys, separators=(",", ":")).encode("utf-8")
@@ -1061,6 +1097,63 @@ def verify_cohort_completeness(
             f"(actual={actual_digest[:16]} != expected={exp_d[:16]})"
         )
 
+    hmm_active = bool(require_hmm) or any(
+        (r.get("hmm_v3b_independent") is not None or r.get("hmm_v3b_merged") is not None)
+        for r in object_records
+    )
+    merged_frames = 0
+    expected_merged_frames = 0
+    hmm_indep_frames = 0
+    hmm_merged_frames = 0
+    for r in object_records:
+        ds = str(r["dataset"])
+        obj_lbl = f"{ds}:{r['video_id']}:{int(r['object_id'])}"
+        indep_n = _validate_track_record(
+            r.get("independent"),
+            expected_n_scored=None,
+            context=context,
+            obj_label=obj_lbl,
+            view_name="independent",
+        )
+        if ds in MULTI_OBJECT_MERGE_DATASETS:
+            expected_merged_frames += indep_n
+            merged_frames += _validate_track_record(
+                r.get("merged"),
+                expected_n_scored=indep_n,
+                context=context,
+                obj_label=obj_lbl,
+                view_name="merged",
+            )
+        if hmm_active:
+            hmm_indep_frames += _validate_track_record(
+                r.get("hmm_v3b_independent"),
+                expected_n_scored=indep_n,
+                context=context,
+                obj_label=obj_lbl,
+                view_name="hmm_v3b_independent",
+            )
+            if ds in MULTI_OBJECT_MERGE_DATASETS:
+                hmm_merged_frames += _validate_track_record(
+                    r.get("hmm_v3b_merged"),
+                    expected_n_scored=indep_n,
+                    context=context,
+                    obj_label=obj_lbl,
+                    view_name="hmm_v3b_merged",
+                )
+
+    if merged_frames != expected_merged_frames:
+        raise RuntimeError(
+            f"SU-7a completeness violation ({context}): merged scored_frames={merged_frames} != expected={expected_merged_frames}"
+        )
+    if hmm_active and hmm_indep_frames != exp_f:
+        raise RuntimeError(
+            f"SU-7a completeness violation ({context}): hmm_v3b_independent scored_frames={hmm_indep_frames} != expected={exp_f}"
+        )
+    if hmm_active and hmm_merged_frames != expected_merged_frames:
+        raise RuntimeError(
+            f"SU-7a completeness violation ({context}): hmm_v3b_merged scored_frames={hmm_merged_frames} != expected={expected_merged_frames}"
+        )
+
 
 def partition_tasks_lpt(tasks: Sequence[VideoTask], shard_idx: int, num_shards: int) -> list[VideoTask]:
     """Deterministic LPT bin-packing across `num_shards` so 8 GPUs finish evenly (~same wall-clock)."""
@@ -1083,6 +1176,17 @@ def partition_tasks_lpt(tasks: Sequence[VideoTask], shard_idx: int, num_shards: 
 # =============================================================================
 
 
+def _compute_file_sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        while True:
+            chunk = fh.read(1 << 20)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
 def load_streaming_model(
     ckpt_path: str | Path,
     *,
@@ -1095,6 +1199,7 @@ def load_streaming_model(
     from second_opt.vos.models import VOSModelConfig, build_vos_model
 
     p = Path(ckpt_path).resolve()
+    ckpt_sha256 = _compute_file_sha256(p)
     ck = torch.load(p, map_location="cpu", weights_only=True, mmap=True)
     sd = load_checkpoint_state_dict(ck, which=which)
 
@@ -1233,6 +1338,7 @@ def load_streaming_model(
     )
     meta = {
         "ckpt_path": str(p),
+        "ckpt_sha256": ckpt_sha256,
         "which": which,
         "model_preset": str(preset),
         "step": ck.get("step"),
@@ -1375,6 +1481,7 @@ def _evenly_spread_indices(
     cap: int,
     *,
     spread_v2: bool = False,
+    spread_protect_last: bool = False,
     occ_probs: Sequence[float] | None = None,
 ) -> list[int]:
     if cap <= 0 or n_items <= 0:
@@ -1419,7 +1526,8 @@ def _evenly_spread_indices(
     if occ_probs is not None and len(occ_probs) >= n_items:
         used_set = set(chosen)
         nudged: list[int] = []
-        for idx in chosen:
+        nudge_targets = chosen[:-1] if spread_protect_last else chosen
+        for idx in nudge_targets:
             if float(occ_probs[idx]) < 0.15:
                 best_j: int | None = None
                 best_key: tuple[int, int, int] | None = None
@@ -1440,6 +1548,8 @@ def _evenly_spread_indices(
                     nudged.append(idx)
             else:
                 nudged.append(idx)
+        if spread_protect_last and chosen:
+            nudged.append(chosen[-1])
         chosen = sorted(nudged)
     return chosen
 
@@ -1600,6 +1710,7 @@ def select_memory_indices(
     policy: Literal["quality", "spread", "recent2", "spread_r1", "recent_fifo", "two_timescale"] = "quality",
     mem_num_key: int = 0,
     spread_v2: bool = False,
+    spread_protect_last: bool = False,
 ) -> list[int]:
     """Deterministic, strictly causal selection of past indices into `history`.
 
@@ -1623,7 +1734,13 @@ def select_memory_indices(
 
     if policy == "spread":
         occ_seq = [float(h.occ_prob) for h in history] if spread_v2 else None
-        return _evenly_spread_indices(n_hist, cap, spread_v2=spread_v2, occ_probs=occ_seq)
+        return _evenly_spread_indices(
+            n_hist,
+            cap,
+            spread_v2=spread_v2,
+            spread_protect_last=spread_protect_last,
+            occ_probs=occ_seq,
+        )
 
     if policy == "recent_fifo":
         return list(range(n_hist - cap, n_hist))
@@ -1643,7 +1760,13 @@ def select_memory_indices(
         rem = cap - len(recent_ids)
         older_occ = [float(history[i].occ_prob) for i in range(n_hist - r)] if (spread_v2 and rem > 0) else None
         older_ids = (
-            _evenly_spread_indices(n_hist - r, rem, spread_v2=spread_v2, occ_probs=older_occ)
+            _evenly_spread_indices(
+                n_hist - r,
+                rem,
+                spread_v2=spread_v2,
+                spread_protect_last=(spread_protect_last and r == 0),
+                occ_probs=older_occ,
+            )
             if rem > 0
             else []
         )
@@ -2223,6 +2346,7 @@ class SlidingWindowConfig:
     rgb_norm: Literal["imagenet", "minus1_1", "none"] = "imagenet"
     stream_native_640: bool = False
     stream_spread_v2: bool = False
+    stream_spread_protect_last: bool = False
     occ_logit_offset: float = 0.0
     diag_occ_components: bool = False
     use_query_only_last_n: bool = True
@@ -2235,6 +2359,16 @@ class SlidingWindowConfig:
 
 def _objbank_mode(model: nn.Module) -> str:
     return str(getattr(getattr(model, "config", None), "objbank_mode", "none"))
+
+
+def _model_uses_persistent_objbank(model: nn.Module) -> bool:
+    """PR-2I I-06: Match training's exact persistent-state contract (`writer_aux_only` & `zero_residual` -> False)."""
+    from second_opt.vos.object_bank_v1 import uses_persistent_objbank_state
+
+    m_cfg = getattr(model, "config", None)
+    mode = str(getattr(m_cfg, "objbank_mode", "none"))
+    zero_res = bool(getattr(m_cfg, "objbank_zero_residual", False))
+    return bool(uses_persistent_objbank_state(mode, zero_residual=zero_res))
 
 
 class SlidingWindowStreamingAdapter:
@@ -2283,7 +2417,7 @@ class SlidingWindowStreamingAdapter:
         self._cached_mem_sel: tuple[int, int, tuple[int, ...], list[int]] | None = None
         self._fed_counter: int = 0
         # One adapter belongs to one (video, object). A batch index is never a track ID.
-        self._objbank_persistent = cfg.objbank_persistent and _objbank_mode(model) != "none"
+        self._objbank_persistent = bool(cfg.objbank_persistent and _model_uses_persistent_objbank(model))
         self._objbank_by_view: dict[str, Any] = {}
         self._pending_objbank: dict[str, Any] = {}
         self._alf_prev_by_view: dict[str, tuple[list[torch.Tensor], torch.Tensor]] = {}
@@ -2398,8 +2532,21 @@ class SlidingWindowStreamingAdapter:
         self._objbank_by_view.clear()
         self._pending_objbank.clear()
 
+    def _validate_strict_frame_indices(self, frame_indices: Sequence[int]) -> None:
+        """PR-2I I-05: Enforce strictly increasing frontier chronology in ALL modes (including mode='none')."""
+        last = self._history[-1].frame_idx if self._history else self._prompt_frame_idx
+        for fi in frame_indices:
+            fi_int = int(fi)
+            if fi_int <= last:
+                raise ValueError(
+                    f"Streaming frontier frames must be strictly increasing "
+                    f"(got frame_idx={fi_int} after last={last})"
+                )
+            last = fi_int
+
     def select_mem_indices_for_step(self, frame_indices: Sequence[int]) -> list[int]:
         """Select causal history indices for `frame_indices`, honoring replay maps, incremental 2-timescale, and caching."""
+        self._validate_strict_frame_indices(frame_indices)
         n_new = len(frame_indices)
         max_mem = self.cfg.window_size - 1 - n_new
         fi_tuple = tuple(int(i) for i in frame_indices)
@@ -2455,6 +2602,7 @@ class SlidingWindowStreamingAdapter:
                     policy=self.cfg.mem_policy,
                     mem_num_key=self.cfg.mem_num_key,
                     spread_v2=bool(self.cfg.stream_spread_v2),
+                    spread_protect_last=bool(self.cfg.stream_spread_protect_last),
                 )
         elif self.cfg.mem_policy == "two_timescale":
             st = self._two_ts_states.get(max_mem)
@@ -2475,6 +2623,7 @@ class SlidingWindowStreamingAdapter:
                 policy=self.cfg.mem_policy,
                 mem_num_key=self.cfg.mem_num_key,
                 spread_v2=bool(self.cfg.stream_spread_v2),
+                spread_protect_last=bool(self.cfg.stream_spread_protect_last),
             )
         self._cached_mem_sel = (n_hist, max_mem, fi_tuple, list(sel))
         return sel
@@ -3179,14 +3328,10 @@ class SlidingWindowStreamingAdapter:
             raise ValueError("frame_indices length must match frames_chunk_u8")
         if 1 + n_new > self.cfg.window_size:
             raise ValueError(f"Chunk size N={n_new} too large for window_size W={self.cfg.window_size}")
+        self._validate_strict_frame_indices(frame_indices)
         if self._objbank_persistent:
             # Discard partial writes if a previous view failed before commit.
             self._pending_objbank.clear()
-            last = self._history[-1].frame_idx if self._history else self._prompt_frame_idx
-            for fi in frame_indices:
-                if int(fi) <= last:
-                    raise ValueError("Object-bank frontier frames must be strictly increasing")
-                last = int(fi)
         mem_sel = self.select_mem_indices_for_step(frame_indices)
         mem_frame_ids = [self._history[i].frame_idx for i in mem_sel]
         window_frame_ids = [self._prompt_frame_idx, *mem_frame_ids, *(int(fi) for fi in frame_indices)]
@@ -3379,11 +3524,32 @@ class SlidingWindowStreamingAdapter:
         unpacked: list[
             tuple[SlidingWindowStreamingAdapter, Sequence[torch.Tensor], Sequence[int], Sequence[torch.Tensor] | None]
         ] = []
+        seen_adapter_ids: set[int] = set()
         for it in items:
             if len(it) == 4:
-                unpacked.append((it[0], it[1], it[2], it[3]))
+                ad, fr, fi, fr640 = it[0], it[1], it[2], it[3]
             else:
-                unpacked.append((it[0], it[1], it[2], None))
+                ad, fr, fi, fr640 = it[0], it[1], it[2], None
+            ad_id = id(ad)
+            if ad_id in seen_adapter_ids:
+                raise ValueError(
+                    "Duplicate adapter instance in step_chunk_group batch violates strict chronology"
+                )
+            seen_adapter_ids.add(ad_id)
+            unpacked.append((ad, fr, fi, fr640))
+        # Prevalidate every batch member before preparing/mutating any adapter window.
+        for ad, fr, fi, _fr640 in unpacked:
+            assert ad._prompt_frame_u8 is not None, "Adapter must be reset() before stepping"
+            n_new_chk = len(fr)
+            if n_new_chk == 0:
+                raise ValueError("frames_chunk_u8 must be non-empty")
+            if len(fi) != n_new_chk:
+                raise ValueError("frame_indices length must match frames_chunk_u8")
+            if 1 + n_new_chk > ad.cfg.window_size:
+                raise ValueError(
+                    f"Chunk size N={n_new_chk} too large for window_size W={ad.cfg.window_size}"
+                )
+            ad._validate_strict_frame_indices(fi)
         prepared = [
             ad._prepare_window(fr, fi, frames_chunk_640_u8=fr640) for ad, fr, fi, fr640 in unpacked
         ]
@@ -3579,6 +3745,7 @@ class _StreamingVideoRunner:
         ms_img_size: int = 0,
         enable_hmm_v3b: bool = False,
         stream_hmm_v4: bool = False,
+        stream_hmm_v41: bool = False,
         stream_inter_area: bool = False,
         resize_policy: Literal["legacy", "anisotropic_area"] = "legacy",
         stream_native_640: bool = False,
@@ -3599,7 +3766,8 @@ class _StreamingVideoRunner:
         self.img_size = int(img_size)
         self.ms_img_size = int(ms_img_size)
         self._eff_ms_size = resolve_ms_img_size(self.img_size, self.ms_img_size)
-        self.stream_hmm_v4 = bool(stream_hmm_v4)
+        self.stream_hmm_v41 = bool(stream_hmm_v41)
+        self.stream_hmm_v4 = bool(stream_hmm_v4 or self.stream_hmm_v41)
         self.enable_hmm_v3b = bool(enable_hmm_v3b or self.stream_hmm_v4)
         self.stream_inter_area = bool(stream_inter_area)
         self.resize_policy = resize_policy
@@ -3697,7 +3865,9 @@ class _StreamingVideoRunner:
     def _upsample_and_pack_frame_objects(
         self,
         raw_logits_by_oid: Mapping[int, torch.Tensor],
-        hmm_params_by_oid: Mapping[int, tuple[float, bool] | tuple[float, bool, float]],
+        hmm_params_by_oid: Mapping[
+            int, tuple[float, bool] | tuple[float, bool, float] | tuple[float, bool, float, bool]
+        ],
         prompt_masks_by_oid: Mapping[int, np.ndarray],
         frame_idx: int,
     ) -> None:
@@ -3777,6 +3947,13 @@ class _StreamingVideoRunner:
                 )
                 area_frac_vec = (probs_hmm >= 0.5).float().mean(dim=(-2, -1))
                 keep_speckle = ~((p_hmm_vec < 0.48) & (area_frac_vec < 5e-4))
+                if bool(getattr(self, "stream_hmm_v41", False)):
+                    is_reapp_vec = torch.tensor(
+                        [bool(hmm_params_by_oid[oid][3]) if len(hmm_params_by_oid[oid]) >= 4 else False for oid in oids],
+                        device=dev,
+                        dtype=torch.bool,
+                    )
+                    keep_speckle = keep_speckle | is_reapp_vec
                 probs_hmm = probs_hmm * keep_speckle.to(dtype=probs_hmm.dtype).view(len(oids), 1, 1)
             hmm_packed_list = pack_bool_masks_tensor(probs_hmm >= 0.5)
             for oi, oid in enumerate(oids):
@@ -3918,7 +4095,7 @@ class _StreamingVideoRunner:
     ) -> None:
         """Consume model outputs for this chunk, run online GPU upsample/merge/bitpack, and advance `t_cur`."""
         per_frame_raw_logits: dict[int, dict[int, torch.Tensor]] = defaultdict(dict)
-        per_frame_hmm_params: dict[int, dict[int, tuple[float, bool, float]]] = defaultdict(dict)
+        per_frame_hmm_params: dict[int, dict[int, tuple[float, bool, float, bool]]] = defaultdict(dict)
 
         for oid, sub_frames, sub_indices, ml_chunk, ol_chunk, infos in step_outputs:
             for k, f_idx in enumerate(sub_indices):
@@ -3957,7 +4134,12 @@ class _StreamingVideoRunner:
                 if f_idx in self.eval_set and f_idx > self.prompt_idx_by_oid[oid]:
                     per_frame_raw_logits[f_idx][oid] = ml_k
                     if self.enable_hmm_v3b:
-                        per_frame_hmm_params[f_idx][oid] = (hmm_knee, hmm_empty, float(hmm_p if hmm_p is not None else 1.0))
+                        per_frame_hmm_params[f_idx][oid] = (
+                            hmm_knee,
+                            hmm_empty,
+                            float(hmm_p if hmm_p is not None else 1.0),
+                            bool(self.hmm_states[oid].last_is_reapp),
+                        )
                     occ_diag_d: dict[str, Any] | None = None
                     if "occ_diag" in info_k:
                         occ_diag_d = dict(info_k["occ_diag"])
@@ -4060,6 +4242,7 @@ def iter_infer_videos_batched(
     ms_img_size: int = 0,
     enable_hmm_v3b: bool = False,
     stream_hmm_v4: bool = False,
+    stream_hmm_v41: bool = False,
     stream_inter_area: bool = False,
     resize_policy: Literal["legacy", "anisotropic_area"] = "legacy",
     stream_native_640: bool = False,
@@ -4135,6 +4318,7 @@ def iter_infer_videos_batched(
                 ms_img_size=ms_img_size,
                 enable_hmm_v3b=enable_hmm_v3b,
                 stream_hmm_v4=stream_hmm_v4,
+                stream_hmm_v41=stream_hmm_v41,
                 stream_inter_area=stream_inter_area,
                 resize_policy=resize_policy,
                 stream_native_640=stream_native_640,
@@ -4222,6 +4406,7 @@ def infer_video(
     ms_img_size: int = 0,
     enable_hmm_v3b: bool = False,
     stream_hmm_v4: bool = False,
+    stream_hmm_v41: bool = False,
     stream_inter_area: bool = False,
     resize_policy: Literal["legacy", "anisotropic_area"] = "legacy",
     stream_native_640: bool = False,
@@ -4248,6 +4433,7 @@ def infer_video(
         ms_img_size=ms_img_size,
         enable_hmm_v3b=enable_hmm_v3b,
         stream_hmm_v4=stream_hmm_v4,
+        stream_hmm_v41=stream_hmm_v41,
         stream_inter_area=stream_inter_area,
         resize_policy=resize_policy,
         stream_native_640=stream_native_640,
@@ -4859,6 +5045,9 @@ def _aggregate_track_group(track_summaries: Sequence[dict[str, Any]]) -> dict[st
     valid = [t for t in track_summaries if int(t.get("n_scored", 0)) > 0]
     if not valid:
         return {"n_objects": 0, "n_scored_frames": 0}
+    for t in valid:
+        if not (math.isfinite(float(t["J"])) and math.isfinite(float(t["F"]))):
+            raise RuntimeError(f"Non-finite track metric detected in aggregation: J={t.get('J')!r}, F={t.get('F')!r}")
 
     j_mean = float(np.mean([float(t["J"]) for t in valid]))
     f_mean = float(np.mean([float(t["F"]) for t in valid]))
@@ -4957,9 +5146,16 @@ def aggregate_streaming_metrics(
     config_meta: Mapping[str, Any],
 ) -> dict[str, Any]:
     """Aggregate all scored object records into per-dataset and macro-average `summary.json`."""
+    seen_keys: set[tuple[str, str, int]] = set()
     by_ds: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for rec in object_records:
-        by_ds[str(rec["dataset"])].append(rec)
+        key = (str(rec["dataset"]), str(rec["video_id"]), int(rec["object_id"]))
+        if key in seen_keys:
+            raise RuntimeError(
+                f"I-04 cohort integrity violation (aggregate_streaming_metrics): duplicate object record {key}"
+            )
+        seen_keys.add(key)
+        by_ds[key[0]].append(rec)
 
     per_dataset: dict[str, Any] = {}
     macro_indep_jf: list[float] = []
@@ -4968,12 +5164,54 @@ def aggregate_streaming_metrics(
     macro_official_jf: list[float] = []
     macro_hmm_jf: list[float] = []
 
+    hmm_expected = bool(
+        config_meta.get("hmm") == "v3b"
+        or config_meta.get("stream_hmm_v4")
+        or config_meta.get("stream_hmm_v41")
+        or any(
+            (r.get("hmm_v3b_independent") is not None or r.get("hmm_v3b_merged") is not None)
+            for r in object_records
+        )
+    )
+
     for ds in sorted(by_ds.keys()):
         recs = by_ds[ds]
         vids = {r["video_id"] for r in recs}
-        indep_agg = _aggregate_track_group([r["independent"] for r in recs])
-        merged_list = [r["merged"] for r in recs if r.get("merged") is not None]
-        merged_agg = _aggregate_track_group(merged_list) if merged_list else None
+        indep_list = [r["independent"] for r in recs]
+        indep_agg = _aggregate_track_group(indep_list)
+        if indep_agg["n_objects"] != len(recs):
+            raise RuntimeError(
+                f"I-04 cohort integrity violation ({ds}): independent n_objects={indep_agg['n_objects']} != {len(recs)}"
+            )
+        if ds in MULTI_OBJECT_MERGE_DATASETS:
+            merged_list: list[dict[str, Any]] = []
+            for r in recs:
+                m_tr = r.get("merged")
+                if m_tr is None:
+                    raise RuntimeError(
+                        f"I-04 cohort integrity violation ({ds}): missing merged track for "
+                        f"{ds}:{r['video_id']}:{int(r['object_id'])} (refusing fallback to independent)"
+                    )
+                if int(m_tr.get("n_scored", 0)) != int(r["independent"]["n_scored"]):
+                    raise RuntimeError(
+                        f"I-04 cohort integrity violation ({ds}): merged n_scored={m_tr.get('n_scored')} != "
+                        f"independent n_scored={r['independent']['n_scored']} for {ds}:{r['video_id']}:{int(r['object_id'])}"
+                    )
+                merged_list.append(m_tr)
+            merged_agg = _aggregate_track_group(merged_list)
+            if merged_agg["n_objects"] != len(recs) or merged_agg["n_scored_frames"] != indep_agg["n_scored_frames"]:
+                raise RuntimeError(
+                    f"I-04 cohort integrity violation ({ds}): merged totals "
+                    f"(objs={merged_agg['n_objects']}, frames={merged_agg['n_scored_frames']}) != "
+                    f"independent (objs={len(recs)}, frames={indep_agg['n_scored_frames']})"
+                )
+        else:
+            merged_list = [r["merged"] for r in recs if r.get("merged") is not None]
+            if merged_list and len(merged_list) != len(recs):
+                raise RuntimeError(
+                    f"I-04 cohort integrity violation ({ds}): partial merged tracks ({len(merged_list)}/{len(recs)})"
+                )
+            merged_agg = _aggregate_track_group(merged_list) if merged_list else None
 
         ds_entry: dict[str, Any] = {
             "n_videos": len(vids),
@@ -4991,12 +5229,54 @@ def aggregate_streaming_metrics(
         if primary_view.get("n_objects", 0) > 0:
             macro_official_jf.append(float(primary_view["J_and_F"]))
 
-        # Optional secondary causal HMM-v3b keys (never overwrite raw headline!)
-        hmm_indep = [r["hmm_v3b_independent"] for r in recs if r.get("hmm_v3b_independent") is not None]
-        if hmm_indep:
+        # Optional secondary causal HMM-v3b keys (never overwrite raw headline; MUST be 100% complete when enabled!)
+        if hmm_expected:
+            hmm_indep: list[dict[str, Any]] = []
+            for r in recs:
+                hi_tr = r.get("hmm_v3b_independent")
+                if hi_tr is None:
+                    raise RuntimeError(
+                        f"I-04 cohort integrity violation ({ds}): missing hmm_v3b_independent track for "
+                        f"{ds}:{r['video_id']}:{int(r['object_id'])}"
+                    )
+                if int(hi_tr.get("n_scored", 0)) != int(r["independent"]["n_scored"]):
+                    raise RuntimeError(
+                        f"I-04 cohort integrity violation ({ds}): hmm_v3b_independent n_scored={hi_tr.get('n_scored')} != "
+                        f"independent n_scored={r['independent']['n_scored']} for {ds}:{r['video_id']}:{int(r['object_id'])}"
+                    )
+                hmm_indep.append(hi_tr)
             hmm_i_agg = _aggregate_track_group(hmm_indep)
-            hmm_m_list = [r["hmm_v3b_merged"] for r in recs if r.get("hmm_v3b_merged") is not None]
-            hmm_m_agg = _aggregate_track_group(hmm_m_list) if hmm_m_list else None
+            if hmm_i_agg["n_objects"] != len(recs) or hmm_i_agg["n_scored_frames"] != indep_agg["n_scored_frames"]:
+                raise RuntimeError(
+                    f"I-04 cohort integrity violation ({ds}): hmm_v3b_independent totals mismatch"
+                )
+            if ds in MULTI_OBJECT_MERGE_DATASETS:
+                hmm_m_list: list[dict[str, Any]] = []
+                for r in recs:
+                    hm_tr = r.get("hmm_v3b_merged")
+                    if hm_tr is None:
+                        raise RuntimeError(
+                            f"I-04 cohort integrity violation ({ds}): missing hmm_v3b_merged track for "
+                            f"{ds}:{r['video_id']}:{int(r['object_id'])} (refusing fallback to independent)"
+                        )
+                    if int(hm_tr.get("n_scored", 0)) != int(r["independent"]["n_scored"]):
+                        raise RuntimeError(
+                            f"I-04 cohort integrity violation ({ds}): hmm_v3b_merged n_scored={hm_tr.get('n_scored')} != "
+                            f"independent n_scored={r['independent']['n_scored']} for {ds}:{r['video_id']}:{int(r['object_id'])}"
+                        )
+                    hmm_m_list.append(hm_tr)
+                hmm_m_agg = _aggregate_track_group(hmm_m_list)
+                if hmm_m_agg["n_objects"] != len(recs) or hmm_m_agg["n_scored_frames"] != indep_agg["n_scored_frames"]:
+                    raise RuntimeError(
+                        f"I-04 cohort integrity violation ({ds}): hmm_v3b_merged totals mismatch"
+                    )
+            else:
+                hmm_m_list = [r["hmm_v3b_merged"] for r in recs if r.get("hmm_v3b_merged") is not None]
+                if hmm_m_list and len(hmm_m_list) != len(recs):
+                    raise RuntimeError(
+                        f"I-04 cohort integrity violation ({ds}): partial hmm_v3b_merged tracks ({len(hmm_m_list)}/{len(recs)})"
+                    )
+                hmm_m_agg = _aggregate_track_group(hmm_m_list) if hmm_m_list else None
             ds_entry["hmm_v3b_independent"] = hmm_i_agg
             ds_entry["hmm_v3b_merged"] = hmm_m_agg
             hmm_pv = hmm_m_agg if (ds in MULTI_OBJECT_MERGE_DATASETS and hmm_m_agg is not None) else hmm_i_agg
@@ -5015,10 +5295,11 @@ def aggregate_streaming_metrics(
     if macro_hmm_jf:
         macro["hmm_v3b_protocol_primary_J_and_F"] = float(np.mean(macro_hmm_jf))
 
+    eff_img_size = config_meta.get("img_size", 512)
     return {
         "schema_version": 1,
         "note": (
-            "Internal full-length streaming benchmark (100% from-scratch, 512^2 square input, "
+            f"Internal full-length streaming benchmark (100% from-scratch, {eff_img_size}^2 square input, "
             "Full-Resolution DAVIS/LVOS/SA-V). Do not mix `chunk4` (semi-online) with `strict` "
             "(strictly causal N=1). External comparisons require official toolkits and DAVIS 480p."
         ),
@@ -5040,8 +5321,24 @@ def merge_shard_outputs(out_dir: Path) -> dict[str, Any]:
         raise FileNotFoundError(f"No shard_*_of_*.objects.json files found in {out_dir}")
 
     payloads = [json.loads(p.read_text()) for p in shard_files]
-    num_shards = int(payloads[0]["num_shards"])
-    cfg_hash = str(payloads[0]["config"]["config_hash"])
+
+    def _require_strict_int(raw_val: Any, *, field: str, src: Path) -> int:
+        if not isinstance(raw_val, int) or isinstance(raw_val, bool):
+            raise ValueError(f"Non-integer {field}={raw_val!r} in {src} (expected int)")
+        return int(raw_val)
+
+    num_shards = _require_strict_int(payloads[0]["num_shards"], field="num_shards", src=shard_files[0])
+    if num_shards < 1:
+        raise ValueError(f"Invalid num_shards={num_shards} in {shard_files[0]} (expected >= 1)")
+    cfg_0 = payloads[0]["config"]
+    cfg_hash = compute_config_hash({k: v for k, v in cfg_0.items() if k != "config_hash"})
+    if str(cfg_0.get("config_hash", "")) != cfg_hash:
+        raise ValueError(
+            f"Stale config_hash in {shard_files[0]}: stored={cfg_0.get('config_hash')!r} != recomputed={cfg_hash!r}"
+        )
+    ref_ckpt_sha = payloads[0].get("ckpt_sha256", cfg_0.get("ckpt_sha256"))
+    ref_img_size = payloads[0].get("img_size", cfg_0.get("img_size"))
+    ref_tta = payloads[0].get("tta", cfg_0.get("tta"))
     seen_shards: set[int] = set()
     all_records: list[dict[str, Any]] = []
     seen_vid_objs: set[tuple[str, str, int]] = set()
@@ -5050,11 +5347,33 @@ def merge_shard_outputs(out_dir: Path) -> dict[str, Any]:
     total_forwards = 0
 
     for p, pl in zip(shard_files, payloads):
-        if int(pl["num_shards"]) != num_shards:
-            raise ValueError(f"Shard count mismatch in {p}: {pl['num_shards']} != {num_shards}")
-        if str(pl["config"]["config_hash"]) != cfg_hash:
-            raise ValueError(f"Config hash mismatch in {p}: {pl['config']['config_hash']} != {cfg_hash}")
-        s_idx = int(pl["shard_idx"])
+        pl_num_shards = _require_strict_int(pl["num_shards"], field="num_shards", src=p)
+        if pl_num_shards != num_shards:
+            raise ValueError(f"Shard count mismatch in {p}: {pl_num_shards} != {num_shards}")
+        pl_cfg = pl["config"]
+        recomputed_hash = compute_config_hash({k: v for k, v in pl_cfg.items() if k != "config_hash"})
+        if str(pl_cfg.get("config_hash", "")) != recomputed_hash:
+            raise ValueError(
+                f"Stale config_hash in {p}: stored={pl_cfg.get('config_hash')!r} != recomputed={recomputed_hash!r}"
+            )
+        if recomputed_hash != cfg_hash:
+            raise ValueError(f"Config hash mismatch in {p}: {recomputed_hash} != {cfg_hash}")
+        # PR-2I I-11: Verify bound shard header `(ckpt_sha256, img_size, tta)` matches config & shard 0!
+        for hdr_k, ref_v in (("ckpt_sha256", ref_ckpt_sha), ("img_size", ref_img_size), ("tta", ref_tta)):
+            hdr_v = pl.get(hdr_k, pl_cfg.get(hdr_k))
+            if hdr_k in pl and hdr_k in pl_cfg and pl[hdr_k] != pl_cfg[hdr_k]:
+                raise ValueError(
+                    f"Shard header {hdr_k} disagrees with config in {p}: header={pl[hdr_k]!r} != config={pl_cfg[hdr_k]!r}"
+                )
+            if hdr_v != ref_v:
+                raise ValueError(
+                    f"Shard {hdr_k} mismatch in {p}: {hdr_v!r} != {ref_v!r}"
+                )
+        s_idx = _require_strict_int(pl["shard_idx"], field="shard_idx", src=p)
+        if s_idx < 0 or s_idx >= num_shards:
+            raise ValueError(
+                f"Shard index out of range in {p}: shard_idx={s_idx} not in 0..{num_shards - 1}"
+            )
         if s_idx in seen_shards:
             raise ValueError(f"Duplicate shard index {s_idx} in {out_dir}")
         seen_shards.add(s_idx)
@@ -5068,11 +5387,22 @@ def merge_shard_outputs(out_dir: Path) -> dict[str, Any]:
             seen_vid_objs.add(key)
             all_records.append(rec)
 
-    missing = sorted(set(range(num_shards)) - seen_shards)
-    if missing:
-        raise RuntimeError(f"Missing shards in {out_dir}: {missing} (expected 0..{num_shards - 1})")
+    expected_shards = set(range(num_shards))
+    if seen_shards != expected_shards:
+        missing = sorted(expected_shards - seen_shards)
+        extra = sorted(seen_shards - expected_shards)
+        raise RuntimeError(
+            f"Shard index set mismatch in {out_dir}: missing={missing}, extra={extra} "
+            f"(expected 0..{num_shards - 1})"
+        )
 
-    # SU-7a: Strict cohort completeness verification when shards carry `expected_cohort` metadata
+    merged_cfg = dict(cfg_0)
+    req_hmm = bool(
+        merged_cfg.get("hmm") == "v3b"
+        or merged_cfg.get("stream_hmm_v4")
+        or merged_cfg.get("stream_hmm_v41")
+    )
+    # SU-7a + PR-2I I-04: Strict cohort completeness verification across ALL enabled views
     expected_cohort_0 = payloads[0].get("expected_cohort")
     if expected_cohort_0 is None and any(pl.get("expected_cohort") is not None for pl in payloads):
         raise ValueError("expected_cohort missing from first shard")
@@ -5087,9 +5417,9 @@ def merge_shard_outputs(out_dir: Path) -> dict[str, Any]:
             all_records,
             expected_cohort_0,
             context=f"merge_shard_outputs({out_dir})",
+            require_hmm=req_hmm,
         )
 
-    merged_cfg = dict(payloads[0]["config"])
     merged_cfg["merged_from_shards"] = num_shards
     merged_cfg["total_shard_wall_s"] = round(total_wall_s, 3)
     merged_cfg["max_shard_wall_s"] = round(max_shard_wall_s, 3)
@@ -5445,6 +5775,8 @@ def run_self_test(
         # Verify merge_shard_outputs round-trip
         m_dir = td_p / "merge_test"
         m_dir.mkdir()
+        merge_cfg_selftest = {"mode": "strict"}
+        merge_cfg_selftest["config_hash"] = compute_config_hash(merge_cfg_selftest)
         for r in range(2):
             rec_r = dict(obj_recs[0])
             rec_r["video_id"] = f"syn_{r}"
@@ -5454,7 +5786,7 @@ def run_self_test(
                     {
                         "shard_idx": r,
                         "num_shards": 2,
-                        "config": {"config_hash": "abc123", "mode": "strict"},
+                        "config": dict(merge_cfg_selftest),
                         "wall_s": 1.5,
                         "total_forwards": 23,
                         "object_records": [rec_r],
@@ -5632,7 +5964,14 @@ def _parse_shard(spec: str) -> tuple[int, int]:
 def build_arg_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description="Zero-leak full-length streaming VOS evaluator (Mode A: W=8 / W=16)")
     ap.add_argument("--self-test", action="store_true", help="Run CPU-only self-test suite and exit")
-    ap.add_argument("--merge-shards", type=Path, default=None, help="Merge shard_*_of_*.objects.json in this dir")
+    ap.add_argument(
+        "--merge-shards",
+        "--merge-only",
+        dest="merge_shards",
+        type=Path,
+        default=None,
+        help="Merge shard_*_of_*.objects.json in this dir",
+    )
     ap.add_argument("--ckpt", type=Path, default=None, help="Checkpoint path (.pt)")
     ap.add_argument("--which", choices=sorted(STATE_DICT_KEYS), default="ema")
     ap.add_argument("--datasets", type=str, default="davis2017,lvos_v2,sav", help="Comma-separated dataset subset")
@@ -5680,6 +6019,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Patch-P6C: continuous-video HMM-v4 (decoupled empty gate p_hmm<0.22, stay_abs=0.94, relaxed @1 reapp, speckle suppression)",
     )
     ap.add_argument(
+        "--stream-hmm-v41",
+        action="store_true",
+        default=False,
+        help="PR-2I opt-in probe (default False): protect HMM-v4 @1 reappearances from <5e-4 speckle erase (keep_speckle |= is_reapp)",
+    )
+    ap.add_argument(
         "--stream-inter-area",
         action="store_true",
         default=False,
@@ -5712,6 +6057,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         default=False,
         help="Patch-P6C: recency power-law spread in (0, n-1] avoiding Slot-1 dup + causal visibility neighbor nudge",
+    )
+    ap.add_argument(
+        "--stream-spread-protect-last",
+        action="store_true",
+        default=False,
+        help="PR-2I opt-in probe (default False): protect immediate pre-query slot t-1 from spread_v2 visibility nudge",
     )
     ap.add_argument(
         "--stream-logodds-merge",
@@ -5922,7 +6273,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         # Existing view keys name the base and secondary scales independently of resolution.
         args.tta, args.ms_img_size = "hflip_ms640", 1152
     sw_cfg = SlidingWindowConfig(
-        objbank_persistent=args.objbank_persistent and _objbank_mode(model) != "none",
+        objbank_persistent=bool(args.objbank_persistent and _model_uses_persistent_objbank(model)),
         window_size=int(args.window),
         mem_recent=int(args.mem_recent),
         mem_min_gap=int(args.mem_min_gap),
@@ -5939,13 +6290,15 @@ def main(argv: Sequence[str] | None = None) -> None:
         rgb_norm=eff_rgb_norm,
         stream_native_640=bool(args.stream_native_640),
         stream_spread_v2=bool(args.stream_spread_v2),
+        stream_spread_protect_last=bool(args.stream_spread_protect_last),
         occ_logit_offset=float(args.occ_logit_offset),
         diag_occ_components=bool(args.diag_occ_components),
         use_query_only_last_n=bool(args.use_query_only_last_n),
         use_rgb_stem_cache=bool(args.use_rgb_stem_cache),
         use_device_frame_ring=bool(args.use_device_frame_ring),
     )
-    eff_enable_hmm = bool((args.hmm == "v3b") or bool(args.stream_hmm_v4))
+    eff_stream_hmm_v4 = bool(args.stream_hmm_v4 or args.stream_hmm_v41)
+    eff_enable_hmm = bool((args.hmm == "v3b") or eff_stream_hmm_v4)
 
     def _make_cfg_meta(proto_label: str) -> dict[str, Any]:
         cm: dict[str, Any] = {
@@ -5982,8 +6335,10 @@ def main(argv: Sequence[str] | None = None) -> None:
         has_ms_tta = sw_cfg.tta in ("ms640", "hflip_ms640")
         if int(sw_cfg.ms_img_size) > 0 or (has_ms_tta and eff_ms_img_size != 640):
             cm["ms_img_size"] = int(eff_ms_img_size)
-        if bool(args.stream_hmm_v4):
+        if eff_stream_hmm_v4:
             cm["stream_hmm_v4"] = True
+        if bool(args.stream_hmm_v41):
+            cm["stream_hmm_v41"] = True
         if eff_stream_inter_area:
             cm["stream_inter_area"] = True
         if eff_resize_policy != "legacy":
@@ -5992,6 +6347,8 @@ def main(argv: Sequence[str] | None = None) -> None:
             cm["stream_native_640"] = True
         if bool(args.stream_spread_v2):
             cm["stream_spread_v2"] = True
+        if bool(args.stream_spread_protect_last):
+            cm["stream_spread_protect_last"] = True
         if bool(args.stream_logodds_merge):
             cm["stream_logodds_merge"] = True
         if bool(args.diag_occ_components):
@@ -6072,7 +6429,8 @@ def main(argv: Sequence[str] | None = None) -> None:
                     img_size=sw_cfg.img_size,
                     ms_img_size=sw_cfg.ms_img_size,
                     enable_hmm_v3b=eff_enable_hmm,
-                    stream_hmm_v4=bool(args.stream_hmm_v4),
+                    stream_hmm_v4=eff_stream_hmm_v4,
+                    stream_hmm_v41=bool(args.stream_hmm_v41),
                     stream_inter_area=eff_stream_inter_area,
                     resize_policy=eff_resize_policy,
                     stream_native_640=bool(args.stream_native_640),
@@ -6112,11 +6470,12 @@ def main(argv: Sequence[str] | None = None) -> None:
 
             # Deterministic ordering of object records regardless of rolling-pool finish order
             all_obj_records.sort(key=lambda r: (str(r["dataset"]), str(r["video_id"]), int(r["object_id"])))
-            # SU-7a: Verify exact shard/run completeness before writing outputs
+            # SU-7a + PR-2I I-04: Verify exact shard/run completeness across all enabled views
             verify_cohort_completeness(
                 all_obj_records,
                 expected_my_cohort,
                 context=f"shard {shard_idx}/{num_shards}",
+                require_hmm=eff_enable_hmm,
             )
 
         wall_s = time.perf_counter() - t_start
@@ -6124,6 +6483,9 @@ def main(argv: Sequence[str] | None = None) -> None:
             shard_payload: dict[str, Any] = {
                 "shard_idx": shard_idx,
                 "num_shards": num_shards,
+                "ckpt_sha256": cfg_meta.get("ckpt_sha256"),
+                "img_size": int(sw_cfg.img_size),
+                "tta": str(sw_cfg.tta),
                 "config": cfg_meta,
                 "wall_s": round(wall_s, 3),
                 "total_forwards": total_forwards,
@@ -6140,6 +6502,7 @@ def main(argv: Sequence[str] | None = None) -> None:
                     all_obj_records,
                     expected_cohort,
                     context="single_shard_summary",
+                    require_hmm=eff_enable_hmm,
                 )
                 cfg_meta["expected_cohort"] = expected_cohort
                 cfg_meta["cohort_verified"] = True
@@ -6194,7 +6557,8 @@ def main(argv: Sequence[str] | None = None) -> None:
                             img_size=sw_cfg.img_size,
                             ms_img_size=sw_cfg.ms_img_size,
                             enable_hmm_v3b=eff_enable_hmm,
-                            stream_hmm_v4=bool(args.stream_hmm_v4),
+                            stream_hmm_v4=eff_stream_hmm_v4,
+                            stream_hmm_v41=bool(args.stream_hmm_v41),
                             stream_inter_area=eff_stream_inter_area,
                             resize_policy=eff_resize_policy,
                             stream_native_640=bool(args.stream_native_640),
@@ -6218,7 +6582,9 @@ def main(argv: Sequence[str] | None = None) -> None:
                             jf_int.write(json.dumps(row, separators=(",", ":")) + "\n")
                         rerun += 1
             int_expected_cohort = compute_expected_cohort_meta(int_tasks)
-            verify_cohort_completeness(int_recs, int_expected_cohort, context="protocol_both_internal")
+            verify_cohort_completeness(
+                int_recs, int_expected_cohort, context="protocol_both_internal", require_hmm=eff_enable_hmm
+            )
             int_meta = _make_cfg_meta("internal")
             int_meta["expected_cohort"] = int_expected_cohort
             int_meta["cohort_verified"] = True

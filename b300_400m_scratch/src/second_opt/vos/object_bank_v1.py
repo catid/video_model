@@ -379,9 +379,18 @@ def compute_finite_spherical_margin(
       `(s_pos, s_neg, margin)` each of shape `[BK, L]` in FP32, guaranteed 100% finite.
     """
     with torch.autocast(device_type=z_tok.device.type, enabled=False):
+        pv_pre = pos_valid.to(device=z_tok.device, dtype=torch.bool)
+        pos_clean = torch.where(pv_pre[..., None], pos_protos, torch.zeros_like(pos_protos))
+        neg_clean = None
+        if neg_protos is not None:
+            if neg_valid is not None:
+                nv_pre = neg_valid.to(device=z_tok.device, dtype=torch.bool)
+                neg_clean = torch.where(nv_pre[..., None], neg_protos, torch.zeros_like(neg_protos))
+            else:
+                neg_clean = neg_protos
         return _unit_margin(
-            _safe_l2_norm_fp32(z_tok), _safe_l2_norm_fp32(pos_protos), pos_valid,
-            _safe_l2_norm_fp32(neg_protos) if neg_protos is not None else None,
+            _safe_l2_norm_fp32(z_tok), _safe_l2_norm_fp32(pos_clean), pos_valid,
+            _safe_l2_norm_fp32(neg_clean) if neg_clean is not None else None,
             neg_valid, neg_weights, tau=tau,
         )
 
@@ -398,7 +407,8 @@ def _unit_margin(
     else:
         pv = pos_valid.to(device=z_f.device, dtype=torch.bool)
         has_any_pos = pv.any(dim=-1, keepdim=True)  # [BK, 1]
-        raw_pos = torch.bmm(z_f, pos_protos.transpose(1, 2)).clamp(-1.0, 1.0)  # [BK, L, M_pos]
+        safe_pos = torch.where(pv[..., None], pos_protos, torch.zeros_like(pos_protos))
+        raw_pos = torch.bmm(z_f, safe_pos.transpose(1, 2)).clamp(-1.0, 1.0)  # [BK, L, M_pos]
         masked_pos = torch.where(pv.unsqueeze(1), raw_pos, raw_pos.new_full((), -2.0))
         max_pos = masked_pos.amax(dim=-1)
         s_pos = torch.where(has_any_pos, max_pos, torch.zeros_like(max_pos))
@@ -408,9 +418,11 @@ def _unit_margin(
     else:
         nv = neg_valid.to(device=z_f.device, dtype=torch.bool)
         has_any_neg = nv.any(dim=-1, keepdim=True)  # [BK, 1]
-        raw_neg = torch.bmm(z_f, neg_protos.transpose(1, 2)).clamp(-1.0, 1.0)  # [BK, L, M_neg]
+        safe_neg = torch.where(nv[..., None], neg_protos, torch.zeros_like(neg_protos))
+        raw_neg = torch.bmm(z_f, safe_neg.transpose(1, 2)).clamp(-1.0, 1.0)  # [BK, L, M_neg]
         if neg_weights is not None:
             nw = torch.nan_to_num(neg_weights.float(), nan=0.0, posinf=1.0, neginf=0.0).clamp(0.0, 1.0)
+            nw = torch.where(nv, nw, torch.zeros_like(nw))
             raw_neg = raw_neg * nw.unsqueeze(1)
         masked_neg = torch.where(nv.unsqueeze(1), raw_neg, raw_neg.new_full((), -2.0))
         max_neg = masked_neg.amax(dim=-1)
@@ -497,7 +509,8 @@ class RevisedTBank1MidBranch(nn.Module):
             "pos_drm_presence",
         )
 
-        # Allocate parameters first, then initialize under isolated RNG if not on `meta` device
+        # Allocate parameters first (preserving outer CPU RNG), then initialize under isolated RNG if not on `meta`
+        _outer_cpu_rng = torch.random.get_rng_state()
         self.encoder_proj = nn.Linear(self.d_in, self.d_bank, bias=False)
         self.part_seed_queries = nn.Parameter(torch.empty(self.num_parts, self.d_bank))
         self.part_assign_temp = nn.Parameter(torch.empty(()))
@@ -542,6 +555,7 @@ class RevisedTBank1MidBranch(nn.Module):
             self.read_norm = None
             self.read_fuse = None
             self.register_parameter("read_attn_log_scale", None)
+        torch.random.set_rng_state(_outer_cpu_rng)
 
         is_meta = bool(self.encoder_proj.weight.is_meta)
         with _isolated_init_rng(init_seed, is_meta=is_meta):
@@ -563,6 +577,14 @@ class RevisedTBank1MidBranch(nn.Module):
                     nn.init.normal_(self.read_q_proj.weight, std=0.02)
                     nn.init.normal_(self.read_k_proj.weight, std=0.02)
                     nn.init.normal_(self.read_v_proj.weight, std=0.02)
+                else:
+                    # I-07: Advance isolated init RNG identically to A1b so writer/admission tensors match bit-for-bit.
+                    _init_dev, _init_dt = self.encoder_proj.weight.device, self.encoder_proj.weight.dtype
+                    for _shape in (
+                        (1, 1, self.d_bank), (1, 1, self.d_bank), (1, 1, self.d_bank), (1, 1, self.d_bank),
+                        (self.d_bank, self.d_bank), (self.d_bank, self.d_bank), (self.d_bank, self.d_bank),
+                    ):
+                        nn.init.normal_(torch.empty(_shape, device=_init_dev, dtype=_init_dt), std=0.02)
                 nn.init.normal_(self.writer_proj.weight, std=0.02)
                 nn.init.normal_(self.admission_fc1.weight, std=0.02)
                 nn.init.zeros_(self.admission_fc1.bias)
@@ -764,7 +786,10 @@ class RevisedTBank1MidBranch(nn.Module):
                 prov_v = bank_state.prov_neg_valid.detach().to(device=x_f.device, dtype=torch.bool)
                 drm_n = bank_state.drm_protos.detach().to(device=x_f.device, dtype=torch.float32)
                 drm_v = bank_state.drm_valid.detach().to(device=x_f.device, dtype=torch.bool)
-                drm_s = bank_state.drm_strength.detach().to(device=x_f.device, dtype=torch.float32).clamp(0.0, 1.0)
+                drm_s = torch.nan_to_num(
+                    bank_state.drm_strength.detach().to(device=x_f.device, dtype=torch.float32),
+                    nan=0.0, posinf=1.0, neginf=0.0,
+                ).clamp(0.0, 1.0)
 
                 # When `prov_neg_weight <= 0.0`, mask provisional negatives completely out of both
                 # spherical margin and cross-attention so unconfirmed slots cannot dilute attention.
@@ -791,16 +816,23 @@ class RevisedTBank1MidBranch(nn.Module):
             bank_valid: torch.Tensor | None = None
             bank_roles: torch.Tensor | None = None
             if not self.zero_residual:
+                safe_pos_tok = torch.where(pos_valid_all[..., None], pos_protos_all, torch.zeros_like(pos_protos_all))
                 if neg_protos_all is not None and neg_valid_all is not None:
                     assert neg_weights_all is not None and self.role_neg is not None
-                    bank_tokens = torch.cat([pos_protos_all, neg_protos_all * neg_weights_all.unsqueeze(-1)], dim=1)
+                    safe_neg_tok = torch.where(neg_valid_all[..., None], neg_protos_all, torch.zeros_like(neg_protos_all))
+                    safe_neg_w = torch.where(
+                        neg_valid_all,
+                        torch.nan_to_num(neg_weights_all, nan=0.0, posinf=1.0, neginf=0.0).clamp(0.0, 1.0),
+                        torch.zeros_like(neg_weights_all),
+                    )
+                    bank_tokens = torch.cat([safe_pos_tok, safe_neg_tok * safe_neg_w.unsqueeze(-1)], dim=1)
                     bank_valid = torch.cat([pos_valid_all, neg_valid_all], dim=1)
                     bank_roles = torch.cat(
-                        [*role_list, self.role_neg.float() * neg_weights_all.unsqueeze(-1)],
+                        [*role_list, self.role_neg.float() * safe_neg_w.unsqueeze(-1)],
                         dim=1,
                     )
                 else:
-                    bank_tokens = pos_protos_all
+                    bank_tokens = safe_pos_tok
                     bank_valid = pos_valid_all
                     bank_roles = torch.cat(role_list, dim=1)
 
@@ -2095,11 +2127,41 @@ def compute_objbank_writer_aux_loss(
         weights = weights.repeat_interleave(K)[:, None]
         frame_valid = torch.ones((B, T), device=dev, dtype=torch.bool)
         if valid_frame_mask is not None:
-            frame_valid = frame_valid & valid_frame_mask.to(device=dev, dtype=torch.bool)
+            vf = valid_frame_mask.to(device=dev)
+            if vf.ndim != 2 or tuple(vf.shape) != (B, T):
+                raise ValueError(
+                    f"valid_frame_mask must be 2D [B={B}, T={T}], got {tuple(vf.shape)}"
+                )
+            if vf.dtype == torch.bool:
+                frame_valid = frame_valid & vf
+            else:
+                vf_f = vf.to(dtype=torch.float64)
+                if not bool(torch.isfinite(vf_f).all()):
+                    raise ValueError("valid_frame_mask must contain only finite values (no NaN/Inf)")
+                if bool((vf_f < 0.0).any()):
+                    raise ValueError("valid_frame_mask must be non-negative")
+                frame_valid = frame_valid & (vf_f > 0.0)
+        sup_weights_bt: torch.Tensor | None = None
         if supervise_frame_mask is not None:
-            frame_valid = frame_valid & supervise_frame_mask.to(device=dev, dtype=torch.bool)
+            sm = supervise_frame_mask.to(device=dev)
+            if sm.ndim != 2 or tuple(sm.shape) != (B, T):
+                raise ValueError(
+                    f"supervise_frame_mask must be 2D [B={B}, T={T}], got {tuple(supervise_frame_mask.shape)}"
+                )
+            if sm.dtype == torch.bool:
+                sup_weights_bt = sm.to(dtype=torch.float64)
+            else:
+                sm_f = sm.to(dtype=torch.float64)
+                if not bool(torch.isfinite(sm_f).all()):
+                    raise ValueError("supervise_frame_mask must contain only finite values (no NaN/Inf)")
+                if bool((sm_f < 0.0).any()):
+                    raise ValueError("supervise_frame_mask must be non-negative")
+                sup_weights_bt = sm_f.clamp(0.0, 1.0)
+            frame_valid = frame_valid & (sup_weights_bt > 0.0)
         if unknown_void_frames is not None:
             frame_valid = frame_valid & (~unknown_void_frames.to(device=dev, dtype=torch.bool))
+        if sup_weights_bt is not None:
+            weights = weights * sup_weights_bt.repeat_interleave(K, dim=0)
         fv_bkt = frame_valid.repeat_interleave(K, dim=0) & (weights > 0)
         if valid_objects is not None:
             fv_bkt &= valid_objects.reshape(BK, 1).to(device=dev, dtype=torch.bool)

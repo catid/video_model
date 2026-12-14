@@ -7700,6 +7700,7 @@ def _kv_unmutated_flag(
     expected_version: int,
     saved_digest: torch.Tensor,
     extra_cpu_flag: torch.Tensor,
+    require_digest: bool,
 ) -> torch.Tensor:
     meta_ok = True
     if extra_cpu_flag.numel() > 0 and not bool(extra_cpu_flag.item()):
@@ -7716,7 +7717,11 @@ def _kv_unmutated_flag(
         meta_ok = matched_saved or matched_wb
         if meta_ok and (not matched_wb) and expected_version >= 0 and not t.is_inference():
             meta_ok = int(t._version) == int(expected_version)
-    if (not meta_ok) or saved_digest.numel() != 4:
+    if not meta_ok:
+        return torch.zeros((), dtype=torch.bool, device=t.device)
+    if not require_digest:
+        return torch.ones((), dtype=torch.bool, device=t.device)
+    if saved_digest.numel() != 4:
         return torch.zeros((), dtype=torch.bool, device=t.device)
     # Device-resident comparison: ZERO host sync and ZERO host->CUDA scalar copy!
     cur_dig = _kv_digest_for_check(t)
@@ -7731,7 +7736,9 @@ def _kv_unmutated_flag_fake(
     expected_version: int,
     saved_digest: torch.Tensor,
     extra_cpu_flag: torch.Tensor,
+    require_digest: bool,
 ) -> torch.Tensor:
+    del saved_layout_sig, writeback_sig, expected_version, saved_digest, extra_cpu_flag, require_digest
     return torch.empty((), dtype=torch.bool, device=t.device)
 
 
@@ -7773,6 +7780,25 @@ _guard_kv_tensor.register_autograd(
 )
 
 
+@torch.library.custom_op("second_opt::_guard_causal_mask_tensor", mutates_args=())
+def _guard_causal_mask_tensor(t: torch.Tensor, flag: torch.Tensor) -> torch.Tensor:
+    if not bool(flag.item()):
+        raise ValueError("Causal attention under causal attn_mask requires verified producer geometry or layout")
+    return t.clone()
+
+
+@_guard_causal_mask_tensor.register_fake
+def _guard_causal_mask_tensor_fake(t: torch.Tensor, flag: torch.Tensor) -> torch.Tensor:
+    del flag
+    return torch.empty_like(t)
+
+
+_guard_causal_mask_tensor.register_autograd(
+    _guard_kv_tensor_backward,
+    setup_context=_guard_kv_tensor_setup_context,
+)
+
+
 def _validate_explicit_v0_layout(v0_layout: str | None) -> None:
     if v0_layout not in _VALID_EXPLICIT_V0_LAYOUTS:
         raise ValueError(f"Unsupported v0_layout: {v0_layout!r}")
@@ -7809,6 +7835,7 @@ def _invalidate_kv_meta(t: "_TaggedKVTensor") -> None:
     t._kv_my_epoch = -1
     t._kv_inf_check = None
     t._kv_digest = None
+    t._kv_has_digest = False
     t._kv_valid_flag = None
     t._kv_cpu_flag = None
     t._kv_uid = None
@@ -7859,7 +7886,7 @@ def _layout_sig_matches(t: torch.Tensor, saved_sig: torch.Tensor | None, wb_sig:
     return False
 
 
-def _compile_kv_flag(t: "_TaggedKVTensor") -> torch.Tensor:
+def _compile_kv_flag(t: "_TaggedKVTensor", *, require_digest: bool = True) -> torch.Tensor:
     with torch._C.DisableTorchFunctionSubclass():
         saved_sig = getattr(t, "_kv_layout_sig", None)
         if saved_sig is None:
@@ -7880,7 +7907,7 @@ def _compile_kv_flag(t: "_TaggedKVTensor") -> torch.Tensor:
             prev = None
         if not isinstance(extra_cpu, torch.Tensor):
             extra_cpu = torch.empty(0, dtype=torch.bool)
-        cur = _kv_unmutated_flag(t, saved_sig, wb_sig, exp_ver, saved_dig, extra_cpu)
+        cur = _kv_unmutated_flag(t, saved_sig, wb_sig, exp_ver, saved_dig, extra_cpu, bool(require_digest))
         if prev is not None:
             if isinstance(prev, torch.Tensor):
                 prev_dev = prev if prev.device == cur.device else prev.to(device=cur.device)
@@ -7890,7 +7917,12 @@ def _compile_kv_flag(t: "_TaggedKVTensor") -> torch.Tensor:
         return cur
 
 
-def _kv_provenance_fresh(t: torch.Tensor, *, enforce_compile_runtime: bool = False) -> bool:
+def _kv_provenance_fresh(
+    t: torch.Tensor,
+    *,
+    enforce_compile_runtime: bool = False,
+    require_digest: bool = True,
+) -> bool:
     if not isinstance(t, _TaggedKVTensor):
         return True
     if getattr(t, "_kv_invalidated", False):
@@ -7905,9 +7937,11 @@ def _kv_provenance_fresh(t: torch.Tensor, *, enforce_compile_runtime: bool = Fal
     vflag_static = getattr(t, "_kv_valid_flag", None)
     if isinstance(vflag_static, bool) and not vflag_static:
         return False
+    if require_digest and not bool(getattr(t, "_kv_has_digest", True)):
+        return False
     if torch.compiler.is_compiling():
-        if enforce_compile_runtime:
-            _assert_kv_flag(_compile_kv_flag(t))
+        if enforce_compile_runtime and require_digest:
+            _assert_kv_flag(_compile_kv_flag(t, require_digest=True))
         return True
     kv_ptr = getattr(t, "_kv_data_ptr", None)
     if kv_ptr is not None and kv_ptr < 0:
@@ -7921,6 +7955,8 @@ def _kv_provenance_fresh(t: torch.Tensor, *, enforce_compile_runtime: bool = Fal
             return False
         if kv_ptr is not None and int(t.data_ptr()) != int(kv_ptr):
             return False
+        if not require_digest:
+            return True if (kv_ver is None or t.is_inference()) else (int(t._version) == int(kv_ver))
         saved_dig = getattr(t, "_kv_digest", None)
         if saved_dig is None or saved_dig.numel() != 4:
             return False
@@ -7944,6 +7980,7 @@ def _read_kv_meta(
     t: torch.Tensor | None,
     *,
     enforce_compile_runtime: bool = True,
+    require_digest: bool = True,
 ) -> tuple[tuple[Any, ...] | None, str | None]:
     if t is None:
         return None, None
@@ -7952,7 +7989,9 @@ def _read_kv_meta(
         layout = getattr(t, "v0_layout", None)
         if geom is None and layout is None:
             return None, None
-        if not _kv_provenance_fresh(t, enforce_compile_runtime=enforce_compile_runtime):
+        if not _kv_provenance_fresh(
+            t, enforce_compile_runtime=enforce_compile_runtime, require_digest=require_digest
+        ):
             return None, None
         return geom, layout
     return getattr(t, "_topk_geometry", None), getattr(t, "v0_layout", None)
@@ -7960,6 +7999,8 @@ def _read_kv_meta(
 
 def _read_kv_meta_guarded(
     t: torch.Tensor | None,
+    *,
+    require_digest: bool = True,
 ) -> tuple[tuple[Any, ...] | None, str | None, torch.Tensor | None]:
     """Read KV provenance and thread a non-DCE-able compiled data guard when compiling."""
     if t is None:
@@ -7969,9 +8010,9 @@ def _read_kv_meta_guarded(
         layout = getattr(t, "v0_layout", None)
         if geom is None and layout is None:
             return None, None, t
-        if not _kv_provenance_fresh(t, enforce_compile_runtime=False):
+        if not _kv_provenance_fresh(t, enforce_compile_runtime=False, require_digest=require_digest):
             return None, None, t
-        if torch.compiler.is_compiling():
+        if torch.compiler.is_compiling() and require_digest:
             flag = _compile_kv_flag(t)
             with torch._C.DisableTorchFunctionSubclass():
                 guarded = _guard_kv_tensor(t, flag)
@@ -8004,6 +8045,7 @@ class _TaggedKVTensor(torch.Tensor):
     _kv_my_epoch: int = 0
     _kv_inf_check: tuple[torch.Tensor, Any] | None = None
     _kv_digest: torch.Tensor | None = None
+    _kv_has_digest: bool = True
     _kv_valid_flag: torch.Tensor | None = None
     _kv_cpu_flag: torch.Tensor | None = None
     _kv_uid: torch.Tensor | None = None
@@ -8015,7 +8057,8 @@ class _TaggedKVTensor(torch.Tensor):
         return self
 
     def __copy__(self) -> torch.Tensor:
-        if not _kv_provenance_fresh(self):
+        has_dig = bool(getattr(self, "_kv_has_digest", True))
+        if not _kv_provenance_fresh(self, require_digest=has_dig):
             with torch._C.DisableTorchFunctionSubclass():
                 return self.as_subclass(torch.Tensor).clone()
         return _tag_kv_tensor(
@@ -8024,6 +8067,7 @@ class _TaggedKVTensor(torch.Tensor):
             layout=self.v0_layout,
             orig_shape=self._orig_shape,
             axis_perm=self._axis_perm,
+            compute_digest=has_dig,
         )
 
     def __deepcopy__(self, memo: dict[int, Any]) -> torch.Tensor:
@@ -8090,6 +8134,7 @@ class _TaggedKVTensor(torch.Tensor):
                         cur_dst_sig, saved_dst_sig, prev_wb, cur_dst_uid, saved_dst_uid
                     )
                     if src_arg_tagged:
+                        src_arg_has_dig = bool(getattr(src_arg_pre, "_kv_has_digest", True))
                         cur_src_sig = _kv_layout_sig(src_arg_pre)
                         saved_src_sig = getattr(src_arg_pre, "_kv_layout_sig", None)
                         if saved_src_sig is None:
@@ -8098,7 +8143,7 @@ class _TaggedKVTensor(torch.Tensor):
                         pre_copy_saved_dst_sig = saved_dst_sig
                         pre_copy_cur_src_sig = cur_src_sig
                         pre_copy_saved_src_sig = saved_src_sig
-                        pre_copy_arg_flag = _compile_kv_flag(src_arg_pre)
+                        pre_copy_arg_flag = _compile_kv_flag(src_arg_pre, require_digest=src_arg_has_dig)
                         copy_safe_cpu = _kv_copy_safe_flag(
                             cur_dst_sig,
                             pre_dst_writeback_sig,
@@ -8121,7 +8166,7 @@ class _TaggedKVTensor(torch.Tensor):
                         ):
                             pre_copy_cpu_flag = torch.logical_and(pre_copy_cpu_flag, pre_copy_arg_flag)
                             pre_copy_arg_flag = None
-                        if same_dev_same_shape:
+                        if same_dev_same_shape and src_arg_has_dig:
                             src_pre_det = src_arg_pre.detach()
                             pre_copy_src_dig = _kv_content_digest(src_pre_det)
                             pre_copy_exp_dst_dig = (
@@ -8137,6 +8182,7 @@ class _TaggedKVTensor(torch.Tensor):
                     s_sig = getattr(src_arg_pre, "_kv_layout_sig", None)
                     s_wb = getattr(src_arg_pre, "_kv_writeback_sig", None)
                     s_dig = getattr(src_arg_pre, "_kv_digest", None)
+                    src_arg_has_dig = bool(getattr(src_arg_pre, "_kv_has_digest", True))
                     ok_pre = True
                     if not _copy_storage_safe(
                         _kv_layout_sig(src),
@@ -8157,29 +8203,30 @@ class _TaggedKVTensor(torch.Tensor):
                         ok_pre = False
                     elif sv_pre is not None and not src_arg_pre.is_inference() and int(src_arg_pre._version) != int(sv_pre):
                         ok_pre = False
-                    elif s_dig is None or s_dig.numel() != 4:
-                        ok_pre = False
-                    else:
-                        src_pre_det = src_arg_pre.detach()
-                        pre_dig = _kv_digest_for_check(src_pre_det)
-                        if not bool(torch.all(pre_dig == s_dig.to(device=src_arg_pre.device)).item()):
+                    elif src_arg_has_dig:
+                        if s_dig is None or s_dig.numel() != 4:
                             ok_pre = False
                         else:
-                            s_inf = getattr(src_arg_pre, "_kv_inf_check", None)
-                            if s_inf is not None:
-                                ref_t, saved_dig = s_inf
-                                cur_dig = _inference_tensor_digest(ref_t)
-                                if isinstance(saved_dig, bytes):
-                                    ok_pre = (cur_dig == saved_dig)
-                                else:
-                                    ok_pre = cur_dig is not None and bool(torch.equal(cur_dig, saved_dig))
-                            if ok_pre and same_dev_same_shape:
-                                pre_copy_src_dig = pre_dig
-                                pre_copy_exp_dst_dig = (
-                                    pre_dig
-                                    if src_pre_det.dtype == src.dtype
-                                    else _kv_digest_for_check(src_pre_det.to(dtype=src.dtype))
-                                )
+                            src_pre_det = src_arg_pre.detach()
+                            pre_dig = _kv_digest_for_check(src_pre_det)
+                            if not bool(torch.all(pre_dig == s_dig.to(device=src_arg_pre.device)).item()):
+                                ok_pre = False
+                            else:
+                                s_inf = getattr(src_arg_pre, "_kv_inf_check", None)
+                                if s_inf is not None:
+                                    ref_t, saved_dig = s_inf
+                                    cur_dig = _inference_tensor_digest(ref_t)
+                                    if isinstance(saved_dig, bytes):
+                                        ok_pre = (cur_dig == saved_dig)
+                                    else:
+                                        ok_pre = cur_dig is not None and bool(torch.equal(cur_dig, saved_dig))
+                                if ok_pre and same_dev_same_shape:
+                                    pre_copy_src_dig = pre_dig
+                                    pre_copy_exp_dst_dig = (
+                                        pre_dig
+                                        if src_pre_det.dtype == src.dtype
+                                        else _kv_digest_for_check(src_pre_det.to(dtype=src.dtype))
+                                    )
                     eager_pre_copy_ok = ok_pre
             elif (
                 compiling
@@ -8196,7 +8243,7 @@ class _TaggedKVTensor(torch.Tensor):
                     or getattr(src, "v0_layout", None) is not None
                 )
             ):
-                pre_src_flag = _compile_kv_flag(src)
+                pre_src_flag = _compile_kv_flag(src, require_digest=bool(getattr(src, "_kv_has_digest", True)))
 
             res = func(*args, **kw)
 
@@ -8247,6 +8294,7 @@ class _TaggedKVTensor(torch.Tensor):
                         can_adopt = True
                 if can_adopt:
                     assert isinstance(src_arg, cls)
+                    src_arg_has_dig = bool(getattr(src_arg, "_kv_has_digest", True))
                     dst_box = getattr(src, "_kv_epoch_box", None)
                     if dst_box is not None:
                         dst_box[0] += 1
@@ -8259,10 +8307,15 @@ class _TaggedKVTensor(torch.Tensor):
                     src._orig_shape = getattr(src_arg, "_orig_shape", None)
                     src._axis_perm = None
                     src._kv_invalidated = False
+                    src._kv_has_digest = src_arg_has_dig
                     src._kv_layout_sig = _kv_layout_sig(src)
-                    post_dst_dig = (
-                        eager_post_dst_dig if (not compiling and eager_post_dst_dig is not None) else _kv_content_digest(src)
-                    )
+                    post_dst_dig: torch.Tensor | None = None
+                    if src_arg_has_dig:
+                        post_dst_dig = (
+                            eager_post_dst_dig
+                            if (not compiling and eager_post_dst_dig is not None)
+                            else _kv_content_digest(src)
+                        )
                     src._kv_digest = post_dst_dig
                     if compiling:
                         # `_kv_content_digest` produces a device-resident 256-bit raw-bit digest
@@ -8277,7 +8330,8 @@ class _TaggedKVTensor(torch.Tensor):
                         src._kv_inf_check = None
                         valid_flag = pre_copy_arg_flag
                         if (
-                            pre_copy_src_dig is not None
+                            src_arg_has_dig
+                            and pre_copy_src_dig is not None
                             and pre_copy_cur_dst_sig is not None
                             and pre_copy_saved_dst_sig is not None
                             and pre_copy_cur_src_sig is not None
@@ -8308,7 +8362,12 @@ class _TaggedKVTensor(torch.Tensor):
                                     if valid_flag is None
                                     else torch.logical_or(valid_flag, synth_ok)
                                 )
-                        if pre_copy_src_dig is not None and pre_copy_exp_dst_dig is not None:
+                        if (
+                            src_arg_has_dig
+                            and post_dst_dig is not None
+                            and pre_copy_src_dig is not None
+                            and pre_copy_exp_dst_dig is not None
+                        ):
                             post_src_dig_c = _kv_content_digest_after(src_arg.detach(), src.detach())
                             preserved_ok = torch.logical_and(
                                 torch.all(post_dst_dig == pre_copy_exp_dst_dig),
@@ -8329,7 +8388,7 @@ class _TaggedKVTensor(torch.Tensor):
                         src._kv_storage_pin = src.untyped_storage()
                         src._kv_valid_flag = None
                         src._kv_cpu_flag = None
-                        if src.is_inference():
+                        if src_arg_has_dig and src.is_inference():
                             raw_ref = src.as_subclass(torch.Tensor).detach()
                             src._kv_inf_check = (raw_ref, _inference_tensor_digest(raw_ref))
                         else:
@@ -8370,20 +8429,22 @@ class _TaggedKVTensor(torch.Tensor):
                     return res.as_subclass(torch.Tensor) if isinstance(res, cls) else res
                 if src_ver is not None and not src.is_inference() and int(src._version) != int(src_ver):
                     return res.as_subclass(torch.Tensor) if isinstance(res, cls) else res
-                s_dig = getattr(src, "_kv_digest", None)
-                if s_dig is None or s_dig.numel() != 4:
-                    return res.as_subclass(torch.Tensor) if isinstance(res, cls) else res
-                if not bool(torch.all(_kv_digest_for_check(src) == s_dig.to(device=src.device)).item()):
-                    return res.as_subclass(torch.Tensor) if isinstance(res, cls) else res
-                s_inf = getattr(src, "_kv_inf_check", None)
-                if s_inf is not None:
-                    ref_t, saved_dig = s_inf
-                    cur_dig = _inference_tensor_digest(ref_t)
-                    if isinstance(saved_dig, bytes):
-                        if cur_dig != saved_dig:
-                            return res.as_subclass(torch.Tensor) if isinstance(res, cls) else res
-                    elif cur_dig is None or not bool(torch.equal(cur_dig, saved_dig)):
+                src_has_dig = bool(getattr(src, "_kv_has_digest", True))
+                if src_has_dig:
+                    s_dig = getattr(src, "_kv_digest", None)
+                    if s_dig is None or s_dig.numel() != 4:
                         return res.as_subclass(torch.Tensor) if isinstance(res, cls) else res
+                    if not bool(torch.all(_kv_digest_for_check(src) == s_dig.to(device=src.device)).item()):
+                        return res.as_subclass(torch.Tensor) if isinstance(res, cls) else res
+                    s_inf = getattr(src, "_kv_inf_check", None)
+                    if s_inf is not None:
+                        ref_t, saved_dig = s_inf
+                        cur_dig = _inference_tensor_digest(ref_t)
+                        if isinstance(saved_dig, bytes):
+                            if cur_dig != saved_dig:
+                                return res.as_subclass(torch.Tensor) if isinstance(res, cls) else res
+                        elif cur_dig is None or not bool(torch.equal(cur_dig, saved_dig)):
+                            return res.as_subclass(torch.Tensor) if isinstance(res, cls) else res
 
             geom = getattr(src, "_topk_geometry", None)
             layout = getattr(src, "v0_layout", None)
@@ -8392,6 +8453,7 @@ class _TaggedKVTensor(torch.Tensor):
             orig_shape = getattr(src, "_orig_shape", None)
             perm = getattr(src, "_axis_perm", None)
             ndim = src.ndim
+            src_has_dig = bool(getattr(src, "_kv_has_digest", True))
 
             def _attach_meta(
                 out_t: torch.Tensor,
@@ -8411,7 +8473,8 @@ class _TaggedKVTensor(torch.Tensor):
                 out._orig_shape = o_orig_shape
                 out._axis_perm = o_perm
                 out._kv_invalidated = False
-                out._kv_digest = _kv_content_digest(out_t)
+                out._kv_has_digest = src_has_dig
+                out._kv_digest = _kv_content_digest(out_t) if src_has_dig else None
                 out._kv_layout_sig = _kv_layout_sig(out_t)
                 out._kv_writeback_sig = None
                 if compiling:
@@ -8471,7 +8534,7 @@ class _TaggedKVTensor(torch.Tensor):
                     out._kv_valid_flag = None
                     out._kv_cpu_flag = None
                     out._kv_uid = None
-                    if out.is_inference():
+                    if out.is_inference() and src_has_dig:
                         if same_stor and getattr(src, "_kv_inf_check", None) is not None:
                             out._kv_inf_check = getattr(src, "_kv_inf_check", None)
                         else:
@@ -8612,6 +8675,7 @@ def _tag_kv_tensor(
     layout: str | None,
     orig_shape: tuple[int, ...] | None = None,
     axis_perm: tuple[int, ...] | None = None,
+    compute_digest: bool = True,
 ) -> _TaggedKVTensor:
     with torch._C.DisableTorchFunctionSubclass():
         compiling = torch.compiler.is_compiling()
@@ -8622,6 +8686,7 @@ def _tag_kv_tensor(
                 getattr(t, "_topk_geometry", None) == geometry
                 and getattr(t, "v0_layout", None) == layout
                 and getattr(t, "_axis_perm", None) == axis_perm
+                and bool(getattr(t, "_kv_has_digest", True)) == bool(compute_digest)
                 and not getattr(t, "_kv_invalidated", False)
             ):
                 return t
@@ -8636,7 +8701,8 @@ def _tag_kv_tensor(
         tagged._kv_valid_flag = None
         tagged._kv_cpu_flag = None
         tagged._kv_uid = None
-        tagged._kv_digest = _kv_content_digest(t)
+        tagged._kv_has_digest = bool(compute_digest)
+        tagged._kv_digest = _kv_content_digest(t) if compute_digest else None
         tagged._kv_layout_sig = _kv_layout_sig(t)
         tagged._kv_writeback_sig = None
         if compiling:
@@ -8649,8 +8715,11 @@ def _tag_kv_tensor(
             tagged._kv_version = None if tagged.is_inference() else int(tagged._version)
             tagged._kv_data_ptr = int(tagged.data_ptr())
             tagged._kv_storage_pin = t.untyped_storage()
-            raw_ref = t.detach()
-            tagged._kv_inf_check = (raw_ref, _inference_tensor_digest(raw_ref)) if tagged.is_inference() else None
+            if compute_digest and tagged.is_inference():
+                raw_ref = t.detach()
+                tagged._kv_inf_check = (raw_ref, _inference_tensor_digest(raw_ref))
+            else:
+                tagged._kv_inf_check = None
         return tagged
 
 
@@ -8662,10 +8731,17 @@ def _unwrap_kv_tensor(t: torch.Tensor | None) -> torch.Tensor | None:
     return t
 
 
-def _check_canonical_kv_provenance(t: torch.Tensor | None, *, label: str) -> None:
+def _check_canonical_kv_provenance(
+    t: torch.Tensor | None,
+    *,
+    label: str,
+    require_digest: bool = True,
+) -> None:
     if t is None:
         return
-    if isinstance(t, _TaggedKVTensor) and not _kv_provenance_fresh(t, enforce_compile_runtime=False):
+    if isinstance(t, _TaggedKVTensor) and not _kv_provenance_fresh(
+        t, enforce_compile_runtime=False, require_digest=require_digest
+    ):
         return
     perm = getattr(t, "_axis_perm", None)
     orig_shape = getattr(t, "_orig_shape", None)
@@ -8997,6 +9073,7 @@ class FlashAttention3D(nn.Module, _RoPECacheMixin):
         mode: str = "parent_gather",
         v0_layout: str | None = None,
         is_causal: bool = False,
+        compile_mask_future: torch.Tensor | None = None,
     ) -> torch.Tensor | None:
         """Align ResFormer `v0_resid` to `AsymKV-TopK` `v` shape `[B, L_pool + (T-1)*k_eff, H_v, D]`.
 
@@ -9032,8 +9109,27 @@ class FlashAttention3D(nn.Module, _RoPECacheMixin):
 
         # Validate explicit layout allowlist, canonical provenance, and tag conflicts BEFORE any
         # `topk_idx is None` / empty early return so equal-width packed residuals can NEVER be pooled as dense!
-        _check_canonical_kv_provenance(v0_resid, label="v0_resid")
-        geometry, tag_layout, v0_guarded = _read_kv_meta_guarded(v0_resid)
+        runtime_causal_mask = bool(is_causal) and torch.compiler.is_compiling() and (compile_mask_future is not None)
+        strict_causal = bool(is_causal) and not runtime_causal_mask
+        v0_in_digestless = isinstance(v0_resid, _TaggedKVTensor) and not bool(getattr(v0_resid, "_kv_has_digest", True))
+        _check_canonical_kv_provenance(v0_resid, label="v0_resid", require_digest=strict_causal)
+        geometry, tag_layout, v0_guarded = _read_kv_meta_guarded(v0_resid, require_digest=strict_causal)
+        need_noncausal_guard = False
+        if strict_causal and isinstance(v0_resid, _TaggedKVTensor) and geometry is None and tag_layout is None:
+            raise ValueError(
+                f"Causal TopK v0_resid requires verified producer provenance "
+                f"(rejected stale or digestless tagged KV tensor, layout={getattr(v0_resid, 'v0_layout', None)!r})"
+            )
+        if runtime_causal_mask and isinstance(v0_resid, _TaggedKVTensor):
+            if (geometry is None and tag_layout is None) or v0_in_digestless:
+                need_noncausal_guard = True
+            else:
+                assert compile_mask_future is not None and v0_guarded is not None
+                comb_flag = torch.logical_or(
+                    compile_mask_future.all(), _compile_kv_flag(v0_resid, require_digest=True)
+                )
+                with torch._C.DisableTorchFunctionSubclass():
+                    v0_guarded = _guard_kv_tensor(v0_guarded, comb_flag)
         if v0_layout is not None and tag_layout is not None and v0_layout != tag_layout:
             raise ValueError(
                 f"Explicit v0_layout={v0_layout!r} conflicts with verified v0_resid layout={tag_layout!r}"
@@ -9045,8 +9141,10 @@ class FlashAttention3D(nn.Module, _RoPECacheMixin):
         assert v0_raw is not None
 
         if T <= 1 or topk_idx is None or topk_idx.numel() == 0:
-            if is_causal and layout is None and geometry is None:
+            if strict_causal and layout is None and geometry is None:
                 raise ValueError("Causal TopK v0_resid requires verified producer geometry or explicit v0_layout")
+            if runtime_causal_mask and layout is None and geometry is None:
+                need_noncausal_guard = True
             if layout == "packed_topk" or (geometry is not None and geometry[3] > 0):
                 raise ValueError("Packed v0_resid cannot be used without matching non-empty TopK indices")
             if geometry is not None and geometry[2] > 1 and geometry[3] == 0:
@@ -9056,6 +9154,8 @@ class FlashAttention3D(nn.Module, _RoPECacheMixin):
             elif layout == "dense" and geometry is not None:
                 if geometry[2] != 1 or geometry[3] != 0 or (geometry[0] is not None and geometry[0] != thw) or geometry[1] != R:
                     raise ValueError("Dense v0_resid geometry differs from the current grid")
+            if need_noncausal_guard and compile_mask_future is not None:
+                v0_raw = _guard_causal_mask_tensor(v0_raw, compile_mask_future.all())
             if layout == "dense":
                 if L_v0 != L_full:
                     raise ValueError(f"Dense v0_resid length {L_v0} != expected {L_full}")
@@ -9074,15 +9174,19 @@ class FlashAttention3D(nn.Module, _RoPECacheMixin):
             raise ValueError(f"topk_idx shape {tuple(topk_idx.shape)} != expected {(B, T - 1, 'k_eff')}")
         k_eff = int(topk_idx.shape[2])
         L_topk = L_pool + (T - 1) * k_eff
-        if is_causal and layout is None and geometry is None:
+        if strict_causal and layout is None and geometry is None:
             raise ValueError("Causal TopK v0_resid requires verified producer geometry or explicit v0_layout")
+        if runtime_causal_mask and layout is None and geometry is None:
+            need_noncausal_guard = True
         if geometry is not None and (geometry[3] or layout == "packed_topk"):
             if geometry != (thw, R, s, self.asym_kv_topk_k) or k_eff != min(geometry[3], HW):
                 raise ValueError("Packed v0_resid geometry differs from the current TopK layout")
             layout = "packed_topk"
         elif layout == "packed_topk":
-            if is_causal:
+            if strict_causal:
                 raise ValueError("Packed causal v0_resid requires verified producer geometry")
+            if runtime_causal_mask:
+                need_noncausal_guard = True
         elif geometry is not None and geometry[2] > 1 and geometry[3] == 0:
             if geometry != (thw, R, s, 0):
                 raise ValueError("Pooled v0_resid geometry differs from the current AsymKV layout")
@@ -9090,7 +9194,10 @@ class FlashAttention3D(nn.Module, _RoPECacheMixin):
         elif layout == "dense" and geometry is not None:
             if geometry[2] != 1 or geometry[3] != 0 or (geometry[0] is not None and geometry[0] != thw) or geometry[1] != R:
                 raise ValueError("Dense v0_resid geometry differs from the current grid")
+        if need_noncausal_guard and compile_mask_future is not None:
+            v0_raw = _guard_causal_mask_tensor(v0_raw, compile_mask_future.all())
         out_geom = (thw, R, s, self.asym_kv_topk_k if k_eff == min(self.asym_kv_topk_k, HW) else k_eff)
+        tag_digest = bool(strict_causal or (runtime_causal_mask and (not need_noncausal_guard) and (not v0_in_digestless)))
         if layout == "packed_topk":
             if L_v0 != L_topk:
                 raise ValueError(f"Packed v0_resid length {L_v0} != expected {L_topk}")
@@ -9101,7 +9208,7 @@ class FlashAttention3D(nn.Module, _RoPECacheMixin):
                 and tag_layout == "packed_topk"
             ):
                 return v0_guarded
-            return _tag_kv_tensor(v0_raw, geometry=out_geom, layout="packed_topk")
+            return _tag_kv_tensor(v0_raw, geometry=out_geom, layout="packed_topk", compute_digest=tag_digest)
         if layout == "dense":
             if L_v0 != L_full:
                 raise ValueError(f"Dense v0_resid length {L_v0} != expected {L_full}")
@@ -9109,9 +9216,12 @@ class FlashAttention3D(nn.Module, _RoPECacheMixin):
             if L_v0 != L_pool:
                 raise ValueError(f"Pooled v0_resid length {L_v0} != expected {L_pool}")
         elif L_v0 == L_topk and L_v0 != L_full:
-            if is_causal:
+            if strict_causal:
                 raise ValueError("Causal TopK v0_resid requires verified producer geometry")
-            return _tag_kv_tensor(v0_raw, geometry=out_geom, layout="packed_topk")
+            if runtime_causal_mask and compile_mask_future is not None:
+                v0_raw = _guard_causal_mask_tensor(v0_raw, compile_mask_future.all())
+                tag_digest = False
+            return _tag_kv_tensor(v0_raw, geometry=out_geom, layout="packed_topk", compute_digest=tag_digest)
 
         if L_v0 == L_pool:
             v0_pool = v0_raw
@@ -9132,9 +9242,19 @@ class FlashAttention3D(nn.Module, _RoPECacheMixin):
                 B, (T - 1) * k_eff
             )
             v0_topk = torch.gather(v0_full, 1, gather_idx[:, :, None, None].expand(-1, -1, H_v, D_v))
-            return _tag_kv_tensor(torch.cat((v0_pool, v0_topk), dim=1).contiguous(), geometry=out_geom, layout="packed_topk")
+            return _tag_kv_tensor(
+                torch.cat((v0_pool, v0_topk), dim=1).contiguous(),
+                geometry=out_geom,
+                layout="packed_topk",
+                compute_digest=tag_digest,
+            )
 
-        return _tag_kv_tensor(_v0_asym_topk_parent_fwd_v1(v0_pool, topk_idx, T, H, W, R, s), geometry=out_geom, layout="packed_topk")
+        return _tag_kv_tensor(
+            _v0_asym_topk_parent_fwd_v1(v0_pool, topk_idx, T, H, W, R, s),
+            geometry=out_geom,
+            layout="packed_topk",
+            compute_digest=tag_digest,
+        )
 
     def _can_use_s15(
         self,
@@ -9347,17 +9467,41 @@ class FlashAttention3D(nn.Module, _RoPECacheMixin):
         v0_validated_by_forward: bool = False,
         guard_output: bool = False,
         defer_compile_guard: bool = False,
+        compile_mask_future: torch.Tensor | None = None,
     ) -> torch.Tensor | None:
         """Shared `v0_resid` layout validation for both `forward()` and fused `_forward_from_qkv()`."""
         _validate_explicit_v0_layout(v0_layout)
         if v0_resid is None:
             return None
-        _check_canonical_kv_provenance(v0_resid, label="v0_resid")
+        runtime_causal_mask = (
+            bool(causal_flag) and torch.compiler.is_compiling() and (compile_mask_future is not None)
+        )
+        strict_causal = bool(causal_flag) and not runtime_causal_mask
+        v0_in_digestless = isinstance(v0_resid, _TaggedKVTensor) and not bool(getattr(v0_resid, "_kv_has_digest", True))
+        _check_canonical_kv_provenance(v0_resid, label="v0_resid", require_digest=strict_causal)
         if guard_output:
-            v0_geom, tag_layout, v0_guarded = _read_kv_meta_guarded(v0_resid)
+            v0_geom, tag_layout, v0_guarded = _read_kv_meta_guarded(v0_resid, require_digest=strict_causal)
         else:
-            v0_geom, tag_layout = _read_kv_meta(v0_resid, enforce_compile_runtime=not defer_compile_guard)
+            v0_geom, tag_layout = _read_kv_meta(
+                v0_resid, enforce_compile_runtime=not defer_compile_guard, require_digest=strict_causal
+            )
             v0_guarded = v0_resid
+        need_noncausal_guard = False
+        if strict_causal and isinstance(v0_resid, _TaggedKVTensor) and v0_geom is None and tag_layout is None:
+            raise ValueError(
+                f"Causal v0_resid requires verified producer provenance "
+                f"(rejected stale or digestless tagged KV tensor, layout={getattr(v0_resid, 'v0_layout', None)!r})"
+            )
+        if runtime_causal_mask and isinstance(v0_resid, _TaggedKVTensor):
+            if (v0_geom is None and tag_layout is None) or v0_in_digestless:
+                need_noncausal_guard = True
+            elif guard_output:
+                assert compile_mask_future is not None and v0_guarded is not None
+                comb_flag = torch.logical_or(
+                    compile_mask_future.all(), _compile_kv_flag(v0_resid, require_digest=True)
+                )
+                with torch._C.DisableTorchFunctionSubclass():
+                    v0_guarded = _guard_kv_tensor(v0_guarded, comb_flag)
         if v0_layout is not None and tag_layout is not None and v0_layout != tag_layout:
             raise ValueError(
                 f"Explicit v0_layout={v0_layout!r} conflicts with verified v0_resid layout={tag_layout!r}"
@@ -9371,20 +9515,35 @@ class FlashAttention3D(nn.Module, _RoPECacheMixin):
             if L_kv == L and (v0_eff_layout == "asym_pool" or (v0_geom is not None and v0_geom[2] > 1)):
                 raise ValueError("asym_pool value residual requires active asymmetric attention")
             if causal_flag and v0_eff_layout is None and v0_geom is None:
-                raise ValueError("Causal v0_resid requires verified producer layout or geometry")
+                if runtime_causal_mask:
+                    need_noncausal_guard = True
+                else:
+                    raise ValueError("Causal v0_resid requires verified producer layout or geometry")
             if causal_flag and v0_geom is not None and thw is not None and v0_geom[0] is not None:
                 if v0_geom[0] != thw or v0_geom[1] != int(n_prefix_tokens):
-                    raise ValueError("v0_resid geometry differs from current attention grid")
+                    if runtime_causal_mask:
+                        need_noncausal_guard = True
+                    else:
+                        raise ValueError("v0_resid geometry differs from current attention grid")
         elif not v0_validated_by_forward:
             # Direct `_forward_from_qkv(..., packed_topk=True)` entry: validate packed residual provenance!
             if causal_flag:
                 if v0_geom is None:
-                    raise ValueError("Causal packed_topk v0_resid requires verified producer geometry")
-                if thw is None or v0_geom != (thw, int(n_prefix_tokens), self.asym_kv_stride, self.asym_kv_topk_k):
-                    raise ValueError("Packed v0_resid geometry differs from the current TopK layout")
+                    if runtime_causal_mask:
+                        need_noncausal_guard = True
+                    else:
+                        raise ValueError("Causal packed_topk v0_resid requires verified producer geometry")
+                elif thw is None or v0_geom != (thw, int(n_prefix_tokens), self.asym_kv_stride, self.asym_kv_topk_k):
+                    if runtime_causal_mask:
+                        need_noncausal_guard = True
+                    else:
+                        raise ValueError("Packed v0_resid geometry differs from the current TopK layout")
             elif v0_eff_layout in ("dense", "asym_pool"):
                 raise ValueError(f"{v0_eff_layout} v0_resid cannot be blended directly into packed_topk values")
-        return _unwrap_kv_tensor(v0_guarded) if guard_output else v0_guarded
+        out_v0 = _unwrap_kv_tensor(v0_guarded) if guard_output else v0_guarded
+        if need_noncausal_guard and guard_output and out_v0 is not None and compile_mask_future is not None:
+            out_v0 = _guard_causal_mask_tensor(out_v0, compile_mask_future.all())
+        return out_v0
 
     def _forward_from_qkv(
         self,
@@ -9428,28 +9587,79 @@ class FlashAttention3D(nn.Module, _RoPECacheMixin):
             )
         )
         eff_causal_mask = bool(causal_flag or any_causal_mask)
+        runtime_causal_mask = (
+            (not causal_flag) and any_causal_mask and torch.compiler.is_compiling() and (slice_has_future is not None)
+        )
+        v0_in_digestless = isinstance(v0_resid, _TaggedKVTensor) and not bool(getattr(v0_resid, "_kv_has_digest", True))
+        if isinstance(k_flat, _TaggedKVTensor) or isinstance(v_flat, _TaggedKVTensor):
+            raise ValueError(
+                "_forward_from_qkv does not accept tagged external K/V tensors; "
+                "use forward(..., external_kv=(k, v)) instead"
+            )
         # Enforce physical packed/pooled frame causality on direct `_forward_from_qkv()` calls too!
+        rt_kv_guard_flag: torch.Tensor | None = None
         if packed_topk and eff_causal_mask:
             if thw is None or thw[0] <= 1:
-                raise ValueError("Packed TopK causal attention requires 3D grid_thw with T > 1")
-            allowed = self.asym_topk_causal_mask(thw, n_prefix_tokens, q_flat.device)
-            if allowed.shape[-2:] != (L, L_kv):
-                raise ValueError(
-                    f"Packed TopK KV length {L_kv} disagrees with expected {int(allowed.shape[-1])} for grid {thw}"
-                )
-            if not causal_flag and slice_has_future is not None:
-                allowed = allowed | slice_has_future
-            attn_mask = self._restrict_mask(attn_mask, allowed)
-        elif not packed_topk and L_kv != L and eff_causal_mask and thw is not None and thw[0] > 1:
-            allowed = self._frame_causal_mask(thw, n_prefix_tokens, q_flat.device, self.asym_kv_stride)
-            if allowed.shape[-2:] == (L, L_kv):
-                if not causal_flag and slice_has_future is not None:
-                    allowed = allowed | slice_has_future
-                attn_mask = self._restrict_mask(attn_mask, allowed)
+                if runtime_causal_mask and slice_has_future is not None:
+                    _rt_f = slice_has_future.all()
+                    q_flat = _guard_causal_mask_tensor(q_flat, _rt_f)
+                    k_flat = _guard_causal_mask_tensor(k_flat, _rt_f)
+                    v_flat = _guard_causal_mask_tensor(v_flat, _rt_f)
+                    rt_kv_guard_flag = _rt_f
+                else:
+                    raise ValueError("Packed TopK causal attention requires 3D grid_thw with T > 1")
+            else:
+                allowed = self.asym_topk_causal_mask(thw, n_prefix_tokens, q_flat.device)
+                if allowed.shape[-2:] != (L, L_kv):
+                    if runtime_causal_mask and slice_has_future is not None:
+                        _rt_f = slice_has_future.all()
+                        q_flat = _guard_causal_mask_tensor(q_flat, _rt_f)
+                        k_flat = _guard_causal_mask_tensor(k_flat, _rt_f)
+                        v_flat = _guard_causal_mask_tensor(v_flat, _rt_f)
+                        rt_kv_guard_flag = _rt_f
+                    else:
+                        raise ValueError(
+                            f"Packed TopK KV length {L_kv} disagrees with expected {int(allowed.shape[-1])} for grid {thw}"
+                        )
+                else:
+                    if not causal_flag and slice_has_future is not None:
+                        allowed = allowed | slice_has_future
+                    attn_mask = self._restrict_mask(attn_mask, allowed)
+        elif not packed_topk and L_kv != L and eff_causal_mask:
+            if thw is None or thw[0] <= 1:
+                if runtime_causal_mask and slice_has_future is not None:
+                    _rt_f = slice_has_future.all()
+                    q_flat = _guard_causal_mask_tensor(q_flat, _rt_f)
+                    k_flat = _guard_causal_mask_tensor(k_flat, _rt_f)
+                    v_flat = _guard_causal_mask_tensor(v_flat, _rt_f)
+                    rt_kv_guard_flag = _rt_f
+                else:
+                    raise ValueError(
+                        f"Causal FlashAttention3D with unequal L_q={L} and L_kv={L_kv} "
+                        f"requires 3D grid_thw with T > 1 (got thw={thw!r})"
+                    )
+            else:
+                allowed = self._frame_causal_mask(thw, n_prefix_tokens, q_flat.device, self.asym_kv_stride)
+                if allowed.shape[-2:] != (L, L_kv):
+                    if runtime_causal_mask and slice_has_future is not None:
+                        _rt_f = slice_has_future.all()
+                        q_flat = _guard_causal_mask_tensor(q_flat, _rt_f)
+                        k_flat = _guard_causal_mask_tensor(k_flat, _rt_f)
+                        v_flat = _guard_causal_mask_tensor(v_flat, _rt_f)
+                        rt_kv_guard_flag = _rt_f
+                    else:
+                        raise ValueError(
+                            f"Pooled causal KV length {L_kv} disagrees with expected {int(allowed.shape[-1])} for grid {thw}"
+                        )
+                else:
+                    if not causal_flag and slice_has_future is not None:
+                        allowed = allowed | slice_has_future
+                    attn_mask = self._restrict_mask(attn_mask, allowed)
         elif not packed_topk and L_kv == L and causal_flag and attn_mask is not None:
             allowed = self._dense_causal_mask(thw, n_prefix_tokens, L, q_flat.device)
             attn_mask = self._restrict_mask(attn_mask, allowed)
         # Validate `v0_resid` layout BEFORE unwrapping so fused QKV entry points cannot bypass checks!
+        v0_raw_in = v0_resid
         v0_resid = self._validate_v0_resid_layout(
             v0_resid,
             v0_layout=v0_layout,
@@ -9461,7 +9671,36 @@ class FlashAttention3D(nn.Module, _RoPECacheMixin):
             L_kv=L_kv,
             v0_validated_by_forward=_v0_validated_by_forward,
             guard_output=True,
+            compile_mask_future=slice_has_future if runtime_causal_mask else None,
         )
+        # If runtime mask/provenance guard was deferred on `v0_resid`, also tie `k_flat`/`v_flat`
+        # so `aot_eager` cannot DCE the guard when only returned KV is retained!
+        if runtime_causal_mask and v0_raw_in is not None and slice_has_future is not None:
+            _v0_rt_f: torch.Tensor | None = None
+            if isinstance(v0_raw_in, _TaggedKVTensor):
+                v0_g, v0_l = _read_kv_meta(v0_raw_in, enforce_compile_runtime=False, require_digest=False)
+                v0_geom_bad = False
+                if not packed_topk:
+                    if v0_g is not None and thw is not None and v0_g[0] is not None:
+                        v0_geom_bad = (v0_g[0] != thw) or (v0_g[1] != int(n_prefix_tokens))
+                elif not _v0_validated_by_forward:
+                    v0_geom_bad = (
+                        v0_g is None
+                        or thw is None
+                        or v0_g != (thw, int(n_prefix_tokens), self.asym_kv_stride, self.asym_kv_topk_k)
+                    )
+                if v0_in_digestless or (v0_g is None and v0_l is None) or v0_geom_bad:
+                    _v0_rt_f = slice_has_future.all()
+                else:
+                    _v0_rt_f = torch.logical_or(
+                        slice_has_future.all(), _compile_kv_flag(v0_raw_in, require_digest=True)
+                    )
+            elif v0_layout is None or packed_topk:
+                _v0_rt_f = slice_has_future.all()
+            if _v0_rt_f is not None:
+                k_flat = _guard_causal_mask_tensor(k_flat, _v0_rt_f)
+                v_flat = _guard_causal_mask_tensor(v_flat, _v0_rt_f)
+                rt_kv_guard_flag = _v0_rt_f if rt_kv_guard_flag is None else torch.logical_and(rt_kv_guard_flag, _v0_rt_f)
 
         def returned_kv(k_ret: torch.Tensor, v_ret: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
             # Keep the two-tensor API, preserving producer geometry/layout across safe transforms.
@@ -9473,9 +9712,24 @@ class FlashAttention3D(nn.Module, _RoPECacheMixin):
             else:
                 geom = None
                 layout = "dense"
+            if rt_kv_guard_flag is not None:
+                k_ret = _guard_causal_mask_tensor(k_ret, rt_kv_guard_flag)
+                v_ret = _guard_causal_mask_tensor(v_ret, rt_kv_guard_flag)
+            # Never emit causal digests onto returned KV when a non-causal or compile-deferred call
+            # consumed `v0_resid` (prevents stale/digestless V0 aliases from acquiring fresh digests!).
+            noncausal_v0_consumed = (
+                (v0_raw_in is not None) and (not causal_flag) and ((not any_causal_mask) or runtime_causal_mask)
+            )
+            if noncausal_v0_consumed:
+                k_need_digest = False
+                v_need_digest = False
+            else:
+                causal_eligible = bool(self.is_causal or getattr(self, "_kv_causal_eligible", False))
+                k_need_digest = bool(eff_causal_mask or causal_eligible)
+                v_need_digest = bool(eff_causal_mask or (causal_eligible and v0_raw_in is None))
             return (
-                _tag_kv_tensor(k_ret, geometry=geom, layout=layout),
-                _tag_kv_tensor(v_ret, geometry=geom, layout=layout),
+                _tag_kv_tensor(k_ret, geometry=geom, layout=layout, compute_digest=k_need_digest),
+                _tag_kv_tensor(v_ret, geometry=geom, layout=layout, compute_digest=v_need_digest),
             )
 
         use_triton = (self.backend != "pytorch") and _HAS_TRITON and q_flat.is_cuda
@@ -9692,61 +9946,126 @@ class FlashAttention3D(nn.Module, _RoPECacheMixin):
             )
             k_for_sdpa: torch.Tensor = k
             v_for_sdpa: torch.Tensor = v
+            ext_ret_guard_flag: torch.Tensor | None = None
             if causal_req or any_causal_mask:
+                rt_mask_ext = (
+                    (not causal_req) and any_causal_mask and torch.compiler.is_compiling() and (slice_has_future is not None)
+                )
+                req_dig_ext = not rt_mask_ext
                 # Validate BOTH k and v independently (never allow one tagged tensor to stamp
                 # provenance onto an untagged peer!).
-                _check_canonical_kv_provenance(k, label="external_kv[0]")
-                _check_canonical_kv_provenance(v, label="external_kv[1]")
-                k_geometry, k_layout, k_guarded = _read_kv_meta_guarded(k)
-                v_geometry, v_layout, v_guarded = _read_kv_meta_guarded(v)
+                _check_canonical_kv_provenance(k, label="external_kv[0]", require_digest=req_dig_ext)
+                _check_canonical_kv_provenance(v, label="external_kv[1]", require_digest=req_dig_ext)
+                k_geometry, k_layout, k_guarded = _read_kv_meta_guarded(k, require_digest=req_dig_ext)
+                v_geometry, v_layout, v_guarded = _read_kv_meta_guarded(v, require_digest=req_dig_ext)
                 assert k_guarded is not None and v_guarded is not None
                 k_for_sdpa = k_guarded
                 v_for_sdpa = v_guarded
+                need_ext_noncausal = False
+                if rt_mask_ext:
+                    assert slice_has_future is not None
+                    for _tk, _is_k in ((k, True), (v, False)):
+                        if isinstance(_tk, _TaggedKVTensor) and not bool(getattr(_tk, "_kv_has_digest", True)):
+                            need_ext_noncausal = True
+                        elif isinstance(_tk, _TaggedKVTensor):
+                            _cflag = torch.logical_or(
+                                slice_has_future.all(), _compile_kv_flag(_tk, require_digest=True)
+                            )
+                            ext_ret_guard_flag = (
+                                _cflag if ext_ret_guard_flag is None else torch.logical_and(ext_ret_guard_flag, _cflag)
+                            )
+                            with torch._C.DisableTorchFunctionSubclass():
+                                if _is_k:
+                                    k_for_sdpa = _guard_kv_tensor(k_for_sdpa, _cflag)
+                                else:
+                                    v_for_sdpa = _guard_kv_tensor(v_for_sdpa, _cflag)
                 k_has_meta = (k_geometry is not None) or (k_layout is not None)
                 v_has_meta = (v_geometry is not None) or (v_layout is not None)
                 if not (k_has_meta and v_has_meta):
-                    raise ValueError("Causal packed external_kv requires producer geometry on both k and v")
-                if k_geometry != v_geometry:
-                    raise ValueError("Conflicting external_kv geometry")
-                if k_layout != v_layout:
-                    raise ValueError("Conflicting external_kv layout")
-                geometry = k_geometry
-                kv_layout = k_layout
-                # Detect dense producer geometry independently of consumer `thw` (U-FV3-99) so a
-                # gridless causal query reusing dense 5D KV preserves strict token causality.
-                is_dense_geom = (
-                    geometry is not None
-                    and geometry[2] == 1
-                    and geometry[3] == 0
-                    and kv_layout in (None, "dense")
-                )
-                if geometry is not None and not is_dense_geom:
-                    grid, prefix, stride, topk = geometry
-                    if grid != thw or prefix != n_prefix_tokens:
-                        raise ValueError("Packed external_kv grid or prefix differs from the query")
-                    allowed = self._frame_causal_mask(grid, prefix, x.device, stride, topk)
-                    if allowed.shape[-2:] != (L, k.shape[1]) or k.shape[1] != v.shape[1]:
-                        raise ValueError("Packed external_kv lengths disagree with producer geometry")
-                    if not causal_req and slice_has_future is not None:
-                        allowed = allowed | slice_has_future
-                    attn_mask = self._restrict_mask(attn_mask, allowed)
-                elif (
-                    L != k.shape[1]
-                    or L != v.shape[1]
-                    or kv_layout in ("packed_topk", "asym_pool")
-                    or (not is_dense_geom and kv_layout != "dense")
-                ):
-                    # Reject ANY ambiguous untagged causal external_kv (both 5D and gridless!)
-                    # so equal-width packed KV can NEVER leak future frames after tag loss.
-                    raise ValueError("Causal packed external_kv requires producer geometry")
+                    if rt_mask_ext:
+                        need_ext_noncausal = True
+                    else:
+                        raise ValueError("Causal packed external_kv requires producer geometry on both k and v")
+                elif k_geometry != v_geometry:
+                    if rt_mask_ext:
+                        need_ext_noncausal = True
+                    else:
+                        raise ValueError("Conflicting external_kv geometry")
+                elif k_layout != v_layout:
+                    if rt_mask_ext:
+                        need_ext_noncausal = True
+                    else:
+                        raise ValueError("Conflicting external_kv layout")
+                if need_ext_noncausal:
+                    assert slice_has_future is not None
+                    _nc_f = slice_has_future.all()
+                    k_for_sdpa = _guard_causal_mask_tensor(_unwrap_kv_tensor(k_for_sdpa), _nc_f)
+                    v_for_sdpa = _guard_causal_mask_tensor(_unwrap_kv_tensor(v_for_sdpa), _nc_f)
+                    ext_ret_guard_flag = _nc_f
                 else:
-                    if is_dense_geom and thw is not None:
-                        grid, prefix, _, _ = geometry
-                        if (grid is not None and grid != thw) or prefix != n_prefix_tokens:
-                            raise ValueError("Dense external_kv grid or prefix differs from the query")
-                    if causal_req and attn_mask is not None:
-                        allowed = self._dense_causal_mask(thw, n_prefix_tokens, L, x.device)
-                        attn_mask = self._restrict_mask(attn_mask, allowed)
+                    geometry = k_geometry
+                    kv_layout = k_layout
+                    # Detect dense producer geometry independently of consumer `thw` (U-FV3-99) so a
+                    # gridless causal query reusing dense 5D KV preserves strict token causality.
+                    is_dense_geom = (
+                        geometry is not None
+                        and geometry[2] == 1
+                        and geometry[3] == 0
+                        and kv_layout in (None, "dense")
+                    )
+                    if geometry is not None and not is_dense_geom:
+                        grid, prefix, stride, topk = geometry
+                        if grid != thw or prefix != n_prefix_tokens:
+                            if rt_mask_ext and slice_has_future is not None:
+                                _nc_f = slice_has_future.all()
+                                k_for_sdpa = _guard_causal_mask_tensor(_unwrap_kv_tensor(k_for_sdpa), _nc_f)
+                                v_for_sdpa = _guard_causal_mask_tensor(_unwrap_kv_tensor(v_for_sdpa), _nc_f)
+                                ext_ret_guard_flag = _nc_f
+                            else:
+                                raise ValueError("Packed external_kv grid or prefix differs from the query")
+                        else:
+                            allowed = self._frame_causal_mask(grid, prefix, x.device, stride, topk)
+                            if allowed.shape[-2:] != (L, k.shape[1]) or k.shape[1] != v.shape[1]:
+                                if rt_mask_ext and slice_has_future is not None:
+                                    _nc_f = slice_has_future.all()
+                                    k_for_sdpa = _guard_causal_mask_tensor(_unwrap_kv_tensor(k_for_sdpa), _nc_f)
+                                    v_for_sdpa = _guard_causal_mask_tensor(_unwrap_kv_tensor(v_for_sdpa), _nc_f)
+                                    ext_ret_guard_flag = _nc_f
+                                else:
+                                    raise ValueError("Packed external_kv lengths disagree with producer geometry")
+                            else:
+                                if not causal_req and slice_has_future is not None:
+                                    allowed = allowed | slice_has_future
+                                attn_mask = self._restrict_mask(attn_mask, allowed)
+                    elif (
+                        L != k.shape[1]
+                        or L != v.shape[1]
+                        or kv_layout in ("packed_topk", "asym_pool")
+                        or (not is_dense_geom and kv_layout != "dense")
+                    ):
+                        if rt_mask_ext and slice_has_future is not None:
+                            _nc_f = slice_has_future.all()
+                            k_for_sdpa = _guard_causal_mask_tensor(_unwrap_kv_tensor(k_for_sdpa), _nc_f)
+                            v_for_sdpa = _guard_causal_mask_tensor(_unwrap_kv_tensor(v_for_sdpa), _nc_f)
+                            ext_ret_guard_flag = _nc_f
+                        else:
+                            # Reject ANY ambiguous untagged causal external_kv (both 5D and gridless!)
+                            # so equal-width packed KV can NEVER leak future frames after tag loss.
+                            raise ValueError("Causal packed external_kv requires producer geometry")
+                    else:
+                        if is_dense_geom and thw is not None:
+                            grid, prefix, _, _ = geometry
+                            if (grid is not None and grid != thw) or prefix != n_prefix_tokens:
+                                if rt_mask_ext and slice_has_future is not None:
+                                    _nc_f = slice_has_future.all()
+                                    k_for_sdpa = _guard_causal_mask_tensor(_unwrap_kv_tensor(k_for_sdpa), _nc_f)
+                                    v_for_sdpa = _guard_causal_mask_tensor(_unwrap_kv_tensor(v_for_sdpa), _nc_f)
+                                    ext_ret_guard_flag = _nc_f
+                                else:
+                                    raise ValueError("Dense external_kv grid or prefix differs from the query")
+                        if causal_req and attn_mask is not None:
+                            allowed = self._dense_causal_mask(thw, n_prefix_tokens, L, x.device)
+                            attn_mask = self._restrict_mask(attn_mask, allowed)
             k_raw = _unwrap_kv_tensor(k_for_sdpa)
             v_raw = _unwrap_kv_tensor(v_for_sdpa)
             assert k_raw is not None and v_raw is not None
@@ -9764,6 +10083,24 @@ class FlashAttention3D(nn.Module, _RoPECacheMixin):
                 out_dim = self.d_model if self.wo is not None else self.d_attn
                 out = out.view(B, thw[0], thw[1], thw[2], out_dim)
             if return_kv:
+                if ext_ret_guard_flag is not None:
+                    # Tie returned `(k, v)` to the runtime mask guard so `aot_eager` cannot DCE it
+                    # when the caller discards `out` and retains only returned KV! Never emit fresh
+                    # digests onto returned KV from a compile-deferred non-causal `external_kv` call.
+                    def _guard_ret_ext(orig_t: torch.Tensor) -> torch.Tensor:
+                        raw_g = _guard_causal_mask_tensor(_unwrap_kv_tensor(orig_t), ext_ret_guard_flag)
+                        if isinstance(orig_t, _TaggedKVTensor) and not getattr(orig_t, "_kv_invalidated", False):
+                            return _tag_kv_tensor(
+                                raw_g,
+                                geometry=getattr(orig_t, "_topk_geometry", None),
+                                layout=getattr(orig_t, "v0_layout", None),
+                                orig_shape=getattr(orig_t, "_orig_shape", None),
+                                axis_perm=getattr(orig_t, "_axis_perm", None),
+                                compute_digest=False,
+                            )
+                        return raw_g
+
+                    return out, (_guard_ret_ext(k), _guard_ret_ext(v))
                 return out, (k, v)
             return out
 
@@ -9805,6 +10142,9 @@ class FlashAttention3D(nn.Module, _RoPECacheMixin):
             )
         )
         eff_causal = bool(causal_req or any_causal_mask)
+        rt_mask_fwd = (
+            (not causal_req) and any_causal_mask and torch.compiler.is_compiling() and (slice_has_future is not None)
+        )
         self._validate_v0_resid_layout(
             v0_resid,
             v0_layout=v0_layout,
@@ -9816,6 +10156,7 @@ class FlashAttention3D(nn.Module, _RoPECacheMixin):
             L_kv=L_kv_cur,
             v0_validated_by_forward=bool(use_asym and use_topk),
             defer_compile_guard=True,
+            compile_mask_future=slice_has_future if rt_mask_fwd else None,
         )
         eff_v0_resid = v0_resid
         if use_asym:
@@ -9850,6 +10191,7 @@ class FlashAttention3D(nn.Module, _RoPECacheMixin):
                         mode=self.asym_kv_v0_resid_mode,
                         v0_layout=v0_layout,
                         is_causal=eff_causal,
+                        compile_mask_future=slice_has_future if rt_mask_fwd else None,
                     )
             else:
                 if causal_req or any_causal_mask:
@@ -9862,6 +10204,16 @@ class FlashAttention3D(nn.Module, _RoPECacheMixin):
                     kv_cos_sin = self._get_asym_kv_rope(thw, x_flat.device, stride=self.asym_kv_stride, t_offset=0)
             k_flat = self.wk(x_kv)
             v_flat = self.wv(x_kv)
+            if (
+                use_topk
+                and rt_mask_fwd
+                and isinstance(v0_resid, _TaggedKVTensor)
+                and bool(getattr(v0_resid, "_kv_has_digest", True))
+                and slice_has_future is not None
+            ):
+                _topk_v0_f = torch.logical_or(slice_has_future.all(), _compile_kv_flag(v0_resid, require_digest=True))
+                k_flat = _guard_causal_mask_tensor(k_flat, _topk_v0_f)
+                v_flat = _guard_causal_mask_tensor(v_flat, _topk_v0_f)
         else:
             # SDPA disables its causal flag for explicit masks, including
             # full-width masks that forced a fallback from asymmetric KV.

@@ -9123,6 +9123,7 @@ class VOSHybridBlock(nn.Module):
                 backend=hyena_backend,
                 **fa_extra,
             )
+            self.mixer._kv_causal_eligible = bool(causal_temporal)
             self._fa_accepts_salience = bool(
                 int(asym_kv_topk_k) > 0
                 and "salience_map" in inspect.signature(self.mixer.forward).parameters
