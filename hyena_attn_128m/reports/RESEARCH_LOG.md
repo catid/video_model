@@ -4109,3 +4109,21 @@ _(Live Fleet — Host 1 `acorn` upgrading & rebooting onto `7.0.0-48-generic` af
   - **`zt488_soup3_eq`** (`1/3 #510 + 1/3 #513 + 1/3 #505`): **`5-DS 78.7490%` (`+0.2859pp > #510`)** | `3-STD 77.9778%` | `D17 81.7298%` | **`MOSE 68.5598%` (`+0.4542pp > #513`)** | `YT 83.6437%` | `AL1 81.8036%` | `AL2 78.0082%` | SHA `ba428c63aa24eaaaca6014673280bbe645a509639da740bf5feb19d7bc125470`
   - **`zt488_soup4_eq`** (`1/4 #510 + 1/4 #513 + 1/4 #505 + 1/4 #507`): **`5-DS 78.7285%`** | `3-STD 77.9563%` | `D17 81.9131%` | `MOSE 68.2773%` | **`YT 83.6784%`** | `AL1 81.7428%` | **`AL2 78.0311%`** | SHA `224c000e5e5cf5d862556e0328387323d61280a4ae476294b9ad025558105b5b`
   - **`zt488_soup5_eq`** (`1/5 #510+#513+#505+#507+#501`): **`5-DS 78.7477%`** | **`3-STD 77.9996%`** | **`D17 82.1424%`** | `MOSE 68.2519%` | `YT 83.6045%` | **`AL1 81.8055%`** | `AL2 77.9342%` | SHA `af10345a0c89284b1cb4d437960993f0948ca2f05a89d8bb634b06dabf33e9f9`
+
+### Finding #400: `acorn_a #522` (`R163`, `6h 2G` Wave-50 Gen-5 `#500` S2 `l2sp=0.08 s31415`) — **`5-DS 79.5457%`** (`-0.0116pp` vs `#514` `s4096` `79.5573%`), 2nd Independent-Seed Gold Donor Confirming `~79.55%` `l2sp=0.08` Peak!
+- **Host / Run**: `acorn.stratabaremetal.com` (`2×` RTX PRO 6000 Blackwell 96 GB, `server_2g`), `/home/catid/distill_vos_env/runs/r163_w50_vnorm_47a_s2_r500_l2sp008_6h_s31415_2g`
+- **Config / Donor**: Gen-5 `#500` (`R140` `12h 4G` S1 Foundation, `5-DS 78.9139%`) -> `6h 2G` S2 (`mose:3.5`, `al55`, `tstop50`, `T=8`, `hc=0`, `l2sp=0.08`, `seed=31415`, exact `#514` parity)
+- **Result (`winner=swa_85`, `sel=79.6600%`, `EC=0`)**:
+  - **`5-DS = 79.5457%`** (`-0.0116pp` vs `#514` `l2sp=0.08 s4096` `79.5573%`, `+0.0266pp > #512` `l2sp=0.05`, `+0.1559pp > #518` `l2sp=0.12`, `+0.6318pp > #500` S1)
+  - `3-STD = 78.7021%` | **`D17 = 82.6222%`** | `MOSE = 69.2742%` | `YT = 84.2099%` | `AL1 = 82.6298%` | `AL2 = 78.9926%` | `fps5 = 26.58`
+  - `11,999` steps (`95,992` clips, `4.44 c/s`, `compile 492.69s`, `ssr=1`, `nan_skips=0`, `485` rows `metrics.jsonl`, `0` NaN/Inf)
+- **Forensic Audit (`5/5` Ckpts `Wave-47A strict=True OK`, `step=11,999`, `0` bad tensors, `1,547` keys) — Verbatim `9/9` SHA-256**:
+  - `best.ckpt`: `794b42a29319bcdb202a26aee6dc78e1015d15fa11071815219f7ab0d7302188`
+  - `last.ckpt`: `cabf6e8e04783f617afd1a1ca7f762265f69299f33e17b8e61791e5953bd26c6` (HELD pending `@auditor` PASS)
+  - `summary.json`: `6bccdec01cd5c3700069c5dc0f13a4543f95c8ff2f8cc2a767f0953191919d19`
+  - `resolved_config.json`: `65a02c2d0d40639dc546d807e3720263e317061127d71be58444a6d3194f105f`
+  - `effective_config.yaml`: `03b63ff097cbf09fac0bb1907ede041e59cb52f7da2b5bb8c37c7cf5d91c8c25`
+  - `metrics.jsonl`: `0e2bcc4a628209bc0c441a3a6dbd7c747af71d39c3ae18b7bb1fb1d8005a3439`
+  - `ema_soup_candidates/power_s015.ckpt`: `0f238087ea0f9f8ea9957efb7c51a8afa3cf36bf64b8c49f44df8bce0622ba47`
+  - `ema_soup_candidates/swa_85.ckpt`: `b792d3b41ebff6dd00799eb42689fc013c00ed5526347fbb451e8ccab221bffd`
+  - `ema_soup_candidates/swa_90.ckpt`: `12c2f362315720b99451a32497199723ad8c7cffa9ddfbe9875033e4de915700`
