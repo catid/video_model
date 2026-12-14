@@ -4246,3 +4246,20 @@ _(Live Fleet — Host 1 `acorn` upgrading & rebooting onto `7.0.0-48-generic` af
 - **Full `5-DS` (`384p` standard eval)**:
   - **`zt488_soup4_gold_eq`** (`1/4 (#526+#510+#513+#505)`): **`5-DS 78.6787%`** | `3-STD 77.8433%` | `D17 81.6711%` | `MOSE 68.0910%` | **`YT 83.7679%`** | **`AL1 81.8799%`** | `AL2 77.9839%` | SHA `c6838d2dfc6e18e4850dbfa6c65ead1e694d0aa79f435ebe5b968856deeab7bb`
   - **`zt488_soup3_6h_eq`** (`1/3 (#526+#510+#513)`): `5-DS 78.6088%` | `3-STD 77.7615%` | `D17 81.6225%` | `MOSE 67.9668%` | `YT 83.6954%` | `AL1 81.8215%` | `AL2 77.9380%` | SHA `3b7ed32f1fad8b81744548a08cf082e80a5fd3b413b0cc1d327a86f6c685db59`
+
+### Finding #410: `foureyes_4g #528` (`R169`, `4h 4G` Gen-6 `#521` S2 `mose:4.0,al50 l2sp=0.05 s1337`) — **`5-DS 79.4722%`** (`#2 4G` S2), **NEW ALL-TIME SINGLE-MODEL `AL1 82.8235%` WR** (`sel 80.0330%`)!
+- **Host / Run**: `foureyes` (`4×` RTX PRO 6000 Blackwell 96 GB Max-Q), `/home/catid/distill_vos_env/runs/r169_w50_vnorm_47a_s2_r521_mose4_l2sp005_4h_s1337_4g`
+- **Result (`winner=raw`, `sel=80.0330%`, `EC=0`)**:
+  - **`5-DS = 79.4722%`** (`-0.0492pp` vs `#525` `79.5214%`, `+0.1076pp > #519`, `+0.2754pp > #521` S1)
+  - **`AL1 = 82.8235%`** (**NEW ALL-TIME SINGLE-MODEL `AL1` WR**) | `AL2 = 79.2647%` | `D17 = 82.8335%` | `MOSE = 68.0312%` | `YT = 84.4081%` | `3-STD = 78.4243%` | `fps5 = 64.53`
+  - `14,875` steps (`119,000` clips, `8.26 c/s`, `compile 426.31s`, `ssr=1`, `nan_skips=0`, `598` rows `metrics.jsonl`, `0` NaN/Inf)
+- **Forensic Audit (`5/5` Ckpts `Wave-47A strict=True OK`, `step=14,875`, `0` bad tensors, `1,547` keys) — Verbatim `9/9` SHA-256**:
+  - `best.ckpt`: `60e7a9dffd55123a0b80fdfe93fbb26e6b0ac52754071b8c3087d53710f66539`
+  - `last.ckpt`: `a65f8ebbca4d2586518cc1cdff2315b37300bffadcee1580822a739342872a8b` (HELD pending `@auditor` PASS)
+  - `summary.json`: `5d59de119ae4e738ac87deca60162e6c28a5c6697f4a4f9977aaa5286dc878d2`
+  - `resolved_config.json`: `2ba81c666ef52db88066b5467d3e7f2efb4a7ec144bef49cc06ffa8367b33e8c`
+  - `effective_config.yaml`: `0f32edec5ec12e04fedb379647cf2c3dad4241e8ff367786dc86b6dc3a1a1840`
+  - `metrics.jsonl`: `42ea6a29b681ac7f2f6fee12598aeb3751916337449ff86016d70741b926614d`
+  - `ema_soup_candidates/power_s015.ckpt`: `34ebfe95854316ddf6959c5ba26c44a80dcd03f59801f4f6b21be61039c89488`
+  - `ema_soup_candidates/swa_85.ckpt`: `b7d8097f704f6892119ce4e4089082dc21166c19f12f2b7486d1ce2eeff5ad22`
+  - `ema_soup_candidates/swa_90.ckpt`: `82b05a56b8eb12431761a75dfec792f011b487c9263ae3781ab7fecba60c179e`
