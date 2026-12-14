@@ -4168,3 +4168,13 @@ _(Live Fleet — Host 1 `acorn` upgrading & rebooting onto `7.0.0-48-generic` af
   - `ema_soup_candidates/power_s015.ckpt`: `9d81672954f0f23096a6a2913c3d8227567d0316883e59806ae60f4decd3b91d`
   - `ema_soup_candidates/swa_90.ckpt`: `2c0c3fc4f9cf522ad8a5bde7ab6c30e482207968a550ea2f1740dbcea46882d1`
   - `ema_soup_candidates/power_s03.ckpt`: `abc18abc41c41bd7dabc86a92fc111088ad3cbe18176e89ed8da6bb4723dcbe9`
+
+### Finding #404: `zt_r511_local_v1` (`cashew 2G`, `100%` ZT Gen-5 `#511` Intra-Basin S2 Linear Soups) — `zt511_soup2_008_eq` `5-DS 78.3798%` (`MOSE 68.1744%`!), `zt511_soup3_eq` `5-DS 78.3650%`
+- **Dir**: `cashew:/home/catid/distill_vos_env/soups/zt_r511_local_v1/` (`summary.json` SHA `56e12c6cee3ef67f9d261d204f6bdcffd57efe81fc3d2de73ce2570c0d6beb3a`)
+- **Donors (all `@auditor`-certified `100%` ZT PURE, `129,019,634` params, `Wave-47A strict=True`, `0` non-finite, FP32 linear average)**:
+  - `#516`: `ema_soup_candidates/power_s03.ckpt['ema_model']` (`step=12,591`, SHA `85ec33d815384834bc27521bb7d6aa16e1983db43358e4709c353c46a4a6e503`)
+  - `#523`: `ema_soup_candidates/power_s03.ckpt['ema_model']` (`step=12,673`, SHA `abc18abc41c41bd7dabc86a92fc111088ad3cbe18176e89ed8da6bb4723dcbe9`)
+  - `#520`: `last.ckpt['model']` (`step=12,588`, SHA `b3d1d13d28cb36517afed8320a8985feee0eaaa8729d614dc3e318b307fc3e3a`)
+- **Full `5-DS` (`384p` standard eval)**:
+  - **`zt511_soup2_008_eq`** (`1/2 #516 + 1/2 #523`): **`5-DS 78.3798%`** | `3-STD 77.3205%` | `D17 80.8769%` | **`MOSE 68.1744%`** | `YT 82.9102%` | `AL1 81.7792%` | `AL2 78.1583%` | SHA `9975da8950573ea688dcb876085914fa87be16ba8f8c3038ad1beefeda9f4475`
+  - **`zt511_soup3_eq`** (`1/3 (#516+#523+#520)`): **`5-DS 78.3650%`** | `3-STD 77.2884%` | `D17 81.0149%` | `MOSE 67.6087%` | `YT 83.2418%` | `AL1 81.7971%` | `AL2 78.1624%` | SHA `87e76c56964d135bcc3e7ddbc7bc39a6228446610954097645232227c1a52926`
