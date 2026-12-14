@@ -1,0 +1,810 @@
+"""G63B-PR2I-G62-128M-O1-CUDAGraph-FPS-SM103 v2.
+
+Put the pinned PR-2I src on PYTHONPATH. The benchmark uses the marker-free
+sim_live_walnut_pr2i checkout and --bench --warmup 32 --iters 128.
+
+    with build_pr2i_128m_o1_cudagraph_streamer(student.eval()) as stream:
+        prompt_output = stream.reset(rgb0, mask0)
+        output = stream.step(rgb1)
+        saved = output["mask_logits"].clone()
+
+One immutable model, device, CUDA stream and geometry per instance. Inputs
+are normalized RGB [1,3,H,W], with [1,K,H,W] masks. K=1 or 2 independently
+conditioned objects run along the batch axis. Outputs are borrowed until
+the next call, with shapes [1,1,K,H,W] and [1,1,K]. First reset prepares
+all CUDA graphs including the short prefixes. State is bounded at 16 slots.
+"""
+from __future__ import annotations
+
+import argparse
+from copy import copy
+import gc
+import hashlib
+import importlib.util
+import json
+import math
+import os
+from pathlib import Path
+import re
+import statistics
+import subprocess
+import sys
+import tempfile
+import time
+
+import torch
+
+_WAVE = "G63B-PR2I-G62-128M-O1-CUDAGraph-FPS-SM103"
+_VERSION = "v2"
+_COMMIT = "b920b5e87d2b0d5c9c77d8aea907c2b636063322"
+_MODULE = Path(__file__).resolve()
+_TESTS = _MODULE.parent / "tests" / ("test_" + _MODULE.name)
+_REPO = _MODULE.parents[2]
+_ROOT = _REPO.parent
+_WORK = _ROOT / "cache/tmp_g63b"
+_SIM = _WORK / "sim_live_walnut_pr2i"
+_SRC = _ROOT / "cache/walnut_pr2i_src/src"
+BENCH_JSON = _ROOT / "walnut_h4k4_runs/g63b_pr2i_g62_128m_o1_cudagraph_fps_gb300_bench.json"
+_PRESET = "corrgdn2_2h2g4a_asym_mfbank_fast2tap_v2_slimb_hprefp8_ic2_2048_l8"
+_SEED = 6362
+_LOGITS = ("mask_logits", "occ_logits", "qm_coarse_logits")
+_TARGETS = {512: (225, 4.44), 1024: (85, 11.76)}
+
+if __name__ == "__main__":
+    sys.path.insert(0, str(_REPO))
+    if importlib.util.find_spec("second_opt") is None:
+        sys.path.insert(0, str(_SIM / "src" if (_SIM / "src").is_dir() else _SRC))
+
+from gb300_speedup_lab.walnut_h4k4_lab import g62_pr2i_stage3_realsoup_repin_sm103 as g62
+
+SOUP7 = g62.SOUP7
+_sha = g62.g57._sha
+
+
+def _verify(allow_live_repo=True):
+    if g62._VERSION != "v1" or g62._COMMIT != _COMMIT:
+        raise RuntimeError("requires G62 v1 for PR-2I")
+    g62.verify_pr2i_stage3_hashes(_COMMIT, allow_live_repo=allow_live_repo)
+    return g62.g57._source()
+
+
+def _provider():
+    from gb300_speedup_lab.walnut_h4k4_lab import g28_128m_o1_stream_sm103 as g28
+    return g28
+
+
+def _eval_path(root):
+    path = root.parent / "results_vos/eval_vos_streaming.py"
+    g62.g57.g55._check_digest("PR-2I evaluator", path,
+                              "59e2f02bfe918ec32b88988fca10c90dae511ddb9d815649496cde7df720bcb7")
+    return path
+
+
+def files_sha256(checkpoint=SOUP7):
+    """Include all PR-2I sources, G62's providers and the actual inference stack."""
+    root = _verify()
+    hashes = g62.files_sha256(checkpoint)
+    hashes["g62"] = hashes.pop("module")
+    hashes["g62_tests"] = hashes.pop("tests")
+    g51, _, g53, _ = g62.g57._providers()
+    paths = dict(module=_MODULE, tests=_TESTS, eval_vos_streaming=_eval_path(root),
+                 g28=Path(_provider().__file__), g51=Path(g51.__file__), g53=Path(g53.__file__),
+                 g46=Path(g51.g46.__file__), g49=Path(g51.g49.__file__))
+    for name in ("stateful_streaming_128m", "phase7_128m_online_distill",
+                 "alf_and_query_mask_dropin", "looped_moe_128m", "ptx_barrier_scan"):
+        paths[name] = _MODULE.with_name(name + ".py")
+    hashes.update({key: _sha(p) for key, p in paths.items()})
+    return hashes
+
+
+def _student(device, size):
+    # Same SlimB+IC2 overrides as G34/G54. Mount the evaluator's native
+    # QM-K2 from the outset. The carry rule is not a state_dict tensor.
+    from second_opt.vos import models
+    from second_opt.vos.sm103_speedups import query_mask_k2_sm103 as qm
+
+    backend = "triton" if torch.device(device).type == "cuda" else "pytorch"
+    model = models.build_vos_model(
+        _PRESET, d_model=1024, d_ff=5120, kernel_groups=128, img_size=size, t_len=16,
+        causal_temporal=True, spatial_temporal_mode="2d_plus_1d_causal", num_registers=0,
+        delta_num_anchors=0, mfbank_causal_best=True, ic2_causal_proto=True,
+        hyena_backend=backend, grad_checkpoint=False)
+    qm.patch_walnut_h4k4_query_mask_k2(model, strict_pattern=False, iter1_aux=False)
+    return model.to(device)
+
+
+def _load_eval(path, device):
+    """Execute the checked-out evaluator with its strict raw checkpoint loader."""
+    import cv2
+
+    threads = cv2.getNumThreads()
+    opencl = cv2.ocl.useOpenCL()
+    spec = importlib.util.spec_from_file_location("_g63b_pr2i_eval", _eval_path(_verify()))
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    try:
+        spec.loader.exec_module(module)
+        return module.load_streaming_model(path, which="raw", device=device,
+                                           hyena_backend="triton" if device.type == "cuda" else "pytorch")
+    finally:
+        del sys.modules[spec.name]
+        cv2.setNumThreads(threads)
+        cv2.ocl.setUseOpenCL(opencl)
+
+
+def _bitwise(a, b):
+    return (a.shape == b.shape and a.dtype == b.dtype
+            and torch.equal(a.contiguous().reshape(-1).view(torch.uint8),
+                            b.contiguous().reshape(-1).view(torch.uint8)))
+
+
+def _certify_export(raw, clean, frames, prompt):
+    device = frames.device
+    state = clean.state_dict()
+    if (raw.state_dict().keys() != state.keys() or any("writer_aux" in key for key in state)
+            or clean.mid_corr_block.mid_q_norm._forward_hooks):
+        raise RuntimeError("unclean G54 student export")
+    strict = _student(device, clean.config.img_size).eval()
+    strict.load_state_dict(state, strict=True)
+    _WORK.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=_WORK) as scratch:
+        path = Path(scratch) / "student.pt"
+        torch.save(dict(model_preset=clean.config.preset_name, model_config=clean.config.to_dict(),
+                        model_state_dict=state, g3_qm_cfg=clean.qm_refiner.cfg.to_dict(),
+                        rgb_norm=g62.RGB_NORM, router_rev=g62.ROUTER_REV), path)
+        loaded, meta = _load_eval(path, device)
+    with torch.no_grad(), torch.autocast(device.type, dtype=torch.bfloat16, enabled=device.type == "cuda"):
+        ref = raw.eval()(frames, prompt, return_aux=False)
+        fields = [k for k, v in ref.items() if torch.is_tensor(v)]
+        if not set(_LOGITS).issubset(fields) or not all(torch.isfinite(ref[k]).all() for k in fields):
+            raise RuntimeError("invalid reference logits")
+        for label, model in (("export", clean), ("strict", strict), ("eval", loaded)):
+            out = model(frames, prompt, return_aux=False)
+            for k in fields:
+                if not _bitwise(ref[k], out[k]):
+                    raise RuntimeError(f"{label} changed {k}")
+        # Also probe causality on the exact device and geometry used for
+        # certification. The FP32 window check separately tests every cut.
+        changed = frames.clone()
+        changed[:, 8:].neg_()
+        perturbed = clean(changed, prompt, return_aux=False)
+        leak = _delta({k: ref[k][:, :8] for k in _LOGITS},
+                      {k: perturbed[k][:, :8] for k in _LOGITS})
+        _gate(leak, 0., "export future-frame leakage")
+    return dict(extra_tensors=len(state) - len(raw.state_dict()), bitwise_max_abs=0.,
+                future_frame_max_abs=float(leak.max()), suffix_cut=8, device=device.type,
+                fields=fields, tensors=len(state), parameters=sum(p.numel() for p in clean.parameters()),
+                build_vos_model_strict=True, eval_vos_streaming_strict=True, which=meta["which"],
+                checkpoint_sha256=meta["ckpt_sha256"], preset=meta["model_preset"],
+                forward_shape=list(frames.shape))
+
+
+def _active_gates(student):
+    gates = student.qm_refiner.delta_gates
+    count = int(gates.count_nonzero())
+    if not count or not torch.isfinite(gates).all():
+        raise RuntimeError("inactive or nonfinite QM delta gates")
+    return count
+
+
+def export_clean_student(checkpoint=SOUP7, *, device="cpu", size=512, train_step=False,
+                         allow_live_repo=True):
+    """Return (clean eval model, certificate). Optionally run two endpoint KD updates."""
+    _verify(allow_live_repo)
+    device = torch.device(device)
+    raw = _student(device, size).train()
+    frames, prompt, truth = g62.procedural_batch(1, size, 1, device=device, seed=_SEED)
+    training = dict(steps=0)
+    with g62.build_pr2i_realsoup_stage3_bridge(
+            checkpoint=checkpoint, device=device, student=raw, fast=False,
+            allow_live_repo=allow_live_repo) as bridge:
+        if train_step:
+            # Step one opens out_gate. Only then can the KD loss reach delta_gates.
+            # Normalize just these two gradients so their SGD updates survive
+            # rounding in the BF16 recurrence, keeping the original G62 loss.
+            gates = (raw.qm_refiner.out_gate, raw.qm_refiner.delta_gates)
+            other = [p for p in bridge.trainable.parameters() if all(p is not gate for gate in gates)]
+            opt = torch.optim.SGD([dict(params=other), dict(params=gates, lr=0.25)], lr=1e-4, foreach=True)
+            for step in (1, 2):
+                with torch.autocast(device.type, dtype=torch.bfloat16, enabled=device.type == "cuda"):
+                    loss = bridge(frames, prompt, target_masks=truth).loss
+                loss.backward()
+                norm = torch.nn.utils.clip_grad_norm_(bridge.trainable.parameters(), 1., error_if_nonfinite=True)
+                training = dict(steps=step, loss=float(loss.detach()), grad_norm=float(norm),
+                                lr=opt.defaults["lr"], qm_gate_step_l2=opt.param_groups[1]["lr"])
+                if not math.isfinite(training["loss"]) or training["grad_norm"] <= 0:
+                    raise RuntimeError("invalid G62 training step")
+                for gate in gates:
+                    gate.grad.div_(gate.grad.norm().clamp_min(1e-12))
+                opt.step()
+                opt.zero_grad(set_to_none=True)
+        writer_tensors = len(bridge.writer_aux.state_dict())
+    clean = bridge.export_clean_student(bare=_student(device, size))
+    if train_step:
+        training["delta_gates_nonzero"] = _active_gates(clean)
+    cert = _certify_export(raw, clean, frames, prompt)
+    cert.update(training=training, removed_writer_tensors=writer_tensors)
+    return clean.requires_grad_(False), cert
+
+
+def _pack_convolutions(student):
+    """Copy just the paths to Conv2d weights. Preserve caller storage and strides."""
+    def pack(module):
+        if isinstance(module, torch.nn.Conv2d):
+            packed = copy(module)
+            packed._parameters = module._parameters.copy()
+            packed.weight = torch.nn.Parameter(
+                module.weight.detach().to(memory_format=torch.channels_last, copy=True),
+                requires_grad=False)
+            return packed
+        children = {name: pack(child) if child is not None else None
+                    for name, child in module._modules.items()}
+        if all(child is module._modules[name] for name, child in children.items()):
+            return module
+        packed = copy(module)
+        packed._modules = children
+        return packed
+
+    # Match PR-2I enable_channels_last_conv on the spatial paths. The
+    # temporal blocks already use the T=1 engine's prepacked matrices.
+    packed = copy(student)
+    packed._modules = student._modules.copy()
+    for name in ("stem", "patch_embed", "corr_enc", "mid_corr_block", "decoder"):
+        packed._modules[name] = pack(student._modules[name])
+    packed.stem._channels_last_input = True
+    return packed
+
+
+class PR2ICUDAGraph128MStreamer:
+    """One prompt, fourteen history slots and one current slot per attention layer.
+
+    Reuse G28's T=1 Hyena, GDN2, full-resolution attention, IC2 and QM
+    operators. A graph per KV length keeps invalid slots out of SDPA, even
+    on the first step. The graphs share scratch and never execute concurrently.
+    The eager path executes the very same transition, including its KV policy.
+    """
+
+    def __init__(self, student, *, k_mem=16, dtype=None, cuda_graph=None, allow_live_repo=True):
+        _verify(allow_live_repo)
+        g28 = _provider()
+        cfg = student.config
+        if k_mem != 16 or cfg.t_len != 16:
+            raise ValueError("G62 requires k_mem=16 and T=16")
+        if (cfg.preset_name != _PRESET or tuple(cfg.layer_pattern) != tuple("HGAAHGAA")
+                or not cfg.mfbank_causal_best or not cfg.ic2_causal_proto
+                or not hasattr(student, "qm_refiner") or hasattr(student, "writer_aux")
+                or sum(p.numel() for p in student.parameters()) != 128840476):
+            raise ValueError("expected a clean G62 SlimB+IC2 QM-K2 student")
+        if any(m.training for m in student.modules()) or g28._model_has_any_hooks(student):
+            raise ValueError("close training hooks and use student.eval() before streaming")
+        self.device = next(student.parameters()).device
+        cuda = self.device.type == "cuda"
+        self.dtype = dtype if dtype is not None else (torch.bfloat16 if cuda else torch.float32)
+        self.cuda_graph = cuda if cuda_graph is None else cuda_graph
+        if self.cuda_graph and not cuda:
+            raise ValueError("CUDA graphs require CUDA weights")
+        if self.dtype not in ((torch.bfloat16, torch.float32) if cuda else (torch.float32,)):
+            raise ValueError("expected CUDA BF16 or FP32")
+        if any(p.device != self.device or p.dtype not in (self.dtype, torch.float32)
+               for p in student.parameters()):
+            raise ValueError("model parameters must match stream device and precision")
+        self.k_mem = k_mem
+        self._student = student
+        model = _pack_convolutions(student) if self.dtype == torch.bfloat16 else student
+        self._engine = g28.G28B2SlimB128MStreamEngine(model, g28.G28B2StreamConfig(
+            k_mem=k_mem, kv_policy="fifo", asym_kv_mode="match_causal_full",
+            compile_regions=False, cuda_graph=False))
+        # Hold the model storage for the entire graph lifetime. Check
+        # versions before reset can invalidate any packed weight caches.
+        self._weights = (*student.parameters(), *student.buffers())
+        self._versions = tuple(g28._safe_version(p) for p in self._weights)
+        self._graphs = []
+        self._owner = self._input = self._outputs = self._pointers = None
+        self._shape = None
+        self.step_idx = 0
+        self.replays = 0
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+    @property
+    def graph_active(self):
+        return bool(self._graphs)
+
+    def state_breakdown(self):
+        return self._engine.state_breakdown()
+
+    def _check(self, frame):
+        if self._engine is None:
+            raise RuntimeError("streamer closed")
+        if self._student.training or self._engine._dirty_epoch:
+            raise RuntimeError("student changed, rebuild streamer")
+        if self._owner is not None and self._owner != torch.cuda.current_stream(self.device):
+            raise RuntimeError("use the same CUDA stream for the entire session")
+        if (frame.device != self.device or frame.dtype not in (torch.float32, torch.bfloat16)
+                or frame.ndim != 4 or frame.shape[:2] != (1, 3)
+                or any(n < 16 or n % 16 for n in frame.shape[-2:])):
+            raise ValueError("expected device-local RGB [1,3,H,W], H/W positive multiples of 16")
+        if self._shape is not None and frame.shape != self._shape:
+            raise ValueError("frame geometry changed, rebuild streamer")
+
+    def _amp(self):
+        return torch.autocast(self.device.type, dtype=torch.bfloat16,
+                              enabled=self.dtype == torch.bfloat16, cache_enabled=False)
+
+    def _seed(self, prompt):
+        e = self._engine
+        version = _provider()._safe_version
+        current = (*self._student.parameters(), *self._student.buffers())
+        if (any(m.training for m in self._student.modules())
+                or len(current) != len(self._weights)
+                or any(old is not new for old, new in zip(self._weights, current, strict=True))
+                or tuple(version(p) for p in self._weights) != self._versions):
+            raise RuntimeError("student changed, rebuild streamer")
+        e.reset()
+        if e.step_t is None:
+            e.step_t = torch.zeros(1, device=self.device, dtype=torch.int64)
+        mask = e._bind_prompt_mask(prompt, target_device=self.device)
+        return e._run_tick_body(self._input, mask, is_step0=True, dt=self.dtype)
+
+    def _transition(self):
+        out = self._engine._run_tick_body(self._input, None, is_step0=False, dt=self.dtype)
+        for key in _LOGITS:
+            self._outputs[key].copy_(out[key].transpose(0, 2))
+
+    def _capture(self, prompt):
+        e = self._engine
+        side = torch.cuda.Stream(device=self.device)
+        side.wait_stream(self._owner)
+        try:
+            with torch.cuda.stream(side):
+                # Materialize all recurrent buffers, shape specializations,
+                # library workspaces and packed weights outside the graph pool.
+                for _ in range(self.k_mem):
+                    self._transition()
+                self._seed(prompt)
+                self._pointers = e._anchor_ptr_sig()
+                pool = torch.cuda.graph_pool_handle()
+                for _ in range(self.k_mem - 1):
+                    graph = torch.cuda.CUDAGraph()
+                    graph.capture_begin(pool=pool)
+                    try:
+                        self._transition()
+                    finally:
+                        graph.capture_end()
+                    self._graphs.append(graph)
+                if e._anchor_ptr_sig() != self._pointers:
+                    raise RuntimeError("state moved during graph capture")
+        finally:
+            self._owner.wait_stream(side)
+
+    @torch.no_grad()
+    def reset(self, prompt_frame, prompt_mask):
+        """Start a video. Reset never carries KV, queries or temporal state across videos."""
+        self._check(prompt_frame)
+        h, w = prompt_frame.shape[-2:]
+        if (prompt_mask.device != self.device or prompt_mask.ndim != 4
+                or prompt_mask.shape[0] != 1 or prompt_mask.shape[1] not in (1, 2)
+                or prompt_mask.shape[-2:] != (h, w) or prompt_mask.is_complex()):
+            raise ValueError("expected [1,K,H,W] prompt with K=1 or 2")
+        k = prompt_mask.shape[1]
+        if self._shape is not None and k != self._input.size(0):
+            raise ValueError("object count changed, rebuild streamer")
+        self.step_idx = 0
+        with torch.inference_mode(False), torch.no_grad(), self._amp():
+            if self._shape is None:
+                self._shape = prompt_frame.shape
+                if self.device.type == "cuda":
+                    self._owner = torch.cuda.current_stream(self.device)
+                self._input = torch.empty(k, 1, 3, h, w, device=self.device, dtype=self.dtype)
+            self._input.copy_(prompt_frame)
+            mask = prompt_mask.reshape(k, 1, h, w)
+            try:
+                out = self._seed(mask)
+                if self._outputs is None:
+                    self._outputs = {key: torch.empty_like(out[key].transpose(0, 2)) for key in _LOGITS}
+                if self.cuda_graph and not self._graphs:
+                    with torch.cuda.device(self.device):
+                        self._capture(mask)
+                    # Capture advances host-side KV lengths. Re-seed all state
+                    # in place so neither warmup nor capture consumes a frame.
+                    out = self._seed(mask)
+                if self._graphs and self._engine._anchor_ptr_sig() != self._pointers:
+                    raise RuntimeError("reset moved graph inputs")
+                for key in _LOGITS:
+                    self._outputs[key].copy_(out[key].transpose(0, 2))
+            except BaseException:
+                self.close()
+                raise
+        self.step_idx = 1
+        return dict(self._outputs)
+
+    @torch.no_grad()
+    def step(self, frame_t):
+        """Consume one frame. Take ownership with .clone() outside the replay path."""
+        self._check(frame_t)
+        if not self.step_idx:
+            raise RuntimeError("call reset(prompt_frame, prompt_mask) first")
+        self._input.copy_(frame_t)
+        if self.cuda_graph:
+            self._graphs[min(self.step_idx, self.k_mem - 1) - 1].replay()
+            self.replays += 1
+        else:
+            with torch.inference_mode(False), torch.no_grad(), self._amp():
+                self._transition()
+        self.step_idx += 1
+        return dict(self._outputs)
+
+    def close(self):
+        if self._engine is not None:
+            if self._owner is not None:
+                self._owner.synchronize()
+            self._graphs.clear()
+            self._engine.close()
+            self._student = None
+            self._weights = ()
+            self._engine = self._owner = self._input = self._outputs = self._pointers = None
+            self.step_idx = 0
+
+    restore = close
+
+
+def build_pr2i_128m_o1_cudagraph_streamer(student, *, k_mem=16, dtype=None, cuda_graph=None,
+                                        allow_live_repo=True):
+    return PR2ICUDAGraph128MStreamer(student, k_mem=k_mem, dtype=dtype, cuda_graph=cuda_graph,
+                                    allow_live_repo=allow_live_repo)
+
+
+_MODES = {"O3": ("-O3",), "RA2": ("-O3", "-lineinfo", "--regAllocOptLevel=2"),
+          "RUL2": ("-O3", "--register-usage-level=2")}
+
+
+def _audit_ptx(name, ptx):
+    from gb300_speedup_lab.walnut_h4k4_lab import ptx_barrier_scan as scan
+
+    code = re.sub(r"//[^\n]*", "", ptx)
+    counts = dict(atomics=len(re.findall(r"\b(?:atom|red)\.", code)),
+                  div64=len(re.findall(r"\b(?:div|rem)\.(?:\w+\.)*[usf]64\b", code)),
+                  pred_barriers=len(re.findall(r"@!?%p\d+\s+(?:bar|barrier)\.", code)) + len(scan.scan(ptx)))
+    if (any(counts.values()) or not re.search(r"\.target\s+sm_103a\b", code)
+            or not re.search(r"\.entry\s+" + re.escape(name) + r"\b", code)):
+        raise RuntimeError(f"unsafe or missing {name} {counts}")
+    stats = {}
+    for mode, flags in _MODES.items():
+        regs, stack, stores, loads = scan.ptxas_stats(ptx, (flags,), arch="sm_103a", tmp_dir=str(_WORK))
+        if not regs or stack or stores or loads:
+            raise RuntimeError(f"{name} {mode} regs/stack/spill stores/loads {regs, stack, stores, loads}")
+        stats[mode] = dict(registers=regs, stack_B=stack, spill_stores_B=stores, spill_loads_B=loads)
+    return dict(kernel=name, target="sm_103a", ptx_sha256=hashlib.sha256(ptx.encode()).hexdigest(),
+                by_mode=stats, **counts)
+
+
+def audit_sm103a():
+    """Assemble each executed specialization of the custom T=1 Triton kernels."""
+    kernels = _provider().get_runtime_compiled_manifest()
+    rows = {}
+    for name, obj in kernels.values():
+        ptx = obj.asm["ptx"]
+        if obj.n_spills:
+            raise RuntimeError(f"{name} runtime spills")
+        if ptx not in rows:
+            rows[ptx] = _audit_ptx(name, ptx)
+    if not rows or not any("kv_bank_commit" in v["kernel"] for v in rows.values()):
+        raise RuntimeError("missing T=1 KV ring kernels")
+    return sorted(rows.values(), key=lambda x: (x["kernel"], x["ptx_sha256"]))
+
+
+def _delta(left, right):
+    return torch.stack([(left[key].float() - right[key].float()).abs().amax() for key in _LOGITS])
+
+
+def _gate(diff, tol, label):
+    if not torch.isfinite(diff).all() or diff.max() > tol:
+        raise RuntimeError(f"{label} exceeded {tol}: {diff.tolist()}")
+    return dict(zip(_LOGITS, diff.tolist(), strict=True))
+
+
+@torch.no_grad()
+def _qm_probe(stream, frame0, mask, queries):
+    """Replay an identical prefix with only the first query's QM update suppressed."""
+    stream.reset(frame0, mask)
+    seed = stream._engine.qm_state.clone()
+    stream.step(queries[0])
+    first = stream._engine.qm_state.clone()
+    out = stream.step(queries[1])
+    active = {k: out[k].clone() for k in ("qm_coarse_logits", "mask_logits")}
+    second = stream._engine.qm_state
+    change = (second.float() - first.float()).abs().amax((1, 2))
+
+    stream.reset(frame0, mask)
+    stream.step(queries[0])
+    # Keep the prompt and all other recurrent state, including the KV history.
+    stream._engine.qm_state.copy_(seed)
+    suppressed = stream.step(queries[1])
+    effect = {k: (v.float() - suppressed[k].float()).abs().amax((0, 1, 3, 4))
+              for k, v in active.items()}
+    return first, change, effect
+
+
+@torch.no_grad()
+def check_causal_window(student, *, size=64, objects=1, seed=_SEED):
+    """Independent, full T=16 native PR-2I FP32 forward. Check every prefix."""
+    frames, prompt, _ = g62.procedural_batch(1, size, objects, seed=seed)
+    inputs = frames.expand(objects, -1, -1, -1, -1).contiguous()
+    masks = prompt.transpose(0, 1).contiguous()
+
+    def batch(x):
+        out = student(x, masks, return_aux=False)
+        return {key: out[key].transpose(0, 2) for key in _LOGITS}
+
+    full = batch(inputs)
+    with PR2ICUDAGraph128MStreamer(student, cuda_graph=False) as stream:
+        probe = _qm_probe(stream, frames[:, 0], prompt, frames[:, 1:3].unbind(1))
+        errors = []
+        for t in range(16):
+            out = stream.reset(frames[:, 0], prompt) if t == 0 else stream.step(frames[:, t])
+            errors.append(_delta(out, {k: v[:, t:t+1] for k, v in full.items()}))
+        qm = _ring_check(stream, 15, probe)
+    leaks = []
+    for cut in range(1, 16):
+        changed = inputs.clone()
+        changed[:, cut:].neg_()
+        perturbed = batch(changed)
+        leaks.append(_delta({k: v[:, :cut] for k, v in full.items()},
+                            {k: v[:, :cut] for k, v in perturbed.items()}))
+    errors, leaks = torch.stack(errors), torch.stack(leaks)
+    _gate(leaks.amax(0), 0., "future-frame leakage")
+    return dict(device="cpu", dtype="float32", size=size, objects=objects, frames=16,
+                max_abs=_gate(errors.amax(0), 1e-5, "full window"),
+                per_frame_max_abs=errors.amax(1).tolist(), future_frame_max_abs=float(leaks.max()),
+                suffix_cuts=len(leaks), qm=qm)
+
+
+def _video(size, count, dtype, objects, device, seed):
+    # Independent frames make stale inputs, skipped replays and frozen KV
+    # writes visible. Neither RNG nor H2D transfer is part of step timing.
+    rng = torch.Generator(device=device).manual_seed(seed)
+    frames = torch.empty(count + 1, 1, 3, size, size, device=device, dtype=dtype)
+    frames.uniform_(-1, 1, generator=rng)
+    prompt = torch.zeros(1, objects, size, size, device=device)
+    for k in range(objects):
+        x = (2*k + 1)*size // (2*objects)
+        prompt[:, k, size//4:3*size//4, x-size//6:x+size//6] = 1.
+    return frames.unbind(), prompt
+
+
+def _ring_check(stream, count, probe):
+    e = stream._engine
+    nonzero = _active_gates(stream._student)
+    first, change, effect = probe
+    if e.qm_state is None or e.qm_state.shape != first.shape:
+        raise RuntimeError("missing QM state")
+    final_change = (e.qm_state.float() - first.float()).abs().amax((1, 2))
+    # Require both motion and a causal effect on the logits for every object.
+    activity = torch.stack((change, final_change, *effect.values()))
+    if not (activity.isfinite() & (activity > 0)).all():
+        raise RuntimeError(f"inactive QM carry: {activity.tolist()}")
+    if (int(e.step_t) != count + 1 or len(e.gdn2_states) != 2 or len(e.kv_banks) != 4
+            or not all(torch.isfinite(t).all() and t.count_nonzero() for t in e.gdn2_states.values())):
+        raise RuntimeError("missing or stale temporal state")
+    for bank in e.kv_banks.values():
+        expected = torch.arange(count - 13, count + 1, device=stream.device)
+        if (bank.L0 != bank.L or bank.buf_k.size(2) != 16 * bank.L
+                or bank.buf_k.shape != bank.buf_v.shape
+                or not torch.equal(bank.step, expected.expand_as(bank.step))):
+            raise RuntimeError("wrong KV history after wraparound")
+    return dict(delta_gates_nonzero=nonzero, query_1_to_2_max_abs=change.tolist(),
+                query_1_to_last_max_abs=final_change.tolist(),
+                suppressed_logits_max_abs={k: v.tolist() for k, v in effect.items()})
+
+
+@torch.no_grad()
+def _parity(eager, graph, frames, mask):
+    if len(frames) < 65:
+        raise ValueError("need a prompt and 64 query frames")
+    tol = 1e-3 if graph.dtype == torch.bfloat16 else 1e-5
+    frames = frames[:65]
+    eager_probe = _qm_probe(eager, frames[0], mask, frames[1:3])
+    graph_probe = _qm_probe(graph, frames[0], mask, frames[1:3])
+    a = eager.reset(frames[0], mask)
+    b = graph.reset(frames[0], mask)
+    before = graph.replays
+    original = [{k: v.clone() for k, v in b.items()}]
+    diffs = [_delta(a, b)]
+    qm_diffs = []
+    ptrs = graph._engine._anchor_ptr_sig()
+    ids = [id(g) for g in graph._graphs]
+    for x in frames[1:]:
+        a, b = eager.step(x), graph.step(x)
+        diffs.append(_delta(a, b))
+        qm_diffs.append((eager._engine.qm_state.float() - graph._engine.qm_state.float()).abs().amax())
+        original.append({k: v.clone() for k, v in b.items()})
+    qm = dict(graph=_ring_check(graph, 64, graph_probe), eager=_ring_check(eager, 64, eager_probe))
+    qm_max_abs = float(torch.stack(qm_diffs).max())
+    if not math.isfinite(qm_max_abs) or qm_max_abs > tol:
+        raise RuntimeError(f"graph vs eager QM state exceeded {tol}: {qm_max_abs}")
+    if graph.replays - before != 64:
+        raise RuntimeError("expected graph replay on every query")
+    parity = _gate(torch.stack(diffs).amax(0), tol, "graph vs eager")
+    # Interpose another video with a different anchor, fill its bank, then
+    # compare every output of the original episode, including the prompt.
+    graph.reset(frames[-1], 1. - mask)
+    for x in frames[-2:-22:-1]:
+        graph.step(x)
+    repeated = graph.reset(frames[0], mask)
+    leaks = [_delta(original[0], repeated)]
+    for ref, x in zip(original[1:], frames[1:], strict=True):
+        leaks.append(_delta(ref, graph.step(x)))
+    _gate(torch.stack(leaks).amax(0), 0., "cross-video leak")
+    if graph._engine._anchor_ptr_sig() != ptrs or ids != [id(g) for g in graph._graphs]:
+        raise RuntimeError("reset replaced graph or state")
+    return dict(dtype=str(graph.dtype), size=mask.size(-1), objects=mask.size(1),
+                frames=64, replays=64, tolerance=tol, max_abs=parity, cross_video_max_abs=float(torch.stack(leaks).max()),
+                graph_count=len(ids), persistent_reset=True, kv_history=list(range(51, 65)),
+                state_bytes=graph.state_breakdown(), qm=qm, qm_state_max_abs=qm_max_abs)
+
+
+def check_graph_parity(student, *, size, dtype, objects=1):
+    frames, mask = _video(size, 64, dtype, objects, next(student.parameters()).device, _SEED)
+    with (PR2ICUDAGraph128MStreamer(student, dtype=dtype, cuda_graph=False) as eager,
+          PR2ICUDAGraph128MStreamer(student, dtype=dtype, cuda_graph=True) as graph):
+        return _parity(eager, graph, frames, mask)
+
+
+def _allocations():
+    stats = torch.cuda.memory_stats()
+    return {key: stats[key] for key in ("allocation.all.allocated", "allocated_bytes.all.allocated",
+                                        "allocated_bytes.all.current", "reserved_bytes.all.current")}
+
+
+def _measure(stream, frames, mask, warmup, iters):
+    queries = frames[warmup+1:]
+    if len(queries) != iters:
+        raise ValueError("wrong timed frame count")
+    probe = _qm_probe(stream, frames[0], mask, queries[:2])
+    stream.reset(frames[0], mask)
+    for x in frames[1:warmup+1]:
+        stream.step(x)
+    stream.reset(frames[0], mask)
+    begin, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+    before = stream.replays
+    stream_ptrs = stream._engine._anchor_ptr_sig()
+    output_ptrs = [t.data_ptr() for t in stream._outputs.values()]
+    torch.cuda.synchronize()
+    stats = _allocations()
+    prev = torch.cuda.get_sync_debug_mode()
+    if stream.cuda_graph:
+        torch.cuda.set_sync_debug_mode("error")
+    try:
+        start = time.perf_counter()
+        begin.record()
+        for x in queries:
+            out = stream.step(x)
+        end.record()
+    finally:
+        if stream.cuda_graph:
+            torch.cuda.set_sync_debug_mode(prev)
+    end.synchronize()
+    wall = (time.perf_counter() - start) * 1000 / iters
+    ms = begin.elapsed_time(end) / iters
+    delta = {k: v - stats[k] for k, v in _allocations().items()}
+    replays = stream.replays - before
+    if stream.cuda_graph and (any(delta.values()) or replays != iters
+                              or stream_ptrs != stream._engine._anchor_ptr_sig()
+                              or output_ptrs != [v.data_ptr() for v in out.values()]):
+        raise RuntimeError(f"non-static graph replay {delta}, {replays=}")
+    qm = _ring_check(stream, iters, probe)
+    if not all(torch.isfinite(x).all() for x in out.values()):
+        raise RuntimeError("nonfinite timing result")
+    return dict(ms_per_frame=ms, fps=1000/ms, wall_ms_per_frame=wall, wall_fps=1000/wall,
+                replays=replays, allocator_deltas=delta, sync_debug=stream.cuda_graph, qm=qm)
+
+
+def _paired(student, size, warmup, iters):
+    dtype = torch.bfloat16
+    frames, mask = _video(size, warmup+iters, dtype, 1, next(student.parameters()).device, _SEED + size)
+    pairs = {}
+    with (PR2ICUDAGraph128MStreamer(student, dtype=dtype, cuda_graph=False) as eager,
+          PR2ICUDAGraph128MStreamer(student, dtype=dtype, cuda_graph=True) as graph):
+        parity = _parity(eager, graph, frames, mask)
+        arms = {"eager": eager, "g63b": graph}
+        for direction, order in (("fwd", ("eager", "g63b")), ("rev", ("g63b", "eager"))):
+            pair = {}
+            for arm in order:
+                pair[arm] = _measure(arms[arm], frames, mask, warmup, iters)
+                print(size, direction, arm, pair[arm], flush=True)
+            pair["speedup"] = pair["g63b"]["fps"] / pair["eager"]["fps"]
+            pair["order"] = list(order)
+            _gate(_delta(graph._outputs, eager._outputs), 1e-3, "paired final frame")
+            pairs[direction] = pair
+    avgs = {arm: statistics.fmean(pair[arm]["ms_per_frame"] for pair in pairs.values()) for arm in arms}
+    fps, limit = _TARGETS[size]
+    passed = all(p["g63b"]["fps"] >= fps and p["g63b"]["ms_per_frame"] <= limit for p in pairs.values())
+    return dict(size=size, batch=1, objects=1, k_mem=16, warmup=warmup, iters=iters,
+                parity=parity, paired=pairs, eager_fps=1000/avgs["eager"], g63b_fps=1000/avgs["g63b"],
+                speedup=avgs["eager"]/avgs["g63b"], target_fps=fps, limit_ms=limit, passed=passed)
+
+
+def _environment():
+    import triton
+
+    expected = dict(CUDA_DEVICE_ORDER="PCI_BUS_ID", CUDA_VISIBLE_DEVICES="1",
+                    TRITON_DEFAULT_FP_FUSION="1", PYTHONDONTWRITEBYTECODE="1",
+                    TMPDIR=str(_WORK))
+    if any(os.environ.get(k) != v for k, v in expected.items()):
+        raise RuntimeError("use the guarded GPU1 benchmark environment")
+    if _verify() != _SIM / "src":
+        raise RuntimeError("benchmark requires sim_live_walnut_pr2i/src on PYTHONPATH")
+    if torch.cuda.device_count() != 1 or torch.cuda.get_device_capability() != (10, 3):
+        raise RuntimeError("benchmark requires a single visible GB300")
+    return dict(gpu=torch.cuda.get_device_name(), capability=list(torch.cuda.get_device_capability()),
+                torch=str(torch.__version__), triton=triton.__version__, **expected)
+
+
+def _hygiene():
+    if _MODULE.stat().st_mtime_ns >= _TESTS.stat().st_mtime_ns:
+        raise RuntimeError("tests must postdate implementation")
+    if subprocess.check_output(["git", "diff", "--name-only", "HEAD"], cwd=_REPO):
+        raise RuntimeError("tracked files changed")
+    if any(next(p.rglob("*.pyc"), None) for p in (_REPO, _WORK, _SRC)):
+        raise RuntimeError("unexpected bytecode")
+
+
+def benchmark(*, warmup=32, iters=128):
+    """Run both orders in a single process with identical weights and staged input."""
+    if (warmup, iters) != (32, 128):
+        raise ValueError("release requires --warmup 32 --iters 128")
+    env = _environment()
+    _hygiene()
+    hashes = files_sha256()
+    torch.manual_seed(_SEED)
+    student, export = export_clean_student(device="cuda", size=512, train_step=True)
+    print("G62 export", export, flush=True)
+    gc.collect()
+    cpu = _student("cpu", student.config.img_size).eval().requires_grad_(False)
+    cpu.load_state_dict(student.state_dict(), strict=True)
+    window = check_causal_window(cpu)
+    print("Causal window", window, flush=True)
+    del cpu
+    _provider().reset_runtime_compiled_manifest()
+    bench = {str(size): _paired(student, size, warmup, iters) for size in _TARGETS}
+    fp32 = check_graph_parity(student, size=512, dtype=torch.float32)
+    multi = check_graph_parity(student, size=128, dtype=torch.bfloat16, objects=2)
+    audit = audit_sm103a()
+    _hygiene()
+    if hashes != files_sha256():
+        raise RuntimeError("source or checkpoint changed during run")
+    report = dict(wave=_WAVE, version=_VERSION, commit=_COMMIT, g62_version=g62._VERSION,
+                  stale_sections=[], files_sha256=hashes, source=str(_verify()), allow_live_repo=True,
+                  environment=env, seed=_SEED, export=export, causal_window=window,
+                  fp32_parity=fp32, k2_parity=multi, ptx_audit=audit, warmup=warmup, iters=iters,
+                  timing="CUDA events around step including input copy, excluding prompt reset. "
+                         "Each arm starts a new 128-query video after warmup.",
+                  kv_policy="full-resolution pinned prompt + FIFO + current",
+                  bf16_conv_layout="channels_last",
+                  bench=bench, passed=all(row["passed"] for row in bench.values()))
+    with tempfile.TemporaryDirectory(dir=_WORK) as tmp:
+        stage = Path(tmp) / BENCH_JSON.name
+        stage.write_text(json.dumps(report, indent=2, allow_nan=False) + "\n")
+        stage.replace(BENCH_JSON)
+    return report
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--bench", action="store_true", required=True)
+    parser.add_argument("--warmup", type=int, default=32)
+    parser.add_argument("--iters", type=int, default=128)
+    args = parser.parse_args(argv)
+    report = benchmark(warmup=args.warmup, iters=args.iters)
+    for size, row in report["bench"].items():
+        print(size, "eager FPS", row["eager_fps"], "G63B FPS", row["g63b_fps"])
+    if not report["passed"]:
+        raise SystemExit("G63B FPS gate missed")
+
+
+if __name__ == "__main__":
+    main()
