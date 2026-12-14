@@ -4096,3 +4096,16 @@ _(Live Fleet — Host 1 `acorn` upgrading & rebooting onto `7.0.0-48-generic` af
   - `ema_soup_candidates/power_s015.ckpt`: `0d6a5595ee35d97bcdc5138586f3b8ee947876121c19387dba8873a7fa39ebda`
   - `ema_soup_candidates/swa_90.ckpt`: `ac250f8441d29e39c7a2cd7ca533700bf95c2e7b18d8437d39bcc0740a167d8e`
   - `ema_soup_candidates/power_s03.ckpt`: `4dbab8afb25343cb8e40514484861655384c9064971ed2c0f41765304ba63958`
+
+### Finding #399: `zt_r488_local_v1` (`cashew 2G`, `100%` ZT Gen-4 `#488` Intra-Basin S2 Linear Soups) — **`zt488_soup3_eq` `5-DS 78.7490%` (`+0.2859pp > #510`) & `MOSE 68.5598%` (`+0.4542pp > #513`)**, `zt488_soup5_eq` `3-STD 77.9996%` & `D17 82.1424%`
+- **Dir**: `cashew:/home/catid/distill_vos_env/soups/zt_r488_local_v1/` (`summary.json` SHA `c880c25e95c592732d6db3903b2dc9f40e59550823590021f0a3f0da2a1f2631`)
+- **Donors (all `@auditor`-certified `100%` ZT PURE, `129,019,634` params, `Wave-47A strict=True`, `0.0` alias parity, `0` non-finite, FP32 linear average)**:
+  - `#510`: `ema_soup_candidates/swa_85.ckpt['ema_model']` (`step=12,553`, SHA `975130071d7e6d35e4a4d6a3113a487ccb7a57e71ad0d4ab989a28fa12aca0b9`)
+  - `#513`: `last.ckpt['model']` (`step=12,937`, SHA `a59102949f4990cb176e31d20cf7598099f6228b001db5a0f0b5ad060d0bac77`)
+  - `#505`: `best.ckpt['model']` (`step=6,330`, SHA `8d8ae988f152f59eb47c8ad8f055f6d7c53f32e92f69f7ff3870182d0fbbf340`)
+  - `#507`: `ema_soup_candidates/swa_85.ckpt['ema_model']` (`step=6,277`, SHA `279c5beccd62c161a4e129f4b487c258fb24d0d5d92a192440c07a7ce37984ed`)
+  - `#501`: `ema_soup_candidates/swa_85.ckpt['ema_model']` (`step=6,225`, SHA `662420006c7135f3064cc3bf0f728e8f2a45605aec5527fa7dac604d6d1a068f`)
+- **Full `5-DS` (`384p` standard eval, `evaluate_manifest_distill`, `max_short_side=480, max_long_side=960, window_size=8, bf16`)**:
+  - **`zt488_soup3_eq`** (`1/3 #510 + 1/3 #513 + 1/3 #505`): **`5-DS 78.7490%` (`+0.2859pp > #510`)** | `3-STD 77.9778%` | `D17 81.7298%` | **`MOSE 68.5598%` (`+0.4542pp > #513`)** | `YT 83.6437%` | `AL1 81.8036%` | `AL2 78.0082%` | SHA `ba428c63aa24eaaaca6014673280bbe645a509639da740bf5feb19d7bc125470`
+  - **`zt488_soup4_eq`** (`1/4 #510 + 1/4 #513 + 1/4 #505 + 1/4 #507`): **`5-DS 78.7285%`** | `3-STD 77.9563%` | `D17 81.9131%` | `MOSE 68.2773%` | **`YT 83.6784%`** | `AL1 81.7428%` | **`AL2 78.0311%`** | SHA `224c000e5e5cf5d862556e0328387323d61280a4ae476294b9ad025558105b5b`
+  - **`zt488_soup5_eq`** (`1/5 #510+#513+#505+#507+#501`): **`5-DS 78.7477%`** | **`3-STD 77.9996%`** | **`D17 82.1424%`** | `MOSE 68.2519%` | `YT 83.6045%` | **`AL1 81.8055%`** | `AL2 77.9342%` | SHA `af10345a0c89284b1cb4d437960993f0948ca2f05a89d8bb634b06dabf33e9f9`
