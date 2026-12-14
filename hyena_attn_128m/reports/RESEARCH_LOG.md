@@ -4127,3 +4127,10 @@ _(Live Fleet — Host 1 `acorn` upgrading & rebooting onto `7.0.0-48-generic` af
   - `ema_soup_candidates/power_s015.ckpt`: `0f238087ea0f9f8ea9957efb7c51a8afa3cf36bf64b8c49f44df8bce0622ba47`
   - `ema_soup_candidates/swa_85.ckpt`: `b792d3b41ebff6dd00799eb42689fc013c00ed5526347fbb451e8ccab221bffd`
   - `ema_soup_candidates/swa_90.ckpt`: `12c2f362315720b99451a32497199723ad8c7cffa9ddfbe9875033e4de915700`
+
+### Finding #401: `gen5_r500_local_v2` (`acorn 2G`, Gen-5 `#500` 4- & 5-Donor Intra-Basin Soups) — **`gen5_soup4_6h_eq` `5-DS 79.8243%` & FIRST `>79.0%` `3-STD` (`79.0194%`)**, `gen5_soup5_all_eq` `MOSE 69.8777%`!
+- **Dir**: `acorn:/home/catid/distill_vos_env/soups/gen5_r500_local_v2/` (`summary.json` SHA `fa39e2b13a67641492b37ac9afec040c4978636369f4fab66834332e2e521f1d`)
+- **Donors (all `@auditor`-certified, `129,019,634` params, `Wave-47A strict=True`, `0.0` alias parity, `0` non-finite, FP32 linear average)**: `#514` (`swa_85`), `#522` (`swa_85`), `#512` (`swa_90`), `#518` (`swa_85`), `#509` (`raw/best.ckpt`)
+- **Full `5-DS` (`384p` standard eval, `evaluate_manifest_distill`, `max_short_side=480, max_long_side=960, window_size=8, bf16`)**:
+  - **`gen5_soup4_6h_eq`** (`1/4 (#514+#522+#512+#518)`): **`5-DS 79.8243%` (`+0.0289pp > gen5_soup3_ctr`, `+0.2670pp > #514`)** | **`3-STD 79.0194%`** | `D17 82.5515%` | `MOSE 69.8224%` | **`YT 84.6843%`** | `AL1 82.7534%` | **`AL2 79.3099%`** | SHA `909e14d652b7fc672253a39a559d757ccc57a74ed780ce0b9db5319f4f8996db`
+  - **`gen5_soup5_all_eq`** (`1/5 (#514+#522+#512+#518+#509)`): **`5-DS 79.8238%`** | **`3-STD 79.0033%`** | `D17 82.5082%` | **`MOSE 69.8777%`** | `YT 84.6242%` | **`AL1 82.8513%`** | `AL2 79.2579%` | SHA `b6c91181c4d4a7043e68f842b93e804b8daf3202916595e48def3e40dcd0718b`
