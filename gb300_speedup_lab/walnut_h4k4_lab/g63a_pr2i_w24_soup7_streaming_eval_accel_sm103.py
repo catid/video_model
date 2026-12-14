@@ -1,0 +1,1242 @@
+"""Wave G63A-PR2I-W24-Soup7-Streaming-Eval-Accel-SM103 v4.
+
+Use with PR-2I b920b5e src and the repository root on PYTHONPATH.
+
+    with install_pr2i_w24_streaming_eval_accel(adapter):
+        predictions = adapter.step_chunk(frames, indices)
+
+Stock Soup7 retains its training FP8 flag and uses BF16 in ordinary eval.
+The default bf16_exact retains PR-2I's FFT rounding. Opt into
+bf16_hyena for accelerated Hyena transforms with BF16 attention, or
+fp8_fast to also use FP8 SDPA. Both opt-in modes can change predictions.
+Use with a fixed eval model and a single inference stream. Close the
+lease before changing weights, configuration or the adapter's video.
+Graphs share a temporary memory pool within the lease. Each replay
+returns owned outputs that remain valid after the next call.
+PR-2I owns the device frame ring and per-video cache if attached. Without
+them, four RGB windows are matched by full content before prompt addition.
+Unsupported shapes, CPU, training and outer tracing retain native dispatch.
+
+Run --bench --warmup 4 --iters 8 under the GPU1 guard for paired timings.
+"""
+from __future__ import annotations
+
+from collections import OrderedDict, defaultdict
+from contextlib import ExitStack, nullcontext, contextmanager
+from functools import wraps, cache
+import argparse
+import hashlib
+import importlib.util
+import json
+import os
+from pathlib import Path
+import statistics
+import sys
+import threading
+import time
+from types import MethodType, SimpleNamespace
+from unittest.mock import patch
+
+import torch
+
+_WAVE = "G63A-PR2I-W24-Soup7-Streaming-Eval-Accel-SM103"
+_VERSION = "v4"
+_COMMIT = "b920b5e87d2b0d5c9c77d8aea907c2b636063322"
+_MODULE = Path(__file__).resolve()
+_ROOT = _MODULE.parents[3]
+_WORK = _ROOT / "cache/tmp_g63a"
+_SRC = _ROOT / "cache/walnut_pr2i_src/src"
+SOUP7 = _ROOT / "cache/soup7_b1_b5_a1b4k_b7a.pt"
+BENCH_JSON = _ROOT / "walnut_h4k4_runs/g63a_pr2i_w24_soup7_streaming_eval_accel_gb300_bench.json"
+_TREE = "ae8fa971846752057ba87deb0f95c8a60d7466fc43d1f59bcd859b3573b793a4"
+_EVAL = "59e2f02bfe918ec32b88988fca10c90dae511ddb9d815649496cde7df720bcb7"
+_SOUP = "ac89f45e6cf2e3b3c8dece66c38bdd1629b6dffc3a226791e58ce6ac193cda5a"
+
+
+def _sha(path):
+    with path.open("rb") as handle:
+        return hashlib.file_digest(handle, "sha256").hexdigest()
+
+
+def _source():
+    spec = importlib.util.find_spec("second_opt")
+    if spec is None or not spec.origin:
+        raise RuntimeError("put the PR-2I src directory on PYTHONPATH")
+    return Path(spec.origin).resolve().parents[1]
+
+
+def verify_pr2i_hashes(pin=None, *, allow_live_repo=True):
+    """Pin the entire b920b5e source tree and the actual streaming entry point."""
+    if pin not in (None, _COMMIT, _COMMIT[:7]):
+        raise ValueError(f"unsupported PR-2I pin {pin!r}")
+    if type(allow_live_repo) is not bool:
+        raise TypeError("allow_live_repo must be a bool")
+    src = _source()
+    if not allow_live_repo and src != _SRC.resolve():
+        raise RuntimeError("live repository disabled")
+    tree = hashlib.sha256()
+    hashes = {}
+    for path in sorted((src / "second_opt").rglob("*")):
+        if path.is_symlink() or path.suffix == ".so":
+            raise RuntimeError(f"unexpected source {path}")
+        if path.suffix not in (".py", ".cu"):
+            continue
+        rel = path.relative_to(src)
+        key = ".".join(rel.with_suffix("").parts) if path.suffix == ".py" else rel.as_posix()
+        hashes[key] = _sha(path)
+        tree.update(rel.as_posix().encode() + b"\0" + bytes.fromhex(hashes[key]))
+    ev = src.parent / "results_vos/eval_vos_streaming.py"
+    hashes["eval_vos_streaming"] = _sha(ev)
+    if ev.is_symlink() or tree.hexdigest() != _TREE or hashes["eval_vos_streaming"] != _EVAL:
+        raise RuntimeError(f"PR-2I b920b5e SHA-256 mismatch at {src}")
+    for name, mod in tuple(sys.modules.items()):
+        if mod is None:
+            continue
+        if name == "second_opt" or name.startswith("second_opt."):
+            path = Path(mod.__file__).resolve()
+            expected = src.joinpath(*name.split("."))
+            package = hasattr(mod, "__path__")
+            expected_file = expected / "__init__.py" if package else expected.with_suffix(".py")
+            if (path != expected_file or mod.__name__ != name
+                    or getattr(mod.__spec__, "origin", None) != str(expected_file)
+                    or (package and [Path(p).resolve() for p in mod.__path__] != [expected])):
+                raise RuntimeError(f"mixed sources for {name} at {path}")
+        if name.split(".")[-1] == "eval_vos_streaming" and Path(mod.__file__).resolve() != ev:
+            raise RuntimeError("mixed streaming evaluator")
+    return hashes
+
+
+def files_sha256():
+    hashes = verify_pr2i_hashes()
+    tests = _MODULE.parent / "tests" / ("test_" + _MODULE.name)
+    hashes.update(module=_sha(_MODULE), tests=_sha(tests), soup7=_sha(SOUP7))
+    hashes.update({k: _sha(v) for k, v in _PROVIDERS.items()})
+    hashes["davis_manifest"] = _sha(_MANIFEST)
+    hashes.update({f"{_CLIP}/{path.name}": _sha(path) for path in _clip_paths()[1]})
+    return hashes
+
+
+def _load():
+    verify_pr2i_hashes()
+    from second_opt.vos.self_kd import validate_cleanroom_teacher_source
+    from results_vos import eval_vos_streaming as ev
+
+    verify_pr2i_hashes()
+    validate_cleanroom_teacher_source(SOUP7)
+    if _sha(SOUP7) != _SOUP:
+        raise RuntimeError("wrong Soup7 SHA-256")
+    validate_cleanroom_teacher_source(SOUP7, torch.load(SOUP7, weights_only=True, mmap=True, map_location="cpu"))
+    model, meta = ev.load_streaming_model(SOUP7, which="ema", device="cuda", hyena_backend="triton")
+    if len(model.state_dict()) != 366 or meta["ckpt_rgb_norm"] != "minus1_1" or meta["ckpt_sha256"] != _SOUP:
+        raise RuntimeError("unexpected Soup7 metadata")
+    if model.training or any(getattr(b.mixer, "_frozen_teacher_fp8_eval", False) for b in model.blocks):
+        raise RuntimeError("expected ordinary Soup7 evaluation")
+    return ev, model, meta
+
+
+_DAVIS = Path("/home/catid/video_data")
+_MANIFEST = _DAVIS / "unified/davis2017/val.jsonl"
+_CLIP = "bike-packing"
+
+
+@cache
+def _clip_paths():
+    with _MANIFEST.open() as f:
+        clip = next(row for row in map(json.loads, f) if row["video"] == _CLIP)
+    return clip, sorted((_DAVIS / clip["media"]["dir"]).glob("*.jpg"))[:36]
+
+
+@cache
+def _davis(size):
+    """Two actual first-frame labels, reused for all paired isolation checks."""
+    import numpy as np
+    from PIL import Image
+    from pycocotools import mask
+
+    clip, paths = _clip_paths()
+    shape = (size, size)
+    frames = []
+    for path in paths:
+        with Image.open(path) as im:
+            frames.append(np.asarray(im.convert("RGB").resize(shape, Image.Resampling.BILINEAR)))
+    prompts = []
+    for track in clip["tracks"][:2]:
+        index = track["frames"].index(int(paths[0].stem))
+        rle = dict(size=[clip["height"], clip["width"]], counts=track["masks"][index])
+        pm = Image.fromarray(mask.decode(rle)).resize(shape, Image.Resampling.NEAREST)
+        prompts.append(torch.from_numpy(np.array(pm)).float()[None])
+    return torch.from_numpy(np.stack(frames)).permute(0, 3, 1, 2).contiguous(), prompts
+
+
+_CASES = [(24, 1024, n, tta) for tta in (False, True) for n in (4, 8, 12)]
+_CASES += [(24, 768, 8, False), (16, 1024, 8, False)]
+
+
+def _name(w, size, n, tta):
+    return f"w{w}_{size}_n{n}_" + ("hflip_ms1152" if tta else "1pass")
+
+
+def _window(ev, model, w, size, n, tta, seed=63, steps=2, attached=False, davis=False, perturb_history=False):
+    cfg = ev.SlidingWindowConfig(window_size=w, img_size=size, rgb_norm="minus1_1",
+                                 tta="hflip_ms640" if tta else "none", ms_img_size=1152 if tta else 0,
+                                 tta_fusion="hellinger" if tta else "conf_clamped")
+    ad = ev.SlidingWindowStreamingAdapter(model, cfg, device="cuda")
+    if davis:
+        rgb, prompts = _davis(size)
+        frames = rgb.cuda()
+        if perturb_history:
+            # Exactly the frames discarded by the next window. Slot zero
+            # and every byte visible to the measured query stay identical.
+            frames[1:n+1].bitwise_not_()
+        prompt, alternate = (pm.cuda() for pm in prompts)
+    else:
+        gen = torch.Generator(device="cuda").manual_seed(seed)
+        frames = torch.randint(256, (w + (steps - 1) * n, 3, size, size),
+                               generator=gen, device="cuda", dtype=torch.uint8)
+        prompt = torch.zeros((1, size, size), device="cuda")
+        prompt[:, size//4:size//2, size//6:size//2] = 1
+        alternate = prompt.flip(-1)
+    windows = [[frames[0], *frames[1+i*n:w+i*n]] for i in range(steps)]
+
+    if attached:
+        ad.attach_video_caches(
+            frame_ring=ev._VideoFrameDeviceRing(device=ad.device, img_size=size, pinned_indices=[0]),
+            all_frames_u8=list(frames),
+            stem_cache=ev._VideoRGBStemCache(pinned_indices=[0]),
+        )
+
+    def run(index=0, other=False):
+        if attached:
+            ad._stem_cache.clear_step_f2()
+        ids = [0, *range(1 + index*n, w + index*n)]
+        mask = alternate if other else prompt
+        return ad._forward_windows_tta_batch([windows[index]], [mask], adapters=[ad], n_new=n,
+                                             slice_to_n_new=True, window_frame_ids_batch=[ids])
+    return ad, run
+
+
+def _profile(ad, run, repeats=3):
+    """Time nested PR-2I methods without block hooks (which change pending residual dispatch)."""
+    spans, parents = [], []
+
+    def timed(fn, label):
+        @wraps(fn)
+        def measure(*args, **kwargs):
+            start = torch.cuda.Event(enable_timing=True)
+            end = torch.cuda.Event(enable_timing=True)
+            spans.append((label, start, end, parents[-1] if parents else None))
+            parents.append(label)
+            start.record()
+            out = fn(*args, **kwargs)
+            end.record()
+            parents.pop()
+            return out
+        return measure
+
+    rows, exclusive = [], []
+    with ExitStack() as stack:
+        for path, mod in ad.model.named_modules():
+            if path.count(".") > 3 or isinstance(mod, (torch.nn.ModuleList, torch.nn.Sequential)):
+                continue
+            for method in ("forward", "forward_5d_pending", "forward_flat_registers_pending",
+                           "_forward_pre_trunk", "forward_flat_registers", "_forward_from_qkv",
+                           "_run_norm1_qkv_pending", "_apply_norm2_mlp_pair", "_run_sdpa", "_router_logits"):
+                fn = getattr(mod, method, None)
+                if fn is not None:
+                    label = f"{path or 'model'}.{method}"
+                    stack.enter_context(patch.object(mod, method, timed(fn, label)))
+        for _ in range(repeats):
+            spans.clear()
+            timed(run, "adapter")()
+            torch.cuda.synchronize()
+            row = defaultdict(float)
+            own = defaultdict(float)
+            for label, start, end, parent in spans:
+                ms = start.elapsed_time(end)
+                row[label] += ms
+                own[label] += ms
+                if parent:
+                    own[parent] -= ms
+            exclusive.append(own)
+            rows.append(row)
+
+    def ranked(samples):
+        return dict(sorted(((k, statistics.median(r[k] for r in samples)) for k in samples[0]),
+                           key=lambda x: -x[1]))
+
+    return dict(inclusive_ms=ranked(rows), self_ms=ranked(exclusive), repeats=repeats)
+
+
+def _profiles(ev, model, warmup):
+    profiles = {}
+    for case in _CASES[:-1]:
+        key = _name(*case)
+        ad, run = _window(ev, model, *case)
+        print("Profiling", key, flush=True)
+        for _ in range(warmup):
+            run()
+        torch.cuda.synchronize()
+        profiles[key] = _profile(ad, run)
+        print(list(profiles[key]["self_ms"].items())[:6], flush=True)
+    return profiles
+
+
+def _parity(ref, output, mode="bf16_exact"):
+    """Measure approximation error separately from the bitwise parity gate."""
+    results = {}
+    for key, a, b in zip(("mask_logits", "occ_logits", "pred_iou"), ref, output, strict=True):
+        if a is None and b is None:
+            continue
+        if a is None or b is None or a.shape != b.shape or a.dtype != b.dtype:
+            raise AssertionError(f"{key} output contract changed")
+        if not (torch.isfinite(a).all() and torch.isfinite(b).all()):
+            raise AssertionError(f"{key} nonfinite")
+        same = torch.equal(a, b)
+        diff = 0.0 if same else (a - b).abs().max().item()
+        cosine = 1.0 if same else torch.nn.functional.cosine_similarity(
+            a.double().flatten(), b.double().flatten(), dim=0).item()
+        row = dict(shape=list(a.shape), max_abs=diff, cosine=cosine, exact=same)
+        if key == "mask_logits":
+            left, right = a > 0, b > 0
+            union = int((left | right).sum())
+            intersection = int((left & right).sum())
+            row.update(iou=intersection / union if union else 1.0,
+                       intersection=intersection, union=union)
+        if mode == "bf16_exact" and not same:
+            raise AssertionError(f"{key} failed BF16 parity {row}")
+        results[key] = row
+    return results
+
+
+def _summary(checks):
+    def summarize(key):
+        rows = [check[key] for check in checks if key in check]
+        if not rows:
+            return None
+        out = dict(max_abs=max(r["max_abs"] for r in rows), min_cosine=min(r["cosine"] for r in rows),
+                   exact=all(r["exact"] for r in rows))
+        if key == "mask_logits":
+            out.update(min_iou=min(r["iou"] for r in rows), empty_unions=sum(r["union"] == 0 for r in rows))
+        return out
+    return {key: summarize(key) for key in ("mask_logits", "occ_logits", "pred_iou")}
+
+
+def _measure(run, warmup, iters):
+    torch.cuda.synchronize()
+    begin = time.perf_counter()
+    for i in range(warmup):
+        run(i)
+    torch.cuda.synchronize()
+    preparation = (time.perf_counter() - begin) * 1000
+    torch.cuda.reset_peak_memory_stats()
+    wall, events, outputs = [], [], []
+    for i in range(iters):
+        start, end = (torch.cuda.Event(enable_timing=True) for _ in range(2))
+        start.record()
+        begin = time.perf_counter()
+        out = run(warmup + i)
+        end.record()
+        torch.cuda.synchronize()
+        wall.append((time.perf_counter() - begin) * 1000)
+        events.append(start.elapsed_time(end))
+        outputs.append(out)
+    return outputs, dict(warmup_ms=preparation, step_ms=wall, median_ms=statistics.median(wall), cuda_ms=events,
+                         cuda_median_ms=statistics.median(events),
+                         peak_vram_gib=torch.cuda.max_memory_allocated() / 2**30)
+
+
+def _reset_video(ad, lease):
+    if ad._stem_cache is not None:
+        ad._stem_cache.clear()
+        ad._frame_ring.clear()
+    if lease:
+        lease.state.clear()
+
+
+def _isolation(ad, run, lease, isolated):
+    # Each isolated call has fresh RGB caches. The reverse sequence
+    # interleaves windows and prompts without clearing the RGB history.
+    checks = {}
+    for name, i, other in (("original", 0, False), ("next_window", 1, False),
+                           ("after_window", 0, False), ("other_object", 0, True),
+                           ("after_object", 0, False)):
+        if isolated:
+            if name.startswith("after"):
+                continue
+            _reset_video(ad, lease)
+        checks[name] = run(i, other)
+        if isolated and ad._stem_cache is not None and i == 0:
+            # Revisiting a window reuses the triplets, but PR-2I recomputes
+            # missing s2 features on just the suffix. Match that batch size
+            # without introducing a different window or object.
+            checks["repeat_" + name] = run(i, other)
+    if torch.equal(checks["original"][0], checks["next_window"][0]) or torch.equal(
+            checks["original"][0], checks["other_object"][0]):
+        raise AssertionError("degenerate window/object probe")
+    return checks
+
+
+def _paired(ev, model, case, warmup, iters, *, attached=False):
+    w, size, n, tta = case
+    result = dict(window=w, img_size=size, n_new=n, slice_to_n_new=True, video_caches=attached,
+                  views=4 if tta else 1, tta="hflip_ms1152" if tta else "none",
+                  ms_img_size=1152 if tta else 0, tta_fusion="hellinger" if tta else "conf_clamped")
+    variants = ("bare", *_MODES)
+    cold = {}
+    for order, arms in (("forward", variants), ("reverse", variants[::-1])):
+        result[order] = {}
+        outputs, probes = {}, {}
+        for arm in arms:
+            ad, run = _window(ev, model, *case, steps=warmup + iters, attached=attached)
+            scope = nullcontext() if arm == "bare" else install_pr2i_w24_streaming_eval_accel(ad, mode=arm)
+            with scope as lease:
+                outputs[arm], row = _measure(run, warmup, iters)
+                if attached:
+                    row["native_stem_misses"] = ad._stem_cache.misses
+                    row["native_ring_misses"] = ad._frame_ring.misses
+                    unique = w + (warmup + iters - 1) * n
+                    if (ad._stem_cache.misses != unique * result["views"]
+                            or ad._frame_ring.misses != unique):
+                        raise AssertionError("unexpected RGB cache use")
+                if lease:
+                    stats = row["warmup_and_timed_frames"] = lease.stats()
+                    if (stats.get("replays") != (warmup + iters) * result["views"]
+                            or stats.get("captures") != (2 if tta else 1)
+                            or (arm == "fp8_fast" and stats.get("fp8_sdpa") != 4 * stats["replays"])):
+                        raise AssertionError(f"inactive {arm} path {stats}")
+                probe_ad, probe_run = _window(ev, model, *case, attached=attached, davis=True)
+                probes[arm] = _isolation(probe_ad, probe_run, lease, order == "forward")
+                del probe_ad, probe_run
+                if order == "forward":
+                    alt, altered = _window(ev, model, *case, attached=attached, davis=True, perturb_history=True)
+                    _reset_video(alt, lease)
+                    altered(other=True)
+                    probes[arm]["perturbed_history"] = altered(1)
+                    del alt, altered
+                result[order][arm] = row
+            print(_name(*case), f"video_caches={attached}", order, arm, row["median_ms"], flush=True)
+            del ad, run, scope, lease
+        if order == "forward":
+            cold = probes
+        else:
+            # PR-2I can change convolution rounding between a cold W-frame
+            # stem encode and an n-frame miss. Record it even for bare PR-2I.
+            result["cold_to_rolling"] = {
+                arm: _parity(cold[arm]["next_window"], probes[arm]["next_window"], "fp8_fast")
+                for arm in variants
+            }
+            if attached:
+                result["cold_to_repeat"] = {
+                    arm: _parity(cold[arm]["original"], cold[arm]["repeat_original"], "fp8_fast")
+                    for arm in variants
+                }
+        for mode in _MODES:
+            fast = result[order][mode]
+            fast["timed_parity"] = [_parity(a, b, mode)
+                                    for a, b in zip(outputs["bare"], outputs[mode], strict=True)]
+            fast["parity"] = {k: _parity(a, probes[mode][k], mode) for k, a in probes["bare"].items()}
+            if order == "reverse":
+                # Compare two rolling calls with identical cache geometry,
+                # changing *only* the discarded history and previous prompt.
+                prefix = "repeat_" if attached else ""
+                references = dict(original="original", next_window="perturbed_history",
+                                  after_window=prefix + "original", other_object=prefix + "other_object",
+                                  after_object=prefix + "original")
+                fast["isolation"] = {k: _parity(cold[mode][ref], probes[mode][k], mode)
+                                     for k, ref in references.items()}
+        del outputs, probes
+    orders = ("forward", "reverse")
+    medians = {arm: statistics.fmean(result[o][arm]["median_ms"] for o in orders) for arm in variants}
+    summary = result["summary"] = dict(mean_median_ms=medians)
+    for mode in _MODES:
+        rows = [result[o][mode] for o in orders]
+        checks = [check for r in rows for check in [*r["parity"].values(), *r["timed_parity"]]]
+        isolation = rows[1]["isolation"]
+
+        def leak(*keys):
+            return max(m["max_abs"] for k in keys for m in isolation[k].values())
+
+        summary[mode] = dict(speedup=medians["bare"] / medians[mode], **_summary(checks),
+                             cross_window_leak=leak("original", "next_window", "after_window"),
+                             cross_object_leak=leak("other_object", "after_object"))
+        if leak(*isolation) != 0:
+            raise AssertionError(f"stale {mode} state at {case}: {isolation}")
+    return result
+
+
+def _ablate(ev, model, case):
+    """Cumulative end-to-end stages with native caches, plus a nonempty DAVIS check."""
+    rows = {}
+    specs = [("bare", None), ("layout_visibility", set()), ("graph", set()),
+             ("g26", {"g26"}), ("hyena", {"g26", "fft"}),
+             ("fp8_sdpa", {"g26", "fft", "sdpa"}),
+             ("fp8_mlp", {"g26", "fft", "sdpa", "linear"})]
+    previous = None
+    for label, stages in specs:
+        if label == "hyena" and case[1] == 768:
+            continue
+        ad, run = _window(ev, model, *case, attached=True, steps=5)
+        scope = nullcontext() if stages is None else install_pr2i_w24_streaming_eval_accel(ad)
+        with scope as lease:
+            if lease:
+                lease.state.stages = stages
+                if label == "layout_visibility":
+                    lease.state.graph_enabled = False
+            _, timing = _measure(run, 2, 3)
+            if lease:
+                timing["dispatch"] = lease.stats()
+            _, clip = _window(ev, model, *case, attached=True, davis=True)
+            out = clip()
+            if stages is None:
+                ref = out
+            timing["parity"] = _parity(ref, out, "fp8_fast")
+            current = timing["median_ms"]
+            timing["delta_ms"] = current - previous if previous is not None else 0.0
+            timing["speedup"] = rows["bare"]["median_ms"] / current if rows else 1.0
+            previous = current
+            rows[label] = timing
+            print("ablation", _name(*case), label, current, timing["parity"]["mask_logits"], flush=True)
+    return rows
+
+
+def _hygiene():
+    import ast
+    import subprocess
+
+    tests = _MODULE.parent / "tests" / ("test_" + _MODULE.name)
+    if _MODULE.stat().st_mtime_ns >= tests.stat().st_mtime_ns:
+        raise RuntimeError("G63A tests predate implementation")
+    diff = subprocess.check_output(["git", "diff", "--name-only", "HEAD"], cwd=_REPO, text=True).splitlines()
+    tracked = subprocess.check_output(["git", "ls-files", "--", str(_MODULE), str(tests)], cwd=_REPO)
+    pyc = [str(f) for path in (_REPO, _WORK, _source()) for f in path.rglob("*.pyc")]
+    allowed = sys.stdlib_module_names | {"torch", "numpy", "PIL", "pycocotools", "pytest",
+                                       "second_opt", "results_vos", "gb300_speedup_lab"}
+    imports = set()
+    for path in (_MODULE, tests):
+        for node in ast.walk(ast.parse(path.read_text())):
+            if isinstance(node, ast.Import):
+                imports.update(a.name.split(".")[0] for a in node.names)
+            elif isinstance(node, ast.ImportFrom):
+                imports.add(node.module.split(".")[0])
+    unexpected = sorted(imports - allowed)
+    if diff or tracked or pyc or unexpected:
+        raise RuntimeError(f"G63A release check failed {diff=} {tracked=} {pyc=} {unexpected=}")
+    return dict(git_diff=diff, pyc=pyc, imports=sorted(imports), proprietary_imports=unexpected,
+                module_mtime_ns=_MODULE.stat().st_mtime_ns, tests_mtime_ns=tests.stat().st_mtime_ns)
+
+
+def _rollup(tables, mode):
+    cases = [row for table in tables for row in table.values()]
+    davis = [metrics for row in cases for order in ("forward", "reverse")
+             for metrics in row[order][mode]["parity"].values()]
+    timed = [metrics for row in cases for order in ("forward", "reverse")
+             for metrics in row[order][mode]["timed_parity"]]
+    if any(c["mask_logits"]["union"] == 0 for c in davis):
+        raise RuntimeError("empty DAVIS isolation mask")
+    return dict(davis=_summary(davis), timed=_summary(timed), all_checks=_summary(davis + timed),
+                cross_window_leak=max(r["summary"][mode]["cross_window_leak"] for r in cases),
+                cross_object_leak=max(r["summary"][mode]["cross_object_leak"] for r in cases))
+
+
+def benchmark(*, warmup=4, iters=8):
+    from torch._dynamo.utils import counters, graph_break_reasons
+
+    if warmup < 1 or iters < 1:
+        raise ValueError("positive warmup and iters required")
+    env = dict(CUDA_DEVICE_ORDER="PCI_BUS_ID", CUDA_VISIBLE_DEVICES="1",
+               TRITON_DEFAULT_FP_FUSION="1", PYTHONDONTWRITEBYTECODE="1", TMPDIR=str(_WORK))
+    if any(os.getenv(k) != v for k, v in env.items()):
+        raise RuntimeError("expected the guarded GPU1 environment")
+    if (torch.cuda.device_count() != 1 or torch.cuda.get_device_capability() != (10, 3)
+            or "GB300" not in torch.cuda.get_device_name()):
+        raise RuntimeError("requires GB300 GPU1")
+    _hygiene()
+    hashes = files_sha256()
+    ev, model, meta = _load()
+    counters.clear()
+    graph_break_reasons.clear()
+    profiles = _profiles(ev, model, warmup)
+    ablation = {_name(*c): _ablate(ev, model, c) for c in _CASES if c[0] == 24 and c[2] == 8}
+    bench = {_name(*c): _paired(ev, model, c, warmup, iters) for c in _CASES}
+    attached = {_name(*c): _paired(ev, model, c, warmup, iters, attached=True) for c in _CASES}
+    breaks = max(len(graph_break_reasons), sum(counters["graph_break"].values()))
+    if breaks or files_sha256() != hashes:
+        raise RuntimeError("graph break or files changed during benchmark")
+    modes = {mode: _rollup((bench, attached), mode) for mode in _MODES}
+    attention = [b.mixer for b in model.blocks if b.kind == "A"]
+    return dict(wave=_WAVE, version=_VERSION, hygiene=_hygiene(), commit=_COMMIT, pin=_COMMIT[:7], stale_sections=[],
+                files_sha256=hashes, checkpoint=str(SOUP7), checkpoint_meta=meta, model_keys=len(model.state_dict()),
+                source=str(_source()), allow_live_repo=True, gpu_index=1, gpu=torch.cuda.get_device_name(),
+                environment=env, torch_version=torch.__version__, graph_breaks=breaks,
+                input="Seed 63, uint8 CUDA RGB, fixed slot 0, rolling memory, n_new fresh frames per step",
+                adapter="SlidingWindowStreamingAdapter._forward_windows_tta_batch",
+                bench_with_video_caches=attached, profile_method="Bare CUDA events, median over three complete calls. "
+                "Self time excludes instrumented children. Inclusive times overlap.",
+                modes=modes, default_mode="bf16_exact", new_triton_kernels=[], new_gluon_kernels=[],
+                cross_window_leak=max(r["cross_window_leak"] for r in modes.values()),
+                cross_object_leak=max(r["cross_object_leak"] for r in modes.values()),
+                isolation=f"DAVIS 2017 val {_CLIP}, tracks 1 and 2. Independent leases of the same mode. "
+                "For next_window, invert every discarded RGB frame and change the previous prompt. "
+                "Compare interleaved queries with independent same-object calls. For video cache hits, "
+                "repeat the reference query to match native s2 recomputation. Record cold vs rolling and "
+                "cold vs repeat convolution batch differences separately, including bare PR-2I.",
+                parity_method="Against bare PR-2I with matching video cache setting on each timed window and "
+                "DAVIS probe. FP64 flattened cosine and pooled foreground IoU at logits > 0. Empty unions score "
+                "one and are counted separately. No empty DAVIS unions allowed.",
+                ablation=ablation, ablation_method="Cumulative median step times with native video caches. "
+                "Two warmups then three rolling windows, plus untimed parity on the first DAVIS window. "
+                "G26 uses native norm and standalone AsymKV QKV. Hyena adds G29 at 1024 and G28c at 1152. "
+                "Both FFT variants change foreground masks and are excluded from bf16_exact. "
+                "The final scaled_mm MLP pilot is excluded from all modes.",
+                timing="Synchronized wall milliseconds for _forward_windows_tta_batch including all views and fusion",
+                dtype="bfloat16", native_use_fp8_sdpa=all(mx.use_fp8_sdpa for mx in attention),
+                native_frozen_teacher_fp8_eval=any(getattr(mx, "_frozen_teacher_fp8_eval", False) for mx in attention),
+                graph_cache_capacity=_GRAPH_CAP,
+                warmup=warmup, iters=iters,
+                profile=profiles, bench=bench)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--bench", action="store_true", required=True)
+    parser.add_argument("--warmup", type=int, default=4)
+    parser.add_argument("--iters", type=int, default=8)
+    args = parser.parse_args()
+    report = benchmark(warmup=args.warmup, iters=args.iters)
+    tmp = _WORK / BENCH_JSON.name
+    tmp.write_text(json.dumps(report, indent=2, allow_nan=False) + "\n")
+    if tmp.stat().st_mtime_ns <= report["hygiene"]["tests_mtime_ns"]:
+        raise RuntimeError("benchmark does not postdate tests")
+    tmp.replace(BENCH_JSON)
+    for section in ("bench", "bench_with_video_caches"):
+        for case, result in report[section].items():
+            print(section, case, result["summary"])
+
+
+_MODES = {
+    "bf16_exact": {"g26"},
+    "bf16_hyena": {"g26", "fft"},
+    "fp8_fast": {"g26", "fft", "sdpa"},
+}
+_GRAPH_CAP = 16
+_CAPTURE_LOCK = threading.RLock()
+_REPO = _MODULE.parents[2]
+_PROVIDERS = {
+    "g26": _MODULE.with_name("g26_1024_fp8sdpa_bwd_pad128_sm103.py"),
+    "g28c": _MODULE.with_name("g28c_hyena72_1152_and_eval_fastpath_sm103.py"),
+    "g29": _MODULE.with_name("g29_128m_fp8_staircase_and_fast_teacher_v2_sm103.py"),
+    "cudnn_fp8_sdpa_probe": _REPO / "gb300_speedup_lab/fp8_trunk/cudnn_fp8_sdpa_probe.py",
+    "fa3d_fused_fp8_sdpa": _REPO / "gb300_speedup_lab/fp8_trunk/fa3d_fused_fp8_sdpa.py",
+}
+
+
+@cache
+def _providers():
+    from gb300_speedup_lab.walnut_h4k4_lab import (
+        g26_1024_fp8sdpa_bwd_pad128_sm103 as g26,
+        g28c_hyena72_1152_and_eval_fastpath_sm103 as g28c,
+        g29_128m_fp8_staircase_and_fast_teacher_v2_sm103 as g29,
+    )
+    from gb300_speedup_lab.fp8_trunk import cudnn_fp8_sdpa_probe, fa3d_fused_fp8_sdpa
+
+    modules = (g26, g28c, g29, cudnn_fp8_sdpa_probe, fa3d_fused_fp8_sdpa)
+    if any(Path(mod.__file__).resolve() != path for mod, path in zip(modules, _PROVIDERS.values(), strict=True)):
+        raise RuntimeError("mixed G63A providers")
+    verify_pr2i_hashes()
+    return SimpleNamespace(**dict(zip(_PROVIDERS, modules, strict=True)))
+
+
+def _pool_kv(mx, thw):
+    return thw is not None and thw[0] > 1 and min(thw[1], thw[2]) >= mx.asym_kv_min_hw
+
+
+def _g26_qkv(block, x_base, pending_res, *, thw, n_prefix_tokens, return_y,
+             attn_mask=None, salience_map=None):
+    """G46's G26 AsymKV path with native RMSNorm rounding for the Soup7 residual stream."""
+    mx = block.mixer
+    if (return_y or attn_mask is not None or n_prefix_tokens != 8
+            or x_base.ndim != 3 or x_base.size(0) < 1 or x_base.size(2) != 2048
+            or not _pool_kv(mx, thw)):
+        return type(block)._run_norm1_qkv_pending(
+            block, x_base, pending_res, thw=thw, n_prefix_tokens=n_prefix_tokens,
+            return_y=return_y, attn_mask=attn_mask, salience_map=salience_map)
+    b = x_base.size(0)
+    if pending_res is None:
+        total, h = x_base, block.norm1(x_base)
+    else:
+        total, h = block.norm1.add_norm(x_base, pending_res)
+    q, k, v = _providers().g26.g26_standalone_fa3d_asymkv_qkv(
+        h.reshape(-1, 2048), mx.wq.weight, mx.wk.weight, mx.wv.weight, b, x_base.size(1),
+        n_prefix_tokens, *thw, mx.asym_kv_stride, False)
+    return total, None, q.view(b, -1, 2048), k.view(b, -1, 2048), v.view(b, -1, 2048), True
+
+
+def _scaled_linear(layer, pins, counts):
+    # Pilot only. Dynamic input scales belong to this invocation, never to a
+    # previous frame or object. Weights can be packed once for a frozen graph.
+    probe = _providers().cudnn_fp8_sdpa_probe
+    scale = layer.weight.abs().amax().float().clamp_min(1e-12) / 448
+    weight = (layer.weight.float() / scale).clamp(-448, 448).to(torch.float8_e4m3fn).t()
+    pins.extend((scale, weight))
+
+    def linear(x):
+        mat = x.reshape(-1, layer.in_features)
+        if mat.size(0) % 16:
+            return type(layer).forward(layer, x)
+        with torch.autocast("cuda", enabled=False):
+            quant, scales = probe._quantize_do_fp8_fused(mat, scale, 1.0)
+            out = torch._scaled_mm(quant, weight, scale_a=scales[:1], scale_b=scale,
+                                   out_dtype=torch.bfloat16, use_fast_accum=True)
+        counts["scaled_mm"] += 1
+        return out.view(*x.shape[:-1], -1)
+    return linear
+
+
+@contextmanager
+def _engines(model, size, stages, pins, counts):
+    """Install only for warmup and capture. Replays need no Python dispatch patches."""
+    from second_opt.vos import hyena_nd
+
+    p = _providers()
+    tid = threading.get_ident()
+    with _CAPTURE_LOCK, ExitStack() as stack:
+        def sdpa(q, k, v, *, attn_mask=None, is_causal=False):
+            if (is_causal or attn_mask is not None or q.shape[1] != k.shape[1]
+                    or q.dtype != torch.bfloat16 or q.shape[-1] != 128):
+                raise RuntimeError("unexpected Soup7 SDPA signature")
+            counts["fp8_sdpa"] += 1
+            return p.cudnn_fp8_sdpa_probe.cudnn_fp8_sdpa(q, k, v)
+
+        def qkv(block, *args, **kw):
+            result = _g26_qkv(block, *args, **kw)
+            counts["g26_qkv"] += int(result[-1])
+            return result
+
+        for block in model.blocks:
+            mx = block.mixer
+            if block.kind == "A":
+                if "g26" in stages:
+                    stack.enter_context(patch.object(block, "_run_norm1_qkv_pending", MethodType(qkv, block)))
+                if "sdpa" in stages:
+                    stack.enter_context(patch.object(mx, "_run_sdpa", sdpa))
+            if "linear" in stages and hasattr(block.mlp, "w1"):
+                for layer in (block.mlp.w1, block.mlp.w2):
+                    stack.enter_context(patch.object(layer, "forward", _scaled_linear(layer, pins, counts)))
+            if block.kind == "H":
+                # Private cached kernels prevent a bare prewarm from silently
+                # bypassing G29, and keep all graph inputs alive until eviction.
+                filters = {}
+                pins.append(filters)
+                stack.enter_context(patch.object(mx, "_eval_filter_cache", filters))
+
+        if "fft" in stages and size == 1024:
+            # G29 only routes this thread. Its release restores both upstream
+            # modules. Private evaluation spectra are retained by this graph.
+            g29 = p.g29
+            g29.patch_g29_hyena_tc_fft_btchw(_teacher_scoped=True)
+            stack.callback(g29.unpatch_g29_hyena_tc_fft_btchw, _teacher_scoped=True)
+            owner = SimpleNamespace(enable_hyena_tc_fft_eval=True)
+            stack.enter_context(patch.object(g29._TLS, "active_g29_teacher_v2", owner, create=True))
+            native = hyena_nd.nvsubq_eval_fftconv2d_btchw
+
+            def tc_fft(x, bundle):
+                if threading.get_ident() == tid:
+                    side = g29._lookup_eval_kf_side(bundle[0])
+                    if side is not None and side[2] == 128 and side[3] == torch.cuda.current_stream().cuda_stream:
+                        # The same stream builds, captures and consumes the
+                        # spectra. Pin them even on runtimes without capture IDs.
+                        kfh, sg = side[:2]
+                        if torch.cuda.is_current_stream_capturing():
+                            pins.extend((kfh, sg))
+                            counts["g29_fft"] += 1
+                            return g29.g29_hyena_tc_fft_eval_fwd_op(x, kfh, sg, bundle[1], 128)
+                return native(x, bundle)
+
+            stack.enter_context(patch.object(hyena_nd, "nvsubq_eval_fftconv2d_btchw", tc_fft))
+
+        if "fft" in stages and size == 1152:
+            g28c = p.g28c
+            original = hyena_nd._hyena640_fftconv2d_fwd_op
+            spectra = {}
+            pins.append(spectra)
+
+            def hyena72(x, k, shortcut, crop_h, crop_w):
+                if threading.get_ident() != tid or not g28c.router_eligible(x, k, crop_h, crop_w):
+                    return original(x, k, shortcut, crop_h, crop_w)
+                n = g28c.alias_free_fft_len(x.size(-1), k.size(-1), crop_w)
+                if k not in spectra:
+                    spectra[k] = g28c.compute_khat(k, n)
+                counts["g28c_fft"] += 1
+                return g28c.hyena72_conv_khat(x, *spectra[k], shortcut, crop_h, crop_w, n)
+
+            stack.enter_context(patch.object(hyena_nd, "_hyena640_fftconv2d_fwd_op", hyena72))
+        yield
+
+
+class _Replay:
+    """One immutable model signature and one static view geometry per captured graph."""
+
+    def __init__(self, state, inputs, n, attached):
+        self.pins = []
+        self.inputs = {k: t.clone() for k, t in inputs.items()}
+        self.graph = torch.cuda.CUDAGraph()
+        self.stream = state.capture_stream
+        model = state.model
+        size = inputs["rgb"].size(-1)
+        calls = defaultdict(int)
+        self.stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(self.stream), torch.autocast("cuda", dtype=torch.bfloat16, cache_enabled=False), \
+                _engines(model, size, state.stages, self.pins, calls), ExitStack() as stack:
+            if attached:
+                payload = {k: t for k, t in self.inputs.items() if k not in ("rgb", "prompt")}
+            else:
+                # Keep the direct PR-2I correlation path. Substituting an
+                # encoded triplet here changes the slot-zero convolution.
+                def stem(*args, **kw):
+                    return self.inputs["s2"], self.inputs["s4"]
+                stack.enter_context(patch.object(model.stem, "forward", stem))
+                payload = None
+
+            def forward():
+                from second_opt.vos.pre_mem_vis import vis_pre_model_output_hook
+
+                out = type(model).forward(model, self.inputs["rgb"], self.inputs["prompt"],
+                                          query_only_last_n=n, cached_rgb_stem=payload)
+                # Consume the model hook's transient field during capture.
+                # Replay must also return an owned pre_occ_logits on every call.
+                return vis_pre_model_output_hook(model, (), out)
+
+            forward()
+            calls.clear()
+            state.capturing = True
+            try:
+                with torch.cuda.graph(self.graph, stream=self.stream, pool=state.graph_pool):
+                    self.outputs = forward()
+            finally:
+                state.capturing = False
+        self.calls = dict(calls)
+        patch_size = model.config.patch_size
+        thw = (inputs["rgb"].size(1), size // patch_size, size // patch_size)
+        pooled = sum(_pool_kv(b.mixer, thw) for b in model.blocks if b.kind == "A")
+        fft = {1024: "g29_fft", 1152: "g28c_fft"}.get(size)
+        for stage, key, expected in (("sdpa", "fp8_sdpa", 4), ("g26", "g26_qkv", pooled), ("fft", fft, 4)):
+            if stage in state.stages and key and self.calls.get(key, 0) != expected:
+                raise RuntimeError(f"expected {expected} {key} calls, got {self.calls}")
+
+    def replay(self, inputs):
+        for key, value in inputs.items():
+            self.inputs[key].copy_(value)
+        self.graph.replay()
+        # PR-2I returns owned tensors. Neither view fusion nor a later replay
+        # may change an earlier caller's output.
+        return {k: v.clone() for k, v in self.outputs.items()}
+
+
+# A view contains the raw RGB data and pre-prompt feature maps only.
+class _View:
+    def __init__(self, frames, tags, f2, f4):
+        self.frames = frames.clone()
+        self.index = {tag: i for i, tag in enumerate(tags)}
+        # The decoder may retain or modify the s2 skip. Prompt addition
+        # allocates a new s4 tensor in PR-2I, so the original s4 stays private.
+        self.f2 = f2.clone()
+        self.f4 = f4
+
+
+def _rows(x, indices):
+    return torch.cat([x[:, i:i+1] for i in indices], dim=1)
+
+
+def _merge(saved, fresh, hits):
+    new = iter(fresh.split(1, dim=1))
+    return torch.cat([next(new) if j is None else saved[:, j:j+1] for j in hits], dim=1)
+
+
+def _stateless(model):
+    return (model.id_bank is None and model.config.objbank_mode == "none"
+            and all(getattr(x, "objbank_mode", "none") == "none"
+                    for x in (model.decoder, model.mid_corr_block)))
+
+
+def _cuda_eval(x):
+    return (x.is_cuda and not torch.is_grad_enabled() and not torch.backends.cudnn.benchmark and torch.is_autocast_enabled("cuda")
+            and torch.get_autocast_dtype("cuda") == torch.bfloat16
+            and not torch.cuda.is_current_stream_capturing()
+            and torch.cuda.get_device_capability(x.device) == (10, 3))
+
+
+class _RGBWindows:
+    def __init__(self, model, mode="bf16_exact"):
+        self.mode = mode
+        self.stages = _MODES[mode].copy()
+        self.graph_enabled = True
+        self.capturing = False
+        self.graphs = OrderedDict()
+        self.capture_stream = self.graph_pool = None
+        self.graph_signature = None
+        self.counters = defaultdict(int)
+        self.model = model
+        self.stem = model.stem
+        self.views = []
+        self.slots = []
+        self.signature = self.weights = None
+        self.lock = threading.RLock()
+        self.refs = 0
+        self.padded_frames = 0
+        self.reused_frames = self.encoded_frames = self.layout_calls = self.visibility_calls = 0
+
+    def clear(self):
+        self.views.clear()
+        self.signature = self.weights = None
+
+    def eligible(self):
+        from second_opt.vos.attention_3d import FlashAttention3D
+        from second_opt.vos.hyena_nd import HyenaND3D
+        blocks = self.model.blocks
+        if self.model.config.d_model != 2048 or "".join(b.kind for b in blocks) != "HHAAHHAA":
+            return False
+        for block in blocks:
+            mx = block.mixer
+            if block.causal_temporal or getattr(mx, "causal_temporal", False):
+                return False
+            if block.kind == "H":
+                if type(mx) is not HyenaND3D or not mx._eval_filter_cache_enabled or mx.film_mode != "none":
+                    return False
+            elif (type(mx) is not FlashAttention3D or not mx.asym_kv_pool or mx.asym_kv_stride != 2
+                  or mx.asym_kv_topk_k or mx.is_causal or mx.enable_gqa or mx.head_dim != 128
+                  or (mx.use_fp8_sdpa and bool(getattr(mx, "_frozen_teacher_fp8_eval", False)))
+                  or getattr(mx, "_sdpa_override", None) is not None
+                  or "_run_sdpa" in vars(mx) or "_run_norm1_qkv_pending" in vars(block)
+                  or any(type(lin) is not torch.nn.Linear or lin.bias is not None
+                         for lin in (mx.wq, mx.wk, mx.wv))):
+                return False
+        return True
+
+    def _release_graphs(self, *, oldest_only=False):
+        if not self.graphs:
+            return
+        try:
+            torch.cuda.synchronize(self.graph_device)
+        finally:
+            if oldest_only:
+                self.graphs.popitem(last=False)
+            else:
+                self.graphs.clear()
+            # Dropping the private filter caches queues dead kf IDs in G29.
+            # Drain them now, preserving entries owned by other models.
+            if "fft" in self.stages:
+                g29 = _providers().g29
+                with g29._LOCK:
+                    g29._drain_dead_eval_kf_locked()
+
+    def _reset_graphs(self):
+        self.graph_signature = None
+        try:
+            self._release_graphs()
+        finally:
+            self.capture_stream = self.graph_pool = None
+
+    def _signature(self, device):
+        tensors = (*self.model.parameters(), *self.model.buffers())
+        if any(t.is_inference() or t.device != device for t in tensors):
+            return None
+        return (tuple((id(t), t.data_ptr(), t._version, t.dtype, t.shape, t.stride()) for t in tensors),
+                tuple((b.mixer.asym_kv_min_hw, bool(getattr(b.mixer, "_frozen_teacher_fp8_eval", False)))
+                      for b in self.model.blocks if b.kind == "A"),
+                torch.cuda.current_stream(device).cuda_stream, torch.backends.cudnn.allow_tf32,
+                torch.backends.cudnn.deterministic, torch.get_float32_matmul_precision())
+
+    def patch_model(self):
+        model = self.model
+        native = type(model).forward
+
+        @wraps(native)
+        def forward(mod, frames_rgb, prompt_mask, **kw):
+            # PR-2I omits the suffix keyword when the entire window is requested.
+            n = kw.get("query_only_last_n", frames_rgb.size(1) if frames_rgb.ndim == 5 else None)
+            if (torch.compiler.is_compiling() or not self.refs or mod is not model or mod.training
+                    or not torch.is_inference_mode_enabled() or not _cuda_eval(frames_rgb)
+                    or not _stateless(mod) or frames_rgb.dtype != torch.float32 or frames_rgb.ndim != 5
+                    or frames_rgb.size(0) < 1 or not 1 <= frames_rgb.size(1) <= 24 or frames_rgb.size(2) != 3
+                    or frames_rgb.size(3) != frames_rgb.size(4) or frames_rgb.size(4) not in (768, 1024, 1152)
+                    or prompt_mask.shape != (frames_rgb.size(0), 1, *frames_rgb.shape[-2:])
+                    or prompt_mask.dtype != torch.float32 or prompt_mask.device != frames_rgb.device
+                    or type(n) is not int or not 1 <= n <= frames_rgb.size(1)
+                    or kw.get("return_aux", False) or set(kw) - {"query_only_last_n", "cached_rgb_stem", "return_aux"}
+                    or not self.graph_enabled or not self.eligible()
+                    or any(m.training or m._forward_hooks or m._forward_pre_hooks for m in mod.modules() if m is not mod)):
+                return native(mod, frames_rgb, prompt_mask, **kw)
+            with self.lock, torch.cuda.device(frames_rgb.device):
+                signature = self._signature(frames_rgb.device)
+                if not self.refs or signature is None:
+                    return native(mod, frames_rgb, prompt_mask, **kw)
+                if signature != self.graph_signature:
+                    self._reset_graphs()
+                    self.graph_device = frames_rgb.device
+                    # All captures use one side stream. Replays are serialized
+                    # on the signature's caller stream. Inputs and pinned
+                    # filters live outside the pool, and each output is copied
+                    # before another replay can overwrite shared scratch.
+                    self.capture_stream = torch.cuda.Stream(device=self.graph_device)
+                    self.graph_pool = torch.cuda.graph_pool_handle()
+                    self.graph_signature = signature
+                inputs = dict(rgb=frames_rgb, prompt=prompt_mask)
+                cached = kw.get("cached_rgb_stem")
+                if cached is None:
+                    inputs["s2"], inputs["s4"] = mod.stem(frames_rgb, prompt_mask)
+                else:
+                    if set(cached) - {"f4_rgb", "x_rgb", "phi_in_n", "f2_rgb"}:
+                        return native(mod, frames_rgb, prompt_mask, **kw)
+                    inputs.update(cached)
+                    if "f2_rgb" not in inputs:
+                        inputs["f2_rgb"] = mod.stem.encode_s2_only(frames_rgb[:, -n:]).unflatten(
+                            0, (frames_rgb.size(0), n))
+                key = (n, tuple((k, t.shape, t.stride(), t.dtype) for k, t in inputs.items()))
+                if key not in self.graphs:
+                    if len(self.graphs) >= _GRAPH_CAP:
+                        self._release_graphs(oldest_only=True)
+                    self.graphs[key] = _Replay(self, inputs, n, cached is not None)
+                    self.counters["captures"] += 1
+                else:
+                    self.graphs.move_to_end(key)
+                    self.counters["graph_hits"] += 1
+                plan = self.graphs[key]
+                self.counters["replays"] += 1
+                for name, count in plan.calls.items():
+                    self.counters[name] += count
+                # The outer PR-2I hook must see only this replay's owned logits.
+                if mod.mid_corr_block is not None:
+                    mod.mid_corr_block._pre_occ_last = None
+                return plan.replay(inputs)
+
+        self.patch(model, MethodType(forward, model))
+
+    def _ready(self, frames):
+        stem = self.stem
+        if (self.model.training or not _stateless(self.model) or stem._channels_last_input
+                or any(m.training or m._forward_hooks or m._forward_pre_hooks for m in stem.modules())):
+            return False
+        params = list(stem.parameters())
+        if any(p.dtype != torch.float32 or p.device != frames.device for p in params):
+            return False
+        # A content snapshot also catches EMA swaps through .data and
+        # inference parameters without a version counter.
+        signature = (frames.device, torch.cuda.current_stream(frames.device).cuda_stream,
+                     torch.backends.cudnn.allow_tf32, torch.backends.cudnn.deterministic,
+                     tuple((p.shape, p.stride()) for p in params))
+        weights = torch.cat([p.flatten() for p in params]).view(torch.int32)
+        if signature != self.signature or not torch.equal(self.weights, weights):
+            self.clear()
+            self.signature, self.weights = signature, weights
+        return True
+
+    def forward(self, frames, prompt_mask, **kwargs):
+        stem = self.stem
+        native = type(stem).forward
+        if (torch.compiler.is_compiling() or not self.refs or not _cuda_eval(frames)
+                or frames.dtype != torch.float32 or frames.ndim != 5 or not frames.is_contiguous()
+                or frames.size(0) < 1 or not 1 <= frames.size(1) <= 24 or frames.size(2) != 3
+                or frames.shape[3] != frames.shape[4] or frames.shape[4] not in (768, 1024, 1152)
+                or prompt_mask.ndim != 4 or prompt_mask.shape[:2] != (frames.size(0), 1)
+                or any(v is not None for v in kwargs.values())):
+            return native(stem, frames, prompt_mask, **kwargs)
+        with self.lock:
+            if not self.refs or not self._ready(frames):
+                self.clear()
+                return native(stem, frames, prompt_mask, **kwargs)
+            return self._encode(frames, prompt_mask, kwargs)
+
+    def _encode(self, frames, prompt_mask, kwargs):
+        stem = self.stem
+        # These cheap samples only nominate candidates. Check every bit of
+        # every matched frame before reusing any feature, including on a
+        # repeated frame number, a reset, or a change of object or TTA view.
+        sampled = frames[:, :, :, ::128, ::128].transpose(0, 1)
+        tags = [x.tobytes() for x in sampled.contiguous().cpu().numpy()]
+        b, t = frames.shape[:2]
+        f2 = f4 = None
+        count = 0
+        for view in reversed(self.views):
+            if view.frames.shape != frames.shape:
+                continue
+            hits = [view.index.get(tag) for tag in tags]
+            old = [j for j in hits if j is not None]
+            if not old:
+                continue
+            matched = [i for i, j in enumerate(hits) if j is not None]
+            if not torch.equal(_rows(view.frames, old).view(torch.int32),
+                               _rows(frames, matched).view(torch.int32)):
+                continue
+            count = len(old)
+            if count == t:
+                f2, f4 = _rows(view.f2, old), _rows(view.f4, old)
+            else:
+                new = [i for i, j in enumerate(hits) if j is None]
+                # On SM103 the first stem convolution changes reduction order
+                # at five flattened frames. Stay in the full window's regime
+                # for small misses. PR-2I's own video cache is never padded.
+                missing = len(new)
+                pad = max(0, min(t, (5 + b - 1) // b) - missing) if frames.is_cuda else 0
+                s2, s4 = stem.encode_rgb_2d(_rows(frames, new + [new[0]] * pad))
+                self.padded_frames += b * pad
+                f2, f4 = _merge(view.f2, s2[:, :missing], hits), _merge(view.f4, s4[:, :missing], hits)
+            self.views.remove(view)
+            break
+        if f2 is None:
+            f2, f4 = stem.encode_rgb_2d(frames)
+        self.encoded_frames += b * (t - count)
+        self.reused_frames += b * count
+        if len(self.views) == 4:
+            self.views.pop(0)
+        self.views.append(_View(frames, tags, f2, f4))
+        return f2.flatten(0, 1), stem.add_prompt_to_f4(f4, prompt_mask, **kwargs)
+
+    def patch_block(self, block):
+        # The native depthwise + norm and pointwise kernels use NHWC
+        # internally. Keep that layout between them and return the original
+        # contiguous layout before a following convolution or correlation.
+        native = type(block).forward
+
+        @wraps(native)
+        def forward(mod, x):
+            if (torch.compiler.is_compiling() or not self.refs or mod is not block or mod.training
+                    or self.model.training or not _stateless(self.model) or not (self.capturing or _cuda_eval(x))
+                    or x.dtype != torch.bfloat16 or x.ndim != 4 or not x.is_contiguous()
+                    or x.shape[1] not in (64, 128, 192) or x.shape[2] != x.shape[3]
+                    or x.shape[2] not in (96, 128, 144, 192, 256, 288, 384, 512, 576)
+                    or any(m._forward_hooks or m._forward_pre_hooks for m in mod.modules())):
+                return native(mod, x)
+            self.layout_calls += 1
+            return native(mod, x.contiguous(memory_format=torch.channels_last)).contiguous()
+
+        self.patch(block, MethodType(forward, block))
+
+    def patch_visibility(self, head):
+        native = type(head).forward
+
+        @wraps(native)
+        def forward(mod, x, prompt_mask):
+            if (torch.compiler.is_compiling() or not self.refs or mod is not head or mod.training
+                    or self.model.training or not _stateless(self.model) or not (self.capturing or _cuda_eval(x))
+                    or x.ndim != 5 or not 1 <= x.size(1) <= 24
+                    or x.dtype not in (torch.bfloat16, torch.float32)
+                    or type(mod.proj) is not torch.nn.Linear or mod.proj.bias is not None
+                    or "forward" in vars(mod.proj) or mod.proj.in_features != 2048
+                    or any(m._forward_hooks or m._forward_pre_hooks for m in mod.modules())):
+                return native(mod, x, prompt_mask)
+
+            # The pre-projection mask protects *gradients* in training. In
+            # BF16 inference any nonfinite input to a dense dot product
+            # (including overflow on cast) makes the projected frame
+            # nonfinite, even for a zero weight. PR-2I thus applies the
+            # identical invalid-frame mask and NaN output policy on the
+            # narrow tensor. Keep all subsequent reductions unchanged.
+            self.visibility_calls += 1
+            projected = mod.proj(x.to(torch.bfloat16))
+            tail = SimpleNamespace(proj=torch.nn.Identity(), proj_dim=mod.proj_dim,
+                                   fc1=mod.fc1, fc2=mod.fc2)
+            return native(tail, projected, prompt_mask)
+
+        self.patch(head, MethodType(forward, head))
+
+    def patch(self, module, wrapper):
+        self.slots.append((module, wrapper))
+        module.forward = wrapper
+
+    def restore(self):
+        with self.lock:
+            try:
+                for module, wrapper in reversed(self.slots):
+                    if vars(module).get("forward") is wrapper:
+                        del module.forward
+            finally:
+                self.slots.clear()
+                self.clear()
+                self._reset_graphs()
+
+
+class _Lease:
+    def __init__(self, state):
+        self.state = state
+        self.closed = False
+        state.refs += 1
+
+    def stats(self):
+        if self.closed:
+            return self._final.copy()
+        s = self.state
+        return dict(mode=s.mode, **s.counters, retained_graphs=len(s.graphs), encoded=s.encoded_frames,
+                    padded=s.padded_frames, reused=s.reused_frames,
+                    retained_views=len(s.views), layout_calls=s.layout_calls, visibility_calls=s.visibility_calls)
+
+    def close(self):
+        if not self.closed:
+            state = self.state
+            state.refs -= 1
+            try:
+                if not state.refs:
+                    state.restore()
+            finally:
+                self._final = self.stats()
+                self.state = None
+                self.closed = True
+
+    restore = uninstall = close
+
+    def __enter__(self):
+        if self.closed:
+            raise RuntimeError("closed accelerator")
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+
+def install_pr2i_w24_streaming_eval_accel(model=None, *, adapter=None, mode="bf16_exact", allow_live_repo=True):
+    """Install on a stateless PR-2I model or adapter until the returned lease is closed.
+
+    bf16_exact uses G26 and CUDA graphs. bf16_hyena adds the approximate
+    G28c/G29 Hyena kernels at 1152/1024. fp8_fast also uses cuDNN FP8 SDPA.
+    """
+    if not isinstance(mode, str) or mode not in _MODES:
+        raise ValueError(f"expected mode in {tuple(_MODES)}")
+    verify_pr2i_hashes(allow_live_repo=allow_live_repo)
+    from second_opt.vos.models import CorrHyena4DV3, HighResBoundaryStem, ConvNeXtBlock2D
+    from second_opt.vos.pre_mem_vis import PreMemVisHead
+
+    if adapter is not None and model is not None and getattr(adapter, "model", None) is not model:
+        raise ValueError("adapter and model disagree")
+    target = model if adapter is None else adapter
+    model = target if isinstance(target, CorrHyena4DV3) else getattr(target, "model", None)
+    if not isinstance(model, CorrHyena4DV3) or type(model.stem) is not HighResBoundaryStem:
+        raise TypeError("expected a PR-2I CorrHyena4DV3 or its sliding-window adapter")
+    if not _stateless(model) or getattr(target, "_objbank_persistent", False):
+        raise ValueError("G63A requires a stateless model with objbank_mode='none'")
+    stem = model.stem
+    if "forward" in vars(stem):
+        owner = getattr(stem.forward, "__self__", None)
+        if isinstance(owner, _RGBWindows) and owner.model is model and owner.refs:
+            if owner.mode != mode:
+                raise ValueError("conflicting accelerator mode on model")
+            return _Lease(owner)
+        raise RuntimeError("stem.forward already overridden")
+    if "forward" in vars(model):
+        raise RuntimeError("model.forward already overridden")
+    state = _RGBWindows(model, mode)
+    try:
+        state.patch(stem, state.forward)
+        state.patch_model()
+        head = getattr(model.mid_corr_block, "vis_pre_head", None)
+        if type(head) is PreMemVisHead and "forward" not in vars(head):
+            state.patch_visibility(head)
+        for mod in model.modules():
+            if type(mod) is ConvNeXtBlock2D and "forward" not in vars(mod):
+                state.patch_block(mod)
+    except BaseException:
+        state.restore()
+        raise
+    return _Lease(state)
+
+
+if __name__ == "__main__":
+    main()

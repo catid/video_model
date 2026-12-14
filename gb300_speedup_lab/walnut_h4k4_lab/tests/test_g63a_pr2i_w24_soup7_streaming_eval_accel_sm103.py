@@ -1,0 +1,643 @@
+"""Release and end-to-end checks for the G63A streaming accelerator."""
+from __future__ import annotations
+
+import hashlib
+import importlib.util
+import json
+from pathlib import Path
+import statistics
+import weakref
+
+import pytest
+import torch
+
+from gb300_speedup_lab.walnut_h4k4_lab import g63a_pr2i_w24_soup7_streaming_eval_accel_sm103 as g
+
+
+@pytest.fixture(scope="module", autouse=True)
+def upstream():
+    with pytest.MonkeyPatch.context() as paths:
+        if importlib.util.find_spec("second_opt") is None:
+            paths.syspath_prepend(str(g._SRC))
+        paths.syspath_prepend(str(g._source().parent))
+        g.verify_pr2i_hashes()
+        from results_vos import eval_vos_streaming as ev
+        from second_opt.vos import models
+
+        g.verify_pr2i_hashes()
+        threads = torch.get_num_threads()
+        torch.set_num_threads(2)
+        try:
+            yield ev, models
+        finally:
+            torch.set_num_threads(threads)
+
+
+def tiny(models, mode="none", *, pattern="AAAA", causal=False):
+    config = models.VOSModelConfig(
+        family="corr_4d_v3", img_size=64, t_len=24, d_model=64, n_layers=len(pattern),
+        layer_pattern=tuple(pattern), causal_temporal=causal, d_ff=128, head_dim=32, dec_dim=64, stem_c2=16,
+        stem_c4=32, corr_feat_dim=32, corr_mid_dim=32, corr_radius=1, corr_mid_requery=True,
+        objbank_mode=mode, objbank_dim=16, objbank_num_parts=2, hyena_backend="pytorch",
+        use_iter_corr_2pass=True, mfbank_causal_best=True, use_s4_occ_iou_head=True,
+        vis_pre_head=True)
+    return models.CorrHyena4DV3(config).eval()
+
+
+def test_source_identity_and_live_policy(upstream, monkeypatch):
+    ev, models = upstream
+    src = g._source()
+    assert g._COMMIT == "b920b5e87d2b0d5c9c77d8aea907c2b636063322"
+    actual = g.verify_pr2i_hashes(allow_live_repo=True)
+    assert len(actual) == 103
+    for file in (src / "second_opt").rglob("*"):
+        if file.suffix in (".py", ".cu"):
+            path = file.relative_to(src)
+            key = ".".join(path.with_suffix("").parts) if file.suffix == ".py" else path.as_posix()
+            assert actual[key] == hashlib.sha256(file.read_bytes()).hexdigest()
+    assert actual["eval_vos_streaming"] == hashlib.sha256(Path(ev.__file__).read_bytes()).hexdigest()
+    with pytest.raises(TypeError, match="bool"):
+        g.verify_pr2i_hashes(allow_live_repo=1)
+    monkeypatch.setattr(g, "_SRC", src.parent / "unrelated")
+    with pytest.raises(RuntimeError, match="disabled"):
+        g.verify_pr2i_hashes(allow_live_repo=False)
+    monkeypatch.setattr(models, "__file__", str(src / "second_opt/vos/metrics.py"))
+    with pytest.raises(RuntimeError, match="mixed"):
+        g.verify_pr2i_hashes()
+
+
+@pytest.mark.parametrize("file", ["models.py", "eval_vos_streaming.py", "hyena_nd.py", "expert_ops.py"])
+def test_pin_before_patching(upstream, monkeypatch, file):
+    _, models = upstream
+    model = tiny(models)
+    sha = g._sha
+    monkeypatch.setattr(g, "_sha", lambda p: "0" * 64 if p.name == file else sha(p))
+    with pytest.raises(RuntimeError, match="SHA-256"):
+        g.install_pr2i_w24_streaming_eval_accel(model)
+
+
+@pytest.mark.parametrize("mode", ["pos_bank", "writer_aux_only"])
+def test_banked_fails_closed(upstream, mode):
+    ev, models = upstream
+    model = tiny(models, mode)
+    ad = ev.SlidingWindowStreamingAdapter(model, ev.SlidingWindowConfig(window_size=24, img_size=64))
+    before = [vars(m).copy() for m in model.modules()]
+    for target in (model, ad):
+        with pytest.raises(ValueError, match="bank"):
+            g.install_pr2i_w24_streaming_eval_accel(target)
+    for m, original in zip(model.modules(), before, strict=True):
+        assert original.keys() == vars(m).keys()
+        assert all(v is vars(m)[k] for k, v in original.items())
+    assert not ad._pending_objbank and not ad._objbank_by_view
+
+
+@pytest.mark.parametrize("w,n,tta", [(24, 8, "none"), (24, 12, "hflip_ms640"), (16, 8, "none")])
+@pytest.mark.parametrize("mode", g._MODES)
+def test_cpu_adapter_and_teardown(upstream, w, n, tta, mode):
+    ev, models = upstream
+    model = tiny(models)
+    cfg = ev.SlidingWindowConfig(img_size=64, ms_img_size=80, tta=tta, tta_fusion="hellinger",
+                                 dtype="float32", window_size=w)
+    ad = ev.SlidingWindowStreamingAdapter(model, cfg)
+    assert ad._supports_query_only_last_n
+    frames = torch.randint(256, (w, 3, 64, 64), dtype=torch.uint8)
+    prompt = torch.zeros(1, 64, 64)
+    prompt[:, 4:28, 6:25] = 1
+
+    def run():
+        return ad._forward_windows_tta_batch([list(frames)], [prompt], adapters=[ad],
+                                             n_new=n, slice_to_n_new=True)
+    ref = run()
+    assert ref[0].shape == (1, n, 64, 64)
+    keys = list(model.state_dict())
+    with g.install_pr2i_w24_streaming_eval_accel(ad, mode=mode) as lease:
+        assert list(model.state_dict()) == keys
+        assert all(v["exact"] for v in g._parity(ref, run()).values())
+    lease.restore()
+    lease.uninstall()
+    lease.close()
+    assert all(v["exact"] for v in g._parity(ref, run()).values())
+
+
+def test_numerical_guard():
+    ref = (torch.ones(1, 1), torch.ones(1, 1), None)
+    for value in (float("nan"), 1.02, 1.000001):
+        with pytest.raises(AssertionError):
+            g._parity(ref, (ref[0], torch.full_like(ref[1], value), None))
+    with pytest.raises(AssertionError):
+        g._parity(ref, (ref[0], ref[1], ref[1]))
+
+
+@pytest.mark.parametrize("device,size", [("cpu", 64), ("cuda", 768)])
+def test_causal_haahhaa_delegates(upstream, device, size):
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("GB300 integration")
+    _, models = upstream
+    model = tiny(models, pattern="HAAHHAA", causal=True).to(device)
+    with torch.inference_mode(), torch.autocast(device, dtype=torch.bfloat16, enabled=device == "cuda"):
+        x = torch.rand(1, 4, 3, size, size, device=device)
+        mask = torch.rand(1, 1, size, size, device=device)
+        ref = model(x, mask, query_only_last_n=1)
+        with g.install_pr2i_w24_streaming_eval_accel(model) as lease:
+            assert not lease.state.eligible()
+            torch.testing.assert_close(model(x, mask, query_only_last_n=1), ref, rtol=0, atol=0)
+            assert not lease.stats().get("captures")
+
+
+def test_mode_selection_and_conflicts(upstream):
+    _, models = upstream
+    model = tiny(models)
+    for invalid in (None, "fp8", "bf16", 1, []):
+        with pytest.raises(ValueError, match="mode"):
+            g.install_pr2i_w24_streaming_eval_accel(model, mode=invalid)
+    for mode, conflict in (("bf16_exact", "fp8_fast"), ("fp8_fast", "bf16_hyena"), ("bf16_hyena", "bf16_exact")):
+        with g.install_pr2i_w24_streaming_eval_accel(model, mode=mode) as lease:
+            with pytest.raises(ValueError, match="conflicting"):
+                g.install_pr2i_w24_streaming_eval_accel(model, mode=conflict)
+            assert lease.stats()["mode"] == mode
+            assert lease.stats()["retained_graphs"] == 0
+            with g.install_pr2i_w24_streaming_eval_accel(model, mode=mode) as other:
+                assert other.state is lease.state
+        assert all("forward" not in vars(mod) for mod in model.modules())
+
+
+def test_mask_iou_and_fp8_measurements():
+    left = torch.tensor([0.0001, 0.0001, -1.0, -1.0])
+    right = torch.tensor([0.0001, -0.0001, -1.0, -1.0])
+    a, b = (left, None, None), (right, None, None)
+    with pytest.raises(AssertionError, match="BF16"):
+        g._parity(a, b)
+    metrics = g._parity(a, b, "fp8_fast")["mask_logits"]
+    assert metrics["iou"] == .5 and metrics["cosine"] > .99995
+    assert metrics["union"] == 2 and metrics["intersection"] == 1
+    empty = (torch.full_like(left, -1), None, None)
+    assert g._parity(empty, empty)["mask_logits"]["iou"] == 1
+    with pytest.raises(AssertionError, match="nonfinite"):
+        g._parity(a, (right * float("nan"), None, None), "fp8_fast")
+
+
+def test_release_report_if_present(upstream):
+    if not g.BENCH_JSON.is_file():
+        return
+    report = json.loads(g.BENCH_JSON.read_text())
+    assert report["version"] == g._VERSION == "v4" and report["stale_sections"] == []
+    assert report["commit"] == g._COMMIT and report["allow_live_repo"] is True
+    assert report["files_sha256"] == g.files_sha256()
+    assert g._MODULE.stat().st_mtime_ns < Path(__file__).stat().st_mtime_ns < g.BENCH_JSON.stat().st_mtime_ns
+    assert report["warmup"] == 4 and report["iters"] == 8 and report["graph_breaks"] == 0
+    assert report["model_keys"] == 366 and report["checkpoint_meta"]["which"] == "ema"
+    assert report["files_sha256"]["soup7"] == report["checkpoint_meta"]["ckpt_sha256"] == g._SOUP
+    assert report["cross_window_leak"] == report["cross_object_leak"] == 0
+    assert report["gpu_index"] == 1 and "GB300" in report["gpu"]
+    assert report["default_mode"] == "bf16_exact" and report["native_use_fp8_sdpa"] is True
+    assert report["native_frozen_teacher_fp8_eval"] is False
+    assert report["graph_cache_capacity"] == 16
+    assert set(report["modes"]) == {"bf16_exact", "bf16_hyena", "fp8_fast"}
+    assert not report["new_triton_kernels"] and not report["new_gluon_kernels"]
+    assert not any(report["hygiene"][key] for key in ("git_diff", "pyc", "proprietary_imports"))
+    assert report["profile"].keys() == {g._name(*case) for case in g._CASES[:-1]}
+    for profile in report["profile"].values():
+        assert profile["repeats"] == 3
+        assert profile["inclusive_ms"]["adapter"] > profile["inclusive_ms"]["stem.forward"] > 0
+        assert sum(k.endswith("._run_sdpa") for k in profile["self_ms"]) == 4
+    assert set(report["ablation"]) == {g._name(*c) for c in g._CASES if c[0] == 24 and c[2] == 8}
+    for name, ablation in report["ablation"].items():
+        assert {"bare", "layout_visibility", "graph", "g26", "fp8_sdpa", "fp8_mlp"} <= ablation.keys()
+        assert ablation["g26"]["parity"]["mask_logits"]["exact"]
+        assert ablation["fp8_mlp"]["dispatch"]["scaled_mm"] > 0
+        if "768" not in name:
+            assert ablation["hyena"]["dispatch"]["g29_fft"] > 0
+    tables = report["bench"], report["bench_with_video_caches"]
+    assert {g._name(24, 1024, n, tta) for n in (4, 8, 12) for tta in (False, True)} <= tables[1].keys()
+    for mode in g._MODES:
+        assert report["modes"][mode] == g._rollup(tables, mode)
+        assert report["modes"][mode]["davis"]["mask_logits"]["empty_unions"] == 0
+    for attached, table in zip((False, True), tables, strict=True):
+        assert set(table) == {g._name(*case) for case in g._CASES}
+        for case in g._CASES:
+            w, size, n, tta = case
+            row = table[g._name(*case)]
+            assert row["video_caches"] is attached
+            assert row["slice_to_n_new"] and (row["window"], row["img_size"], row["n_new"]) == (w, size, n)
+            views = 4 if tta else 1
+            assert row["views"] == views and row["ms_img_size"] == (1152 if tta else 0)
+            if tta:
+                assert row["tta"] == "hflip_ms1152" and row["tta_fusion"] == "hellinger"
+            variants = ("bare", "bf16_exact", "bf16_hyena", "fp8_fast")
+            assert row["cold_to_rolling"]["bare"] == row["cold_to_rolling"]["bf16_exact"]
+            if attached:
+                assert row["cold_to_repeat"]["bare"] == row["cold_to_repeat"]["bf16_exact"]
+                assert {"repeat_original", "repeat_other_object"} <= row["forward"]["bf16_exact"]["parity"].keys()
+            for order, arms in (("forward", variants), ("reverse", variants[::-1])):
+                assert tuple(row[order]) == arms
+                for arm in arms:
+                    result = row[order][arm]
+                    times = result["step_ms"]
+                    assert len(times) == 8 and min(times) > 0 and result["warmup_ms"] > 0
+                    assert statistics.median(times) == result["median_ms"]
+                    unique = w + 11 * n
+                    if attached:
+                        assert result["native_stem_misses"] == unique * views
+                        assert result["native_ring_misses"] == unique
+                    if arm == "bare":
+                        continue
+                    stats = result["warmup_and_timed_frames"]
+                    assert stats["mode"] == arm and stats["captures"] == (2 if tta else 1)
+                    assert stats["replays"] == 12 * views and stats["g26_qkv"] == 48 * views
+                    assert stats["graph_hits"] == stats["replays"] - stats["captures"]
+                    assert stats["encoded"] == (0 if attached else unique * views)
+                    assert stats["padded"] == (0 if attached else max(0, 5 - n) * 11 * views)
+                    assert stats["reused"] == (0 if attached else (w - n) * 11 * views)
+                    assert stats["layout_calls"] > 0 and stats["visibility_calls"] > 0
+                    assert stats.get("fp8_sdpa", 0) == (48 * views if arm == "fp8_fast" else 0)
+                    if arm in ("bf16_hyena", "fp8_fast") and size == 1024:
+                        assert stats["g29_fft"] == (96 if tta else 48)
+                        if tta:
+                            assert stats["g28c_fft"] == 96
+                    else:
+                        assert "g29_fft" not in stats and "g28c_fft" not in stats
+                    assert len(result["timed_parity"]) == 8
+                    for check in [*result["parity"].values(), *result["timed_parity"]]:
+                        assert check.keys() == {"mask_logits", "occ_logits", "pred_iou"}
+                        if arm == "bf16_exact":
+                            assert check["mask_logits"]["iou"] >= .9999
+                            assert all(r["exact"] and r["cosine"] >= .99995 for r in check.values())
+            medians = {arm: statistics.fmean(row[o][arm]["median_ms"] for o in ("forward", "reverse"))
+                       for arm in variants}
+            assert row["summary"]["mean_median_ms"] == medians
+            for mode in g._MODES:
+                assert row["summary"][mode]["speedup"] == medians["bare"] / medians[mode]
+                isolation = row["reverse"][mode]["isolation"]
+                assert set(isolation) == {"original", "next_window", "after_window", "other_object", "after_object"}
+                assert all(m["max_abs"] == 0 for check in isolation.values() for m in check.values())
+
+
+def test_reentrant_leases_restore_even_on_exception(upstream, monkeypatch):
+    ev, models = upstream
+    model = tiny(models)
+    ad = ev.SlidingWindowStreamingAdapter(model, ev.SlidingWindowConfig())
+    before = {m: m.forward for m in model.modules()}
+    first = g.install_pr2i_w24_streaming_eval_accel(model)
+    installed = model.stem.forward
+    assert installed != before[model.stem]
+    with pytest.raises(ArithmeticError):
+        with g.install_pr2i_w24_streaming_eval_accel(adapter=ad) as second:
+            first.restore()
+            assert model.stem.forward is installed
+            raise ArithmeticError
+    assert second.closed
+    with pytest.raises(RuntimeError, match="closed"):
+        first.__enter__()
+    assert all(m.forward == fn and "forward" not in vars(m) for m, fn in before.items())
+    monkeypatch.setattr(model.stem, "forward", before[model.stem])
+    with pytest.raises(RuntimeError, match="overridden"):
+        g.install_pr2i_w24_streaming_eval_accel(model)
+    with pytest.raises(TypeError):
+        g.install_pr2i_w24_streaming_eval_accel(torch.nn.Linear(3, 3))
+
+
+def test_reset_error_leaves_no_forward_patches(upstream, monkeypatch):
+    _, models = upstream
+    model = tiny(models)
+    lease = g.install_pr2i_w24_streaming_eval_accel(model)
+
+    def fail():
+        assert all("forward" not in vars(m) for m in model.modules())
+        raise RuntimeError("sync failed")
+
+    monkeypatch.setattr(lease.state, "_reset_graphs", fail)
+    with pytest.raises(RuntimeError, match="sync failed"):
+        lease.close()
+    assert lease.closed
+    lease.close()
+
+
+def test_failed_install_restores_earlier_patches(upstream, monkeypatch):
+    _, models = upstream
+    model = tiny(models)
+    original = g._RGBWindows.patch_block
+
+    def fail(self, block):
+        original(self, block)
+        raise ArithmeticError
+
+    monkeypatch.setattr(g._RGBWindows, "patch_block", fail)
+    with pytest.raises(ArithmeticError):
+        g.install_pr2i_w24_streaming_eval_accel(model)
+    assert all("forward" not in vars(m) for m in model.modules())
+
+
+def test_compiled_stem_and_training_delegate(upstream):
+    _, models = upstream
+    model = tiny(models)
+    x = torch.randn(1, 3, 3, 64, 64)
+    pm = torch.ones(1, 1, 64, 64)
+    with torch.no_grad():
+        ref = model.stem(x, pm)
+    with g.install_pr2i_w24_streaming_eval_accel(model) as lease:
+        compiled = torch.compile(model.stem, backend="eager", fullgraph=True)
+        with torch.no_grad():
+            for a, b in zip(ref, compiled(x, pm), strict=True):
+                assert torch.equal(a, b)
+        model.train()
+        sum(y.sum() for y in model.stem(x.requires_grad_(), pm)).backward()
+        assert torch.isfinite(x.grad).all()
+        assert lease.stats()["retained_views"] == 0
+
+
+def test_reorder_and_collision_do_not_alias(upstream):
+    _, models = upstream
+    model = tiny(models)
+    x = torch.randn(1, 24, 3, 64, 64)
+    pm = torch.rand(1, 1, 64, 64)
+    # Directly exercise the content matcher on CPU, independent of the
+    # accelerator's device guard. Only the sampled pixels will be identical.
+    with torch.inference_mode():
+        state = g._RGBWindows(model)
+        a = state._encode(x, pm, {})
+        a[0].fill_(float("nan"))
+        a[1].zero_()
+        for frames in (x.flip(1), x):
+            for ref, value in zip(model.stem(frames, pm), state._encode(frames, pm, {}), strict=True):
+                assert torch.equal(ref, value)
+        assert state.reused_frames == 48
+        x[:, 2, :, 1:, 1:] *= -1
+        for ref, value in zip(model.stem(x, pm), state._encode(x, pm, {}), strict=True):
+            assert torch.equal(ref, value)
+        assert state.reused_frames == 48 and state.encoded_frames == 48
+        for _ in range(5):
+            state._encode(torch.randn_like(x), pm, {})
+        assert len(state.views) == 4
+
+
+@pytest.fixture(scope="module")
+def soup(upstream):
+    if not torch.cuda.is_available():
+        pytest.skip("GB300 integration")
+    assert torch.cuda.device_count() == 1 and torch.cuda.get_device_capability() == (10, 3)
+    ev, model, meta = g._load()
+    assert meta["which"] == "ema" and meta["ckpt_sha256"] == g._SOUP
+    return ev, model
+
+
+def _video(ev, batch, length):
+    from pycocotools import mask
+
+    clip, paths = g._clip_paths()
+    paths = tuple(paths[:length])
+    hw = clip["height"], clip["width"]
+    objects = []
+    for track in clip["tracks"][:batch]:
+        rle = dict(size=list(hw), counts=track["masks"][track["frames"].index(0)])
+        objects.append(ev.ObjectInferencePrompt(int(track["id"]), 0, mask.decode(rle).astype(bool)))
+    return ev.VideoInferenceInput(
+        dataset=clip["dataset"], video_id=clip["video"], recording_key=clip["video"],
+        frame_paths=paths, frame_stems=tuple(p.stem for p in paths), orig_hw=hw,
+        eval_frame_indices=tuple(range(length)), fps=clip["fps"], objects=tuple(objects),
+        allow_multi_object_merge=True)
+
+
+@pytest.mark.parametrize("batch", [1, 2])
+@pytest.mark.parametrize("mode", ["strict", "chunk4"])
+def test_real_infer_video(soup, batch, mode):
+    """Exercise the real group scheduler through startup, W24 reuse and the tail."""
+    import numpy as np
+
+    ev, model = soup
+    length = 26 if mode == "strict" else 30
+    suffixes = [1] * 25 if mode == "strict" else [3, 4, 4, 4, 4, 4, 4, 2]
+    video = _video(ev, batch, length)
+    cfg = ev.SlidingWindowConfig(window_size=24, img_size=768, rgb_norm="minus1_1")
+
+    def run():
+        calls = []
+
+        def observe(mod, args, kwargs, out):
+            assert "cached_rgb_stem" in kwargs and args[0].size(0) == batch
+            calls.append((kwargs["query_only_last_n"], {k: v.cpu() for k, v in out.items()}))
+
+        with model.register_forward_hook(observe, with_kwargs=True):
+            result = ev.infer_video(
+                video, lambda: ev.SlidingWindowStreamingAdapter(model, cfg, device="cuda"),
+                mode=mode, img_size=cfg.img_size, max_batch_objs=batch,
+                use_device_frame_ring=True, use_rgb_stem_cache=True)
+        assert [n for n, _ in calls] == suffixes
+        assert result.n_forwards == len(calls) * batch
+        return result, calls
+
+    ref, bare = run()
+    with g.install_pr2i_w24_streaming_eval_accel(model) as lease:
+        result, fast = run()
+        stats = lease.stats()
+        print(mode, batch, stats)
+        assert stats["graph_hits"] > 0 and stats["replays"] == len(suffixes)
+        assert stats["g26_qkv"] == 4 * len(suffixes)
+        assert stats["retained_graphs"] == min(stats["captures"], 16)
+    assert ref.frame_meta == result.frame_meta
+    for (_, expected), (_, actual) in zip(bare, fast, strict=True):
+        assert actual.keys() == expected.keys()
+        for key in expected:
+            torch.testing.assert_close(actual[key], expected[key], rtol=0, atol=0)
+    for field in ("indep_masks_packed", "merged_masks_packed"):
+        a, b = getattr(ref, field), getattr(result, field)
+        assert a.keys() == b.keys() and len(a) == batch
+        for oid in a:
+            assert a[oid].keys() == b[oid].keys() == set(range(1, length))
+            for i in a[oid]:
+                np.testing.assert_array_equal(a[oid][i], b[oid][i])
+
+
+@pytest.mark.parametrize("guard", ["stock", "block_causal", "mixer_causal", "frozen_teacher", "asym_kv_min_hw"])
+def test_soup_config_guards(soup, monkeypatch, guard):
+    ev, model = soup
+    attention = [b for b in model.blocks if b.kind == "A"]
+    assert all(b.mixer.use_fp8_sdpa and not getattr(b.mixer, "_frozen_teacher_fp8_eval", False)
+               for b in attention)
+    state = g._RGBWindows(model)
+    assert state.eligible()
+    if guard == "block_causal":
+        for block in attention:
+            monkeypatch.setattr(block, "causal_temporal", True)
+    elif guard == "mixer_causal":
+        monkeypatch.setattr(model.blocks[0].mixer, "causal_temporal", True)
+    elif guard == "frozen_teacher":
+        device = next(model.parameters()).device
+        signature = state._signature(device)
+        monkeypatch.setattr(attention[-1].mixer, "_frozen_teacher_fp8_eval", True, raising=False)
+        assert not state.eligible()
+        assert state._signature(device) != signature
+    elif guard == "asym_kv_min_hw":
+        for block in attention:
+            monkeypatch.setattr(block.mixer, guard, 64)
+    # A short causal clip bounds PR-2I's explicit quadratic attention masks.
+    window = 4 if "causal" in guard else 24
+    ad, run = g._window(ev, model, window, 768, 3, False, attached=True)
+    ref = run()
+    ad, run = g._window(ev, model, window, 768, 3, False, attached=True)
+    with g.install_pr2i_w24_streaming_eval_accel(ad) as lease:
+        eligible = guard in ("stock", "asym_kv_min_hw")
+        assert lease.state.eligible() is eligible
+        assert all(v["max_abs"] == 0.0 for v in g._parity(ref, run()).values())
+        stats = lease.stats()
+        assert stats["mode"] == "bf16_exact"
+        assert stats.get("replays", 0) == int(eligible)
+        assert stats.get("g26_qkv", 0) == (4 if guard == "stock" else 0)
+
+
+def test_batched_missing_s2_and_full_suffix(soup):
+    _, model = soup
+    with torch.inference_mode(), torch.autocast("cuda", dtype=torch.bfloat16):
+        x = torch.rand((2, 24, 3, 768, 768), device="cuda")
+        pm = torch.rand((2, 1, 768, 768), device="cuda")
+        cached = model.encode_rgb_stem_2d(x, include_f2=False)
+        assert "f2_rgb" not in cached
+
+        def run(n):
+            return model(x, pm, cached_rgb_stem=cached, query_only_last_n=n)
+
+        suffixes = range(1, x.size(1) + 1)
+        refs = [run(n) for n in suffixes]
+        with g.install_pr2i_w24_streaming_eval_accel(model) as lease:
+            for n, ref in zip(suffixes, refs, strict=True):
+                out = run(n)
+                assert ref["mask_logits"].shape[:2] == (2, n)
+                torch.testing.assert_close(out, ref, rtol=0, atol=0)
+            assert lease.stats()["g26_qkv"] == 4 * len(refs)
+            assert lease.stats()["retained_graphs"] == g._GRAPH_CAP
+            assert "f2_rgb" not in cached
+
+
+def test_graph_lru(soup, monkeypatch):
+    _, model = soup
+    assert g._GRAPH_CAP == 16
+    monkeypatch.setattr(g, "_GRAPH_CAP", 2)
+    with g.install_pr2i_w24_streaming_eval_accel(model) as lease, torch.inference_mode(), \
+            torch.autocast("cuda", dtype=torch.bfloat16):
+        x = torch.rand(1, 4, 3, 768, 768, device="cuda")
+        pm = torch.rand(1, 1, 768, 768, device="cuda")
+        first = None
+        for n in (1, 2, 1, 3, 1):
+            out = model(x, pm, query_only_last_n=n)
+            if first is None:
+                first = {k: v.clone() for k, v in out.items()}
+            elif n == 1:
+                torch.testing.assert_close(out, first, rtol=0, atol=0)
+        assert lease.stats()["captures"] == 3
+        assert lease.stats()["graph_hits"] == 2
+        assert [k[0] for k in lease.state.graphs] == [3, 1]
+
+
+def test_small_stem_misses(soup):
+    _, model = soup
+    with torch.inference_mode(), torch.autocast("cuda", dtype=torch.bfloat16):
+        x = torch.rand((1, 24, 3, 768, 768), device="cuda")
+        mask = torch.rand((1, 1, 768, 768), device="cuda")
+        with g.install_pr2i_w24_streaming_eval_accel(model) as lease:
+            model.stem(x, mask)
+            for n in (1, 2, 3, 4, 5, 7, 23):
+                x[:, -n:].uniform_()
+                expected = type(model.stem).forward(model.stem, x, mask)
+                before = lease.stats()["reused"]
+                torch.testing.assert_close(model.stem(x, mask), expected, rtol=0, atol=0)
+                assert lease.stats()["reused"] - before == 24 - n
+
+
+def test_real_soup_gpu1(soup, request):
+    from torch._dynamo.utils import counters, graph_break_reasons
+    from second_opt.vos import hyena_nd
+
+    ev, model = soup
+    g29 = g._providers().g29
+    original = (hyena_nd.nvsubq_eval_fftconv2d_btchw, hyena_nd._hyena640_fftconv2d_fwd_op)
+    for attached in (True, False):
+        ad, run = g._window(ev, model, 24, 1024, 8, False, attached=attached, davis=True)
+        bare = run()
+        ad, run = g._window(ev, model, 24, 1024, 8, False, attached=attached, davis=True)
+        existing = set(g29._EVAL_KF_TC_SIDE)
+        with g.install_pr2i_w24_streaming_eval_accel(ad, mode="fp8_fast") as fast:
+            first = run()
+            private = set(g29._EVAL_KF_TC_SIDE) - existing
+            assert len(private) == 4
+            spectra = [weakref.ref(g29._EVAL_KF_TC_SIDE[k][j]) for k in private for j in (4, 5)]
+            preserved = tuple(x.clone() for x in first)
+            other = run(other=True)
+            assert not torch.equal(other[0], first[0])
+            run(1)
+            assert all(torch.equal(a, b) for a, b in zip(preserved, run(), strict=True))
+            assert all(torch.equal(a, b) for a, b in zip(preserved, first, strict=True))
+            diff = g._parity(bare, first, "fp8_fast")
+            assert diff["mask_logits"]["union"] > 0 and not diff["mask_logits"]["exact"]
+            assert fast.stats()["fp8_sdpa"] == fast.stats()["g29_fft"] == fast.stats()["g26_qkv"] == 16
+            assert fast.stats()["captures"] == 1
+            assert original == (hyena_nd.nvsubq_eval_fftconv2d_btchw, hyena_nd._hyena640_fftconv2d_fwd_op)
+        assert fast.stats()["retained_graphs"] == 0
+        assert not private.intersection(g29._EVAL_KF_TC_SIDE)
+        assert all(ref() is None for ref in spectra)
+        assert all("_run_sdpa" not in vars(block.mixer) and "_run_norm1_qkv_pending" not in vars(block)
+                   for block in model.blocks)
+        assert all(m["exact"] for m in g._parity(bare, run()).values())
+
+    # Capture and replay must both publish the hook's pre_occ_logits,
+    # including when the input changes without a storage or geometry change.
+    with torch.inference_mode(), torch.autocast("cuda", dtype=torch.bfloat16):
+        x = torch.rand((1, 24, 3, 768, 768), device="cuda")
+        pm = torch.zeros(1, 1, 768, 768, device="cuda")
+        pm[:, :, 100:400, 100:400] = 1
+        refs = [model(x, mask, query_only_last_n=8) for mask in (pm, pm.flip(-1))]
+        with g.install_pr2i_w24_streaming_eval_accel(model) as lease:
+            for ref in refs:
+                model.mid_corr_block._pre_occ_last = torch.full((1,), float("nan"), device="cuda")
+                result = model(x, pm, query_only_last_n=8)
+                assert result.keys() == ref.keys() and "pre_occ_logits" in result
+                assert model.mid_corr_block._pre_occ_last is None
+                assert all(torch.equal(ref[k], result[k]) for k in result)
+                pm.copy_(pm.flip(-1))
+            assert lease.stats()["captures"] == 1
+            model(x, pm, query_only_last_n=12)
+            assert lease.stats()["captures"] == 2
+            model.blocks[0].mixer.wq.weight.add_(0)
+            model(x, pm, query_only_last_n=8)
+            assert lease.stats()["captures"] == 3 and lease.stats()["retained_graphs"] == 1
+
+    ad, run = g._window(ev, model, 24, 768, 8, False)
+    expected = [run(), run(1), run(other=True)]
+    counters.clear()
+    graph_break_reasons.clear()
+    with g.install_pr2i_w24_streaming_eval_accel(model, adapter=ad) as lease:
+        for ref, out in zip(expected, (run(), run(1), run(other=True)), strict=True):
+            assert all(v["exact"] for v in g._parity(ref, out).values())
+        assert lease.stats()["reused"] == 32 and lease.stats()["layout_calls"] > 0
+        assert lease.stats()["mode"] == "bf16_exact"
+        assert lease.stats()["visibility_calls"] > 0 and lease.stats()["g26_qkv"] == 12
+        assert lease.stats()["captures"] == 1 and lease.stats()["replays"] == 3
+        head = model.mid_corr_block.vis_pre_head
+        with torch.inference_mode(), torch.autocast("cuda", dtype=torch.bfloat16):
+            features = torch.randn(1, 24, 4, 4, 2048, device="cuda")
+            mask = torch.rand(1, 1, 64, 64, device="cuda")
+            for frame, value in ((7, float("nan")), (16, float("inf")),
+                                 (22, torch.finfo(torch.float32).max), (0, float("-inf"))):
+                features[:, frame, 2, 2, 5] = value
+                expected_vis = type(head).forward(head, features, mask)
+                assert expected_vis[:, frame].isnan().all()
+                torch.testing.assert_close(head(features, mask), expected_vis, equal_nan=True, atol=0, rtol=0)
+        # Neither the quick sample nor a tensor version alone proves identity.
+        with torch.inference_mode(), torch.autocast("cuda", dtype=torch.bfloat16):
+            x = torch.randn(1, 24, 3, 768, 768, device="cuda")
+            pm = torch.rand(1, 1, 768, 768, device="cuda")
+            model.stem(x, pm)
+            x[:, 3, :, 5:10, 5:10] = 0
+            model.stem(x, pm)
+            assert lease.stats()["reused"] == 32
+            model.stem(x, pm)
+            assert lease.stats()["reused"] == 56
+            weight = model.stem.s2_in.conv.weight.data
+            saved = weight.clone()
+            request.addfinalizer(lambda: weight.copy_(saved))
+            weight.zero_()
+            changed = model.stem(x, pm)
+            assert lease.stats()["reused"] == 56
+    assert lease.stats()["retained_views"] == 0
+    with torch.inference_mode(), torch.autocast("cuda", dtype=torch.bfloat16):
+        for a, b in zip(changed, model.stem(x, pm), strict=True):
+            assert torch.equal(a, b)
+    assert not graph_break_reasons and not sum(counters["graph_break"].values())
