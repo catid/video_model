@@ -4221,3 +4221,21 @@ _(Live Fleet — Host 1 `acorn` upgrading & rebooting onto `7.0.0-48-generic` af
 - **Full `5-DS` (`384p` standard eval)**:
   - **`gen5_soup5_6h_eq`** (`1/5 (#514+#524+#522+#512+#518)`): **`5-DS 79.8940%` (`+0.0697pp > v2`, `+0.3367pp > #514`!)** | **`3-STD 79.1124%`** | `D17 82.5946%` | **`MOSE 70.0914%` (FIRST `>70%` MOSE EVER!)** | `YT 84.6513%` | **`AL1 82.8594%`** | `AL2 79.2733%` | SHA `b9be7b6e55e580a36d47e5448f2dc8b0372258dea383168dafe0f501a6e8557c`
   - **`gen5_soup6_all_eq`** (`1/6 (+ #509 3h)`): **`5-DS 79.8080%`** | `3-STD 79.0019%` | `D17 82.4891%` | `MOSE 69.9122%` | `YT 84.6044%` | `AL1 82.7936%` | `AL2 79.2405%` | SHA `a2d0b51321a28601c0e2f1ec11215db4c1eae8e58b6140193590ee4397eb2890`
+
+### Finding #408: `cashew_a #526` (`R167`, `6h 2G` Wave-50 `100%` ZT Gen-4 `#488` S2 `l2sp=0.08 s2026`) — **NEW ALL-TIME `#1` SINGLE-MODEL `100%` ZT WR: `5-DS 78.5119%` (`+0.0488pp > #510`, `0/514` ZT PURE)! `HOLD last.ckpt` (`raw @12,710` vs `best.ckpt @6,452`)**
+- **Host / Run**: `cashew.stratabaremetal.com` (`2×` RTX PRO 6000 Blackwell 96 GB, `server_2g`), `/home/catid/distill_vos_env/runs/r167_w50_vnorm_47a_s2_zt_r488_l2sp008_6h_s2026_2g`
+- **Result (`winner=raw @12,710`, `sel=78.2380%`, `EC=0`, `0/514` ZT PURE)**:
+  - **`5-DS = 78.5119%`** (**NEW ALL-TIME `#1` SINGLE-MODEL `100%` ZT WR**, `+0.0488pp > #510` `78.4631%`, `+0.1156pp > #513`)
+  - **`3-STD = 77.7126%`** | **`D17 = 81.7625%`** | `MOSE = 67.9165%` | `YT = 83.4589%` | `AL1 = 81.6817%` | `AL2 = 77.7397%` | `fps5 = 26.47`
+  - `12,710` steps (`101,680` clips, `4.71 c/s`, `compile 457.32s`, `ssr=1`, `nan_skips=0`, `514` rows `metrics.jsonl`, `0` NaN/Inf, `0/514` teacher rows)
+- **Step-Divergence Guard**: **HOLD `last.ckpt`** (`winner=raw @12,710` lives in `last.ckpt['model']`, `best.ckpt @6,452`).
+- **Forensic Audit (`5/5` Ckpts `Wave-47A strict=True OK`, `0` bad tensors, `1,547` keys) — Verbatim `9/9` SHA-256**:
+  - `best.ckpt` (`@6,452`): `2268320c703bb2903753a2350ac12764281478341d9de6cefe14bf230335a9b0`
+  - `last.ckpt` (`@12,710`, **HOLD**): `afb977b2a6bad652e769cb370f63075d2695eb82e7a55dd24193f0b3e75b6c2b`
+  - `summary.json`: `e947f710d4dc56142adbd1030dd15bc483e0e10281ae04deaf51f7b8f4da791d`
+  - `resolved_config.json`: `756d2427f1030319aa8d9ce9c8dd3d9aff403cff66efdf77f7071a1a92d2cc2b`
+  - `effective_config.yaml`: `8868d379f2eed00927c70dea3cec14ac96b682170dd41fe59293d68e2c108f10`
+  - `metrics.jsonl`: `a0ffe0319e2b652efdb5529ec21116e998f2622a2fccb97b030600652c496836`
+  - `ema_soup_candidates/power_s015.ckpt`: `08012da136ab9dc97790b3916fc82163ec76504e75099044f1dfcda1bd782f5a`
+  - `ema_soup_candidates/swa_90.ckpt`: `847629b7c0542cbddda4ead1140130d7fc0c36b2431defcd33976286bf880a42`
+  - `ema_soup_candidates/power_s03.ckpt`: `7a4749417e4011d6493b10e66557edb5b658475bf3ea095b1a82e185be8d9263`
