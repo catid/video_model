@@ -4324,3 +4324,14 @@ _(Live Fleet — Host 1 `acorn` upgrading & rebooting onto `7.0.0-48-generic` af
   - `ema_soup_candidates/power_s015.ckpt`: `d5e5e8fa6b8f364ab80b33e0d133bcf49693432530a69d509c99df34b030a67b`
   - `ema_soup_candidates/swa_90.ckpt`: `56b20eeee3ba70b55122b066020852c0de83b75bdbdb475ea0d736db101a59b8`
   - `ema_soup_candidates/power_s03.ckpt`: `b78fd834c85a6807297f472b74c36316d38bd40762b3d3e211f696f398d50064`
+
+### Finding #415: `gen6_r521_local_v1` (`2` Pre-Registered Gen-6 `#521` `6h 2G` 2-Donor Soups on `acorn`) — `gen6_soup2_win` HITS `5-DS 79.8676%` (`#2` ALL-TIME OVERALL WITH ONLY `2` DONORS!) & NEW ALL-TIME `AL2` WR (`79.4753%`)!
+- **Location**: `acorn.stratabaremetal.com:/home/catid/distill_vos_env/soups/gen6_r521_local_v1/` (`100%` local FP32 linear average, `129,019,634` params, `Wave-47A strict=True`, `1,547` keys, `0` non-finite, atomic save, `2G` DDP bf16 5-DS eval).
+- **Results**:
+  1. **`gen6_soup2_win`** (`0.5 #527 swa_85['ema_model'] + 0.5 #531 last.ckpt['model']`): **`5-DS = 79.8676%`** (`+0.1206pp > #527` `79.7470%`, `-0.0264pp` vs 5-donor Gen-5 WR `79.8940%`!) | `3-STD = 78.9841%` | `D17 = 83.2846%` | `MOSE = 69.0885%` | `YT = 84.5794%` | `AL1 = 82.9105%` | **`AL2 = 79.4753%` (NEW ALL-TIME `AL2` WR!)** (`957.2s`).
+  2. **`gen6_soup2_swa90`** (`0.5 #527 swa_90['ema_model'] + 0.5 #531 swa_90['ema_model']`): `5-DS = 79.7926%` (`+0.0456pp > #527`) | `3-STD = 78.8788%` | `D17 = 83.2640%` | `MOSE = 68.8363%` | `YT = 84.5361%` | `AL1 = 82.8844%` | `AL2 = 79.4424%` (`910.4s`).
+- **Verbatim SHA-256**:
+  - `gen6_soup2_win.ckpt`: `faf28cd8bca75240ec7666dd02d8e43cb2904aa22c53784e23bc8d441db14573`
+  - `gen6_soup2_swa90.ckpt`: `f61d1871a4249b55aa9446b8ca3e1aad36530d376f63017744a889fd528637b1`
+  - `summary.json`: `762c6a8e4798b789d4fe5b011a4355f990d821af66aeea162d8d08086392498d`
+  - Donors: `#527 swa_85` (`fe42a58cc4a97ac7532225ba3797b87a56260a5a8b4051d538decae77ea4f8ab`), `#527 swa_90` (`1fe082ac066b67a859db7f789328896363dcbdeca203db221f45b7a9e4ee5ab9`), `#531 last.ckpt['model']` (`92dd0a92faa2440fb5b87663e7d4e4502dc4ade168688c547fdc4c6efee30a24`), `#531 swa_90` (`56b20eeee3ba70b55122b066020852c0de83b75bdbdb475ea0d736db101a59b8`).
