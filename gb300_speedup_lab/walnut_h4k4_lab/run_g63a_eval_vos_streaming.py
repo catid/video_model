@@ -9,7 +9,8 @@ r"""Run PR-2I streaming VOS evaluation with an optional G63A lease per model.
 Use distinct sidecars per rank. The default retains BF16 rounding. Both
 bf16_hyena and fp8_fast can change predictions. PR-2I owns all scoring,
 checkpoint loading, sharding, and official output files. With
---g63a-require-eligible every loaded model must capture and replay a graph.
+--g63a-require-eligible every loaded model must replay a graph or run
+accelerated kernels eagerly. Strict TTA uses eager kernels by default.
 Runtime dispatch can only be verified after evaluation, so check the exit
 status before consuming a shard.
 """
@@ -29,7 +30,7 @@ from unittest.mock import patch
 
 
 _WAVE = "G66A-Run-G63A-Eval-VOS-Streaming-Runner"
-_VERSION = "v1"
+_VERSION = "v2"
 _COMMIT = "b920b5e87d2b0d5c9c77d8aea907c2b636063322"
 _EVAL_SHA256 = "59e2f02bfe918ec32b88988fca10c90dae511ddb9d815649496cde7df720bcb7"
 _REPO = Path(__file__).resolve().parents[2]
@@ -43,7 +44,28 @@ def _parse_args(argv):
                         default="bf16_exact")
     parser.add_argument("--g63a-stats-json", type=Path)
     parser.add_argument("--g63a-require-eligible", action="store_true")
-    return parser.parse_known_args(argv)
+    parser.add_argument("--g63a-max-graphs", type=int)
+    parser.add_argument("--g63a-no-graphs", action="store_true")
+    opts, forwarded = parser.parse_known_args(argv)
+    if "--" in forwarded:
+        forwarded.remove("--")
+    if opts.g63a_max_graphs is not None and opts.g63a_max_graphs < 0:
+        parser.error("--g63a-max-graphs must be nonnegative")
+    # Inspect PR-2I's options on either side of the separator without
+    # consuming them. Defaults match the pinned streaming evaluator.
+    context = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    context.add_argument("--mode", default="strict")
+    context.add_argument("--tta", default="none")
+    context.add_argument("--window", type=int, default=8)
+    evaluation, _ = context.parse_known_args(forwarded)
+    opts.window = evaluation.window
+    strict_tta = evaluation.mode == "strict" and evaluation.tta != "none"
+    disabled = (opts.g63a_no_graphs or opts.g63a_max_graphs == 0
+                or (strict_tta and opts.g63a_max_graphs is None))
+    opts.allow_cuda_graphs = False if disabled else "auto"
+    if opts.g63a_max_graphs is None:
+        opts.g63a_max_graphs = 16
+    return opts, forwarded
 
 
 def _discover_root(explicit):
@@ -87,8 +109,9 @@ def _evaluator(root):
                     action.help = action.help.replace("0.000%", "0.000%%")
             parser.epilog = ("Runner options include --pr2i-root PATH, --g63a-mode "
                              "{off,bf16_exact,bf16_hyena,fp8_fast} (default bf16_exact), "
-                             "--g63a-stats-json PATH and --g63a-require-eligible "
-                             "(require CUDA graph capture and replay for every loaded model).")
+                             "--g63a-stats-json PATH, --g63a-require-eligible, --g63a-no-graphs "
+                             "and --g63a-max-graphs N (default 16, zero disables capture). "
+                             "Strict TTA needs an explicit positive N to enable capture.")
             return parser
 
         with patch.object(ev, "build_arg_parser", build_parser):
@@ -97,13 +120,15 @@ def _evaluator(root):
         sys.path[:] = original
 
 
-def _install(model, mode):
+def _install(model, opts):
     # Merge, help and off never import the accelerator or query a CUDA device.
     from gb300_speedup_lab.walnut_h4k4_lab import g63a_pr2i_w24_soup7_streaming_eval_accel_sm103 as g63a
 
     if g63a._COMMIT != _COMMIT:
         raise RuntimeError("G63A and runner target different PR-2I commits")
-    return g63a.install_pr2i_w24_streaming_eval_accel(model, mode=mode, allow_live_repo=True)
+    return g63a.install_pr2i_w24_streaming_eval_accel(
+        model, mode=opts.g63a_mode, allow_live_repo=True, max_graphs=opts.g63a_max_graphs,
+        allow_cuda_graphs=opts.allow_cuda_graphs, window=opts.window)
 
 
 @contextmanager
@@ -118,7 +143,7 @@ def _hook_loader(ev, opts, report):
         result = native(*args, **kwargs)
         report["models_loaded"] += 1
         if opts.g63a_mode != "off":
-            lease = _install(result[0], opts.g63a_mode)
+            lease = _install(result[0], opts)
             stack.callback(lease.close)
             leases.append(lease)
             if opts.g63a_require_eligible and not lease.state.eligible():
@@ -131,15 +156,16 @@ def _hook_loader(ev, opts, report):
     finally:
         # G63A retains final counters after close, with no retained graphs.
         report["leases"] = [lease.stats() for lease in leases]
-        for key in ("captures", "replays", "graph_hits"):
+        for key in ("captures", "replays", "graph_hits", "eager_fallback_calls", "graph_cap_hits"):
             report[key] = sum(row.get(key, 0) for row in report["leases"])
         report["eligible"] = bool(leases) and all(
-            row.get("captures", 0) > 0 and row.get("replays", 0) > 0 for row in report["leases"])
+            (row.get("captures", 0) > 0 and row.get("replays", 0) > 0)
+            or (row.get("eager_fallback_calls", 0) > 0 and row.get("g26_qkv", 0) > 0)
+            for row in report["leases"])
 
-    # Installation can succeed with only eager dispatch on CPU or unsupported
-    # shapes. Check every lease, leaving model-free merge and self-test alone.
+    # CPU or unsupported shapes can delegate every call to native kernels.
     if opts.g63a_require_eligible and leases and not report["eligible"]:
-        raise RuntimeError(f"G63A ineligible, expected graph capture and replay, got {report['leases']}")
+        raise RuntimeError(f"G63A ineligible, expected accelerated dispatch, got {report['leases']}")
 
 
 def _check_sidecar(path, root):
@@ -168,6 +194,7 @@ def main(argv=None):
     if sidecar is not None:
         _check_sidecar(sidecar, root)
     report = dict(wave=_WAVE, version=_VERSION, commit=_COMMIT, pr2i_root=str(root),
+                  allow_cuda_graphs=opts.allow_cuda_graphs, max_graphs=opts.g63a_max_graphs,
                   mode=opts.g63a_mode, models_loaded=0, success=False)
     start = time.perf_counter()
     try:

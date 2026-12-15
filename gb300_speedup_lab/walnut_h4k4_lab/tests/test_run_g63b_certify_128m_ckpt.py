@@ -91,7 +91,7 @@ def checkpoint_cli(tmp_path, monkeypatch):
         code = runner.main(["--ckpt", str(path), "--out-json", str(out), "--which", which, "--fail-on-gate"])
         assert code == (0 if passed else 1)
         report = json.loads(out.read_text())
-        assert report["version"] == "v3" and report["passed"] is passed
+        assert report["version"] == "v4" and report["passed"] is passed
         assert ("bench" in report) is passed
         return report["checkpoint"]
 
@@ -117,7 +117,7 @@ def test_clean_dual_checkpoint_passes(checkpoint_cli, monkeypatch, request_kind,
     monkeypatch.setattr(runner, "_environment", lambda: (torch.device("cpu"), {}))
     monkeypatch.setattr(runner, "_evaluator", lambda _: nullcontext(SimpleNamespace(load_streaming_model=load)))
     monkeypatch.setattr(runner, "_infer_video", lambda *_: {})
-    monkeypatch.setattr(runner, "_causal_window", lambda *_: {})
+    monkeypatch.setattr(runner, "_causal_window", lambda *_: {"passed": True})
     monkeypatch.setattr(runner, "_stream_case", lambda *a, **k: dict(
         passed=True, parity={"qm": {"graph": {"qm_active": True}}}))
     cert = checkpoint_cli(payload, request_kind, passed=True)
@@ -219,11 +219,12 @@ def test_evaluator_rejects_non_native_alias_without_repackaging(tmp_path):
 @pytest.mark.parametrize("passed,flag,code", [(True, True, 0), (False, False, 0), (False, True, 1)])
 def test_cli_fps_exit_after_writing(monkeypatch, tmp_path, passed, flag, code):
     path = tmp_path / "cert.json"
-    report = {"version": "v3", "passed": passed, "stale_sections": []}
+    report = {"version": "v4", "passed": passed, "stale_sections": []}
 
     def certify(args):
         assert (args.warmup, args.iters, args.which) == (32, 128, "auto")
         assert (args.min_fps_512, args.min_fps_1024) == (225., 85.)
+        assert (args.full_window_atol, args.full_window_rtol) == (5e-4, 1e-4)
         assert args.pr2i_root == tmp_path and args.preset is None
         assert args.require_active_qm is True
         return report
@@ -239,7 +240,9 @@ def test_cli_guards_checkpoint_and_gates(tmp_path):
     path.write_bytes(b"unchanged")
     alias = tmp_path / "report.json"
     alias.symlink_to(path)
-    for args in (["--out-json", str(alias)], ["--out-json", "cert.json", "--min-fps-512", "nan"]):
+    for args in (["--out-json", str(alias)], ["--out-json", "cert.json", "--min-fps-512", "nan"],
+                 ["--out-json", "cert.json", "--full-window-atol", "-1"],
+                 ["--out-json", "cert.json", "--full-window-rtol", "inf"]):
         with pytest.raises(SystemExit) as exc:
             runner.main(["--ckpt", str(path), *args])
         assert exc.value.code == 2
@@ -273,17 +276,99 @@ def test_write_is_atomic_and_cleans_up_failures(tmp_path, monkeypatch):
     assert list(path.parent.iterdir()) == [path]
 
 
-def test_strict_parity_includes_qm_and_reset():
+@torch.no_grad()
+def _scaled_logits(g):
+    # Use signed peak logits from the actual trained export when available.
+    # Keep the regression runnable on hosts without the half-GB checkpoint.
+    path = _cache / "g62_trained_student_128m.pt"
+    if not path.exists():
+        return 10 * torch.tensor([-0.85, 0.11, 1.70])
+    with runner._cpu_threads():
+        ckpt = runner._Checkpoint.load(path, runner._sha(path), "auto")
+        model = runner._build_student(g, ckpt, None)
+        model.load_state_dict(ckpt.state, strict=True)
+        frames, prompt, _ = g.g62.procedural_batch(1, 64, 1, seed=g._SEED)
+        output = model(frames, prompt, return_aux=False)
+        heads = [output[k].flatten() for k in g._LOGITS]
+        return 10 * torch.stack([v[v.abs().argmax()] for v in heads])
+
+
+@pytest.mark.parametrize("drift,passed", [(2.6e-4, True), (1e-2, False)])
+def test_trained_scale_window_gate(tmp_path, monkeypatch, drift, passed):
+    """Exercise the CLI gate and all 15 causal cuts with a controlled FP32 drift."""
+    path, out = tmp_path / "scaled.pt", tmp_path / "cert.json"
+    student = _tiny_student()
+    torch.save(dict(model_state_dict=student.state_dict()), path)
+    with runner._release(runner._source(None)) as g:
+        logits = _scaled_logits(g)
+
+        def forward(x, masks, return_aux):
+            return {k: logits[i].expand(x.size(0), 16, 1) for i, k in enumerate(g._LOGITS)}
+
+        def stream(model, *, cuda_graph):
+            def query(frame, *args):
+                return {k: (logits[i] + (drift if i == 1 else 0.)).expand(1, 1, model.objects)
+                        for i, k in enumerate(g._LOGITS)}
+            return nullcontext(SimpleNamespace(reset=query, step=query))
+
+        def probe(stream, frame, prompt, queries):
+            student.objects = prompt.shape[1]
+
+        student.forward = forward
+        monkeypatch.setattr(g, "PR2ICUDAGraph128MStreamer", stream)
+        monkeypatch.setattr(g, "_qm_probe", probe)
+        monkeypatch.setattr(runner, "_ring_check", lambda *_: {})
+        monkeypatch.setattr(runner, "_build_student", lambda *_: student)
+        monkeypatch.setattr(runner, "_environment", lambda: (torch.device("cpu"), {}))
+        monkeypatch.setattr(runner, "_evaluator", lambda _: nullcontext())
+        meta = dict(ckpt_sha256=runner._sha(path), ckpt_rgb_norm="minus1_1", tf32_mode="fp32_strict")
+        monkeypatch.setattr(runner, "_load_eval", lambda *_: (student, meta, True))
+        monkeypatch.setattr(runner, "_infer_video", lambda *_: {})
+        monkeypatch.setattr(runner, "_stream_case", lambda *a, **k: dict(
+            passed=True, parity={"qm": {"graph": {"qm_active": True}}}))
+        args = ["--ckpt", str(path), "--out-json", str(out), "--fail-on-gate"]
+        assert runner.main(args) == int(not passed)
+        report = json.loads(out.read_text())
+        assert report["passed"] is passed
+        for row in report["causal_window"].values():
+            assert row["passed"] is passed and row["future_frame_max_abs"] == 0
+            assert row["max_abs"]["occ_logits"] == pytest.approx(drift, abs=1e-7)
+            assert row["ref_max_abs"] == dict(zip(g._LOGITS, logits.abs().tolist(), strict=True))
+            assert row["max_rel"]["occ_logits"] == pytest.approx(drift / float(logits[1].abs()), abs=1e-6)
+        if passed:
+            assert runner.main(args + ["--full-window-atol=0", "--full-window-rtol=0"]) == 1
+            assert not json.loads(out.read_text())["passed"]
+
+            def leaky(x, masks, return_aux):
+                out = forward(x, masks, return_aux)
+                out["mask_logits"] = out["mask_logits"] + 1e-4 * x[0, -1, 0, 0, 0]
+                return out
+
+            student.forward = leaky
+            with pytest.raises(RuntimeError, match="future-frame leakage"):
+                runner._causal_window(g, student, 1, atol=1., rtol=1.)
+
+
+def test_relative_allowance_is_per_head():
+    full = dict(mask=torch.tensor(-10.), occ=torch.tensor(0.))
+    errors = torch.tensor([[1.4e-3, 0.]])
+    assert runner._window_metrics(errors, full, 5e-4, 1e-4)["passed"]
+    assert not runner._window_metrics(errors.flip(1), full, 5e-4, 1e-4)["passed"]
+    with pytest.raises(RuntimeError, match="nonfinite"):
+        runner._window_metrics(errors.fill_(float("nan")), full, 5e-4, 1e-4)
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+def test_strict_parity_includes_qm_and_reset(dtype):
     row = dict(frames=64, replays=64, graph_count=15, persistent_reset=True, cross_video_max_abs=0.,
                max_abs={"mask_logits": 1e-5}, qm_state_max_abs=0.)
-    assert runner._check_parity(row, torch.float32)["tolerance"] == 1e-5
     with pytest.raises(RuntimeError, match="parity"):
-        runner._check_parity(row, torch.bfloat16)
+        runner._check_parity(row, dtype)
     row["max_abs"]["mask_logits"] = 0.
-    assert runner._check_parity(row, torch.bfloat16)["tolerance"] == 0.
+    assert runner._check_parity(row, dtype)["tolerance"] == 0.
     for key in ("qm_state_max_abs", "cross_video_max_abs"):
         with pytest.raises(RuntimeError, match="parity"):
-            runner._check_parity(dict(row, **{key: 1e-8}), torch.bfloat16)
+            runner._check_parity(dict(row, **{key: 1e-8}), dtype)
 
 
 @pytest.mark.parametrize("failure", ["create", "reset", "step"])
@@ -428,7 +513,7 @@ def test_bare_323_tensor_strict_load_and_qm_gate(tmp_path, monkeypatch, which, a
 
     monkeypatch.setattr(runner, "_environment", lambda: (torch.device("cpu"), {"test": True}))
     monkeypatch.setattr(runner, "_stream_case", stream_case)
-    monkeypatch.setattr(runner, "_causal_window", lambda *_: {})
+    monkeypatch.setattr(runner, "_causal_window", lambda *_: {"passed": True})
     monkeypatch.setattr(runner, "_infer_video", lambda *_: {})
     with runner._release(src) as g, runner._cpu_threads(), torch.random.fork_rng(devices=[]):
         torch.random.default_generator.manual_seed(66)
@@ -487,7 +572,7 @@ def test_pinned_cpu_student_strict_load_smoke_and_frozen_qm_fails(tmp_path, monk
     report = json.loads(out.read_text())
     assert all(row["passed"] for row in report["bench"].values())
     assert report["require_active_qm"] and not report["qm_active"]
-    assert not report["passed"] and report["version"] == "v3" and report["stale_sections"] == []
+    assert not report["passed"] and report["version"] == "v4" and report["stale_sections"] == []
     assert report["files_sha256"] == hashes and report["allow_live_repo"]
     cert = report["checkpoint"]
     assert cert["checkpoint_sha256"] == cert["eval_ckpt_sha256"] == hashes["checkpoint"] == runner._sha(path)

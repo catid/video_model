@@ -1,4 +1,4 @@
-"""Wave G63A-PR2I-W24-Soup7-Streaming-Eval-Accel-SM103 v4.
+"""Wave G63A-PR2I-W24-Soup7-Streaming-Eval-Accel-SM103 v5.
 
 Use with PR-2I b920b5e src and the repository root on PYTHONPATH.
 
@@ -11,8 +11,8 @@ bf16_hyena for accelerated Hyena transforms with BF16 attention, or
 fp8_fast to also use FP8 SDPA. Both opt-in modes can change predictions.
 Use with a fixed eval model and a single inference stream. Close the
 lease before changing weights, configuration or the adapter's video.
-Graphs share a temporary memory pool within the lease. Each replay
-returns owned outputs that remain valid after the next call.
+Graphs share a bounded cache within the lease. Prefixes and overflow use
+the same kernels eagerly. Replays return owned outputs.
 PR-2I owns the device frame ring and per-video cache if attached. Without
 them, four RGB windows are matched by full content before prompt addition.
 Unsupported shapes, CPU, training and outer tracing retain native dispatch.
@@ -21,13 +21,14 @@ Run --bench --warmup 4 --iters 8 under the GPU1 guard for paired timings.
 """
 from __future__ import annotations
 
-from collections import OrderedDict, defaultdict
+from collections import defaultdict
 from contextlib import ExitStack, nullcontext, contextmanager
 from functools import wraps, cache
 import argparse
 import hashlib
 import importlib.util
 import json
+import math
 import os
 from pathlib import Path
 import statistics
@@ -40,7 +41,7 @@ from unittest.mock import patch
 import torch
 
 _WAVE = "G63A-PR2I-W24-Soup7-Streaming-Eval-Accel-SM103"
-_VERSION = "v4"
+_VERSION = "v5"
 _COMMIT = "b920b5e87d2b0d5c9c77d8aea907c2b636063322"
 _MODULE = Path(__file__).resolve()
 _ROOT = _MODULE.parents[3]
@@ -481,7 +482,7 @@ def _ablate(ev, model, case):
             if lease:
                 lease.state.stages = stages
                 if label == "layout_visibility":
-                    lease.state.graph_enabled = False
+                    lease.state.allow_cuda_graphs = False
             _, timing = _measure(run, 2, 3)
             if lease:
                 timing["dispatch"] = lease.stats()
@@ -692,9 +693,38 @@ def _scaled_linear(layer, pins, counts):
     return linear
 
 
+def _exact_fft72(hyena, x, k, shortcut, crop_h, crop_w):
+    """Bound the 1152 view's FP32 cuFFT workspace without changing spatial transforms."""
+    # The pinned PR-2I fallback transforms each (channel, frame) independently.
+    # Keep whole kernel groups together. The crop and shortcut use PR-2I's
+    # original rounding, including the separate FP32 inverse normalization.
+    def part(features, kernels, skip):
+        b, c, t, h, w = features.shape
+        ck = kernels.size(1)
+        n = 144
+        bins = n * (n // 2 + 1)
+        padded = features.new_zeros((b, c, t, n, n), dtype=torch.float32)
+        padded[..., :h, :w].copy_(features)
+        xs = torch.fft.rfft2(padded)
+        del padded
+        ks = torch.fft.rfft2(kernels.float(), s=(n, n))
+        ys = torch.empty_like(xs)
+        hyena._w10_cufft_cmul_2d_fwd_safe_kernel[((bins + 255) // 256, ck)](
+            torch.view_as_real(xs), torch.view_as_real(ks), torch.view_as_real(ys),
+            b, c, ck, t, bins, GROUP_SIZE=c // ck, FILM_BATCHED=False, BLOCK_M=256, num_warps=4)
+        del xs, ks
+        y = torch.fft.irfft2(ys, s=(n, n), norm="forward")
+        y[..., crop_h:crop_h+h, crop_w:crop_w+w].mul_(1. / (n * n))
+        return hyena._hyena640_crop_cast_add_shortcut_safe_op(
+            y, features, skip, crop_h, crop_w, h, w, hyena._w10_dtype_to_code(features.dtype))
+
+    groups = zip(x.chunk(2, 1), k.chunk(2, 1), shortcut.chunk(2), strict=True)
+    return torch.cat([part(*group) for group in groups], dim=1)
+
+
 @contextmanager
-def _engines(model, size, stages, pins, counts):
-    """Install only for warmup and capture. Replays need no Python dispatch patches."""
+def _engines(model, size, stages, pins, counts, *, eager_cache=None):
+    """Scope the same kernel routes to eager calls or graph warmup and capture."""
     from second_opt.vos import hyena_nd
 
     p = _providers()
@@ -724,8 +754,8 @@ def _engines(model, size, stages, pins, counts):
                     stack.enter_context(patch.object(layer, "forward", _scaled_linear(layer, pins, counts)))
             if block.kind == "H":
                 # Private cached kernels prevent a bare prewarm from silently
-                # bypassing G29, and keep all graph inputs alive until eviction.
-                filters = {}
+                # bypassing G29 or retaining spectra for the whole prefix ramp.
+                filters = {} if eager_cache is None else eager_cache.setdefault(mx, {})
                 pins.append(filters)
                 stack.enter_context(patch.object(mx, "_eval_filter_cache", filters))
 
@@ -746,7 +776,7 @@ def _engines(model, size, stages, pins, counts):
                         # The same stream builds, captures and consumes the
                         # spectra. Pin them even on runtimes without capture IDs.
                         kfh, sg = side[:2]
-                        if torch.cuda.is_current_stream_capturing():
+                        if eager_cache is not None or torch.cuda.is_current_stream_capturing():
                             pins.extend((kfh, sg))
                             counts["g29_fft"] += 1
                             return g29.g29_hyena_tc_fft_eval_fwd_op(x, kfh, sg, bundle[1], 128)
@@ -754,10 +784,24 @@ def _engines(model, size, stages, pins, counts):
 
             stack.enter_context(patch.object(hyena_nd, "nvsubq_eval_fftconv2d_btchw", tc_fft))
 
+        if eager_cache is not None and "fft" not in stages and size == 1152:
+            original = hyena_nd._hyena640_fftconv2d_fwd_op
+
+            def exact72(x, k, shortcut, crop_h, crop_w):
+                if (threading.get_ident() != tid or x.ndim != 5 or x.size(1) != 2048
+                        or x.shape[-2:] != (72, 72) or x.dtype != torch.bfloat16
+                        or k.shape != (1, 256, 143, 143) or shortcut.shape != (2048,)
+                        or (crop_h, crop_w) != (71, 71)):
+                    return original(x, k, shortcut, crop_h, crop_w)
+                counts["exact_fft72"] += 1
+                return _exact_fft72(hyena_nd, x, k, shortcut, crop_h, crop_w)
+
+            stack.enter_context(patch.object(hyena_nd, "_hyena640_fftconv2d_fwd_op", exact72))
+
         if "fft" in stages and size == 1152:
             g28c = p.g28c
             original = hyena_nd._hyena640_fftconv2d_fwd_op
-            spectra = {}
+            spectra = {} if eager_cache is None else eager_cache.setdefault("spectra", {})
             pins.append(spectra)
 
             def hyena72(x, k, shortcut, crop_h, crop_w):
@@ -866,15 +910,23 @@ def _cuda_eval(x):
 
 
 class _RGBWindows:
-    def __init__(self, model, mode="bf16_exact"):
+    def __init__(self, model, mode="bf16_exact", *, max_graphs=_GRAPH_CAP, max_graph_vram_gib=None,
+                 allow_cuda_graphs="auto", window=24):
         self.mode = mode
         self.stages = _MODES[mode].copy()
-        self.graph_enabled = True
+        self.max_graphs = max_graphs
+        self.max_graph_vram_gib = max_graph_vram_gib
+        self.allow_cuda_graphs = allow_cuda_graphs
+        self.window = window
+        self.graph_bytes = self.graph_live_bytes = 0
+        self.eager_filters = {}
+        self.eager_signature = None
         self.capturing = False
-        self.graphs = OrderedDict()
+        self.graphs = {}
         self.capture_stream = self.graph_pool = None
         self.graph_signature = None
-        self.counters = defaultdict(int)
+        self.counters = defaultdict(int, captures=0, replays=0, graph_hits=0, graph_cap_hits=0,
+                                    eager_fallback_calls=0, prefix_skips=0, graph_invalidations=0)
         self.model = model
         self.stem = model.stem
         self.views = []
@@ -912,29 +964,65 @@ class _RGBWindows:
                 return False
         return True
 
-    def _release_graphs(self, *, oldest_only=False):
-        if not self.graphs:
-            return
+    def _reset_graphs(self):
         try:
-            torch.cuda.synchronize(self.graph_device)
+            if self.graphs:
+                torch.cuda.synchronize(self.graph_device)
         finally:
-            if oldest_only:
-                self.graphs.popitem(last=False)
-            else:
-                self.graphs.clear()
+            self.graph_signature = None
+            self.graphs.clear()
+            self.capture_stream = self.graph_pool = None
+            self.eager_filters.clear()
+            self.eager_signature = None
             # Dropping the private filter caches queues dead kf IDs in G29.
             # Drain them now, preserving entries owned by other models.
-            if "fft" in self.stages:
+            if "fft" in self.stages and self.counters["g29_fft"]:
                 g29 = _providers().g29
                 with g29._LOCK:
                     g29._drain_dead_eval_kf_locked()
 
-    def _reset_graphs(self):
-        self.graph_signature = None
-        try:
-            self._release_graphs()
-        finally:
-            self.capture_stream = self.graph_pool = None
+    def _can_capture(self, inputs):
+        """Called only on misses. A full cache remains replayable until close."""
+        if self.allow_cuda_graphs is False or self.counters["graph_invalidations"]:
+            return False
+        if len(self.graphs) >= self.max_graphs or (
+                self.max_graph_vram_gib is not None and
+                self.graph_bytes + sum(t.nbytes for t in inputs.values()) >= self.max_graph_vram_gib * 2**30):
+            self.counters["graph_cap_hits"] += 1
+            return False
+        if self.allow_cuda_graphs == "auto" and inputs["rgb"].size(1) < self.window:
+            self.counters["prefix_skips"] += 1
+            return False
+        return True
+
+    def _eager(self, frames, prompt, kw):
+        self.counters["eager_fallback_calls"] += 1
+        size = frames.size(-1)
+        # Keep only the latest temporal length per resolution. G28c spectra
+        # reference their filter keys, so discard both together on a T change.
+        cache = self.eager_filters.setdefault(size, {})
+        if cache.get("length") != frames.size(1):
+            cache.clear()
+            cache["length"] = frames.size(1)
+        with _engines(self.model, size, self.stages, [], self.counters, eager_cache=cache):
+            return type(self.model).forward(self.model, frames, prompt, **kw)
+
+    def _capture(self, inputs, n, attached, signature):
+        if self.capture_stream is None:
+            self.graph_device = inputs["rgb"].device
+            self.capture_stream = torch.cuda.Stream(device=self.graph_device)
+            self.graph_signature = signature
+            self.graph_pool = torch.cuda.graph_pool_handle()
+        before = torch.cuda.memory_allocated(self.graph_device)
+        plan = _Replay(self, inputs, n, attached)
+        # Static inputs and pinned filters live outside the shared pool.
+        # Count their live storage plus reserved (including idle) pool space.
+        self.graph_live_bytes += max(0, torch.cuda.memory_allocated(self.graph_device) - before)
+        segments = torch.cuda.memory_snapshot(mempool_id=self.graph_pool, include_traces=False)
+        idle = sum(s["total_size"] - s["allocated_size"] for s in segments)
+        self.graph_bytes = max(self.graph_bytes, self.graph_live_bytes + idle)
+        self.counters["captures"] += 1
+        return plan
 
     def _signature(self, device):
         tensors = (*self.model.parameters(), *self.model.buffers())
@@ -963,44 +1051,49 @@ class _RGBWindows:
                     or prompt_mask.dtype != torch.float32 or prompt_mask.device != frames_rgb.device
                     or type(n) is not int or not 1 <= n <= frames_rgb.size(1)
                     or kw.get("return_aux", False) or set(kw) - {"query_only_last_n", "cached_rgb_stem", "return_aux"}
-                    or not self.graph_enabled or not self.eligible()
+                    or not self.eligible()
                     or any(m.training or m._forward_hooks or m._forward_pre_hooks for m in mod.modules() if m is not mod)):
                 return native(mod, frames_rgb, prompt_mask, **kw)
             with self.lock, torch.cuda.device(frames_rgb.device):
                 signature = self._signature(frames_rgb.device)
                 if not self.refs or signature is None:
                     return native(mod, frames_rgb, prompt_mask, **kw)
-                if signature != self.graph_signature:
+                if self.capture_stream is not None and signature != self.graph_signature:
+                    # Never alternate capture pools on changing streams or
+                    # weights. A new lease is needed to capture again.
+                    self.counters["graph_invalidations"] += 1
                     self._reset_graphs()
-                    self.graph_device = frames_rgb.device
-                    # All captures use one side stream. Replays are serialized
-                    # on the signature's caller stream. Inputs and pinned
-                    # filters live outside the pool, and each output is copied
-                    # before another replay can overwrite shared scratch.
-                    self.capture_stream = torch.cuda.Stream(device=self.graph_device)
-                    self.graph_pool = torch.cuda.graph_pool_handle()
-                    self.graph_signature = signature
+                if self.eager_signature is not None and signature != self.eager_signature:
+                    # Startup filters can go stale before the first capture.
+                    self.eager_filters.clear()
+                    self.eager_signature = None
                 inputs = dict(rgb=frames_rgb, prompt=prompt_mask)
                 cached = kw.get("cached_rgb_stem")
-                if cached is None:
-                    inputs["s2"], inputs["s4"] = mod.stem(frames_rgb, prompt_mask)
-                else:
+                if cached is not None:
                     if set(cached) - {"f4_rgb", "x_rgb", "phi_in_n", "f2_rgb"}:
                         return native(mod, frames_rgb, prompt_mask, **kw)
-                    inputs.update(cached)
-                    if "f2_rgb" not in inputs:
-                        inputs["f2_rgb"] = mod.stem.encode_s2_only(frames_rgb[:, -n:]).unflatten(
+                    if "f2_rgb" not in cached:
+                        # PR-2I drops this suffix feature between steps. Both
+                        # forms must hit one plan. Forward the synthesized
+                        # feature on overflow too, without mutating the caller.
+                        f2 = mod.stem.encode_s2_only(frames_rgb[:, -n:]).unflatten(
                             0, (frames_rgb.size(0), n))
-                key = (n, tuple((k, t.shape, t.stride(), t.dtype) for k, t in inputs.items()))
-                if key not in self.graphs:
-                    if len(self.graphs) >= _GRAPH_CAP:
-                        self._release_graphs(oldest_only=True)
-                    self.graphs[key] = _Replay(self, inputs, n, cached is not None)
-                    self.counters["captures"] += 1
+                        cached = kw["cached_rgb_stem"] = dict(cached, f2_rgb=f2)
+                    inputs.update(cached)
+                # Decide before running an unattached stem. Eager dispatch
+                # must never allocate static inputs or encode a window twice.
+                key = (n, cached is not None, tuple((k, t.shape, t.stride(), t.dtype)
+                                                   for k, t in sorted(inputs.items())))
+                plan = self.graphs.get(key)
+                if plan is None and not self._can_capture(inputs):
+                    self.eager_signature = signature
+                    return self._eager(frames_rgb, prompt_mask, kw)
+                if cached is None:
+                    inputs["s2"], inputs["s4"] = mod.stem(frames_rgb, prompt_mask)
+                if plan is None:
+                    plan = self.graphs[key] = self._capture(inputs, n, cached is not None, signature)
                 else:
-                    self.graphs.move_to_end(key)
                     self.counters["graph_hits"] += 1
-                plan = self.graphs[key]
                 self.counters["replays"] += 1
                 for name, count in plan.calls.items():
                     self.counters[name] += count
@@ -1166,6 +1259,8 @@ class _Lease:
             return self._final.copy()
         s = self.state
         return dict(mode=s.mode, **s.counters, retained_graphs=len(s.graphs), encoded=s.encoded_frames,
+                    max_graphs=s.max_graphs, allow_cuda_graphs=s.allow_cuda_graphs,
+                    max_graph_vram_gib=s.max_graph_vram_gib, peak_graph_vram_gib=s.graph_bytes / 2**30,
                     padded=s.padded_frames, reused=s.reused_frames,
                     retained_views=len(s.views), layout_calls=s.layout_calls, visibility_calls=s.visibility_calls)
 
@@ -1192,14 +1287,30 @@ class _Lease:
         self.close()
 
 
-def install_pr2i_w24_streaming_eval_accel(model=None, *, adapter=None, mode="bf16_exact", allow_live_repo=True):
+def install_pr2i_w24_streaming_eval_accel(model=None, *, adapter=None, mode="bf16_exact", allow_live_repo=True,
+                                         max_graphs: int = _GRAPH_CAP, max_graph_vram_gib: float | None = None,
+                                         allow_cuda_graphs: bool | str = "auto", window: int | None = None):
     """Install on a stateless PR-2I model or adapter until the returned lease is closed.
 
     bf16_exact uses G26 and CUDA graphs. bf16_hyena adds the approximate
     G28c/G29 Hyena kernels at 1152/1024. fp8_fast also uses cuDNN FP8 SDPA.
+    Auto skips prefixes shorter than window, which defaults to the adapter's
+    window size or 24 for a bare model.
+    False or max_graphs=0 runs the kernels eagerly. The optional GiB limit
+    stops new captures based on measured graph storage plus known inputs.
+    Scratch size is only known after capture. No graph is evicted to make room.
     """
     if not isinstance(mode, str) or mode not in _MODES:
         raise ValueError(f"expected mode in {tuple(_MODES)}")
+    if type(max_graphs) is not int or max_graphs < 0:
+        raise ValueError("max_graphs must be a nonnegative integer")
+    if max_graph_vram_gib is not None and (type(max_graph_vram_gib) not in (int, float)
+            or not math.isfinite(max_graph_vram_gib) or max_graph_vram_gib < 0):
+        raise ValueError("max_graph_vram_gib must be finite and nonnegative")
+    if type(allow_cuda_graphs) is not bool and allow_cuda_graphs != "auto":
+        raise ValueError("allow_cuda_graphs must be True, False or 'auto'")
+    if window is not None and (type(window) is not int or not 1 <= window <= 24):
+        raise ValueError("window must be an integer from 1 through 24")
     verify_pr2i_hashes(allow_live_repo=allow_live_repo)
     from second_opt.vos.models import CorrHyena4DV3, HighResBoundaryStem, ConvNeXtBlock2D
     from second_opt.vos.pre_mem_vis import PreMemVisHead
@@ -1218,11 +1329,18 @@ def install_pr2i_w24_streaming_eval_accel(model=None, *, adapter=None, mode="bf1
         if isinstance(owner, _RGBWindows) and owner.model is model and owner.refs:
             if owner.mode != mode:
                 raise ValueError("conflicting accelerator mode on model")
+            if ((owner.max_graphs, owner.max_graph_vram_gib, owner.allow_cuda_graphs) !=
+                    (max_graphs, max_graph_vram_gib, allow_cuda_graphs)
+                    or (window is not None and window != owner.window)):
+                raise ValueError("conflicting graph policy on model")
             return _Lease(owner)
         raise RuntimeError("stem.forward already overridden")
     if "forward" in vars(model):
         raise RuntimeError("model.forward already overridden")
-    state = _RGBWindows(model, mode)
+    if window is None:
+        window = getattr(getattr(target, "cfg", None), "window_size", 24)
+    state = _RGBWindows(model, mode, max_graphs=max_graphs, max_graph_vram_gib=max_graph_vram_gib,
+                        allow_cuda_graphs=allow_cuda_graphs, window=window)
     try:
         state.patch(stem, state.forward)
         state.patch_model()

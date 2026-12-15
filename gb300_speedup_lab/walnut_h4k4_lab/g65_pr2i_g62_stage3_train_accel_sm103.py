@@ -109,8 +109,8 @@ def _sm103(device):
 
 
 def _verify(allow_live_repo=True):
-    if (g62._COMMIT, g62._VERSION, g61._VERSION, g63a._VERSION, g63b._VERSION) != (
-            _COMMIT, "v1", "v2", "v4", "v2"):
+    if ((g62._COMMIT, g62._VERSION, g61._VERSION, g63b._VERSION) != (_COMMIT, "v1", "v2", "v2")
+            or g63a._VERSION not in ("v4", "v5")):
         raise RuntimeError("incompatible Stage-3 release")
     g62.verify_pr2i_stage3_hashes(_COMMIT, allow_live_repo=allow_live_repo)
     g63a.verify_pr2i_hashes(_COMMIT, allow_live_repo=allow_live_repo)

@@ -11,7 +11,12 @@ import weakref
 import pytest
 import torch
 
-from gb300_speedup_lab.walnut_h4k4_lab import g63a_pr2i_w24_soup7_streaming_eval_accel_sm103 as g
+with pytest.MonkeyPatch.context() as _paths:
+    _repo = Path(__file__).resolve().parents[3]
+    _paths.syspath_prepend(str(_repo))
+    if importlib.util.find_spec("second_opt") is None:
+        _paths.syspath_prepend(str(_repo.parent / "cache/walnut_pr2i_src/src"))
+    from gb300_speedup_lab.walnut_h4k4_lab import g63a_pr2i_w24_soup7_streaming_eval_accel_sm103 as g
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -161,6 +166,42 @@ def test_mode_selection_and_conflicts(upstream):
         assert all("forward" not in vars(mod) for mod in model.modules())
 
 
+@pytest.mark.parametrize("key,bad", [
+    ("max_graphs", -1), ("max_graphs", True), ("max_graphs", 1.5),
+    ("max_graph_vram_gib", -1.), ("max_graph_vram_gib", float("inf")),
+    ("max_graph_vram_gib", float("nan")), ("allow_cuda_graphs", "on"), ("allow_cuda_graphs", 1),
+    ("window", 0), ("window", 25), ("window", True), ("window", 8.0),
+])
+def test_invalid_graph_policy(upstream, key, bad):
+    with pytest.raises(ValueError, match=key):
+        g.install_pr2i_w24_streaming_eval_accel(**{key: bad})
+
+
+def test_graph_admission_limits_on_cpu(upstream):
+    ev, models = upstream
+    model = tiny(models)
+    ad = ev.SlidingWindowStreamingAdapter(model, ev.SlidingWindowConfig(window_size=16))
+    inputs = {"rgb": torch.empty(1, 16, 3, 8, 8)}
+    with g.install_pr2i_w24_streaming_eval_accel(model, window=8) as lease:
+        assert lease.state._can_capture({"rgb": inputs["rgb"][:, :8]})
+        assert not lease.state._can_capture({"rgb": inputs["rgb"][:, :7]})
+        with pytest.raises(ValueError, match="conflicting graph"):
+            g.install_pr2i_w24_streaming_eval_accel(model, window=16)
+    with g.install_pr2i_w24_streaming_eval_accel(ad, max_graph_vram_gib=1) as lease:
+        state = lease.state
+        assert state._can_capture(inputs)
+        assert not state._can_capture({"rgb": inputs["rgb"][:, :15]})
+        state.graph_bytes = 2**30 - 1
+        assert not state._can_capture(inputs)
+        assert lease.stats()["graph_cap_hits"] == lease.stats()["prefix_skips"] == 1
+        with pytest.raises(ValueError, match="conflicting graph"):
+            g.install_pr2i_w24_streaming_eval_accel(model, allow_cuda_graphs=False)
+    for policy in (dict(allow_cuda_graphs=False), dict(max_graphs=0), dict(max_graph_vram_gib=0)):
+        with g.install_pr2i_w24_streaming_eval_accel(ad, **policy) as lease:
+            assert not lease.state._can_capture(inputs)
+            assert lease.stats()["captures"] == lease.stats()["eager_fallback_calls"] == 0
+
+
 def test_mask_iou_and_fp8_measurements():
     left = torch.tensor([0.0001, 0.0001, -1.0, -1.0])
     right = torch.tensor([0.0001, -0.0001, -1.0, -1.0])
@@ -177,13 +218,22 @@ def test_mask_iou_and_fp8_measurements():
 
 
 def test_release_report_if_present(upstream):
+    assert g._VERSION == "v5"
     if not g.BENCH_JSON.is_file():
         return
     report = json.loads(g.BENCH_JSON.read_text())
-    assert report["version"] == g._VERSION == "v4" and report["stale_sections"] == []
+    assert report["stale_sections"] == []
     assert report["commit"] == g._COMMIT and report["allow_live_repo"] is True
-    assert report["files_sha256"] == g.files_sha256()
-    assert g._MODULE.stat().st_mtime_ns < Path(__file__).stat().st_mtime_ns < g.BENCH_JSON.stat().st_mtime_ns
+    hashes = g.files_sha256()
+    if report["version"] == "v4":
+        # G68B has a separate certificate. Verify the archived v4 benchmark
+        # against its published sources and the unchanged providers and data.
+        hashes.update(module="ea774bd589dc7c6d13f448a6ed936e37e1211e76aa9b12b2ad35039dcf6dc9a6",
+                      tests="f16d6cd95de173f2c4136eb1592c8929b2e558a1268527465b1911ceb4d74c0b")
+    else:
+        assert report["version"] == g._VERSION
+        assert g._MODULE.stat().st_mtime_ns < Path(__file__).stat().st_mtime_ns < g.BENCH_JSON.stat().st_mtime_ns
+    assert report["files_sha256"] == hashes
     assert report["warmup"] == 4 and report["iters"] == 8 and report["graph_breaks"] == 0
     assert report["model_keys"] == 366 and report["checkpoint_meta"]["which"] == "ema"
     assert report["files_sha256"]["soup7"] == report["checkpoint_meta"]["ckpt_sha256"] == g._SOUP
@@ -430,7 +480,8 @@ def test_real_infer_video(soup, batch, mode):
         result, fast = run()
         stats = lease.stats()
         print(mode, batch, stats)
-        assert stats["graph_hits"] > 0 and stats["replays"] == len(suffixes)
+        assert stats["graph_hits"] > 0 and stats["replays"] + stats["prefix_skips"] == len(suffixes)
+        assert stats["prefix_skips"] == stats["eager_fallback_calls"] == (22 if mode == "strict" else 5)
         assert stats["g26_qkv"] == 4 * len(suffixes)
         assert stats["retained_graphs"] == min(stats["captures"], 16)
     assert ref.frame_meta == result.frame_meta
@@ -504,27 +555,124 @@ def test_batched_missing_s2_and_full_suffix(soup):
                 torch.testing.assert_close(out, ref, rtol=0, atol=0)
             assert lease.stats()["g26_qkv"] == 4 * len(refs)
             assert lease.stats()["retained_graphs"] == g._GRAPH_CAP
+            assert lease.stats()["captures"] == 16
+            assert lease.stats()["graph_cap_hits"] == lease.stats()["eager_fallback_calls"] == 8
             assert "f2_rgb" not in cached
 
 
-def test_graph_lru(soup, monkeypatch):
+@pytest.mark.parametrize("policy", [False, "auto"])
+def test_eager_stream_change_before_capture(soup, policy):
+    _, model = soup
+    with g.install_pr2i_w24_streaming_eval_accel(model, allow_cuda_graphs=policy) as lease, \
+            torch.inference_mode(), torch.autocast("cuda", dtype=torch.bfloat16):
+        state = lease.state
+        x = torch.rand(1, 24, 3, 768, 768, device="cuda")
+        mask = torch.rand(1, 1, 768, 768, device="cuda")
+        model(x[:, :4], mask, query_only_last_n=1)
+        filters = state.eager_filters[768]
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            model(x[:, :4], mask, query_only_last_n=1)
+        torch.cuda.current_stream().wait_stream(stream)
+        assert state.eager_filters[768] is not filters
+        assert state.capture_stream is state.graph_signature is None
+        assert lease.stats()["graph_invalidations"] == 0
+        assert lease.stats()["prefix_skips"] == (2 if policy == "auto" else 0)
+        for _ in range(2):
+            model(x, mask, query_only_last_n=1)
+        stats = lease.stats()
+        assert stats["graph_invalidations"] == 0
+        assert stats["captures"] == stats["graph_hits"] == int(policy == "auto")
+        assert stats["eager_fallback_calls"] == (2 if policy == "auto" else 4)
+
+
+def test_graph_cap_never_evicts_or_recaptures(soup):
     _, model = soup
     assert g._GRAPH_CAP == 16
-    monkeypatch.setattr(g, "_GRAPH_CAP", 2)
-    with g.install_pr2i_w24_streaming_eval_accel(model) as lease, torch.inference_mode(), \
+    with g.install_pr2i_w24_streaming_eval_accel(model, max_graphs=2, allow_cuda_graphs=True) as lease, \
+            torch.inference_mode(), \
             torch.autocast("cuda", dtype=torch.bfloat16):
         x = torch.rand(1, 4, 3, 768, 768, device="cuda")
         pm = torch.rand(1, 1, 768, 768, device="cuda")
-        first = None
-        for n in (1, 2, 1, 3, 1):
+        refs = {}
+        for n in (1, 2, 1, 3, 1, 3, 2, 3):
             out = model(x, pm, query_only_last_n=n)
-            if first is None:
-                first = {k: v.clone() for k, v in out.items()}
-            elif n == 1:
-                torch.testing.assert_close(out, first, rtol=0, atol=0)
-        assert lease.stats()["captures"] == 3
-        assert lease.stats()["graph_hits"] == 2
-        assert [k[0] for k in lease.state.graphs] == [3, 1]
+            if n in refs:
+                torch.testing.assert_close(out, refs[n], rtol=0, atol=0)
+            else:
+                refs[n] = {k: v.clone() for k, v in out.items()}
+            if len(refs) == 2:
+                plans = list(lease.state.graphs.values())
+                storage = lease.stats()["peak_graph_vram_gib"]
+            if len(refs) == 3:
+                assert list(lease.state.graphs.values()) == plans
+                assert lease.stats()["peak_graph_vram_gib"] == storage > 0
+        stats = lease.stats()
+        assert stats["captures"] == 2 and stats["graph_hits"] == 3
+        assert stats["graph_cap_hits"] == stats["eager_fallback_calls"] == 3
+        assert stats["g26_qkv"] == 32 and [k[0] for k in lease.state.graphs] == [1, 2]
+
+
+def test_measured_pool_budget_stops_new_captures_but_keeps_hits(soup):
+    _, model = soup
+    with torch.inference_mode(), torch.autocast("cuda", dtype=torch.bfloat16):
+        x = torch.rand(1, 4, 3, 768, 768, device="cuda")
+        pm = torch.rand(1, 1, 768, 768, device="cuda")
+        # The input fits. The first measured pool, including the stem, does
+        # not. This exercises the VRAM limit independently of the count cap.
+        budget = 0.05
+        assert x.nbytes + pm.nbytes < budget * 2**30
+        refs = [model(x, pm, query_only_last_n=n) for n in (1, 2)]
+        with g.install_pr2i_w24_streaming_eval_accel(
+                model, allow_cuda_graphs=True, max_graph_vram_gib=budget) as lease:
+            for n in (1, 2, 2, 1):
+                torch.testing.assert_close(model(x, pm, query_only_last_n=n), refs[n-1], rtol=0, atol=0)
+                assert len(lease.state.graphs) == 1
+            stats = lease.stats()
+            assert stats["peak_graph_vram_gib"] > budget
+            assert stats["captures"] == stats["graph_hits"] == 1
+            assert stats["graph_cap_hits"] == stats["eager_fallback_calls"] == 2
+
+
+@pytest.mark.parametrize("mode", g._MODES)
+def test_eager_routes_without_a_graph_pool(soup, mode, monkeypatch):
+    ev, model = soup
+    ad, run = g._window(ev, model, 24, 1024, 1, True, attached=True, davis=True)
+    bare = run()
+    ad, run = g._window(ev, model, 24, 1024, 1, True, attached=True, davis=True)
+    monkeypatch.setattr(torch.cuda, "graph_pool_handle", lambda: pytest.fail("created a graph pool"))
+    with g.install_pr2i_w24_streaming_eval_accel(ad, mode=mode, allow_cuda_graphs=False) as lease:
+        actual = run()
+        g._parity(bare, actual, mode)
+        stats = lease.stats()
+        assert stats["captures"] == stats["replays"] == stats["graph_cap_hits"] == 0
+        assert stats["eager_fallback_calls"] == 4 and stats["g26_qkv"] == 16
+        assert stats.get("exact_fft72", 0) == (8 if mode == "bf16_exact" else 0)
+        assert stats.get("fp8_sdpa", 0) == (16 if mode == "fp8_fast" else 0)
+        for key in ("g29_fft", "g28c_fft"):
+            assert stats.get(key, 0) == (0 if mode == "bf16_exact" else 8)
+    assert all("_run_sdpa" not in vars(b.mixer) and "_run_norm1_qkv_pending" not in vars(b)
+               for b in model.blocks)
+
+
+@pytest.mark.parametrize("batch,length", [(1, 3), (1, 24), (2, 7)])
+def test_exact_eager_fft_matches_native_and_reduces_peak(soup, batch, length):
+    from second_opt.vos import hyena_nd
+
+    with torch.inference_mode(), torch.autocast("cuda", dtype=torch.bfloat16):
+        x = torch.randn(batch, 2048, length, 72, 72, device="cuda", dtype=torch.bfloat16)
+        k = torch.randn(1, 256, 143, 143, device="cuda")
+        skip = torch.randn(2048, device="cuda")
+        torch.cuda.reset_peak_memory_stats()
+        start = torch.cuda.memory_allocated()
+        ref = hyena_nd._hyena640_fftconv2d_fwd_op(x, k, skip, 71, 71)
+        native = torch.cuda.max_memory_allocated() - start
+        torch.cuda.reset_peak_memory_stats()
+        start = torch.cuda.memory_allocated()
+        out = g._exact_fft72(hyena_nd, x, k, skip, 71, 71)
+        assert torch.cuda.max_memory_allocated() - start < native
+        assert torch.equal(ref.view(torch.int16), out.view(torch.int16))
 
 
 def test_small_stem_misses(soup):
@@ -556,6 +704,9 @@ def test_real_soup_gpu1(soup, request):
         existing = set(g29._EVAL_KF_TC_SIDE)
         with g.install_pr2i_w24_streaming_eval_accel(ad, mode="fp8_fast") as fast:
             first = run()
+            # With video caches, revisiting this window drops f2_rgb from
+            # the payload. Supplying it again must reuse the original plan.
+            first_plan, = fast.state.graphs.values()
             private = set(g29._EVAL_KF_TC_SIDE) - existing
             assert len(private) == 4
             spectra = [weakref.ref(g29._EVAL_KF_TC_SIDE[k][j]) for k in private for j in (4, 5)]
@@ -569,6 +720,8 @@ def test_real_soup_gpu1(soup, request):
             assert diff["mask_logits"]["union"] > 0 and not diff["mask_logits"]["exact"]
             assert fast.stats()["fp8_sdpa"] == fast.stats()["g29_fft"] == fast.stats()["g26_qkv"] == 16
             assert fast.stats()["captures"] == 1
+            assert list(fast.state.graphs.values()) == [first_plan]
+            del first_plan
             assert original == (hyena_nd.nvsubq_eval_fftconv2d_btchw, hyena_nd._hyena640_fftconv2d_fwd_op)
         assert fast.stats()["retained_graphs"] == 0
         assert not private.intersection(g29._EVAL_KF_TC_SIDE)
@@ -597,7 +750,8 @@ def test_real_soup_gpu1(soup, request):
             assert lease.stats()["captures"] == 2
             model.blocks[0].mixer.wq.weight.add_(0)
             model(x, pm, query_only_last_n=8)
-            assert lease.stats()["captures"] == 3 and lease.stats()["retained_graphs"] == 1
+            assert lease.stats()["captures"] == 2 and lease.stats()["retained_graphs"] == 0
+            assert lease.stats()["graph_invalidations"] == lease.stats()["eager_fallback_calls"] == 1
 
     ad, run = g._window(ev, model, 24, 768, 8, False)
     expected = [run(), run(1), run(other=True)]

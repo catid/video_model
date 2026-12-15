@@ -25,7 +25,9 @@ import torch
 
 
 _WAVE = "G66B-Run-G63B-Certify-128M-Ckpt-Runner"
-_VERSION = "v3"
+_VERSION = "v4"
+_FULL_WINDOW_ATOL = 5e-4
+_FULL_WINDOW_RTOL = 1e-4
 _G63B = "093578e32a61e36b69fd08a1290152e2763d9dd0"
 _G63B_SHA = "372b762031d893177e0782da15fcb79951dd283e8c536e31783f372c2bd23614"
 _PR2I = "b920b5e87d2b0d5c9c77d8aea907c2b636063322"
@@ -312,22 +314,64 @@ def _ring_check(stream, count, probe):
                 suppressed_logits_max_abs={k: v.tolist() for k, v in effect.items()})
 
 
+def _window_metrics(errors, full, atol, rtol):
+    """Compare each head in the infinity norm over all frames and objects."""
+    max_abs = dict(zip(full, errors.amax(0).tolist(), strict=True))
+    ref_max_abs = {k: float(v.float().abs().amax()) for k, v in full.items()}
+    if not all(math.isfinite(x) for x in (*max_abs.values(), *ref_max_abs.values())):
+        raise RuntimeError("nonfinite full-window logits or differences")
+    # Relative error is undefined for a zero reference with nonzero drift.
+    # In that case only atol contributes to the gate.
+    max_rel = {k: max_abs[k] / ref if ref else (None if max_abs[k] else 0.)
+               for k, ref in ref_max_abs.items()}
+    limits = {k: atol + rtol * ref for k, ref in ref_max_abs.items()}
+    return dict(atol=atol, rtol=rtol, max_abs=max_abs, ref_max_abs=ref_max_abs,
+                max_rel=max_rel, limits=limits, passed=all(max_abs[k] <= limits[k] for k in full))
+
+
 @torch.no_grad()
-def _causal_window(g, student, objects):
-    # G62's private bindings keep the committed functions and other users of
-    # the release untouched. Bind below the original torch.no_grad decorator.
-    check = g.g62._bind(g.check_causal_window.__wrapped__, _ring_check=_ring_check)
-    return check(student, objects=objects, size=64)
+def _causal_window(g, student, objects, atol=_FULL_WINDOW_ATOL, rtol=_FULL_WINDOW_RTOL):
+    # Keep G63B v2's independent native reference, prefix sequence and all
+    # suffix interventions. Only the full-vs-stream comparison is approximate.
+    size = 64
+    frames, prompt, _ = g.g62.procedural_batch(1, size, objects, seed=g._SEED)
+    inputs = frames.expand(objects, -1, -1, -1, -1).contiguous()
+    masks = prompt.transpose(0, 1).contiguous()
+
+    def batch(x):
+        out = student(x, masks, return_aux=False)
+        return {k: out[k].transpose(0, 2) for k in g._LOGITS}
+
+    full = batch(inputs)
+    with g.PR2ICUDAGraph128MStreamer(student, cuda_graph=False) as stream:
+        probe = g._qm_probe(stream, frames[:, 0], prompt, frames[:, 1:3].unbind(1))
+        errors = []
+        for t in range(16):
+            out = stream.reset(frames[:, 0], prompt) if t == 0 else stream.step(frames[:, t])
+            errors.append(g._delta(out, {k: v[:, t:t+1] for k, v in full.items()}))
+        qm = _ring_check(stream, 15, probe)
+    errors = torch.stack(errors)
+    leaks = []
+    for cut in range(1, 16):
+        changed = inputs.clone()
+        changed[:, cut:].neg_()
+        perturbed = batch(changed)
+        leaks.append(g._delta({k: v[:, :cut] for k, v in full.items()},
+                              {k: v[:, :cut] for k, v in perturbed.items()}))
+    leak = torch.stack(leaks).amax(0)
+    g._gate(leak, 0., "future-frame leakage")
+    return dict(device="cpu", dtype="float32", size=size, objects=objects, frames=16,
+                per_frame_max_abs=errors.amax(1).tolist(), future_frame_max_abs=float(leak.max()),
+                suffix_cuts=len(leaks), qm=qm, **_window_metrics(errors, full, atol, rtol))
 
 
 def _check_parity(row, dtype):
-    tol = 0. if dtype == torch.bfloat16 else 1e-5
     errors = [*row["max_abs"].values(), row["qm_state_max_abs"]]
     if (row["frames"] != 64 or row["replays"] != 64 or row["graph_count"] != 15
             or not row["persistent_reset"] or row["cross_video_max_abs"] != 0.
-            or not all(math.isfinite(x) and x <= tol for x in errors)):
+            or not all(x == 0. for x in errors)):
         raise RuntimeError(f"{dtype} graph/eager or reset parity failed: {row}")
-    row["tolerance"] = tol
+    row["tolerance"] = 0.
     return row
 
 
@@ -420,7 +464,8 @@ def certify(args):
         report = dict(wave=_WAVE, version=_VERSION, stale_sections=[], files_sha256=hashes,
                       commit=_PR2I, g63b_commit=_G63B, g63b_version=g._VERSION, source=str(src),
                       allow_live_repo=True, seed=g._SEED, checkpoint=checkpoint,
-                      require_active_qm=args.require_active_qm, passed=False)
+                      require_active_qm=args.require_active_qm, passed=False,
+                      full_window_atol=args.full_window_atol, full_window_rtol=args.full_window_rtol)
         # Preserve the audit result even when strict loading would reject the
         # selected state itself. Never strip unexpected tensors to make it fit.
         if extras or missing:
@@ -438,8 +483,11 @@ def certify(args):
                           build_vos_model_strict=True, eval_vos_streaming_strict=True,
                           eval_original_file=native, eval_ckpt_sha256=meta["ckpt_sha256"],
                           rgb_norm=meta["ckpt_rgb_norm"], tf32_mode=meta["tf32_mode"], infer_video=smoke)
-        causal = {str(k): _causal_window(g, cpu, k) for k in (1, 2)}
+        causal = {str(k): _causal_window(g, cpu, k, args.full_window_atol, args.full_window_rtol)
+                  for k in (1, 2)}
         _check_weights(g, cpu, ckpt.state)
+        if not all(row["passed"] for row in causal.values()):
+            return dict(report, environment=env, causal_window=causal)
         del cpu
         bench = {}
         for size, target in ((512, args.min_fps_512), (1024, args.min_fps_1024)):
@@ -488,6 +536,10 @@ def main(argv=None):
     parser.add_argument("--iters", type=int, default=128, help="timed queries per arm")
     parser.add_argument("--min-fps-512", type=float, default=225., help="minimum graph FPS in each order at 512")
     parser.add_argument("--min-fps-1024", type=float, default=85., help="minimum graph FPS in each order at 1024")
+    parser.add_argument("--full-window-atol", type=float, default=_FULL_WINDOW_ATOL,
+                        help="absolute tolerance for FP32 full-window vs streaming logits")
+    parser.add_argument("--full-window-rtol", type=float, default=_FULL_WINDOW_RTOL,
+                        help="relative tolerance times each full-window head's peak absolute logit")
     parser.add_argument("--preset", help="G63B preset (required for bare state dicts)")
     parser.add_argument("--require-active-qm", action=argparse.BooleanOptionalAction, default=True,
                         help="require the QM-K2 carry to affect query 2")
@@ -497,6 +549,8 @@ def main(argv=None):
         parser.error("warmup must be nonnegative and the QM probe needs at least two iterations")
     if not all(math.isfinite(v) and v >= 0 for v in (args.min_fps_512, args.min_fps_1024)):
         parser.error("minimum FPS must be finite and nonnegative")
+    if not all(math.isfinite(v) and v >= 0 for v in (args.full_window_atol, args.full_window_rtol)):
+        parser.error("full-window tolerances must be finite and nonnegative")
     out = args.out_json.expanduser()
     if out.resolve() == args.ckpt.expanduser().resolve():
         parser.error("--out-json would overwrite --ckpt")

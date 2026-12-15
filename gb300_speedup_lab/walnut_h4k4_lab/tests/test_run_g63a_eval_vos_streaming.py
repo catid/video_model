@@ -28,23 +28,31 @@ _spec.loader.exec_module(runner)
 
 # Pytest imports the enclosing lab package before module fixtures run. Its
 # __init__ imports second_opt even when the CLI itself is loaded by filename.
-try:
-    _ROOT = runner._discover_root(None)
-except ValueError:
-    _ROOT = runner._discover_root(_CACHE / "walnut_pr2i_src")
 if importlib.util.find_spec("second_opt") is None:
+    try:
+        _root = runner._discover_root(None)
+    except ValueError:
+        _root = runner._discover_root(_CACHE / "walnut_pr2i_src")
     with pytest.MonkeyPatch.context() as _paths:
-        _paths.syspath_prepend(str(_ROOT / "src"))
+        _paths.syspath_prepend(str(_root / "src"))
         import second_opt
 
 
 @pytest.fixture(scope="module")
 def ev():
+    # Collection can leave second_opt loaded after its temporary sys.path
+    # entry is gone. Use that checkout and isolate the evaluator namespace.
+    import second_opt
+
+    root = runner._discover_root(Path(second_opt.__file__).resolve().parents[1])
     with pytest.MonkeyPatch.context() as paths:
-        paths.syspath_prepend(str(_ROOT))
-        paths.syspath_prepend(str(_ROOT / "src"))
+        paths.syspath_prepend(str(runner._REPO))
+        paths.syspath_prepend(str(root))
+        paths.syspath_prepend(str(root / "src"))
+        paths.delitem(sys.modules, "results_vos.eval_vos_streaming", raising=False)
+        paths.delitem(sys.modules, "results_vos", raising=False)
         from results_vos import eval_vos_streaming
-        assert Path(eval_vos_streaming.__file__).resolve().parents[1] == _ROOT
+        assert Path(eval_vos_streaming.__file__).resolve().parents[1] == root
         yield eval_vos_streaming
 
 
@@ -88,14 +96,17 @@ def test_main_forwards_verbatim_and_out_alias(ev, monkeypatch, mode):
 def test_unknown_flags_help_and_invalid_mode(ev, capsys):
     argv = ["--g63a-m", "foo", "--future-option", "a b", "--", "--g63a-mode", "off"]
     opts, tail = runner._parse_args(argv)
-    assert tail == argv and opts.g63a_mode == "bf16_exact"
+    assert tail == argv[:4] + argv[5:] and opts.g63a_mode == "bf16_exact"
     with pytest.raises(SystemExit) as exc:
         runner.main(["--help"])
     assert exc.value.code == 0
     help_text = capsys.readouterr().out
-    assert all(s in help_text for s in ("--shard", "--out-dir", "--g63a-mode", "--g63a-require-eligible"))
+    assert all(s in help_text for s in ("--shard", "--out-dir", "--g63a-mode", "--g63a-require-eligible",
+                                        "--g63a-max-graphs", "--g63a-no-graphs"))
     with pytest.raises(SystemExit, match="2"):
         runner.main(["--g63a-mode", "fp16"])
+    with pytest.raises(SystemExit, match="2"):
+        runner.main(["--g63a-max-graphs", "-1"])
 
 
 def _unexpected(*args, **kwargs):
@@ -175,16 +186,66 @@ def test_install_mode_and_stats(ev, loader, monkeypatch, tmp_path, mode):
     runner.main([*flags, "--g63a-stats-json", str(path)])
     report = json.loads(path.read_text())
     assert report["mode"] == (mode or "bf16_exact") and report["models_loaded"] == 1
-    assert report["success"] and report["version"] == "v1"
+    assert report["success"] and report["version"] == "v2"
     if mode == "off":
         assert calls == report["leases"] == []
     else:
-        assert calls == [(loader, dict(mode=mode or "bf16_exact", allow_live_repo=True))]
+        assert calls == [(loader, dict(mode=mode or "bf16_exact", allow_live_repo=True,
+                                       max_graphs=16, allow_cuda_graphs="auto", window=8))]
         assert lease.closed and report["leases"] == [lease.stats()]
         assert (report["captures"], report["replays"]) == (2, 7)
 
 
-@pytest.mark.parametrize("counts", [{}, {"captures": 1}, {"replays": 2}])
+@pytest.mark.parametrize("args,window", [([], 8), (["--window", "16"], 16), (["--window=16"], 16)])
+def test_auto_window_matches_evaluator(ev, loader, monkeypatch, args, window):
+    from gb300_speedup_lab.walnut_h4k4_lab import g63a_pr2i_w24_soup7_streaming_eval_accel_sm103 as g
+
+    def install(model, **kwargs):
+        assert model is loader and kwargs["allow_cuda_graphs"] == "auto"
+        assert kwargs["window"] == window
+        return Lease()
+
+    monkeypatch.setattr(g, "install_pr2i_w24_streaming_eval_accel", install)
+    opts, forwarded = runner._parse_args(["--", *args])
+    assert forwarded == args and opts.window == ev.build_arg_parser().parse_args(args).window
+    runner.main(args)
+
+
+@pytest.mark.parametrize("flags,forwarded,limit,policy", [
+    ([], ["--mode", "strict", "--tta=hflip_ms1152"], 16, False),
+    ([], ["--tta", "hflip"], 16, False),
+    ([], ["--mode=strict", "--tta", "none"], 16, "auto"),
+    ([], ["--mode=chunk4", "--tta=hflip_ms1152"], 16, "auto"),
+    (["--g63a-max-graphs=2"], ["--mode=strict", "--tta=hflip"], 2, "auto"),
+    (["--g63a-max-graphs", "0"], ["--mode=chunk4"], 0, False),
+    (["--g63a-max-graphs", "2", "--g63a-no-graphs"], ["--tta=hflip"], 2, False),
+    (["--g63a-no-graphs"], [], 16, False),
+])
+def test_graph_policy_and_separator(ev, loader, monkeypatch, tmp_path, flags, forwarded, limit, policy):
+    from gb300_speedup_lab.walnut_h4k4_lab import g63a_pr2i_w24_soup7_streaming_eval_accel_sm103 as g
+
+    def install(model, **kwargs):
+        assert model is loader and kwargs["max_graphs"] == limit
+        assert kwargs["allow_cuda_graphs"] == policy
+        return Lease(eager_fallback_calls=5, graph_cap_hits=2, g26_qkv=20)
+
+    evaluate = ev.main
+
+    def check(argv):
+        assert argv == forwarded
+        evaluate(argv)
+
+    monkeypatch.setattr(g, "install_pr2i_w24_streaming_eval_accel", install)
+    monkeypatch.setattr(ev, "main", check)
+    stats = tmp_path / "stats.json"
+    runner.main([*flags, "--g63a-require-eligible", "--g63a-stats-json", str(stats), "--", *forwarded])
+    report = _read(stats)
+    assert report["eligible"] and report["success"] and report["captures"] == report["replays"] == 0
+    assert report["eager_fallback_calls"] == 5 and report["graph_cap_hits"] == 2
+    assert report["allow_cuda_graphs"] == policy and report["max_graphs"] == limit
+
+
+@pytest.mark.parametrize("counts", [{}, {"captures": 1}, {"replays": 2}, {"eager_fallback_calls": 1}])
 def test_require_eligible_checks_each_model(ev, loader, monkeypatch, tmp_path, counts):
     leases = [Lease(captures=1, replays=3), Lease(**counts)]
     pending = iter(leases)
@@ -336,12 +397,26 @@ def gpu(ev):
     return g
 
 
+def test_auto_captures_full_runner_windows(ev, gpu):
+    model, _ = ev.load_streaming_model(_SOUP, which="ema", device="cuda", hyena_backend="triton")
+    for args, window in (([], 8), (["--window", "16"], 16)):
+        opts, _ = runner._parse_args(args)
+        _, run = gpu._window(ev, model, window, 768, 1, False, attached=True)
+        with runner._install(model, opts) as lease:
+            run()
+            run(1)
+            stats = lease.stats()
+            assert stats["allow_cuda_graphs"] == "auto"
+            assert stats["prefix_skips"] == stats["eager_fallback_calls"] == 0
+            assert stats["captures"] == stats["graph_hits"] == 1
+
+
 def test_real_sharded_infer_video_parity(ev, davis, gpu, tmp_path):
     """Strict, single-query inference on both real shards, down to packed masks."""
     import numpy as np
 
     tasks = _tasks(ev, davis)
-    opts, _ = runner._parse_args(["--g63a-require-eligible"])
+    opts, _ = runner._parse_args(["--g63a-require-eligible", "--window=24"])
     report = dict(models_loaded=0)
     native = ev.load_streaming_model
 
@@ -364,7 +439,9 @@ def test_real_sharded_infer_video_parity(ev, davis, gpu, tmp_path):
     with runner._hook_loader(ev, opts, report):
         candidate = run()
     assert ev.load_streaming_model is native
-    assert report["graph_hits"] > 0 and report["replays"] == 78
+    assert report["captures"] == 2 and report["graph_hits"] == 32
+    assert report["replays"] == 34 and report["eager_fallback_calls"] == 44
+    assert report["leases"][0]["prefix_skips"] == 44 and report["graph_cap_hits"] == 0
     assert report["leases"][0]["retained_graphs"] == 0
     report["videos"] = {}
     for left, right in zip(reference, candidate, strict=True):
@@ -430,7 +507,7 @@ def _pipeline(ev, davis, mode, work):
         if mode in ("bf16_hyena", "fp8_fast"):
             assert lease["g29_fft"] > 0 and lease["g28c_fft"] > 0
         if mode == "fp8_fast":
-            assert lease["fp8_sdpa"] == 4 * lease["replays"]
+            assert lease["fp8_sdpa"] == 4 * (lease["replays"] + lease["eager_fallback_calls"])
     (work / f"{mode}-timing.json").write_text(json.dumps(calls, indent=2))
     return out
 
