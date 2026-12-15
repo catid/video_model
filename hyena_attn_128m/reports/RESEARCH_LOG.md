@@ -4335,3 +4335,18 @@ _(Live Fleet — Host 1 `acorn` upgrading & rebooting onto `7.0.0-48-generic` af
   - `gen6_soup2_swa90.ckpt`: `f61d1871a4249b55aa9446b8ca3e1aad36530d376f63017744a889fd528637b1`
   - `summary.json`: `762c6a8e4798b789d4fe5b011a4355f990d821af66aeea162d8d08086392498d`
   - Donors: `#527 swa_85` (`fe42a58cc4a97ac7532225ba3797b87a56260a5a8b4051d538decae77ea4f8ab`), `#527 swa_90` (`1fe082ac066b67a859db7f789328896363dcbdeca203db221f45b7a9e4ee5ab9`), `#531 last.ckpt['model']` (`92dd0a92faa2440fb5b87663e7d4e4502dc4ade168688c547fdc4c6efee30a24`), `#531 swa_90` (`56b20eeee3ba70b55122b066020852c0de83b75bdbdb475ea0d736db101a59b8`).
+
+### Finding #416: `foureyes_4g #530` (`R171`, `12h 4G` Gen-6 Wave-50 `100%` Zero-Teacher S1 Foundation `s31415`) — `5-DS = 77.8487%` / `3-STD = 76.4314%` (`100%` ZT Pure, `EC=0`)!
+- **Run**: `foureyes:/home/catid/distill_vos_env/runs/r171_w50_vnorm_47a_s1_384p_12h_zt_v4mega_v2_s31415_4g` (`EC=0`, `38,921` steps / `622,736` clips, `14.42 c/s`, `ssr=1`, `1,562` rows, `0` NaN/Inf, `teacher_enabled=False`, `0` ZT violations across all rows, `5/5` ckpts `Wave-47A strict=True OK`, `129,019,634` params, `1,547` keys, `0` non-finite).
+- **Results (`winner=raw @38,921`, `best_sel=77.933%`, NO step divergence — `best.ckpt` and `last.ckpt` both `@38,921`)**:
+  - **`5-DS = 77.8487%`** | **`3-STD = 76.4314%`** | `D17 = 80.1398%` | `MOSE = 66.4585%` | `YT = 82.6960%` | `AL1 = 81.7907%` | `AL2 = 78.1587%` | `fps5 = 64.90`.
+- **Verbatim 9/9 SHA-256**:
+  - `best.ckpt` (`@38,921`): `6bf4fa74a346239d6a7cff82796dfbfd5eacf8849b925f6105d72b16eb1fa0d5`
+  - `last.ckpt` (`@38,921`): `257fc7be68c0111a249c018757d1ad4b11341e4668e895abee3d63b44e44243c`
+  - `summary.json`: `e0894c7ef0bf9a3093bedbf274a39e0f08fcd9025afa99ddaede671416356ae2`
+  - `resolved_config.json`: `542dcef38f4aa07a89d3e8d463092b75c4af33f53d17395a25231783805b0735`
+  - `effective_config.yaml`: `87030e7cb94899273d120df97427c1ab34ac007b9351cdd943902126368ab960`
+  - `metrics.jsonl`: `3391764457c1d561017bda1a5e98beb37258402fe4bb8b3d8ecb50bf48d2b92b`
+  - `ema_soup_candidates/power_s015.ckpt`: `389462ecc7db22344d0db3a5d969f7513a9c1dc1ab83ec6acd2744e5e202df51`
+  - `ema_soup_candidates/power_s02.ckpt`: `73802fe9dc5181f4ee3f941a3aa2327e517879dcd55fdba0f91b4c884a0f2aa5`
+  - `ema_soup_candidates/swa_90.ckpt`: `4505854bf3f3cd48d30ad0bf0d29534ebbba456f35568c637f2ad59ece344702`
