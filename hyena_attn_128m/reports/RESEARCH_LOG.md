@@ -4306,3 +4306,21 @@ _(Live Fleet — Host 1 `acorn` upgrading & rebooting onto `7.0.0-48-generic` af
   - `ema_soup_candidates/power_s015.ckpt`: `203e77d0e74eecc544cc6326a1309013318d44378cc85f9acc7e4ff8933ee11f`
   - `ema_soup_candidates/swa_85.ckpt`: `788101192dd13fcdf330c9de92a76b361a91495ff824ca19e85d095f6e3c3dbf`
   - `ema_soup_candidates/swa_90.ckpt`: `6d275607673e21e1707419e1a62ca79bb6f46d1aaef6f98b9b41e1e376078691`
+
+### Finding #414: `acorn_a #531` (`R172`, `6h 2G` Wave-50 Gen-6 `#521` S2 `l2sp=0.065 s1337`) — `#2` All-Time Single-Model `5-DS` (`79.6452%`) & NEW ALL-TIME SINGLE-MODEL `D17` WR (`83.2451%`)!
+- **Run**: `acorn.stratabaremetal.com:/home/catid/distill_vos_env/runs/r172_w50_vnorm_47a_s2_r521_l2sp0065_6h_s1337_2g` (`EC=0`, `11,920` steps / `95,360` clips, `4.41 c/s`, `compile=512.35s`, `ssr=0`, `nan_skips=0`, `482` rows, `0` NaN/Inf, `5/5` ckpts `Wave-47A strict=True OK`, `1,547` keys, `0` bad tensors).
+- **Results (`winner=raw @11,920`, `sel=80.0290%`)**:
+  - **`5-DS = 79.6452%`** (`#2` all-time single-model `5-DS`; `-0.1018pp` vs `#527` `79.7470%`, `+0.0879pp > #514` `79.5573%`, `+0.4484pp > #521` S1 donor `79.1968%`)
+  - **`D17 = 83.2451%`** (**NEW ALL-TIME SINGLE-MODEL `D17` WR**, `+0.0342pp > #525` `83.2109%`, `+0.2417pp > #527` `83.0034%`)
+  - `3-STD = 78.7205%` | `MOSE = 68.5696%` | `YT = 84.3467%` | `AL1 = 82.8231%` | `AL2 = 79.2413%` | `fps5 = 25.58`
+- **CRITICAL STEP-DIVERGENCE GUARD (`HOLD last.ckpt`)**: `winner=raw @11,920` lives in `last.ckpt['model']`, while `best.ckpt` is mid-run `@9,903`. **`HOLD #531/last.ckpt`** permanently (do NOT delete; use `last.ckpt['model']` for Gen-6 `#521` souping!).
+- **Verbatim 9/9 SHA-256**:
+  - `best.ckpt` (`@9,903`): `8d8b93f7d2b521e7597f9fd3ac394372a7f607d50f3d01146b33c6b5c486e8d2`
+  - `last.ckpt` (`@11,920`, **HOLD**): `92dd0a92faa2440fb5b87663e7d4e4502dc4ade168688c547fdc4c6efee30a24`
+  - `summary.json`: `e2cc316404b172ca488f178b6f1efc75ff2465a4c87fd2ae346077c4eeb95ca7`
+  - `resolved_config.json`: `7ab3facd5f64dd08b8c689e173c4dec43ec32237b34fa17848eae57ae8e652e8`
+  - `effective_config.yaml`: `aeacc116307a56312d90abf91fb763c5a00998b3d7a2b5cff77329b1074d7ff0`
+  - `metrics.jsonl`: `b7987ffc4badfd4999ee8fcb5d74eb55713a4d5e0e095f4b8dfa4202d0157f2b`
+  - `ema_soup_candidates/power_s015.ckpt`: `d5e5e8fa6b8f364ab80b33e0d133bcf49693432530a69d509c99df34b030a67b`
+  - `ema_soup_candidates/swa_90.ckpt`: `56b20eeee3ba70b55122b066020852c0de83b75bdbdb475ea0d736db101a59b8`
+  - `ema_soup_candidates/power_s03.ckpt`: `b78fd834c85a6807297f472b74c36316d38bd40762b3d3e211f696f398d50064`
