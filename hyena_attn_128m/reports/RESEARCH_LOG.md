@@ -4366,3 +4366,14 @@ _(Live Fleet — Host 1 `acorn` upgrading & rebooting onto `7.0.0-48-generic` af
   - `ema_soup_candidates/power_s015.ckpt`: `ea66f2ea78c33b0a7cd1b23f823e7555c223759d0d297c14d0d91a7b4be7a1b6`
   - `ema_soup_candidates/power_s03.ckpt`: `52dafddd28dc79df730c9b713cf83befe8401b189c2d5a5e502306ed7711f713`
   - `ema_soup_candidates/swa_90.ckpt`: `f6e590d8c12cf423caf687f547432e5352a35f87d401444feca9d2aeafc7bb11`
+
+### Finding #418: `zt_r488_local_v3` (`2` Pre-Registered `100%` ZT Gen-4 `#488` Intra-Basin Soups on `cashew`) — NEW ALL-TIME `100%` ZERO-TEACHER WR `5-DS 78.8299%` & FIRST `>78.0%` `3-STD` (`78.0718%`)!
+- **Location**: `cashew.stratabaremetal.com:/home/catid/distill_vos_env/soups/zt_r488_local_v3/` (`100%` local FP32 linear average, `129,019,634` params, `Wave-47A strict=True`, `1,547` keys, `0` non-finite, atomic save, `2G` DDP bf16 5-DS eval).
+- **Results**:
+  1. **`zt488_soup4_top_eq`** (`1/4 (#532 + #510 + #513 + #505)`): **`5-DS = 78.8299%`** (**NEW ALL-TIME `100%` ZT WR, `+0.0809pp > zt488_soup3_eq` `78.7490%`!**) | **`3-STD = 78.0718%` (FIRST-EVER `>78.0%` ZT `3-STD`!)** | `D17 = 81.8344%` | **`MOSE = 68.6522%` (NEW ZT `MOSE` WR!)** | `YT = 83.7286%` | **`AL1 = 81.8905%` (NEW ZT `AL1` WR!)** | `AL2 = 78.0437%` (`926.6s`).
+  2. **`zt488_soup3_080910_eq`** (`1/3 (#532 + #510 + #513)`): `5-DS = 78.7493%` (`#2` all-time ZT!) | `3-STD = 77.9546%` | `D17 = 81.7118%` | `MOSE = 68.4920%` | `YT = 83.6600%` | `AL1 = 81.8350%` | `AL2 = 78.0475%` (`984.6s`).
+- **Verbatim SHA-256**:
+  - `zt488_soup4_top_eq.ckpt`: `9a362d8cb1f96b722b029a084b8b7f4d71126b919a215c6855f719b66fe71b12`
+  - `zt488_soup3_080910_eq.ckpt`: `b3d27d2934d54f96f7e5c552ab2d8bc5a57d99b0613f3e84bda0e56aae0df4c2`
+  - `summary.json`: `578b95cfbaedb00575860cbf5f908d9deb8a982975285246281e674b91c54371`
+  - Donors: `#532 power_s03` (`52dafddd28dc79df730c9b713cf83befe8401b189c2d5a5e502306ed7711f713`), `#510 swa_85` (`975130071d7e6d35e4a4d6a3113a487ccb7a57e71ad0d4ab989a28fa12aca0b9`), `#513 last['model']` (`a59102949f4990cb176e31d20cf7598099f6228b001db5a0f0b5ad060d0bac77`), `#505 best['model']` (`8d8ae988f152f59eb47c8ad8f055f6d7c53f32e92f69f7ff3870182d0fbbf340`).
