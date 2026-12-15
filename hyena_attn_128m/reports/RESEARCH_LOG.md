@@ -4270,3 +4270,22 @@ _(Live Fleet — Host 1 `acorn` upgrading & rebooting onto `7.0.0-48-generic` af
 - **Full `5-DS` (`384p` standard eval)**:
   - **`gen6_4g_soup2_win`** (`1/2 #525 swa_90 + 1/2 #528 best`): **`5-DS 79.6507%` (`+0.1293pp > #525`)** | `3-STD 78.5732%` | `D17 82.8130%` | `MOSE 68.5099%` | `YT 84.3968%` | **`AL1 83.1251%` (FIRST `>83%` AL1 EVER!)** | **`AL2 79.4089%`** | SHA `ca3c9a51a15bb243d2e4ea2ee7fb4e4c4d5699649672518ad6021be58f0032c7`
   - **`gen6_4g_soup2_swa90`** (`1/2 #525 swa_90 + 1/2 #528 swa_90`): **`5-DS 79.6473%`** | `3-STD 78.5775%` | `D17 82.8134%` | `MOSE 68.5146%` | `YT 84.4045%` | `AL1 83.0877%` | **`AL2 79.4162%`** | SHA `7c23423be020b733486610baf937a05653a5a68e434b3ba9cc39b66ca9863db8`
+
+### Finding #412: `acorn_a #527` (`R168`, `6h 2G` Wave-50 Gen-6 `#521` S2 `l2sp=0.08 s4096`) — **QUADRUPLE ALL-TIME SINGLE-MODEL WR: `5-DS 79.7470%` (`+0.1897pp > #514`!), `3-STD 78.9108%`, `YT 84.6597%`, `AL2 79.4013%` (`D17 83.00%`, `ssr=0`)!**
+- **Host / Run**: `acorn.stratabaremetal.com` (`2×` RTX PRO 6000 Blackwell 96 GB, `server_2g`), `/home/catid/distill_vos_env/runs/r168_w50_vnorm_47a_s2_r521_l2sp008_6h_s4096_2g`
+- **Config / Donor**: Gen-6 `#521` (`r162_521_power_s03.ckpt`, `5-DS 79.1968%` S1 WR) -> `6h 2G` S2 (`mose:3.5`, `al55`, `tstop50`, `T=8`, `hc=0`, `l2sp=0.08`, `seed=4096`, exact `#514` parity)
+- **Result (`winner=swa_85`, `sel=80.0910%`, `EC=0`)**:
+  - **`5-DS = 79.7470%`** (**NEW ALL-TIME SINGLE-MODEL `5-DS` WR**, `+0.1897pp > #514` `79.5573%`, `+0.5502pp > #521` S1)
+  - **`3-STD = 78.9108%`** (**NEW ALL-TIME SINGLE-MODEL `3-STD` WR**) | **`YT = 84.6597%`** (**WR**) | **`AL2 = 79.4013%`** (**WR**)
+  - `D17 = 83.0034%` | `MOSE = 69.0692%` | `AL1 = 82.6013%` | `fps5 = 26.58`
+  - `12,095` steps (`96,760` clips, `4.48 c/s`, `compile 493.53s`, `ssr=0`, `nan_skips=0`, `489` rows `metrics.jsonl`, `0` NaN/Inf)
+- **Forensic Audit (`5/5` Ckpts `Wave-47A strict=True OK`, `step=12,095`, `0` bad tensors, `1,547` keys) — Verbatim `9/9` SHA-256**:
+  - `best.ckpt`: `a2b54e36a926df0db1c667c4af2915d1c951ddf49e448b911fb34d709a224e26`
+  - `last.ckpt`: `53ef79bfa9ce36cd7403761ebdc73c4d61fc371aad350b44d5012ef4873ec12b` (HELD pending `@auditor` PASS)
+  - `summary.json`: `9a877f472ac7505d3669f91872fd3896aed2a67bab7e7b9a1622636814f267ca`
+  - `resolved_config.json`: `a16234f4f1f0c29dca443dea674b31b20bfc13c27b0abd80bdf9142e81899753`
+  - `effective_config.yaml`: `5c454d0e7f69ec29a9d6f8ee55059929d2e4b4cd55b8a9c13de7fe53e63cd5c1`
+  - `metrics.jsonl`: `c277463d01f652045ca8a584c91c1c7387988fd05fc82d002b2a911a04e9b9b7`
+  - `ema_soup_candidates/power_s015.ckpt`: `5a7c2797d00eaa7883f91c61c8683dc410c73fafdeae15f600d126f4c61ceb78`
+  - `ema_soup_candidates/swa_85.ckpt`: `fe42a58cc4a97ac7532225ba3797b87a56260a5a8b4051d538decae77ea4f8ab`
+  - `ema_soup_candidates/swa_90.ckpt`: `1fe082ac066b67a859db7f789328896363dcbdeca203db221f45b7a9e4ee5ab9`
