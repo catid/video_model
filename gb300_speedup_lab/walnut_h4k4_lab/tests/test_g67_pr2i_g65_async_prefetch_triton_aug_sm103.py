@@ -1,0 +1,771 @@
+"""Integration, graph and input safety tests for G67."""
+import gc
+import importlib.util
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+from types import SimpleNamespace
+from unittest.mock import patch
+import weakref
+
+import pytest
+import torch
+
+with pytest.MonkeyPatch.context() as imports:
+    if importlib.util.find_spec("second_opt") is None:
+        imports.syspath_prepend(str(Path(__file__).resolve().parents[4] / "cache/walnut_pr2i_src/src"))
+    from gb300_speedup_lab.walnut_h4k4_lab import g67_pr2i_g65_async_prefetch_triton_aug_sm103 as g
+    from gb300_speedup_lab.walnut_h4k4_lab.tests.test_g62_pr2i_stage3_realsoup_repin_sm103 import (
+        ProbeTeacher, tiny,
+    )
+
+gpu = pytest.mark.skipif(os.environ.get("G67_TEST_DEVICE") != "cuda", reason="guarded GPU1 suite")
+
+
+@pytest.fixture
+def manifest():
+    g._WORK.mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=g._WORK) as root:
+        yield g._fixture(Path(root), 64, 16)
+    assert not Path(root).exists()
+
+
+def _batch():
+    x, p, y = g.g65.g62.procedural_batch(2, 64, 2, seed=67)
+    valid = torch.ones(2, 16, dtype=torch.bool)
+    return g.data.VOSBatch(x, p[:, :1], y[:, :, :1], valid, valid, None, torch.tensor([.25, 1.]),
+                           torch.zeros(2, dtype=torch.long), prompt_masks_k=p.float().clone(),
+                           target_masks_k=y.float(), valid_objects=torch.ones(2, 2, dtype=torch.bool))
+
+
+def test_release_pins(monkeypatch):
+    assert g._verify() == g.g65.g61._source()
+    assert g._VERSION == g.g65._VERSION == "v3"
+    assert g._header()["stale_sections"] == []
+    assert g._COMMIT == "b920b5e87d2b0d5c9c77d8aea907c2b636063322"
+    assert g._LOOKAHEAD == 8 and g.g65.g62.RGB_NORM == "minus1_1"
+    for version in ("v4", "v5"):
+        monkeypatch.setattr(g.g65.g63a, "_VERSION", version)
+        g._verify()
+    monkeypatch.setattr(g.g65.g63a, "_VERSION", "v6")
+    with pytest.raises(RuntimeError, match="incompatible"):
+        g._verify()
+    monkeypatch.setattr(g.g65, "_VERSION", "v2")
+    with pytest.raises(RuntimeError, match="v3"):
+        g._verify()
+
+
+def test_report_release_and_backend(manifest, monkeypatch):
+    path = manifest.parent / "bench.json"
+    monkeypatch.setattr(g, "BENCH_JSON", path)
+    header = g._header()
+    assert header["source"] == str(g.g65.g61._source())
+    assert header["loss_backend"] == "g62.endpoint_kd_loss"
+    for change in (dict(version="v2"), dict(stale_sections=["bench"]), dict(source="/other/src"),
+                   dict(loss_backend="triton"), dict(rgb_norm="imagenet"), dict(aug_config={})):
+        path.write_text(json.dumps({**header, **change}))
+        with pytest.raises(RuntimeError, match="stale release"):
+            g.validate_report()
+
+
+def test_paired_summary_and_sweep_validation():
+    mbs, size = 12, 512
+    orders = {}
+    for key, arms in (("forward", g._ARMS), ("reverse", g._ARMS[::-1])):
+        order = orders[key] = {}
+        for arm in arms:
+            ms = {"sync_noaug": 8., "sync_aug": 12., "async_aug": 10.}[arm]
+            aug_ms = 0. if arm == "sync_noaug" else 2.
+            async_io = arm == "async_aug"
+            sample = dict(aug_ms=aug_ms, step_ms=ms, fetch_host_ms=2., io_stall_ms=1., preprocess_ms=2.,
+                          long_window_clips=3, metrics=dict.fromkeys(g.g65._FIELDS, 1.))
+            cold = dict(advice="POSIX_FADV_DONTNEED", read_bytes=8192, rgb_pages=4, resident_rgb_pages=0,
+                        advisory_fd_lookups=int(async_io))
+            seed = g._SEED + int(key == "reverse")
+            order[arm] = dict(arm=arm, seed=seed, aug_seed=seed*1000003 + 17293, augment=bool(aug_ms),
+                              loss_backend=g._LOSS_BACKEND, iters=3, samples=[sample.copy() for _ in range(3)],
+                              cold_io=cold, fadvise_lookahead=8 if async_io else 0, long_window_indexed_before_eviction=True,
+                              aug_ms=aug_ms, ms_per_step=ms, median_ms=ms, clips_per_s=1000*mbs/ms, io_stall_ms=1.,
+                              warmup=g.g65._SINGLE_WARMUP+1, graph_replays=3, teacher_chunks=3, teacher_replays=9,
+                              replay_fraction=1., graph_breaks=0,
+                              engines=dict(train_captures=1, captures=1, train_replays=4, replays=18),
+                              peak_vram_gib=10., peak_reserved_gib=20., teardown=g._TEARDOWN.copy())
+    case = dict(hw=size, mbs=mbs, frames=16, objects=2, orders=orders, summary=g._summary(orders, mbs),
+                fixture=dict(clips=240, bytes=2**31, removed=True))
+    assert case["summary"]["speedup"] == 1.2
+    g._validate_case(case, size, mbs)
+    sync = orders["forward"]["sync_aug"]
+    for obj, change in ((sync, dict(augment=False)), (sync, dict(aug_seed=0)),
+                        (sync, dict(teacher_chunks=0, teacher_replays=0)),
+                        (sync["engines"], dict(replays=0)), (sync["engines"], dict(replays=17)),
+                        (sync["engines"], dict(train_replays=0)), (sync["engines"], dict(train_replays=3)),
+                        (sync, dict(long_window_indexed_before_eviction=False)),
+                        (sync["cold_io"], dict(resident_rgb_pages=1)),
+                        (sync["samples"][0], dict(aug_ms=0.)), (sync["samples"][0], dict(long_window_clips=1)),
+                        (case["summary"], dict(speedup=8/10))):
+        with patch.dict(obj, change), pytest.raises(RuntimeError):
+            g._validate_case(case, size, mbs)
+
+
+def test_ddp_reconciles_engines_rank_and_metrics():
+    probe = dict(future_frame_max_abs=0., future_frame_grad_max_abs=0., endpoint_grad_max_abs=1.)
+    ranks = []
+    for rank, (host, _) in enumerate(g.g65._HOSTS):
+        ranks.append(dict(
+            rank=rank, hostname=host, backend="nccl", world_size=2, gpu_index=1, gpu="GB300",
+            hw=512, mbs=2, frames=16, static_graph=True, writer_static_graph=True,
+            warmup=12, iters=4, graph_replays=4, teacher_chunks=1, teacher_replays=4, replay_fraction=1.,
+            engines=dict(train_captures=1, captures=1, train_replays=5, replays=17),
+            metrics=[dict.fromkeys(g.g65._FIELDS, 1.) for _ in range(16)],
+            graph_breaks=0, reducer_warnings=0, nan_count=0, sync_max_abs=0., shared_view_max_abs=0.,
+            teardown=g._TEARDOWN.copy(), loss_backend=g._LOSS_BACKEND, causality=dict(t7=probe, t15=probe),
+            replay_parity=dict(loss_abs_delta=0., student_gradient_cosine=1., writer_aux_gradient_cosine=1.),
+            export=dict(bitwise_max_abs=0., extra_tensors=0, future_frame_max_abs=0., build_vos_model_strict=True,
+                        eval_vos_streaming_strict=True, bitwise_state_tensors=1, tensors=1, channels_last_bitwise=True)))
+    ddp = dict(backend="nccl", world_size=2, ranks=ranks, graph_breaks=0, sync_max_abs=0., reducer_warnings=0)
+    g._validate_ddp(ddp)
+    row = ranks[1]
+    engines, metrics = row["engines"], row["metrics"]
+    for obj, change in ((engines, dict(replays=0)), (engines, dict(replays=16)),
+                        (engines, dict(train_replays=0)), (engines, dict(train_replays=4)),
+                        (engines, dict(captures=0)), (row, dict(teacher_chunks=0, teacher_replays=0)),
+                        (row, dict(backend="gloo")), (row, dict(world_size=1)),
+                        (row, dict(metrics=[])), (row, dict(metrics=metrics[:-1])),
+                        (row, dict(metrics=[{}] + metrics[1:])), (metrics[-1], dict(grad_norm=0.)),
+                        (metrics[0], dict(loss=float("inf")))):
+        with patch.dict(obj, change), pytest.raises(RuntimeError):
+            g._validate_ddp(ddp)
+
+
+def test_sim_live_walnut_pr2i(manifest):
+    root = g.g65.g61._source()
+    live = manifest.parent / "sim_live_walnut_pr2i"
+    src = live / "src"
+    for path in (root / "second_opt").rglob("*"):
+        if path.suffix in (".py", ".cu"):
+            dest = src / path.relative_to(root)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(path, dest)
+    evaluator = Path("results_vos/eval_vos_streaming.py")
+    (live / evaluator).parent.mkdir()
+    shutil.copyfile(root.parent / evaluator, live / evaluator)
+    assert not (live / ".mirrored_commit").exists()
+    env = dict(os.environ, CUDA_VISIBLE_DEVICES="", PYTHONDONTWRITEBYTECODE="1",
+               PYTHONPATH=os.pathsep.join(map(str, (src, g._MODULE.parents[2]))))
+    script = """
+import sys
+from pathlib import Path
+from gb300_speedup_lab.walnut_h4k4_lab import g67_pr2i_g65_async_prefetch_triton_aug_sm103 as g
+root = Path(sys.argv[1])
+assert g._verify() == root
+assert g._header()["source"] == str(root)
+with g.build_g67_stage3_prefetch_aug_loader(sys.argv[2], "cpu", batch_size=1) as batches:
+    assert next(batches).frames.shape == (1, 16, 3, 64, 64)
+try:
+    g._verify(allow_live_repo=False)
+except RuntimeError as exc:
+    assert "disabled" in str(exc)
+else:
+    raise AssertionError("live source accepted with allow_live_repo=False")
+with (root / "second_opt/vos/vos_aug_triton.py").open("a") as f:
+    f.write("# changed")
+try:
+    g._verify()
+except RuntimeError as exc:
+    assert "SHA-256" in str(exc)
+else:
+    raise AssertionError("modified live source accepted")
+"""
+    subprocess.run([sys.executable, "-B", "-c", script, str(src), str(manifest)],
+                   cwd=live, env=env, check=True, timeout=120)
+
+
+@pytest.mark.parametrize("module", [g.data, g.aug])
+def test_reject_mixed_source(module, monkeypatch):
+    monkeypatch.setattr(module, "__file__", __file__)
+    with pytest.raises(RuntimeError, match="source"):
+        g._verify()
+
+
+@pytest.mark.parametrize("void", [255., -1., float("nan")])
+def test_void_prompt_padding_and_supervision(void):
+    batch = _batch()
+    batch.ignore_pixel_mask = torch.zeros(2, 16, 64, 64, dtype=torch.bool)
+    batch.ignore_pixel_mask[0, 0, :4] = True
+    batch.prompt_masks_k[0, :, :8] = 1.
+    batch.target_masks_k[0, 0, :, 4:6] = void
+    batch.prompt_masks_k[0, :, 6:8] = void
+    batch.target_masks_k[0, 7] = void
+    batch.valid_objects[0, 1] = False
+    batch.is_pad = torch.tensor([False, True])
+    batch.supervise_frame_mask = torch.zeros_like(batch.valid_frame_mask)
+    batch.supervise_frame_mask[:, (0, 7, 15)] = True
+    view = g.stage3_view(batch)
+    assert view.frames.data_ptr() == batch.frames.data_ptr()
+    assert view.target_masks.dtype == torch.bool
+    assert not view.target_masks[0, 7].any() and view.ignore_pixel_mask[0, 7].all()
+    assert view.prompt.isfinite().all() and not view.prompt[0, :, :8].any()
+    assert not view.prompt[0, 1].any() and not view.prompt[1].any()
+    assert not view.valid_objects[1].any() and not view.valid_frame_mask[1].any()
+    assert view.supervise_frame_mask.nonzero().tolist() == [[0, 7], [0, 15]]
+    assert not view.supervise_frame_mask[:, 0].any()
+    assert batch.supervise_frame_mask[:, 0].all()
+    assert torch.equal(view.sample_weights, batch.sample_weights)
+
+
+def test_invalid_frame_zero_disables_prompt():
+    batch = _batch()
+    batch.valid_frame_mask[:, 0] = False
+    view = g.stage3_view(batch)
+    assert not view.valid_objects.any() and not view.prompt.any()
+    batch.frames = batch.frames[:, :-1]
+    with pytest.raises(ValueError, match="16"):
+        g.stage3_view(batch)
+
+
+def test_strided_rectangular_view_and_optional_distractor():
+    batch = _batch()
+    for key in ("frames", "target_masks_k", "prompt_masks_k"):
+        setattr(batch, key, getattr(batch, key)[..., 1::2])
+    empty = g.stage3_view(batch)
+    assert not batch.frames.is_contiguous() and all(t.is_contiguous() for t in empty)
+    assert torch.equal(empty.frames, batch.frames)
+    assert empty.distractor_mask.shape == (2, 16, 1, 64, 32)
+    assert empty.distractor_mask.dtype == torch.bool and not empty.distractor_mask.any()
+    batch.distractor_mask = batch.target_masks_k[:, :, 1:].byte().transpose(-1, -2).contiguous().transpose(-1, -2)
+    view = g.stage3_view(batch)
+    assert view.distractor_mask.is_contiguous() and view.distractor_mask.dtype == torch.bool
+    assert torch.equal(view.distractor_mask, batch.distractor_mask.bool())
+    assert [t.stride() for t in empty] == [t.stride() for t in view]
+    batch.distractor_mask = batch.target_masks_k
+    with pytest.raises(ValueError, match="distractor_mask"):
+        g.stage3_view(batch)
+
+
+def test_writer_receives_distractors_for_forward_and_update():
+    from second_opt.vos.object_bank_v1 import compute_objbank_writer_aux_loss
+    batch = _batch()
+    batch.distractor_mask = torch.zeros_like(batch.target_masks, dtype=torch.bool)
+    batch.distractor_mask[:, 1:, :, 8:24, 24:48] = True
+    view = g.stage3_view(batch)
+    with g.g65.install_g65_stage3_train_accel(ProbeTeacher(), tiny().train()) as bridge:
+        original = bridge._writer_loss
+        with patch.object(bridge, "_writer_loss", wraps=original) as writer:
+            out = view.forward(bridge)
+            expected, _ = compute_objbank_writer_aux_loss(
+                {"mid": out.writer_aux}, mask_logits=out.mask_logits, target_masks=view.target_masks,
+                distractor_mask=batch.distractor_mask, **view.validity())
+            torch.testing.assert_close(out.writer_aux_loss, expected, rtol=0, atol=0)
+            view.train_step(bridge, bridge.make_optimizer())
+            assert writer.call_count == 2 and bridge._writer_loss is writer
+            for call in writer.call_args_list:
+                mask = call.kwargs["distractor_mask"]
+                assert mask.any() and torch.equal(mask, batch.distractor_mask)
+            batch.distractor_mask = None
+            g.stage3_view(batch).forward(bridge)
+            assert not writer.call_args.kwargs["distractor_mask"].any()
+        assert bridge._writer_loss is original
+
+
+def test_g65_same_augmented_prefixes_and_void_loss():
+    teacher, student = ProbeTeacher(), tiny().train()
+    batch = _batch()
+    batch.target_masks_k[0, 7] = 255
+    batch.valid_frame_mask[:, 3] = False
+    batch.frames[:, 3] = float("nan")
+    seen = []
+    hook = student.register_forward_pre_hook(lambda _, args: seen.append(args[:2]))
+    try:
+        with g.g65.install_g65_stage3_train_accel(teacher, student) as bridge:
+            view = g.stage3_view(batch)
+            out = view.forward(bridge)
+            assert len(seen) == 1 and len(teacher.calls) == 2
+            x, p = seen[0]
+            assert x.isfinite().all() and not x[:, 3].any()
+            for n, (rgb, prompt) in zip((8, 16), teacher.calls, strict=True):
+                assert torch.equal(rgb, x[:, :n].repeat_interleave(2, 0))
+                assert torch.equal(prompt, p.reshape(-1, 1, 64, 64))
+            assert not out.endpoints.mask_gate[0, 0].any()
+            assert not out.endpoints.occ_gate[0, 0].any()
+            assert out.loss.isfinite()
+            opt = bridge.make_optimizer()
+            result = view.train_step(bridge, opt)
+            assert torch.isfinite(result["loss"]) and result["grad_norm"] > 0
+            assert teacher.scale.grad is None
+    finally:
+        hook.remove()
+
+
+def test_cold_memmap_and_prefetch_lifetime(manifest):
+    assert g._evict(manifest)["resident_rgb_pages"] == 0
+    a = g.build_g67_stage3_prefetch_aug_loader(manifest, "cpu", batch_size=2, n_slots=3, dtype=torch.float32)
+    with pytest.raises(LookupError), a:
+        pf = a.prefetcher
+        assert isinstance(pf, g.data.AsyncVOSBatchPrefetcher)
+        assert pf._use_posix_fadvise and pf._fadvise_lookahead == 8
+        assert pf.aug_kwargs["occ_aug_v2"] and pf.aug_kwargs["b1_paste_to_distractor"]
+        first = next(a)
+        assert first.target_masks.shape == (2, 16, 1, 64, 64)
+        a.set_aug_probs(scale_jitter_prob=.9, long_window_prob=1., long_window_endpoint_only=True)
+        assert a.get_aug_probs()["scale_jitter_prob"] == .9
+        last = next(a)
+        assert last.supervise_frame_mask[:, -1].all() and not last.supervise_frame_mask[:, :-1].any()
+        raise LookupError
+    a.close()
+    assert not pf._thread.is_alive() and pf.loader._pool is None
+    assert a.prefetcher is None and not a.teardown["live_threads"]
+    with pytest.raises(RuntimeError, match="closed"):
+        next(a)
+
+
+def test_adapter_borrows_existing_bridge(manifest):
+    with g.g65.install_g65_stage3_train_accel(ProbeTeacher(), tiny().train()) as bridge:
+        with g.wrap_g65_with_async_prefetch_augs(bridge, manifest, batch_size=2, dtype=torch.float32) as adapter:
+            assert adapter.prefetcher.get_target_size() == g.g65._raw(bridge.student).config.img_size
+            metrics = adapter.train_step(bridge.make_optimizer())
+            assert all(torch.isfinite(v) for v in metrics.values())
+        assert bridge.active and adapter.closed
+    assert not bridge.active
+
+
+def test_explicit_pr2i_kwargs(manifest):
+    cpus = {min(os.sched_getaffinity(0))}
+    with g.build_g67_stage3_prefetch_aug_loader(
+            manifest, "cpu", batch_size=2, target_t_len=16, target_hw=48, rgb_norm="minus1_1",
+            load_siblings=True, max_siblings=2, enforce_cleanroom=True, eager_open_mmaps=False,
+            long_window_seed=89, long_window_prob=0., long_window_mode="contiguous",
+            shuffle=False, num_threads=2, worker_cpus=cpus, without_replacement_domain_queues=False,
+            gpu_aug_backend="triton", fadvise_lookahead=3, use_posix_fadvise=False,
+            double_buffer=False, load_distractors=False, training=True, augment=True,
+            aug_kwargs=dict(occ_aug_prob=.25), scale_jitter_prob=.7) as a:
+        pf = a.prefetcher
+        loader = pf.loader
+        ds = loader.dataset
+        assert ds.max_siblings == 2 and ds.load_siblings and ds._lw_seed == 89
+        assert not loader.shuffle and loader.num_threads == 2 and not loader.long_window_prob
+        assert loader._worker_cpus == pf._worker_cpus == cpus
+        assert loader.multi_obj_k == pf.multi_obj_k == 1
+        assert pf.get_target_size() == 48 and pf._slot_t_len == 16 and pf.rgb_norm == "minus1_1"
+        assert not pf._use_posix_fadvise and pf._fadvise_lookahead == 3 and not pf.load_distractors
+        assert pf.aug_kwargs["occ_aug_prob"] == .25 and pf.aug_kwargs["scale_jitter_prob"] == .7
+        assert next(a).frames.shape == (2, 16, 3, 48, 48)
+
+
+@pytest.mark.parametrize("options", [dict(rgb_norm="imagenet"), dict(target_t_len=8),
+                                     dict(aug_kwargs={"temporal_reverse_prob": .5})])
+def test_rejected_config_preserves_caller_loader(manifest, options):
+    loader = g.data.DistributedVOSLoader(g.data.VOSMemmapDataset(manifest), 1, num_threads=2)
+    try:
+        with patch.object(loader, "close", wraps=loader.close) as close:
+            with pytest.raises(ValueError):
+                g.build_g67_stage3_prefetch_aug_loader(loader, "cpu", **options)
+            close.assert_not_called()
+        assert loader._pool is not None and len(loader.next_indices()) == 1
+    finally:
+        loader.close()
+
+
+def test_prefetcher_init_failure_closes_only_owned_loader(manifest):
+    def fail(loader, device, **config):
+        attempted.append(loader)
+        raise RuntimeError("failed prefetcher")
+
+    attempted = []
+    with pytest.raises(RuntimeError, match="failed prefetcher"):
+        g.build_g67_stage3_prefetch_aug_loader(manifest, "cpu", batch_size=2, _factory=fail)
+    assert attempted[0]._pool is None
+    loader = g.data.DistributedVOSLoader(g.data.VOSMemmapDataset(manifest), 2)
+    try:
+        with pytest.raises(RuntimeError, match="failed prefetcher"):
+            g.build_g67_stage3_prefetch_aug_loader(loader, "cpu", _factory=fail)
+        assert attempted[1] is loader and loader._pool is not None
+    finally:
+        loader.close()
+
+
+@pytest.mark.parametrize("owned,factory", [(False, g._GuardedPrefetcher), (True, g._TimedPrefetcher)])
+def test_failed_stream_fence_rolls_back_started_worker(manifest, owned, factory):
+    loader = manifest if owned else g.data.DistributedVOSLoader(
+        g.data.VOSMemmapDataset(manifest), 2, num_threads=2, shuffle=False)
+    started = []
+
+    def fail_fence(stream):
+        raise RuntimeError("stream fence failed")
+
+    def start(loader, device, **config):
+        pf = factory(loader, device, **config)
+        started.append(pf)
+        assert pf._thread.is_alive()
+        if not owned:
+            # Wait for a real speculative draw so a lost loader cursor is observable.
+            with pf._ready_q.not_empty:
+                assert pf._ready_q.not_empty.wait_for(lambda: bool(pf._ready_q.queue), timeout=5)
+        pf.is_cuda = True
+        pf._copy_stream = SimpleNamespace(wait_stream=fail_fence)
+        return pf
+
+    try:
+        with patch.object(torch.cuda, "current_stream", return_value=object()), pytest.raises(
+                RuntimeError, match="stream fence failed"):
+            g.build_g67_stage3_prefetch_aug_loader(loader, "cpu", batch_size=2, _factory=start)
+        pf, = started
+        assert pf._stop.is_set() and not pf._thread.is_alive()
+        if owned:
+            assert pf.loader._pool is None
+        else:
+            assert pf.loader is loader and loader._pool is not None
+            assert list(loader.next_indices()) == [0, 1]
+    finally:
+        if not owned:
+            loader.close()
+
+
+@pytest.mark.parametrize("loader_k,override,expected", [(3, None, 3), (1, 4, 4), (2, 1, 1)])
+def test_existing_loader_object_count(loader_k, override, expected):
+    loader = SimpleNamespace(batch_size=1, multi_obj_k=loader_k,
+                             dataset=SimpleNamespace(t_len=16, height=64, width=64))
+
+    def inspect_config(source, device, **config):
+        assert source is loader and source.multi_obj_k == loader_k
+        assert config["multi_obj_k"] == expected
+        raise LookupError("checked before allocation")
+
+    with pytest.raises(LookupError, match="checked before allocation"):
+        g.build_g67_stage3_prefetch_aug_loader(loader, "cpu" if expected == 1 else "cuda",
+                                               multi_obj_k=override, _factory=inspect_config)
+
+
+@pytest.mark.parametrize("loader_k,override,device", [
+    (1, 0, "cuda"), (1, 5, "cuda"), (1, 1.5, "cuda"), (5, None, "cuda"),
+    (2, None, "cpu"), (1, 2, "cpu"),
+])
+def test_invalid_effective_object_count_before_factory(loader_k, override, device):
+    loader = SimpleNamespace(batch_size=1, multi_obj_k=loader_k,
+                             dataset=SimpleNamespace(t_len=16, height=64, width=64))
+    with pytest.raises(ValueError, match="multi_obj_k|requires CUDA"):
+        g.build_g67_stage3_prefetch_aug_loader(loader, device, multi_obj_k=override,
+                                               _factory=lambda *a, **k: pytest.fail("allocated"))
+
+
+def test_manifest_cannot_silently_clamp_object_count(manifest):
+    with pytest.raises(ValueError, match="multi_obj_k"):
+        g.build_g67_stage3_prefetch_aug_loader(manifest, "cpu", batch_size=1, multi_obj_k=0,
+                                               _factory=lambda *a, **k: pytest.fail("allocated"))
+
+
+@pytest.mark.parametrize("b,h,w,options,match", [
+    (1, 64, 63, {}, "divisible by 8"),
+    (1, 2048, 8, {}, "2048"),
+    (1, 16, 2048, {}, "2048"),
+    (1, 1536, 1024, {}, "int32"),
+    (43, 1024, 1024, {}, "RGB offset"),
+    (43, 1024, 1024, dict(target_hw=64), "RGB offset"),
+    (48, 512, 1024, {}, "scratch"),
+    (20, 8, 1536, {}, "scratch"),
+    (33, 1024, 1024, dict(multi_obj_k=4), "mask offset"),
+    (32, 64, 64, dict(multi_obj_k=4, target_hw=1024), "mask offset"),
+    (2048, 64, 64, dict(multi_obj_k=2), "grid-Y"),
+    (1, 64, 64, dict(multi_obj_k=2, max_batch_size=2048), "grid-Y"),
+    (1, 1024, 1024, dict(target_batch_size=43), "RGB offset"),
+    (1, 64, 64, dict(max_batch_size=43, target_hw=1024), "RGB offset"),
+    (1, 64, 64, dict(target_hw=65), "divisible by 8"),
+    (1, 64, 64, dict(target_hw=1536), "int32"),
+])
+def test_reject_unsafe_geometry_before_allocation(b, h, w, options, match):
+    loader = SimpleNamespace(batch_size=b, multi_obj_k=1,
+                             dataset=SimpleNamespace(t_len=16, height=h, width=w))
+    with pytest.raises(ValueError, match=match):
+        g.build_g67_stage3_prefetch_aug_loader(loader, "cuda", _factory=lambda *a, **k: pytest.fail("allocated"),
+                                               **options)
+
+
+def test_geometry_accepts_safe_rectangles_and_limit():
+    g._check_geometry(1, 16, 63, 80)
+    g._check_geometry(42, 16, 1024, 1024)
+    g._check_geometry(1, 16, 2047, 8)
+    g._check_geometry(48, 16, 512, 1024, target_hw=512)
+    g._check_geometry(31, 16, 1024, 1024, k=4)
+    g._check_geometry(18, 16, 8, 1536)
+    g._check_geometry(2047, 16, 64, 64, k=2)
+    g._check_geometry(4369, 5, 8, 8, k=3)  # exactly 65535
+
+
+@pytest.mark.parametrize("b,k,hw,match", [(1, 0, 64, "multi_obj_k"), (1, 5, 64, "multi_obj_k"),
+                                          (32, 4, 1024, "mask offset"), (2048, 2, 64, "grid-Y")])
+def test_runtime_geometry_before_triton_or_view_materialization(b, k, hw, match):
+    rgb = torch.empty(b, 16, hw, hw, 3, device="meta")
+    pf = SimpleNamespace(get_target_size=lambda: None, multi_obj_k=k)
+    with pytest.raises(ValueError, match=match):
+        g._GuardedPrefetcher._run_gpu_aug_from_tensors(pf, rgb)
+    y = torch.empty(b, 16, k, hw, hw, device="meta")
+    batch = SimpleNamespace(frames=rgb.movedim(-1, 2), prompt_masks_k=y[:, 0], target_masks_k=y,
+                            valid_frame_mask=torch.empty(b, 16, device="meta"))
+    with pytest.raises(ValueError, match=match):
+        g.stage3_view(batch)
+
+
+def test_shrinking_target_releases_square_scratch(manifest):
+    with g.build_g67_stage3_prefetch_aug_loader(manifest, "cpu", batch_size=1, target_hw=128) as adapter:
+        pf = adapter.prefetcher
+        pf._triton_aug_scratch = g.aug._VOSAugScratch(device=torch.device("cpu"), max_hw=128)
+        pf.set_target_size(48)
+        assert pf.get_target_size() == 48 and pf._triton_aug_scratch is None
+        assert next(adapter).frames.shape[-2:] == (48, 48)
+
+
+@pytest.mark.parametrize("bsz", [1, 2])
+def test_rectangular_sibling_distractors_from_memmap(bsz):
+    g._WORK.mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=g._WORK) as root:
+        path = g._fixture(Path(root), 64, 16, width=80)
+        with g.build_g67_stage3_prefetch_aug_loader(
+                path, "cpu", batch_size=bsz, seed=173, long_window_prob=0.) as batches:
+            ds = batches.prefetcher.loader.dataset
+            assert ds.sibling_coverage_stats()["clips_with_siblings"] == len(ds)
+            view = next(batches)
+            assert view.frames.shape == (bsz, 16, 3, 64, 80)
+            assert view.distractor_mask.shape == (bsz, 16, 1, 64, 80)
+            assert view.distractor_mask.flatten(1).any(1).all()
+
+
+@pytest.mark.parametrize("key,value", [("anchor_swap_prob", 1.), ("temporal_reverse_prob", .5),
+                                       ("temporal_stride_prob", .5), ("scale_jitter_prob", -1.),
+                                       ("copy_paste_prob", float("nan")), ("occ_aug_prob", 1.1)])
+def test_schedule_safety(manifest, key, value):
+    with g.build_g67_stage3_prefetch_aug_loader(manifest, "cpu", batch_size=1) as a:
+        before = a.get_aug_probs()
+        with pytest.raises(ValueError):
+            a.set_aug_probs(**{key: value})
+        assert a.get_aug_probs() == before
+
+
+def test_resume_cold_draws_and_no_reread_of_stale_batches(manifest):
+    options = dict(batch_size=2, n_slots=3, seed=73, long_window_prob=0.)
+    with g.build_g67_stage3_prefetch_aug_loader(manifest, "cpu", **options) as a:
+        next(a)
+        a.set_aug_probs(occ_aug_prob=1.)
+        changed = next(a)
+    with g.build_g67_stage3_prefetch_aug_loader(manifest, "cpu", **options) as b:
+        next(b)
+        b.set_aug_probs(occ_aug_prob=1., flush=False)
+        ref = next(b)
+    assert all(torch.equal(x, y) for x, y in zip(changed, ref, strict=True))
+
+
+def _assert_same_views(a, b):
+    for name, x, y in zip(g.Stage3View._fields, a, b, strict=True):
+        assert torch.equal(x, y), name
+
+
+def test_cold_sources_are_indexed_before_eviction_and_seeded_identically(manifest):
+    draws = {}
+    for arm in g._ARMS:
+        with g._source(manifest, 2, "cpu", arm, 73, multi_obj_k=1) as source:
+            pf = source.prefetcher
+            assert len(pf._lw_sampler) and not pf._draw_order_seq
+            assert pf._use_posix_fadvise == (arm == "async_aug")
+            assert pf.augment == (arm != "sync_noaug")
+            gc.collect()
+            assert g._evict(manifest)["resident_rgb_pages"] == 0
+            pf.start_reads.set()
+            draws[arm] = [next(source) for _ in range(3)]
+            if arm != "async_aug":
+                assert pf._draw_order_seq == 3 and not pf._thread.is_alive()
+        del pf
+        assert source.teardown == g._TEARDOWN
+    for a, b in zip(draws["sync_aug"], draws["async_aug"], strict=True):
+        _assert_same_views(a, b)
+    assert any(not torch.equal(a.frames, b.frames)
+               for a, b in zip(draws["sync_noaug"], draws["sync_aug"], strict=True))
+
+
+def test_independent_pr2i_augmentation_parity(manifest):
+    # Construct the upstream pipeline directly, with no G67 builder or view.
+    ds = g.data.VOSMemmapDataset(manifest, load_siblings=True, enforce_cleanroom=True, **g._WINDOW)
+    loader = g.data.DistributedVOSLoader(ds, 2, seed=78)
+    with g.data.AsyncVOSBatchPrefetcher(loader, "cpu", dtype=torch.float32, target_t_len=16,
+                                         load_distractors=True, n_slots=3, rgb_norm="minus1_1",
+                                         **g._AUG) as reference:
+        expected = [reference.next_batch() for _ in range(2)]
+    with g.build_g67_stage3_prefetch_aug_loader(manifest, "cpu", batch_size=2, seed=78,
+                                                dtype=torch.float32, n_slots=3) as batches:
+        for raw in expected:
+            view = next(batches)
+            assert torch.equal(view.frames, raw.frames)
+            assert torch.equal(view.valid_frame_mask, raw.valid_frame_mask)
+            assert torch.equal(view.prompt, raw.prompt_mask.masked_fill(view.ignore_pixel_mask[:, 0], 0.))
+            assert torch.equal(view.target_masks, (raw.target_masks > .5) & ~view.ignore_pixel_mask)
+            if raw.distractor_mask is not None:
+                assert torch.equal(view.distractor_mask, raw.distractor_mask)
+
+
+@gpu
+@pytest.mark.parametrize("bsz", [1, 2])
+def test_rectangular_cuda_matches_independent_strided_triton_draw(bsz):
+    device, _ = g.g65._gpu1()
+    h, w, seed = 64, 80, 173
+    g._WORK.mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=g._WORK) as root:
+        path = g._fixture(Path(root), h, 16, width=w)
+        with g.build_g67_stage3_prefetch_aug_loader(
+                path, device, batch_size=bsz, seed=seed, long_window_prob=0., gpu_queue_depth=1) as batches:
+            actual = batches.prefetcher.next_batch()
+            assert batches.prefetcher._triton_aug_scratch is not None
+        # Independently draw the same raw clips without running a prefetcher.
+        ds = g.data.VOSMemmapDataset(path, load_siblings=True, enforce_cleanroom=True)
+        loader = g.data.DistributedVOSLoader(ds, bsz, seed=seed, num_threads=1)
+        slot = g.data._HostSlot(bsz, 16, h, w, pin=False, load_distractors=True)
+        try:
+            inputs = [v.numpy() for v in (slot.rgb, slot.masks_p, slot.valid, slot.present,
+                                          slot.ignore_p, slot.weights, slot.ds_ids)]
+            has_dist = []
+            has_ignore = loader.fill_host_buffers(loader.next_indices(), *inputs,
+                                                  distractor_buf=slot.distractor_p.numpy(),
+                                                  has_distractor_out=has_dist, target_t_len=16)
+            assert has_ignore and has_dist == [True]
+        finally:
+            loader.close()
+
+        def strided(x):
+            x = x.to(device)
+            return torch.stack((x, x), dim=-1)[..., 1]
+
+        # PR-2I's 32-slot augmentation ABI and rank-zero Philox seed. Build
+        # these independently so a missing or misrouted G67 option is visible.
+        probs = torch.tensor([.5, .75, .75, 0., .5, .45, 0., 0., 0., .55, 0., 0., 0., .25, .1, 0.,
+                              0., 2., 8., .45, .6, .65, 0., 1., .35, .55, 1., 0., 0., 0., 0., 0.], device=device)
+        rng = torch.Generator(device=device).manual_seed(seed * 1000003 + 17293)
+        frames, prompt, target, valid, present, ignore, distractor, _ = g.aug.vos_aug_triton_forward(
+            strided(slot.rgb), strided(slot.masks_p), strided(slot.valid.bool()),
+            strided(slot.ignore_p), strided(slot.distractor_p), probs, has_ignore=True, has_distractor=True,
+            b1_skip_mask=torch.zeros(bsz, device=device, dtype=torch.bool), scale_jitter_range=(.75, 1.35),
+            temporal_stride_mode=None,
+            ever_has_prompt_jitter=False, ever_has_prompt_part_drop=False, generator=rng,
+            scratch_bufs=g.aug._VOSAugScratch(device=device))
+        expected = (g.data._remap_imagenet_to_minus1_1(frames), prompt, target, valid, present, ignore, distractor)
+        assert actual.frames.shape == (bsz, 16, 3, h, w)
+        for got, ref in zip((actual.frames, actual.prompt_mask, actual.target_masks, actual.valid_frame_mask,
+                             actual.present_mask, actual.ignore_pixel_mask, actual.distractor_mask), expected, strict=True):
+            assert torch.equal(got, ref)
+
+
+@gpu
+def test_cuda_override_and_shrink_rebuilds_triton_scratch(manifest):
+    device, _ = g.g65._gpu1()
+    loader = g.data.DistributedVOSLoader(g.data.VOSMemmapDataset(manifest, load_siblings=True), 2)
+    with g.build_g67_stage3_prefetch_aug_loader(loader, device, multi_obj_k=4, target_hw=128) as adapter:
+        pf = adapter.prefetcher
+        assert loader.multi_obj_k == 1 and pf.multi_obj_k == 4
+        assert next(adapter).prompt.shape == (2, 4, 128, 128)
+        assert pf._triton_aug_scratch.max_hw == 128
+        pf.set_target_size(64)
+        assert pf._triton_aug_scratch is None
+        assert next(adapter).target_masks.shape == (2, 16, 4, 64, 64)
+        assert pf._triton_aug_scratch.max_hw == 64
+
+
+@gpu
+def test_seeded_triton_sync_async_queue_depth_equivalence(manifest):
+    device, _ = g.g65._gpu1()
+    with g._source(manifest, 2, device, "sync_aug", 73) as source:
+        expected = [next(source) for _ in range(4)]
+        assert source.prefetcher._triton_aug_scratch is not None
+        assert not source.prefetcher.double_buffer and source.prefetcher._draw_order_seq == len(expected)
+    for depth in (1, 3):
+        with g.build_g67_stage3_prefetch_aug_loader(
+                manifest, device, batch_size=2, multi_obj_k=2, seed=73, gpu_queue_depth=depth) as source:
+            assert source.prefetcher._gpu_queue_depth == depth
+            for ref in expected:
+                _assert_same_views(next(source), ref)
+
+
+@gpu
+def test_triton_effect_and_raw_future_isolation():
+    audit = g.augmentation_audit(g.g65._gpu1()[0])
+    assert audit["raw_future_rgb_t7_max_abs"] == 0 < audit["suffix_control_max_abs"]
+    assert audit["void_pixels"] > 0 and 0 < audit["mixed_window_clips"] < audit["clips"]
+    assert all(v["changed_clips"] > 0 for v in audit["ablations"].values())
+    assert audit["ablations"]["b1_paste_to_distractor"]["distractor_pixels_added"] > 0
+
+
+@gpu
+def test_prefetch_stream_released_and_draws_reproducible(manifest):
+    device, _ = g.g65._gpu1()
+    opt = dict(batch_size=2, multi_obj_k=2, n_slots=3)
+    with g.build_g67_stage3_prefetch_aug_loader(manifest, device, **opt) as a:
+        stream = weakref.ref(a.prefetcher._copy_stream)
+        assert a.prefetcher.gpu_aug_backend == "triton" and a.prefetcher.double_buffer
+        draw = next(a)
+        a.set_aug_probs(occ_aug_prob=.9)
+        got = next(a)
+    gc.collect()
+    assert stream() is None and a.teardown["stream_drained"]
+    with g.build_g67_stage3_prefetch_aug_loader(manifest, device, **opt) as a:
+        assert all(torch.equal(x, y) for x, y in zip(draw, next(a), strict=True))
+        a.set_aug_probs(occ_aug_prob=.9)
+        assert all(torch.equal(x, y) for x, y in zip(got, next(a), strict=True))
+
+
+@gpu
+def test_soup7_graph_replay_with_changing_validity():
+    device, _ = g.g65._gpu1()
+    teacher = g.g65.g62.load_pr2i_frozen_soup_teacher(g.g65.SOUP7, device)
+    with tempfile.TemporaryDirectory(dir=g._WORK) as root:
+        path = g._fixture(Path(root), 512, 16)
+        with g.g65._make(teacher, 512, g._MODE, False) as b:
+            opt = b.make_optimizer()
+            writer = b._writer_loss
+            bound = []
+
+            def observe(*args, **kwargs):
+                bound.append(kwargs["distractor_mask"].data_ptr())
+                return writer(*args, **kwargs)
+
+            b._writer_loss = observe
+            with g.wrap_g65_with_async_prefetch_augs(b, path, batch_size=2, multi_obj_k=2) as a:
+                for i in range(5):
+                    if i == 3:
+                        before = dict(b.stats)
+                        a.set_aug_probs(long_window_prob=1., long_window_endpoint_only=True)
+                    view = next(a)
+                    view.distractor_mask[..., :16, :16] = bool(i % 2)
+                    result = view.train_step(b, opt)
+                    assert torch.isfinite(result["loss"]) and result["grad_norm"] > 0
+                    if i >= g.g65._SINGLE_WARMUP:
+                        fixed = g.Stage3View(*b._training_plan.inputs)
+                        assert bound[-1] == fixed.distractor_mask.data_ptr() != view.distractor_mask.data_ptr()
+                        assert torch.equal(fixed.distractor_mask, view.distractor_mask)
+                assert g._check_replays(b, before, 2)["graph_replays"] == 2
+                assert not view.valid_objects[:, 1].any()
+                assert not view.supervise_frame_mask[:, :-1].any()
+                assert g._shared_view_delta(b, view) == 0
+                assert all(row["future_frame_max_abs"] == 0
+                           for row in g.g65._causal(g._Update(b, view), view[:3]).values())
+
+
+def test_export_rejects_modified_student_before_inference():
+    student = torch.nn.Linear(4, 4)
+    clean = torch.nn.Linear(4, 4)
+    clean.load_state_dict(student.state_dict(), strict=True)
+    with torch.no_grad():
+        clean.weight[0, 0].add_(1.)
+    with pytest.raises(RuntimeError, match="changed student weights"):
+        g._certify_ddp_export(student, clean, None)
+
+
+def test_verify_every_teacher_chunk_and_training_replay():
+    counts = dict(train_captures=1, captures=1, train_replays=1, replays=9)
+    plan = SimpleNamespace(inputs=(torch.empty(12, 16, 3, 512, 512, device="meta"),))
+    bridge = SimpleNamespace(_training_plan=plan, accelerated=True,
+                             stats=dict(counts, train_replays=4, replays=18))
+    assert g._check_replays(bridge, counts, 3)["teacher_chunks"] == 3
+    bridge.stats["replays"] -= 1
+    with pytest.raises(RuntimeError, match="frozen teacher replays"):
+        g._check_replays(bridge, counts, 3)
+    bridge.stats["train_replays"] -= 1
+    with pytest.raises(RuntimeError, match="static replay"):
+        g._check_replays(bridge, counts, 3)
