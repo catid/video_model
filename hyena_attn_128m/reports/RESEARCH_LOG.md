@@ -4404,3 +4404,19 @@ _(Live Fleet — Host 1 `acorn` upgrading & rebooting onto `7.0.0-48-generic` af
   - `gen6_soup3_swa.ckpt`: `dda6d7c35dc46a35913287c1bb8fd64ded624ee2266a66958e219f6ba0d82b16`
   - `summary.json`: `257020d75fe3e90fbe12e1bc742bd1bce3e78849fd1afa858e738d6f173937c4`
   - Donors: `#527 swa_85` (`fe42a58cc4a97ac7532225ba3797b87a56260a5a8b4051d538decae77ea4f8ab`), `#527 swa_90` (`1fe082ac066b67a859db7f789328896363dcbdeca203db221f45b7a9e4ee5ab9`), `#531 last['model']` (`92dd0a92faa2440fb5b87663e7d4e4502dc4ade168688c547fdc4c6efee30a24`), `#531 swa_90` (`56b20eeee3ba70b55122b066020852c0de83b75bdbdb475ea0d736db101a59b8`), `#533 swa_85` (`00500fa2ee95c397cd75eb49a6bfea6b2957ca346469207c2f55861c8f1e83be`).
+
+### Finding #421: `cashew_a #534` (`R176`, `6h 2G` Wave-50 `100%` ZT Gen-6 `#530` S2 `l2sp=0.09 s2026`) — `5-DS = 78.0674%` (`100%` ZT Pure; Confirms Gen-4 `#488` Basin Dominance at `78.66%`/`78.83%`)
+- **Run**: `cashew.stratabaremetal.com:/home/catid/distill_vos_env/runs/r176_w50_vnorm_47a_s2_zt_r530_l2sp009_6h_s2026_2g` (`EC=0`, `12,750` steps / `102,000` clips, `4.72 c/s`, `ssr=1`, `515` rows, `0` NaN/Inf, `teacher_enabled=False`, `0` ZT violations across all rows, `5/5` ckpts `Wave-47A strict=True OK`, `129,019,634` params, `1,547` keys, `0` non-finite).
+- **Results (`winner=swa_85 @12,750`, `best_sel=78.126%`)**:
+  - **`5-DS = 78.0674%`** (`+0.2187pp > #530` S1 donor `77.8487%`, `-0.5917pp` vs `#532` Gen-4 `#488` `78.6591%`) | `3-STD = 76.8735%` | `D17 = 80.3315%` | `MOSE = 66.9363%` | `YT = 83.3528%` | `AL1 = 81.6176%` | `AL2 = 78.0989%` | `fps5 = 26.69`.
+  - **Winner Location**: `winner=swa_85 @12,750` lives in `ema_soup_candidates/swa_85.ckpt['ema_model']` (`38e7c6b2...`); `best.ckpt` is mid-run `@4,294`.
+- **Verbatim 9/9 SHA-256**:
+  - `best.ckpt` (`@4,294`): `7776f312535b3f6bb7c2daef734a8637876008a933b5a266251dc818ccaf3065`
+  - `last.ckpt` (`@12,750`): `ec2e779a9fbbc43382ef2d6887d7a50261e91d5b5bdadfa48088eef9833b8099`
+  - `summary.json`: `a3efa19ba7298c0599cffd906e743187d8a241b203c7d25049c0e97734f93199`
+  - `resolved_config.json`: `326429f34692a70bd5e2422b8863c60d8bb172c48054516cce64653013c824cf`
+  - `effective_config.yaml`: `e8f56a4caa3a1adac80edfcfc48e06a829ed870203f646e4449d3f48348f6d0c`
+  - `metrics.jsonl`: `2ef8e01b9f98e04b65c751a719b8c884bdd42ae50bd004eb6a50eee76104e15d`
+  - `ema_soup_candidates/power_s015.ckpt`: `2dd85387ec5fa00394d12731b2505f697c6a1e287d6e681a74ad09c45f6d882a`
+  - `ema_soup_candidates/swa_85.ckpt`: `38e7c6b2849d55210740b0634907d88a58d3aaf8b8e7fa381cfb635eeb64893b`
+  - `ema_soup_candidates/swa_90.ckpt`: `844b99798684cf8ad6feef8d02c8e1ed4942536a6ff8270e255c5f09d13e9d73`
