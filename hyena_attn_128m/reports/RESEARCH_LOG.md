@@ -4393,3 +4393,14 @@ _(Live Fleet — Host 1 `acorn` upgrading & rebooting onto `7.0.0-48-generic` af
   - `ema_soup_candidates/power_s015.ckpt`: `c1391fc735e847605cc35b0376c6d8693e0967a6ffa42e337497c5a81e1d2528`
   - `ema_soup_candidates/swa_85.ckpt`: `00500fa2ee95c397cd75eb49a6bfea6b2957ca346469207c2f55861c8f1e83be`
   - `ema_soup_candidates/swa_90.ckpt`: `0cf73c959533f59fa120b92a83b646869e2069f9eac59e9c2fb6a7c0127fc4f9`
+
+### Finding #420: `gen6_r521_local_v2` (`2` Pre-Registered 3-Donor Gen-6 `#521` `6h 2G` Soups on `acorn`) — NEW `#1` ALL-TIME OVERALL `5-DS` WORLD RECORD `79.9351%` (`gen6_soup3_eq`) & `#2` `79.9072%` (`gen6_soup3_swa`) WITH ONLY `3` DONORS!!
+- **Location**: `acorn.stratabaremetal.com:/home/catid/distill_vos_env/soups/gen6_r521_local_v2/` (`100%` local FP32 linear average, `129,019,634` params, `Wave-47A strict=True`, `1,547` keys, `0` non-finite, atomic save, `2G` DDP bf16 5-DS eval).
+- **Results**:
+  1. **`gen6_soup3_eq`** (`1/3 (#527 swa_85['ema_model'] + #531 last.ckpt['model'] + #533 swa_85['ema_model'])`): **`5-DS = 79.9351%`** (**NEW `#1` ALL-TIME OVERALL `5-DS` WR, `+0.0411pp > gen5_soup5_6h_eq` `79.8940%`!**) | `3-STD = 79.0711%` | **`D17 = 83.3949%`** | `MOSE = 69.2953%` | `YT = 84.5230%` | `AL1 = 83.0096%` | `AL2 = 79.4525%` (`973.5s`).
+  2. **`gen6_soup3_swa`** (`1/3 (#527 swa_90['ema_model'] + #531 swa_90['ema_model'] + #533 swa_85['ema_model'])`): **`5-DS = 79.9072%`** (**`#2` ALL-TIME OVERALL `5-DS`!**) | `3-STD = 79.0503%` | `D17 = 83.3070%` | `MOSE = 69.3798%` | `YT = 84.4641%` | `AL1 = 82.9845%` | `AL2 = 79.4004%` (`927.4s`).
+- **Verbatim SHA-256**:
+  - `gen6_soup3_eq.ckpt`: `6845751cff7476e8b4658828d546466f31cdc6fcbe8278be0835187ba5e86040`
+  - `gen6_soup3_swa.ckpt`: `dda6d7c35dc46a35913287c1bb8fd64ded624ee2266a66958e219f6ba0d82b16`
+  - `summary.json`: `257020d75fe3e90fbe12e1bc742bd1bce3e78849fd1afa858e738d6f173937c4`
+  - Donors: `#527 swa_85` (`fe42a58cc4a97ac7532225ba3797b87a56260a5a8b4051d538decae77ea4f8ab`), `#527 swa_90` (`1fe082ac066b67a859db7f789328896363dcbdeca203db221f45b7a9e4ee5ab9`), `#531 last['model']` (`92dd0a92faa2440fb5b87663e7d4e4502dc4ade168688c547fdc4c6efee30a24`), `#531 swa_90` (`56b20eeee3ba70b55122b066020852c0de83b75bdbdb475ea0d736db101a59b8`), `#533 swa_85` (`00500fa2ee95c397cd75eb49a6bfea6b2957ca346469207c2f55861c8f1e83be`).
