@@ -1,0 +1,729 @@
+#!/usr/bin/env python3
+r"""G68A v2. Run PR-2I b920b5e with one G63B v2 K=1 stream per shard geometry.
+
+    python -B run_g63b_eval_vos_streaming.py --pr2i-root /path/to/second \
+        --g63b-require-eligible --g63b-stats-json rank0.json -- \
+        --ckpt student.pt --which ema --dataset davis --img-size 512 \
+        --window 16 --mem-policy recent_fifo --stream-hmm-v4 --shard 0/8 --out results
+    python -B run_g63b_eval_vos_streaming.py --merge-shards results
+    python -B run_g63b_eval_vos_streaming.py --certify-out-json cert.json \
+        --ckpt student.pt --which raw --data-root DATA --val-manifest VAL
+
+PR-2I owns the checkpoint, split, prompts, fusion, metrics and output schemas.
+In both strict and chunk4 the model steps causally, with a pinned prompt and
+14 FIFO history slots. G63B requires --window 16 --mem-policy recent_fifo.
+Use off for vanilla, or eager for the same G63B transitions
+without capture. Unsupported models and sliding-window-only features fall
+back to PR-2I unless eligibility is required. Eager and cuda_graph shards
+can merge together. Keep vanilla shards separate and use per-shard stats files.
+
+Certification runs two official DAVIS shards per mode sequentially on one
+B300, optionally restricted by --video-subset-manifest. Use a subset with
+at least two videos. Temporary shard outputs are removed after comparison.
+"""
+from __future__ import annotations
+
+import argparse
+from collections.abc import Mapping
+from contextlib import ExitStack, contextmanager
+from functools import wraps
+import hashlib
+import importlib.util
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+import time
+from unittest.mock import patch
+
+
+_WAVE = "G68A-Run-G63B-Eval-VOS-Streaming-Runner"
+_VERSION = "v2"
+_COMMIT = "b920b5e87d2b0d5c9c77d8aea907c2b636063322"
+_EVAL_SHA256 = "59e2f02bfe918ec32b88988fca10c90dae511ddb9d815649496cde7df720bcb7"
+_MODULE = Path(__file__).resolve()
+_TESTS = _MODULE.parent / "tests" / ("test_" + _MODULE.name)
+_REPO = _MODULE.parents[2]
+_DEFAULT_ROOT = Path("/home/catid/second")
+_CERT_ROOT = _REPO.parent / "cache"
+_FIFO_REQUIRED = "G63B O(1) requires --window 16 --mem-policy recent_fifo"
+_BLOCK = 16
+
+
+def _parse_args(argv):
+    parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    parser.add_argument("--g63b-mode", choices=("cuda_graph", "eager", "off"), default="cuda_graph")
+    parser.add_argument("--pr2i-root", type=Path)
+    parser.add_argument("--g63b-stats-json", type=Path)
+    parser.add_argument("--g63b-require-eligible", action="store_true")
+    parser.add_argument("--certify-out-json", type=Path)
+    args = list(sys.argv[1:] if argv is None else argv)
+    if "--" in args:
+        args.remove("--")
+    return parser.parse_known_args(args)
+
+
+def _discover_root(explicit):
+    for entry in ([explicit] if explicit is not None else [*sys.path, _DEFAULT_ROOT]):
+        path = Path(entry).expanduser().resolve()
+        root = path.parent if (path / "second_opt/__init__.py").is_file() else path
+        if ((root / "src/second_opt/__init__.py").is_file()
+                and (root / "results_vos/eval_vos_streaming.py").is_file()):
+            return root
+    raise ValueError("Cannot locate PR-2I b920b5e. Set PYTHONPATH or pass --pr2i-root /path/to/second")
+
+
+def _sha(path):
+    with path.open("rb") as handle:
+        return hashlib.file_digest(handle, "sha256").hexdigest()
+
+
+def _datasets(value):
+    names = {"davis": "davis2017", "lvos": "lvos_v2"}
+    return ",".join(names.get(s.strip(), s.strip()) for s in value.split(","))
+
+
+@contextmanager
+def _evaluator(root):
+    path = root / "results_vos/eval_vos_streaming.py"
+    if path.is_symlink() or _sha(path) != _EVAL_SHA256:
+        raise RuntimeError(f"Expected PR-2I b920b5e evaluator at {path}")
+    original = sys.path[:]
+    try:
+        sys.path[:0] = [str(root / "src"), str(root), str(_REPO)]
+        spec = importlib.util.find_spec("second_opt")
+        if not spec or not spec.origin or Path(spec.origin).resolve() != root / "src/second_opt/__init__.py":
+            raise RuntimeError(f"second_opt from a different checkout than {root}")
+        from results_vos import eval_vos_streaming as ev
+
+        if Path(ev.__file__).resolve() != path:
+            raise RuntimeError(f"Mixed streaming evaluators, expected {path}")
+        build = ev.build_arg_parser
+
+        def build_parser():
+            parser = build()
+            parser.add_argument("--out-dir", dest="out", type=Path, help="Alias for --out")
+            parser.add_argument("--dataset", dest="datasets", type=_datasets,
+                                help="Dataset name or list, including davis, lvos and sav")
+            parser.add_argument("--eval-resolution", dest="img_size", type=int, choices=(512, 1024),
+                                default=argparse.SUPPRESS, help="Walnut alias for --img-size")
+            for action in parser._actions:
+                if action.dest == "which":
+                    # argparse applies type conversion before checking native choices.
+                    action.type = lambda value: "raw" if value == "model" else value
+                    action.help = "Checkpoint weights (--which model is an alias for --which raw)"
+                # argparse treats the literal percent in b920b5e's help as a format directive.
+                if action.help:
+                    action.help = action.help.replace("0.000%", "0.000%%")
+            parser.epilog = ("--pr2i-root PATH, --g63b-mode {cuda_graph,eager,off} (default cuda_graph), "
+                             "--g63b-stats-json PATH, --g63b-require-eligible, --certify-out-json PATH. "
+                             f"{_FIFO_REQUIRED}")
+            return parser
+
+        with patch.object(ev, "build_arg_parser", build_parser):
+            yield ev
+    finally:
+        sys.path[:] = original
+
+
+def _provider():
+    from gb300_speedup_lab.walnut_h4k4_lab import g63b_pr2i_g62_128m_o1_cudagraph_fps_sm103 as g
+
+    if g._VERSION != "v2" or g._COMMIT != _COMMIT:
+        raise RuntimeError("Expected G63B v2 for PR-2I b920b5e")
+    return g
+
+
+def _build_stream(ad, graph):
+    # G63B also checks the live source tree, parameter count, layer pattern,
+    # device, precision, hooks, MF-bank and IC2 before allocating graph state.
+    return _provider().build_pr2i_128m_o1_cudagraph_streamer(
+        ad.model, k_mem=16, dtype=ad._amp_dtype, cuda_graph=graph, allow_live_repo=True)
+
+
+class _TrackState:
+    """Park one object between blocks without rebinding graph input addresses."""
+
+    def __init__(self, stream):
+        engine = stream._engine
+        # G28's snapshot covers step-mutated state, including KV, MF-bank,
+        # Hyena, GDN2, QM and dynamic IC2. Also save the reset-only anchors.
+        self.pairs = engine._snapshot_mutable_state()
+        seen = {id(t) for t, _ in self.pairs}
+        for t in (engine._prompt_area_t, engine.phi0_in, engine.m0_2ch_in,
+                  engine.phi0_mid, engine.m0_2ch_mid, *vars(engine.dec_state).values()):
+            if t is not None and id(t) not in seen:
+                self.pairs.append((t, t.clone()))
+                seen.add(id(t))
+        self.pointers = engine._anchor_ptr_sig()
+        self._save_cursor(stream)
+
+    def _save_cursor(self, stream):
+        self.index = stream.step_idx
+        self.lengths = {i: bank.n_valid for i, bank in stream._engine.kv_banks.items()}
+
+    def save(self, stream):
+        self._save_cursor(stream)
+        for live, saved in self.pairs:
+            saved.copy_(live)
+
+    def restore(self, stream):
+        engine = stream._engine
+        if self.pointers != engine._anchor_ptr_sig():
+            raise RuntimeError("G63B state storage changed between objects")
+        stream.step_idx = self.index
+        for i, length in self.lengths.items():
+            engine.kv_banks[i].n_valid = length
+        for live, saved in self.pairs:
+            live.copy_(saved)
+
+
+def _normalize(ad, frames):
+    import torch
+
+    # Same FP32 operation order and constants as _forward_windows_tta_batch.
+    rgb = torch.stack(frames).to(device=ad.device, dtype=torch.float32,
+                                 non_blocking=ad.device.type == "cuda").mul_(1.0 / 255.0)
+    if ad._rgb_norm_mode != "none":
+        rgb.sub_(ad._im_mean[0]).mul_(ad._im_inv_std[0])
+    return rgb
+
+
+def _extract(out):
+    masks = out["mask_logits"]
+    occ = out["occ_logits"]
+    iou = out.get("pred_iou")
+    if iou is None and isinstance(out.get("mem_quality"), Mapping):
+        iou = out["mem_quality"].get("pred_iou")
+    # G63B v2 returns a spatial auxiliary QM mask, never a scalar IoU
+    # estimate. Preserve PR-2I's null pred_iou and fg_conf fallback.
+    if masks.ndim != 5 or masks.shape[:3] != (1, 1, 1) or occ.numel() != 1:
+        raise ValueError("Expected K=1 G63B mask and occupancy logits")
+    return masks[0, 0, 0], occ.reshape(()), None if iou is None else iou.reshape(()), out.get("qm_coarse_logits")
+
+
+class _Stream:
+    def __init__(self, stream, graph, report):
+        self.stream = stream
+        self.graph = graph
+        self.report = report
+        self.graphs = None
+
+    def reset(self, ad):
+        frame = _normalize(ad, [ad._prompt_frame_u8])
+        self.stream.reset(frame, ad._prompt_mask_dev.unsqueeze(0))
+        self.report["resets"] += 1
+        if self.graph:
+            graphs = tuple(self.stream._graphs)
+            if not self.stream.graph_active or len(graphs) != 15:
+                raise RuntimeError("G63B did not capture all 15 prefix graphs")
+            if self.graphs is None:
+                self.report["captures"] += 1
+                self.report["graphs"] += len(graphs)
+                self.graphs = graphs
+            elif any(a is not b for a, b in zip(graphs, self.graphs, strict=True)):
+                raise RuntimeError("G63B recaptured graphs during reset")
+
+    def predict(self, ev, ad, rgb):
+        """Copy borrowed outputs into bounded staging buffers before the next replay."""
+        torch = ev.torch
+        n, _, h, w = rgb.shape
+        masks = rgb.new_empty((n, h, w))
+        occ = rgb.new_empty(n)
+        iou = rgb.new_empty(n)
+        has_iou = None
+        audit = self.graph and rgb.is_cuda
+        if audit:
+            before = torch.cuda.memory_stats(rgb.device)["allocation.all.allocated"]
+        for i in range(n):
+            mask, logit, score, _ = _extract(self.stream.step(rgb[i:i+1]))
+            if mask.shape != (h, w):
+                raise ValueError("Unexpected G63B mask geometry")
+            self.report["steps"] += 1
+            masks[i].copy_(mask)
+            occ[i].copy_(logit)
+            if has_iou is not None and has_iou != (score is not None):
+                raise RuntimeError("Inconsistent pred_iou outputs")
+            has_iou = score is not None
+            if has_iou:
+                iou[i].copy_(score)
+        if audit:
+            delta = torch.cuda.memory_stats(rgb.device)["allocation.all.allocated"] - before
+            self.report["replay_allocations"] += delta
+            if delta:
+                raise RuntimeError(f"G63B replay made {delta} device allocations")
+        if ad.cfg.occ_logit_offset:
+            occ.add_(ad.cfg.occ_logit_offset)
+        stats = ev._compute_batched_frame_stats_device(
+            masks[None], occ[None], iou[None] if has_iou else None)[0]
+        return masks, torch.from_numpy(stats[:, 0].astype("float32")), stats
+
+    def close(self):
+        self.graphs = None
+        try:
+            self.report["replays"] += self.stream.replays
+        finally:
+            self.stream.close()
+
+
+def _commit(ad, frames, indices, block):
+    first, (masks, occ, stats) = block
+    infos = []
+    for frame, t in zip(frames, indices, strict=True):
+        j = t - first
+        history = list(range(max(ad._prompt_frame_idx + 1, t - 14), t))
+        infos.extend(ad._commit_chunk_outputs(
+            [frame], [t], history, len(history) + 2, masks[j:j+1], None, None,
+            precomputed_stats_np=stats[j:j+1]))
+        # Only native sliding-window selection uses these cached RGB frames.
+        ad._history.clear()
+        ad._hist_idx_by_frame_idx.clear()
+    sl = slice(indices[0] - first, indices[-1] - first + 1)
+    return masks[sl], occ[sl], infos
+
+
+def _infer_video(ev, video, factory, session, **kwargs):
+    """Bound RGB and logits independently of T. Only PR-2I's compact results accumulate."""
+    frames = {}
+    workers = kwargs.get("io_workers", 8)
+    runner = ev._StreamingVideoRunner(video, factory, preloaded_frames=(frames, None), **kwargs)
+    states = {}
+    for start in range(0, runner.n_frames, _BLOCK):
+        end = min(start + _BLOCK, runner.n_frames)
+        decoded = ev.preload_video_frames_u8(
+            video.frame_paths[start:end], runner.img_size, max_workers=workers,
+            use_inter_area=runner.stream_inter_area, resize_policy=runner.resize_policy)
+        frames.update(enumerate(decoded, start))
+        rgb = None
+        predictions = {}
+        while runner.t_cur < end:
+            runner.chunk_n = min(4 if runner.mode == "chunk4" else 1, end - runner.t_cur)
+            tasks = runner.prepare_next_step()
+            outputs = []
+            for oid, ad, raw, indices, _ in tasks:
+                if oid not in predictions:
+                    first = indices[0]
+                    if first == ad._prompt_frame_idx + 1:
+                        session.reset(ad)
+                    elif oid in states:
+                        states[oid].restore(session.stream)
+                    elif len(runner.obj_ids_sorted) > 1:
+                        raise RuntimeError(f"Missing G63B state for object {oid}")
+                    if rgb is None:
+                        rgb = _normalize(ad, decoded)
+                    predictions[oid] = first, session.predict(ev, ad, rgb[first-start:])
+                    runner.n_forwards += end - first
+                    if end < runner.n_frames and len(runner.obj_ids_sorted) > 1:
+                        if oid in states:
+                            states[oid].save(session.stream)
+                        else:
+                            states[oid] = _TrackState(session.stream)
+                outputs.append((oid, raw, indices, *_commit(ad, raw, indices, predictions[oid])))
+            # A final-frame prompt has no first query but still starts an episode.
+            if runner.t_cur == runner.n_frames - 1:
+                for oid in sorted(runner._cur_newly_started):
+                    session.reset(runner.adapters[oid])
+            runner.commit_step_outputs(outputs)
+        frames.clear()
+        runner._pair_corr_cache.clear()
+    session.report["videos"] += 1
+    return runner.finalize()
+
+
+def _report(root, mode):
+    return dict(wave=_WAVE, version=_VERSION, commit=_COMMIT, pr2i_root=str(root),
+                allow_live_repo=True, mode=mode, models_loaded=0, streams=0, captures=0,
+                graphs=0, resets=0, steps=0, replays=0, replay_allocations=0, videos=0,
+                eligible=False, success=False, fallback=None)
+
+
+def _supports_memory(window, policy):
+    return window == 16 and policy == "recent_fifo"
+
+
+@contextmanager
+def _hooks(ev, mode, required, report):
+    native_load = ev.load_streaming_model
+    native_iter = ev.iter_infer_videos_batched
+    native_hash = ev.compute_config_hash
+    sessions = {}
+    loaded = None
+    pending_config = None
+    graph = mode == "cuda_graph"
+
+    def fallback(reason):
+        if required or sessions:
+            raise RuntimeError(f"G63B ineligible: {reason}")
+        report["fallback"] = reason
+        print(f"G63B ineligible, using vanilla PR-2I ({reason})", file=sys.stderr)
+
+    def config_hash(config):
+        # b920b5e hashes the primary config before dispatch and the optional
+        # internal config afterwards. Merge-only runs must hash shards verbatim.
+        nonlocal pending_config
+        if loaded is not None and "window_size" in config and "mem_policy" in config:
+            if (mode != "off" and not report["fallback"]
+                    and not _supports_memory(config["window_size"], config["mem_policy"])):
+                # Reject before native main opens the per-frame file for writing.
+                fallback(_FIFO_REQUIRED)
+            config["streaming_engine"] = "g63b_o1_stateful" if sessions else "sliding_window"
+            if not sessions:
+                pending_config = config
+        return native_hash(config)
+
+    @wraps(native_load)
+    def load(*args, **kwargs):
+        nonlocal loaded
+        if required and mode == "off":
+            raise RuntimeError("--g63b-require-eligible conflicts with off mode")
+        result = native_load(*args, **kwargs)
+        if sessions and loaded is not result[0]:
+            raise RuntimeError("Cannot replace the model of an active G63B shard")
+        loaded, meta = result
+        report["models_loaded"] += 1
+        report.update(ckpt_sha256=meta.get("ckpt_sha256"), which=meta.get("which"))
+        if mode != "off":
+            cfg = getattr(loaded, "config", None)
+            if (getattr(cfg, "preset_name", None) != _provider()._PRESET
+                    or not getattr(cfg, "causal_temporal", False)
+                    or getattr(getattr(loaded, "qm_refiner", None), "active_loop_k", None) != 2):
+                fallback("expected a causal G62 128M SlimB+IC2 QM-K2 checkpoint")
+        return result
+
+    @wraps(native_iter)
+    def infer(video_inputs, adapter_factory, **kwargs):
+        nonlocal pending_config
+        if loaded is None or mode == "off" or report["fallback"]:
+            yield from native_iter(video_inputs, adapter_factory, **kwargs)
+            return
+        ad = adapter_factory()
+        if ad.model is not loaded:
+            raise RuntimeError("G63B adapter and checkpoint models differ")
+        cfg = ad.cfg
+        key = (cfg.img_size, ad._amp_dtype)
+        if not _supports_memory(cfg.window_size, cfg.mem_policy):
+            fallback(_FIFO_REQUIRED)
+        elif cfg.tta != "none" or cfg.diag_occ_components or kwargs.get("replay_mem_map") is not None:
+            fallback("TTA, occupancy diagnostics and memory replay require the sliding-window adapter")
+        elif key not in sessions:
+            try:
+                stream = _build_stream(ad, graph)
+            except ValueError as exc:
+                fallback(str(exc))
+            else:
+                session = _Stream(stream, graph, report)
+                stack.callback(session.close)
+                sessions[key] = session
+                if pending_config is not None:
+                    # Bind only a successfully built stream, before PR-2I writes the shard.
+                    del pending_config["config_hash"]
+                    pending_config["config_hash"] = config_hash(pending_config)
+                    pending_config = None
+                report["streams"] += 1
+                report.update(img_size=cfg.img_size, dtype=str(ad._amp_dtype), rgb_norm=ad._rgb_norm_mode)
+        if report["fallback"]:
+            yield from native_iter(video_inputs, adapter_factory, **kwargs)
+            return
+        for name in ("video_batch", "max_batch_objs", "async_preload"):
+            kwargs.pop(name, None)
+        kwargs.update(use_device_frame_ring=False, use_rgb_stem_cache=False)
+        for idx, video in enumerate(video_inputs):
+            with ev.torch.no_grad():
+                result = _infer_video(ev, video, adapter_factory, sessions[key], **kwargs)
+            yield idx, result
+
+    with ExitStack() as stack:
+        with (patch.object(ev, "load_streaming_model", load),
+              patch.object(ev, "compute_config_hash", config_hash),
+              patch.object(ev, "iter_infer_videos_batched", infer)):
+            yield
+    if sessions and not report["fallback"]:
+        if graph and (report["replays"] != report["steps"] or
+                      (report["resets"] and report["captures"] != len(sessions))):
+            raise RuntimeError("G63B graph capture or replay count mismatch")
+        report["eligible"] = True
+    if required and report["models_loaded"] and not report["eligible"]:
+        raise RuntimeError("G63B ineligible: no streaming dispatch")
+
+
+def _run(ev, argv, mode, required, report):
+    start = time.perf_counter()
+    try:
+        with _hooks(ev, mode, required, report):
+            result = ev.main(argv)
+        report["success"] = True
+        return result
+    finally:
+        report["wall_s"] = time.perf_counter() - start
+
+
+def _native_outputs(ev, args):
+    """Mirror the pinned evaluator's JSON and JSONL destinations before it opens them."""
+    if args.self_test:
+        return
+    if args.merge_shards:
+        yield args.merge_shards / "summary.json"
+        yield args.merge_shards / "per_frame.jsonl"
+        return
+    rank, count = ev._parse_shard(args.shard)
+    if args.out is None:
+        return
+    if count > 1:
+        if args.protocol == "both":
+            raise ValueError("--protocol both is only supported for single-shard runs")
+        stem = f"shard_{rank}_of_{count}"
+        yield args.out / f"{stem}.objects.json"
+        yield args.out / f"per_frame.{stem}.jsonl"
+    else:
+        for folder in (("official", "internal") if args.protocol == "both" else ("",)):
+            yield args.out / folder / "summary.json"
+            yield args.out / folder / "per_frame.jsonl"
+
+
+def _check_existing_json(path, suffix):
+    if not path.is_file() or path.suffix.lower() != suffix:
+        raise ValueError(f"Refusing to overwrite a non-JSON artifact: {path}")
+    try:
+        with path.open(encoding="utf-8") as handle:
+            if suffix == ".jsonl":
+                for line in handle:
+                    json.loads(line)
+            else:
+                json.load(handle)
+    except ValueError as exc:
+        raise ValueError(f"Refusing to overwrite a non-JSON artifact: {path}") from exc
+
+
+def _validate_outputs(ev, root, args, opts):
+    inputs = [args.ckpt, args.val_manifest, args.val_blocklist, args.video_subset_manifest,
+              args.replay_mem_jsonl]
+    if args.merge_shards:
+        inputs.extend(args.merge_shards.glob("shard_*_of_*.objects.json"))
+        inputs.extend(args.merge_shards.glob("per_frame.shard_*_of_*.jsonl"))
+    protected = {p.resolve() for p in inputs if p is not None}
+
+    def check(path, sidecar=False):
+        dest = path.resolve()
+        if sidecar and (dest.is_relative_to(root) or any(
+                p.name == "summary.json" or p.match("per_frame*.jsonl")
+                or p.match("shard_*_of_*.objects.json") for p in (path, dest))):
+            raise ValueError("Use a separate sidecar outside PR-2I and official output files")
+        exists = dest.exists()
+        if dest in protected or (exists and any(p.exists() and dest.samefile(p) for p in protected)):
+            raise ValueError(f"Use separate paths for inputs and outputs: {path}")
+        if exists:
+            _check_existing_json(dest, ".json" if sidecar else path.suffix)
+        protected.add(dest)
+
+    for path in (opts.g63b_stats_json, opts.certify_out_json):
+        if path:
+            check(path, sidecar=True)
+    if not opts.certify_out_json:
+        for path in _native_outputs(ev, args):
+            check(path)
+
+
+def _write_json(path, report):
+    payload = json.dumps(report, allow_nan=False, indent=2) + "\n"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    handle = tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=path.parent,
+                                         prefix=f".{path.name}.", delete=False)
+    temp = Path(handle.name)
+    try:
+        with handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temp, path)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+def _causal_gate(ev, model, video, norm):
+    """Compare every query to the vanilla strict adapter before FIFO eviction."""
+    torch = ev.torch
+    obj = video.objects[0]
+    p = obj.prompt_frame_idx
+    frames = ev.preload_video_frames_u8(video.frame_paths[p:p+16], 64)
+    if len(frames) < 2:
+        raise ValueError("Need a DAVIS prompt and at least one query")
+    cfg = ev.SlidingWindowConfig(img_size=64, window_size=16, dtype="float32", rgb_norm=norm,
+                                 use_rgb_stem_cache=False, use_query_only_last_n=False,
+                                 use_device_frame_ring=False)
+    ad = ev.SlidingWindowStreamingAdapter(model, cfg, device="cpu")
+    ad.reset(frames[0], ev.resize_mask_bool_to_square(obj.prompt_mask, 64), prompt_frame_idx=p)
+    errors = []
+    with ev.eval_eager_guard(model), torch.no_grad(), _build_stream(ad, False) as stream:
+        rgb = _normalize(ad, frames)
+        prompt = ad._prompt_mask_dev.unsqueeze(0)
+        # Only the raw model exposes the spatial QM output. Use one causal
+        # full-window reference for it and the official adapter for mask/occ.
+        coarse = model(rgb[None], prompt, return_aux=False)["qm_coarse_logits"]
+        stream.reset(rgb[:1], prompt)
+        for i, frame in enumerate(frames[1:], 1):
+            m, o, _, qm = _extract(stream.step(rgb[i:i+1]))
+            native_m, native_o, _ = ad.step_strict(frame, p + i)
+            errors.append(torch.stack(((m - native_m).abs().amax(), (o - native_o).abs(),
+                                       (qm - coarse[:, i:i+1]).abs().amax())))
+    diff = torch.stack(errors).amax(0)
+    if not torch.isfinite(diff).all() or diff.max() > 1e-5:
+        raise RuntimeError(f"Vanilla causal prefix parity failed: {diff.tolist()}")
+    return dict(passed=True, reference="PR-2I strict", device="cpu", dtype="float32",
+                video=video.recording_key, object_id=obj.object_id, frames=len(frames),
+                img_size=64, rgb_norm=norm, tolerance=1e-5,
+                max_abs=dict(mask_logits=float(diff[0]), occ_logits=float(diff[1]),
+                             qm_coarse_logits=float(diff[2])))
+
+
+def _benchmark_arm(ev, root, argv, folder, mode, checkpoint_sha):
+    ranks = []
+    for rank in range(2):
+        stats = _report(root, mode)
+        _run(ev, [*argv, "--shard", f"{rank}/2", "--out", str(folder)],
+             mode, mode != "off", stats)
+        if stats["ckpt_sha256"] != checkpoint_sha:
+            raise RuntimeError("Checkpoint changed during certification")
+        if mode != "off" and (stats["streams"] != 1 or not stats["steps"]):
+            raise RuntimeError("Need two nonempty DAVIS shards with one streamer per rank")
+        ranks.append(stats)
+    summary = ev.merge_shard_outputs(folder)
+    cfg = summary["config"]
+    cohort = cfg["expected_cohort"]
+    if (not cfg["cohort_verified"] or cfg["merged_from_shards"] != 2
+            or cfg["max_shard_wall_s"] <= 0 or not cohort["n_scored_frames"]):
+        raise RuntimeError("Incomplete DAVIS benchmark")
+    return dict(ranks=ranks, cohort=cohort, max_shard_wall_s=cfg["max_shard_wall_s"],
+                total_shard_wall_s=cfg["total_shard_wall_s"], metrics=summary["datasets"]["davis2017"],
+                per_frame_sha256=_sha(folder / "per_frame.jsonl"),
+                summary_sha256=_sha(folder / "summary.json"))
+
+
+def _compare_arms(arms):
+    graph, eager, vanilla = (arms[k] for k in ("cuda_graph", "eager", "off"))
+    if not (graph["cohort"] == eager["cohort"] == vanilla["cohort"]):
+        raise RuntimeError("Unequal DAVIS cohorts")
+    for key in ("metrics", "per_frame_sha256"):
+        if graph[key] != eager[key]:
+            raise RuntimeError(f"G63B graph/eager parity failed for {key}")
+    # Replay the measured rank loads on two hypothetical concurrent GPUs.
+    # Extrapolate aggregate GPU seconds assuming balanced, DAVIS-like videos.
+    speedup = {k: arm["max_shard_wall_s"] / graph["max_shard_wall_s"]
+               for k, arm in arms.items() if k != "cuda_graph"}
+    projection = dict(gpus=8, videos=325, gpu="B300",
+                      assumption="Balanced shards with observed mean DAVIS seconds per video",
+                      wall_s={k: arm["total_shard_wall_s"] * 325 / (8 * arm["cohort"]["n_videos"])
+                              for k, arm in arms.items()})
+    return speedup, projection
+
+
+def _cert_args(ev, argv):
+    parser = ev.build_arg_parser()
+    parser.set_defaults(window=16, mem_policy="recent_fifo")
+    args = parser.parse_args(argv)
+    if not args.ckpt or args.merge_shards or args.self_test:
+        raise ValueError("Certification needs --ckpt and a DAVIS validation split")
+    ev._parse_shard(args.shard)
+    if not _supports_memory(args.window, args.mem_policy):
+        raise ValueError(_FIFO_REQUIRED)
+    return args
+
+
+def certify_runner(ev, root, argv):
+    """Run fresh end-to-end gates, including native J/F and HMM scoring."""
+    from gb300_speedup_lab.walnut_h4k4_lab import run_g63b_certify_128m_ckpt as cert
+
+    args = _cert_args(ev, argv)
+    device, environment = cert._environment()
+    if args.device != "auto":
+        device = ev.torch.device(args.device)
+        if device.type != "cuda" or device.index not in (None, ev.torch.cuda.current_device()):
+            raise ValueError("Select the current B300 for certification")
+    tasks, firewall = ev.discover_val_videos(
+        ["davis2017"], data_root=args.data_root, val_manifest_path=args.val_manifest,
+        val_blocklist_path=args.val_blocklist)
+    if args.video_subset_manifest:
+        tasks, _ = ev.apply_video_subset_manifest(tasks, args.video_subset_manifest, firewall=firewall)
+    if len(tasks) < 2:
+        raise ValueError("Certification needs at least two DAVIS videos")
+    g = _provider()
+
+    def hashes():
+        h = cert.files_sha256(g, root / "src", args.ckpt)
+        h["g66b"], h["g66b_tests"] = h["module"], h["tests"]
+        h.update(module=_sha(_MODULE), tests=_sha(_TESTS), val_manifest=_sha(args.val_manifest))
+        if args.video_subset_manifest:
+            h["video_subset_manifest"] = _sha(args.video_subset_manifest)
+        return h
+
+    files = hashes()
+    with cert._cpu_threads():
+        cpu, meta = ev.load_streaming_model(args.ckpt, which=args.which, device="cpu", hyena_backend="pytorch")
+        norm = args.rgb_norm
+        if norm == "auto":
+            norm = "minus1_1" if meta["ckpt_rgb_norm"] == "minus1_1" else "imagenet"
+        video, _ = tasks[0].build_inputs()
+        gate2 = _causal_gate(ev, cpu, video, norm if args.imagenet_norm else "none")
+        del cpu
+        student, _ = ev.load_streaming_model(args.ckpt, which=args.which, device=device, hyena_backend="triton")
+        # Reuse G66B's 64-query raw mask/occ/QM comparison and cross-video reset probe.
+        parity = cert._stream_case(g, student, args.img_size, getattr(ev.torch, args.dtype))
+        del student
+        common = [*argv, "--datasets", "davis2017", "--device", str(device),
+                  "--mode", "strict", "--window", "16", "--mem-policy", "recent_fifo",
+                  "--protocol", "official", "--max-videos", "0", "--stream-hmm-v4"]
+        cache = _CERT_ROOT.resolve()
+        if not cache.is_relative_to("/home"):
+            raise ValueError("G68A certification scratch must be under /home")
+        cache.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=cache, prefix="tmp_g68a_cert_") as scratch:
+            arms = {mode: _benchmark_arm(ev, root, common, Path(scratch) / mode, mode, files["checkpoint"])
+                    for mode in ("off", "eager", "cuda_graph")}
+    speedup, projection = _compare_arms(arms)
+    if files != hashes():
+        raise RuntimeError("Certification inputs changed during the run")
+    return dict(wave=_WAVE, version=_VERSION, stale_sections=[], files_sha256=files,
+                commit=_COMMIT, g63b_version=g._VERSION, allow_live_repo=True, pr2i_root=str(root),
+                environment=environment, which=args.which, passed=True,
+                parity_gate_1=dict(passed=True, cuda_graph_vs_eager=parity,
+                                   identical_per_frame=True, identical_metrics=True),
+                parity_gate_2=gate2, davis_2_shard=arms, speedup_vs=speedup,
+                timing="Sequential ranks, ratio of maximum PR-2I shard wall times",
+                projection_8x_b300_325v=projection)
+
+
+def main(argv=None):
+    opts, forwarded = _parse_args(argv)
+    root = _discover_root(opts.pr2i_root)
+    stats, certificate = opts.g63b_stats_json, opts.certify_out_json
+    report = _report(root, opts.g63b_mode)
+    start = time.perf_counter()
+    with patch.object(sys, "dont_write_bytecode", True), _evaluator(root) as ev:
+        # Parse the complete native CLI and validate all destinations before
+        # enabling even failure reports. This also keeps --help side-effect free.
+        args = _cert_args(ev, forwarded) if certificate else ev.build_arg_parser().parse_args(forwarded)
+        _validate_outputs(ev, root, args, opts)
+        try:
+            if certificate:
+                result = certify_runner(ev, root, forwarded)
+                _write_json(certificate, result)
+                report.update(success=result["passed"], mode="certify", certificate=str(certificate))
+                return
+            return _run(ev, forwarded, opts.g63b_mode, opts.g63b_require_eligible, report)
+        except SystemExit:
+            # Native main also checks required arguments after parse_args.
+            stats = None
+            raise
+        finally:
+            if stats:
+                report["wall_s"] = time.perf_counter() - start
+                try:
+                    _write_json(stats, report)
+                except OSError as exc:
+                    if report["success"]:
+                        raise
+                    print(f"Could not write G63B stats to {stats}: {exc}", file=sys.stderr)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

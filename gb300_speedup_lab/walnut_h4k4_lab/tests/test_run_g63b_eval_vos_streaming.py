@@ -1,0 +1,782 @@
+"""CPU tests for the G68A wrapper and the pinned live PR-2I evaluator."""
+from __future__ import annotations
+
+from dataclasses import replace
+import json
+from pathlib import Path
+import sys
+from types import SimpleNamespace
+
+import numpy as np
+from PIL import Image
+import pytest
+import torch
+
+import run_g63b_eval_vos_streaming as runner
+from results_vos import eval_vos_streaming as ev
+
+
+ROOT = Path(ev.__file__).resolve().parents[1]
+
+
+def _unexpected(*args, **kwargs):
+    pytest.fail("Unexpected CUDA or model access")
+
+
+@pytest.fixture(autouse=True)
+def cpu_only(monkeypatch):
+    monkeypatch.setenv("SECOND_HYENA_OWNED_CUDA_BUILD", "0")
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "_lazy_init", _unexpected)
+    threads = torch.get_num_threads()
+    torch.set_num_threads(2)
+    try:
+        yield
+    finally:
+        torch.set_num_threads(threads)
+
+
+def _hooks():
+    return (ev.build_arg_parser, ev.load_streaming_model, ev.iter_infer_videos_batched,
+            ev.compute_config_hash, ev.infer_video, sys.path[:], sys.dont_write_bytecode)
+
+
+def test_root_discovery_and_pin(tmp_path, monkeypatch):
+    assert runner._discover_root(None) == runner._discover_root(ROOT / "src") == ROOT
+    monkeypatch.setattr(sys, "path", [])
+    monkeypatch.setattr(runner, "_DEFAULT_ROOT", ROOT)
+    assert runner._discover_root(None) == ROOT
+    with pytest.raises(ValueError, match="pr2i-root"):
+        runner._discover_root(tmp_path)
+    path = tmp_path / "results_vos/eval_vos_streaming.py"
+    path.parent.mkdir()
+    path.write_text("raise AssertionError('wrong evaluator')")
+    with pytest.raises(RuntimeError, match="b920b5e"), runner._evaluator(tmp_path):
+        pytest.fail("unverified evaluator")
+
+
+@pytest.mark.parametrize("mode,which,size,alias", [
+    ("strict", "ema", 512, "davis"), ("chunk4", "raw", 1024, "lvos"), ("strict", "raw", 512, "sav"),
+])
+def test_forwarding(monkeypatch, mode, which, size, alias):
+    before = _hooks()
+    flags = ["--shard", "5/8", "--dataset", alias, "--mode", mode, "--which", which,
+             "--ckpt", "model 1.pt", "--out-dir=some dir", "--img-size", str(size),
+             "--video-subset-manifest", "sub set.json", "--rgb-norm=minus1_1",
+             "--stream-hmm-v4", "--no-device-frame-ring", "--protocol", "official"]
+
+    def main(argv):
+        assert argv == flags
+        parsed = ev.build_arg_parser().parse_args(argv)
+        assert parsed.datasets == {"davis": "davis2017", "lvos": "lvos_v2", "sav": "sav"}[alias]
+        assert parsed.img_size == size and parsed.out == Path("some dir")
+        assert parsed.shard == "5/8" and parsed.mode == mode and parsed.which == which
+        return 17
+
+    monkeypatch.setattr(ev, "main", main)
+    assert runner.main(["--pr2i-root", str(ROOT), "--g63b-mode=eager", *flags[:2],
+                        "--g63b-require-eligible", "--", *flags[2:]]) == 17
+    assert _hooks() == before
+
+
+def test_parser_and_help(capsys):
+    flags = ["--unknown", "ab c", "--datasets=davis2017,lvos_v2", "--out", "x"]
+    opts, forwarded = runner._parse_args(["--g63b-require-eligible", "--", *flags])
+    assert forwarded == flags and opts.g63b_mode == "cuda_graph" and opts.g63b_require_eligible
+    opts, forwarded = runner._parse_args(["--", *flags, "--g63b-mode", "off"])
+    assert forwarded == flags and opts.g63b_mode == "off"
+    with pytest.raises(SystemExit, match="2"):
+        runner.main(["--g63b-mode=oops"])
+    with pytest.raises(SystemExit) as exc:
+        runner.main(["--help"])
+    assert exc.value.code == 0
+    help_text = capsys.readouterr().out
+    for flag in ("--shard", "--g63b-mode", "--g63b-require-eligible", "--out-dir", "--certify-out-json",
+                 "--eval-resolution", "--which model"):
+        assert flag in help_text
+
+
+@pytest.mark.parametrize("size", [512, 1024])
+def test_walnut_aliases(size):
+    with runner._evaluator(ROOT):
+        parser = ev.build_arg_parser()
+        native = parser.parse_args(["--which", "raw", "--img-size", str(size)])
+        assert parser.parse_args(["--which=model", "--eval-resolution", str(size)]) == native
+        assert parser.parse_args(["--which", "model", f"--eval-resolution={size}"]) == native
+        assert parser.parse_args(["--img-size", "640"]).img_size == 640
+        assert parser.parse_args([]).which == "ema"
+        with pytest.raises(SystemExit):
+            parser.parse_args(["--eval-resolution", "640"])
+
+
+@pytest.mark.parametrize("flag", ["--merge-shards", "--merge-only"])
+def test_gpu_free_merge(tmp_path, monkeypatch, flag):
+    for rank in range(2):
+        shard = dict(config=dict(config_hash=ev.compute_config_hash({})), shard_idx=rank,
+                     num_shards=2, object_records=[], total_forwards=0)
+        (tmp_path / f"shard_{rank}_of_2.objects.json").write_text(json.dumps(shard))
+    monkeypatch.setattr(ev, "load_streaming_model", _unexpected)
+    monkeypatch.setattr(runner, "_provider", _unexpected)
+    monkeypatch.setattr(torch.cuda, "is_available", _unexpected)
+    expected = ev.merge_shard_outputs(tmp_path)
+    (tmp_path / "summary.json").unlink()
+    stats = tmp_path / "stats.json"
+    runner.main(["--g63b-require-eligible", "--g63b-stats-json", str(stats), "--", flag, str(tmp_path)])
+    assert json.loads((tmp_path / "summary.json").read_text()) == expected
+    result = json.loads(stats.read_text())
+    assert result["success"] and result["streams"] == result["models_loaded"] == result["steps"] == 0
+
+
+class Student(torch.nn.Module):
+    def __init__(self, iou=True):
+        super().__init__()
+        self.config = SimpleNamespace(preset_name="student", causal_temporal=True)
+        self.qm_refiner = SimpleNamespace(active_loop_k=2)
+        self.iou = iou
+        self.eval()
+
+    def forward(self, frames, prompt, return_aux=False):
+        # Distinct per-frame logits expose stale inputs and borrowed-buffer aliases.
+        mask = 2 * prompt[:, None] - 1 + frames[:, :, :1] * 1.2
+        occ = frames[:, :, 1, 0, 0, None]
+        out = dict(mask_logits=mask, occ_logits=occ, qm_coarse_logits=mask[..., ::4, ::4])
+        if self.iou:
+            out["mem_quality"] = dict(pred_iou=occ.sigmoid())
+        return out
+
+
+class FakeStream:
+    """A single mutable output and prompt, with a graph-like fixed address contract."""
+
+    def __init__(self, model, *, cuda_graph, dtype, k_mem, allow_live_repo):
+        assert allow_live_repo is True and k_mem == 16 and dtype is torch.float32
+        self.model = model
+        self.graph = cuda_graph
+        self._graphs = []
+        self.replays = self.steps = self.closed = 0
+        self.prompts = []
+        self.buffer = {}
+        self.prompt = None
+        self._engine = SimpleNamespace(
+            _snapshot_mutable_state=lambda: [], _anchor_ptr_sig=lambda: (self.prompt.data_ptr(),),
+            _prompt_area_t=None, phi0_in=None, m0_2ch_in=None, phi0_mid=None, m0_2ch_mid=None,
+            dec_state=SimpleNamespace(), kv_banks={0: SimpleNamespace(n_valid=0)})
+
+    @property
+    def graph_active(self):
+        return bool(self._graphs)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+    def reset(self, frame, prompt):
+        assert frame.shape[:2] == (1, 3) and prompt.shape[:2] == (1, 1)
+        self.prompts.append((frame.clone(), prompt.clone()))
+        if self.prompt is None:
+            self.prompt = torch.empty_like(prompt)
+            self._engine.phi0_in = self.prompt
+        self.prompt.copy_(prompt)
+        self.step_idx = 1
+        self._engine.kv_banks[0].n_valid = 0
+        if self.graph and not self._graphs:
+            self._graphs = [object() for _ in range(15)]
+        return self._out(frame)
+
+    def _out(self, frame):
+        result = self.model(frame[:, None], self.prompt)
+        if self.model.iou:
+            result["pred_iou"] = result.pop("mem_quality")["pred_iou"]
+        for k, v in result.items():
+            if k not in self.buffer:
+                self.buffer[k] = torch.empty_like(v)
+            self.buffer[k].copy_(v)
+        return self.buffer
+
+    def step(self, frame):
+        bank = self._engine.kv_banks[0]
+        assert bank.n_valid == min(14, self.step_idx - 1)
+        bank.n_valid = min(14, self.step_idx)
+        self.step_idx += 1
+        self.steps += 1
+        self.replays += int(self.graph)
+        return self._out(frame)
+
+    def close(self):
+        self.closed += 1
+        self._graphs.clear()
+
+
+@pytest.fixture
+def fake(monkeypatch):
+    model, streams = Student(), []
+
+    def build(*args, **kwargs):
+        streams.append(FakeStream(*args, **kwargs))
+        return streams[-1]
+
+    def load(path, *, which="ema", **kwargs):
+        return model, dict(which=which, ckpt_rgb_norm="minus1_1", ckpt_sha256="sha")
+
+    provider = SimpleNamespace(_PRESET="student", build_pr2i_128m_o1_cudagraph_streamer=build)
+    monkeypatch.setattr(runner, "_provider", lambda: provider)
+    monkeypatch.setattr(ev, "load_streaming_model", load)
+    return model, streams
+
+
+def _video(n=35, obj_starts=(0, 3, 15, 16), name="v", dataset="lvos_v2"):
+    mask = np.zeros((12, 23), dtype=bool)
+    mask[2:10, 4:14] = True
+    objs = tuple(ev.ObjectInferencePrompt(2 * i + 1, start, np.roll(mask, 4*i, axis=1))
+                 for i, start in enumerate(obj_starts))
+    return ev.VideoInferenceInput(
+        dataset, name, f"{dataset}:{name}", tuple(Path(name) / f"{i}.jpg" for i in range(n)),
+        tuple(str(i) for i in range(n)), mask.shape, tuple(range(n)), 6., objs, dataset != "sav")
+
+
+def _image(path):
+    return np.random.default_rng(int(path.stem) + 10 * len(path.parent.name)).integers(
+        0, 256, size=(12, 23, 3), dtype=np.uint8)
+
+
+@pytest.fixture
+def pixels(monkeypatch):
+    monkeypatch.setattr(ev, "load_rgb_image_u8", _image)
+
+
+def _factory(model, size=16, **opts):
+    cfg = ev.SlidingWindowConfig(img_size=size, window_size=16, mem_policy="recent_fifo", **opts)
+    return lambda: ev.SlidingWindowStreamingAdapter(model, cfg, device="cpu")
+
+
+def _assert_masks(actual, expected):
+    for view in ("indep_masks_packed", "merged_masks_packed", "hmm_indep_masks_packed",
+                 "hmm_merged_masks_packed"):
+        a, b = getattr(actual, view), getattr(expected, view)
+        if b is None:
+            assert a is None
+            continue
+        assert a.keys() == b.keys()
+        for oid in b:
+            assert a[oid].keys() == b[oid].keys()
+            for t in b[oid]:
+                np.testing.assert_array_equal(a[oid][t], b[oid][t])
+
+
+@pytest.mark.parametrize("mode", ["strict", "chunk4"])
+@pytest.mark.parametrize("norm,iou", [("imagenet", True), ("minus1_1", False), ("none", True)])
+def test_multiobject_delayed_entries_and_reuse(fake, pixels, mode, norm, iou):
+    model, streams = fake
+    model.iou = iou
+    a = _video(obj_starts=(0, 3, 15, 16, 34))
+    b = _video(12, (4, 7), "second", "sav")
+    factory = _factory(model, rgb_norm=norm, quality_source="pred_iou", occ_logit_offset=-0.3)
+    kwargs = dict(mode=mode, img_size=16, stream_hmm_v4=True, stream_logodds_merge=True,
+                  stream_inter_area=True, resize_policy="anisotropic_area", io_workers=1)
+    expected = [ev.infer_video(x, factory, **kwargs) for x in (a, b)]
+    report = runner._report(ROOT, "cuda_graph")
+    with runner._hooks(ev, "cuda_graph", True, report):
+        ev.load_streaming_model("ema.pt")
+        results = list(ev.iter_infer_videos_batched([a, b], factory, **kwargs))
+        repeat = ev.infer_video(a, factory, **kwargs)
+    stream, = streams
+    assert stream.closed == 1 and len(stream.prompts) == 12
+    assert report["eligible"] and report["streams"] == report["captures"] == 1
+    assert report["videos"] == 3 and report["graphs"] == 15
+    assert report["steps"] == report["replays"] == 2 * (34 + 31 + 19 + 18) + 7 + 4
+    assert repeat.frame_meta == results[0][1].frame_meta
+    _assert_masks(repeat, results[0][1])
+    for idx, res in results:
+        _assert_masks(res, expected[idx])
+        assert res.object_prompts == expected[idx].object_prompts
+        for oid, meta in res.frame_meta.items():
+            p = res.object_prompts[oid]
+            assert list(meta) == list(range(p + 1, len(res.frame_stems)))
+            for t, row in meta.items():
+                assert row.window_len == min(16, t - p + 1)
+                assert row.mem_indices == list(range(max(t - 14, p + 1), t))
+                assert (row.pred_iou is not None) == iou
+                native = expected[idx].frame_meta[oid][t]
+                for key in ("occ_prob", "q_score", "pred_iou", "hmm_v3b_p"):
+                    assert getattr(row, key) == getattr(native, key)
+    for (frame, mask), obj in zip(stream.prompts[:5], a.objects, strict=True):
+        raw = ev.resize_rgb_u8_to_square(_image(a.frame_paths[obj.prompt_frame_idx]), 16,
+                                         use_inter_area=True, resize_policy="anisotropic_area")
+        ref = raw.float().mul_(1 / 255)
+        if norm != "none":
+            ad = factory()
+            ref.sub_(ad._im_mean[0, 0]).mul_(ad._im_inv_std[0, 0])
+        assert torch.equal(frame[0], ref)
+        assert torch.equal(mask[0], ev.resize_mask_bool_to_square(obj.prompt_mask, 16))
+
+
+def test_long_sparse_track_with_multiple_geometries(fake, pixels, monkeypatch):
+    model, streams = fake
+    report = runner._report(ROOT, "eager")
+    preload = ev.preload_video_frames_u8
+    lengths = []
+
+    def bounded(paths, *args, **kwargs):
+        lengths.append(len(paths))
+        return preload(paths, *args, **kwargs)
+
+    monkeypatch.setattr(ev, "preload_video_frames_u8", bounded)
+    video = replace(_video(2003, (2,)), eval_frame_indices=(2, 7, 2002))
+    with runner._hooks(ev, "eager", True, report):
+        ev.load_streaming_model("raw.pt", which="raw")
+        result = ev.infer_video(video, _factory(model), img_size=16, io_workers=1)
+        for size in (32, 16):
+            ev.infer_video(_video(5, (0,)), _factory(model, size), img_size=size, io_workers=1)
+    assert max(lengths) <= runner._BLOCK and sum(lengths) == 2013
+    assert report["streams"] == 2 and report["steps"] == 2008
+    assert report["captures"] == report["replays"] == 0
+    assert [s.closed for s in streams] == [1, 1]
+    assert set(result.frame_meta[1]) == {7, 2002}
+    assert result.frame_meta[1][2002].mem_indices == list(range(1988, 2002))
+
+
+def test_iou_extraction():
+    mask = torch.zeros(1, 1, 1, 16, 16)
+    out = dict(mask_logits=mask, occ_logits=torch.ones(1, 1, 1), qm_coarse_logits=mask[..., ::4, ::4])
+    assert runner._extract(out)[2] is None
+    assert runner._extract(out)[3] is out["qm_coarse_logits"]
+    out["mem_quality"] = {"pred_iou": torch.tensor([[0.25]])}
+    assert runner._extract(out)[2].item() == 0.25
+    out["pred_iou"] = torch.tensor([[[0.5]]])
+    assert runner._extract(out)[2].item() == 0.5
+    with pytest.raises(ValueError, match="K=1"):
+        runner._extract(dict(out, mask_logits=mask.expand(1, 1, 2, 16, 16)))
+
+
+@pytest.mark.parametrize("phase", ["reset", "step", "commit", "close", "recapture"])
+def test_cleanup_on_failure(fake, pixels, tmp_path, monkeypatch, phase):
+    model, streams = fake
+    stats = tmp_path / "nested/rank.json"
+
+    def main(argv):
+        ev.load_streaming_model("student.pt")
+        ev.infer_video(_video(6, (0, 2)), _factory(model), img_size=16, io_workers=1)
+
+    def fail(*args, **kwargs):
+        raise RuntimeError(phase)
+
+    monkeypatch.setattr(ev, "main", main)
+    if phase == "commit":
+        monkeypatch.setattr(ev._StreamingVideoRunner, "commit_step_outputs", fail)
+    elif phase == "close":
+        close = FakeStream.close
+
+        def bad_close(self):
+            close(self)
+            fail()
+
+        monkeypatch.setattr(FakeStream, "close", bad_close)
+    elif phase == "recapture":
+        reset = FakeStream.reset
+
+        def recapture(self, *args):
+            self._graphs.clear()
+            return reset(self, *args)
+
+        monkeypatch.setattr(FakeStream, "reset", recapture)
+    else:
+        monkeypatch.setattr(FakeStream, phase, fail)
+    before = _hooks()
+    with pytest.raises(RuntimeError, match=phase):
+        runner.main(["--g63b-require-eligible", "--g63b-stats-json", str(stats)])
+    assert _hooks() == before
+    assert len(streams) == streams[0].closed == 1
+    assert not json.loads(stats.read_text())["success"]
+
+
+@pytest.mark.parametrize("mode", ["off", "eager", "cuda_graph"])
+def test_require_eligible_rejects_bad_checkpoint(fake, monkeypatch, mode):
+    student, streams = fake
+    student.config.causal_temporal = False
+    monkeypatch.setattr(ev, "main", lambda args: ev.load_streaming_model("incompatible.pt"))
+    before = _hooks()
+    with pytest.raises(RuntimeError, match="ineligible|off"):
+        runner.main(["--g63b-mode", mode, "--g63b-require-eligible"])
+    assert _hooks() == before and not streams
+
+
+def test_strict_loader_error_propagates(monkeypatch):
+    # A failed EMA load must never be retried as raw.
+    calls = []
+
+    def load(path, **kwargs):
+        calls.append(kwargs["which"])
+        raise KeyError("no EMA")
+
+    monkeypatch.setattr(ev, "load_streaming_model", load)
+    monkeypatch.setattr(ev, "main", lambda args: ev.load_streaming_model("raw.pt", which="ema"))
+    before = _hooks()
+    with pytest.raises(KeyError, match="no EMA"):
+        runner.main(["--g63b-require-eligible"])
+    assert calls == ["ema"] and _hooks() == before
+
+
+def test_provider_rejection_and_optional_fallback(fake, pixels, monkeypatch, tmp_path):
+    model, streams = fake
+    path = tmp_path / "side.json"
+
+    def reject(*args, **kwargs):
+        raise ValueError("not a clean 128M export")
+
+    def main(argv):
+        ev.load_streaming_model("wrong.pt")
+        return ev.infer_video(_video(4, (0,)), _factory(model), img_size=16, io_workers=1)
+
+    monkeypatch.setattr(ev, "main", main)
+    monkeypatch.setattr(runner, "_build_stream", reject)
+    with pytest.raises(RuntimeError, match="clean 128M"):
+        runner.main(["--g63b-require-eligible"])
+    result = runner.main(["--g63b-stats-json", str(path)])
+    report = json.loads(path.read_text())
+    assert not streams and len(result.frame_meta[1]) == 3
+    assert report["success"] and not report["eligible"] and "clean 128M" in report["fallback"]
+    assert runner.main(["--g63b-mode", "off"]).frame_meta == result.frame_meta
+
+
+@pytest.mark.parametrize("option", ["tta", "replay", "diagnostics"])
+def test_incompatible_options_fail_closed(fake, pixels, option):
+    model, streams = fake
+    factory = _factory(model, tta="hflip" if option == "tta" else "none",
+                       diag_occ_components=option == "diagnostics")
+    with pytest.raises(RuntimeError, match="sliding-window"), runner._hooks(
+            ev, "eager", True, runner._report(ROOT, "eager")):
+        ev.load_streaming_model("ckpt.pt")
+        ev.infer_video(_video(4, (0,)), factory, img_size=16,
+                       replay_mem_map={} if option == "replay" else None)
+    assert streams == []
+
+
+def test_direct_dispatch_checks_adapter_memory(fake, pixels):
+    model, streams = fake
+    cfg = ev.SlidingWindowConfig(img_size=16, window_size=8, mem_policy="recent_fifo")
+    with pytest.raises(RuntimeError, match="--window 16 --mem-policy recent_fifo"), runner._hooks(
+            ev, "eager", True, runner._report(ROOT, "eager")):
+        ev.load_streaming_model("ckpt.pt")
+        ev.infer_video(_video(4, (0,)), lambda: ev.SlidingWindowStreamingAdapter(model, cfg), img_size=16)
+    assert not streams
+
+
+def test_atomic_stats_cleanup(tmp_path, monkeypatch):
+    stats = tmp_path / "rank.json"
+    stats.write_text('{"old": true}')
+    before = _hooks()
+    monkeypatch.setattr(ev, "main", lambda argv: None)
+    real_replace = runner.os.replace
+    calls = []
+
+    def check(src, dst):
+        assert src != dst and src.parent == dst.parent and dst == stats
+        assert json.loads(dst.read_text()) == {"old": True}
+        assert json.loads(src.read_text())["success"]
+        calls.append(src)
+        if len(calls) == 1:
+            raise OSError("disk failure")
+        real_replace(src, dst)
+
+    monkeypatch.setattr(runner.os, "replace", check)
+    with pytest.raises(OSError, match="disk failure"):
+        runner.main(["--g63b-stats-json", str(stats)])
+    assert list(tmp_path.iterdir()) == [stats] and _hooks() == before
+    runner.main(["--g63b-stats-json", str(stats)])
+    assert len(calls) == 2 and json.loads(stats.read_text())["version"] == "v2"
+    assert list(tmp_path.iterdir()) == [stats]
+
+
+@pytest.mark.parametrize("name", ["summary.json", "per_frame.jsonl", "shard_1_of_2.objects.json"])
+def test_protect_official_outputs(name, tmp_path):
+    with pytest.raises(ValueError, match="separate"):
+        runner.main(["--g63b-stats-json", str(tmp_path / name)])
+
+
+@pytest.mark.parametrize("sidecar", ["--g63b-stats-json", "--certify-out-json"])
+@pytest.mark.parametrize("flag", ["--ckpt", "--val-manifest", "--val-blocklist",
+                                  "--video-subset-manifest", "--replay-mem-jsonl"])
+def test_protect_inputs(tmp_path, monkeypatch, sidecar, flag):
+    monkeypatch.setattr(ev, "main", _unexpected)
+    monkeypatch.setattr(runner, "certify_runner", _unexpected)
+    source = tmp_path / ("student.pt" if flag == "--ckpt" else "input.json")
+    original = b"\x80\x04checkpoint" if flag == "--ckpt" else b'{"keep": 1}\n'
+    source.write_bytes(original)
+    link = tmp_path / "link.json"
+    link.symlink_to(source)
+    hardlink = tmp_path / "hardlink.json"
+    hardlink.hardlink_to(source)
+    extra = [] if flag == "--ckpt" else ["--ckpt", "model.pt"]
+    for dest in (source, link, hardlink):
+        with pytest.raises(ValueError, match="separate"):
+            runner.main([sidecar, str(dest), "--", *extra, f"{flag}={source}", "--out", str(tmp_path)])
+        assert source.read_bytes() == dest.read_bytes() == original
+        assert link.is_symlink()
+
+
+@pytest.mark.parametrize("bad", [["--unknown-option"], ["--img-size", "oops"], ["--which", "bad"],
+                                 ["--g63b-mode=bad"], ["--help"], ["--ckpt"]])
+def test_bad_cli_never_writes_sidecars(tmp_path, bad):
+    ckpt, val = tmp_path / "student.pt", tmp_path / "val.json"
+    ckpt.write_bytes(b"\x00checkpoint")
+    val.write_bytes(b'{"shards": []}\n')
+    stats, cert = tmp_path / "stats.json", tmp_path / "cert.json"
+    for dest in (ckpt, val, stats):
+        with pytest.raises(SystemExit):
+            runner.main(["--g63b-stats-json", str(dest), "--certify-out-json", str(cert),
+                         "--ckpt", str(ckpt), "--val-manifest", str(val), *bad])
+        assert ckpt.read_bytes() == b"\x00checkpoint"
+        assert val.read_bytes() == b'{"shards": []}\n'
+        assert not stats.exists() and not cert.exists()
+
+
+def test_missing_native_arguments_and_invalid_shard_skip_stats(tmp_path):
+    stats = tmp_path / "stats.json"
+    with pytest.raises(SystemExit):
+        runner.main(["--g63b-stats-json", str(stats), "--ckpt", "student.pt"])
+    with pytest.raises(ValueError, match="shard"):
+        runner.main(["--g63b-stats-json", str(stats), "--shard", "2/2"])
+    assert not stats.exists()
+
+
+@pytest.mark.parametrize("filename,payload", [("weights.pt", b"{}"), ("bad.json", b"\xffbinary")])
+def test_protect_existing_artifacts(tmp_path, filename, payload):
+    artifact = tmp_path / filename
+    artifact.write_bytes(payload)
+    stats = tmp_path / "stats.json"
+    for args in (["--g63b-stats-json", str(artifact)],
+                 ["--g63b-stats-json", str(stats), "--certify-out-json", str(artifact)]):
+        with pytest.raises(ValueError, match="non-JSON"):
+            runner.main([*args, "--ckpt", "student.pt"])
+        assert artifact.read_bytes() == payload and not stats.exists()
+
+
+@pytest.mark.parametrize("flags,name", [
+    ([], "summary.json"), (["--protocol", "both"], "internal/per_frame.jsonl"),
+    (["--shard", "1/2"], "shard_1_of_2.objects.json"), (["--shard", "0/2"], "per_frame.shard_0_of_2.jsonl"),
+    (["--merge-shards", "."], "summary.json"),
+])
+def test_native_output_cannot_overwrite_input(tmp_path, monkeypatch, flags, name):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(ev, "main", _unexpected)
+    ckpt = tmp_path / "student.pt"
+    ckpt.write_bytes(b"keep")
+    output = tmp_path / name
+    output.parent.mkdir(exist_ok=True)
+    output.symlink_to(ckpt)
+    with pytest.raises(ValueError, match="separate"):
+        runner.main(["--g63b-stats-json", "stats.json", "--ckpt", str(ckpt), "--out-dir", ".", *flags])
+    assert ckpt.read_bytes() == b"keep" and not Path("stats.json").exists()
+
+
+@pytest.fixture
+def davis(tmp_path):
+    """Small real PR-2I validation split, including a locked subset and native PNG labels."""
+    data = tmp_path / "davis2017/DAVIS"
+    split = data / "ImageSets/2017/val.txt"
+    split.parent.mkdir(parents=True)
+    split.write_text("first\nsecond\n")
+    entries = []
+    for name, count in (("first", 1), ("second", 2)):
+        jpeg = data / "JPEGImages/Full-Resolution" / name
+        png = data / "Annotations/Full-Resolution" / name
+        for directory in (jpeg, png):
+            directory.mkdir(parents=True)
+        labels = np.zeros((12, 23), np.uint8)
+        labels[1:10, 2:9] = 1
+        if count == 2:
+            labels[4:8, 12:18] = 3
+        for t in range(6):
+            Image.fromarray(_image(jpeg / f"{t}.jpg")).save(jpeg / f"{t:05d}.jpg")
+            Image.fromarray(np.roll(labels, t, axis=1)).save(png / f"{t:05d}.png")
+        entries.append(dict(recording_key=f"davis2017:{name}", n_objects=count, n_scored_frames=5*count))
+    (tmp_path / "meta.json").write_text(json.dumps(dict(clips=[dict(dataset="davis2017", **e) for e in entries])))
+    val = tmp_path / "val.json"
+    val.write_text(json.dumps(dict(shards=[dict(path=".")])))
+    val.with_suffix(".sha256").write_text(runner._sha(val))
+    subset = tmp_path / "subset.json"
+    subset.write_text(json.dumps(dict(videos=entries, source_val_manifest_sha256=runner._sha(val),
+                                      canonical_subset_sha256=ev.compute_subset_manifest_sha256(entries))))
+    return ["--ckpt", "student.pt", "--which", "raw", "--dataset", "davis", "--data-root", str(tmp_path),
+            "--val-manifest", str(val), "--video-subset-manifest", str(subset), "--stream-hmm-v4",
+            "--window", "16", "--mem-policy", "recent_fifo", "--device", "cpu",
+            "--score-workers", "1", "--img-size", "16"]
+
+
+@pytest.mark.parametrize("mode", ["eager", "cuda_graph"])
+@pytest.mark.parametrize("window,policy", [(8, "recent_fifo"), (16, "quality"), (8, "quality")])
+def test_window_and_memory_eligibility(fake, davis, tmp_path, mode, window, policy):
+    _, streams = fake
+    stats = tmp_path / "stats.json"
+    args = ["--g63b-mode", mode, "--g63b-stats-json", str(stats), *davis,
+            "--window", str(window), "--mem-policy", policy, "--shard", "0/2", "--out", str(tmp_path)]
+    message = "G63B O(1) requires --window 16 --mem-policy recent_fifo"
+    with pytest.raises(RuntimeError) as exc:
+        runner.main(["--g63b-require-eligible", *args])
+    assert message in str(exc.value)
+    shard = tmp_path / "shard_0_of_2.objects.json"
+    assert not shard.exists() and not (tmp_path / "per_frame.shard_0_of_2.jsonl").exists()
+    runner.main(args)
+    report = json.loads(stats.read_text())
+    assert report["success"] and not report["eligible"] and report["fallback"] == message
+    assert not streams
+    cfg = json.loads(shard.read_text())["config"]
+    assert cfg["streaming_engine"] == "sliding_window"
+    assert cfg["window_size"] == window and cfg["mem_policy"] == policy
+    assert cfg.pop("config_hash") == ev.compute_config_hash(cfg)
+
+
+def test_stream_build_fallback_merges_with_off(fake, davis, tmp_path, monkeypatch):
+    def reject(ad, graph):
+        raise ValueError("unsupported stream")
+
+    monkeypatch.setattr(runner, "_build_stream", reject)
+    for rank, mode in enumerate(("off", "cuda_graph")):
+        runner.main(["--g63b-mode", mode, *davis, "--shard", f"{rank}/2", "--out", str(tmp_path)])
+    cfg = ev.merge_shard_outputs(tmp_path)["config"]
+    assert cfg["cohort_verified"] and cfg["streaming_engine"] == "sliding_window"
+
+
+@pytest.mark.parametrize("mode", ["eager", "cuda_graph"])
+def test_native_merge_rejects_mixed_engines(fake, davis, tmp_path, mode):
+    def run(rank, engine):
+        runner.main(["--g63b-mode", engine, *davis, "--shard", f"{rank}/2", "--out", str(tmp_path)])
+        cfg = json.loads((tmp_path / f"shard_{rank}_of_2.objects.json").read_text())["config"]
+        assert cfg.pop("config_hash") == ev.compute_config_hash(cfg)
+        return cfg
+
+    native = run(0, "off")
+    stateful = run(1, mode)
+    assert native.pop("streaming_engine") == "sliding_window"
+    assert stateful.pop("streaming_engine") == "g63b_o1_stateful"
+    assert native == stateful
+    with pytest.raises(ValueError, match="Config hash mismatch"):
+        ev.main(["--merge-shards", str(tmp_path)])
+    with pytest.raises(ValueError, match="Config hash mismatch"):
+        runner.main(["--merge-shards", str(tmp_path)])
+    assert not (tmp_path / "summary.json").exists()
+    run(0, "cuda_graph" if mode == "eager" else "eager")
+    ev.main(["--merge-shards", str(tmp_path)])
+    cfg = json.loads((tmp_path / "summary.json").read_text())["config"]
+    assert cfg["cohort_verified"] and cfg["streaming_engine"] == "g63b_o1_stateful"
+
+
+def test_real_sharding_scoring_and_parity(fake, davis, tmp_path):
+    _, streams = fake
+    arms = {}
+    before = _hooks()
+    for mode in ("eager", "cuda_graph", "off"):
+        out = tmp_path / mode
+        for rank in range(2):
+            stats = out / f"rank{rank}.json"
+            flags = ["--g63b-require-eligible"] if mode != "off" else []
+            runner.main(["--g63b-mode", mode, *flags, "--g63b-stats-json", str(stats), "--",
+                         *davis, "--shard", f"{rank}/2", "--out-dir", str(out)])
+            report = json.loads(stats.read_text())
+            assert report["success"] and report["which"] == "raw"
+            if mode != "off":
+                assert report["eligible"] and report["rgb_norm"] == "minus1_1"
+                assert report["videos"] == report["streams"] == 1
+                assert report["steps"] == 5 * report["resets"]
+        runner.main(["--merge-shards", str(out)])
+        rows = [json.loads(line) for line in (out / "per_frame.jsonl").read_text().splitlines()]
+        summary = json.loads((out / "summary.json").read_text())
+        assert len(rows) == 15 and summary["schema_version"] == 1
+        assert all({"j", "f", "jf", "jf_merged", "q_score", "hmm_v3b_p"} <= row.keys() for row in rows)
+        cfg = summary["config"]
+        assert cfg["cohort_verified"] and cfg["merged_from_shards"] == 2
+        assert cfg.pop("streaming_engine") == ("sliding_window" if mode == "off" else "g63b_o1_stateful")
+        del cfg["config_hash"]
+        ds = summary["datasets"]["davis2017"]
+        for view in ("merged", "independent", "hmm_v3b_independent", "hmm_v3b_merged"):
+            assert ds[view]["n_scored_frames"] == 15 and 0 <= ds[view]["J_and_F"] <= 1
+        for key in ("max_shard_wall_s", "total_shard_wall_s"):
+            del cfg[key]
+        arms[mode] = rows, summary
+    assert _hooks() == before and len(streams) == 4 and all(s.closed == 1 for s in streams)
+    assert arms["cuda_graph"] == arms["eager"] == arms["off"]
+
+
+def test_certification_calculation_and_parity_failure():
+    row = dict(metrics={"J": 0.6}, per_frame_sha256="a", cohort={"n_videos": 2},
+               max_shard_wall_s=3., total_shard_wall_s=4.)
+    arms = {"eager": dict(row, max_shard_wall_s=6.), "cuda_graph": row,
+            "off": dict(row, max_shard_wall_s=12., per_frame_sha256="b")}
+    speed, projection = runner._compare_arms(arms)
+    assert speed == {"off": 4., "eager": 2.}
+    assert projection["wall_s"]["cuda_graph"] == 4 * 325 / 16
+    arms["eager"]["per_frame_sha256"] = "changed"
+    with pytest.raises(RuntimeError, match="parity"):
+        runner._compare_arms(arms)
+
+
+@pytest.mark.parametrize("bad", [["--window", "8"], ["--mem-policy", "quality"]])
+def test_certification_rejects_incompatible_memory(tmp_path, bad):
+    stats, cert = tmp_path / "stats.json", tmp_path / "cert.json"
+    with pytest.raises(ValueError, match="--window 16 --mem-policy recent_fifo"):
+        runner.main(["--ckpt", "student.pt", "--certify-out-json", str(cert),
+                     "--g63b-stats-json", str(stats), *bad])
+    assert not stats.exists() and not cert.exists()
+
+
+def test_certification_cli(fake, davis, monkeypatch, tmp_path):
+    from gb300_speedup_lab.walnut_h4k4_lab import run_g63b_certify_128m_ckpt as cert
+
+    monkeypatch.setattr(cert, "_environment", lambda: (torch.device("cpu"), {"gpu": "simulated"}))
+    monkeypatch.setattr(cert, "files_sha256", lambda *a: dict(module="m", tests="t", checkpoint="sha"))
+    monkeypatch.setattr(cert, "_stream_case", lambda *a: {"frames": 64, "replays": 64})
+    monkeypatch.setattr(runner._provider(), "_VERSION", "v2", raising=False)
+    benchmark = runner._benchmark_arm
+    scratch = set()
+
+    def checked_arm(ev, root, argv, folder, mode, checkpoint_sha):
+        parent = folder.parent.resolve()
+        assert parent.is_relative_to("/home") and parent.is_dir()
+        scratch.add(parent)
+        return benchmark(ev, root, argv, folder, mode, checkpoint_sha)
+
+    monkeypatch.setattr(runner, "_benchmark_arm", checked_arm)
+    davis[davis.index("--device") + 1] = "auto"
+    davis[davis.index("--which") + 1] = "model"
+    dest = tmp_path / "cert.json"
+    runner.main(["--certify-out-json", str(dest), "--", *davis])
+    assert len(scratch) == 1 and not scratch.pop().exists()
+    result = json.loads(dest.read_text())
+    assert result["passed"] and result["stale_sections"] == [] and result["version"] == "v2"
+    assert result["which"] == "raw"
+    assert result["files_sha256"]["tests"] == runner._sha(Path(__file__))
+    assert result["parity_gate_1"]["identical_metrics"]
+    assert result["parity_gate_2"]["frames"] == 6
+    assert result["parity_gate_2"]["max_abs"]["qm_coarse_logits"] == 0
+    assert result["projection_8x_b300_325v"]["gpus"] == 8
+    assert all(len(row["ranks"]) == 2 for row in result["davis_2_shard"].values())
+
+
+def test_real_g63b_cpu_interleaved_vs_isolated(pixels, monkeypatch):
+    """Check the actual G28 state buffers, including distinct eager prefix lengths."""
+    g = runner._provider()
+    with torch.random.fork_rng(devices=[]):
+        torch.random.default_generator.manual_seed(68)
+        student = g._student("cpu", 64).eval().requires_grad_(False)
+    monkeypatch.setattr(ev, "load_streaming_model", lambda *a, **kw: (student, {}))
+    monkeypatch.setattr(runner, "_BLOCK", 3)
+    before = tuple(student._load_state_dict_post_hooks)
+    factory = _factory(student, 64, dtype="float32", rgb_norm="minus1_1")
+    video = _video(5, (0, 1))
+    report = runner._report(ROOT, "eager")
+    with runner._hooks(ev, "eager", True, report):
+        ev.load_streaming_model("in-memory")
+        together = ev.infer_video(video, factory, img_size=64, stream_hmm_v4=True, io_workers=1)
+        for obj in video.objects:
+            alone = ev.infer_video(replace(video, objects=(obj,)), factory,
+                                   img_size=64, stream_hmm_v4=True, io_workers=1)
+            oid = obj.object_id
+            assert together.frame_meta[oid] == alone.frame_meta[oid]
+            for view in ("indep_masks_packed", "hmm_indep_masks_packed"):
+                for t, expected in getattr(alone, view)[oid].items():
+                    np.testing.assert_array_equal(getattr(together, view)[oid][t], expected)
+    assert tuple(student._load_state_dict_post_hooks) == before
+    assert report["steps"] == 14 and report["streams"] == 1 and report["resets"] == 4
