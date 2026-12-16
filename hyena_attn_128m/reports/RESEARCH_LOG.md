@@ -4522,3 +4522,18 @@ _(Live Fleet — Host 1 `acorn` upgrading & rebooting onto `7.0.0-48-generic` af
   - `ema_soup_candidates/power_s015.ckpt`: `37d06a6253eae7394c5979ba26fb1b3429e570ffca746ae1fc149bb13b4105af`
   - `ema_soup_candidates/power_s02.ckpt`: `dea9287ed2dacb447ae4a41e775fe1be265ccda23b7fc001650bcd4b65abc5f5`
   - `ema_soup_candidates/swa_90.ckpt`: `91a97deb619c0d218e7ccfae7d27f1983eb1185e0f0329f235271746d57f2394`
+
+### Finding #429: `cashew_a #540` (`R182`, `6h 2G` Wave-50 Gen-7 `#536` S2 `l2sp=0.10 s7007`) — `5-DS = 79.6982%` (`D17 = 83.2560%`, `AL2 = 79.4041%`, Donor `#2` for Gen-7 `#536` Soup!)
+- **Run**: `cashew.stratabaremetal.com:/home/catid/distill_vos_env/runs/r182_w50_vnorm_47a_s2_r536_l2sp010_6h_s7007_2g` (`EC=0`, `12,408` steps / `99,264` clips, `4.60 c/s`, `ssr=1`, `502` rows, `0` NaN/Inf, `5/5` ckpts `Wave-47A strict=True OK`, `129,019,634` params, `1,547` keys, `0` non-finite).
+- **Results (`winner=power_s015 @12,408`, `best_sel=80.058%`, NO step divergence — `best.ckpt` and `last.ckpt` both `@12,408`)**:
+  - **`5-DS = 79.6982%`** | `3-STD = 78.7148%` | `D17 = 83.2560%` | `MOSE = 68.6581%` | `YT = 84.2304%` | `AL1 = 82.9423%` | `AL2 = 79.4041%` | `fps5 = 26.53`.
+- **Verbatim 9/9 SHA-256**:
+  - `best.ckpt` (`@12,408`): `ab8588de4788ae615a88970399f39a27ae999d3bb12bdb826892dc4ca42a7148`
+  - `last.ckpt` (`@12,408`): `0f1b6d98a4814510b480424be8e2aa13cc761f6b1b4db365396cd8842b1bc330`
+  - `summary.json`: `18492f82fa60ac3ccfba809b4acd8be0d65a27f34ae7667f1079e73b119897f9`
+  - `resolved_config.json`: `3d2b91971e5fa57cc5b6458ba7a45a7b651134e4de06ce2e048b6c2ec7fef1ba`
+  - `effective_config.yaml`: `8a99781fa3cb23f35fa68aa41d8b05834a40595077bdf84c9f4f3b7b8ac4aa95`
+  - `metrics.jsonl`: `0f9e824a0cbef1429d856688b61f23edeb174caa32e5df30cdce3b5905aa3af3`
+  - `ema_soup_candidates/power_s015.ckpt`: `2c5137441bd07d6c78b8b15006f0ad2b1ef4a7df20ee8fcd9c53bf6bc425daf6`
+  - `ema_soup_candidates/power_s03.ckpt`: `7df49ba75efafd92c5e90f973f35c3d18e11fe75ebb9b125951dd4f4846d827e`
+  - `ema_soup_candidates/swa_90.ckpt`: `7c7e09a934a1ed0304ec9a3d66450da7a7447bb1d6e1844f28b41491876deee6`
