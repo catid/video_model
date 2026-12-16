@@ -4537,3 +4537,15 @@ _(Live Fleet — Host 1 `acorn` upgrading & rebooting onto `7.0.0-48-generic` af
   - `ema_soup_candidates/power_s015.ckpt`: `2c5137441bd07d6c78b8b15006f0ad2b1ef4a7df20ee8fcd9c53bf6bc425daf6`
   - `ema_soup_candidates/power_s03.ckpt`: `7df49ba75efafd92c5e90f973f35c3d18e11fe75ebb9b125951dd4f4846d827e`
   - `ema_soup_candidates/swa_90.ckpt`: `7c7e09a934a1ed0304ec9a3d66450da7a7447bb1d6e1844f28b41491876deee6`
+
+### Finding #430: `gen7_r536_local_v1` (`3` Pre-Registered Gen-7 `#536` WiSE-FT / S2 Soups on `cashew`) — ALL-TIME RECORD ANNIHILATION: `gen7_wise_536_539_eq = 80.1834%` `5-DS` & `79.3340%` `3-STD` (ALL `3/3` BEAT `80.0567%`!)
+- **Location**: `cashew.stratabaremetal.com:/home/catid/distill_vos_env/soups/gen7_r536_local_v1/` (`100%` local FP32 linear average, `129,019,634` params, `Wave-47A strict=True`, `1,547` keys, `0` non-finite, atomic save, `2G` DDP bf16 5-DS eval).
+- **Results (ALL `3/3` SOUPS SMASH PREVIOUS `#1` WR `80.0567%`!)**:
+  1. **`gen7_wise_536_539_eq`** (`1/2 (#536_raw + #539_p015)`): **`5-DS = 80.1834%` (NEW `#1` ALL-TIME WR!)** | **`3-STD = 79.3340%` (WR!)** | `D17 = 83.4496%` | `MOSE = 69.9648%` | `YT = 84.5876%` | **`AL1 = 83.3467%` (WR!)** | `AL2 = 79.5682%` (`907.2s`).
+  2. **`gen7_wise_s1_s2_eq`** (`1/3 (#536_raw + #539_p015 + #540_p015)`): **`5-DS = 80.1152%` (`#2` ALL-TIME!)** | `3-STD = 79.2205%` | `D17 = 83.6495%` | `MOSE = 69.3327%` | `YT = 84.6793%` | `AL1 = 83.3437%` | **`AL2 = 79.5708%` (WR!)** (`906.4s`).
+  3. **`gen7_soup2_s2_eq`** (`1/2 (#539_p015 + #540_p015)`): **`5-DS = 80.0767%` (`#3` ALL-TIME!)** | `3-STD = 79.1876%` | `D17 = 83.7826%` | `MOSE = 69.0309%` | **`YT = 84.7493%` (WR!)** | `AL1 = 83.2709%` | `AL2 = 79.5496%` (`970.9s`).
+- **Verbatim SHA-256**:
+  - `gen7_wise_536_539_eq.ckpt`: `afce75467c4c9cd2879d29010866e6bcbb5696f5e51e740f040d7fa5dcd6fbab`
+  - `gen7_wise_s1_s2_eq.ckpt`: `cf04f2ad1a4870451103ab92922fe4e6e5a00e4e4c071ea992129e5c4f0f0764`
+  - `gen7_soup2_s2_eq.ckpt`: `1cecb39c2e36eaeceaca6db2e2ee0161b9f96d5bfd9d56a3880ed6f8cb964318`
+  - `summary.json`: `a6163832c579117b9574022a268a335d2796c86e8fee61f348e359534213781c`
