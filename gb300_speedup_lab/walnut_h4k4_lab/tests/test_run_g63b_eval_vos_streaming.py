@@ -12,11 +12,13 @@ from PIL import Image
 import pytest
 import torch
 
-import run_g63b_eval_vos_streaming as runner
-from results_vos import eval_vos_streaming as ev
+with pytest.MonkeyPatch.context() as _imports:
+    _imports.syspath_prepend(str(Path(__file__).resolve().parents[1]))
+    import run_g63b_eval_vos_streaming as runner
 
-
-ROOT = Path(ev.__file__).resolve().parents[1]
+ROOT = runner._discover_root(None)
+with runner._evaluator(ROOT) as ev:
+    assert Path(ev.__file__).resolve().parents[1] == ROOT
 
 
 def _unexpected(*args, **kwargs):
@@ -45,8 +47,8 @@ def _hooks():
 def test_root_discovery_and_pin(tmp_path, monkeypatch):
     assert runner._discover_root(None) == runner._discover_root(ROOT / "src") == ROOT
     monkeypatch.setattr(sys, "path", [])
-    monkeypatch.setattr(runner, "_DEFAULT_ROOT", ROOT)
-    assert runner._discover_root(None) == ROOT
+    assert runner._discover_root(None) == runner._REPO.parent / "cache/walnut_pr2j_v7_src"
+    assert runner._sha(Path(ev.__file__)) == runner._EVAL_SHA256 == "5770aa780eaa3d3cb1e9efdd30f77078660c4b641cfb8a926ad8e0192905903c"
     with pytest.raises(ValueError, match="pr2i-root"):
         runner._discover_root(tmp_path)
     path = tmp_path / "results_vos/eval_vos_streaming.py"
@@ -780,3 +782,42 @@ def test_real_g63b_cpu_interleaved_vs_isolated(pixels, monkeypatch):
                     np.testing.assert_array_equal(getattr(together, view)[oid][t], expected)
     assert tuple(student._load_state_dict_post_hooks) == before
     assert report["steps"] == 14 and report["streams"] == 1 and report["resets"] == 4
+
+
+def test_infer_video_512_mid_video_failure_cleans_corr_pool(monkeypatch):
+    import threading
+    g = runner._provider()
+    student = g._student("cpu", 64).eval().requires_grad_(False)
+    monkeypatch.setattr(ev, "load_streaming_model", lambda *a, **kw: (student, {}))
+    monkeypatch.setattr(runner, "_BLOCK", 2)
+    factory = _factory(student, 512, dtype="float32", rgb_norm="minus1_1")
+    video = _video(4, (0,))
+    report = runner._report(ROOT, "eager")
+    orig_preload = ev.preload_video_frames_u8
+    calls = {"n": 0}
+    seen = {}
+
+    def _preload_then_boom(paths, img_size, **kwargs):
+        calls["n"] += 1
+        if calls["n"] >= 2:
+            raise RuntimeError("mid-video failure")
+        return [torch.zeros((3, img_size, img_size), dtype=torch.uint8) for _ in paths]
+
+    orig_cls = ev._StreamingVideoRunner
+
+    def _wrapped_runner(*args, **kwargs):
+        r = orig_cls(*args, **kwargs)
+        seen["runner"] = r
+        return r
+
+    with runner._hooks(ev, "eager", True, report):
+        ev.load_streaming_model("in-memory")
+        monkeypatch.setattr(ev, "_StreamingVideoRunner", _wrapped_runner)
+        monkeypatch.setattr(ev, "preload_video_frames_u8", _preload_then_boom)
+        with pytest.raises(RuntimeError, match="mid-video failure"):
+            ev.infer_video(video, factory, img_size=512, stream_hmm_v4=True, io_workers=1)
+    r = seen["runner"]
+    assert r._corr_pool is None
+    assert len(r._corr_frame_cache) == 0
+    assert len(r._pair_corr_cache) == 0
+    assert not any(t.name.startswith("vos-corr") for t in threading.enumerate())

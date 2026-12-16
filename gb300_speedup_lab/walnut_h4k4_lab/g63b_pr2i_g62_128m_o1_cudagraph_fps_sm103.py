@@ -1,7 +1,7 @@
 """G63B-PR2I-G62-128M-O1-CUDAGraph-FPS-SM103 v2.
 
-Put the pinned PR-2I src on PYTHONPATH. The benchmark uses the marker-free
-sim_live_walnut_pr2i checkout and --bench --warmup 32 --iters 128.
+Put the patched PR-2J-v7 src on PYTHONPATH or use the cached mirror.
+Run the benchmark with --bench --warmup 32 --iters 128.
 
     with build_pr2i_128m_o1_cudagraph_streamer(student.eval()) as stream:
         prompt_output = stream.reset(rgb0, mask0)
@@ -42,8 +42,7 @@ _TESTS = _MODULE.parent / "tests" / ("test_" + _MODULE.name)
 _REPO = _MODULE.parents[2]
 _ROOT = _REPO.parent
 _WORK = _ROOT / "cache/tmp_g63b"
-_SIM = _WORK / "sim_live_walnut_pr2i"
-_SRC = _ROOT / "cache/walnut_pr2i_src/src"
+_SRC = _ROOT / "cache/walnut_pr2j_v7_src/src"
 BENCH_JSON = _ROOT / "walnut_h4k4_runs/g63b_pr2i_g62_128m_o1_cudagraph_fps_gb300_bench.json"
 _PRESET = "corrgdn2_2h2g4a_asym_mfbank_fast2tap_v2_slimb_hprefp8_ic2_2048_l8"
 _SEED = 6362
@@ -53,7 +52,7 @@ _TARGETS = {512: (225, 4.44), 1024: (85, 11.76)}
 if __name__ == "__main__":
     sys.path.insert(0, str(_REPO))
     if importlib.util.find_spec("second_opt") is None:
-        sys.path.insert(0, str(_SIM / "src" if (_SIM / "src").is_dir() else _SRC))
+        sys.path.insert(0, str(_SRC))
 
 from gb300_speedup_lab.walnut_h4k4_lab import g62_pr2i_stage3_realsoup_repin_sm103 as g62
 
@@ -76,7 +75,7 @@ def _provider():
 def _eval_path(root):
     path = root.parent / "results_vos/eval_vos_streaming.py"
     g62.g57.g55._check_digest("PR-2I evaluator", path,
-                              "59e2f02bfe918ec32b88988fca10c90dae511ddb9d815649496cde7df720bcb7")
+                              "5770aa780eaa3d3cb1e9efdd30f77078660c4b641cfb8a926ad8e0192905903c")
     return path
 
 
@@ -736,8 +735,7 @@ def _environment():
                     TMPDIR=str(_WORK))
     if any(os.environ.get(k) != v for k, v in expected.items()):
         raise RuntimeError("use the guarded GPU1 benchmark environment")
-    if _verify() != _SIM / "src":
-        raise RuntimeError("benchmark requires sim_live_walnut_pr2i/src on PYTHONPATH")
+    _verify()
     if torch.cuda.device_count() != 1 or torch.cuda.get_device_capability() != (10, 3):
         raise RuntimeError("benchmark requires a single visible GB300")
     return dict(gpu=torch.cuda.get_device_name(), capability=list(torch.cuda.get_device_capability()),
@@ -749,7 +747,7 @@ def _hygiene():
         raise RuntimeError("tests must postdate implementation")
     if subprocess.check_output(["git", "diff", "--name-only", "HEAD"], cwd=_REPO):
         raise RuntimeError("tracked files changed")
-    if any(next(p.rglob("*.pyc"), None) for p in (_REPO, _WORK, _SRC)):
+    if any(next(p.rglob("*.pyc"), None) for p in (_REPO, _WORK, _verify())):
         raise RuntimeError("unexpected bytecode")
 
 

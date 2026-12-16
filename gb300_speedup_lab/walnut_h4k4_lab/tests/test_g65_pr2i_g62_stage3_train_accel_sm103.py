@@ -1,16 +1,21 @@
 """Release, objective, training and graph regression tests for G65."""
 from __future__ import annotations
 
+from datetime import timedelta
 import gc
 import importlib.util
+import json
+import math
 import os
 from pathlib import Path
+import socket
 from unittest.mock import patch
 
 import pytest
 import torch
+import torch.distributed as dist
 
-_SRC = Path(__file__).resolve().parents[4] / "cache/walnut_pr2i_src/src"
+_SRC = Path(__file__).resolve().parents[4] / "cache/walnut_pr2j_v7_src/src"
 _GPU = os.environ.get("G65_TEST_DEVICE") != "cpu" and torch.cuda.is_available()
 with pytest.MonkeyPatch.context() as _imports:
     if importlib.util.find_spec("second_opt") is None:
@@ -36,11 +41,14 @@ def isolate():
 
 
 def test_pin_and_release_policy(monkeypatch):
-    assert g._VERSION == "v3"
+    assert g._VERSION == "v4"
     assert g._COMMIT == "b920b5e87d2b0d5c9c77d8aea907c2b636063322"
     assert len(g.g62.verify_pr2i_stage3_hashes()) == 102
-    g._verify()
-    if g.g61._source() != _SRC:
+    assert g._SRC == _SRC
+    g._verify(allow_live_repo=True)
+    if g.g61._source() == _SRC:
+        g._verify(allow_live_repo=False)
+    else:
         with pytest.raises(RuntimeError, match="disabled"):
             g._verify(False)
     original = g.g62.g57._sha
@@ -107,12 +115,16 @@ def test_validity_and_void_match_g62():
     teacher, student = ProbeTeacher(), tiny().eval()
     with torch.random.fork_rng(devices=[]), g.g62.build_pr2i_realsoup_stage3_bridge(
             teacher, student, fast=False) as ref:
-        a = ref(x, p, **kw)
+        # G62 masks finite RGB on invalid labels. Give the reference
+        # only a supervision mask so it also sees the full decoded clip.
+        a = ref(x, p, **{**kw, "valid_frame_mask": None})
     with g.install_g65_stage3_train_accel(teacher, student) as bridge:
         b = bridge(x, p, **kw)
         assert all(z[1].isfinite().all() for z in teacher.calls)
-        for key in ("loss", "hard_loss", "kd_loss", "writer_aux_loss", "teacher_mask_logits"):
+        for key in ("loss", "hard_loss", "kd_loss", "writer_aux_loss"):
             torch.testing.assert_close(getattr(a, key), getattr(b, key), atol=0, rtol=0)
+        torch.testing.assert_close(a.teacher_mask_logits[:, :, 0], b.teacher_mask_logits[:, :, 0])
+        assert torch.equal(teacher.calls[-1][0], x.repeat_interleave(2, 0))
         assert not b.endpoints.mask_gate[:, 0].any()
         assert not b.endpoints.occ_gate[:, 0].any()
 
@@ -257,7 +269,8 @@ def test_real_soup7_masked_object_matches_g62():
             for call in forward.call_args_list:
                 assert call.kwargs["cached_rgb_stem"] and "valid_objects" not in call.kwargs
         for name in ("teacher_mask_logits", "teacher_occ_logits"):
-            assert (getattr(out, name) - getattr(expected, name)).abs().max().item() < 2e-5
+            # Invalid prompts see real RGB in G65, unlike G62.
+            assert (getattr(out, name)[:, :, 0] - getattr(expected, name)[:, :, 0]).abs().max().item() < 2e-5
         assert not out.endpoints.mask_gate[..., 1].any() and not out.endpoints.occ_gate[..., 1].any()
 
 
@@ -434,6 +447,18 @@ def test_static_step_replay_reads_current_inputs_and_grads():
         assert b._training_plan is None and b.stats["train_replays"] == 3
         update(a)
         assert b._training_plan is None and b.stats["train_replays"] == 3
+        # The same lease can also capture an update with no teacher graph.
+        b.hard_gt_only = True
+        for _ in range(g._SINGLE_WARMUP + 1):
+            hard = update(a)
+            assert hard["loss"] == hard["q4_loss"] and hard["writer_aux"] == 0.
+        assert b._training_plan is not None and b._plan is None
+        b.veto_norm_max = 1e-12
+        veto = update(c)
+        assert veto["step_vetoed"] and veto["vetoed_steps"] == 1
+        assert all(p.grad is None for p in b.trainable.parameters())
+        b.veto_norm_max = 1e4
+        assert not update(a)["step_vetoed"]
     assert b._training_plan is None and b._plan is None
     with pytest.raises(RuntimeError, match="active"):
         update(a)
@@ -560,3 +585,311 @@ def test_capture_restores_gc_after_failure():
             assert not gc.isenabled()
             raise ValueError("abort")
     assert gc.isenabled() == enabled
+
+
+@pytest.mark.parametrize("fill", [0., 255., float("nan")])
+def test_unlabeled_endpoint_confidence_and_missing_targets(fill):
+    device = "cuda" if _GPU else "cpu"
+    shape = (8, 16, 2, 32, 64)
+    mask = torch.zeros(shape, device=device, requires_grad=True)
+    occ = torch.full(shape[:3], -6., device=device, requires_grad=True)
+    truth = torch.zeros_like(mask)
+    truth[:, 7] = fill
+    tm = torch.full_like(mask[:, 7::8], -4.)
+    tm[:, :, 0, :2] = 4.
+    to = torch.full_like(occ[:, 7::8], -4.)
+    to[:, :, 0] = 4.
+    # Each row after zero fails one independent requirement.
+    ctx = torch.ones(shape[:2], device=device, dtype=torch.bool)
+    ctx[1, 7:] = False
+    labels = torch.ones_like(ctx)
+    labels[:, 7] = False
+    labels[2, 7] = True  # labeled but excluded by the original schedule
+    ignore = torch.zeros_like(truth, dtype=torch.bool)
+    ignore[3, 7, 0, 0, 0] = True
+    objects = torch.ones(shape[0], 2, device=device, dtype=torch.bool)
+    objects[4] = False
+    tm[5, 0, 0, 0, 0] = float("nan")
+    to[5, 0, 1] = float("inf")
+    sw = torch.ones(shape[0], device=device)
+    sw[6] = float("nan")
+    to[7, 0] = 0.
+    options = dict(context_frame_mask=ctx, label_valid_mask=labels, valid_objects=objects,
+                   supervise_frame_mask=torch.zeros_like(ctx), ignore_pixel_mask=ignore, sample_weights=sw)
+    default = g._endpoint_kd(mask, occ, tm, to, truth, **options)
+    assert not default.mask_gate.any() and not default.occ_gate.any() and default.loss == 0
+    kd = g._endpoint_kd(mask, occ, tm, to, truth, unlabeled_kd_gate=True, **options)
+    assert kd.mask_gate.nonzero().tolist() == [[0, 0, 0]]
+    assert kd.occ_gate.nonzero().tolist() == [[0, 0, 0], [0, 0, 1]]
+    assert kd.loss.isfinite() and kd.loss > 0
+    dmask, docc = torch.autograd.grad(kd.loss, (mask, occ))
+    assert dmask.abs().sum((-2, -1)).nonzero().tolist() == [[0, 7, 0]]
+    assert docc.nonzero().tolist() == [[0, 7, 0], [0, 7, 1]]
+    assert dmask.isfinite().all() and docc.isfinite().all()
+    # The occupancy logit alone is insufficient in either direction.
+    tm[0, 0, 0].fill_(-1.)
+    tm[0, 0, 0, 0, 0] = 1.
+    tm[0, 0, 1, 0, :2] = 1.
+    reject = g._endpoint_kd(mask, occ, tm, to, truth, unlabeled_kd_gate=True, **options)
+    assert not reject.mask_gate.any() and not reject.occ_gate.any()
+
+
+def test_sparse_rgb_and_invalid_objects_reach_student_and_teacher():
+    x, p, y = g.g62.procedural_batch(2, 64, 2, seed=69)
+    labels = torch.ones(2, 16, dtype=torch.bool)
+    labels[:, 7] = False
+    objects = torch.tensor([[True, True], [False, False]])
+    y = y.float()
+    y[:, 7] = float("nan")
+    teacher, student = ProbeTeacher(), tiny()
+    with g.install_g65_stage3_train_accel(teacher, student) as b:
+        calls = []
+        handle = student.register_forward_pre_hook(lambda _, args: calls.append(args))
+        try:
+            with patch.object(b, "q4", wraps=b.q4) as q4:
+                row = b.train_step(x, p, target_masks=y, optimizer=b.make_optimizer(), valid_objects=objects,
+                                   context_frame_mask=torch.ones_like(labels), label_valid_mask=labels)
+            assert 0 < row["grad_norm"] < 1e3 and not row["step_vetoed"]
+            assert torch.equal(calls[0][0], x) and not calls[0][1][1].any()
+            assert torch.equal(teacher.calls[-1][0], x.repeat_interleave(2, 0))
+            assert not teacher.calls[-1][1][2:].any()
+            expected = labels.clone()
+            expected[:, 0] = False
+            assert torch.equal(q4.call_args.kwargs["valid_frame_mask"], expected)
+            assert torch.equal(q4.call_args.kwargs["valid_objects"], objects)
+        finally:
+            handle.remove()
+
+
+def test_frame_supervision_without_valid_objects():
+    x, p, y = g.g62.procedural_batch(1, 64, 2, seed=69)
+    objects = torch.zeros(1, 2, dtype=torch.bool)
+    context = torch.ones(1, 16, dtype=torch.bool)
+    context[:, 12:] = False
+    labels = torch.ones_like(context)
+    labels[:, 7] = False
+    original = torch.ones_like(context)
+    original[:, 5] = False
+    expected = context & labels & original
+    expected[:, 0] = False
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), tiny()) as b, \
+            patch.object(b, "q4", wraps=b.q4) as q4, patch.object(b, "_writer_loss", wraps=b._writer_loss) as writer:
+        out = b(x, p, target_masks=y, context_frame_mask=context, label_valid_mask=labels,
+                supervise_frame_mask=original, valid_objects=objects)
+        assert torch.equal(q4.call_args.kwargs["valid_frame_mask"], expected)
+        assert torch.equal(writer.call_args.kwargs["supervise_frame_mask"], expected)
+        assert torch.equal(writer.call_args.kwargs["valid_frame_mask"], context)
+        for call in (q4, writer):
+            assert torch.equal(call.call_args.kwargs["valid_objects"], objects)
+        assert not out.endpoints.mask_gate.any() and not out.endpoints.occ_gate.any()
+        assert context[0, 0] and labels[0, 0] and original[0, 0]
+
+
+@pytest.mark.parametrize("manual", [False, True])
+@pytest.mark.parametrize("fault", ["nan_loss", "inf_metric", "opposing_grads"])
+def test_microbatch_veto_survives_clean_commit(manual, fault):
+    x, p, y = g.g62.procedural_batch(1, 64, 2, seed=69)
+    ema = []
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), tiny(), ema_callback=lambda: ema.append(True)) as b:
+        opt = b.make_optimizer()
+        with torch.no_grad():
+            template = b(x, p, target_masks=y)
+        param = next(v for v in b.student.parameters() if v.requires_grad and v.numel() >= 2)
+        initial = param.detach().clone()
+        # Two independent coordinates make the residual 6.20 even in float32.
+        a, c = param.flatten()[:2].unbind()
+        scale = 200000. if fault == "opposing_grads" else 1.
+        first = template._replace(loss=scale * a)
+        if fault == "nan_loss":
+            first = first._replace(loss=first.loss + float("nan"))  # finite derivative
+        if fault == "inf_metric":
+            first = first._replace(writer_aux_loss=torch.tensor(float("inf")))
+        second = template._replace(loss=-scale * a + 6.20 * c)
+        with patch.object(g._Call, "__call__", side_effect=[first, second]), \
+                patch.object(b, "_group", object()) as group, patch.object(dist, "all_reduce") as vote:
+            if manual:
+                b.forward(x, p, target_masks=y).loss.backward()
+                assert param.grad.norm() == scale
+                vote.assert_not_called()
+                b.forward(x, p, target_masks=y).loss.backward()
+                norm = b.finish_step(opt)
+            else:
+                row = b.train_step(x, p, target_masks=y, optimizer=opt, step_optimizer=False)
+                assert row["grad_norm"] == scale and not row["step_vetoed"]
+                vote.assert_not_called()
+                row = b.train_step(x, p, target_masks=y, optimizer=opt, zero_grad=False)
+                assert row["step_vetoed"] and row["loss"].isfinite() and row["writer_aux"].isfinite()
+                norm = row["grad_norm"]
+            torch.testing.assert_close(norm, torch.tensor(6.20))
+            vote.assert_called_once()
+            flag, = vote.call_args.args
+            assert flag.dtype == torch.int32 and flag.numel() == 1 and flag.item() == 1
+            assert vote.call_args.kwargs == dict(op=dist.ReduceOp.MAX, group=group)
+        assert b.step_vetoed and b.stats["vetoed_steps"] == 1 and not ema and not opt.state
+        assert torch.equal(param, initial) and all(v.grad is None for v in b.trainable.parameters())
+        recovered = b.train_step(x, p, target_masks=y, optimizer=opt, zero_grad=False)
+        assert not recovered["step_vetoed"] and recovered["vetoed_steps"] == 1 and ema == [True]
+
+
+def test_student_only_optimizer_veto_clears_writer_grads():
+    x, p, y = g.g62.procedural_batch(1, 64, 2, seed=69)
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), tiny(), veto_norm_max=1e-9) as b:
+        opt = torch.optim.AdamW(b.student.parameters())
+        b(x, p, target_masks=y).loss.backward()
+        assert any(v.grad is not None and v.grad.any() for v in b.writer_aux.parameters())
+        b.finish_step(opt)
+        assert b.step_vetoed and not opt.state
+        assert all(v.grad is None for v in b.trainable.parameters())
+
+
+@pytest.mark.parametrize("manual", [False, True])
+def test_zero_grad_discards_uncommitted_veto_and_writer_participation(manual):
+    x, p, y = g.g62.procedural_batch(1, 64, 2, seed=69)
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), tiny(), veto_norm_max=1e-9) as b:
+        opt = b.make_optimizer()
+        if manual:
+            b(x, p, target_masks=y).loss.backward()
+        else:
+            b.train_step(x, p, target_masks=y, optimizer=opt, step_optimizer=False)
+        assert b._pending_veto and not b.stats["vetoed_steps"]
+        b.veto_norm_max = 1e4
+        if manual:
+            b.zero_grad()
+            b(x, p, target_masks=y, hard_gt_only=True).loss.backward()
+            b.finish_step(opt)
+        else:
+            b.train_step(x, p, target_masks=y, optimizer=opt, zero_grad=True, hard_gt_only=True)
+        assert not b.step_vetoed and not b.stats["vetoed_steps"] and opt.state
+        assert all(v.grad is None and v not in opt.state for v in b.writer_aux.parameters())
+
+
+@pytest.mark.parametrize("manual", [False, True])
+def test_hard_gt_only_preserves_earlier_writer_update(manual):
+    x, p, y = g.g62.procedural_batch(1, 64, 2, seed=69)
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), tiny()) as b:
+        opt = torch.optim.SGD(b.trainable_parameters(), lr=.1)
+        writer = list(b.writer_aux.parameters())
+        initial = [v.detach().clone() for v in writer]
+        if manual:
+            b(x, p, target_masks=y).loss.backward()
+            b(x, p, target_masks=y, hard_gt_only=True).loss.backward()
+            b.finish_step(opt)
+        else:
+            b.train_step(x, p, target_masks=y, optimizer=opt, step_optimizer=False)
+            b.train_step(x, p, target_masks=y, optimizer=opt, zero_grad=False, hard_gt_only=True)
+        assert not b.step_vetoed
+        assert any(not torch.equal(v, old) for v, old in zip(writer, initial, strict=True))
+        b.train_step(x, p, target_masks=y, optimizer=opt, hard_gt_only=True)
+        assert all(v.grad is None for v in writer)
+
+
+@pytest.mark.parametrize("fault", ["norm", "nonfinite", "metric"])
+def test_eager_and_finish_veto_and_recovery(fault):
+    x, p, y = g.g62.procedural_batch(1, 64, 2, seed=69)
+    ema = []
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), tiny(), ema_callback=lambda: ema.append(True)) as b:
+        opt = b.make_optimizer()
+        initial = [v.detach().clone() for v in b.trainable.parameters()]
+        if fault == "norm":
+            b.veto_norm_max = 1e-9
+            row = b.train_step(x, p, target_masks=y, optimizer=opt)
+            assert row["vetoed_steps"] == 1 and row["step_vetoed"] and row["grad_norm"].isfinite()
+            b.veto_norm_max = 1e4
+        else:
+            result = b.forward(x, p, target_masks=y)
+            result.loss.backward()
+            if fault == "nonfinite":
+                next(v.grad for v in b.trainable.parameters() if v.grad is not None).fill_(float("inf"))
+            else:
+                b._pending_metrics[0] = float("nan")
+            b.finish_step(opt)
+        assert b.step_vetoed and b.stats["vetoed_steps"] == 1 and not ema and not opt.state
+        assert all(v.grad is None and torch.equal(v, old)
+                   for v, old in zip(b.trainable.parameters(), initial, strict=True))
+        ok = b.train_step(x, p, target_masks=y, optimizer=opt)
+        assert not ok["step_vetoed"] and ok["vetoed_steps"] == 1 and ema == [True]
+
+
+@pytest.mark.skipif("G65_DDP_RANK" not in os.environ, reason="requires guarded gemini1 + gemini2 GPU1 workers")
+@pytest.mark.parametrize("injected", [2e5, float("nan")])
+def test_nccl_veto_rank_one_only(injected):
+    """Use G65_DDP_RANK=0/1 and the same G65_DDP_PORT base on both hosts."""
+    rank = int(os.environ["G65_DDP_RANK"])
+    # Rank 1 can reach the next case while rank 0 still serves the old
+    # TCPStore. Give each process group a distinct rendezvous.
+    port = int(os.environ.get("G65_DDP_PORT", "29693")) + int(math.isnan(injected))
+    device, gpu = g._gpu1()
+    assert socket.gethostname() == g._HOSTS[rank][0]
+    dist.init_process_group("nccl", rank=rank, world_size=2, device_id=device,
+                            init_method=f"tcp://{g._HOSTS[0][1]}:{port}", timeout=timedelta(minutes=15))
+    try:
+        assert len(set(g._gather((g._sha(g._MODULE), g._sha(g._TESTS))))) == 1
+        teacher = g.g62.load_pr2i_frozen_soup_teacher(g.SOUP7, device)
+        before = g._breaks()
+        with torch._dynamo.config.patch(optimize_ddp=False), g._make(teacher, 512, "bf16_exact", True) as b, \
+                torch.cuda.stream(b._train_stream):
+            opt = b.make_optimizer()
+            ema = []
+            b.ema_callback = lambda: ema.append(True)
+            x, p, y = g.g62.procedural_batch(1, 512, 2, seed=69+rank, device=device)
+            labels = torch.ones(1, 16, device=device, dtype=torch.bool)
+            labels[:, 7] = False
+
+            def update():
+                return b.train_step(x, p, target_masks=y, optimizer=opt, label_valid_mask=labels)
+
+            for _ in range(g._DDP_WARMUP):
+                assert not update()["step_vetoed"]
+            # Insert the fault *after* DDP has synchronized gradients. Capture
+            # the add once, then change only rank one's scalar before replay.
+            fault = torch.zeros((), device=device)
+            clip = torch.nn.utils.clip_grad_norm_
+
+            def inject(parameters, *args, **kwargs):
+                grad = next(v.grad for v in parameters if v.grad is not None)
+                grad[(0,) * grad.ndim].add_(fault)
+                return clip(parameters, *args, **kwargs)
+
+            with patch.object(torch.nn.utils, "clip_grad_norm_", inject):
+                assert not update()["step_vetoed"]
+            assert b.stats["train_captures"] == b.stats["train_replays"] == 1
+            initial = [v.detach().clone() for v in b.trainable.parameters()]
+            steps = len(ema)
+            if rank == 1:
+                fault.fill_(injected)
+            with patch.object(opt, "step", wraps=opt.step) as step:
+                row = update()
+                sync = g._sync_max_abs(b)
+                report = dict(rank=rank, host=socket.gethostname(), gpu=gpu,
+                              norm=row["grad_norm"].item(), vetoed_steps=row["vetoed_steps"].item(),
+                              step_vetoed=row["step_vetoed"].item(), sync_max_abs=sync,
+                              optimizer_steps=step.call_count, ema_steps=len(ema)-steps,
+                              **g._check_graphs(before))
+                reports = g._gather(report)
+                print("NCCL veto", reports, flush=True)
+                assert reports[0]["norm"] < 1e3
+                assert reports[1]["norm"] > 1e4 if injected == 2e5 else math.isnan(reports[1]["norm"])
+                for r in reports:
+                    assert r["vetoed_steps"] == 1 and r["step_vetoed"] and r["sync_max_abs"] == 0.
+                    assert r["optimizer_steps"] == r["ema_steps"] == r["graph_breaks"] == 0
+            assert b.stats["vetoed_steps"] == 1
+            assert all(v.grad is None and torch.equal(v, old)
+                       for v, old in zip(b.trainable.parameters(), initial, strict=True))
+            fault.zero_()
+            with patch.object(opt, "step", wraps=opt.step) as step:
+                recovered = update()
+            assert not recovered["step_vetoed"] and recovered["vetoed_steps"] == 1
+            assert 0 < recovered["grad_norm"] < 1e3 and step.call_count == 1
+            assert b.stats["train_replays"] == 3 and len(ema) == steps + 1
+            recovery = dict(norm=recovered["grad_norm"].item(), sync_max_abs=g._sync_max_abs(b),
+                            optimizer_steps=step.call_count, ema_steps=len(ema)-steps,
+                            vetoed_steps=recovered["vetoed_steps"].item(), step_vetoed=recovered["step_vetoed"].item(),
+                            **g._check_graphs(before))
+            assert recovery["sync_max_abs"] == 0.
+            if math.isnan(report["norm"]):
+                report["norm"] = "NaN"
+            print("NCCL recovery", json.dumps(dict(fault="nan" if math.isnan(injected) else "catastrophic",
+                                                   veto=report, recovery=recovery, engines=dict(b.stats)),
+                                              allow_nan=False), flush=True)
+    finally:
+        dist.destroy_process_group()

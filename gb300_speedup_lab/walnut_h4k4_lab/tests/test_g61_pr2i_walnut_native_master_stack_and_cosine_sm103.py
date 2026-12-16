@@ -1,6 +1,8 @@
 """PR-2I source boundaries, active upstream regressions and G61 integration."""
 from contextlib import ExitStack
 import hashlib
+import importlib.util
+from pathlib import Path
 import shutil
 import sys
 from unittest.mock import patch
@@ -8,7 +10,10 @@ from unittest.mock import patch
 import pytest
 import torch
 
-from gb300_speedup_lab.walnut_h4k4_lab import g61_pr2i_walnut_native_master_stack_and_cosine_sm103 as g
+with pytest.MonkeyPatch.context() as _imports:
+    if importlib.util.find_spec("second_opt") is None:
+        _imports.syspath_prepend(str(Path(__file__).resolve().parents[4] / "cache/walnut_pr2j_v7_src/src"))
+    from gb300_speedup_lab.walnut_h4k4_lab import g61_pr2i_walnut_native_master_stack_and_cosine_sm103 as g
 
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
 
@@ -86,11 +91,12 @@ def clean():
 
 
 def test_all_release_files_and_origin(monkeypatch):
+    assert g._VERSION == "v2" and g._COMMIT == "b920b5e87d2b0d5c9c77d8aea907c2b636063322"
     root = g._source()
     paths = g._sources_by_name(root)
     assert len(paths) == 102
     assert set(paths.values()) == {p for p in root.rglob("*") if p.suffix in (".py", ".cu")}
-    assert g.verify_pr2i_upstream_hashes(g._COMMIT) == {
+    assert g.verify_pr2i_upstream_hashes(g._COMMIT, allow_live_repo=True) == {
         k: hashlib.sha256(p.read_bytes()).hexdigest() for k, p in paths.items()}
     if root == g._SRC:
         assert g.verify_pr2i_upstream_hashes(allow_live_repo=False)
@@ -425,3 +431,34 @@ def test_pairing_checks_exact_inputs_and_exposes_loss_drift():
     for name in ("model_init_sha256", "clips_sha256"):
         with pytest.raises(ValueError, match=name):
             g._compare("W4_v371", dict(rows, production=dict(prod, **{name: g._tensor_digest([("weight", params)])})))
+
+
+def test_atomic_sim_creation_and_pr2j_v7_hashes(tmp_path, monkeypatch):
+    import shutil
+    src_root = tmp_path / "src_root"
+    for name in ("src", "scripts", "tests", "results_vos"):
+        shutil.copytree(g._SRC.parent / name, src_root / name)
+    shutil.copyfile(g._SRC.parent / "pyproject.toml", src_root / "pyproject.toml")
+    sim = tmp_path / "sim_live"
+    work = tmp_path / "work"
+    work.mkdir()
+    monkeypatch.setattr(g, "_SRC", src_root / "src")
+    monkeypatch.setattr(g, "_SIM", sim)
+    monkeypatch.setattr(g, "_WORK", work)
+    old_path = list(sys.path)
+    try:
+        g._environment()
+        assert (sim / ".sim_src_sha").exists()
+        first_sha = (sim / ".sim_src_sha").read_text().strip()
+        # Mutate a non-__init__ file in src_root and verify _environment() detects staleness and rebuilds
+        target = src_root / "src/second_opt/vos/data.py"
+        if not target.exists():
+            target = next((src_root / "src").rglob("*.py"))
+        target.write_text(target.read_text() + "\n# stale-check\n")
+        g._environment()
+        second_sha = (sim / ".sim_src_sha").read_text().strip()
+        assert second_sha != first_sha
+        assert len(g._PR2I) == 102
+        assert g._MODULE.stat().st_mtime_ns < g._TESTS.stat().st_mtime_ns
+    finally:
+        sys.path[:] = old_path

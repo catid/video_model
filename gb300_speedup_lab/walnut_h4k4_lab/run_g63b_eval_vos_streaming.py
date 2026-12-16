@@ -41,11 +41,11 @@ from unittest.mock import patch
 _WAVE = "G68A-Run-G63B-Eval-VOS-Streaming-Runner"
 _VERSION = "v2"
 _COMMIT = "b920b5e87d2b0d5c9c77d8aea907c2b636063322"
-_EVAL_SHA256 = "59e2f02bfe918ec32b88988fca10c90dae511ddb9d815649496cde7df720bcb7"
+_EVAL_SHA256 = "5770aa780eaa3d3cb1e9efdd30f77078660c4b641cfb8a926ad8e0192905903c"
 _MODULE = Path(__file__).resolve()
 _TESTS = _MODULE.parent / "tests" / ("test_" + _MODULE.name)
 _REPO = _MODULE.parents[2]
-_DEFAULT_ROOT = Path("/home/catid/second")
+_DEFAULT_ROOT = _REPO.parent / "cache/walnut_pr2j_v7_src"
 _CERT_ROOT = _REPO.parent / "cache"
 _FIFO_REQUIRED = "G63B O(1) requires --window 16 --mem-policy recent_fifo"
 _BLOCK = 16
@@ -289,46 +289,55 @@ def _infer_video(ev, video, factory, session, **kwargs):
     workers = kwargs.get("io_workers", 8)
     runner = ev._StreamingVideoRunner(video, factory, preloaded_frames=(frames, None), **kwargs)
     states = {}
-    for start in range(0, runner.n_frames, _BLOCK):
-        end = min(start + _BLOCK, runner.n_frames)
-        decoded = ev.preload_video_frames_u8(
-            video.frame_paths[start:end], runner.img_size, max_workers=workers,
-            use_inter_area=runner.stream_inter_area, resize_policy=runner.resize_policy)
-        frames.update(enumerate(decoded, start))
-        rgb = None
-        predictions = {}
-        while runner.t_cur < end:
-            runner.chunk_n = min(4 if runner.mode == "chunk4" else 1, end - runner.t_cur)
-            tasks = runner.prepare_next_step()
-            outputs = []
-            for oid, ad, raw, indices, _ in tasks:
-                if oid not in predictions:
-                    first = indices[0]
-                    if first == ad._prompt_frame_idx + 1:
-                        session.reset(ad)
-                    elif oid in states:
-                        states[oid].restore(session.stream)
-                    elif len(runner.obj_ids_sorted) > 1:
-                        raise RuntimeError(f"Missing G63B state for object {oid}")
-                    if rgb is None:
-                        rgb = _normalize(ad, decoded)
-                    predictions[oid] = first, session.predict(ev, ad, rgb[first-start:])
-                    runner.n_forwards += end - first
-                    if end < runner.n_frames and len(runner.obj_ids_sorted) > 1:
-                        if oid in states:
-                            states[oid].save(session.stream)
-                        else:
-                            states[oid] = _TrackState(session.stream)
-                outputs.append((oid, raw, indices, *_commit(ad, raw, indices, predictions[oid])))
-            # A final-frame prompt has no first query but still starts an episode.
-            if runner.t_cur == runner.n_frames - 1:
-                for oid in sorted(runner._cur_newly_started):
-                    session.reset(runner.adapters[oid])
-            runner.commit_step_outputs(outputs)
+    try:
+        for start in range(0, runner.n_frames, _BLOCK):
+            end = min(start + _BLOCK, runner.n_frames)
+            decoded = ev.preload_video_frames_u8(
+                video.frame_paths[start:end], runner.img_size, max_workers=workers,
+                use_inter_area=runner.stream_inter_area, resize_policy=runner.resize_policy)
+            frames.update(enumerate(decoded, start))
+            rgb = None
+            predictions = {}
+            while runner.t_cur < end:
+                runner.chunk_n = min(4 if runner.mode == "chunk4" else 1, end - runner.t_cur)
+                tasks = runner.prepare_next_step()
+                outputs = []
+                for oid, ad, raw, indices, _ in tasks:
+                    if oid not in predictions:
+                        first = indices[0]
+                        if first == ad._prompt_frame_idx + 1:
+                            session.reset(ad)
+                        elif oid in states:
+                            states[oid].restore(session.stream)
+                        elif len(runner.obj_ids_sorted) > 1:
+                            raise RuntimeError(f"Missing G63B state for object {oid}")
+                        if rgb is None:
+                            rgb = _normalize(ad, decoded)
+                        predictions[oid] = first, session.predict(ev, ad, rgb[first-start:])
+                        runner.n_forwards += end - first
+                        if end < runner.n_frames and len(runner.obj_ids_sorted) > 1:
+                            if oid in states:
+                                states[oid].save(session.stream)
+                            else:
+                                states[oid] = _TrackState(session.stream)
+                    outputs.append((oid, raw, indices, *_commit(ad, raw, indices, predictions[oid])))
+                # A final-frame prompt has no first query but still starts an episode.
+                if runner.t_cur == runner.n_frames - 1:
+                    for oid in sorted(runner._cur_newly_started):
+                        session.reset(runner.adapters[oid])
+                runner.commit_step_outputs(outputs)
+            frames.clear()
+            runner._pair_corr_cache.clear()
+        session.report["videos"] += 1
+        return runner.finalize()
+    finally:
+        pool = getattr(runner, "_corr_pool", None)
+        if pool is not None:
+            pool.shutdown(wait=True, cancel_futures=True)
+            runner._corr_pool = None
         frames.clear()
-        runner._pair_corr_cache.clear()
-    session.report["videos"] += 1
-    return runner.finalize()
+        getattr(runner, "_corr_frame_cache", {}).clear()
+        getattr(runner, "_pair_corr_cache", {}).clear()
 
 
 def _report(root, mode):

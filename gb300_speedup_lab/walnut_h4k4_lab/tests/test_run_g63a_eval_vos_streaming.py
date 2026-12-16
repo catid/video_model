@@ -29,10 +29,7 @@ _spec.loader.exec_module(runner)
 # Pytest imports the enclosing lab package before module fixtures run. Its
 # __init__ imports second_opt even when the CLI itself is loaded by filename.
 if importlib.util.find_spec("second_opt") is None:
-    try:
-        _root = runner._discover_root(None)
-    except ValueError:
-        _root = runner._discover_root(_CACHE / "walnut_pr2i_src")
+    _root = runner._discover_root(None)
     with pytest.MonkeyPatch.context() as _paths:
         _paths.syspath_prepend(str(_root / "src"))
         import second_opt
@@ -63,8 +60,8 @@ def test_root_discovery_and_explicit_precedence(ev, tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="pr2i-root"):
         runner._discover_root(tmp_path)
     monkeypatch.setattr(sys, "path", [])
-    monkeypatch.setattr(runner, "_DEFAULT_ROOT", root)
-    assert runner._discover_root(None) == root
+    assert runner._discover_root(None) == _CACHE / "walnut_pr2j_v7_src"
+    assert _sha(Path(ev.__file__)) == runner._EVAL_SHA256 == "5770aa780eaa3d3cb1e9efdd30f77078660c4b641cfb8a926ad8e0192905903c"
 
 
 def test_wrong_evaluator_is_rejected_before_execution(tmp_path):

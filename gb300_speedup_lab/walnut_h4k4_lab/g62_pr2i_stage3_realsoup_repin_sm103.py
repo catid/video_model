@@ -1,6 +1,6 @@
 """Wave G62-PR2I-Stage3-RealSoup-RePin-SM103 v1.
 
-Put PR-2I src on PYTHONPATH. For DDP, wrap the student with static_graph=True
+Put PR-2J-v7 src on PYTHONPATH. For DDP, wrap the student with static_graph=True
 first. Keep the bridge open through backward and optimizer.step().
 
     with build_pr2i_realsoup_stage3_bridge(checkpoint=path, student=student) as b:
@@ -37,7 +37,7 @@ _COMMIT = "b920b5e87d2b0d5c9c77d8aea907c2b636063322"
 _PIN = _COMMIT[:7]
 _MODULE = Path(__file__).resolve()
 _ROOT = _MODULE.parents[3]
-_SRC = _ROOT / "cache/walnut_pr2i_src/src"
+_SRC = _ROOT / "cache/walnut_pr2j_v7_src/src"
 SOUP7 = _ROOT / "cache/soup7_b1_b5_a1b4k_b7a.pt"
 BENCH_JSON = _ROOT / "walnut_h4k4_runs/g62_pr2i_stage3_realsoup_repin_gb300_bench.json"
 
@@ -59,10 +59,14 @@ procedural_batch = g59.procedural_batch
 # SHA256 over sorted src-relative paths, NUL separators and binary file
 # digests. This covers unloaded kernels as well. Report individual hash
 # failures for the Stage-3 modules before executing additional imports.
-_TREE_SHA256 = "ae8fa971846752057ba87deb0f95c8a60d7466fc43d1f59bcd859b3573b793a4"
+_TREE_SHA256 = "2dfa7c4d5254541ca633885d67c143ac11f7792c0b37a2d69cefd4358c19152a"
 _STAGE3_PINS = {
-    "second_opt.vos.self_kd": "364444cb1a9b5e7a25db742cba9b27e75841f61bec75249f8662b45f938cf6b3",
-    "second_opt.vos.attention_3d": "1ce48e9a7488923093c9e116897e24e727842df38932d7e50663bf31b3eec88d",
+    "second_opt.vos.attention_3d": "ab52ddeec721ff5f16e5fbca63c2e65f6f73a635ef4804ba5e5a26e23b8e88a2",
+    "second_opt.vos.data": "09c0929fe3faaa12f58ab8a23e5ee7a97a3d25d4522d91fc9739c2841d943066",
+    "second_opt.vos.ema_clip": "cf8b624899618bdac8d11febf18fcbd0c3b64115997abe8623f1871d576295e4",
+    "second_opt.vos.self_kd": "8e1fc1654bee17feacf15d560e83774036bfab5df89a0c6d392d58f8ef298135",
+    "second_opt.vos.train_vos": "b60e85cbace1ea5302b76b70db038c374dface3c97a243cc3ff59ebf0262d93f",
+    "second_opt.vos.vos_aug_triton": "be8460654e1695f080bf994806c0078064084e05c98092a8cc66d9fd723c0d54",
     "second_opt.vos.models": "dadd25103a43e6209762b49352f698496186aa8c93deda62cc109f9db27094bc",
     "second_opt.vos.object_bank_v1": "fbbbebb2c6e0deb5ff9701ccd37e41ac06f92c7a3412443074ca3ebb2fa18cfc",
     "second_opt.vos.loss_kernels_q4": "42c08d3a78924283f2c6733a8f60080d629612b95bbefd30042d98f8332f5394",
@@ -71,7 +75,7 @@ _STAGE3_PINS = {
 
 
 def verify_pr2i_stage3_hashes(pin=None, *, allow_live_repo=True):
-    """Check the importable PR-2I sources on every acquisition, including shared leases."""
+    """Check the patched sources on every acquisition, including shared leases."""
     if type(allow_live_repo) is not bool:
         raise TypeError("allow_live_repo must be a bool")
     if pin not in (None, _PIN, _COMMIT, "pr2i_" + _PIN):
@@ -104,8 +108,9 @@ def verify_pr2i_stage3_hashes(pin=None, *, allow_live_repo=True):
             raise RuntimeError(f"{name} expected SHA-256 {expected}, got {actual.get(name)} at {root}")
     if tree.hexdigest() != _TREE_SHA256:
         raise RuntimeError(f"PR-2I source SHA-256 mismatch at {root}, got {tree.hexdigest()}")
-    for name in _STAGE3_PINS:
-        importlib.import_module(name)
+    # Keep the Stage-3 imports unchanged. GPU augmentation is pinned but loaded on demand.
+    for name in ("self_kd", "attention_3d", "models", "object_bank_v1", "loss_kernels_q4", "metrics"):
+        importlib.import_module("second_opt.vos." + name)
     g57._origins(root)
     return actual
 

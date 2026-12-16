@@ -15,7 +15,7 @@ with pytest.MonkeyPatch.context() as _paths:
     _repo = Path(__file__).resolve().parents[3]
     _paths.syspath_prepend(str(_repo))
     if importlib.util.find_spec("second_opt") is None:
-        _paths.syspath_prepend(str(_repo.parent / "cache/walnut_pr2i_src/src"))
+        _paths.syspath_prepend(str(_repo.parent / "cache/walnut_pr2j_v7_src/src"))
     from gb300_speedup_lab.walnut_h4k4_lab import g63a_pr2i_w24_soup7_streaming_eval_accel_sm103 as g
 
 
@@ -54,6 +54,8 @@ def test_source_identity_and_live_policy(upstream, monkeypatch):
     src = g._source()
     assert g._COMMIT == "b920b5e87d2b0d5c9c77d8aea907c2b636063322"
     actual = g.verify_pr2i_hashes(allow_live_repo=True)
+    assert g._TREE == "2dfa7c4d5254541ca633885d67c143ac11f7792c0b37a2d69cefd4358c19152a"
+    assert actual["eval_vos_streaming"] == "5770aa780eaa3d3cb1e9efdd30f77078660c4b641cfb8a926ad8e0192905903c"
     assert len(actual) == 103
     for file in (src / "second_opt").rglob("*"):
         if file.suffix in (".py", ".cu"):
@@ -221,19 +223,25 @@ def test_release_report_if_present(upstream):
     assert g._VERSION == "v5"
     if not g.BENCH_JSON.is_file():
         return
-    report = json.loads(g.BENCH_JSON.read_text())
+    raw = g.BENCH_JSON.read_bytes()
+    report = json.loads(raw)
     assert report["stale_sections"] == []
     assert report["commit"] == g._COMMIT and report["allow_live_repo"] is True
     hashes = g.files_sha256()
     if report["version"] == "v4":
-        # G68B has a separate certificate. Verify the archived v4 benchmark
-        # against its published sources and the unchanged providers and data.
-        hashes.update(module="ea774bd589dc7c6d13f448a6ed936e37e1211e76aa9b12b2ad35039dcf6dc9a6",
-                      tests="f16d6cd95de173f2c4136eb1592c8929b2e558a1268527465b1911ceb4d74c0b")
+        # Pin the entire pre-PR-2J-v7 report and check all unchanged inputs.
+        assert hashlib.sha256(raw).hexdigest() == "8565f4f4901dd3c1464ac0994e54a47cd4ada5795687098759b3800f3462aa08"
+        archived = report["files_sha256"]
+        assert archived.keys() == hashes.keys()
+        assert {k for k in hashes if archived[k] != hashes[k]} == {
+            "module", "tests", "eval_vos_streaming", "second_opt.vos.attention_3d", "second_opt.vos.data",
+            "second_opt.vos.ema_clip", "second_opt.vos.self_kd", "second_opt.vos.train_vos",
+            "second_opt.vos.vos_aug_triton",
+        }
     else:
         assert report["version"] == g._VERSION
         assert g._MODULE.stat().st_mtime_ns < Path(__file__).stat().st_mtime_ns < g.BENCH_JSON.stat().st_mtime_ns
-    assert report["files_sha256"] == hashes
+        assert report["files_sha256"] == hashes
     assert report["warmup"] == 4 and report["iters"] == 8 and report["graph_breaks"] == 0
     assert report["model_keys"] == 366 and report["checkpoint_meta"]["which"] == "ema"
     assert report["files_sha256"]["soup7"] == report["checkpoint_meta"]["ckpt_sha256"] == g._SOUP

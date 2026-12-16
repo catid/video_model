@@ -1,6 +1,6 @@
-"""Wave G67-PR2I-G65-AsyncPrefetch-TritonAug-SM103 v3.
+"""Wave G67-PR2I-G65-AsyncPrefetch-TritonAug-SM103 v4.
 
-Put the PR-2I src directory and the lab repo on PYTHONPATH. Build G65 v3 as
+Put the PR-2J-v7 src directory and the lab repo on PYTHONPATH. Build G65 v4 as
 usual (both static DDP reducers inside g65_ddp_stream for graph replay).
 
     with bridge, wrap_g65_with_async_prefetch_augs(bridge, loader) as batches:
@@ -8,6 +8,8 @@ usual (both static DDP reducers inside g65_ddp_stream for graph replay).
         for i in range(steps):
             if i == cooldown:
                 batches.set_aug_probs(occ_aug_prob=.15, camera_affine_prob=.1)
+            if i == clean_tail:
+                batches.set_aug_scale(0.)
             metrics = batches.train_step(opt)
     student = bridge.export_clean_student()
 
@@ -23,7 +25,6 @@ import argparse
 import ctypes
 from contextlib import contextmanager
 from datetime import timedelta
-from functools import partial
 import gc
 import importlib.util
 import inspect
@@ -40,7 +41,6 @@ import sys
 import tempfile
 import threading
 import time
-from typing import NamedTuple
 
 import numpy as np
 import torch
@@ -50,11 +50,11 @@ import triton
 _MODULE = Path(__file__).resolve()
 _TESTS = _MODULE.parent / "tests" / ("test_" + _MODULE.name)
 _ROOT = _MODULE.parents[3]
-_WORK = _ROOT / "cache/tmp_g67"
-_SRC = _ROOT / "cache/walnut_pr2i_src/src"
+_WORK = _ROOT / "cache/tmp_g69_part_c"
+_SRC = _ROOT / "cache/walnut_pr2j_v7_src/src"
 BENCH_JSON = _ROOT / "walnut_h4k4_runs/g67_pr2i_g65_async_prefetch_triton_aug_gb300_bench.json"
 _WAVE = "G67-PR2I-G65-AsyncPrefetch-TritonAug-SM103"
-_VERSION = "v3"
+_VERSION = "v4"
 _COMMIT = "b920b5e87d2b0d5c9c77d8aea907c2b636063322"
 _SEED = 6701
 _CASES = ((512, 12), (1024, 4))
@@ -76,16 +76,16 @@ from second_opt.vos import data, vos_aug_triton as aug
 
 
 def _verify(allow_live_repo: bool = True):
-    if (g65._VERSION, g65._COMMIT) != ("v3", _COMMIT):
-        raise RuntimeError("expected G65 v3 and PR-2I")
+    if (g65._VERSION, g65._COMMIT) != ("v4", _COMMIT):
+        raise RuntimeError("expected G65 v4 and PR-2J-v7")
     root = g65.g61._source()
     g65._verify(allow_live_repo=allow_live_repo)
-    # Pin the private G65 call and graph bindings. G65 verifies the PR-2I tree.
-    if g65._sha(Path(g65.__file__)) != "1e41cb703a9d20617c6b444de2e515d730850fddc10851c4b75c0f2ec412f61c":
-        raise RuntimeError("unexpected G65 v3 source")
+    # Pin the private G65 call and graph bindings. G65 verifies the PR-2J-v7 tree.
+    if g65._sha(Path(g65.__file__)) != "6994556a99230a29e22d554e9ee08cc3e08f397a33f10d4c0d416d2ee7de5f81":
+        raise RuntimeError("unexpected G65 v4 source")
     for module, filename in ((data, "data.py"), (aug, "vos_aug_triton.py")):
         if Path(module.__file__).resolve() != root / "second_opt/vos" / filename:
-            raise RuntimeError(f"unexpected PR-2I source for {filename}")
+            raise RuntimeError(f"unexpected PR-2J-v7 source for {filename}")
     return root
 
 
@@ -121,23 +121,23 @@ def _object_count(k):
 
 
 def _check_geometry(b, t, h, w, target_hw=None, *, k=1):
-    """Check packed input, CUDA grid and Triton offsets using Python integers."""
-    b, t, h, w = map(int, (b, t, h, w))
+    """Validate packed rows, launch dimensions and signed offsets before allocation."""
+    b, t, h, w = map(operator.index, (b, t, h, w))
     k = _object_count(k)
-    if min(b, t, h, w) <= 0 or w % 8:
-        raise ValueError("expected positive dimensions and width divisible by 8")
+    data._packed_mask_width(w)
+    if min(b, t, h) <= 0:
+        raise ValueError("expected positive dimensions")
     if b * t * k > 65535:
         raise ValueError("CUDA grid-Y exceeds 65535")
-    if max(h, w) >= 2048 or h * w * max(h, w) >= 2**31:
-        raise ValueError("unsafe int32 augmentation geometry or dimension >= 2048")
-    if b * t * 3 * h * w >= 2**31:
-        raise ValueError("int32 RGB offset overflow")
+    # PR-2J-v7 uses int64 addresses and coordinate sums, including packed
+    # source statistics. The shared t0 counter still limits output pixels.
+    if max(b * t * 3, h, w) * h * w >= 2**63:
+        raise ValueError("int64 RGB offset or mask statistics overflow")
     if target_hw is not None:
         return _check_geometry(b, t, target_hw, target_hw, k=k)
-    # PR-2I uses square scratch even for rectangular output. K=4 masks
-    # can exceed the RGB offset limit independently of the blur buffer.
-    if b * t * max(3, k) * max(h, w)**2 >= 2**31:
-        raise ValueError("int32 square scratch or mask offset overflow")
+    aug._validate_pix_cnt_capacity(h, w)
+    if b * t * max(3, k) * max(h, w)**2 >= 2**63:
+        raise ValueError("int64 square scratch offset overflow")
 
 
 class _GuardedPrefetcher(data.AsyncVOSBatchPrefetcher):
@@ -149,43 +149,32 @@ class _GuardedPrefetcher(data.AsyncVOSBatchPrefetcher):
             self._triton_aug_scratch = None
 
     def _run_gpu_aug_from_tensors(self, rgb_g, *args, **kwargs):
-        # PR-2I can resize or stack additional draws after construction.
+        # PR-2J-v7 can resize or stack additional draws after construction.
         b, t, h, w, _ = rgb_g.shape
         _check_geometry(b, t, h, w, self.get_target_size(), k=self.multi_obj_k)
         return super()._run_gpu_aug_from_tensors(rgb_g, *args, **kwargs)
 
 
-class Stage3View(NamedTuple):
-    frames: torch.Tensor
-    prompt: torch.Tensor
-    target_masks: torch.Tensor
-    valid_objects: torch.Tensor
-    valid_frame_mask: torch.Tensor
-    supervise_frame_mask: torch.Tensor
-    ignore_pixel_mask: torch.Tensor
-    sample_weights: torch.Tensor
-    distractor_mask: torch.Tensor
+class Stage3View(g65._TrainBatch):
+    """A complete G65 replay input, including independent context and label masks."""
 
     def validity(self):
-        return dict(zip(self._fields[3:-1], self[3:-1], strict=True))
-
-    def _objective(self, bridge, targets=None):
-        # Only this invocation's writer consumes the distractors. The bridge
-        # itself can be reused immediately by an unrelated call.
-        call = g65._Call(bridge, targets)
-        call._writer_loss = partial(bridge._writer_loss, distractor_mask=self.distractor_mask)
-        return partial(call, **self.validity())
+        # Native PR-2J-v7 writer arguments. Both context and labels have
+        # already been applied to the narrower supervision mask.
+        return dict(valid_objects=self.valid_objects, valid_frame_mask=self.context_frame_mask,
+                    supervise_frame_mask=self.supervise_frame_mask, ignore_pixel_mask=self.ignore_pixel_mask,
+                    sample_weights=self.sample_weights)
 
     def forward(self, bridge):
-        return self._objective(bridge)(self.frames, self.prompt, target_masks=self.target_masks)
+        return bridge(self.frames, self.prompt, target_masks=self.target_masks, **self.options())
 
     def train_step(self, bridge, optimizer, **kwargs):
-        return _Update(bridge, self).train_step(self.frames, self.prompt, target_masks=self.target_masks,
-                                                optimizer=optimizer, **kwargs)
+        return bridge.train_step(self.frames, self.prompt, target_masks=self.target_masks, optimizer=optimizer,
+                                 **self.options(), **kwargs)
 
 
 @torch.no_grad()
-def stage3_view(batch: data.VOSBatch) -> Stage3View:
+def stage3_view(batch: data.VOSBatch, *, hard_gt_only: bool = False) -> Stage3View:
     """One view per draw. Materialize optional masks with stable shapes for capture."""
     x = batch.frames.detach()
     if x.ndim != 5 or x.shape[1:3] != (16, 3):
@@ -198,97 +187,44 @@ def stage3_view(batch: data.VOSBatch) -> Stage3View:
             or y.shape != (b, t, p.size(1), h, w) or batch.valid_frame_mask.shape != (b, t)):
         raise ValueError("misaligned VOS masks or prompt")
     _check_geometry(b, t, h, w, k=p.size(1))
-    # Never cast void_255 to bool. Preserve ignored pixels for all three
-    # losses, including the partial-void/unknown-absence rule in G59.
+    # PR-2J-v7 valid_frame_mask describes annotations. Decode success is
+    # independent, including on endpoint-only and sparse-label draws.
+    labels = batch.valid_frame_mask.bool()
+    decoded = getattr(batch, "context_frame_mask", None)
+    if batch.is_pad is not None:
+        real = ~batch.is_pad.bool()[:, None].expand(b, t)
+        decoded = real if decoded is None else decoded.bool() & real
+    # Missing labels cannot manufacture either void pixels or foreground.
+    y = y.masked_fill(~labels[..., None, None, None], 0)
     valid_px = g65.g59._valid_pixels(y, batch.ignore_pixel_mask)
     ignore = ~valid_px
     truth = valid_px & (y > .5)
-    valid = batch.valid_frame_mask.bool()
-    if batch.is_pad is not None:
-        valid = valid & ~batch.is_pad.bool()[:, None]
-    p = torch.where(g65.g59._valid_pixels(p, ignore[:, 0]), p, 0.).float()
-    objects = (p > .5).any((-2, -1)) & valid[:, :1]
-    if batch.valid_objects is not None:
-        objects &= batch.valid_objects.bool()
-    p = p.masked_fill(~objects[..., None, None], 0.)
-    supervise = valid.clone()
-    if batch.supervise_frame_mask is not None:
-        supervise &= batch.supervise_frame_mask.bool()
-    supervise[:, 0] = False
+    x, p, objects, context = g65._prepare_chunk(
+        x, p.float(), valid_objects=batch.valid_objects, context_frame_mask=decoded,
+        label_valid_mask=labels, ignore_pixel_mask=ignore)
+    supervise = g65._supervision(context, labels, objects, batch.supervise_frame_mask)
     distractor = batch.distractor_mask
     shape = (b, t, 1, h, w)
     if distractor is None:
         distractor = torch.zeros(shape, device=x.device, dtype=torch.bool)
     elif distractor.shape != shape or distractor.device != x.device:
         raise ValueError("expected distractor_mask [B,16,1,H,W] on the frames device")
-    return Stage3View(*(v.contiguous() for v in (x, p, truth, objects, valid, supervise, ignore,
-                                                 batch.sample_weights.float().reshape(b), distractor.bool())))
-
-
-class _MaskedPlan(g65._StaticTrainStep):
-    """Extend G65's static input tuple. Its step copies *every* tensor on every replay."""
-
-    def __init__(self, bridge, view, targets):
-        def objective(owner, fixed):
-            # G65 has cloned the complete view to graph-owned addresses.
-            return Stage3View(*self.inputs)._objective(owner, fixed)
-
-        capture = g65.g62._bind(g65._StaticTrainStep.__init__, _Call=objective)
-        capture(self, bridge, view, targets)
-
-
-def _static_update(update, opt, batch, plan):
-    bridge, view = update.bridge, update.view
-    opt.zero_grad(set_to_none=True)
-    # Mirror G65._Call._prepare_chunk for the frozen prefix graphs. Prompt
-    # voids have already been cleared in stage3_view on the caller stream.
-    with torch.autocast("cuda", dtype=torch.bfloat16):
-        x, p, obj, _ = bridge._prepare_chunk(view.frames, view.prompt, view.valid_frame_mask, view.valid_objects)
-        targets = bridge._targets(x, p, obj)
-    if plan is None:
-        plan = _MaskedPlan(bridge, view, targets)
-        bridge.stats["train_captures"] += 1
-    return plan, plan.step(bridge, opt, view, targets)
-
-
-class _Update:
-    """Per-call bindings for the pinned G65 dense step, with no shared monkeypatch.
-
-    Reuse G65's reducer vote, capture policy, stream fencing, eager backward,
-    warmup and optimizer. All mutable plan state belongs to the original
-    bridge, so its own invalidation, close and export still work.
-    """
-    __slots__ = ("bridge", "view")
-
-    def __init__(self, bridge, view):
-        object.__setattr__(self, "bridge", bridge)
-        object.__setattr__(self, "view", view)
-
-    def __getattr__(self, name):
-        return getattr(self.bridge, name)
-
-    def __setattr__(self, name, value):
-        if name not in ("_training_key", "_train_stream", "_warm", "_training_plan"):
-            raise AttributeError(name)
-        setattr(self.bridge, name, value)
-
-    def __call__(self, frames, prompt, *, target_masks):
-        return self.view._objective(self.bridge)(frames, prompt, target_masks=target_masks)
-
-    def _training_signature(self, batch):
-        return self.bridge._training_signature(self.view)
-
-    train_step = g65.Stage3TrainAccelBridge.train_step
-    _update = g65.Stage3TrainAccelBridge._update
-    _update_on_stream = g65.g62._bind(g65.Stage3TrainAccelBridge._update_on_stream, _static_update=_static_update)
+    context = context.contiguous()
+    return Stage3View(x.contiguous(), p.contiguous(), truth.contiguous(), objects.contiguous(),
+                      context, supervise.contiguous(), ignore.contiguous(),
+                      batch.sample_weights.float().reshape(b).contiguous(), distractor.bool().contiguous(),
+                      context_frame_mask=context, label_valid_mask=labels.contiguous(), hard_gt_only=hard_gt_only)
 
 
 class G67Stage3AsyncPrefetchAugAdapter:
-    """Single-consumer adapter. PR-2I owns H2D, its copy stream and RNG."""
+    """Single-consumer adapter. PR-2J-v7 owns H2D, its copy stream and RNG."""
 
     def __init__(self, loader, device, *, bridge=None, n_slots=6, gpu_queue_depth=2,
                  target_hw=None, multi_obj_k=None, dtype=torch.bfloat16, _factory=_GuardedPrefetcher,
-                 allow_live_repo: bool = True, **settings):
+                 allow_live_repo: bool = True, hard_gt_only: bool = False, **settings):
+        if type(hard_gt_only) is not bool:
+            raise TypeError("hard_gt_only must be bool")
+        self.hard_gt_only = hard_gt_only
         _verify(allow_live_repo=allow_live_repo)
         _check_probs(settings)
         aug_kwargs = settings.get("aug_kwargs") or {}
@@ -297,7 +233,7 @@ class G67Stage3AsyncPrefetchAugAdapter:
             raise ValueError("Stage 3 requires at least 16 source frames")
         k = _object_count(getattr(loader, "multi_obj_k", 1) if multi_obj_k is None else multi_obj_k)
         if torch.device(device).type == "cpu" and k != 1:
-            raise ValueError("PR-2I multi-object augmentation requires CUDA")
+            raise ValueError("PR-2J-v7 multi-object augmentation requires CUDA")
         if target_hw is None and bridge is not None:
             target_hw = g65._raw(bridge.student).config.img_size
         config = dict(
@@ -306,13 +242,13 @@ class G67Stage3AsyncPrefetchAugAdapter:
             fadvise_lookahead=_LOOKAHEAD, use_posix_fadvise=True, double_buffer=True,
             target_t_len=16, target_hw=target_hw, multi_obj_k=k, load_distractors=True,
             n_slots=n_slots, gpu_queue_depth=gpu_queue_depth)
-        # PR-2I gives explicit keyword arguments precedence over aug_kwargs.
+        # PR-2J-v7 gives explicit keyword arguments precedence over aug_kwargs.
         config.update({k: v for k, v in _AUG.items() if k not in aug_kwargs})
         config.update({k: v for k, v in settings.items() if v is not None or k not in _AUG})
         if config["rgb_norm"] != g65.g62.RGB_NORM or config["target_t_len"] != 16:
             raise ValueError(f"Stage 3 requires rgb_norm={g65.g62.RGB_NORM!r} and target_t_len=16")
         # Check both the packed source and the optional resized output before
-        # PR-2I allocates host slots or starts a worker. Include stacked draws.
+        # PR-2J-v7 allocates host slots or starts a worker. Include stacked draws.
         b = max(loader.batch_size, int(config.get("target_batch_size") or 0),
                 int(config.get("max_batch_size") or 0))
         _check_geometry(b, 16, loader.dataset.height, loader.dataset.width, target_hw, k=k)
@@ -324,7 +260,7 @@ class G67Stage3AsyncPrefetchAugAdapter:
             if pf.is_cuda:
                 pf._copy_stream.wait_stream(torch.cuda.current_stream(pf.device))
         except BaseException as exc:
-            # PR-2I close() owns the loader. Until the fence succeeds, only
+            # PR-2J-v7 close() owns the loader. Until the fence succeeds, only
             # stop the worker and refund its speculative draws.
             pf._stop.set()
             pf._thread.join()
@@ -334,6 +270,9 @@ class G67Stage3AsyncPrefetchAugAdapter:
                 exc.add_note(f"Failed to rewind prefetched draws: {error}")
             raise
         self.prefetcher = pf
+        self._base_probs = {name: value for name, value in self.get_aug_probs().items()
+                            if name.endswith("_prob")}
+        self._aug_scale = 1.
 
     def _active(self):
         if self.closed:
@@ -344,19 +283,39 @@ class G67Stage3AsyncPrefetchAugAdapter:
         pf = self._active()
         return {**pf.get_aug_probs(), **pf.get_long_window_config()}
 
+    def set_aug_scale(self, scale, *, flush=True, base_lw_prob=None):
+        """Scale the initial probabilities absolutely, so zero can be reversed."""
+        scale = float(scale)
+        if not 0. <= scale <= 1.:
+            raise ValueError("invalid augmentation scale")
+        base = self._base_probs.copy()
+        if base_lw_prob is not None:
+            base["long_window_prob"] = float(base_lw_prob)
+            # Validate the override before scaling. set_aug_probs checks
+            # chronology on the values actually applied to the prefetcher.
+            _check_probs({"long_window_prob": base["long_window_prob"]})
+        self.set_aug_probs(flush=flush or (self._aug_scale > 0. and scale == 0.),
+                           **{key: value * scale for key, value in base.items()})
+        self._aug_scale = scale
+
     def set_aug_probs(self, *, flush=True, **settings):
-        """By default rewind queued draws so the next batch uses the new schedule."""
+        """Always rewind stale host and GPU draws on entry to a clean tail."""
         pf = self._active()
         _check_probs(settings)
+        previous = self.get_aug_probs()
+        flush = flush or any(key.endswith("_prob") and value == 0. and previous.get(key, 0.) > 0.
+                             for key, value in settings.items())
         window = {key: settings.pop(key) for key in _WINDOW if key in settings}
         pf.set_aug_probs(**settings)
         if window:
+            # PR-2J-v7 performs the same atomic host + device rewind even if
+            # long_window_prob was already zero when flush_queue is true.
             pf.set_long_window_config(**window, flush_queue=flush)
         elif flush:
             pf.flush_gpu_queue(flush_host=True, rewind_to_consumed=True)
 
     def next_batch(self):
-        return stage3_view(self._active().next_batch())
+        return stage3_view(self._active().next_batch(), hard_gt_only=self.hard_gt_only)
 
     def train_step(self, optimizer, **options):
         if self.bridge is None:
@@ -441,7 +400,7 @@ def wrap_g65_with_async_prefetch_augs(bridge, loader, *, device=None, **options)
 
 
 def _fixture(root, size, clips, *, width=None):
-    """Write PR-2I v1 memmap shards from scratch, two annotated tracks per recording.
+    """Write PR-2J-v7 v1 memmap shards from scratch, two annotated tracks per recording.
 
     Each recording has two adjacent 16-frame windows. The spread sampler
     can stitch 32 distinct timestamps. The top border is explicitly void.
@@ -470,7 +429,7 @@ def _fixture(root, size, clips, *, width=None):
                             area = np.s_[top:top + size//4, left:left + width//5]
                             masks[k, t][area] = 1
                             rgb[t][area] = color
-                    # PR-2I groups exact-window siblings by the shared clip
+                    # PR-2J-v7 groups exact-window siblings by the shared clip
                     # base after stripping the :trN track suffix.
                     for k in range(2):
                         rgb.tofile(colors)
@@ -562,13 +521,13 @@ class _TimedPrefetcher(_GuardedPrefetcher):
 
 class _SyncLoader(data.DistributedVOSLoader):
     def peek_upcoming_indices(self, n_batches=2):
-        # PR-2I otherwise clamps lookahead to >=1 and uses MADV_WILLNEED
+        # PR-2J-v7 otherwise clamps lookahead to >=1 and uses MADV_WILLNEED
         # even with POSIX advice disabled.
         return ()
 
 
 class _SyncPrefetcher(_TimedPrefetcher):
-    """Run PR-2I's host fill on demand. Reuse its H2D, Philox and Triton paths."""
+    """Run PR-2J-v7's host fill on demand. Reuse its H2D, Philox and Triton paths."""
     def _worker_loop(self):
         pass
 
@@ -587,13 +546,14 @@ class _SyncPrefetcher(_TimedPrefetcher):
 def _check_replays(bridge, before, count):
     stats = bridge.stats
     replays = stats["train_replays"] - before["train_replays"]
-    teacher_replays = stats["replays"] - before["replays"]
+    hard_only = getattr(bridge, "hard_gt_only", False)
+    teacher_replays = stats.get("replays", 0) - before.get("replays", 0)
     if (not bridge.accelerated or bridge._training_plan is None or stats["train_captures"] != before["train_captures"]
-            or stats["train_captures"] != 1 or stats["captures"] != 1 or replays != count):
+            or stats["train_captures"] != 1 or stats.get("captures", 0) != int(not hard_only) or replays != count):
         raise RuntimeError(f"missing static replay {before} -> {dict(stats)}")
     x = bridge._training_plan.inputs[0]
     cap = g65._teacher_cap(x.size(-1), x.size(0))
-    chunks = x.size(0) // math.gcd(x.size(0), cap)
+    chunks = 0 if hard_only else x.size(0) // math.gcd(x.size(0), cap)
     if teacher_replays != chunks * count:
         raise RuntimeError(f"expected {chunks} frozen teacher replays per update, got {teacher_replays}/{count}")
     return dict(graph_replays=replays, replay_fraction=replays / count, teacher_chunks=chunks,
@@ -603,9 +563,12 @@ def _check_replays(bridge, before, count):
 def _shared_view_delta(bridge, view):
     """Inspect the actual teacher and student graph inputs after a one-chunk replay."""
     fixed = bridge._training_plan.inputs
-    if not all(torch.equal(x, y) for x, y in zip(view, fixed, strict=True)):
+    if not all(torch.equal(x, y) if torch.is_tensor(x) else x == y
+               for x, y in zip(view, fixed, strict=True)):
         raise RuntimeError("stale student or supervision graph inputs")
-    x, p, obj, _ = bridge._prepare_chunk(*fixed[:2], view.valid_frame_mask, view.valid_objects)
+    if fixed.hard_only(bridge):
+        return 0.
+    x, p, obj, _ = fixed.prepare(bridge)
     pair = zip((x, p, obj), bridge._plan.inputs, strict=True)
     delta = max((a.float() - b.float()).abs().amax().item() for a, b in pair)
     if delta != 0:
@@ -644,14 +607,16 @@ def _certify_ddp_export(raw, clean, view):
                 cross_layout_bf16_max_abs=drift)
 
 
-def _smoke(teacher, manifest, rank):
+def _smoke(teacher, manifest, rank, *, hard_gt_only=False):
     size, mbs, iters = 512, 2, 4
     warmup = g65._DDP_WARMUP + 1
     device = next(teacher.parameters()).device
     steps = []
     before = g65._breaks()
     torch.cuda.reset_peak_memory_stats()
-    with g65._make(teacher, size, _MODE, True) as bridge, torch.cuda.stream(bridge._train_stream):
+    parity = None
+    with g65._make(teacher, size, _MODE, True, hard_gt_only=hard_gt_only) as bridge, \
+            torch.cuda.stream(bridge._train_stream):
         opt = bridge.make_optimizer()
         if not bridge.student.static_graph or not bridge.writer_aux.static_graph:
             raise RuntimeError("static DDP required on both reducers")
@@ -661,16 +626,16 @@ def _smoke(teacher, manifest, rank):
                     counts = dict(bridge.stats)
                     adapter.set_aug_probs(occluder_sweep_prob=.7, scale_jitter_prob=.8)
                 view = next(adapter)
-                if i == warmup - 1:
+                if i == warmup - 1 and not hard_gt_only:
                     # Same weights, RNG and real augmented draw. No second AdamW step.
                     with torch.random.fork_rng(devices=[device]):
-                        ref, _, _ = g65._train_step(_Update(bridge, view), opt, view[:3], step_optimizer=False)
+                        ref, _, _ = g65._train_step(bridge, opt, view, step_optimizer=False)
                         loss = ref.loss.detach()
                         del ref
                         grads = g65._gradients(bridge)
                 values = view.train_step(bridge, opt)
-                steps.append(g65._values(torch.stack(list(values.values()))))
-                if i == warmup - 1:
+                steps.append(g65._values(g65._training_values(values)))
+                if i == warmup - 1 and not hard_gt_only:
                     parity = dict(loss_abs_delta=(loss - values["loss"]).abs().item(),
                                   **g65._gradient_cosines(bridge, grads))
                     g65._check_replay(parity)
@@ -683,10 +648,10 @@ def _smoke(teacher, manifest, rank):
         # Evaluate the trained bridge on a 24-frame extension of the last
         # augmented draw. Probe both forward outputs and suffix gradients.
         with bridge.student.no_sync(), bridge.writer_aux.no_sync():
-            causal = g65._causal(_Update(bridge, view), view[:3])
+            causal = g65._causal(bridge, view)
         result.update(rank=rank, hostname=socket.gethostname(), gpu_index=1, gpu=torch.cuda.get_device_name(),
                       backend=dist.get_backend(), world_size=dist.get_world_size(), hw=size, mbs=mbs,
-                      loss_backend=_LOSS_BACKEND,
+                      loss_backend=None if hard_gt_only else _LOSS_BACKEND, hard_gt_only=hard_gt_only,
                       frames=16, warmup=warmup, iters=iters, metrics=steps, replay_parity=parity,
                       static_graph=bridge.student.static_graph, writer_static_graph=bridge.writer_aux.static_graph,
                       compiled_regions=list(bridge.compiled_regions), causality=causal, teardown=adapter.teardown,
@@ -697,7 +662,7 @@ def _smoke(teacher, manifest, rank):
     return result
 
 
-def _ddp(rank, port, hashes):
+def _ddp(rank, port, hashes, *, hard_gt_only=False):
     device, _ = g65._gpu1()
     host, address = g65._HOSTS[rank]
     if socket.gethostname() != host:
@@ -714,7 +679,7 @@ def _ddp(rank, port, hashes):
         # including reducer construction, teardown and clean export.
         audit_fn = g65.g62._bind(g65._reducer_audit.__wrapped__, _WORK=_WORK)
         with contextmanager(audit_fn)() as audit, tempfile.TemporaryDirectory(dir=_WORK) as scratch:
-            row = _smoke(teacher, _fixture(Path(scratch), 512, 80), rank)
+            row = _smoke(teacher, _fixture(Path(scratch), 512, 80), rank, hard_gt_only=hard_gt_only)
         row.update(audit)
         ranks = g65._gather(row)
         if any(h != hashes for h in g65._gather(files_sha256())):
@@ -738,7 +703,7 @@ def _source(manifest, mbs, device, arm, seed, *, multi_obj_k=2):
         _factory=_TimedPrefetcher if async_io else _SyncPrefetcher)
 
 
-def _sweep(teacher, manifest, size, mbs, arm, seed, iters):
+def _sweep(teacher, manifest, size, mbs, arm, seed, iters, *, hard_gt_only=False):
     """Independent, identically initialized leases. No warmup draw enters the timed queues."""
     async_io = arm == "async_aug"
     augmented = arm != "sync_noaug"
@@ -750,7 +715,7 @@ def _sweep(teacher, manifest, size, mbs, arm, seed, iters):
     # The graph's transient activations are allocated during capture.
     # Resetting after warmup would hide them from max_memory_allocated.
     torch.cuda.reset_peak_memory_stats()
-    with g65._make(teacher, size, _MODE, False) as bridge:
+    with g65._make(teacher, size, _MODE, False, hard_gt_only=hard_gt_only) as bridge:
         opt = bridge.make_optimizer()
         # Warm the exact student, both teacher prefixes and both variants of
         # the augmentation planner before evicting the file-backed dataset.
@@ -759,15 +724,15 @@ def _sweep(teacher, manifest, size, mbs, arm, seed, iters):
             for i in range(warmup):
                 if i == 1:
                     warm.set_aug_probs(long_window_prob=1.)
-                g65._values(torch.stack(list(warm.train_step(opt).values())))
+                g65._values(g65._training_values(warm.train_step(opt)))
         before = dict(bridge.stats)
         rows = []
         with _source(manifest, mbs, device, arm, seed) as source:
             pf = source.prefetcher
-            # PR-2I builds the complete index in the prefetcher constructor.
+            # PR-2J-v7 builds the complete index in the prefetcher constructor.
             # At this point neither the gated worker nor the caller has drawn.
             if not pf._lw_sampler or pf._draw_order_seq or pf.gpu_aug_backend != "triton":
-                raise RuntimeError("expected an indexed, undrawn PR-2I Triton source")
+                raise RuntimeError("expected an indexed, undrawn PR-2J-v7 Triton source")
             aug_seed = pf._aug_rng.initial_seed()
             gc.collect()
             torch.cuda.synchronize()
@@ -795,7 +760,7 @@ def _sweep(teacher, manifest, size, mbs, arm, seed, iters):
                 rows.append(dict(step_ms=elapsed, io_stall_ms=stall, preprocess_ms=preprocess_ms,
                                  aug_ms=preprocess_ms if augmented else 0.,
                                  fetch_host_ms=fetch_ms, long_window_clips=lw,
-                                 metrics=g65._values(torch.stack(list(metrics.values())))))
+                                 metrics=g65._values(g65._training_values(metrics))))
                 del batch, metrics, view
             if pf._triton_aug_scratch is None:
                 raise RuntimeError("missing Triton preprocessing")
@@ -810,7 +775,7 @@ def _sweep(teacher, manifest, size, mbs, arm, seed, iters):
         opt.zero_grad(set_to_none=True)
         graphs = g65._check_graphs(breaks)
     ms = statistics.fmean(r["step_ms"] for r in rows)
-    return dict(arm=arm, seed=seed, aug_seed=aug_seed, augment=augmented, loss_backend=_LOSS_BACKEND,
+    return dict(arm=arm, seed=seed, aug_seed=aug_seed, augment=augmented, loss_backend=None if hard_gt_only else _LOSS_BACKEND,
                 warmup=warmup, iters=iters, ms_per_step=ms, clips_per_s=mbs*1000/ms,
                 median_ms=statistics.median(r["step_ms"] for r in rows),
                 io_stall_ms=statistics.fmean(r["io_stall_ms"] for r in rows),
@@ -832,7 +797,7 @@ def _summary(orders, mbs):
     return summary
 
 
-def benchmark(iters=6):
+def benchmark(iters=6, *, hard_gt_only=False):
     device, name = g65._gpu1()
     teacher = g65.g62.load_pr2i_frozen_soup_teacher(g65.SOUP7, device)
     cases = {}
@@ -849,14 +814,14 @@ def benchmark(iters=6):
                 orders[order] = {}
                 for arm in arms:
                     print(key, order, arm, "starting", flush=True)
-                    row = _sweep(teacher, path, size, mbs, arm, seed, iters)
+                    row = _sweep(teacher, path, size, mbs, arm, seed, iters, hard_gt_only=hard_gt_only)
                     orders[order][arm] = row
                     print(key, order, arm, row["ms_per_step"], row["io_stall_ms"], row["aug_ms"],
                           row["peak_vram_gib"], row["cold_io"], flush=True)
         fixture["removed"] = not Path(folder).exists()
         cases[key] = dict(hw=size, mbs=mbs, frames=16, objects=2, fixture=fixture,
                           orders=orders, summary=_summary(orders, mbs))
-    return dict(gpu=name, gpu_index=1, hostname=socket.gethostname(), cases=cases, loss_backend=_LOSS_BACKEND,
+    return dict(gpu=name, gpu_index=1, hostname=socket.gethostname(), cases=cases, loss_backend=None if hard_gt_only else _LOSS_BACKEND,
                 baseline="sync_aug", candidate="async_aug", reference="sync_noaug",
                 timing="Mean wall time from next draw through AdamW, including first cold fill. Both orders weighted equally.",
                 warmup="Each arm warms its preprocessing and training graphs, then rebuilds the long-window index before eviction.",
@@ -867,7 +832,7 @@ def benchmark(iters=6):
 
 
 class _ChangeFutureRGB(_GuardedPrefetcher):
-    """Audit-only counterfactual at the pre-warp boundary, on the PR-2I copy stream."""
+    """Audit-only counterfactual at the pre-warp boundary, on the PR-2J-v7 copy stream."""
     def _run_gpu_aug_from_tensors(self, rgb_g, *args, **kwargs):
         changed = rgb_g.clone()
         changed[:, 8:].bitwise_not_()
@@ -1132,7 +1097,10 @@ def main():
     parser.add_argument("--rank", type=int, choices=(0, 1))
     parser.add_argument("--port", type=int, default=29671)
     parser.add_argument("--cpu", action="store_true")
+    parser.add_argument("--hard-gt-only", action="store_true", help="train on Q4 alone and print separate results")
     args = parser.parse_args()
+    if args.hard_gt_only and not (args.bench or args.ddp):
+        parser.error("--hard-gt-only requires --bench or --ddp")
     if args.ddp and args.rank is None:
         parser.error("--ddp needs --rank")
     if args.validate:
@@ -1146,10 +1114,12 @@ def main():
         return
     with torch._dynamo.config.patch(recompile_limit=64, optimize_ddp=False):
         if args.ddp:
-            results = _ddp(args.rank, args.port, hashes)
+            results = _ddp(args.rank, args.port, hashes, hard_gt_only=args.hard_gt_only)
             print("DDP", json.dumps(results["ranks"][args.rank], allow_nan=False), flush=True)
-            if args.rank == 0:
+            if args.rank == 0 and not args.hard_gt_only:
                 _save("ddp", results, hashes)
+        elif args.hard_gt_only:
+            print("hard_gt_only", json.dumps(benchmark(hard_gt_only=True), allow_nan=False), flush=True)
         else:
             audit = augmentation_audit(g65._gpu1()[0])
             print("augmentation", audit, flush=True)

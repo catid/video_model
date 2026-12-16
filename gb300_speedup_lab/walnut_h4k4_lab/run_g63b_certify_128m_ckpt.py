@@ -29,13 +29,13 @@ _VERSION = "v4"
 _FULL_WINDOW_ATOL = 5e-4
 _FULL_WINDOW_RTOL = 1e-4
 _G63B = "093578e32a61e36b69fd08a1290152e2763d9dd0"
-_G63B_SHA = "372b762031d893177e0782da15fcb79951dd283e8c536e31783f372c2bd23614"
+_G63B_SHA = "3645f59bff0257f3fe147d47809dca59a1c6f6d574d7cc596c40e0c5b5926f0e"
 _PR2I = "b920b5e87d2b0d5c9c77d8aea907c2b636063322"
 _MODULE = Path(__file__).resolve()
 _LAB = _MODULE.parent
 _TESTS = _LAB / "tests" / ("test_" + _MODULE.name)
 _REPO = _MODULE.parents[2]
-_LIVE = _REPO.parent / "cache/tmp_g63b/sim_live_walnut_pr2i"
+_DEFAULT_ROOT = _REPO.parent / "cache/walnut_pr2j_v7_src"
 _STATE_KEYS = {"ema_state_dict": "ema", "model_state_dict": "raw", "state_dict": "raw"}
 
 
@@ -49,8 +49,7 @@ def _source(root):
         spec = importlib.util.find_spec("second_opt")
         if spec and spec.origin:
             return Path(spec.origin).resolve().parents[1]
-        root = next((p for p in (_LIVE, Path("/home/catid/second")) if p.is_dir()),
-                    _REPO.parent / "cache/walnut_pr2i_src")
+        root = _DEFAULT_ROOT
     root = Path(root).expanduser().resolve()
     src = root if (root / "second_opt").is_dir() else root / "src"
     if not (src / "second_opt/__init__.py").is_file():
@@ -68,7 +67,7 @@ def _release(src):
         from gb300_speedup_lab.walnut_h4k4_lab import g63b_pr2i_g62_128m_o1_cudagraph_fps_sm103 as g
 
         if g._VERSION != "v2" or g._COMMIT != _PR2I or _sha(Path(g.__file__)) != _G63B_SHA:
-            raise RuntimeError("expected G63B v2 at 093578e for PR-2I b920b5e")
+            raise RuntimeError("expected G63B v2 with the PR-2J-v7 source pins")
         if g._verify(allow_live_repo=True) != src:
             raise RuntimeError(f"PR-2I import did not resolve to {src}")
         yield g
@@ -462,7 +461,7 @@ def certify(args):
                           tensors=len(ckpt.state), extra_tensors=len(extras), extra_tensor_paths=extras,
                           missing_tensor_paths=missing)
         report = dict(wave=_WAVE, version=_VERSION, stale_sections=[], files_sha256=hashes,
-                      commit=_PR2I, g63b_commit=_G63B, g63b_version=g._VERSION, source=str(src),
+                      commit=_PR2I, g63b_base_commit=_G63B, g63b_version=g._VERSION, source=str(src),
                       allow_live_repo=True, seed=g._SEED, checkpoint=checkpoint,
                       require_active_qm=args.require_active_qm, passed=False,
                       full_window_atol=args.full_window_atol, full_window_rtol=args.full_window_rtol)

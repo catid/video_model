@@ -1,6 +1,6 @@
 """Wave G61-PR2I-Walnut-Native-MasterStack-And-Cosine-SM103 v2.
 
-Put the PR-2I src tree on PYTHONPATH. Acquire after Walnut's fast stack
+Put the patched PR-2J-v7 src tree on PYTHONPATH. Acquire after Walnut's fast stack
 and before regional compile or DDP. Keep the lease through optimizer.step().
 If using F4, install before partitioning and add lease.f4.loss(out, targets)
 to the training loss. Stage-3 optimizes bridge.trainable.parameters() and
@@ -37,9 +37,9 @@ _MODULE = Path(__file__).resolve()
 _TESTS = _MODULE.parent / "tests" / ("test_" + _MODULE.name)
 _REPO = _MODULE.parents[2]
 _CACHE = _REPO.parent / "cache"
-_SRC = _CACHE / "walnut_pr2i_src/src"
+_SRC = _CACHE / "walnut_pr2j_v7_src/src"
 _WORK = _CACHE / "tmp_g61"
-_SIM = _WORK / "sim_live_walnut_pr2i"
+_SIM = _WORK / "sim_live_walnut_pr2j_v7"
 _OUTPUT = _REPO.parent / "walnut_h4k4_runs/g61_pr2i_walnut_native_master_stack_and_cosine_gb300_bench.json"
 
 
@@ -54,6 +54,46 @@ def _environment():
     os.environ.update(PYTHONDONTWRITEBYTECODE="1", PYTEST_DISABLE_PLUGIN_AUTOLOAD="1",
                       OMP_NUM_THREADS="2", OPENBLAS_NUM_THREADS="1")
     sys.dont_write_bytecode = True
+    # The lab imports second_opt during package initialization.
+    import hashlib, tempfile
+    h = hashlib.sha256()
+    root = _SRC.parent
+    for name in ("src", "scripts", "tests", "results_vos"):
+        sub_dir = root / name
+        if sub_dir.exists():
+            for p in sorted(sub_dir.rglob("*")):
+                if p.is_file() and "__pycache__" not in p.parts and ".cache" not in p.parts and p.suffix != ".pyc":
+                    h.update(str(p.relative_to(root)).encode())
+                    h.update(p.read_bytes())
+    pp = root / "pyproject.toml"
+    if pp.is_file():
+        h.update(b"pyproject.toml")
+        h.update(pp.read_bytes())
+    expected_sha = h.hexdigest()
+    marker_file = _SIM / ".sim_src_sha"
+    if not _SIM.exists() or not marker_file.exists() or marker_file.read_text().strip() != expected_sha:
+        stage = Path(tempfile.mkdtemp(prefix="sim_stage_", dir=_WORK))
+        stale = None
+        try:
+            for name in ("src", "scripts", "tests", "results_vos"):
+                shutil.copytree(root / name, stage / name)
+            shutil.copyfile(pp, stage / "pyproject.toml")
+            (stage / ".sim_src_sha").write_text(expected_sha)
+            if _SIM.exists():
+                stale = Path(tempfile.mkdtemp(prefix="sim_stale_", dir=_WORK))
+                stale.rmdir()
+                _SIM.replace(stale)
+            try:
+                stage.replace(_SIM)
+            except Exception:
+                if stale is not None and stale.exists() and not _SIM.exists():
+                    stale.replace(_SIM)
+                raise
+            if stale is not None:
+                shutil.rmtree(stale, ignore_errors=True)
+        except Exception:
+            shutil.rmtree(stage, ignore_errors=True)
+            raise
     paths = [str(_SIM / "src"), str(_SIM), str(_REPO), str(_TESTS.parent)]
     sys.path[:0] = paths
     os.environ["PYTHONPATH"] = os.pathsep.join(paths)
@@ -89,13 +129,13 @@ _PR2I = MappingProxyType({
     "second_opt.optimizers.shampoo": "b708c965a1998d6591869f2f62b000d12005f79dd5224ed04d888abfeb62f4ff",
     "second_opt.train": "5f85924586a553a6a59c81bdab6c810b932a8280adadd91ac78a6b7e099ff18c",
     "second_opt.vos.__init__": "ea20878dea9f430e557c299ed09aa32cf0e3d8bca6ce89cb08305ef9227aceab",
-    "second_opt.vos.attention_3d": "1ce48e9a7488923093c9e116897e24e727842df38932d7e50663bf31b3eec88d",
+    "second_opt.vos.attention_3d": "ab52ddeec721ff5f16e5fbca63c2e65f6f73a635ef4804ba5e5a26e23b8e88a2",
     "second_opt.vos.attnres_triton": "636c508080554f7ac1d2c9014d8db61a74a0b501347471420a46b835f60d8562",
     "second_opt.vos.causal_objdist_q8_triton": "e5d8831bc0f4082690544a824007efc450526fdf64256f571e486665ff5a1caa",
     "second_opt.vos.corr_kernels": "9f4e383e29e54b2f1250b22f4c1c089fff1acbcc71380ae1447bcc44e28ad590",
     "second_opt/vos/csrc/ddp_bf16_zclip_hook.cu": "2b8c9342ab64c8190919f7b5965400d3742420b7a6382ecd935ba222efbbbbc7",
-    "second_opt.vos.data": "92f44b00945416a71274791725a5d257c9c981a96c9254380d8f2b38b5803f88",
-    "second_opt.vos.ema_clip": "33a559c1bae07ad2aed97e635c2e76acc7848c85ebec1fc06dde384fac7b369e",
+    "second_opt.vos.data": "09c0929fe3faaa12f58ab8a23e5ee7a97a3d25d4522d91fc9739c2841d943066",
+    "second_opt.vos.ema_clip": "cf8b624899618bdac8d11febf18fcbd0c3b64115997abe8623f1871d576295e4",
     "second_opt.vos.eval_v4": "36fe29af9f9a7a6d3f1ec4cfdd194419e2c58afa7f883ab9536025393c82f2a5",
     "second_opt.vos.fp8_fused": "473ef23a08a92dfd283e25e7fdd23327cc998e55ede0bc13ea1edec8a56cd7c0",
     "second_opt.vos.fp8_linear": "62d0bc717ed9816eb407611b02f6510b62c5752de276769b799c6e9539f48f20",
@@ -128,7 +168,7 @@ _PR2I = MappingProxyType({
     "second_opt.vos.phase6_hygiene": "a56b33cd798cf61de50ba2d9fd0a68ee36af33fca1a8e08d6d980f2a78a1ef95",
     "second_opt.vos.pre_mem_vis": "23dbe929125299573857def61c8faccc80b8dd1e0d956ad8a5e21451fe54f831",
     "second_opt.vos.regional_compile": "16b22719a57ec27445c17e0ad1b814befeb885013651fbc90bea14e836746c07",
-    "second_opt.vos.self_kd": "364444cb1a9b5e7a25db742cba9b27e75841f61bec75249f8662b45f938cf6b3",
+    "second_opt.vos.self_kd": "8e1fc1654bee17feacf15d560e83774036bfab5df89a0c6d392d58f8ef298135",
     "second_opt.vos.sm103_speedups.__init__": "3f9bf1cd49a9096bac8b52642cc9af65a02e5d1b677115fc3e12eaf6d5577e12",
     "second_opt.vos.sm103_speedups.acv_q2_sm103": "445d37a701f416f8c5b1da0779a04eda464305b38927c9bef52829396332efd8",
     "second_opt.vos.sm103_speedups.alf_module": "50b359b63b9e2d5d6413478aac94e73d6f0cea7c05ee61a39301ca209a7ef079",
@@ -172,8 +212,8 @@ _PR2I = MappingProxyType({
     "second_opt.vos.sm103_speedups.stem_tma_dw3x3_gn_sm103": "e53e29723b5fbd427c2f2439215e2c6b08bc0adb3a8bd18d12f785cc672ef48d",
     "second_opt.vos.sprint_vos": "29c6390eae3e4401fcbd14b479cc52710c5dea2e8d9cbf5d7703a9c742995110",
     "second_opt.vos.synthetic_t16": "0580ca31b7a509cf3aff657247dab7260274e443b7aa9780585f985c7eb9a3ed",
-    "second_opt.vos.train_vos": "89463d6c32c4a888f7ab03f0b4ed80e9f459f827a1758c9be458635801d446c4",
-    "second_opt.vos.vos_aug_triton": "1bca7c1c39824d9b4769563c68e7165ac23edd32908f2fca3f012783219c3f80",
+    "second_opt.vos.train_vos": "b60e85cbace1ea5302b76b70db038c374dface3c97a243cc3ff59ebf0262d93f",
+    "second_opt.vos.vos_aug_triton": "be8460654e1695f080bf994806c0078064084e05c98092a8cc66d9fd723c0d54",
     "second_opt.vos.ws2_losses": "3ae0edc384ace1fa0f6f539ab1a5c2b68b747d9baeffdbb50d279961b270cac0",
     "second_opt.vos.yaad_ettt": "54ed21692914faaad016d5c5e5cd13c7e77496bb4ce17b2cbbdcfffafab7cafe",
 })
@@ -442,7 +482,7 @@ _PINS = dict(g57="913591bea927c25ec766c1eec5edb4f7b6b59f7db3feb0325dc54663273dfb
              C4_v371="99e5dbc52b3a8ab92597b467bfeffaf938d3e5a5edf95ac22411f261a5ba5923",
              soup7="ac89f45e6cf2e3b3c8dece66c38bdd1629b6dffc3a226791e58ce6ac193cda5a",
              harness="723c3b1932fd849d4b36fe48043794bc88cb8a729581c3ee39494e63c43b9004",
-             evaluator="59e2f02bfe918ec32b88988fca10c90dae511ddb9d815649496cde7df720bcb7",
+             evaluator="5770aa780eaa3d3cb1e9efdd30f77078660c4b641cfb8a926ad8e0192905903c",
              **g57._LAB_SHA)
 _ARMS = {"a0_control": "none", "writer_aux_only": "writer_aux_only", "a1b_g58_cosine": "pos_bank"}
 
@@ -668,12 +708,6 @@ _MISSING = {
 
 
 def _prepare():
-    if not _SIM.exists():
-        _SIM.mkdir()
-        for name in ("src", "scripts", "tests", "results_vos"):
-            shutil.copytree(_SRC.parent / name, _SIM / name)
-        shutil.copyfile(_SRC.parent / "pyproject.toml", _SIM / "pyproject.toml")
-        importlib.invalidate_caches()
     _verify()
     # The release archive contains fewer specs than the upstream test's
     # minimum. Exercise the same validator on all original specs, the five

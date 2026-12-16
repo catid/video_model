@@ -1,6 +1,6 @@
 """Wave G63A-PR2I-W24-Soup7-Streaming-Eval-Accel-SM103 v5.
 
-Use with PR-2I b920b5e src and the repository root on PYTHONPATH.
+Use with the PR-2J-v7 patched sources and the repository root on PYTHONPATH.
 
     with install_pr2i_w24_streaming_eval_accel(adapter):
         predictions = adapter.step_chunk(frames, indices)
@@ -46,11 +46,11 @@ _COMMIT = "b920b5e87d2b0d5c9c77d8aea907c2b636063322"
 _MODULE = Path(__file__).resolve()
 _ROOT = _MODULE.parents[3]
 _WORK = _ROOT / "cache/tmp_g63a"
-_SRC = _ROOT / "cache/walnut_pr2i_src/src"
+_SRC = _ROOT / "cache/walnut_pr2j_v7_src/src"
 SOUP7 = _ROOT / "cache/soup7_b1_b5_a1b4k_b7a.pt"
 BENCH_JSON = _ROOT / "walnut_h4k4_runs/g63a_pr2i_w24_soup7_streaming_eval_accel_gb300_bench.json"
-_TREE = "ae8fa971846752057ba87deb0f95c8a60d7466fc43d1f59bcd859b3573b793a4"
-_EVAL = "59e2f02bfe918ec32b88988fca10c90dae511ddb9d815649496cde7df720bcb7"
+_TREE = "2dfa7c4d5254541ca633885d67c143ac11f7792c0b37a2d69cefd4358c19152a"
+_EVAL = "5770aa780eaa3d3cb1e9efdd30f77078660c4b641cfb8a926ad8e0192905903c"
 _SOUP = "ac89f45e6cf2e3b3c8dece66c38bdd1629b6dffc3a226791e58ce6ac193cda5a"
 
 
@@ -62,12 +62,12 @@ def _sha(path):
 def _source():
     spec = importlib.util.find_spec("second_opt")
     if spec is None or not spec.origin:
-        raise RuntimeError("put the PR-2I src directory on PYTHONPATH")
+        raise RuntimeError("put the PR-2J-v7 src directory on PYTHONPATH")
     return Path(spec.origin).resolve().parents[1]
 
 
 def verify_pr2i_hashes(pin=None, *, allow_live_repo=True):
-    """Pin the entire b920b5e source tree and the actual streaming entry point."""
+    """Pin the patched source tree and the actual streaming entry point."""
     if pin not in (None, _COMMIT, _COMMIT[:7]):
         raise ValueError(f"unsupported PR-2I pin {pin!r}")
     if type(allow_live_repo) is not bool:
@@ -1357,4 +1357,7 @@ def install_pr2i_w24_streaming_eval_accel(model=None, *, adapter=None, mode="bf1
 
 
 if __name__ == "__main__":
+    sys.path.insert(0, str(_REPO))
+    if importlib.util.find_spec("second_opt") is None:
+        sys.path[:0] = [str(_SRC), str(_SRC.parent)]
     main()

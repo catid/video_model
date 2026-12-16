@@ -1,4 +1,4 @@
-"""G63B v2 release tests. Use PR-2I src on PYTHONPATH and disable bytecode writes."""
+"""G63B v2 release tests against the PR-2J-v7 patched sources."""
 from __future__ import annotations
 
 import hashlib
@@ -12,7 +12,7 @@ import torch
 
 with pytest.MonkeyPatch.context() as _imports:
     if importlib.util.find_spec("second_opt") is None:
-        _imports.syspath_prepend(str(Path(__file__).resolve().parents[4] / "cache/walnut_pr2i_src/src"))
+        _imports.syspath_prepend(str(Path(__file__).resolve().parents[4] / "cache/walnut_pr2j_v7_src/src"))
     from gb300_speedup_lab.walnut_h4k4_lab import g63b_pr2i_g62_128m_o1_cudagraph_fps_sm103 as g
 
 
@@ -54,6 +54,7 @@ def test_release_and_origins(monkeypatch):
     assert g._COMMIT == "b920b5e87d2b0d5c9c77d8aea907c2b636063322"
     assert g._VERSION == "v2" and g.g62._VERSION == "v1"
     root = g._verify(allow_live_repo=True)
+    assert g._sha(g._eval_path(root)) == "5770aa780eaa3d3cb1e9efdd30f77078660c4b641cfb8a926ad8e0192905903c"
     assert len(g.g62.verify_pr2i_stage3_hashes()) == 102
     if root != g._SRC:
         with pytest.raises(RuntimeError, match="disabled"):
@@ -205,10 +206,21 @@ def test_fingerprints_and_report_if_current():
     assert hashes["soup7"] == "ac89f45e6cf2e3b3c8dece66c38bdd1629b6dffc3a226791e58ce6ac193cda5a"
     if not g.BENCH_JSON.exists():
         return
-    row = json.loads(g.BENCH_JSON.read_text())
+    raw = g.BENCH_JSON.read_bytes()
+    row = json.loads(raw)
     assert row["version"] == "v2" and row["stale_sections"] == []
-    assert row["files_sha256"] == hashes
-    assert g._MODULE.stat().st_mtime_ns < g._TESTS.stat().st_mtime_ns < g.BENCH_JSON.stat().st_mtime_ns
+    # The pre-PR-2J-v7 archive also has version v2. Only its exact bytes qualify.
+    if hashlib.sha256(raw).hexdigest() == "0fc22b4fa734342e0e92a9df6d558498a0c2b8adba6036c088da8c4f2e82cb1b":
+        archived = row["files_sha256"]
+        assert archived.keys() == hashes.keys()
+        assert {k for k in hashes if archived[k] != hashes[k]} == {
+            "module", "tests", "g62", "g62_tests", "attention_3d", "self_kd", "eval_vos_streaming",
+            "second_opt.vos.attention_3d", "second_opt.vos.data", "second_opt.vos.ema_clip",
+            "second_opt.vos.self_kd", "second_opt.vos.train_vos", "second_opt.vos.vos_aug_triton",
+        }
+    else:
+        assert row["files_sha256"] == hashes
+        assert g._MODULE.stat().st_mtime_ns < g._TESTS.stat().st_mtime_ns < g.BENCH_JSON.stat().st_mtime_ns
     assert (row["warmup"], row["iters"]) == (32, 128)
     assert row["passed"] and row["ptx_audit"]
     assert row["export"]["training"]["steps"] == 2
@@ -252,3 +264,13 @@ def test_gpu1_captured_prefix_wrap_reset_and_zero_alloc(exported, size, dtype, o
         _assert_active_qm(metrics["qm"], objects)
         assert metrics["replays"] == 32 and not any(metrics["allocator_deltas"].values())
     assert not graph.graph_active and graph._engine is None
+
+
+def test_hygiene_scans_active_verify_root(tmp_path, monkeypatch):
+    alt_src = tmp_path / "alt_src"
+    alt_src.mkdir()
+    (alt_src / "bad.pyc").write_bytes(b"")
+    monkeypatch.setattr(g, "_verify", lambda: alt_src)
+    monkeypatch.setattr(g.subprocess, "check_output", lambda *a, **kw: b"")
+    with pytest.raises(RuntimeError, match="unexpected bytecode"):
+        g._hygiene()

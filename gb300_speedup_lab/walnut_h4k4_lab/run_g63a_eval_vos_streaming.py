@@ -32,9 +32,9 @@ from unittest.mock import patch
 _WAVE = "G66A-Run-G63A-Eval-VOS-Streaming-Runner"
 _VERSION = "v2"
 _COMMIT = "b920b5e87d2b0d5c9c77d8aea907c2b636063322"
-_EVAL_SHA256 = "59e2f02bfe918ec32b88988fca10c90dae511ddb9d815649496cde7df720bcb7"
+_EVAL_SHA256 = "5770aa780eaa3d3cb1e9efdd30f77078660c4b641cfb8a926ad8e0192905903c"
 _REPO = Path(__file__).resolve().parents[2]
-_DEFAULT_ROOT = Path("/home/catid/second")
+_DEFAULT_ROOT = _REPO.parent / "cache/walnut_pr2j_v7_src"
 
 
 def _parse_args(argv):
@@ -76,7 +76,8 @@ def _discover_root(explicit):
         if ((root / "src/second_opt/__init__.py").is_file()
                 and (root / "results_vos/eval_vos_streaming.py").is_file()):
             return root
-    raise ValueError(f"Cannot find PR-2I b920b5e at {explicit or 'PYTHONPATH or /home/catid/second'}. "
+    location = explicit or f"PYTHONPATH or {_DEFAULT_ROOT}"
+    raise ValueError(f"Cannot find PR-2I b920b5e at {location}. "
                      "Pass --pr2i-root /path/to/second")
 
 

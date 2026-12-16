@@ -17,7 +17,7 @@ import torch.distributed as dist
 from torch.nn.parallel import DistributedDataParallel as DDP
 
 _CACHE = Path(__file__).resolve().parents[4] / "cache"
-_SRC = _CACHE / "walnut_pr2i_src/src"
+_SRC = _CACHE / "walnut_pr2j_v7_src/src"
 _COMMIT = "b920b5e87d2b0d5c9c77d8aea907c2b636063322"
 with pytest.MonkeyPatch.context() as _imports:
     if importlib.util.find_spec("second_opt") is None:
@@ -54,7 +54,7 @@ def seeded():
 def test_pin_complete_live_tree_and_mixed_origins(monkeypatch):
     from second_opt.vos import self_kd
     root = g.g57._source()
-    assert g._COMMIT == _COMMIT
+    assert g._VERSION == "v1" and g._COMMIT == _COMMIT
     hashes = g.verify_pr2i_stage3_hashes("b920b5e")
     expected = {}
     for path in root.rglob("*"):
@@ -63,8 +63,16 @@ def test_pin_complete_live_tree_and_mixed_origins(monkeypatch):
             key = ".".join(rel.with_suffix("").parts) if path.suffix == ".py" else rel.as_posix()
             expected[key] = hashlib.sha256(path.read_bytes()).hexdigest()
     assert len(hashes) == 102 and hashes == expected
-    assert hashes["second_opt.vos.self_kd"] == "364444cb1a9b5e7a25db742cba9b27e75841f61bec75249f8662b45f938cf6b3"
-    assert hashes["second_opt.vos.attention_3d"] == "1ce48e9a7488923093c9e116897e24e727842df38932d7e50663bf31b3eec88d"
+    assert g._TREE_SHA256 == "2dfa7c4d5254541ca633885d67c143ac11f7792c0b37a2d69cefd4358c19152a"
+    changed = {
+        "second_opt.vos.attention_3d": "ab52ddeec721ff5f16e5fbca63c2e65f6f73a635ef4804ba5e5a26e23b8e88a2",
+        "second_opt.vos.data": "09c0929fe3faaa12f58ab8a23e5ee7a97a3d25d4522d91fc9739c2841d943066",
+        "second_opt.vos.ema_clip": "cf8b624899618bdac8d11febf18fcbd0c3b64115997abe8623f1871d576295e4",
+        "second_opt.vos.self_kd": "8e1fc1654bee17feacf15d560e83774036bfab5df89a0c6d392d58f8ef298135",
+        "second_opt.vos.train_vos": "b60e85cbace1ea5302b76b70db038c374dface3c97a243cc3ff59ebf0262d93f",
+        "second_opt.vos.vos_aug_triton": "be8460654e1695f080bf994806c0078064084e05c98092a8cc66d9fd723c0d54",
+    }
+    assert hashes.items() >= g._STAGE3_PINS.items() >= changed.items()
     if root == _SRC:
         assert g.verify_pr2i_stage3_hashes(allow_live_repo=False) == hashes
     with pytest.raises(ValueError, match="pin"):
@@ -84,7 +92,8 @@ def test_reverify_shared_lease_and_rollback():
     teacher, student = ProbeTeacher(), tiny()
     original = g.g57._sha
     with g.build_pr2i_realsoup_stage3_bridge(teacher, student, fast=False) as a:
-        for name in ("attention_3d.py", "self_kd.py", "hyena_nd.py"):
+        for name in ("attention_3d.py", "data.py", "ema_clip.py", "self_kd.py", "train_vos.py",
+                     "vos_aug_triton.py", "hyena_nd.py"):
             with patch.object(g.g57, "_sha", lambda p: "0"*64 if p.name == name else original(p)):
                 with pytest.raises(RuntimeError, match="SHA-256"):
                     g.build_pr2i_realsoup_stage3_bridge(teacher, student, fast=False)
@@ -159,13 +168,13 @@ def _pooled_guard(mixer, *, fast):
     # A storage write through .data leaves the version counter unchanged.
     # Only the causal digest check can detect this mutation.
     val.as_subclass(torch.Tensor).data.zero_()
-    assert attn._kv_provenance_fresh(val, require_digest=False)
-    with pytest.raises(ValueError, match="stale or digestless"):
-        project(5, v0=val)
     digestless = attn._tag_kv_tensor(torch.zeros_like(val.as_subclass(torch.Tensor)),
                                      geometry=(grid, 0, 2, 0), layout="asym_pool", compute_digest=False)
-    with pytest.raises(ValueError, match="stale or digestless"):
-        project(5, v0=digestless)
+    for invalid in (val, digestless):
+        assert attn._kv_provenance_fresh(invalid, require_digest=False)
+        assert not attn._kv_provenance_fresh(invalid, require_digest=True)
+        with pytest.raises(ValueError, match="Causal v0_resid requires verified producer geometry or layout"):
+            project(5, v0=invalid)
 
     # Native I-09 gives precise expected lengths. G29 rejects the same
     # inconsistent layout earlier, while synthesizing its staircase.

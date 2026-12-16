@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from contextlib import nullcontext
 import hashlib
+import importlib.util
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -12,8 +13,8 @@ import torch
 
 with pytest.MonkeyPatch.context() as _imports:
     _cache = Path(__file__).resolve().parents[4] / "cache"
-    _root = _cache / "tmp_g63b/sim_live_walnut_pr2i"
-    _imports.syspath_prepend(str((_root if _root.is_dir() else _cache / "walnut_pr2i_src") / "src"))
+    if importlib.util.find_spec("second_opt") is None:
+        _imports.syspath_prepend(str(_cache / "walnut_pr2j_v7_src/src"))
     _imports.setattr(torch.cuda, "is_available", lambda: False)
     _imports.setattr(torch.cuda, "device_count", lambda: 0)
     from gb300_speedup_lab.walnut_h4k4_lab import run_g63b_certify_128m_ckpt as runner
@@ -27,15 +28,18 @@ def cpu_only(monkeypatch):
     monkeypatch.setattr(torch.cuda, "_lazy_init", lambda: pytest.fail("CUDA initialization in CPU test"))
 
 
-def test_source_prefers_second_before_cache(tmp_path, monkeypatch):
+def test_source_prefers_explicit_then_importable_then_patched_mirror(tmp_path, monkeypatch):
     second = tmp_path / "second"
     package = second / "src/second_opt"
     package.mkdir(parents=True)
     (package / "__init__.py").touch()
-    monkeypatch.setattr(runner.importlib.util, "find_spec", lambda _: None)
-    monkeypatch.setattr(runner, "_LIVE", tmp_path / "absent")
-    monkeypatch.setattr(runner, "Path", lambda p: second if p == "/home/catid/second" else Path(p))
+    spec = SimpleNamespace(origin=str(package / "__init__.py"))
+    monkeypatch.setattr(runner.importlib.util, "find_spec", lambda _: spec)
     assert runner._source(None) == second / "src"
+    mirror = _cache / "walnut_pr2j_v7_src"
+    assert runner._source(mirror) == mirror / "src"
+    monkeypatch.setattr(runner.importlib.util, "find_spec", lambda _: None)
+    assert runner._source(None) == mirror / "src"
 
 
 @pytest.mark.parametrize("keys,request_kind,chosen,kind", [
@@ -583,3 +587,8 @@ def test_pinned_cpu_student_strict_load_smoke_and_frozen_qm_fails(tmp_path, monk
         row = report["causal_window"][str(k)]
         assert row["objects"] == k and row["suffix_cuts"] == 15 and row["future_frame_max_abs"] == 0.
         assert not row["qm"]["qm_active"] and row["qm"]["delta_gates_nonzero"] == 0
+
+
+def test_certify_base_commit_and_g63b_sha():
+    assert runner._G63B_SHA == runner._sha(runner._LAB / "g63b_pr2i_g62_128m_o1_cudagraph_fps_sm103.py")
+    assert runner._G63B.startswith("093578e")
