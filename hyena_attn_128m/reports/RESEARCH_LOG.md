@@ -4435,3 +4435,15 @@ _(Live Fleet — Host 1 `acorn` upgrading & rebooting onto `7.0.0-48-generic` af
   - `ema_soup_candidates/power_s015.ckpt`: `6a88c3cb04575924bf120a04bf49667e8ee9207d1fe1b52f94648c1627d3be40`
   - `ema_soup_candidates/swa_85.ckpt`: `28f691e0dff045583fd0561f35b875a702a1d66f388f07b7d56e392624c8c851`
   - `ema_soup_candidates/swa_90.ckpt`: `46f1b1eb7740bd948d9174ac05979ec98f619c61eb479fb254f31eaec22c46d8`
+
+### Finding #423: `gen6_r521_local_v3` (`3` Pre-Registered Gen-6 `#521` `6h 2G` Soups on `acorn`) — HISTORIC FIRST-EVER `80.0%+` `5-DS` SINGLE `129.0M` DENSE MODEL (`gen6_soup3_top_eq = 80.0567%`, `3-STD = 79.2803%`, `D17 = 83.5827%` — ALL `3/3` SOUPS `>80.0%`!!)
+- **Location**: `acorn.stratabaremetal.com:/home/catid/distill_vos_env/soups/gen6_r521_local_v3/` (`100%` local FP32 linear average, `129,019,634` params, `Wave-47A strict=True`, `1,547` keys, `0` non-finite, atomic save, `2G` DDP bf16 5-DS eval).
+- **Results (ALL `3/3` SOUPS SMASH `80.0%+` `5-DS`!)**:
+  1. **`gen6_soup3_top_eq`** (`1/3 (#527 swa_85 + #531 last['model'] + #535 best['ema_model'])`): **`5-DS = 80.0567%`** (**NEW `#1` ALL-TIME OVERALL `5-DS` WR!**) | **`3-STD = 79.2803%` (NEW `#1` ALL-TIME `3-STD` WR!)** | **`D17 = 83.5827%` (NEW `#1` ALL-TIME `D17` WR!)** | `MOSE = 69.7979%` | `YT = 84.4604%` | `AL1 = 83.0151%` | `AL2 = 79.4277%` (`909.9s`).
+  2. **`gen6_soup4_eq`** (`1/4 (#527 swa_85 + #531 last['model'] + #533 swa_85 + #535 best['ema_model'])`): **`5-DS = 80.0250%`** (`#2` ALL-TIME!) | `3-STD = 79.1993%` | `D17 = 83.2943%` | `MOSE = 69.9355%` | `YT = 84.3679%` | `AL1 = 83.0779%` | `AL2 = 79.4492%` (`960.2s`).
+  3. **`gen6_soup4_swa`** (`1/4 (#527 swa_85 + #531 swa_90 + #533 swa_85 + #535 swa_85)`): **`5-DS = 80.0095%`** (`#3` ALL-TIME!) | `3-STD = 79.1912%` | `D17 = 83.3469%` | `MOSE = 69.8566%` | `YT = 84.3701%` | `AL1 = 83.0442%` | `AL2 = 79.4295%` (`906.7s`).
+- **Verbatim SHA-256**:
+  - `gen6_soup3_top_eq.ckpt`: `97f5b96787f4f510b512398e51e77a039eb8285e8d16835a4e1522079d8df0a2`
+  - `gen6_soup4_eq.ckpt`: `e1f48fd6c602b1f98b8de442c12d4683e7d3d34667a3f6e08537bca68967f14c`
+  - `gen6_soup4_swa.ckpt`: `ca016503feafd3cec7f66ead2cd00de3260af2064ec26d4f71a0de8cc079daaf`
+  - `summary.json`: `8ce4c0937ef6eb1a1a36101d89f87a748cf4542baa3a9b055215565576787b8f`
