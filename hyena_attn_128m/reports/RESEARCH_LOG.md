@@ -4479,3 +4479,18 @@ _(Live Fleet — Host 1 `acorn` upgrading & rebooting onto `7.0.0-48-generic` af
   - `ema_soup_candidates/power_s015.ckpt`: `0e684d048adde44998008a9dd059a271d56688d508fd29b1e1a6d07e9218a1f8`
   - `ema_soup_candidates/swa_85.ckpt`: `bfb8058677715557a481ed35d964106ba1fc8454b7bbfdf51c66653854839e19`
   - `ema_soup_candidates/swa_90.ckpt`: `5f7cd417641932ad17fd576c21398e9f6b233bacda1538e3372c002ced9082d4`
+
+### Finding #426: `cashew_a #538` (`R178b`, `6h 2G` Wave-50 `100%` ZT Gen-4 `#488` S2 `l2sp=0.09 s27182`) — NEW `#1` ALL-TIME `100%` ZT SINGLE-MODEL WR `5-DS = 78.6681%`, `3-STD = 77.9135%`, `D17 = 82.4773%` (`+0.60pp > #532`)!
+- **Run**: `cashew.stratabaremetal.com:/home/catid/distill_vos_env/runs/r178b_w50_vnorm_47a_s2_zt_r488_l2sp009_6h_s27182_2g` (`EC=0`, `12,774` steps / `102,192` clips, `4.73 c/s`, `ssr=1`, `516` rows, `0` NaN/Inf, `teacher_enabled=False`, `0` ZT violations across all rows, `5/5` ckpts `Wave-47A strict=True OK`, `129,019,634` params, `1,547` keys, `0` non-finite).
+- **Results (`winner=swa_90 @12,774`, `best_sel=78.502%`, NO step divergence — `best.ckpt` and `last.ckpt` both `@12,774`)**:
+  - **`5-DS = 78.6681%`** (**NEW `#1` ALL-TIME `100%` ZT SINGLE-MODEL WR, `+0.0090pp > #532`!**) | **`3-STD = 77.9135%` (ZT SM WR!)** | **`D17 = 82.4773%` (ZT WR, `+0.6030pp > #532`!)** | `MOSE = 67.8000%` | `YT = 83.4633%` | `AL1 = 81.6005%` | `AL2 = 77.9996%` | `fps5 = 25.71`.
+- **Verbatim 9/9 SHA-256**:
+  - `best.ckpt` (`@12,774`): `d5c00c1ff3b9b7a914b36919fc404f51f69a089aad04a968c24c1d540f7052a3`
+  - `last.ckpt` (`@12,774`): `f218481418080c145d3fc9be971e0fad4fff593e257bb8c3cb16f53485855e37`
+  - `summary.json`: `99717ffd9872ee6145331bad7d25dc7cd7abfd9786a95bf7abd078d509133ba1`
+  - `resolved_config.json`: `3dfa697ea1ccea3f69853eafa31af5d95cd1520fbd2e688398d4b623ce13466b`
+  - `effective_config.yaml`: `7ac33630942393c280dc2dd7b97ff1f50a262caf9cd4846cc624d3eae93942b4`
+  - `metrics.jsonl`: `18cc9f70ce294b3e21db8ec03f007bdcc30f68f0a5d0662cc66ffa9f4a6eadf7`
+  - `ema_soup_candidates/power_s015.ckpt`: `e61a89d4b054bc960b3baacd8e8cffab3afa83a087690f70a7af285776a237fa`
+  - `ema_soup_candidates/power_s03.ckpt`: `9f605515c14206ffe87ae611139144d589d69e6366220ff00f9a5c3bc177b660`
+  - `ema_soup_candidates/swa_90.ckpt`: `a544f43510471a2d2ec81c4e7e4df905c3ce069c175c0319a0524d9eccb5345e`
