@@ -4494,3 +4494,15 @@ _(Live Fleet — Host 1 `acorn` upgrading & rebooting onto `7.0.0-48-generic` af
   - `ema_soup_candidates/power_s015.ckpt`: `e61a89d4b054bc960b3baacd8e8cffab3afa83a087690f70a7af285776a237fa`
   - `ema_soup_candidates/power_s03.ckpt`: `9f605515c14206ffe87ae611139144d589d69e6366220ff00f9a5c3bc177b660`
   - `ema_soup_candidates/swa_90.ckpt`: `a544f43510471a2d2ec81c4e7e4df905c3ce069c175c0319a0524d9eccb5345e`
+
+### Finding #427: `zt_r488_local_v4` (`3` Pre-Registered `100%` ZT Gen-4 `#488` Intra-Basin Soups on `cashew`) — `zt488_soup5_top_eq = 78.8085%` (`#2` ZT), NEW ZT `AL1` (`81.9454%`) & `AL2` (`78.1895%`) WRs!
+- **Location**: `cashew.stratabaremetal.com:/home/catid/distill_vos_env/soups/zt_r488_local_v4/` (`100%` local FP32 linear average, `129,019,634` params, `Wave-47A strict=True`, `1,547` keys, `0` non-finite, atomic save, `2G` DDP bf16 5-DS eval).
+- **Results**:
+  1. **`zt488_soup5_top_eq`** (`1/5 (#538 + #532 + #510 + #513 + #505)`): `5-DS = 78.8085%` (`#2` ZT, `-0.0214pp` vs `zt488_soup4_top_eq` `78.8299%`) | `3-STD = 78.0096%` | `D17 = 81.9046%` | `MOSE = 68.4151%` | `YT = 83.7092%` | `AL1 = 81.8978%` | `AL2 = 78.1156%` (`957.9s`).
+  2. **`zt488_soup4_6h_eq`** (`1/4 (#538 + #532 + #510 + #513)`): `5-DS = 78.7876%` | `3-STD = 77.9660%` | `D17 = 81.9207%` | `MOSE = 68.2997%` | `YT = 83.6775%` | `AL1 = 81.8506%` | **`AL2 = 78.1895%` (NEW ZT `AL2` WR!)** (`912.0s`).
+  3. **`zt488_soup5_6h_all_eq`** (`1/5 (#538 + #532 + #526 + #510 + #513)`): `5-DS = 78.7590%` | `3-STD = 77.9241%` | `D17 = 81.8079%` | `MOSE = 68.2365%` | `YT = 83.7277%` | **`AL1 = 81.9454%` (NEW ZT `AL1` WR!)** | `AL2 = 78.0773%` (`913.7s`).
+- **Verbatim SHA-256**:
+  - `zt488_soup5_top_eq.ckpt`: `4c64d2d8aabf70e28def5160eaa2610e61b68fbddeddb1d32b8090493b35cbfc`
+  - `zt488_soup4_6h_eq.ckpt`: `dd01f59a60de1ceaccd7f761521f72b5c4f8ec47a8b77de77ff9f115522f7644`
+  - `zt488_soup5_6h_all_eq.ckpt`: `a9623d370d226f12262eb248c8eb3a143e1b873bfe2e4549911ca6f2df42d14c`
+  - `summary.json`: `1141a0c1a4c944acffbc95f8cd5b177b5298120ca2548bc69086bb95ec4ec01c`
