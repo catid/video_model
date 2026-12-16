@@ -4506,3 +4506,19 @@ _(Live Fleet — Host 1 `acorn` upgrading & rebooting onto `7.0.0-48-generic` af
   - `zt488_soup4_6h_eq.ckpt`: `dd01f59a60de1ceaccd7f761521f72b5c4f8ec47a8b77de77ff9f115522f7644`
   - `zt488_soup5_6h_all_eq.ckpt`: `a9623d370d226f12262eb248c8eb3a143e1b873bfe2e4549911ca6f2df42d14c`
   - `summary.json`: `1141a0c1a4c944acffbc95f8cd5b177b5298120ca2548bc69086bb95ec4ec01c`
+
+### Finding #428: `acorn_a #539` (`R181`, `6h 2G` FIRST Gen-7 `#536` S2 `l2sp=0.08 s4096`) — MONSTER NEW ALL-TIME SINGLE-MODEL WR `5-DS = 79.9939%` (`+0.2469pp > #527`!), NEW ALL-TIME OVERALL `D17` WR (`83.8335%`) & `AL2` WR (`79.5462%`)!
+- **Run**: `acorn.stratabaremetal.com:/home/catid/distill_vos_env/runs/r181_w50_vnorm_47a_s2_r536_l2sp008_6h_s4096_2g` (`EC=0`, `12,040` steps / `96,320` clips, `4.46 c/s`, `ssr=0`, `487` rows, `0` NaN/Inf, `5/5` ckpts `Wave-47A strict=True OK`, `129,019,634` params, `1,547` keys, `0` non-finite).
+- **Results (`winner=power_s015 @12,040`, `best_sel=80.166%`)**:
+  - **`5-DS = 79.9939%`** (**NEW ALL-TIME SINGLE-MODEL `5-DS` WR, `+0.1124pp > #536`, `+0.2469pp > #527`!**) | **`3-STD = 79.1290%` (SM WR!)** | **`D17 = 83.8335%` (ALL-TIME OVERALL WR!)** | **`AL2 = 79.5462%` (ALL-TIME OVERALL WR!)** | `MOSE = 68.9409%` | `YT = 84.6125%` | `AL1 = 83.0365%` | `fps5 = 26.34`.
+  - **Winner Location**: `winner=power_s015 @12,040` lives in `ema_soup_candidates/power_s015.ckpt['ema_model']` (`37d06a62...`); `best.ckpt` is mid-run `@10,053`.
+- **Verbatim 9/9 SHA-256**:
+  - `best.ckpt` (`@10,053`): `1a8fa1f8757a57e0b81ae8f35019d0a9d2ee8ccd02119dadffe503d0933e4147`
+  - `last.ckpt` (`@12,040`): `37f2ca941fbeb536c0b486d2475b43a3a290b26d3534167a0adc7bc518173225`
+  - `summary.json`: `68cca6b5753a6b1113c22b8914afb9bc2385fb24587635f03b90ed4082c79c7e`
+  - `resolved_config.json`: `4e808b7874a6f21189537898cfd12b5ddf388148ce6c11c2465661fdad8e831f`
+  - `effective_config.yaml`: `cb0aaaaa600a0daa2dc4269b900574c66ed0c466ffff0b644655b909118c9032`
+  - `metrics.jsonl`: `3780c68f94fd6b9bb70583ce0749219c6930ac975a0df57a7bd096cf58e5794b`
+  - `ema_soup_candidates/power_s015.ckpt`: `37d06a6253eae7394c5979ba26fb1b3429e570ffca746ae1fc149bb13b4105af`
+  - `ema_soup_candidates/power_s02.ckpt`: `dea9287ed2dacb447ae4a41e775fe1be265ccda23b7fc001650bcd4b65abc5f5`
+  - `ema_soup_candidates/swa_90.ckpt`: `91a97deb619c0d218e7ccfae7d27f1983eb1185e0f0329f235271746d57f2394`
