@@ -4701,3 +4701,20 @@ _(Live Fleet — Host 1 `acorn` upgrading & rebooting onto `7.0.0-48-generic` af
   - `ema_soup_candidates/power_s015.ckpt`: `161b73bdc9e656b04bbc67dac61ca7449fd453e791afd7c2ea0d458bc78bbcac`
   - `ema_soup_candidates/power_s02.ckpt`: `97c3cfc07ac8cf901378c96ac7eae3913bc6edab9c0d11794b39da757b5811b8`
   - `ema_soup_candidates/swa_90.ckpt`: `9aabe410ae1ee02c6dac1f49ef8568e996322ef55db8b61a596c75e8561fac7c`
+
+
+### Finding #439: `gen8_r543_local_v1` (`gen8_wise_543_546_eq`, `1/2 (#543_raw + #546_swa90)` WiSE-FT on `acorn`) — HISTORIC NEW `#1` ALL-TIME OVERALL `5-DS` WR `80.8316%`, FIRST `>80.0%` `3-STD` (`80.0783%`), FIRST `>71.0%` MOSE (`71.0604%`), AL1 `83.6982%` WR, AL2 `80.2248%` WR!
+- **Date**: 2026-12-17 | **Host**: `acorn.stratabaremetal.com` (`2x RTX PRO 6000 Blackwell 96G`) | **Dir**: `/home/catid/distill_vos_env/soups/gen8_r543_local_v1`
+- **Donors (SHA-verified, `1,547` keys, `129,019,634` params, `0` non-finite, zero eval-tuned weights)**:
+  - `543_raw`: `r180_543_raw.ckpt['ema_model']` (`step=71,617`, SHA `0c82337bc13991a72d49a36a6e31b69a944574a565df7bf84ae701fd76a5c5e6`)
+  - `546_swa90`: `r188_w50_vnorm_47a_s2_r543_l2sp008_6h_s4096_2g/ema_soup_candidates/swa_90.ckpt['ema_model']` (`step=12,408`, SHA `9aabe410ae1ee02c6dac1f49ef8568e996322ef55db8b61a596c75e8561fac7c`)
+- **Results (`gen8_wise_543_546_eq`, `eval_sec=971.1s`)**:
+  - **5-DS Mean**: **`80.8316%`** (**NEW `#1` ALL-TIME OVERALL WR** — `+0.2371pp > #546` `80.5945%`, `+0.4154pp > #543` `80.4162%`, `+0.5186pp > 80.3130%` Gen-7 soup WR)
+  - **3-STD Mean**: **`80.0783%`** (**FIRST-EVER `>80.0%` `3-STD`! NEW `#1` ALL-TIME OVERALL WR**, `+0.1940pp > #546`, `+0.6005pp > 79.4778%` Gen-7 soup WR)
+  - **MOSE**: **`71.0604%`** (`J=67.01%`, `F=75.11%`) — **FIRST-EVER `>71.0%` MOSE! NEW `#1` OVERALL WR** (`+0.5538pp > #546`, `+1.0373pp > 70.0231%` Gen-7 soup WR)
+  - **DAVIS-17**: **`84.2710%`** (`J=80.83%`, `F=87.71%`) | **YT-VOS 19**: **`84.9035%`** (`J=82.35%`, `F=87.46%`)
+  - **AL1**: **`83.6982%`** (`J=77.88%`, `F=89.51%`) — **NEW `#1` OVERALL WR** (`+0.1456pp > #543`)
+  - **AL2**: **`80.2248%`** (`J=75.25%`, `F=85.20%`) — **NEW `#1` OVERALL WR** (`+0.0842pp > #543`)
+- **Verbatim SHA256s**:
+  - `gen8_wise_543_546_eq.ckpt`: `a812f7f78850883a` (full SHA in `summary.json`)
+  - `summary.json`: `180da3027ae6d579f9e48ab9a49a8ed95b2e72fd97f3715dc290955e29713b24`
