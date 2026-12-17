@@ -4564,3 +4564,15 @@ _(Live Fleet — Host 1 `acorn` upgrading & rebooting onto `7.0.0-48-generic` af
   - `ema_soup_candidates/power_s015.ckpt`: `2c3f4837b12162ab35a9f62f59a44e3ccc7e770f8d9bffc53a00ec11115df9e9`
   - `ema_soup_candidates/power_s02.ckpt`: `1cb59457ac2a5f1d1a26255111e7d91bef824c5c02fa8d3945f185485a61e3ab`
   - `ema_soup_candidates/swa_90.ckpt`: `2394682d6fcb2924bbafc65956756268afcdcd19fc62ff5b9e5aca21ae53ca9b`
+
+### Finding #432: `gen7_r536_local_v2` (`3` Pre-Registered Gen-7 `#536` WiSE-FT / S2 Soups on `acorn`) — SHATTERS `80.3%`!! `gen7_wise_536_539_541_eq = 80.3130%` `5-DS` / `79.4778%` `3-STD` WR!
+- **Location**: `acorn.stratabaremetal.com:/home/catid/distill_vos_env/soups/gen7_r536_local_v2/` (`100%` local FP32 linear average, `129,019,634` params, `Wave-47A strict=True`, `1,547` keys, `0` non-finite, atomic save, `2G` DDP bf16 5-DS eval).
+- **Results**:
+  1. **`gen7_wise_536_539_541_eq`** (`1/3 (#536_raw + #539_p015 + #541_p02)`): **`5-DS = 80.3130%` (NEW `#1` ALL-TIME WR, `+0.1296pp > 80.1834%`!)** | **`3-STD = 79.4778%` (WR!)** | `D17 = 83.7008%` | `MOSE = 69.9956%` | `YT = 84.7370%` | `AL1 = 83.4842%` | `AL2 = 79.6475%` (`964.7s`).
+  2. **`gen7_wise_536_541_eq`** (`1/2 (#536_raw + #541_p02)`): **`5-DS = 80.2529%` (`#2` ALL-TIME!)** | `3-STD = 79.3804%` | `D17 = 83.5272%` | `MOSE = 70.0231%` | `YT = 84.5910%` | **`AL1 = 83.5098%` (WR!)** | `AL2 = 79.6135%` (`897.7s`).
+  3. **`gen7_soup2_539_541_eq`** (`1/2 (#539_p015 + #541_p02)`): `5-DS = 80.1200%` | `3-STD = 79.1886%` | `D17 = 83.0872%` | `MOSE = 69.7001%` | **`YT = 84.7785%` (WR!)** | `AL1 = 83.3557%` | **`AL2 = 79.6786%` (WR!)** (`899.5s`).
+- **Verbatim SHA-256**:
+  - `gen7_wise_536_539_541_eq.ckpt`: `f1238fe5a2879bc1e74f788bbc0b8b6df6a60c409f84cbc1c7699b5cc2a50c6c`
+  - `gen7_wise_536_541_eq.ckpt`: `0c8ce70968bfba5acb4c719e25555fd2983aea5d53fd0472e47becdbb05ab613`
+  - `gen7_soup2_539_541_eq.ckpt`: `af9e18c4c95dd2edc23e5cd298e6600395b088202493cdfc96128331ec910d8f`
+  - `summary.json`: `dc1203c662fa6faf7590fb1029b2d4e5406258586785b8ba748d28c2fbf3b089`
