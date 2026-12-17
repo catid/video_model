@@ -4549,3 +4549,18 @@ _(Live Fleet — Host 1 `acorn` upgrading & rebooting onto `7.0.0-48-generic` af
   - `gen7_wise_s1_s2_eq.ckpt`: `cf04f2ad1a4870451103ab92922fe4e6e5a00e4e4c071ea992129e5c4f0f0764`
   - `gen7_soup2_s2_eq.ckpt`: `1cecb39c2e36eaeceaca6db2e2ee0161b9f96d5bfd9d56a3880ed6f8cb964318`
   - `summary.json`: `a6163832c579117b9574022a268a335d2796c86e8fee61f348e359534213781c`
+
+### Finding #431: `acorn_a #541` (`R183`, `6h 2G` Wave-50 Gen-7 `#536` S2 `l2sp=0.12 s1337`) — `#3` ALL-TIME SINGLE-MODEL `5-DS = 79.8531%`, `MOSE = 69.4046%`, NEW SINGLE-MODEL `AL1` (`83.3335%`) & `AL2` (`79.5504%`) WRs!
+- **Run**: `acorn.stratabaremetal.com:/home/catid/distill_vos_env/runs/r183_w50_vnorm_47a_s2_r536_l2sp012_6h_s1337_2g` (`EC=0`, `12,068` steps / `96,544` clips, `4.47 c/s`, `ssr=0`, `488` rows, `0` NaN/Inf, `5/5` ckpts `Wave-47A strict=True OK`, `129,019,634` params, `1,547` keys, `0` non-finite).
+- **Results (`winner=power_s02 @12,068`, `best_sel=80.169%`, NO step divergence — `best.ckpt` and `last.ckpt` both `@12,068`)**:
+  - **`5-DS = 79.8531%`** (`#3` ALL-TIME SINGLE-MODEL `5-DS`! Gen-7 `#536` now holds `#1/#2/#3`!) | **`MOSE = 69.4046%`** (`+0.46pp > #539`!) | **`AL1 = 83.3335%` (SM WR!)** | **`AL2 = 79.5504%` (SM WR!)** | `3-STD = 78.7938%` | `D17 = 82.7129%` | `YT = 84.2640%` | `fps5 = 25.92`.
+- **Verbatim 9/9 SHA-256**:
+  - `best.ckpt` (`@12,068`): `22e6baa3822e78f9e6d29a3c580f13dfaf61c396f778dc97490a870f12279cd8`
+  - `last.ckpt` (`@12,068`): `19e9acc0906437124186f2efc68c3d99866e8d9cdae51b67967a5a5f42e8fbfb`
+  - `summary.json`: `e68749dbc689a9251d13ad9afad9053d0f3d9f858abb505948c251d672d259d7`
+  - `resolved_config.json`: `6023ff3f864cc2a5c25dba411b93a4f69524910cfbeffc506b49b69e7a812bf0`
+  - `effective_config.yaml`: `f134b890d92725063a93589bfe3847e797fc368f5e2896a070da5b65e54a580f`
+  - `metrics.jsonl`: `cf43cb0fd4ea0a1ccb009893cab8a33787ba4b9024f71a68b34ee6ae1bbe42c5`
+  - `ema_soup_candidates/power_s015.ckpt`: `2c3f4837b12162ab35a9f62f59a44e3ccc7e770f8d9bffc53a00ec11115df9e9`
+  - `ema_soup_candidates/power_s02.ckpt`: `1cb59457ac2a5f1d1a26255111e7d91bef824c5c02fa8d3945f185485a61e3ab`
+  - `ema_soup_candidates/swa_90.ckpt`: `2394682d6fcb2924bbafc65956756268afcdcd19fc62ff5b9e5aca21ae53ca9b`
