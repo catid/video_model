@@ -4604,3 +4604,52 @@ _(Live Fleet — Host 1 `acorn` upgrading & rebooting onto `7.0.0-48-generic` af
   - `gen7_wise_all5_eq.ckpt`: `e99433040d27f9383214d56144ebce738e0eabd6a925c397364b5be1fc29f9ad`
   - `gen7_wise_5050_s2_4eq.ckpt`: `184c7460745dea6759f6703eab33cc336fb934224323695a536d0143f7767cab`
   - `summary.json`: `7661048b089a9153f744f1aa757fe06cf2a41387b7e4975955b7bac7c376c688`
+
+
+### Finding #435: `foureyes_4g #543` (`R180`, `r180_w50_vnorm_47a_s1_384p_24h_distill_v4mega_v2_s2026_4g`, `24h 4G` Gen-8 Wave-50 Distilled S1 Foundation `s2026`) — NEW `#1` ALL-TIME OVERALL `5-DS` WR `80.4162%` (BEATS ALL SOUPS!) & `#1` SM `3-STD` WR `79.4626%`
+- **Date**: 2026-12-17 | **Host**: `foureyes_4g` (`4x RTX PRO 6000 Blackwell 96G`) | **Run Dir**: `/home/catid/distill_vos_env/runs/r180_w50_vnorm_47a_s1_384p_24h_distill_v4mega_v2_s2026_4g`
+- **Config**: `vid_vit5_s8_sprint_compic2_orthrope_128m` (`129.02M`), `24h` (`86,400.1s` pure train, `91,388.54s` wall incl. eval), `steps=71,617`, `1,145,872` clips (`13.26 clips/s`), `peak_vram=70.03G`, `EC=0`, `nan_skips=0`, `0` NaN mentions, `winner=raw` (`best.ckpt step=71,617 == last.ckpt step=71,617`, zero step-divergence; `last.ckpt` safe to reclaim after `@auditor` PASS).
+- **5-DS Results (`winner=raw`, `select_score=80.3115%`)**:
+  - **5-DS Mean**: **`80.4162%`** (**NEW `#1` ALL-TIME OVERALL WR** — `+0.1032pp > 80.3130%` all-time soup WR, `+0.4223pp > #539` `79.9939%` SM WR, `+0.5347pp > #536` `79.8815%` S1 WR)
+  - **3-STD Mean**: **`79.4626%`** (**NEW `#1` ALL-TIME SM WR** — `+0.3336pp > #539` `79.1290%`, `+0.4181pp > #536` `79.0445%`, `-0.0152pp` vs `79.4778%` soup WR)
+  - **MOSE**: **`69.6053%`** (`J=65.5962%`, `F=73.6143%`) — **NEW `#1` SM WR** (`+0.0019pp > #536`)
+  - **DAVIS-17**: **`84.4150%`** (`J=80.7369%`, `F=88.0932%`) — **NEW `#1` OVERALL WR** (`+0.5471pp > 83.8679%` soup WR, `+1.1700pp > #536`)
+  - **YT-VOS 19**: **`84.3675%`** (`J=81.8542%`, `F=86.8807%`) (`+0.0823pp > #536`)
+  - **AL1**: **`83.5526%`** (`J=77.7168%`, `F=89.3884%`) — **NEW `#1` OVERALL WR** (`+0.0428pp > 83.5098%` soup WR, `+0.3551pp > #536`)
+  - **AL2**: **`80.1406%`** (`J=75.1684%`, `F=85.1128%`) — **FIRST-EVER `>80%` AL2! NEW `#1` OVERALL WR** (`+0.4344pp > 79.7062%` soup WR, `+1.0642pp > #536`)
+- **Verbatim SHA256s**:
+  - `exit_code`: `9a271f2a916b0b6ee6cecb2426f0b3206ef074578be55d9bc94f6f3fe3ab86aa`
+  - `effective_config.yaml`: `b5013d26c25cc22ac7e0ec205ad0f347a3e9aaa1f29f8fc52e18a50ea9fe88f4`
+  - `resolved_config.json`: `7bcf7f6523cb29070c248a4b66799ef59ce214b05eea204c12f44402ad7b1863`
+  - `slot_meta.json`: `f52db02e889b31a347d549c18f9a6b43c5b024be4dde6831ca3aca85732c7964`
+  - `summary.json`: `4b2ce956aef7634e6e33f51631423328be042577dc033380d389c988e49001f6`
+  - `metrics.jsonl`: `58b3192fa4aaf58ca4edb0683167a4dfd9bf870e0de9afae86e9bce847e27916`
+  - `train.log`: `31c15e28840f29b6a7820d359d397f7c0a334afd4ccccd4c10704ab392fe4be8`
+  - `best.ckpt`: `f5d5399f3e71c893f585273756387522d009929cb16989c9b084575100608c2f`
+  - `last.ckpt`: `b2ba4b7f11da7e24bf7e648cd1b3796f71661f4ad882d3ceefcd261be2db0f08`
+  - `ema_soup_candidates/manifest.json`: `57f5790a6ac9a681b2d01ca820d571222c41e3309440e5f2c867809987912683`
+  - `ema_soup_candidates/power_s015.ckpt`: `9bd18db3f3c10baa82e66de0484d0cd5b5b4311b04a8a17aed46d8f5852c71d8`
+  - `ema_soup_candidates/power_s03.ckpt`: `47681e1cfa18cf957be37db553658541c31e431474f03ac31a3e5ac1fc36d7f1`
+  - `ema_soup_candidates/swa_90.ckpt`: `763444e900fb38eb7da5a7df81f00716bb7065e7574db9e12f2db27fb30b6519`
+
+### Finding #436: `acorn_a #544` (`R185`, `r185_w50_vnorm_47a_s2_r536_l2sp008_6h_s2026_2g`, `6h 2G` Gen-7 `#536` S2 `l2sp=0.08 s2026`) — `5-DS 79.9057%` (`#3` ALL-TIME SM), `3-STD 79.0727%`
+- **Date**: 2026-12-17 | **Host**: `acorn.stratabaremetal.com` (`2x RTX PRO 6000 Blackwell 96G`) | **Run Dir**: `/home/catid/distill_vos_env/runs/r185_w50_vnorm_47a_s2_r536_l2sp008_6h_s2026_2g`
+- **Config**: `vid_vit5_s8_sprint_compic2_orthrope_128m` (`129.02M`), `init_from=r175_536_raw.ckpt` (`strict=True`, `1547/1547` keys), `l2sp=0.08` (`328` anchored tensors), `6h` (`21,601.12s` pure train, `26,693.64s` wall incl. eval), `steps=12,257`, `98,056` clips (`4.54 clips/s`), `peak_vram=52.82G`, `EC=0`, `nan_skips=0`, `0` NaN mentions, `final_winner=power_s02` (saved in `ema_soup_candidates/power_s02.ckpt`; `best.ckpt` is `step=8,034 power_s03`, `last.ckpt` safe to reclaim after `@auditor` PASS).
+- **5-DS Results (`final_winner=power_s02`, `select_score=80.1297%`)**:
+  - **5-DS Mean**: **`79.9057%`** (`#3` all-time SM behind `#543` `80.4162%` & `#539` `79.9939%`; `+0.0526pp > #541`, `+0.0242pp > #536`, `-0.0882pp` vs `#539`)
+  - **3-STD Mean**: **`79.0727%`** (`+0.1130pp > #541`, `+0.0282pp > #536`, `-0.0563pp` vs `#539`)
+  - **MOSE**: **`69.5547%`** | **DAVIS-17**: **`83.1994%`** | **YT-VOS 19**: **`84.4641%`** | **AL1**: **`82.8149%`** | **AL2**: **`79.4956%`**
+- **Verbatim SHA256s**:
+  - `exit_code`: `9a271f2a916b0b6ee6cecb2426f0b3206ef074578be55d9bc94f6f3fe3ab86aa`
+  - `effective_config.yaml`: `f0b0810fe3bc5970086249da8aa0b7ea5b7dcc0a426a0181cd2b65861acf7446`
+  - `resolved_config.json`: `44bd0eb252f80ed90fe0e81cf4caa08eb5ff2bfcb897b825ef0cae29c7fbb43f`
+  - `slot_meta.json`: `9333d7c0d70bb1f550b93701062ba1879283d9bde26818b05dadf8c0f93e9973`
+  - `summary.json`: `8c6e8222cc20b78ca05b28f5f0db94a28dc25b136f379c98c958fce587ab9a75`
+  - `metrics.jsonl`: `27da4f3252bda4794b2123b49d6a8198b5ed74f963b670af8cea45df64cd1418`
+  - `train.log`: `b6312a3dfce966d22406a4881dbf26bf1743edb237e0b56ccca78c629fd044fc`
+  - `best.ckpt`: `48d37ca031dcda9e184374cb4fc2e984ddbf06a529b242b57c912b87df3ee5b0`
+  - `last.ckpt`: `92dec190b8ccf8918e6757370cc4b373e0e97006e716c0d5c570398917d8b009`
+  - `ema_soup_candidates/manifest.json`: `c1e705ecaa0c99e12b603008fb5a88bf59f50e4eef9c47c0fecf12f9c5fa3aa5`
+  - `ema_soup_candidates/power_s015.ckpt`: `e376253ea4e23f1ad5bfe8ae2a8f657118f43f49a2aa3e215bd24aba432928e2`
+  - `ema_soup_candidates/power_s02.ckpt`: `77a3c3d7a66373df910bb5cf28d9faf2b2f82bf71ddb307a263bb68c06b5bddd`
+  - `ema_soup_candidates/swa_90.ckpt`: `a26d1872b7dcb9672af6c78444aa4fb45cdedac88828cb203766376d4fd69d05`
