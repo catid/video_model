@@ -4653,3 +4653,27 @@ _(Live Fleet — Host 1 `acorn` upgrading & rebooting onto `7.0.0-48-generic` af
   - `ema_soup_candidates/power_s015.ckpt`: `e376253ea4e23f1ad5bfe8ae2a8f657118f43f49a2aa3e215bd24aba432928e2`
   - `ema_soup_candidates/power_s02.ckpt`: `77a3c3d7a66373df910bb5cf28d9faf2b2f82bf71ddb307a263bb68c06b5bddd`
   - `ema_soup_candidates/swa_90.ckpt`: `a26d1872b7dcb9672af6c78444aa4fb45cdedac88828cb203766376d4fd69d05`
+
+
+### Finding #437: `cashew_a #545` (`R186`, `r186_w50_vnorm_47a_s2_r536_l2sp015_6h_s27182_2g`, `6h 2G` Gen-7 `#536` S2 `l2sp=0.15 s27182`) — NEW `#1` ALL-TIME S2 SINGLE-MODEL WR `5-DS 80.0639%` & NEW `#1` SM YT-VOS 19 WR `84.7253%` (`last.ckpt` PERMANENTLY HELD!)
+- **Date**: 2026-12-17 | **Host**: `cashew.stratabaremetal.com` (`2x RTX PRO 6000 Blackwell 96G`) | **Run Dir**: `/home/catid/distill_vos_env/runs/r186_w50_vnorm_47a_s2_r536_l2sp015_6h_s27182_2g`
+- **Config**: `vid_vit5_s8_sprint_compic2_orthrope_128m` (`129.02M`), `init_from=r175_536_raw.ckpt` (`strict=True`), `l2sp=0.15`, `seed=27182`, `6h` (`21,601.49s` pure train, `26,894.46s` wall incl. eval), `steps=12,164`, `97,312` clips, `peak_vram=52.81G`, `EC=0`, `nan_skips=0`, `0` NaN mentions.
+- **Step-Divergence (`last.ckpt` PERMANENTLY HELD)**: `final_best_ema=raw` at `step=12,164` lives ONLY in `last.ckpt['model']` (`best.ckpt` is `step=10,137 power_s02`) -> **`#545/last.ckpt` MUST BE PERMANENTLY HELD ON `cashew`!**
+- **5-DS Results (`final_winner=raw`, `best_sel=0.80354`)**:
+  - **5-DS Mean**: **`80.0639%`** (**NEW `#1` ALL-TIME S2 SINGLE-MODEL WR** / `#2` all-time SM behind `#543` `80.4162%`; `+0.0700pp > #539` `79.9939%`, `+0.1582pp > #544`, `+0.2108pp > #541`, `+0.2596pp > #542`)
+  - **3-STD Mean**: **`79.2490%`** (**NEW `#1` ALL-TIME S2 `3-STD` WR** / `#2` all-time SM behind `#543` `79.4626%`)
+  - **MOSE**: **`69.2112%`** | **DAVIS-17**: **`83.8104%`** | **YT-VOS 19**: **`84.7253%`** (**NEW `#1` SM WR!**) | **AL1**: **`83.0623%`** | **AL2**: **`79.5105%`**
+- **Verbatim SHA256s**:
+  - `exit_code`: `9a271f2a916b0b6ee6cecb2426f0b3206ef074578be55d9bc94f6f3fe3ab86aa`
+  - `effective_config.yaml`: `b170003bdf4865ea99d05d1b41517ad37651bb6bdd2f7bb372b7a05b4c7fb46c`
+  - `resolved_config.json`: `98dac06982024070c9f5c0b3b15bf862ca6263cef0265190eb412745f11a71ed`
+  - `slot_meta.json`: `cfcc062ff5f5a2847b39d05071fb110cef3b0b69df755e3d98a1906afb483f03`
+  - `summary.json`: `144ed2c62dfc01eb06aaf344a4137d7b06ac21615163b06f77e058c03662c322`
+  - `metrics.jsonl`: `18434ee4afa914c968289a64b015b66ee4c1db2df9dccddff0c5d2d41bbd469a`
+  - `train.log`: `5bc770b72f368a0862023716dc79e0d3174d9551b0bc5c0b3256d6b33ffc712c`
+  - `best.ckpt`: `80f6f4c21427421a5df44531d60ee3ad06fd5084966dec104a36881f0fc8af50`
+  - `last.ckpt`: `89434d2eac2da312a64e9b77901d2a66b815772a677ab8f255621f9505ffb7aa`
+  - `ema_soup_candidates/manifest.json`: `b8f1e348543f4941bfe9e21245cfb96ab339d6af05c1bc6ca3bcc98c00c77dc8`
+  - `ema_soup_candidates/power_s015.ckpt`: `e0d3933eccb700163bb3025cc8feda03d2aa50c5f06db1caf43ef382272360cb`
+  - `ema_soup_candidates/power_s03.ckpt`: `fac9993a485abd26fb968a1ee33ca069a891d190dff24f5a60de71ad35ca4a93`
+  - `ema_soup_candidates/swa_90.ckpt`: `196fb83d3a0a11c05af52f98a8f22d2f4a2938ad5febdc432f938e5c8c0d7505`
