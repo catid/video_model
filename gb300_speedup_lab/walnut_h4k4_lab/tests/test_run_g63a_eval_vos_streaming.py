@@ -183,12 +183,13 @@ def test_install_mode_and_stats(ev, loader, monkeypatch, tmp_path, mode):
     runner.main([*flags, "--g63a-stats-json", str(path)])
     report = json.loads(path.read_text())
     assert report["mode"] == (mode or "bf16_exact") and report["models_loaded"] == 1
-    assert report["success"] and report["version"] == "v2"
+    assert report["success"] and report["version"] == "v3"
     if mode == "off":
         assert calls == report["leases"] == []
     else:
         assert calls == [(loader, dict(mode=mode or "bf16_exact", allow_live_repo=True,
-                                       max_graphs=16, allow_cuda_graphs="auto", window=8))]
+                                       max_graphs=4, max_graph_batch=2, max_graph_vram_gib=48.0,
+                                       allow_cuda_graphs="auto", window=8))]
         assert lease.closed and report["leases"] == [lease.stats()]
         assert (report["captures"], report["replays"]) == (2, 7)
 
@@ -209,14 +210,14 @@ def test_auto_window_matches_evaluator(ev, loader, monkeypatch, args, window):
 
 
 @pytest.mark.parametrize("flags,forwarded,limit,policy", [
-    ([], ["--mode", "strict", "--tta=hflip_ms1152"], 16, False),
-    ([], ["--tta", "hflip"], 16, False),
-    ([], ["--mode=strict", "--tta", "none"], 16, "auto"),
-    ([], ["--mode=chunk4", "--tta=hflip_ms1152"], 16, "auto"),
+    ([], ["--mode", "strict", "--tta=hflip_ms1152"], 4, False),
+    ([], ["--tta", "hflip"], 4, False),
+    ([], ["--mode=strict", "--tta", "none"], 4, "auto"),
+    ([], ["--mode=chunk4", "--tta=hflip_ms1152"], 4, "auto"),
     (["--g63a-max-graphs=2"], ["--mode=strict", "--tta=hflip"], 2, "auto"),
     (["--g63a-max-graphs", "0"], ["--mode=chunk4"], 0, False),
     (["--g63a-max-graphs", "2", "--g63a-no-graphs"], ["--tta=hflip"], 2, False),
-    (["--g63a-no-graphs"], [], 16, False),
+    (["--g63a-no-graphs"], [], 4, False),
 ])
 def test_graph_policy_and_separator(ev, loader, monkeypatch, tmp_path, flags, forwarded, limit, policy):
     from gb300_speedup_lab.walnut_h4k4_lab import g63a_pr2i_w24_soup7_streaming_eval_accel_sm103 as g
@@ -530,3 +531,26 @@ def test_real_sharded_cli(ev, davis, gpu, tmp_path):
                 assert _read(out / name)["object_records"] == _read(vanilla / name)["object_records"]
             assert (out / "per_frame.jsonl").read_bytes() == (vanilla / "per_frame.jsonl").read_bytes()
             assert summary["datasets"] == reference["datasets"] and summary["macro"] == reference["macro"]
+
+
+def test_run_g63a_v3_graph_policy_flags():
+    opts, _ = runner._parse_args(["--g63a-mode", "fp8_fast"])
+    assert opts.g63a_max_graphs == 4
+    assert opts.g63a_max_graph_batch == 2
+    assert opts.g63a_max_graph_vram_gib == 48.0
+    assert opts.allow_cuda_graphs == "auto"
+
+    opts_off, _ = runner._parse_args(["--g63a-max-graph-batch", "0"])
+    assert opts_off.allow_cuda_graphs is False
+
+    opts_vram_off, _ = runner._parse_args(["--g63a-max-graph-vram-gib", "0"])
+    assert opts_vram_off.allow_cuda_graphs is False
+
+    for bad_argv in (
+        ["--g63a-max-graph-batch", "-1"],
+        ["--g63a-max-graph-vram-gib", "-1"],
+        ["--g63a-max-graph-vram-gib", "nan"],
+        ["--g63a-max-graph-vram-gib", "inf"],
+    ):
+        with pytest.raises(SystemExit):
+            runner._parse_args(bad_argv)

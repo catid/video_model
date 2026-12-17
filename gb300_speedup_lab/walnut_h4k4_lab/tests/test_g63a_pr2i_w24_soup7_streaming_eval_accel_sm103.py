@@ -249,7 +249,7 @@ def test_release_report_if_present(upstream):
     assert report["gpu_index"] == 1 and "GB300" in report["gpu"]
     assert report["default_mode"] == "bf16_exact" and report["native_use_fp8_sdpa"] is True
     assert report["native_frozen_teacher_fp8_eval"] is False
-    assert report["graph_cache_capacity"] == 16
+    assert report["graph_cache_capacity"] == (16 if report["version"] == "v4" else g._GRAPH_CAP)
     assert set(report["modes"]) == {"bf16_exact", "bf16_hyena", "fp8_fast"}
     assert not report["new_triton_kernels"] and not report["new_gluon_kernels"]
     assert not any(report["hygiene"][key] for key in ("git_diff", "pyc", "proprietary_imports"))
@@ -491,7 +491,7 @@ def test_real_infer_video(soup, batch, mode):
         assert stats["graph_hits"] > 0 and stats["replays"] + stats["prefix_skips"] == len(suffixes)
         assert stats["prefix_skips"] == stats["eager_fallback_calls"] == (22 if mode == "strict" else 5)
         assert stats["g26_qkv"] == 4 * len(suffixes)
-        assert stats["retained_graphs"] == min(stats["captures"], 16)
+        assert stats["retained_graphs"] == min(stats["captures"], g._GRAPH_CAP)
     assert ref.frame_meta == result.frame_meta
     for (_, expected), (_, actual) in zip(bare, fast, strict=True):
         assert actual.keys() == expected.keys()
@@ -563,8 +563,8 @@ def test_batched_missing_s2_and_full_suffix(soup):
                 torch.testing.assert_close(out, ref, rtol=0, atol=0)
             assert lease.stats()["g26_qkv"] == 4 * len(refs)
             assert lease.stats()["retained_graphs"] == g._GRAPH_CAP
-            assert lease.stats()["captures"] == 16
-            assert lease.stats()["graph_cap_hits"] == lease.stats()["eager_fallback_calls"] == 8
+            assert lease.stats()["captures"] == g._GRAPH_CAP
+            assert lease.stats()["graph_cap_hits"] == lease.stats()["eager_fallback_calls"] == len(refs) - g._GRAPH_CAP
             assert "f2_rgb" not in cached
 
 
@@ -597,7 +597,7 @@ def test_eager_stream_change_before_capture(soup, policy):
 
 def test_graph_cap_never_evicts_or_recaptures(soup):
     _, model = soup
-    assert g._GRAPH_CAP == 16
+    assert g._GRAPH_CAP == 4
     with g.install_pr2i_w24_streaming_eval_accel(model, max_graphs=2, allow_cuda_graphs=True) as lease, \
             torch.inference_mode(), \
             torch.autocast("cuda", dtype=torch.bfloat16):
@@ -627,18 +627,37 @@ def test_measured_pool_budget_stops_new_captures_but_keeps_hits(soup):
     with torch.inference_mode(), torch.autocast("cuda", dtype=torch.bfloat16):
         x = torch.rand(1, 4, 3, 768, 768, device="cuda")
         pm = torch.rand(1, 1, 768, 768, device="cuda")
-        # The input fits. The first measured pool, including the stem, does
-        # not. This exercises the VRAM limit independently of the count cap.
-        budget = 0.05
-        assert x.nbytes + pm.nbytes < budget * 2**30
         refs = [model(x, pm, query_only_last_n=n) for n in (1, 2)]
+
+        # 1. Hard overshoot guard: budget=0.05 GiB fits the raw input tensors,
+        # but the measured pool exceeds budget -> capture resets cleanly, latches
+        # vram_cap_tripped, and falls back eagerly with bitwise-exact outputs.
+        tiny_budget = 0.05
+        assert x.nbytes + pm.nbytes < tiny_budget * 2**30
         with g.install_pr2i_w24_streaming_eval_accel(
-                model, allow_cuda_graphs=True, max_graph_vram_gib=budget) as lease:
+                model, allow_cuda_graphs=True, max_graph_vram_gib=tiny_budget) as lease:
+            for n in (1, 2, 2, 1):
+                torch.testing.assert_close(model(x, pm, query_only_last_n=n), refs[n-1], rtol=0, atol=0)
+                assert len(lease.state.graphs) == 0
+            stats = lease.stats()
+            assert lease.state is not None and lease.state.vram_cap_tripped is True
+            assert stats["current_graph_vram_gib"] == 0.0 and stats["captures"] == 0
+            assert stats["graph_cap_hits"] == 1 and stats["eager_fallback_calls"] == 4
+
+        # 2. Tight budget fitting exactly 1 graph: n=1 stays retained and hits on
+        # replay, while n=2 is stopped before capture by the VRAM projection.
+        with g.install_pr2i_w24_streaming_eval_accel(
+                model, allow_cuda_graphs=True, max_graphs=1, max_graph_vram_gib=32.0) as probe:
+            model(x, pm, query_only_last_n=1)
+            one_graph_gib = probe.stats()["current_graph_vram_gib"]
+        tight_budget = one_graph_gib + 0.005
+        with g.install_pr2i_w24_streaming_eval_accel(
+                model, allow_cuda_graphs=True, max_graph_vram_gib=tight_budget) as lease:
             for n in (1, 2, 2, 1):
                 torch.testing.assert_close(model(x, pm, query_only_last_n=n), refs[n-1], rtol=0, atol=0)
                 assert len(lease.state.graphs) == 1
             stats = lease.stats()
-            assert stats["peak_graph_vram_gib"] > budget
+            assert 0.0 < stats["current_graph_vram_gib"] <= tight_budget
             assert stats["captures"] == stats["graph_hits"] == 1
             assert stats["graph_cap_hits"] == stats["eager_fallback_calls"] == 2
 
@@ -803,3 +822,292 @@ def test_real_soup_gpu1(soup, request):
         for a, b in zip(changed, model.stem(x, pm), strict=True):
             assert torch.equal(a, b)
     assert not graph_break_reasons and not sum(counters["graph_break"].values())
+
+
+def test_g63a_v5_1_defaults_and_validation(upstream):
+    _, models = upstream
+    assert g._VERSION == "v5"
+    assert g._REVISION == "v5.1"
+    import inspect
+    sig = inspect.signature(g.install_pr2i_w24_streaming_eval_accel)
+    assert sig.parameters["max_graphs"].default == 4
+    assert sig.parameters["max_graph_vram_gib"].default == 48.0
+    assert sig.parameters["max_graph_batch"].default == 2
+
+    model = tiny(models)
+    for bad in (-1, True, False, 1.5, "2"):
+        with pytest.raises(ValueError, match="max_graph_batch"):
+            g.install_pr2i_w24_streaming_eval_accel(model, max_graph_batch=bad)
+    with g.install_pr2i_w24_streaming_eval_accel(model, max_graph_batch=2) as lease:
+        stats = lease.stats()
+        for key in ("max_graph_batch", "current_graph_vram_gib", "peak_graph_vram_gib",
+                    "batch_cap_skips", "graph_oom_fallbacks", "graph_pressure_evictions"):
+            assert key in stats
+        assert stats["max_graph_batch"] == 2
+        with pytest.raises(ValueError, match="conflicting graph policy"):
+            g.install_pr2i_w24_streaming_eval_accel(model, max_graph_batch=1)
+
+
+def test_g63a_v5_1_batch_cap_and_projection(upstream):
+    _, models = upstream
+    model = tiny(models)
+    state = g._RGBWindows(model, max_graphs=4, max_graph_vram_gib=32.0, max_graph_batch=2, window=24)
+
+    def _inp(b, t=24, nbytes_elems=1024):
+        return dict(rgb=torch.empty((b, t, 1, 1, nbytes_elems), dtype=torch.float32))
+
+    # B > max_graph_batch skips capture and increments batch_cap_skips.
+    assert state._can_capture(_inp(3)) is False
+    assert state.counters["batch_cap_skips"] == 1
+    assert state._can_capture(_inp(2)) is True
+
+    # Shared-pool projection: once a B=1 graph occupies 22 GiB, a second B=1 graph
+    # reuses the shared pool (+1.25 * in_bytes) and fits under 32 GiB, whereas
+    # bumping to B=2 projects 2x pool growth (44 GiB > 32 GiB) and blocks cleanly.
+    state.graphs["k1"] = object()
+    state.max_captured_batch = 1
+    state.graph_bytes = int(22.0 * 2**30)
+    assert state._can_capture(_inp(1)) is True
+    assert state._can_capture(_inp(2)) is False
+    assert state.counters["graph_cap_hits"] == 1
+
+    # max_graph_batch == 0 disables capture cleanly.
+    state0 = g._RGBWindows(model, max_graph_batch=0, window=24)
+    assert state0._can_capture(_inp(1)) is False
+    assert state0.counters["batch_cap_skips"] == 1
+
+
+def test_g63a_v5_1_overshoot_oom_and_pressure_recovery(upstream, monkeypatch):
+    _, models = upstream
+    model = tiny(models)
+    state = g._RGBWindows(model, max_graphs=4, max_graph_vram_gib=1.0, max_graph_batch=2, window=24)
+    state.refs = 1
+    dummy_in = dict(rgb=torch.zeros((1, 24, 3, 4, 4)), prompt=torch.zeros((1, 1, 4, 4)))
+
+    # Stub CUDA helpers so we can test post-capture overshoot and OOM deterministically on CPU.
+    monkeypatch.setattr(torch.cuda, "Stream", lambda device=None: object())
+    monkeypatch.setattr(torch.cuda, "graph_pool_handle", lambda: ("pool", 1))
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda device=None: None)
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+    alloc_vals = iter([0, int(0.5 * 2**30)])
+    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda device=None: next(alloc_vals))
+    monkeypatch.setattr(
+        torch.cuda, "memory_snapshot",
+        lambda mempool_id=None, include_traces=False: [dict(total_size=int(2.0 * 2**30), allocated_size=int(0.2 * 2**30))],
+    )
+
+    class _FakeReplay:
+        def __init__(self, st, inputs, n, attached):
+            self.calls = {}
+
+    monkeypatch.setattr(g, "_Replay", _FakeReplay)
+    model.mid_corr_block._pre_occ_last = torch.zeros(1)
+    # 1. Post-capture overshoot: 2.0 GiB > 1.0 GiB records peak, resets graphs, clears _pre_occ_last, returns None.
+    assert state._capture(dummy_in, 4, True, "sig") is None
+    assert state.vram_cap_tripped is True
+    assert state.counters["graph_cap_hits"] == 1
+    assert state.graph_bytes == 0 and len(state.graphs) == 0
+    assert state.peak_graph_bytes >= int(2.0 * 2**30)
+    assert model.mid_corr_block._pre_occ_last is None
+
+    # 2. _capture() OOM recovery: failed _Replay object MUST be dead before torch.cuda.empty_cache().
+    state2 = g._RGBWindows(model, max_graphs=4, max_graph_vram_gib=32.0, max_graph_batch=2, window=24)
+    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda device=None: 0)
+    replay_ref = [None]
+    alive_at_empty = []
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: alive_at_empty.append(replay_ref[0]() is not None if replay_ref[0] else False))
+
+    class _OomReplay:
+        def __init__(self, *args, **kwargs):
+            replay_ref[0] = weakref.ref(self)
+            state2.capturing = True
+            raise torch.cuda.OutOfMemoryError("synthetic capture OOM")
+
+    monkeypatch.setattr(g, "_Replay", _OomReplay)
+    assert state2._capture(dummy_in, 4, True, "sig") is None
+    assert state2.capturing is False and state2.vram_cap_tripped is True
+    assert state2.counters["graph_oom_fallbacks"] == 1 and len(state2.graphs) == 0
+    assert alive_at_empty == [False], f"failed _Replay still alive at empty_cache: {alive_at_empty}"
+
+    # 3. _eager() reactive OOM recovery: failed activation MUST be dead before empty_cache() and retry.
+    state3 = g._RGBWindows(model, max_graphs=4, max_graph_vram_gib=32.0, max_graph_batch=2, window=24)
+    state3.graphs["g1"] = object()
+    state3.views.append(object())
+    state3.eager_signature = "sig-eager"
+    attempts = [0]
+    act_ref = [None]
+    act_alive_at_retry = []
+    act_alive_at_empty = []
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: act_alive_at_empty.append(act_ref[0]() is not None if act_ref[0] else False))
+    from contextlib import nullcontext
+    monkeypatch.setattr(g, "_engines", lambda *a, **kw: nullcontext())
+    orig_fwd = type(model).forward
+
+    class _Sentinel:
+        pass
+
+    def _flaky_fwd(mod, frames, prompt, **kw):
+        attempts[0] += 1
+        if attempts[0] == 1:
+            local_act = _Sentinel()
+            act_ref[0] = weakref.ref(local_act)
+            raise torch.cuda.OutOfMemoryError("synthetic eager OOM")
+        act_alive_at_retry.append(act_ref[0]() is not None)
+        return {"ok": frames.shape[0]}
+
+    monkeypatch.setattr(type(model), "forward", _flaky_fwd)
+    res = state3._eager(torch.zeros((1, 24, 3, 64, 64)), torch.zeros((1, 1, 64, 64)), {})
+    assert res == {"ok": 1} and attempts[0] == 2
+    assert state3.counters["graph_oom_fallbacks"] == 1
+    assert state3.vram_cap_tripped is True and state3.eager_signature == "sig-eager"
+    assert len(state3.graphs) == 0 and len(state3.views) == 0
+    assert act_alive_at_empty == [False] and act_alive_at_retry == [False]
+
+    # 4. _eager() proactive high-batch pressure check using eager_avail = free_b + default_idle vs scaled need_b.
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+    monkeypatch.setattr(type(model), "forward", lambda mod, frames, prompt, **kw: {"ok": frames.shape[0]})
+    state4 = g._RGBWindows(model, max_graphs=4, max_graph_vram_gib=48.0, max_graph_batch=2, window=24)
+    state4.graphs["g1"] = object()
+    state4.graph_pool = ("pool", 2)
+    state4.eager_signature = "sig-pressure"
+    # Simulate B=2 graph pool (45G total, 43G idle) + default allocator (20G free + 175G default_idle => eager_avail=195G).
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device=None: (int(20 * 2**30), int(256 * 2**30)))
+    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda device=None: int(236 * 2**30))
+    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda device=None: int(18 * 2**30))
+    monkeypatch.setattr(
+        torch.cuda, "memory_snapshot",
+        lambda mempool_id=None, include_traces=False: [dict(total_size=int(45 * 2**30), allocated_size=int(2 * 2**30))],
+    )
+
+    class _FakeCudaTensor:
+        is_cuda = True
+        device = "cuda:0"
+        def __init__(self, b, t=24, sz=1024):
+            self.shape = (b, t, 3, sz, sz)
+        def size(self, dim):
+            return self.shape[dim]
+
+    # B=4 needs 112 GiB <= 195 GiB eager_avail -> keeps B<=2 graphs alive!
+    assert state4._eager(_FakeCudaTensor(4), None, {}) == {"ok": 4}
+    assert state4.counters["graph_pressure_evictions"] == 0 and len(state4.graphs) == 1
+    # B=8 needs 224 GiB > 195 GiB eager_avail -> proactively evicts graphs BEFORE B=8 Window 1!
+    assert state4._eager(_FakeCudaTensor(8), None, {}) == {"ok": 8}
+    assert state4.counters["graph_pressure_evictions"] == 1
+    assert state4.vram_cap_tripped is True and state4.eager_signature == "sig-pressure"
+    assert len(state4.graphs) == 0
+
+    # 5. Unattached failed capture drops inputs["s2"]/["s4"] before _eager(), and replay OOM does not commit counters.
+    monkeypatch.setattr(type(model), "forward", orig_fwd)
+    state5 = g._RGBWindows(model, max_graphs=4, max_graph_vram_gib=48.0, max_graph_batch=2, window=24)
+    state5.refs = 1
+    state5.patch_model()
+    monkeypatch.setattr(g, "_cuda_eval", lambda x: True)
+    monkeypatch.setattr(torch.cuda, "device", lambda d: nullcontext())
+    monkeypatch.setattr(state5, "eligible", lambda: True)
+    monkeypatch.setattr(state5, "_signature", lambda d: "sig5")
+    s2_ref = [None]
+    s4_ref = [None]
+    stem_alive_in_eager = []
+
+    class _TagTensor(torch.Tensor):
+        pass
+
+    def _fake_stem(frames, prompt):
+        s2 = torch.zeros((1, 1)).as_subclass(_TagTensor)
+        s4 = torch.zeros((1, 1)).as_subclass(_TagTensor)
+        s2_ref[0], s4_ref[0] = weakref.ref(s2), weakref.ref(s4)
+        return s2, s4
+
+    monkeypatch.setattr(model.stem, "forward", _fake_stem)
+    monkeypatch.setattr(state5, "_capture", lambda *a, **kw: None)
+    def _check_eager(frames, prompt, kw):
+        stem_alive_in_eager.append((s2_ref[0]() is not None, s4_ref[0]() is not None))
+        return {"eager": True}
+    monkeypatch.setattr(state5, "_eager", _check_eager)
+    x_in = torch.zeros((1, 24, 3, 768, 768))
+    p_in = torch.zeros((1, 1, 768, 768))
+    with torch.inference_mode():
+        assert model(x_in, p_in, query_only_last_n=4) == {"eager": True}
+    assert stem_alive_in_eager == [(False, False)], f"s2/s4 survived into _eager: {stem_alive_in_eager}"
+
+    # Replay OOM must not commit replays/graph_hits/plan.calls and must fall back cleanly to _eager().
+    class _OomPlan:
+        calls = {"g26_qkv": 4}
+        def replay(self, inputs):
+            raise torch.cuda.OutOfMemoryError("synthetic replay OOM")
+
+    monkeypatch.setattr(state5, "_capture", lambda *a, **kw: _OomPlan())
+    monkeypatch.setattr(state5, "_eager", lambda frames, prompt, kw: {"recovered": True})
+    with torch.inference_mode():
+        assert model(x_in, p_in, query_only_last_n=4) == {"recovered": True}
+    assert state5.counters["replays"] == 0 and state5.counters["graph_hits"] == 0
+    assert state5.counters["g26_qkv"] == 0 and state5.counters["graph_oom_fallbacks"] == 1
+    assert len(state5.graphs) == 0
+
+    # Unattached mod.stem OOM after a cache hit must drop local `plan` before empty_cache() and _eager().
+    hit_key = (4, False, tuple((k, t.shape, t.stride(), t.dtype)
+                               for k, t in sorted(dict(rgb=x_in, prompt=p_in).items())))
+    class _CachedPlan:
+        calls = {}
+    cached_plan = _CachedPlan()
+    plan_ref = weakref.ref(cached_plan)
+    state5.graphs[hit_key] = cached_plan
+    del cached_plan
+    plan_alive_at_empty = []
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: plan_alive_at_empty.append(plan_ref() is not None))
+    monkeypatch.setattr(model.stem, "forward", lambda frames, prompt: (_ for _ in ()).throw(
+        torch.cuda.OutOfMemoryError("synthetic stem OOM")))
+    monkeypatch.setattr(state5, "_eager", lambda frames, prompt, kw: {"stem_recovered": plan_ref() is None})
+    with torch.inference_mode():
+        assert model(x_in, p_in, query_only_last_n=4) == {"stem_recovered": True}
+    assert plan_alive_at_empty == [False] and len(state5.graphs) == 0
+    assert state5.counters["graph_oom_fallbacks"] == 2
+    state5.restore()
+
+
+def test_g63a_v5_1_eligibility_checked_under_lock(upstream, monkeypatch):
+    _, models = upstream
+    model = tiny(models)
+    state = g._RGBWindows(model, window=24)
+    state.refs = 1
+    from contextlib import nullcontext
+    import threading
+    monkeypatch.setattr(g, "_cuda_eval", lambda x: True)
+    monkeypatch.setattr(torch.cuda, "device", lambda d: nullcontext())
+    events = []
+    monkeypatch.setattr(type(model), "forward", lambda mod, *a, **kw: (events.append("native"), {"ok": True})[1])
+    state.patch_model()
+    monkeypatch.setattr(state, "eligible", lambda: (events.append("eligible"), False)[1])
+
+    state.lock.acquire()
+    done = threading.Event()
+    def _worker():
+        with torch.inference_mode():
+            model(torch.zeros((1, 24, 3, 768, 768)), torch.zeros((1, 1, 768, 768)), query_only_last_n=4)
+        done.set()
+    t = threading.Thread(target=_worker)
+    t.start()
+    assert not done.wait(0.05), "worker bypassed state.lock before eligible()"
+    assert events == []
+    state.lock.release()
+    t.join(timeout=5)
+    assert done.is_set() and events == ["eligible", "native"]
+    state.restore()
+
+
+def test_g63a_v5_1_views_capped_for_large_batch(upstream):
+    _, models = upstream
+    model = tiny(models)
+    state = g._RGBWindows(model, window=4)
+    # b=2 is retained in self.views, whereas b=3 skips view retention.
+    f2 = torch.rand((2, 4, 3, 64, 64))
+    p2 = torch.zeros((2, 1, 64, 64))
+    with torch.inference_mode():
+        state._encode(f2, p2, {})
+    assert len(state.views) == 1
+    state.clear()
+    f3 = torch.rand((3, 4, 3, 64, 64))
+    p3 = torch.zeros((3, 1, 64, 64))
+    with torch.inference_mode():
+        state._encode(f3, p3, {})
+    assert len(state.views) == 0

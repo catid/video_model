@@ -25,6 +25,7 @@ from collections import defaultdict
 from contextlib import ExitStack, nullcontext, contextmanager
 from functools import wraps, cache
 import argparse
+import gc
 import hashlib
 import importlib.util
 import json
@@ -42,6 +43,7 @@ import torch
 
 _WAVE = "G63A-PR2I-W24-Soup7-Streaming-Eval-Accel-SM103"
 _VERSION = "v5"
+_REVISION = "v5.1"
 _COMMIT = "b920b5e87d2b0d5c9c77d8aea907c2b636063322"
 _MODULE = Path(__file__).resolve()
 _ROOT = _MODULE.parents[3]
@@ -619,7 +621,7 @@ _MODES = {
     "bf16_hyena": {"g26", "fft"},
     "fp8_fast": {"g26", "fft", "sdpa"},
 }
-_GRAPH_CAP = 16
+_GRAPH_CAP = 4
 _CAPTURE_LOCK = threading.RLock()
 _REPO = _MODULE.parents[2]
 _PROVIDERS = {
@@ -851,6 +853,8 @@ class _Replay:
                 return vis_pre_model_output_hook(model, (), out)
 
             forward()
+            self.stream.synchronize()
+            torch.cuda.empty_cache()
             calls.clear()
             state.capturing = True
             try:
@@ -910,8 +914,15 @@ def _cuda_eval(x):
 
 
 class _RGBWindows:
-    def __init__(self, model, mode="bf16_exact", *, max_graphs=_GRAPH_CAP, max_graph_vram_gib=None,
-                 allow_cuda_graphs="auto", window=24):
+    def __init__(self, model, mode="bf16_exact", *, max_graphs=_GRAPH_CAP, max_graph_vram_gib=48.0,
+                 max_graph_batch=2, allow_cuda_graphs="auto", window=24):
+        if type(max_graph_batch) is not int or max_graph_batch < 0:
+            raise ValueError("max_graph_batch must be a nonnegative int")
+        self.max_graph_batch = max_graph_batch
+        self.vram_cap_tripped = False
+        self.peak_graph_bytes = 0
+        self.max_captured_batch = 0
+        self.graph_device = None
         self.mode = mode
         self.stages = _MODES[mode].copy()
         self.max_graphs = max_graphs
@@ -926,7 +937,8 @@ class _RGBWindows:
         self.capture_stream = self.graph_pool = None
         self.graph_signature = None
         self.counters = defaultdict(int, captures=0, replays=0, graph_hits=0, graph_cap_hits=0,
-                                    eager_fallback_calls=0, prefix_skips=0, graph_invalidations=0)
+                                    eager_fallback_calls=0, prefix_skips=0, graph_invalidations=0,
+                                    batch_cap_skips=0, graph_oom_fallbacks=0, graph_pressure_evictions=0)
         self.model = model
         self.stem = model.stem
         self.views = []
@@ -964,32 +976,68 @@ class _RGBWindows:
                 return False
         return True
 
+    def _drain_g29(self):
+        if "fft" in self.stages and _providers.cache_info().currsize:
+            g29 = _providers().g29
+            with g29._LOCK:
+                g29._drain_dead_eval_kf_locked()
+
     def _reset_graphs(self):
         try:
-            if self.graphs:
+            if (self.graphs or self.capture_stream is not None) and self.graph_device is not None:
                 torch.cuda.synchronize(self.graph_device)
         finally:
             self.graph_signature = None
             self.graphs.clear()
-            self.capture_stream = self.graph_pool = None
+            self.capture_stream = self.graph_pool = self.graph_device = None
+            self.graph_live_bytes = 0
+            self.graph_bytes = 0
+            self.max_captured_batch = 0
             self.eager_filters.clear()
             self.eager_signature = None
+            if getattr(self.model, "mid_corr_block", None) is not None:
+                self.model.mid_corr_block._pre_occ_last = None
             # Dropping the private filter caches queues dead kf IDs in G29.
             # Drain them now, preserving entries owned by other models.
-            if "fft" in self.stages and self.counters["g29_fft"]:
-                g29 = _providers().g29
-                with g29._LOCK:
-                    g29._drain_dead_eval_kf_locked()
+            self._drain_g29()
+
+    def _evict_for_vram(self, *, counter_key: str, preserve_eager_sig: bool = False):
+        """Must be called outside any active except block so failed frames are freed."""
+        saved_sig = self.eager_signature if preserve_eager_sig else None
+        self.clear()
+        self._reset_graphs()
+        gc.collect()
+        self._drain_g29()
+        torch.cuda.empty_cache()
+        if preserve_eager_sig:
+            self.eager_signature = saved_sig
+        self.vram_cap_tripped = True
+        self.counters[counter_key] += 1
 
     def _can_capture(self, inputs):
         """Called only on misses. A full cache remains replayable until close."""
-        if self.allow_cuda_graphs is False or self.counters["graph_invalidations"]:
+        if self.allow_cuda_graphs is False or self.counters["graph_invalidations"] or self.vram_cap_tripped:
             return False
-        if len(self.graphs) >= self.max_graphs or (
-                self.max_graph_vram_gib is not None and
-                self.graph_bytes + sum(t.nbytes for t in inputs.values()) >= self.max_graph_vram_gib * 2**30):
+        if self.max_graph_batch == 0 or inputs["rgb"].size(0) > self.max_graph_batch:
+            self.counters["batch_cap_skips"] += 1
+            return False
+        if len(self.graphs) >= self.max_graphs:
             self.counters["graph_cap_hits"] += 1
             return False
+        if self.max_graph_vram_gib is not None:
+            cur = self.graph_bytes
+            in_bytes = sum(t.nbytes for t in inputs.values())
+            b = inputs["rgb"].size(0)
+            if self.graphs and self.max_captured_batch > 0:
+                if b <= self.max_captured_batch:
+                    est_next = int(in_bytes * 1.25)
+                else:
+                    est_next = max(in_bytes, int(cur * b / self.max_captured_batch) - cur)
+            else:
+                est_next = in_bytes
+            if cur + est_next >= self.max_graph_vram_gib * 2**30:
+                self.counters["graph_cap_hits"] += 1
+                return False
         if self.allow_cuda_graphs == "auto" and inputs["rgb"].size(1) < self.window:
             self.counters["prefix_skips"] += 1
             return False
@@ -998,29 +1046,79 @@ class _RGBWindows:
     def _eager(self, frames, prompt, kw):
         self.counters["eager_fallback_calls"] += 1
         size = frames.size(-1)
-        # Keep only the latest temporal length per resolution. G28c spectra
-        # reference their filter keys, so discard both together on a T change.
-        cache = self.eager_filters.setdefault(size, {})
-        if cache.get("length") != frames.size(1):
-            cache.clear()
-            cache["length"] = frames.size(1)
-        with _engines(self.model, size, self.stages, [], self.counters, eager_cache=cache):
-            return type(self.model).forward(self.model, frames, prompt, **kw)
+        if frames.size(0) > self.max_graph_batch and self.graphs and frames.is_cuda:
+            free_b = torch.cuda.mem_get_info(frames.device)[0]
+            graph_idle = 0
+            if self.graph_pool is not None:
+                segs = torch.cuda.memory_snapshot(mempool_id=self.graph_pool, include_traces=False)
+                graph_idle = sum(s["total_size"] - s["allocated_size"] for s in segs)
+            default_idle = max(
+                0,
+                torch.cuda.memory_reserved(frames.device) - torch.cuda.memory_allocated(frames.device) - graph_idle,
+            )
+            eager_avail = free_b + default_idle
+            need_b = max(48 * 2**30, int(frames.size(0) * 28 * 2**30 * (frames.size(1) / 24.0) * (size / 1024.0) ** 2))
+            if eager_avail < need_b:
+                self._evict_for_vram(counter_key="graph_pressure_evictions", preserve_eager_sig=True)
+
+        def _run_once():
+            # Keep only the latest temporal length per resolution. G28c spectra
+            # reference their filter keys, so discard both together on a T change.
+            cache = self.eager_filters.setdefault(size, {})
+            if cache.get("length") != frames.size(1):
+                cache.clear()
+                cache["length"] = frames.size(1)
+            with _engines(self.model, size, self.stages, [], self.counters, eager_cache=cache):
+                return type(self.model).forward(self.model, frames, prompt, **kw)
+
+        oom = False
+        try:
+            return _run_once()
+        except torch.cuda.OutOfMemoryError:
+            if not (self.graphs or self.views):
+                raise
+            oom = True
+        if oom:
+            # Outside except so CPython drops the failed traceback and activations before gc/retry.
+            self._evict_for_vram(counter_key="graph_oom_fallbacks", preserve_eager_sig=True)
+            return _run_once()
 
     def _capture(self, inputs, n, attached, signature):
-        if self.capture_stream is None:
-            self.graph_device = inputs["rgb"].device
-            self.capture_stream = torch.cuda.Stream(device=self.graph_device)
-            self.graph_signature = signature
-            self.graph_pool = torch.cuda.graph_pool_handle()
-        before = torch.cuda.memory_allocated(self.graph_device)
-        plan = _Replay(self, inputs, n, attached)
+        oom = False
+        plan = None
+        before = 0
+        try:
+            if self.capture_stream is None:
+                self.graph_device = inputs["rgb"].device
+                self.capture_stream = torch.cuda.Stream(device=self.graph_device)
+                self.graph_signature = signature
+                self.graph_pool = torch.cuda.graph_pool_handle()
+            before = torch.cuda.memory_allocated(self.graph_device)
+            plan = _Replay(self, inputs, n, attached)
+        except torch.cuda.OutOfMemoryError:
+            self.capturing = False
+            oom = True
+        if oom:
+            # Outside except so _Replay's failed frame and pool refs are released before gc/empty_cache.
+            del plan
+            self._evict_for_vram(counter_key="graph_oom_fallbacks")
+            return None
         # Static inputs and pinned filters live outside the shared pool.
         # Count their live storage plus reserved (including idle) pool space.
-        self.graph_live_bytes += max(0, torch.cuda.memory_allocated(self.graph_device) - before)
+        live_delta = max(0, torch.cuda.memory_allocated(self.graph_device) - before)
+        new_live = self.graph_live_bytes + live_delta
         segments = torch.cuda.memory_snapshot(mempool_id=self.graph_pool, include_traces=False)
+        pool_total = sum(s["total_size"] for s in segments)
         idle = sum(s["total_size"] - s["allocated_size"] for s in segments)
-        self.graph_bytes = max(self.graph_bytes, self.graph_live_bytes + idle)
+        new_total = max(new_live + idle, pool_total)
+        self.peak_graph_bytes = max(self.peak_graph_bytes, new_total)
+        if self.max_graph_vram_gib is not None and new_total > self.max_graph_vram_gib * 2**30:
+            del plan
+            self._evict_for_vram(counter_key="graph_cap_hits")
+            return None
+        self.graph_live_bytes = new_live
+        self.graph_bytes = new_total
+        self.max_captured_batch = max(self.max_captured_batch, inputs["rgb"].size(0))
         self.counters["captures"] += 1
         return plan
 
@@ -1050,13 +1148,15 @@ class _RGBWindows:
                     or prompt_mask.shape != (frames_rgb.size(0), 1, *frames_rgb.shape[-2:])
                     or prompt_mask.dtype != torch.float32 or prompt_mask.device != frames_rgb.device
                     or type(n) is not int or not 1 <= n <= frames_rgb.size(1)
-                    or kw.get("return_aux", False) or set(kw) - {"query_only_last_n", "cached_rgb_stem", "return_aux"}
-                    or not self.eligible()
-                    or any(m.training or m._forward_hooks or m._forward_pre_hooks for m in mod.modules() if m is not mod)):
+                    or kw.get("return_aux", False) or set(kw) - {"query_only_last_n", "cached_rgb_stem", "return_aux"}):
                 return native(mod, frames_rgb, prompt_mask, **kw)
             with self.lock, torch.cuda.device(frames_rgb.device):
+                if (not self.refs or not self.eligible()
+                        or any(m.training or m._forward_hooks or m._forward_pre_hooks
+                               for m in mod.modules() if m is not mod)):
+                    return native(mod, frames_rgb, prompt_mask, **kw)
                 signature = self._signature(frames_rgb.device)
-                if not self.refs or signature is None:
+                if signature is None:
                     return native(mod, frames_rgb, prompt_mask, **kw)
                 if self.capture_stream is not None and signature != self.graph_signature:
                     # Never alternate capture pools on changing streams or
@@ -1076,8 +1176,19 @@ class _RGBWindows:
                         # PR-2I drops this suffix feature between steps. Both
                         # forms must hit one plan. Forward the synthesized
                         # feature on overflow too, without mutating the caller.
-                        f2 = mod.stem.encode_s2_only(frames_rgb[:, -n:]).unflatten(
-                            0, (frames_rgb.size(0), n))
+                        s2_oom = False
+                        f2 = None
+                        try:
+                            f2 = mod.stem.encode_s2_only(frames_rgb[:, -n:]).unflatten(
+                                0, (frames_rgb.size(0), n))
+                        except torch.cuda.OutOfMemoryError:
+                            if not (self.graphs or self.views):
+                                raise
+                            s2_oom = True
+                        if s2_oom:
+                            self._evict_for_vram(counter_key="graph_oom_fallbacks", preserve_eager_sig=True)
+                            f2 = mod.stem.encode_s2_only(frames_rgb[:, -n:]).unflatten(
+                                0, (frames_rgb.size(0), n))
                         cached = kw["cached_rgb_stem"] = dict(cached, f2_rgb=f2)
                     inputs.update(cached)
                 # Decide before running an unattached stem. Eager dispatch
@@ -1086,21 +1197,52 @@ class _RGBWindows:
                                                    for k, t in sorted(inputs.items())))
                 plan = self.graphs.get(key)
                 if plan is None and not self._can_capture(inputs):
+                    inputs.clear()
                     self.eager_signature = signature
                     return self._eager(frames_rgb, prompt_mask, kw)
                 if cached is None:
-                    inputs["s2"], inputs["s4"] = mod.stem(frames_rgb, prompt_mask)
+                    stem_oom = False
+                    try:
+                        inputs["s2"], inputs["s4"] = mod.stem(frames_rgb, prompt_mask)
+                    except torch.cuda.OutOfMemoryError:
+                        if not (self.graphs or self.views):
+                            raise
+                        stem_oom = True
+                    if stem_oom:
+                        del plan
+                        inputs.clear()
+                        self._evict_for_vram(counter_key="graph_oom_fallbacks", preserve_eager_sig=True)
+                        self.eager_signature = signature
+                        return self._eager(frames_rgb, prompt_mask, kw)
+                was_hit = plan is not None
                 if plan is None:
-                    plan = self.graphs[key] = self._capture(inputs, n, cached is not None, signature)
-                else:
+                    plan = self._capture(inputs, n, cached is not None, signature)
+                    if plan is None:
+                        inputs.clear()
+                        self.eager_signature = signature
+                        return self._eager(frames_rgb, prompt_mask, kw)
+                    self.graphs[key] = plan
+                # The outer PR-2I hook must see only this replay's owned logits.
+                if mod.mid_corr_block is not None:
+                    mod.mid_corr_block._pre_occ_last = None
+                replay_oom = False
+                out = None
+                try:
+                    out = plan.replay(inputs)
+                except torch.cuda.OutOfMemoryError:
+                    replay_oom = True
+                if replay_oom:
+                    del plan, out
+                    inputs.clear()
+                    self._evict_for_vram(counter_key="graph_oom_fallbacks", preserve_eager_sig=True)
+                    self.eager_signature = signature
+                    return self._eager(frames_rgb, prompt_mask, kw)
+                if was_hit:
                     self.counters["graph_hits"] += 1
                 self.counters["replays"] += 1
                 for name, count in plan.calls.items():
                     self.counters[name] += count
-                # The outer PR-2I hook must see only this replay's owned logits.
-                if mod.mid_corr_block is not None:
-                    mod.mid_corr_block._pre_occ_last = None
-                return plan.replay(inputs)
+                return out
 
         self.patch(model, MethodType(forward, model))
 
@@ -1179,9 +1321,10 @@ class _RGBWindows:
             f2, f4 = stem.encode_rgb_2d(frames)
         self.encoded_frames += b * (t - count)
         self.reused_frames += b * count
-        if len(self.views) == 4:
-            self.views.pop(0)
-        self.views.append(_View(frames, tags, f2, f4))
+        if b <= 2:
+            if len(self.views) == 4:
+                self.views.pop(0)
+            self.views.append(_View(frames, tags, f2, f4))
         return f2.flatten(0, 1), stem.add_prompt_to_f4(f4, prompt_mask, **kwargs)
 
     def patch_block(self, block):
@@ -1259,8 +1402,11 @@ class _Lease:
             return self._final.copy()
         s = self.state
         return dict(mode=s.mode, **s.counters, retained_graphs=len(s.graphs), encoded=s.encoded_frames,
-                    max_graphs=s.max_graphs, allow_cuda_graphs=s.allow_cuda_graphs,
-                    max_graph_vram_gib=s.max_graph_vram_gib, peak_graph_vram_gib=s.graph_bytes / 2**30,
+                    max_graphs=s.max_graphs, max_graph_batch=s.max_graph_batch,
+                    allow_cuda_graphs=s.allow_cuda_graphs,
+                    max_graph_vram_gib=s.max_graph_vram_gib,
+                    current_graph_vram_gib=s.graph_bytes / 2**30,
+                    peak_graph_vram_gib=s.peak_graph_bytes / 2**30,
                     padded=s.padded_frames, reused=s.reused_frames,
                     retained_views=len(s.views), layout_calls=s.layout_calls, visibility_calls=s.visibility_calls)
 
@@ -1288,22 +1434,27 @@ class _Lease:
 
 
 def install_pr2i_w24_streaming_eval_accel(model=None, *, adapter=None, mode="bf16_exact", allow_live_repo=True,
-                                         max_graphs: int = _GRAPH_CAP, max_graph_vram_gib: float | None = None,
-                                         allow_cuda_graphs: bool | str = "auto", window: int | None = None):
+                                         max_graphs: int = _GRAPH_CAP, max_graph_vram_gib: float | None = 48.0,
+                                         max_graph_batch: int = 2, allow_cuda_graphs: bool | str = "auto",
+                                         window: int | None = None):
     """Install on a stateless PR-2I model or adapter until the returned lease is closed.
 
     bf16_exact uses G26 and CUDA graphs. bf16_hyena adds the approximate
     G28c/G29 Hyena kernels at 1152/1024. fp8_fast also uses cuDNN FP8 SDPA.
     Auto skips prefixes shorter than window, which defaults to the adapter's
     window size or 24 for a bare model.
-    False or max_graphs=0 runs the kernels eagerly. The optional GiB limit
-    stops new captures based on measured graph storage plus known inputs.
-    Scratch size is only known after capture. No graph is evicted to make room.
+    False or max_graphs=0 or max_graph_batch=0 runs the kernels eagerly.
+    Default caps (max_graphs=4, max_graph_batch=2, max_graph_vram_gib=48.0)
+    bound CUDA-graph private pools on multi-object W=24 runs: batches above
+    max_graph_batch skip capture, overshooting captures reset and latch eager
+    fallback, and high-batch eager calls release graphs under VRAM pressure/OOM.
     """
     if not isinstance(mode, str) or mode not in _MODES:
         raise ValueError(f"expected mode in {tuple(_MODES)}")
     if type(max_graphs) is not int or max_graphs < 0:
         raise ValueError("max_graphs must be a nonnegative integer")
+    if type(max_graph_batch) is not int or max_graph_batch < 0:
+        raise ValueError("max_graph_batch must be a nonnegative integer")
     if max_graph_vram_gib is not None and (type(max_graph_vram_gib) not in (int, float)
             or not math.isfinite(max_graph_vram_gib) or max_graph_vram_gib < 0):
         raise ValueError("max_graph_vram_gib must be finite and nonnegative")
@@ -1329,8 +1480,8 @@ def install_pr2i_w24_streaming_eval_accel(model=None, *, adapter=None, mode="bf1
         if isinstance(owner, _RGBWindows) and owner.model is model and owner.refs:
             if owner.mode != mode:
                 raise ValueError("conflicting accelerator mode on model")
-            if ((owner.max_graphs, owner.max_graph_vram_gib, owner.allow_cuda_graphs) !=
-                    (max_graphs, max_graph_vram_gib, allow_cuda_graphs)
+            if ((owner.max_graphs, owner.max_graph_vram_gib, owner.max_graph_batch, owner.allow_cuda_graphs) !=
+                    (max_graphs, max_graph_vram_gib, max_graph_batch, allow_cuda_graphs)
                     or (window is not None and window != owner.window)):
                 raise ValueError("conflicting graph policy on model")
             return _Lease(owner)
@@ -1340,6 +1491,7 @@ def install_pr2i_w24_streaming_eval_accel(model=None, *, adapter=None, mode="bf1
     if window is None:
         window = getattr(getattr(target, "cfg", None), "window_size", 24)
     state = _RGBWindows(model, mode, max_graphs=max_graphs, max_graph_vram_gib=max_graph_vram_gib,
+                        max_graph_batch=max_graph_batch,
                         allow_cuda_graphs=allow_cuda_graphs, window=window)
     try:
         state.patch(stem, state.forward)

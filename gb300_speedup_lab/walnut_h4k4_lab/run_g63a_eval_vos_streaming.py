@@ -22,6 +22,7 @@ from functools import wraps
 import hashlib
 import importlib.util
 import json
+import math
 from pathlib import Path
 import sys
 import tempfile
@@ -30,7 +31,7 @@ from unittest.mock import patch
 
 
 _WAVE = "G66A-Run-G63A-Eval-VOS-Streaming-Runner"
-_VERSION = "v2"
+_VERSION = "v3"
 _COMMIT = "b920b5e87d2b0d5c9c77d8aea907c2b636063322"
 _EVAL_SHA256 = "5770aa780eaa3d3cb1e9efdd30f77078660c4b641cfb8a926ad8e0192905903c"
 _REPO = Path(__file__).resolve().parents[2]
@@ -45,12 +46,18 @@ def _parse_args(argv):
     parser.add_argument("--g63a-stats-json", type=Path)
     parser.add_argument("--g63a-require-eligible", action="store_true")
     parser.add_argument("--g63a-max-graphs", type=int)
+    parser.add_argument("--g63a-max-graph-batch", type=int, default=2)
+    parser.add_argument("--g63a-max-graph-vram-gib", type=float, default=48.0)
     parser.add_argument("--g63a-no-graphs", action="store_true")
     opts, forwarded = parser.parse_known_args(argv)
     if "--" in forwarded:
         forwarded.remove("--")
     if opts.g63a_max_graphs is not None and opts.g63a_max_graphs < 0:
         parser.error("--g63a-max-graphs must be nonnegative")
+    if opts.g63a_max_graph_batch < 0:
+        parser.error("--g63a-max-graph-batch must be nonnegative")
+    if not math.isfinite(opts.g63a_max_graph_vram_gib) or opts.g63a_max_graph_vram_gib < 0:
+        parser.error("--g63a-max-graph-vram-gib must be finite and nonnegative")
     # Inspect PR-2I's options on either side of the separator without
     # consuming them. Defaults match the pinned streaming evaluator.
     context = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
@@ -61,10 +68,11 @@ def _parse_args(argv):
     opts.window = evaluation.window
     strict_tta = evaluation.mode == "strict" and evaluation.tta != "none"
     disabled = (opts.g63a_no_graphs or opts.g63a_max_graphs == 0
+                or opts.g63a_max_graph_batch == 0 or opts.g63a_max_graph_vram_gib <= 0.0
                 or (strict_tta and opts.g63a_max_graphs is None))
     opts.allow_cuda_graphs = False if disabled else "auto"
     if opts.g63a_max_graphs is None:
-        opts.g63a_max_graphs = 16
+        opts.g63a_max_graphs = 4
     return opts, forwarded
 
 
@@ -110,9 +118,10 @@ def _evaluator(root):
                     action.help = action.help.replace("0.000%", "0.000%%")
             parser.epilog = ("Runner options include --pr2i-root PATH, --g63a-mode "
                              "{off,bf16_exact,bf16_hyena,fp8_fast} (default bf16_exact), "
-                             "--g63a-stats-json PATH, --g63a-require-eligible, --g63a-no-graphs "
-                             "and --g63a-max-graphs N (default 16, zero disables capture). "
-                             "Strict TTA needs an explicit positive N to enable capture.")
+                             "--g63a-stats-json PATH, --g63a-require-eligible, --g63a-no-graphs, "
+                             "--g63a-max-graphs N (default 4, zero disables capture), "
+                             "--g63a-max-graph-batch B (default 2), and --g63a-max-graph-vram-gib G "
+                             "(default 48.0). Strict TTA needs an explicit positive N to enable capture.")
             return parser
 
         with patch.object(ev, "build_arg_parser", build_parser):
@@ -129,6 +138,8 @@ def _install(model, opts):
         raise RuntimeError("G63A and runner target different PR-2I commits")
     return g63a.install_pr2i_w24_streaming_eval_accel(
         model, mode=opts.g63a_mode, allow_live_repo=True, max_graphs=opts.g63a_max_graphs,
+        max_graph_batch=opts.g63a_max_graph_batch,
+        max_graph_vram_gib=opts.g63a_max_graph_vram_gib,
         allow_cuda_graphs=opts.allow_cuda_graphs, window=opts.window)
 
 
@@ -157,8 +168,12 @@ def _hook_loader(ev, opts, report):
     finally:
         # G63A retains final counters after close, with no retained graphs.
         report["leases"] = [lease.stats() for lease in leases]
-        for key in ("captures", "replays", "graph_hits", "eager_fallback_calls", "graph_cap_hits"):
+        for key in ("captures", "replays", "graph_hits", "eager_fallback_calls",
+                    "graph_cap_hits", "batch_cap_skips", "graph_oom_fallbacks",
+                    "graph_pressure_evictions"):
             report[key] = sum(row.get(key, 0) for row in report["leases"])
+        report["max_graph_batch"] = opts.g63a_max_graph_batch
+        report["max_graph_vram_gib"] = opts.g63a_max_graph_vram_gib
         report["eligible"] = bool(leases) and all(
             (row.get("captures", 0) > 0 and row.get("replays", 0) > 0)
             or (row.get("eager_fallback_calls", 0) > 0 and row.get("g26_qkv", 0) > 0)
