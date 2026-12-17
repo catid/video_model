@@ -4576,3 +4576,19 @@ _(Live Fleet — Host 1 `acorn` upgrading & rebooting onto `7.0.0-48-generic` af
   - `gen7_wise_536_541_eq.ckpt`: `0c8ce70968bfba5acb4c719e25555fd2983aea5d53fd0472e47becdbb05ab613`
   - `gen7_soup2_539_541_eq.ckpt`: `af9e18c4c95dd2edc23e5cd298e6600395b088202493cdfc96128331ec910d8f`
   - `summary.json`: `dc1203c662fa6faf7590fb1029b2d4e5406258586785b8ba748d28c2fbf3b089`
+
+### Finding #433: `cashew_a #542` (`R184`, `6h 2G` Wave-50 Gen-7 `#536` S2 `l2sp=0.065 s31415`) — `#4` ALL-TIME SINGLE-MODEL `5-DS = 79.8043%` (`D17 = 83.4943%`, Gen-7 `#536` Owns `#1/#2/#3/#4` SM!)
+- **Run**: `cashew.stratabaremetal.com:/home/catid/distill_vos_env/runs/r184_w50_vnorm_47a_s2_r536_l2sp0065_6h_s31415_2g` (`EC=0`, `12,138` steps / `97,104` clips, `4.50 c/s`, `ssr=1`, `491` rows, `0` NaN/Inf, `5/5` ckpts `Wave-47A strict=True OK`, `129,019,634` params, `1,547` keys, `0` non-finite).
+- **Results (`winner=power_s03 @12,138`, `best_sel=80.145%`)**:
+  - **`5-DS = 79.8043%`** (`#4` ALL-TIME SINGLE-MODEL!) | `3-STD = 78.8533%` | `D17 = 83.4943%` | `MOSE = 68.7331%` | `YT = 84.3325%` | `AL1 = 83.0106%` | `AL2 = 79.4510%` | `fps5 = 26.46`.
+  - **Winner Location**: `winner=power_s03 @12,138` lives in `ema_soup_candidates/power_s03.ckpt['ema_model']` (`3c9e1d1d...`); `best.ckpt` is mid-run `@10,134`.
+- **Verbatim 9/9 SHA-256**:
+  - `best.ckpt` (`@10,134`): `9f45f6ef5b1c964c2a4910f2a49e1ebf9e819568d91755abdc241d927c453a86`
+  - `last.ckpt` (`@12,138`): `3a77517a6078a0401bae4ef1aabb300b7faaaa3b86cac94154f11503c9f0c6c6`
+  - `summary.json`: `b214d47a8f1e56bf24785c9b488af0dfa57bf0cdee1a65d312a649c4811c9dca`
+  - `resolved_config.json`: `1c9595c5c672f42c3a1f99af0439fef59cc68026b771760937f8b98e0535e38a`
+  - `effective_config.yaml`: `114cd735ab457f5ecd92fba474314d456cb78492b660a0c3919f5cd77acb88ea`
+  - `metrics.jsonl`: `905c2c95e4b499f1edd3d75f5145ef96538e2740cf3a3a8a5832851b681b1abd`
+  - `ema_soup_candidates/power_s015.ckpt`: `e534ead392ab77d4766d95e9d2d1a025aecc7c0956b5e21696592d7fb095ed20`
+  - `ema_soup_candidates/power_s03.ckpt`: `3c9e1d1d149bfc512760837f981f64f46d95f8d583865e8775778bf9d4f0c14d`
+  - `ema_soup_candidates/swa_90.ckpt`: `5f7888c6f6c33f52bf81da0640e4052b4275b18e1cf53b697454943e8bf05c1e`
