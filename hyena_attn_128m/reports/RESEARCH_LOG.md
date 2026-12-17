@@ -4592,3 +4592,15 @@ _(Live Fleet — Host 1 `acorn` upgrading & rebooting onto `7.0.0-48-generic` af
   - `ema_soup_candidates/power_s015.ckpt`: `e534ead392ab77d4766d95e9d2d1a025aecc7c0956b5e21696592d7fb095ed20`
   - `ema_soup_candidates/power_s03.ckpt`: `3c9e1d1d149bfc512760837f981f64f46d95f8d583865e8775778bf9d4f0c14d`
   - `ema_soup_candidates/swa_90.ckpt`: `5f7888c6f6c33f52bf81da0640e4052b4275b18e1cf53b697454943e8bf05c1e`
+
+### Finding #434: `gen7_r536_local_v3` (`3` Pre-Registered Gen-7 `#536` WiSE-FT Soups on `cashew`) — `#2` (`80.2988%`) & `#3` (`80.2762%`) ALL-TIME `5-DS`, NEW ALL-TIME `D17` (`83.8679%`) & `AL2` (`79.7062%`) WRs!
+- **Location**: `cashew.stratabaremetal.com:/home/catid/distill_vos_env/soups/gen7_r536_local_v3/` (`100%` local FP32 linear average, `129,019,634` params, `Wave-47A strict=True`, `1,547` keys, `0` non-finite, atomic save, `2G` DDP bf16 5-DS eval).
+- **Results**:
+  1. **`gen7_wise_top4_eq`** (`1/4 (#536_raw + #539 + #541 + #542)`): **`5-DS = 80.2988%` (`#2` ALL-TIME!)** | `3-STD = 79.4351%` | `D17 = 83.8103%` | `MOSE = 69.8520%` | `YT = 84.6429%` | `AL1 = 83.4827%` | **`AL2 = 79.7062%` (NEW ALL-TIME `AL2` WR!)** (`952.4s`).
+  2. **`gen7_wise_all5_eq`** (`1/5 (#536_raw + #539 + #540 + #541 + #542)`): **`5-DS = 80.2762%` (`#3` ALL-TIME!)** | `3-STD = 79.4132%` | **`D17 = 83.8679%` (NEW ALL-TIME `D17` WR!)** | `MOSE = 69.6824%` | `YT = 84.6894%` | `AL1 = 83.4410%` | `AL2 = 79.7003%` (`903.6s`).
+  3. **`gen7_wise_5050_s2_4eq`** (`0.50 #536_raw + 0.125*(#539+#540+#541+#542)`): `5-DS = 80.1352%` | `3-STD = 79.2191%` | `D17 = 83.5797%` | `MOSE = 69.5334%` | `YT = 84.5440%` | `AL1 = 83.4370%` | `AL2 = 79.5817%` (`903.9s`).
+- **Verbatim SHA-256**:
+  - `gen7_wise_top4_eq.ckpt`: `3dd84d777444f22197ee5d7d752125faf43b76b016632a7c0b4fc2549f5ced66`
+  - `gen7_wise_all5_eq.ckpt`: `e99433040d27f9383214d56144ebce738e0eabd6a925c397364b5be1fc29f9ad`
+  - `gen7_wise_5050_s2_4eq.ckpt`: `184c7460745dea6759f6703eab33cc336fb934224323695a536d0143f7767cab`
+  - `summary.json`: `7661048b089a9153f744f1aa757fe06cf2a41387b7e4975955b7bac7c376c688`
