@@ -4902,3 +4902,22 @@ _(Live Fleet — Host 1 `acorn` upgrading & rebooting onto `7.0.0-48-generic` af
      - **5-DS `81.0403%`** | **3-STD `80.3633%`** | D17 `85.0476%` | MOSE `71.0437%` | YT `84.9987%` | AL1 `83.7029%` | AL2 `80.4084%`
 - **Verbatim SHA256**:
   - `summary.json`: `8412223b6092c6680404d169eaead2f5882f4956d5649946ecc7b4e480c6b82c`
+
+
+### Finding #449: `foureyes_4g #553` (`R187`, `36h 4G` Gen-9 Wave-50 Distilled S1 Foundation `s1337`) — NEW `#1` ALL-TIME S1-ONLY `5-DS` WR `80.5528%`, `3-STD` WR `79.4785%`, OVERALL `AL1` WR `83.9850%`, SM `AL2` WR `80.3433%`!
+- **Date**: 2026-12-18 | **Host**: `foureyes` (`4x RTX PRO 6000 Blackwell Max-Q 96G`) | **Run**: `r187_w50_vnorm_47a_s1_384p_36h_distill_v4mega_v2_s1337_4g`
+- **Training**: `EC=0`, `107,226` steps (`1,715,616` clips seen), `pure_train=129,600.84s` (`36.0h`), `compile=330.84s`, `wall_incl_eval=134,704.21s`, `nan_skips=0`, `best.ckpt step == last.ckpt step == 107,226` (zero step-divergence), `winner=power_s015` (`select_score=0.80692`).
+- **Results (5/5 Wave-47A `strict=True`, `0` NaN)**:
+  - **5-DS `80.5528%`** (**NEW `#1` S1-ONLY WR**: `+0.1366pp` vs `#543` `24h` `80.4162%`, `+0.6703pp` vs `#536` `18h` `79.8825%`)
+  - **3-STD `79.4785%`** (**NEW `#1` S1-ONLY WR**: `+0.0159pp` vs `#543` `79.4626%`, `+0.6810pp` vs `#536` `78.7975%`)
+  - **D17 `83.5954%`** (`J=80.1942%`, `F=86.9967%`) | **MOSE `69.9680%`** (`J=65.7737%`, `F=74.1624%`) | **YT `84.8720%`** (`J=82.3824%`, `F=87.3616%`) | **AL1 `83.9850%`** (**NEW `#1` ALL-TIME OVERALL `AL1` WR!**) | **AL2 `80.3433%`** (**NEW `#1` SINGLE-MODEL `AL2` WR!**)
+- **Verbatim SHA256 (`9/9`)**:
+  - `summary.json`: `d19d10edc6a1c6fbb7bfc14951567aee5b796469ef438c60fab8cd79c365d3c6`
+  - `metrics.jsonl`: `32afcfa6361977d15450d9de54d7d74b39b3b4ec6e3378ed6921b455adf54828`
+  - `train.log`: `01b6426a40985980da85acef0ae31b4b974cc755820667a3260230e11d484d68`
+  - `best.ckpt`: `76def06c737133fe35beb8c74ddb1ce9cfca1414a8f8be6a2366f41ae780b262`
+  - `last.ckpt`: `2b64ce6a6a3b894b22e395ddf17d26c351086a72bc0cc0e7531f86f8e2e9d1ed`
+  - `ema_soup_candidates/manifest.json`: `5a62da303a7d1b7781a0afac16ad8be441cd86cfc496448f0d8c3b5deb3c6f8c`
+  - `ema_soup_candidates/power_s015.ckpt`: `5b67e9efd8e3042578110004cadabcad50784b9c85ca26c95ad37ab20a43bb5f`
+  - `ema_soup_candidates/power_s02.ckpt`: `57038d17c8c7ff20962c7956109257afbfbf5877a947a14b3dcf830571662979`
+  - `ema_soup_candidates/swa_90.ckpt`: `953a127bc1390073ce1a40b167380b17bdd2223c46e143d37e8d89394696452e`
