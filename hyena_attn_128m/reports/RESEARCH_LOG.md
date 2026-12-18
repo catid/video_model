@@ -4718,3 +4718,47 @@ _(Live Fleet — Host 1 `acorn` upgrading & rebooting onto `7.0.0-48-generic` af
 - **Verbatim SHA256s**:
   - `gen8_wise_543_546_eq.ckpt`: `a812f7f78850883a` (full SHA in `summary.json`)
   - `summary.json`: `180da3027ae6d579f9e48ab9a49a8ed95b2e72fd97f3715dc290955e29713b24`
+
+
+### Finding #440: `acorn_a #547` (`R190`, `r190_w50_vnorm_47a_s2_r543_l2sp012_6h_s1337_2g`, `6h 2G` Gen-8 `#543` S2 `l2sp=0.12 s1337`) — `5-DS 80.6493%`, `3-STD 79.9034%`, NEW `#1` OVERALL DAVIS-17 WR `84.6202%` & SM AL2 WR `80.1631%`
+- **Date**: 2026-12-18 | **Host**: `acorn.stratabaremetal.com` (`2x RTX PRO 6000 Blackwell 96G`) | **Run Dir**: `/home/catid/distill_vos_env/runs/r190_w50_vnorm_47a_s2_r543_l2sp012_6h_s1337_2g`
+- **Config**: `vid_vit5_s8_sprint_compic2_orthrope_128m` (`129.02M`), `init_from=r180_543_raw.ckpt` (`0c82337b…`, `strict=True`), `l2sp=0.12`, `seed=1337`, `6h` (`21,600.76s` pure train, `26,968.64s` wall incl. eval), `steps=12,031`, `96,248` clips, `peak_vram=52.82G`, `EC=0`, `nan_skips=0`, `0` NaN mentions, `final_winner=swa_85` (saved standalone in `ema_soup_candidates/swa_85.ckpt`; `last.ckpt` safe to reclaim after `@auditor` PASS).
+- **5-DS Results (`final_winner=swa_85`, `best_sel=0.80301`)**:
+  - **5-DS Mean**: **`80.6493%`** (`+0.0548pp > #546`, `+0.2331pp > #543`) | **3-STD Mean**: **`79.9034%`** (`+0.0191pp > #546`)
+  - **MOSE**: **`70.3131%`** | **DAVIS-17**: **`84.6202%`** (**NEW `#1` OVERALL WR!**) | **YT-VOS 19**: **`84.7770%`** | **AL1**: **`83.3730%`** | **AL2**: **`80.1631%`** (**NEW `#1` SM WR!**)
+- **Verbatim SHA256s**:
+  - `exit_code`: `9a271f2a916b0b6ee6cecb2426f0b3206ef074578be55d9bc94f6f3fe3ab86aa`
+  - `effective_config.yaml`: `8ba91efbc148e545c35b3d93f5b1b42c94b67f9c261ce7291bf77f10296aa3e1`
+  - `resolved_config.json`: `57ee7670107965f888080f578379898cf501253d09fb0bb7564313f453162ca2`
+  - `slot_meta.json`: `9fa2dca29b3a9888199829709827733770e825687480a53f7e150cd2bd87ab6d`
+  - `summary.json`: `071028ea3bfdfb65c8e8b2ce27d9bebb21774edba6cd43d8deabb4adf2aa9dbb`
+  - `metrics.jsonl`: `4d975d56775db14fb037d41205a0581962aab1bc43b1e7f8b8237854affc43e6`
+  - `train.log`: `864a3a9dc5e0cae1447bf6e8a0bc513846139b71824f03a62ac6de923b48ba59`
+  - `best.ckpt`: `e127b95a5ade34ede677fb3da4fd45f482051871b8efb0b4006504a452d5b27a`
+  - `last.ckpt`: `1597567f7a0bb1f7934db7c6f0c49a2697e2e4675be2ecd4d013fe8bea20a59a`
+  - `ema_soup_candidates/manifest.json`: `7b4c5579ec2ed38d48c852c83e16bfd7292d57017d60819cb479a5a2cd9618e1`
+  - `ema_soup_candidates/power_s015.ckpt`: `225a5f12aad01ec44c2613936636e777fcf37c99e14485f4266bdaf15f06f26b`
+  - `ema_soup_candidates/swa_85.ckpt`: `0d7218ad536e5017f1029f574a945968a80c3451194827f2a2d55d2bf6b55d58`
+  - `ema_soup_candidates/swa_90.ckpt`: `a6d887b60569e0aaedded6bc94a11d9bdb7ae6455aabaf67ae11406000543d6b`
+
+### Finding #441: `cashew_a #548` (`R189b`, `r189b_w50_vnorm_47a_s2_r543_l2sp015_6h_s7007_2g`, `6h 2G` Gen-8 `#543` S2 `l2sp=0.15 s7007`) — MONSTER NEW `#1` ALL-TIME SINGLE-MODEL `5-DS` WR `80.8164%`, NEW `#1` OVERALL `3-STD` WR `80.1679%`, FIRST `>85.0%` YT-VOS 19 (`85.1787%`), SM MOSE WR `70.8584%`!
+- **Date**: 2026-12-18 | **Host**: `cashew.stratabaremetal.com` (`2x RTX PRO 6000 Blackwell 96G`) | **Run Dir**: `/home/catid/distill_vos_env/runs/r189b_w50_vnorm_47a_s2_r543_l2sp015_6h_s7007_2g`
+- **Config**: `vid_vit5_s8_sprint_compic2_orthrope_128m` (`129.02M`), `init_from=r180_543_raw.ckpt` (`0c82337b…`, `strict=True`), `l2sp=0.15`, `seed=7007`, `6h` (`21,600.62s` pure train, `26,815.88s` wall incl. eval), `steps=12,473`, `99,784` clips, `peak_vram=52.82G`, `EC=0`, `nan_skips=0`, `0` NaN mentions, `final_winner=power_s015` (saved standalone in `ema_soup_candidates/power_s015.ckpt`; `last.ckpt` safe to reclaim after `@auditor` PASS).
+- **5-DS Results (`final_winner=power_s015`, `best_sel=0.80559`)**:
+  - **5-DS Mean**: **`80.8164%`** (**NEW `#1` ALL-TIME SINGLE-MODEL WR** — `+0.1671pp > #547`, `+0.2219pp > #546`, `+0.4002pp > #543`, `-0.0152pp` vs `gen8_wise_543_546_eq` soup WR!)
+  - **3-STD Mean**: **`80.1679%`** (**NEW `#1` ALL-TIME OVERALL `3-STD` WR — BEATS ALL SOUPS!** `+0.0896pp > 80.0783%` soup WR, `+0.2836pp > #546`)
+  - **MOSE**: **`70.8584%`** (**NEW `#1` SM WR**, `+0.3518pp > #546`) | **DAVIS-17**: **`84.4668%`** | **YT-VOS 19**: **`85.1787%`** (**FIRST-EVER `>85.0%` YT-VOS 19! NEW `#1` OVERALL WR!**) | **AL1**: **`83.4703%`** | **AL2**: **`80.1081%`**
+- **Verbatim SHA256s**:
+  - `exit_code`: `9a271f2a916b0b6ee6cecb2426f0b3206ef074578be55d9bc94f6f3fe3ab86aa`
+  - `effective_config.yaml`: `efe4146f68321e73e16ae6d69ae19b660684b03e11aa368ff9a8415a88dd1441`
+  - `resolved_config.json`: `d9ba0b577fd366927d6d6b254fd532b3fc61f900ed5c1dbb73133b06a9d76bbc`
+  - `slot_meta.json`: `52e2ee261a94ba49abd60e68ae525ccec89403275656e3ddb64b244457490524`
+  - `summary.json`: `b704c98c16f8e30acd001918dacf981470863d584c8b821c84ca495a26d05669`
+  - `metrics.jsonl`: `e9c243cbabafd0bc3b5b1d561a6ea5a28bf64aefb18e782e94c073945463a22e`
+  - `train.log`: `f81eb4daae225d3176cbac9dfc570484b9b6d9210e6035e31c6d1fc22105f1f4`
+  - `best.ckpt`: `b1b7b1941a2f03aa069d28cb3806709b60aaff0418b18f0b5818eb30b36c9d0b`
+  - `last.ckpt`: `b3fb40fc730808d1f7f39b774c467b6e2afa79623b84adad1d9d829755b158b1`
+  - `ema_soup_candidates/manifest.json`: `e821db95ec9ec6fe64b947f17d33bddcffcd29a05da7e01834e8e2bd5e1ebe8f`
+  - `ema_soup_candidates/power_s015.ckpt`: `4c4db4225abcafcf1776126f0b4dcb773a60f4686da355d2fdb49b6510b9a03b`
+  - `ema_soup_candidates/power_s02.ckpt`: `f504d44305535b59904f78b8aa47a2abcf9c8f59e0f0a54edc73818602787d30`
+  - `ema_soup_candidates/swa_90.ckpt`: `82be3b21395237b1cff6b5235b48bded17e3b0067c704a17c2ac14ec3d09455d`
