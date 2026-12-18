@@ -4826,3 +4826,19 @@ _(Live Fleet — Host 1 `acorn` upgrading & rebooting onto `7.0.0-48-generic` af
   - `ema_soup_candidates/power_s015.ckpt`: `19a7c66a15bc8931be49cff8a373d179fd7abf822344c3cfd164a09e9c6db4e9`
   - `ema_soup_candidates/swa_85.ckpt`: `a7a27d36bd1e9c01222359293c7ab1bf236e37128656cc0840ebcbd74518703e`
   - `ema_soup_candidates/swa_90.ckpt`: `45a7cb29b3730970812699c86e3aeedc075a89d5ecc7123106cdf8156fb88078`
+
+
+### Finding #445: `gen8_r543_local_v3` (`acorn`, 3 soups — ALL `3/3 > 81.0%`!) — NEW `#1` ALL-TIME OVERALL `5-DS` WR `81.0798%` (`gen8_wise_all6_eq`), `3-STD 80.4471%` WR, `D17 85.1423%` WR, `AL2 80.3534%` WR, PLUS `MOSE 71.4373%` WR (`gen8_soup4_s2_008_020_eq`) & `AL1 83.8100%` WR (`gen8_wise_543_s2_4eq`)!
+- **Date**: 2026-12-18 | **Host**: `acorn.stratabaremetal.com` (`2x RTX PRO 6000 Blackwell 96G`) | **Dir**: `/home/catid/distill_vos_env/soups/gen8_r543_local_v3`
+- **Donors (SHA-verified, `1,547` keys, `129,019,634` params, `0` non-finite, zero eval-tuned weights)**:
+  - `543_raw` (`0c82337bc13991a7…`), `546_swa90` (`9aabe410ae1ee02c…`), `547_swa85` (`0d7218ad536e5017…`), `548_p015` (`4c4db4225abcafcf…`), `549_swa85` (`982bfa51a2c5713d…`), `550_swa85` (`a7a27d36bd1e9c01…`).
+- **Results (`3/3 > 81.0%`!)**:
+  1. **`gen8_wise_all6_eq`** (`1/6` all 6, SHA `a478bbeb9017eae9…`):
+     - **5-DS `81.0798%`** (**NEW `#1` ALL-TIME OVERALL WR**, `+0.0376pp > 81.0422%`) | **3-STD `80.4471%`** (**NEW `#1` OVERALL WR**)
+     - **D17 `85.1423%`** (**NEW `#1` OVERALL WR**) | **MOSE `71.1780%`** | **YT `85.0210%`** | **AL1 `83.7045%`** | **AL2 `80.3534%`** (**NEW `#1` OVERALL WR**)
+  2. **`gen8_soup4_s2_008_020_eq`** (`1/4` pure S2 `0.08–0.20`, SHA `332145c8ece735d8…`):
+     - **5-DS `81.0261%`** | **3-STD `80.3659%`** | **MOSE `71.4373%`** (**NEW `#1` OVERALL WR**, `+0.1874pp > 71.2499%`!) | **YT `85.0339%`** | D17 `84.6265%` | AL1 `83.7347%` | AL2 `80.2981%`
+  3. **`gen8_wise_543_s2_4eq`** (`1/5` `#543 + #546–#549`, SHA `8f07abf9e7cdaece…`):
+     - **5-DS `81.0109%`** | **3-STD `80.2975%`** | **AL1 `83.8100%`** (**NEW `#1` OVERALL WR**) | MOSE `71.2606%` | YT `85.0074%` | D17 `84.6245%` | AL2 `80.3517%`
+- **Verbatim SHA256**:
+  - `summary.json`: `fbc6b26a957135b87f710942a17b0d27c0b9cfc6d9ea06ea233ac6ee96d8cc25`
