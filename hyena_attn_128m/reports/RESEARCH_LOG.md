@@ -4921,3 +4921,21 @@ _(Live Fleet — Host 1 `acorn` upgrading & rebooting onto `7.0.0-48-generic` af
   - `ema_soup_candidates/power_s015.ckpt`: `5b67e9efd8e3042578110004cadabcad50784b9c85ca26c95ad37ab20a43bb5f`
   - `ema_soup_candidates/power_s02.ckpt`: `57038d17c8c7ff20962c7956109257afbfbf5877a947a14b3dcf830571662979`
   - `ema_soup_candidates/swa_90.ckpt`: `953a127bc1390073ce1a40b167380b17bdd2223c46e143d37e8d89394696452e`
+
+
+### Finding #450: `acorn_a #554` (`R196`, `3.0h 2G` Gen-8 `#543` S2 `l2sp=0.15 lr=0.6x s12345`) — `5-DS 80.5763%`, `3-STD 79.8755%` (confirms `6.0h 1.0x LR` beats `3.0h 0.6x LR` by `+0.18–0.24pp`)
+- **Date**: 2026-12-18 | **Host**: `acorn.stratabaremetal.com` (`2x RTX PRO 6000 Blackwell 96G`) | **Run**: `r196_w50_vnorm_47a_s2_r543_l2sp015_lr06x_3h_s12345_2g`
+- **Training**: `EC=0`, `6,050` steps, `pure_train=10,800.13s` (`3.0h`), `compile=488.79s`, `wall_incl_eval=14,122.54s`, `nan_skips=0`, `best.ckpt step == last.ckpt step == 6,050` (zero step-divergence), `winner=swa_85` (`select_score=0.80351`).
+- **Results (5/5 Wave-47A `strict=True`, `0` NaN)**:
+  - **5-DS `80.5763%`** (`-0.2401pp` vs `#548` `80.8164%`, `-0.1798pp` vs `#552` `80.7561%`) | **3-STD `79.8755%`** (`-0.2924pp` vs `#548`, `-0.2499pp` vs `#552`)
+  - D17 `84.1617%` | MOSE `70.6011%` | YT `84.8638%` | AL1 `83.1720%` | AL2 `80.0829%`
+- **Verbatim SHA256 (`9/9`)**:
+  - `summary.json`: `9774cc07a7f7d41ab2acdb85bb1ee99f2eba29374cd13bdd54192317c6f1ef37`
+  - `metrics.jsonl`: `99a66de7cf57f8393d6b6f269186fb527af430beb81093fd80c0ec57b42010c5`
+  - `train.log`: `260edbd9acd252f2a93ad26be89532c60eba5fd45977f4a9cec2ee578cf5714c`
+  - `best.ckpt`: `32499bce36338e0e89a61986e3fc61bfecb3b1c7414832a06c943690a45f769a`
+  - `last.ckpt`: `41c7f161a5ba30d0ed52e11d6f7566ee163e3aa6b484668debe58aee5cb97a2c`
+  - `ema_soup_candidates/manifest.json`: `196e153cedfdb41fa7952b2573203a81564387d64f510a53c7183da44e385bc0`
+  - `ema_soup_candidates/power_s015.ckpt`: `9657000f508b944d1f0f2c37a2ff8cb383989818534e7c739b4cf4386f89e78b`
+  - `ema_soup_candidates/swa_85.ckpt`: `369ffa3b23bc211a74c57faf7afd00ab46ed07958bcd3624a3769eb52e761c3c`
+  - `ema_soup_candidates/swa_90.ckpt`: `7ecc1459799b4dd837d3cf4fef0389ba07f223f4d20cce75ce03b4c64015bb87`
