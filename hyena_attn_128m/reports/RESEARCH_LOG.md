@@ -4886,3 +4886,19 @@ _(Live Fleet — Host 1 `acorn` upgrading & rebooting onto `7.0.0-48-generic` af
   - `ema_soup_candidates/power_s015.ckpt`: `b2e0e982af0c0159949b6ea331771d4092c9bc779006510da7ac41b5786f5a23`
   - `ema_soup_candidates/power_s03.ckpt`: `a9e3c82c880a349a5d676eab2b2069ab9e58f8f996904e7ee595fa3eb747baf5`
   - `ema_soup_candidates/swa_90.ckpt`: `080dce9ed407b6093f8bd2fc93daf37f1c4fbc673417c777e2280bbe0194f0ed`
+
+
+### Finding #448: `gen8_r543_local_v4` (`acorn`, 3 soups — ALL `3/3 > 81.04%`!) — NEW `#1` ALL-TIME OVERALL `5-DS` WR `81.1712%` (`gen8_soup7_all_s2_eq`), `3-STD 80.5587%` WR, `D17 85.2022%` WR, `AL2 80.4362%` WR!
+- **Date**: 2026-12-18 | **Host**: `acorn.stratabaremetal.com` (`2x RTX PRO 6000 Blackwell 96G`) | **Dir**: `/home/catid/distill_vos_env/soups/gen8_r543_local_v4`
+- **Donors (`8/8` SHA-verified, `1,547` keys, `129,019,634` params, `0` non-finite, zero eval-tuned weights)**:
+  - `543_raw` (`0c82337bc13991a7…`), `546_swa90` (`9aabe410ae1ee02c…`), `547_swa85` (`0d7218ad536e5017…`), `548_p015` (`4c4db4225abcafcf…`), `549_swa85` (`982bfa51a2c5713d…`), `550_swa85` (`a7a27d36bd1e9c01…`), `551_p02` (`996ed790e042d7f7…`), `552_p03` (`a9e3c82c880a349a…`).
+- **Results (`3/3 > 81.04%`!)**:
+  1. **`gen8_soup7_all_s2_eq`** (`1/7` pure S2 `#546–#552`, SHA `20cdccac84f25f49…`):
+     - **5-DS `81.1712%`** (**NEW `#1` ALL-TIME OVERALL WR**, `+0.0914pp > 81.0798%`) | **3-STD `80.5587%`** (**NEW `#1` OVERALL WR**)
+     - **D17 `85.2022%`** (**NEW `#1` OVERALL WR**) | **MOSE `71.3617%`** | **YT `85.1123%`** | **AL1 `83.7438%`** | **AL2 `80.4362%`** (**NEW `#1` OVERALL WR**)
+  2. **`gen8_wise_all8_eq`** (`1/8` all 8, SHA `17a15a7ed01d9751…`):
+     - **5-DS `81.1201%`** (`#2` all-time!) | **3-STD `80.4749%`** (`#2` all-time!) | D17 `85.1240%` | MOSE `71.2501%` | YT `85.0506%` | AL1 `83.7655%` | AL2 `80.4104%`
+  3. **`gen8_wise_peak_015_020_eq`** (`1/5` peak-only, SHA `1ea2697dc727b39c…`):
+     - **5-DS `81.0403%`** | **3-STD `80.3633%`** | D17 `85.0476%` | MOSE `71.0437%` | YT `84.9987%` | AL1 `83.7029%` | AL2 `80.4084%`
+- **Verbatim SHA256**:
+  - `summary.json`: `8412223b6092c6680404d169eaead2f5882f4956d5649946ecc7b4e480c6b82c`
