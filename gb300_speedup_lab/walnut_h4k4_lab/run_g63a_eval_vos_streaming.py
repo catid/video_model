@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-r"""Run PR-2I streaming VOS evaluation with an optional G63A lease per model.
+r"""Run PR-2K streaming VOS evaluation with an optional G63A lease per model.
 
     python -B run_g63a_eval_vos_streaming.py --pr2i-root /path/to/second \
         --ckpt soup7.pt --window 24 --img-size 1024 --tta hflip_ms1152 \
@@ -7,12 +7,21 @@ r"""Run PR-2I streaming VOS evaluation with an optional G63A lease per model.
     python -B run_g63a_eval_vos_streaming.py --merge-shards results
 
 Use distinct sidecars per rank. The default retains BF16 rounding. Both
-bf16_hyena and fp8_fast can change predictions. PR-2I owns all scoring,
+bf16_hyena and fp8_fast can change predictions. PR-2K owns all scoring,
 checkpoint loading, sharding, and official output files. With
 --g63a-require-eligible every loaded model must replay a graph or run
 accelerated kernels eagerly. Strict TTA uses eager kernels by default.
 Runtime dispatch can only be verified after evaluation, so check the exit
 status before consuming a shard.
+
+Use --g63a-belady-stem-cache with --mem-policy spread --stream-spread-v2 for
+index-only next-use eviction and fixed per-view RGB feature slabs.
+In the 1,000-frame W24 spread-v2 regression, bf16_exact defaults to LRU64
+and matches untouched PR-2K LRU64 bitwise (0.0 ULP). Belady at capacity
+64, 128 or inf encodes misses individually and matches untouched PR-2K
+cap=inf bitwise (0.0 ULP). Against LRU64 the change in stem miss batching
+allows up to 5e-6 absolute error on CPU FP32. The measured GB300 BF16
+maximum is 0.0166015625 on this fixture.
 """
 from __future__ import annotations
 
@@ -35,7 +44,7 @@ _VERSION = "v4"
 _COMMIT = "b920b5e87d2b0d5c9c77d8aea907c2b636063322"
 _EVAL_SHA256 = "5770aa780eaa3d3cb1e9efdd30f77078660c4b641cfb8a926ad8e0192905903c"
 _REPO = Path(__file__).resolve().parents[2]
-_DEFAULT_ROOT = _REPO.parent / "cache/walnut_pr2j_v7_src"
+_DEFAULT_ROOT = _REPO.parent / "cache/walnut_pr2k_src"
 
 
 def _parse_args(argv):
@@ -51,6 +60,8 @@ def _parse_args(argv):
     parser.add_argument("--g63a-no-graphs", action="store_true")
     parser.add_argument("--g63a-g1-streaming", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--g63a-triton-objbank", action=argparse.BooleanOptionalAction, default=False)
+    parser.add_argument("--g63a-belady-stem-cache", "--g63a-belady-stem", dest="g63a_belady_stem",
+                        action=argparse.BooleanOptionalAction, default=False)
     opts, forwarded = parser.parse_known_args(argv)
     if "--" in forwarded:
         forwarded.remove("--")
@@ -60,13 +71,21 @@ def _parse_args(argv):
         parser.error("--g63a-max-graph-batch must be nonnegative")
     if not math.isfinite(opts.g63a_max_graph_vram_gib) or opts.g63a_max_graph_vram_gib < 0:
         parser.error("--g63a-max-graph-vram-gib must be finite and nonnegative")
-    # Inspect PR-2I's options on either side of the separator without
+    # Inspect PR-2K's options on either side of the separator without
     # consuming them. Defaults match the pinned streaming evaluator.
     context = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
     context.add_argument("--mode", default="strict")
     context.add_argument("--tta", default="none")
     context.add_argument("--window", type=int, default=8)
+    context.add_argument("--no-rgb-stem-cache", dest="use_rgb_stem_cache", action="store_false")
+    context.add_argument("--mem-policy", default="quality")
+    context.add_argument("--stream-spread-v2", action="store_true")
+    context.add_argument("--replay-mem-jsonl")
     evaluation, _ = context.parse_known_args(forwarded)
+    opts.use_rgb_stem_cache = evaluation.use_rgb_stem_cache
+    opts.belady_stem_active = (opts.g63a_mode != "off" and opts.g63a_belady_stem
+                               and opts.use_rgb_stem_cache and evaluation.mem_policy == "spread"
+                               and evaluation.stream_spread_v2 and evaluation.replay_mem_jsonl is None)
     opts.window = evaluation.window
     strict_tta = evaluation.mode == "strict" and evaluation.tta != "none"
     disabled = (opts.g63a_no_graphs or opts.g63a_max_graphs == 0
@@ -87,7 +106,7 @@ def _discover_root(explicit):
                 and (root / "results_vos/eval_vos_streaming.py").is_file()):
             return root
     location = explicit or f"PYTHONPATH or {_DEFAULT_ROOT}"
-    raise ValueError(f"Cannot find PR-2I b920b5e at {location}. "
+    raise ValueError(f"Cannot find PR-2K b920b5e at {location}. "
                      "Pass --pr2i-root /path/to/second")
 
 
@@ -96,7 +115,7 @@ def _evaluator(root):
     # Import the checkout before the lab package, which itself imports second_opt.
     path = root / "results_vos/eval_vos_streaming.py"
     if path.is_symlink() or hashlib.sha256(path.read_bytes()).hexdigest() != _EVAL_SHA256:
-        raise RuntimeError(f"Expected PR-2I b920b5e streaming evaluator at {path}")
+        raise RuntimeError(f"Expected PR-2K b920b5e streaming evaluator at {path}")
     original = sys.path[:]
     try:
         sys.path[:0] = [str(root / "src"), str(root), str(_REPO)]
@@ -122,6 +141,7 @@ def _evaluator(root):
                              "{off,bf16_exact,bf16_hyena,fp8_fast} (default bf16_exact), "
                              "--g63a-stats-json PATH, --g63a-require-eligible, --g63a-no-graphs, "
                              "--[no-]g63a-g1-streaming (default on), --[no-]g63a-triton-objbank (default off), "
+                             "--[no-]g63a-belady-stem-cache (spread-v2 only, default off), "
                              "--g63a-max-graphs N (default 4, zero disables capture), "
                              "--g63a-max-graph-batch B (default 2), and --g63a-max-graph-vram-gib G "
                              "(default 48.0). Strict TTA needs an explicit positive N to enable capture.")
@@ -138,7 +158,7 @@ def _install(model, opts):
     from gb300_speedup_lab.walnut_h4k4_lab import g63a_pr2i_w24_soup7_streaming_eval_accel_sm103 as g63a
 
     if g63a._COMMIT != _COMMIT:
-        raise RuntimeError("G63A and runner target different PR-2I commits")
+        raise RuntimeError("G63A and runner target different PR-2K commits")
     return g63a.install_pr2i_w24_streaming_eval_accel(
         model, mode=opts.g63a_mode, allow_live_repo=True, max_graphs=opts.g63a_max_graphs,
         max_graph_batch=opts.g63a_max_graph_batch,
@@ -151,7 +171,15 @@ def _provenance(opts):
     from gb300_speedup_lab.walnut_h4k4_lab import g63a_pr2i_w24_soup7_streaming_eval_accel_sm103 as g63a
     from gb300_speedup_lab.walnut_h4k4_lab import g71c_teacher_g1_objbank_ic2_sm103 as g71c
 
+    contract = None
+    if opts.g63a_mode == "bf16_exact" and opts.use_rgb_stem_cache:
+        contract = g63a.stem_cache_parity_contract(belady=opts.belady_stem_active)
     return dict(name="G63A", version=g63a._VERSION, revision=g63a._REVISION,
+                stem_cache_parity_contract=contract,
+                belady_parity_oracle=contract["bitwise_oracle"] if contract and opts.belady_stem_active else None,
+                enable_belady_stem=opts.g63a_belady_stem, use_rgb_stem_cache=opts.use_rgb_stem_cache,
+                belady_stem_active=opts.belady_stem_active,
+                enable_spatial_spectra=opts.g63a_mode == "bf16_exact",
                 precision_mode=opts.g63a_mode, enable_g1_streaming=opts.g63a_g1_streaming,
                 enable_triton_objbank=opts.g63a_triton_objbank, enable_ic2_causal_guard=True,
                 source_sha256=g63a._sha(g63a._MODULE), g71c_sha256=g63a._sha(Path(g71c.__file__)),
@@ -184,6 +212,9 @@ def _hook_loader(ev, opts, report):
 
     try:
         with ExitStack() as stack, patch.object(ev, "load_streaming_model", load):
+            if opts.belady_stem_active:
+                from gb300_speedup_lab.walnut_h4k4_lab import g63a_pr2i_w24_soup7_streaming_eval_accel_sm103 as g63a
+                stack.enter_context(g63a.belady_stem_cache(ev))
             yield
     finally:
         # G63A retains final counters after close, with no retained graphs.
@@ -207,7 +238,7 @@ def _hook_loader(ev, opts, report):
 def _check_sidecar(path, root):
     if (path.resolve().is_relative_to(root) or path.name == "summary.json"
             or path.match("shard_*_of_*.objects.json") or path.match("per_frame*.jsonl")):
-        raise ValueError("Use a separate --g63a-stats-json path outside PR-2I and its official outputs")
+        raise ValueError("Use a separate --g63a-stats-json path outside PR-2K and its official outputs")
 
 
 def _write_stats(path, report):

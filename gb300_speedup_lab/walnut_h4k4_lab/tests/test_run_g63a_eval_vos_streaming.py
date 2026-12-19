@@ -60,7 +60,7 @@ def test_root_discovery_and_explicit_precedence(ev, tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="pr2i-root"):
         runner._discover_root(tmp_path)
     monkeypatch.setattr(sys, "path", [])
-    assert runner._discover_root(None) == _CACHE / "walnut_pr2j_v7_src"
+    assert runner._discover_root(None) == _CACHE / "walnut_pr2k_src"
     assert _sha(Path(ev.__file__)) == runner._EVAL_SHA256 == "5770aa780eaa3d3cb1e9efdd30f77078660c4b641cfb8a926ad8e0192905903c"
 
 
@@ -411,19 +411,22 @@ def test_auto_captures_full_runner_windows(ev, gpu):
             assert stats["captures"] == stats["graph_hits"] == 1
 
 
-def test_real_sharded_infer_video_parity(ev, davis, gpu, tmp_path):
+@pytest.mark.parametrize("belady", [False, True])
+def test_real_sharded_infer_video_parity(ev, davis, gpu, tmp_path, belady):
     """Strict, single-query inference on both real shards, down to packed masks."""
     import numpy as np
 
     tasks = _tasks(ev, davis)
-    opts, _ = runner._parse_args(["--g63a-require-eligible", "--window=24"])
+    flags = ["--g63a-belady-stem", "--mem-policy=spread", "--stream-spread-v2"] if belady else []
+    opts, _ = runner._parse_args(["--g63a-require-eligible", "--window=24", *flags])
     report = dict(models_loaded=0)
     native = ev.load_streaming_model
 
     def run():
         model, meta = ev.load_streaming_model(_SOUP, which="ema", device="cuda", hyena_backend="triton")
         assert meta["ckpt_sha256"] == gpu._SOUP and meta["ckpt_rgb_norm"] == "minus1_1"
-        cfg = ev.SlidingWindowConfig(window_size=24, img_size=768, rgb_norm=meta["ckpt_rgb_norm"])
+        cfg = ev.SlidingWindowConfig(window_size=24, img_size=768, rgb_norm=meta["ckpt_rgb_norm"],
+                                     mem_policy="spread" if belady else "quality", stream_spread_v2=belady)
         results = []
         with ev.eval_eager_guard(model):
             for rank in range(2):
@@ -578,7 +581,7 @@ def test_v4_g71c_flags_and_config_hash(ev, monkeypatch, tmp_path):
     monkeypatch.setattr(g, "install_pr2i_w24_streaming_eval_accel", install)
     configs = []
     for flags in ([], ["--no-g63a-g1-streaming"], ["--g63a-triton-objbank"],
-                  ["--g63a-mode=bf16_hyena"], ["--g63a-mode=fp8_fast"]):
+                  ["--g63a-mode=bf16_hyena"], ["--g63a-mode=fp8_fast"], ["--g63a-belady-stem"]):
         opts, tail = runner._parse_args([*flags, "--img-size", "1024"])
         assert tail == ["--img-size", "1024"]
         report = dict(models_loaded=0)
@@ -587,8 +590,20 @@ def test_v4_g71c_flags_and_config_hash(ev, monkeypatch, tmp_path):
         assert native == {"which": "ema"}
         identity = meta["accelerator"]
         assert identity == report["accelerator"]
-        assert (identity["name"], identity["revision"]) == ("G63A", "v5.2")
+        assert (identity["name"], identity["revision"]) == ("G63A", "v5.3")
         assert identity["precision_mode"] == opts.g63a_mode
+        assert identity["enable_belady_stem"] == opts.g63a_belady_stem
+        assert identity["belady_parity_oracle"] is None
+        contract = identity["stem_cache_parity_contract"]
+        if opts.g63a_mode == "bf16_exact":
+            assert contract["bitwise_oracle"] == "untouched native PR-2K LRU64"
+            assert contract["capacities"] == [64] and contract["max_ulp"] == 0.0
+            assert contract["stem_miss_batching"] == "native"
+            assert contract["vs_native_lru64"] == dict(cpu_fp32_atol=0., gb300_bf16_measured_max_abs=0.)
+        else:
+            assert contract is None
+        assert identity["enable_spatial_spectra"] == (opts.g63a_mode == "bf16_exact")
+        assert identity["upstream_tree_sha256"] == "b287200ee57a688a43e53c6f096d4f96b1e885e186a3fbd01694b05c7a05bd03"
         assert identity["source_sha256"] == _sha(g._MODULE)
         assert identity["g71c_sha256"] == _sha(Path(ext.__file__))
         assert identity["runner_sha256"] == _sha(_MODULE)
@@ -602,3 +617,93 @@ def test_v4_g71c_flags_and_config_hash(ev, monkeypatch, tmp_path):
         (tmp_path / f"shard_{rank}_of_2.objects.json").write_text(json.dumps(shard))
     with pytest.raises(ValueError, match="Config hash mismatch"):
         ev.merge_shard_outputs(tmp_path)
+
+
+@pytest.mark.parametrize("flags,active", [
+    ([], False), (["--g63a-belady-stem"], True),
+    (["--g63a-belady-stem-cache"], True),
+    (["--g63a-belady-stem-cache", "--no-g63a-belady-stem-cache"], False),
+    (["--g63a-belady-stem", "--no-g63a-belady-stem"], False),
+    (["--g63a-belady-stem", "--g63a-mode=off"], False),
+])
+def test_belady_runner_scope_and_causality(ev, flags, active):
+    import torch
+
+    cls = ev._StreamingVideoRunner
+    ensure = cls._ensure_video_caches_for_adapter
+    opts, rest = runner._parse_args([*flags, "--mem-policy", "spread", "--stream-spread-v2"])
+    assert rest == ["--mem-policy", "spread", "--stream-spread-v2"]
+
+    model = SimpleNamespace(encode_rgb_stem_2d=lambda frames: frames)
+    native = model.encode_rgb_stem_2d
+
+    def create(policy="spread"):
+        video = SimpleNamespace(_use_device_frame_ring=False, _use_rgb_stem_cache=True,
+                                _stem_cache=None, _stem_cache_capacity=18, _pinned_prompt_indices=(0, 12),
+                                n_frames=100, chunk_n=4, replay_mem_map=None)
+        cfg = ev.SlidingWindowConfig(window_size=16, mem_policy=policy,
+                                     stream_spread_v2=True, stem_cache_capacity=18)
+        ad = SimpleNamespace(cfg=cfg, model=model, _supports_cached_rgb_stem=True)
+        cls._ensure_video_caches_for_adapter(video, ad)
+        cache = video._stem_cache
+        cls._ensure_video_caches_for_adapter(video, ad)
+        assert cache is video._stem_cache
+        return cache
+
+    with runner._hook_loader(ev, opts, {}):
+        assert type(create("quality")) is ev._VideoRGBStemCache
+        assert model.encode_rgb_stem_2d is native
+        assert hasattr(create(), "slabs") == active
+        assert (model.encode_rgb_stem_2d is not native) == active
+        if active:
+            def prefix(frames):
+                cache = create()
+                outputs = []
+                for now in range(40):
+                    for view in ("original", "flip"):
+                        row = frames[now] if view == "original" else frames[now].flip(0)
+                        cache.put_triplet(view, now, row, row[:2], row[:1], protected={now})
+                        cache.put_f2(view, now, row)
+                        assert cache.has_f2(view, now)
+                        assert max(cache._entries[view]) == now
+                        assert all(cache.has_frame(view, i) for i in cache.pinned if i <= now)
+                        outputs.append(torch.cat(cache.get_triplet(view, now)))
+                    cache.clear_step_f2()
+                    assert not cache.has_f2("flip", now)
+                cache.clear()
+                assert not cache.slabs and not cache._entries
+                return torch.stack(outputs)
+
+            frames = torch.randn(100, 7)
+            other = frames.clone()
+            other[40:].normal_(std=100)
+            assert torch.equal(prefix(frames), prefix(other))
+    assert cls._ensure_video_caches_for_adapter is ensure
+    assert model.encode_rgb_stem_2d is native
+
+
+def test_belady_effective_provenance(ev):
+    flags = ["--g63a-belady-stem-cache", "--mem-policy", "spread", "--stream-spread-v2"]
+
+    def identity(*extra):
+        opts, rest = runner._parse_args([*flags, *extra])
+        assert rest == [*flags[1:], *extra]
+        return runner._provenance(opts)
+
+    enabled = identity()
+    disabled = identity("--no-rgb-stem-cache")
+    assert enabled["enable_belady_stem"] and disabled["enable_belady_stem"]
+    assert enabled["use_rgb_stem_cache"] and enabled["belady_stem_active"]
+    contract = enabled["stem_cache_parity_contract"]
+    assert enabled["belady_parity_oracle"] == contract["bitwise_oracle"] == "untouched native PR-2K cap=inf"
+    assert contract["capacities"] == [64, 128, "inf"] and contract["max_ulp"] == 0.0
+    assert contract["stem_miss_batching"] == "per frame"
+    assert contract["vs_native_lru64"] == dict(cpu_fp32_atol=5e-6, gb300_bf16_measured_max_abs=0.0166015625)
+    assert disabled["belady_parity_oracle"] is disabled["stem_cache_parity_contract"] is None
+    fast, forwarded = runner._parse_args([*flags, "--g63a-mode=fp8_fast"])
+    assert forwarded == flags[1:]
+    assert runner._provenance(fast)["stem_cache_parity_contract"] is None
+    assert not disabled["use_rgb_stem_cache"] and not disabled["belady_stem_active"]
+    assert ev.compute_config_hash(enabled) != ev.compute_config_hash(disabled)
+    assert not identity("--replay-mem-jsonl", "replay.jsonl")["belady_stem_active"]
+    assert not identity("--mem-policy=quality")["belady_stem_active"]

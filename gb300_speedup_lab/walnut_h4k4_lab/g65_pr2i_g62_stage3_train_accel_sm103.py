@@ -1,6 +1,6 @@
-"""Wave G65-PR2I-G62-Stage3-Train-Accel-SM103 v5.
+"""Wave G65-PR2I-G62-Stage3-Train-Accel-SM103 v6.
 
-Put PR-2J-v7 src on PYTHONPATH. For NCCL graph replay, create both reducers
+Put PR-2K src on PYTHONPATH. For NCCL graph replay, create both reducers
 on one non-default stream. The bridge retains that stream for train_step.
 
     with g65_ddp_stream(device):
@@ -25,7 +25,8 @@ For a dense update, replace zero_grad through finish_step with
 
 Static NCCL DDP records the student, writer and reductions together after
 side-stream warmup. Use the same update schedule on all ranks. A change
-of input shape restarts warmup. Accumulation runs eagerly. The default
+of input shape restarts warmup. Before an asymmetric shape change,
+call retire_ddp_graph on all ranks. Accumulation runs eagerly. The default
 checkpoint_large_blocks="auto" applies at 1024 pixels and four clips or
 larger. True and False override the automatic policy.
 
@@ -33,11 +34,23 @@ Use context_frame_mask for decoded slots and label_valid_mask for annotations.
 An internal missing annotation preserves all finite RGB. unlabeled_kd_gate
 enables high-confidence teacher targets there. Explicit unknown_void_frames
 and target_vanished veto both hard and teacher supervision. hard_gt_only selects Q4
-alone. An optional zero-argument ema_callback runs after accepted updates.
+alone. For asynchronous fused AdamW, an optional EMA object implements
+step_if(accepted) with a device boolean. Legacy zero-argument callbacks
+and non-fused optimizers use synchronous eager acceptance.
 train_step reports step_vetoed and cumulative vetoed_steps. finish_step
 keeps its scalar norm return and publishes the decision on the bridge.
 
-The student uses G28-A2 BF16 physical staircase attention by default.
+For T=48 or T=64 construct the bridge with rollout_chunks=3 or 4.
+train_step backpropagates the mean loss one chunk at a time. The manual
+forward retains every chunk graph for logit inspection. Both truncate
+recurrence at 16 frames and start each draw with an empty stream. Use
+teacher_window=16 (default) or 24 for prompt-pinned sliding endpoints.
+Fixed-shape, single-device Soup7 rollouts can capture the complete
+truncated forward and backward after warmup. S2 keeps singleton numerical
+transitions per object, with independent CUDA streams during graph replay. For DDP, pass qm_absent_null_sink=True to both
+prepare_g65_student_for_ddp and the bridge when enabling the sink.
+
+The single-chunk student uses G28-A2 BF16 physical staircase attention by default.
 use_fp8_staircase=True enables G29 FP8 and device-side repair counters.
 Call bridge.staircase_stats() at a logging boundary to read these counters.
 
@@ -53,6 +66,7 @@ the first graph replay. Certification requires at least 100 timed steps per exec
 from __future__ import annotations
 
 import argparse
+import copy
 from collections import defaultdict
 from contextlib import ExitStack, contextmanager, nullcontext
 from functools import partial
@@ -71,21 +85,23 @@ import tempfile
 import time
 from unittest.mock import patch
 
+import numpy as np
 import torch
 import torch.distributed as dist
+import torch.nn.functional as F
 import triton
 import triton.language as tl
 from torch.nn.parallel import DistributedDataParallel as DDP
 
 _WAVE = "G65-PR2I-G62-Stage3-Train-Accel-SM103"
-_VERSION = "v5"
+_VERSION = "v6"
 _COMMIT = "b920b5e87d2b0d5c9c77d8aea907c2b636063322"
 _MODULE = Path(__file__).resolve()
 _TESTS = _MODULE.parent / "tests" / ("test_" + _MODULE.name)
 _ROOT = _MODULE.parents[3]
-_WORK = _ROOT / "cache/tmp_g69_part_c"
-_SIM = _WORK / "sim_live_walnut_pr2j_v7"
-_SRC = _ROOT / "cache/walnut_pr2j_v7_src/src"
+_WORK = _ROOT / "cache/tmp_g72b"
+_SIM = _WORK / "sim_live_walnut_pr2k"
+_SRC = _ROOT / "cache/walnut_pr2k_src/src"
 BENCH_JSON = _ROOT / "walnut_h4k4_runs/g65_pr2i_g62_stage3_train_accel_gb300_bench.json"
 _MODES = ("bf16_exact", "fp8_fast")
 _CASES = ((512, 4), (512, 8), (512, 12), (1024, 2), (1024, 4))
@@ -93,6 +109,7 @@ _SEED = 5900
 _S2_STUDENT = _ROOT / "cache/g71_refs/s2_student_clean_final.pt"
 _S2_STUDENT_SHA256 = "99045cd6f63303cec2a6916dc6a5b97b2a1d60f7f6e8d479039683ae3c84f1b7"
 _MIN_ITERS = 100
+_MAX_GRAD_NORM = 1e4
 _STEP_LIMIT_MS = {(512, 12): 1200., (1024, 4): 2600.}
 _MIN_COSINE = .999
 _DDP_TARGET = 1.25
@@ -144,8 +161,8 @@ class _Stage3:
     @staticmethod
     def build_pr2h_stage3_bridge(teacher, student, *, pin, **kwargs):
         if pin != _COMMIT:
-            raise ValueError("expected PR-2J-v7")
-        # G61 supplies G57's lease, G54 hook and native PR-2J-v7 attention.
+            raise ValueError("expected PR-2K")
+        # G61 supplies G57's lease, G54 hook and native PR-2K attention.
         # Install the causal student separately so the full-clip-only G52
         # decoder hook is never installed on the suffix-decoding teacher.
         return g61.build_pr2i_stage3_bridge(teacher, student, **kwargs)
@@ -425,6 +442,18 @@ class _TrainBatch(NamedTuple):
     unknown_void_frames: torch.Tensor | None = None
     target_vanished: torch.Tensor | None = None
 
+    def chunk(self, index):
+        if not 0 <= index < self.frames.size(1) // 16:
+            raise IndexError(index)
+        fixed = {"prompt", "valid_objects", "sample_weights", "hard_gt_only"}
+        fields = {}
+        for name, t in self._asdict().items():
+            if name not in fixed and t is not None:
+                if t.shape[:2] != self.frames.shape[:2]:
+                    raise ValueError(f"expected {name} [B,T,...]")
+                fields[name] = t[:, index*16:(index+1)*16]
+        return self._replace(**fields)
+
     def options(self):
         return dict(zip(self._fields[3:], self[3:], strict=True))
 
@@ -439,10 +468,10 @@ class _TrainBatch(NamedTuple):
 
 
 def _prepare_chunk(frames, prompt, valid_frame_mask=None, valid_objects=None, *,
-                   context_frame_mask=None, label_valid_mask=None, ignore_pixel_mask=None):
+                   context_frame_mask=None, label_valid_mask=None, ignore_pixel_mask=None, rollout_chunks=1):
     """Decode failures end the causal prefix. Missing annotations do not."""
-    if frames.ndim != 5 or frames.shape[1:3] != (16, 3):
-        raise ValueError("expected frames [B,16,3,H,W]")
+    if frames.ndim != 5 or frames.shape[1:3] != (_rollout_length(rollout_chunks), 3):
+        raise ValueError("expected frames [B,16*rollout_chunks,3,H,W]")
     b, t, _, h, w = frames.shape
     if prompt.ndim != 4 or prompt.shape != (b, prompt.size(1), h, w) or not prompt.size(1):
         raise ValueError("expected prompt [B,K,H,W]")
@@ -475,6 +504,697 @@ def _supervision(context, labels, objects, original):
         supervise &= original.bool()
     supervise[:, 0] = False
     return supervise
+
+
+def _rollout_length(chunks):
+    if type(chunks) is not int or chunks not in (1, 3, 4):
+        raise ValueError("rollout_chunks must be 1, 3 or 4")
+    return 16 * chunks
+
+
+def _sink_attention(qm, queries, keys, values, coarse):
+    """A zero-mass extra attention option. Keep the native spatial read bit-exact at init."""
+    spatial = type(qm)._cross_attn(qm, queries, keys, values, coarse)
+    # Factor attention into the conditional spatial distribution and the odds
+    # of choosing the null token. A zero key has exactly zero odds, including
+    # in BF16. Select the right derivative explicitly at zero.
+    token = qm.absent_null_sink
+    score = (qm.ca_q(queries).float() * token.float()).sum(-1, keepdim=True) / math.sqrt(qm.d_q)
+    odds = torch.where(score >= 0, score, 0.) * (1 - coarse.float().sigmoid().mean(-1, keepdim=True))
+    mass = (odds / (1 + odds)).to(spatial.dtype)
+    return spatial + mass * (token.to(spatial.dtype) - spatial)
+
+
+def _register_sink(raw):
+    qm = raw.qm_refiner
+    if not hasattr(qm, "absent_null_sink"):
+        qm.register_parameter("absent_null_sink", torch.nn.Parameter(qm.base_queries.new_zeros(qm.d_q)))
+    return qm
+
+
+def _install_sink(raw, stack=None):
+    from types import MethodType
+    qm = _register_sink(raw)
+    attention = MethodType(_sink_attention, qm)
+    if stack is None:
+        qm._cross_attn = attention
+    else:
+        stack.enter_context(patch.object(qm, "_cross_attn", attention))
+
+
+def _soft_freeze(raw, stack=None):
+    # Use the model's native mid-occupancy path and its exact delta-rule
+    # gate transform. Scale=1, bias=0 gives sigmoid(occ), with t0 pinned.
+    if len(raw.blocks) <= 5:
+        raise ValueError("soft freeze requires GDN2 block 5")
+    block = raw.blocks[5]
+    mixer = block.mixer
+    if block.kind != "G" or raw.mid_corr_block.mf_bank is None:
+        raise ValueError("soft freeze requires GDN2 block 5 and midpoint occupancy")
+    if mixer.use_occ_freeze and mixer.occ_freeze_scale is not None and mixer.occ_freeze_bias is not None:
+        return
+    for module, key, value in ((block, "_gdn2_accepts_occ_freeze", True),
+                               (mixer, "use_occ_freeze", True),
+                               (mixer, "occ_freeze_scale", mixer.d_skip.new_tensor(1.)),
+                               (mixer, "occ_freeze_bias", mixer.d_skip.new_tensor(0.))):
+        # The disabled native mixer registers None parameters in these slots.
+        if key in module._parameters:
+            if stack is not None:
+                stack.callback(module.register_parameter, key, module._parameters[key])
+                stack.callback(delattr, module, key)
+            delattr(module, key)
+            module.register_buffer(key, value)
+        elif stack is None:
+            setattr(module, key, value)
+        else:
+            stack.enter_context(patch.object(module, key, value))
+
+
+def _finite_update(ok, new, old):
+    return torch.where(ok.view(-1, *([1] * (new.ndim - 1))), new, old)
+
+
+class _MFTileSumCPU(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x):
+        # Triton's interpreter uses NumPy's reduction order over all 64 lanes.
+        ctx.orig_len = x.size(-1)
+        padded = F.pad(x, (0, 64 - ctx.orig_len)) if ctx.orig_len < 64 else x
+        return torch.from_numpy(np.sum(padded.detach().numpy(), axis=-1, keepdims=True))
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        return grad_output.expand(*grad_output.shape[:-1], ctx.orig_len).contiguous()
+
+
+class _MFExp2CPU(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x):
+        # Match the Triton interpreter's FP32 rounding at BF16 midpoints.
+        y = torch.from_numpy(np.exp2(x.detach().numpy()))
+        ctx.save_for_backward(y)
+        return y
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        (y,) = ctx.saved_tensors
+        return grad_output * y * math.log(2.0)
+
+
+class _MFLog2CPU(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x):
+        ctx.save_for_backward(x)
+        return torch.from_numpy(np.log2(x.detach().numpy()))
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        (x,) = ctx.saved_tensors
+        return grad_output / (x * math.log(2.0))
+
+
+def _mf_exp2(x):
+    return torch.exp2(x) if x.is_cuda else _MFExp2CPU.apply(x)
+
+
+def _mf_log2(x):
+    return torch.log2(x) if x.is_cuda else _MFLog2CPU.apply(x)
+
+
+def _mf_tile_sum(x):
+    if not x.is_cuda:
+        return _MFTileSumCPU.apply(x)
+    if x.size(-1) < 64:
+        x = F.pad(x, (0, 64 - x.size(-1)))
+    while x.size(-1) > 1:
+        x = x[..., ::2] + x[..., 1::2]
+    return x
+
+
+class _Rollout:
+    """Per-clip G63B controller with differentiable T=1 transitions.
+
+    The eval streamer freezes parameters and overwrites workspaces saved by
+    autograd. Borrow its controller, decoder and memory decisions with private
+    bindings, use PyTorch training ops for the mixers and keep no stream on
+    the bridge between draws.
+    """
+
+    def __init__(self, raw, freeze=False):
+        from gb300_speedup_lab.walnut_h4k4_lab import stateful_streaming_128m as ss
+        self.ss = ss
+        self.g = g = g63b._provider()
+        self.model = raw
+        self.freeze = freeze
+        controller = dict(g63b.FULL_CONTROLLER)
+        pool = controller.pop("pool_kv")
+        self.cfg = g.G28B2StreamConfig(**controller, mf_num_mature=4,
+            asym_kv_mode="pool_t_gt_0" if pool else "match_causal_full",
+            compile_regions=False, cuda_graph=False)
+        self.step_idx = 0
+        self.step_t = torch.zeros(1, device=next(raw.parameters()).device, dtype=torch.long)
+        self.dec_state = g._DecoderState()
+        self._engine_coord_cache, self._engine_yx_cache, self._engine_base_yx_cache = {}, {}, {}
+        self.rope_q_table, self.rope_k_table = {}, {}
+        self.kv, self.hyena, self.gdn = {}, {}, {}
+        self.qm_state = self.qm_seed = self.ic2_slots = self.bank = None
+        self.mf_state = self.motion_state = self.mf_reliability = None
+        self.phi0_mid = self.phi_prev_mid = self.m0_2ch_mid = None
+        self._dec_top_fn = self._dec_bot_fn = None
+        self._prompt_area_t = None
+        self.ddp_anchors = ()
+        self.recompute = False
+        self.object_streams = ()
+        engine = g.G28B2SlimB128MStreamEngine
+        # Only bind pure/reference paths. The inference-only fused kernels
+        # for these operators have no registered backward.
+        for name in ("_get_engine_coords", "_get_engine_yx", "_get_engine_base_yx",
+                     "_get_step_rope", "_dynamic_kv_stride", "_bind_prompt_mask",
+                     "_ensure_mf_state"):
+            setattr(self, name, getattr(engine, name).__get__(self))
+        # PR-2K registers training backward for Q2 anchor, local 4D/2D
+        # correlation, IC2 statistics and bilinear upsampling. Avoid the
+        # unfolded neighborhood and quadratic reference activations on SM103.
+        self.fast_corr = _sm103(self.step_t.device) and raw.config.d_model == 1024
+        # G28 checks prompt projections eagerly. The rollout also records
+        # reset inside a graph, so its checks must stay on device.
+        def check_prompt(name, *values):
+            ok = torch.stack([g._finite_rows(x).all() for x in values]).all()
+            torch._assert_async(ok, f"nonfinite prompt {name}")
+
+        self._check_prompt = check_prompt
+        self._motion = g62._bind(engine._motion_gate_step, _require_finite_prompt=check_prompt).__get__(self)
+        for name in ("_s8_anchor_corr_step_owned", "_decoder_step"):
+            setattr(self, name, g62._bind(getattr(engine, name), _require_finite_prompt=check_prompt).__get__(self))
+        self._iter_corr_2pass_step = g62._bind(engine._iter_corr_2pass_step, _require_finite_prompt=check_prompt,
+            _HAS_TRITON=self.fast_corr).__get__(self)
+        self._anchor = g62._bind(engine._anchor_cv_step, _HAS_TRITON=self.fast_corr).__get__(self)
+        self._adj = g62._bind(engine._adj_corr_step, _HAS_TRITON=self.fast_corr).__get__(self)
+        self._mid_trunk_step = g62._bind(engine._mid_trunk_step, _require_finite_prompt=check_prompt,
+            **({} if self.fast_corr else {"_ck_mod": None})).__get__(self)
+        self._mf_slot_copy_inplace = g62._bind(engine._mf_slot_copy_inplace, _HAS_TRITON=False).__get__(self)
+        self._mf_step = g62._bind(engine._mf_bank_step, _ck_mod=None, _require_finite_prompt=check_prompt,
+                                  g28b2_mf_bank_stream_t1=self._read_bank).__get__(self)
+
+    @staticmethod
+    def _norm(module, x, dt):
+        return module(x).to(dt)
+
+    @staticmethod
+    def _lin(x, module, dt):
+        return module(x).to(dt)
+
+    def _adj_corr_step(self, module, prev, cur, dt):
+        return self._adj(module, prev.clone(), cur, dt)
+
+    def _anchor_cv_step(self, *args):
+        if self.recompute and not self.fast_corr:
+            return torch.utils.checkpoint.checkpoint(self._anchor, *args, use_reentrant=False,
+                                                     preserve_rng_state=False)
+        return self._anchor(*args)
+
+    @staticmethod
+    def _mf_read(q, keys, masks, prev, best, wp, wb, scale, dust, pmid, *,
+                 fg_thresh=.05, scale_norm_dustbin=False):
+        # The controller supplies two valid slots and token-adjusted dust.
+        # Gather before the ring mutates. Both slots may refer to one key.
+        b, n, c = q.shape
+        rows = torch.arange(b, device=q.device)
+        with torch.autocast(q.device.type, enabled=False):
+            kp, kb = (keys[rows, slot.long()] for slot in (prev, best))
+            mp, mb = (masks[rows, slot.long()].float() for slot in (prev, best))
+            if q.is_cuda and q.dtype == torch.bfloat16 and c <= 128 and not masks.requires_grad:
+                from second_opt.vos.corr_kernels import triton_mf_bank_flash_q2
+
+                # Q2 indexes queries and keys in one time axis. Only row 0
+                # contributes to the loss. Its backward scatters into both
+                # key rows, while confidence weighting stays differentiable.
+                phi = torch.stack((q, kp, kb), 1)
+                mem = torch.stack((torch.zeros_like(mp), mp, mb), 1)
+                tp = torch.ones((b, 3), dtype=torch.int32, device=q.device)
+                result = triton_mf_bank_flash_q2(
+                    phi, mem, tp, tp + 1, wp[:, None].expand_as(tp), wb[:, None].expand_as(tp),
+                    scale, dust, fg_thresh=fg_thresh)
+                fields = ("p_warp_mf", "f_warp_mf", "fg_bg_margin", "s_fg", "p_dust_mf")
+                return torch.cat((*[result[key][:, 0] for key in fields], pmid[..., None].to(q.dtype)), -1)
+
+            # Differentiable CPU counterpart of the two Q2 passes. Seed the
+            # online softmax with dust, and round only the feature-dot
+            # probabilities to the activation dtype before accumulation.
+            log2e = math.log2(math.e)
+            scale2, dust2 = scale.float() * log2e, dust.float() * log2e
+            maximum = dust2.expand(b, n, 1)
+            denom = torch.ones_like(maximum)
+            sums = [q.new_zeros((b, n, 2), dtype=torch.float32) for _ in range(2)]
+            features = torch.zeros_like(q, dtype=torch.float32)
+            peaks = [torch.full_like(maximum, -torch.inf) for _ in range(2)]
+            query = q.float()
+            for half, (key, mask, weight) in enumerate(((kp, mp, wp), (kb, mb, wb))):
+                for start in range(0, n, 64):
+                    tile = key[:, start:start+64].float()
+                    values = mask[:, start:start+64]
+                    cos = torch.bmm(query, tile.transpose(1, 2))
+                    fg = values[:, None, :, 1] * weight[:, None, None] > fg_thresh
+                    for i, valid in enumerate((fg, ~fg)):
+                        peak = cos.masked_fill(~valid, -torch.inf).max(-1, keepdim=True).values
+                        peaks[i] = torch.where(peak > peaks[i], peak, peaks[i])
+                    logits = cos * scale2
+                    new_max = torch.maximum(maximum, logits.amax(-1, keepdim=True))
+                    alpha = _mf_exp2(maximum - new_max)
+                    p = _mf_exp2(logits - new_max)
+                    denom = denom * alpha + _mf_tile_sum(p)
+                    features = torch.baddbmm(features * alpha, p.to(q.dtype).float(), tile)
+                    sums = [s * alpha for s in sums]
+                    sums[half] = sums[half] + torch.cat(
+                        [_mf_tile_sum(p * values[:, None, :, j]) for j in range(2)], -1)
+                    maximum = new_max
+            inv = denom.reciprocal()
+            pw = (sums[0] * inv) * wp[:, None, None] + (sums[1] * inv) * wb[:, None, None]
+            fg, bg = peaks
+            score = torch.where(fg.isfinite(), fg, 0.)
+            margin = torch.where(fg.isfinite() & bg.isfinite(), fg - bg, 0.)
+            pd = _mf_exp2(dust2 - (maximum + _mf_log2(denom)))
+            return torch.cat((pw, features * inv, margin, score, pd, pmid[..., None]), -1).to(q.dtype)
+
+    def _read_bank(self, q, keys, masks, prev, best, wp, wb, scale, dust, pmid, *, out_buf, **kwargs):
+        # The delayed reliability write follows this read. Give it new
+        # storage so gather backward sees the original confidence vector.
+        st = self.mf_state
+        st.conf_bank = st.conf_bank.clone()
+        # G63B's CPU FP32 oracle uses G28's native FP32 reduction order.
+        # Keep that transition bitwise for discrete admission. BF16 and
+        # CUDA use the separate normalized reductions below.
+        reader = (self.g.g28b2_mf_bank_stream_t1 if not q.is_cuda and q.dtype == torch.float32
+                  else self._mf_read)
+        if self.recompute:
+            # G28 overwrites the oldest slot immediately after attention.
+            # Save the small ring instead of quadratic attention maps.
+            return torch.utils.checkpoint.checkpoint(
+                reader, q, keys.clone(), masks.clone(), prev, best, wp, wb,
+                scale.clone(), dust.clone(), pmid, use_reentrant=False, preserve_rng_state=False, **kwargs)
+        return reader(q, keys, masks, prev, best, wp, wb, scale.clone(), dust.clone(), pmid, **kwargs)
+
+    def _mf_bank_step(self, *args):
+        result = self._mf_step(*args)
+        self.mid_occ = result["conf_logits"]
+        return result
+
+    def _motion_gate_step(self, *args):
+        # Motion writes its tiny running moments in place after reading them.
+        with torch.autograd.graph.saved_tensors_hooks(lambda t: t.detach().clone(), lambda t: t):
+            return self._motion(*args)
+
+    def _hyena_reference(self, m, x, state):
+        # G63B reduces in physical slot order, with channels contiguous.
+        # Keep these updates functional so BPTT can read earlier states.
+        b, _, h, w, c = x.shape
+        length = self.cfg.eff_hyena_history
+        if state.short_hist is None:
+            state.short_hist = x.new_zeros(2, b, h, w, 3*c)
+            state.h_ring = x.new_zeros(length, b*h*w, c)
+        if state.kern_hw_fft is None:
+            kernel, coords = m.kernel_gen((1, h, w), conditioning=None, use_triton=False)
+            state.kern_hw_fft = m.mask.apply_and_to_bhl(kernel, coords, use_triton=False).squeeze(2).contiguous()
+            taps = m.temporal_kernel(length, conditioning=None, causal=True, out_dtype=torch.float32)
+            slots = torch.arange(length, device=x.device)
+            lags = (slots[:, None] - slots) % length
+            state.kern_t_exp = taps[0].repeat_interleave(m.kernel_group_size, 0)[:, lags].permute(1, 2, 0).contiguous()
+        weights = torch.cat([proj.weight for proj in (m.wq, m.wk, m.wv)])
+        qkv = F.linear(x.reshape(-1, c), weights).view(b, h, w, 3*c)
+        conv, temporal = m.short_conv, m.short_conv_t
+        cur = F.conv2d(qkv.permute(0, 3, 1, 2).contiguous(), conv.weight.reshape(3*c, 1, 3, 3),
+                       conv.bias, padding=1, groups=3*c).permute(0, 2, 3, 1).contiguous()
+        idx = self.step_idx % 2
+        wt = temporal.weight.view(3*c, 3)
+        short = state.short_hist[idx]*wt[:, 0] + state.short_hist[1-idx]*wt[:, 1] + cur*wt[:, 2]
+        state.short_hist = state.short_hist.clone()
+        state.short_hist[idx] = cur
+        if temporal.bias is not None:
+            short = short + temporal.bias
+        q, k, v = short.chunk(3, -1)
+        normed = q * torch.rsqrt(q.square().sum(-1, keepdim=True).clamp_min(1e-24))
+        def rms(value, weight):
+            return value * torch.rsqrt(value.square().mean(-1, keepdim=True) + m.rms_norm_eps) * weight
+
+        z = rms(normed * F.silu(k), m.in_norm_w).permute(0, 3, 1, 2).contiguous().unsqueeze(2)
+        spatial = self.g._hyena640_fftconv2d_fwd_op(z, state.kern_hw_fft, m.shortcut, h-1, w-1)
+        idx = self.step_idx % length
+        state.h_ring = state.h_ring.clone()
+        state.h_ring[idx] = spatial.squeeze(2).permute(0, 2, 3, 1).reshape(-1, c)
+        mixed = (state.h_ring * state.kern_t_exp[idx, :, None]).sum(0)
+        mixed = mixed + m.temporal_kernel.shortcut_t.reshape(-1) * state.h_ring[idx]
+        return m.wo(rms(v.reshape(-1, c).contiguous().sigmoid() * mixed, m.out_norm_w)).reshape_as(x)
+
+    def _attention(self, i, block, x, v0):
+        m = block.mixer
+        b, _, h, w, d = x.shape
+        stride = self._dynamic_kv_stride(m, h, w) if self.step_idx else 1
+        kv = x.reshape(b, h*w, d)
+        if stride == 2 and h % 2 == w % 2 == 0:
+            kv = x.view(b, h//2, 2, w//2, 2, d).mean((2, 4), dtype=torch.float32).to(x.dtype).reshape(b, -1, d)
+        elif stride > 1:
+            kv = F.avg_pool2d(x[:, 0].movedim(-1, 1), stride, stride, ceil_mode=True,
+                              count_include_pad=False).flatten(2).transpose(1, 2)
+        rope = self._get_step_rope(m, h, w, stride > 1, x.device) if m.use_3d_rope else (None,) * 4
+
+        def project(linear, src, norm, angles, heads):
+            z = linear(src).reshape(b, -1, heads, m.head_dim)
+            return self.g._apply_norm_and_3d_rope(z, norm, *angles, m.rms_norm_eps, self.fast_corr)
+
+        q = project(m.wq, x, m.q_norm_w, rope[:2], m.n_heads)
+        k = project(m.wk, kv, m.k_norm_w, rope[2:], m.n_kv_heads)
+        v = m.wv(kv).reshape_as(k)
+        if block.use_value_resid and v0 is not None:
+            v = m._apply_v0_resid(v, v0, block.v_resid_logit)
+        if not self.step_idx:
+            self._check_prompt("KV", k, v)
+            self.kv[i] = (k, v, None, None)
+            keys, values = k, v
+        else:
+            pk, pv, old_k, old_v = self.kv[i]
+            # Keep the physical slot order (including the spare) used by
+            # zero-copy G63B. A rejected write is overwritten next tick.
+            def stage(old, value):
+                if old is None:
+                    old = value.new_zeros((b, 15, *value.shape[1:]))
+                return old.index_put((self.rows, self.slot), value)
+
+            sk, sv = stage(old_k, k), stage(old_v, v)
+            self.kv[i] = pk, pv, sk, sv
+            keys = torch.cat((pk, sk.flatten(1, 2)), 1)
+            values = torch.cat((pv, sv.flatten(1, 2)), 1)
+        # Like G63B, bound the physical prefix by elapsed ticks, then
+        # mask rejected slots separately per object entirely on device.
+        mask = None
+        if self.step_idx:
+            end = h*w + min(self.step_idx, 15)*k.size(1)
+            keys, values = keys[:, :end], values[:, :end]
+            lengths = h*w + self.staged_counts*k.size(1)
+            mask = torch.arange(end, device=x.device) < lengths[:, None, None, None]
+        attended = F.scaled_dot_product_attention(
+            q.transpose(1, 2).contiguous(), keys.transpose(1, 2).contiguous(),
+            values.transpose(1, 2).contiguous(), attn_mask=mask, enable_gqa=m.enable_gqa)
+        out = attended.transpose(1, 2).reshape(b, 1, h, w, -1)
+        return (m.wo(out) if m.wo is not None else out), v
+
+    def _advance(self, out, finite, anchor, q):
+        g, bank = self.g, self.bank
+        mask, occ = out["mask_logits"].detach(), out["occ_logits"].detach().float()
+        quality = g.g28b2_frame_quality(mask, occ, mode=self.cfg.quality_mode, prompt_area=self._prompt_area_t)
+        if finite is not None:
+            quality = torch.where(finite, quality, 0.)
+        if not self.step_idx:
+            quality = torch.ones_like(quality)
+            self.mf_reliability = quality
+            if q is not None:
+                self.qm_state = torch.where(g._finite_rows(q)[:, None, None], q, 0.)
+                self.qm_seed = self.qm_state
+        else:
+            if q is not None:
+                ok = g._finite_rows(q)
+                if finite is not None:
+                    ok &= finite
+                prev = self.qm_state
+                q = torch.where(ok[:, None, None], q, prev)
+                vis = (occ.sigmoid() * quality[:, None, None]).nan_to_num().clamp(0, 1)
+                carry = torch.lerp(prev.float(), q.float(), vis)
+                if self.step_idx > 15:
+                    carry = torch.lerp(carry, self.qm_seed.float(), self.cfg.qm_prompt_alpha)
+                self.qm_state = torch.where(ok[:, None, None], carry.to(prev.dtype), prev)
+            if self.mf_state is not None:
+                a = anchor[..., 0].float().flatten(1)
+                p = F.interpolate(mask[:, 0].float().sigmoid(), size=anchor.shape[2:4], mode="area").flatten(1)
+                dice = 2 * (a * p).sum(1) / (a + p).sum(1).clamp_min(1e-6)
+                self.mf_reliability = (quality * dice).nan_to_num().clamp(0, 1)
+                mf = self.mf_state
+                mf.conf_bank = torch.where(mf.step_bank == self.step_t, self.mf_reliability[:, None], mf.conf_bank)
+            bank.phys = bank.phys.contiguous()
+            plan = bank.plan_commit(quality, self.step_t, policy=self.cfg.kv_policy,
+                                    min_gap=self.cfg.mem_min_gap, num_key=self.cfg.num_key,
+                                    min_commit_qual=self.cfg.min_commit_qual, zero_copy=True, admissible=finite)
+            if self.ic2_slots is not None:
+                ds = self.dec_state
+                obs = torch.cat((ds.ic2_fg_dyn_num, ds.ic2_fg_dyn_den, ds.ic2_bg_dyn_num, ds.ic2_bg_dyn_den), 1)
+                slots = self.ic2_slots
+                kept = slots.gather(1, plan["keep"][:, :, None].expand(-1, -1, slots.size(2)))
+                self.ic2_slots = torch.where(plan["accept"][:, :, None], torch.cat((kept, obs[:, None]), 1), slots)
+            for name in ("phys", "valid", "step", "qual"):
+                setattr(bank, name, plan[name])
+        self.last_quality = quality
+        self.step_idx += 1
+        self.step_t = self.step_t + 1
+
+    def _commit_recurrence(self, old, state, b, physical):
+        # The training mixers replace attributes on a shallow copy. Commit
+        # all histories of a mixer together, independently for each object.
+        candidates = {}
+        for key in ("S", "theta_prev", "WU_prev", "short_hist", "h_ring", "z_ring"):
+            new = getattr(state, key, None)
+            if new is None:
+                continue
+            prior = getattr(old, key)
+            if physical:
+                size = new.size(0)
+                idx = self.step_idx % size
+                new = new[idx].reshape(b, -1)
+                if prior is not None:
+                    prior = prior[idx].reshape(b, -1)
+            elif prior is not None and prior.shape != new.shape:
+                # Temporal histories grow until they reach the ring limit.
+                prior = torch.cat((prior, torch.zeros_like(new[:, :, :1])), 2)
+            candidates[key] = new, prior
+        if candidates:
+            # The retained prefix was validated at its own insertion.
+            # Only the newest spatial slice can introduce a bad value.
+            checks = []
+            for key, (value, _) in candidates.items():
+                if not physical and key in ("h_ring", "z_ring"):
+                    value = value[:, :, 0]
+                checks.append(self.g._finite_rows(value))
+            ok = torch.stack(checks).all(0)
+            if not self.step_idx:
+                torch._assert_async(ok.all(), "nonfinite prompt recurrent state")
+            for key, (new, prior) in candidates.items():
+                kept = _finite_update(ok, new, 0. if prior is None else prior)
+                if physical:
+                    ring = getattr(state, key).clone()
+                    slot = ring[self.step_idx % len(ring)]
+                    slot.copy_(kept.reshape_as(slot))
+                    kept = ring
+                setattr(state, key, kept)
+        vars(old).update(vars(state))
+
+    def _objects(self, count):
+        if not self.step_idx:
+            self.engines = [_Rollout(self.model, self.freeze) for _ in range(count)]
+            for engine in self.engines:
+                engine.recompute = self.recompute
+        return self.engines
+
+    def _collect_objects(self):
+        # Publish a batched snapshot for diagnostics. The singleton engines
+        # own the actual histories and perform their own discrete admissions.
+        first = self.engines[0]
+        self.bank = copy.copy(first.bank)
+        for key in ("phys", "valid", "step", "qual", "prompt_step"):
+            setattr(self.bank, key, torch.cat([getattr(e.bank, key) for e in self.engines]))
+        self.last_quality = torch.cat([e.last_quality for e in self.engines])
+        self.step_idx, self.step_t = first.step_idx, first.step_t
+
+    def _tick(self, frame, prompt):
+        if self.step_idx:
+            return self._transition(frame, prompt)
+        try:
+            return self._transition(frame, prompt)
+        except Exception:
+            # A rejected reset must not leave partially seeded histories
+            # available to a retry on the same stream.
+            raw, freeze = self.model, self.freeze
+            self.close()
+            self.__init__(raw, freeze)
+            raise
+
+    def _transition(self, frame, prompt):
+        # BLAS and convolution kernels can change reduction order with
+        # batch size, even in BF16. Match G63B through the entire transition.
+        b = frame.size(0)
+        if b > 1 and hasattr(self.model, "qm_refiner"):
+            masks = prompt.split(1) if prompt is not None else [None]*b
+            outputs = [engine._tick(x.contiguous(), p) for engine, x, p in
+                       zip(self._objects(b), frame.split(1), masks, strict=True)]
+            self._collect_objects()
+            return {name: torch.cat([o[name] for o in outputs]) for name in ("mask_logits", "occ_logits")}
+        m, ss = self.model, self.ss
+        first = self.step_idx == 0
+        b, _, _, h, w = frame.shape
+        if first:
+            self.rows = torch.arange(b, device=frame.device)
+            self.bank = self.g._G28B2KVBankBHLD(14, phys=torch.arange(14, device=frame.device).expand(b, -1).contiguous(),
+                valid=torch.zeros((b, 14), device=frame.device, dtype=torch.bool),
+                step=self.step_t.new_full((b, 14), -1), qual=frame.new_full((b, 14), -1., dtype=torch.float32),
+                prompt_step=self.step_t.new_zeros((b, 1)))
+            prompt = self._bind_prompt_mask(prompt)
+            f2, f4 = m.stem(frame, prompt)
+            x = m.patch_embed(frame, prompt)
+            hp, wp = x.shape[2:4]
+            phi = F.interpolate(m.corr_enc(f4), size=(hp, wp), mode="bilinear", align_corners=False)
+            phi = phi.movedim(1, -1)[:, None].contiguous()
+            if self.fast_corr:
+                from second_opt.vos.corr_kernels import l2_normalize_last_fast
+                phi = l2_normalize_last_fast(phi, x.dtype)
+            else:
+                phi = F.normalize(phi.float(), dim=-1, eps=1e-6).to(x.dtype)
+            self._check_prompt("input correlation", phi, x, prompt)
+            self.phi0_in = phi.flatten(2, 3)
+            self.phi_prev_in = phi
+            self.m0_2ch_in = self.g._dual_area_max_prompt(prompt, hp, wp).flatten(2).transpose(1, 2).to(x.dtype)
+            self.stem = self.g._StatelessStemPropagate(m.stem, m.patch_embed, m.corr_enc)
+        else:
+            prompt = None
+            self.slot = self.bank.staging_slot(True)
+            self.staged_counts = 1 + self.bank.valid.sum(1, dtype=torch.int32)
+            f2, f4, x, phi = self.stem(frame[:, 0])
+        dt = x.dtype
+        cv = self._anchor_cv_step(m.anchor_cv_in, phi, self.phi0_in, self.m0_2ch_in, dt)
+        adj = self._adj_corr_step(m.adj_corr_in, self.phi_prev_in, phi, dt)
+        if not first:
+            self.phi_prev_in = _finite_update(self.g._finite_rows(phi), phi, self.phi_prev_in)
+        corr = m.corr_in_norm(torch.cat((cv["dense"], *adj), -1))
+        x = x + torch.tanh(m.gamma_in.to(dt)) * m.corr_to_trunk(corr)
+        taps, v0, mid = [], None, None
+        for i, block in enumerate(m.blocks):
+            z = block.norm1(x).to(dt)
+            if block.kind == "H":
+                old = self.hyena.setdefault(i, ss._HyenaBlockState())
+                state = copy.copy(old)
+                physical = not z.is_cuda and block.mixer.short_conv_mode == "separable" and block.mixer.film_mode == "none"
+                if physical:
+                    delta = self._hyena_reference(block.mixer, z, state)
+                else:
+                    delta = ss._hyena_step(block.mixer, z, state, step_idx=self.step_idx,
+                                       max_hist=self.cfg.eff_hyena_history, prompt_mask=prompt)
+            elif block.kind == "G":
+                old = self.gdn.setdefault(i, ss._GDN2BlockState())
+                state = copy.copy(old)
+                delta = ss._gdn2_step(block.mixer, z, state, step_idx=self.step_idx,
+                                      occ_logit=self.mid_occ if self.freeze and i == 5 else None)
+            else:
+                delta, value = self._attention(i, block, z, v0)
+                if m.use_value_resid and i == m.first_a_idx:
+                    v0 = value
+            if block.kind in ("H", "G"):
+                self._commit_recurrence(old, state, b, block.kind == "H" and physical)
+            x = x + delta
+            x = x + block.mlp(block.norm2(x).flatten(1, 3)).reshape_as(x)
+            if i == m.mid_requery_idx:
+                mid = self._mid_trunk_step(m.mid_corr_block, x, prompt, cv["occ_stats"], first, dt)
+                x = x + mid["delta_x"]
+            if i in m.tap_indices:
+                taps.append(m.norm_f(x).to(dt) if i == len(m.blocks)-1 else x)
+        q = None
+        if hasattr(m, "qm_refiner"):
+            taps[-1], _, q = m.qm_refiner(taps[-1], self._prompt_mask_t0, online_state=self.qm_state)
+        stats = torch.cat((cv["occ_stats"], mid["occ_stats"]), -1)
+        pending = []
+        if m.decoder.use_fast_2tap_v2:
+            out, finite = self._decoder_step(taps, f2, f4, (h, w), prompt, frame, mid["u_flow"], stats, first, dt, pending=pending)
+        else:
+            def refine(ic, f, pm, occ, state, **kwargs):
+                nonlocal finite
+                refined, finite = self._iter_corr_2pass_step(ic, f, pm, occ, first, dt, pending=pending)
+                return refined, None, None
+            finite = None
+            decode = g62._bind(ss._decoder_step, _iter_corr_2pass_step=refine)
+            out = decode(m.decoder, taps, f2, f4, (h, w), prompt_mask=prompt, frame_rgb_t=frame,
+                         u_flow_s16_t=mid["u_flow"], occ_stats_t=stats, mid_dist_margin_t=mid["dist_margin"],
+                         dec_state=self.dec_state, step_idx=self.step_idx)
+        rows_ok = self.g._finite_rows
+        valid = rows_ok(out["mask_logits"]) & rows_ok(out["occ_logits"])
+        for flag in (mid["mf_finite"], finite):
+            if flag is not None:
+                valid = valid & flag
+        if first:
+            if q is not None:
+                valid = valid & rows_ok(q)
+            torch._assert_async(valid.all(), "nonfinite prompt anchor")
+        for buf, value in pending:
+            update = _finite_update(valid, value, buf)
+            if buf is self.ic2_slots:
+                self.ic2_slots = update
+            else:
+                key = next(k for k, v in vars(self.dec_state).items() if v is buf)
+                setattr(self.dec_state, key, update)
+        self._advance(out, valid, cv["p_warp"].detach(), q)
+        return out
+
+    def close(self):
+        # Bound provider methods form cycles. Drop every object's references
+        # promptly, including during graph capture with cyclic GC disabled.
+        for engine in getattr(self, "engines", ()):
+            engine.close()
+        vars(self).clear()
+
+    def detach(self):
+        # Recompute weight-dependent convolution kernels in the next chunk.
+        for state in self.hyena.values():
+            state.kern_hw_fft = state.kern_t_exp = None
+        for obj in (self, self.dec_state, self.mf_state, self.motion_state, *self.hyena.values(), *self.gdn.values()):
+            if obj is not None:
+                for k, v in vars(obj).items():
+                    if torch.is_tensor(v):
+                        setattr(obj, k, v.detach())
+        self.kv = {i: tuple(x.detach() for x in values) for i, values in self.kv.items()}
+
+    def __call__(self, frames, prompt, **kwargs):
+        b, k, h, w = prompt.shape
+        if b*k > 1 and hasattr(self.model, "qm_refiner"):
+            # Fork once per chunk, not once per frame. Each engine sees
+            # exactly the same shapes as the singleton inference streamer.
+            outputs = []
+            owner = torch.cuda.current_stream(frames.device) if self.object_streams else None
+            engines = self._objects(b*k)
+            try:
+                for i, engine in enumerate(engines):
+                    side = self.object_streams[i] if owner is not None else None
+                    if side is not None:
+                        side.wait_stream(owner)
+                        if not engine.step_idx:
+                            engine.step_t.record_stream(side)
+                        # No cached weight cast may be consumed on another
+                        # stream before its producing stream completes.
+                        torch.clear_autocast_cache()
+                    with torch.cuda.stream(side) if side is not None else nullcontext():
+                        j, obj = divmod(i, k)
+                        outputs.append(engine(frames[j:j+1], prompt[j:j+1, obj:obj+1].contiguous()))
+            finally:
+                for side in self.object_streams:
+                    owner.wait_stream(side)
+            if owner is not None:
+                for output in outputs:
+                    for tensor in output.values():
+                        tensor.record_stream(owner)
+            self._collect_objects()
+            result = {name: torch.cat([o[name] for o in outputs]).reshape(b, k, 16, *outputs[0][name].shape[3:])
+                      .transpose(1, 2).contiguous() for name in ("mask_logits", "occ_logits")}
+            result["features"] = torch.cat([o["features"] for o in outputs])
+            for param in self.ddp_anchors:
+                result["occ_logits"] = result["occ_logits"] + param[:0].sum().to(result["occ_logits"].dtype)
+            return result
+        features = []
+        def tap(module, inputs, output):
+            features.append(output)
+        with self.model.mid_corr_block.mid_q_norm.register_forward_hook(tap):
+            rows = [self._tick(_expand(frame, k), prompt.reshape(b*k, 1, h, w))
+                    for frame in frames.split(1, 1)]
+        result = {key: torch.cat([row[key] for row in rows], 1).reshape(b, k, 16, *rows[0][key].shape[3:])
+                       .transpose(1, 2).contiguous() for key in ("mask_logits", "occ_logits")}
+        result["features"] = torch.cat(features, 1)
+        # Prompt-only weights participate on every DDP iteration, including
+        # continuation chunks. Empty sums preserve the exact output values.
+        for param in self.ddp_anchors:
+            result["occ_logits"] = result["occ_logits"] + param[:0].sum().to(result["occ_logits"].dtype)
+        self.detach()
+        return result
 
 
 class _Call:
@@ -629,14 +1349,18 @@ class _Plan:
         return self.outputs
 
 
-def prepare_g65_student_for_ddp(student):
-    """Set PR-2J-v7 convolution strides before DDP snapshots the bucket layout.
+def prepare_g65_student_for_ddp(student, *, qm_absent_null_sink=False):
+    """Set PR-2K convolution strides before DDP snapshots the bucket layout.
 
     Use the native conversion to include the stem and preserve the upstream
     exception for the decoder's sliced convolution. Return the same module.
     """
     if isinstance(student, DDP):
         raise ValueError("prepare the bare student before constructing DDP")
+    if qm_absent_null_sink:
+        if not hasattr(student.qm_refiner, "absent_null_sink"):
+            _register_sink(student)
+            student._g65_prepared_sink = True
     student.enable_channels_last_conv()
     return student
 
@@ -834,8 +1558,27 @@ class Stage3TrainAccelBridge(g62.CausalEndpointStage3Bridge):
     def __init__(self, teacher, student, *, teacher_mode="bf16_exact", cuda_graph=True,
                  compile_student=True, checkpoint_large_blocks="auto", allow_live_repo=True,
                  use_fp8_staircase: bool = False, unlabeled_kd_gate: bool = False,
-                 hard_gt_only: bool = False, veto_norm_max: float = 1e4,
-                 ema_callback=None):
+                 hard_gt_only: bool = False, veto_norm_max: float = _MAX_GRAD_NORM,
+                 ema_callback=None, rollout_chunks: int = 1, teacher_window: int = 16,
+                 gdn2_l5_soft_occ_freeze: bool | None = None, qm_absent_null_sink: bool | None = None):
+        _rollout_length(rollout_chunks)
+        if teacher_window not in (16, 24) or type(teacher_window) is not int:
+            raise ValueError("teacher_window must be 16 or 24")
+        restored = getattr(_raw(student), "_g65_ablations", {})
+        def resolve(name, option):
+            if option is None:
+                return restored.get(name, False)
+            if type(option) is not bool:
+                raise TypeError("ablation flags must be bool")
+            if name in restored and option != restored[name]:
+                raise ValueError(f"{name} conflicts with restored ablations")
+            return option
+        gdn2_l5_soft_occ_freeze = resolve("gdn2_l5_soft_occ_freeze", gdn2_l5_soft_occ_freeze)
+        qm_absent_null_sink = resolve("qm_absent_null_sink", qm_absent_null_sink)
+        self.rollout_chunks = rollout_chunks
+        self.teacher_window = teacher_window
+        self.gdn2_l5_soft_occ_freeze = gdn2_l5_soft_occ_freeze
+        self.qm_absent_null_sink = qm_absent_null_sink
         if type(use_fp8_staircase) is not bool:
             raise TypeError("use_fp8_staircase must be bool")
         self.use_fp8_staircase = use_fp8_staircase
@@ -862,11 +1605,16 @@ class Stage3TrainAccelBridge(g62.CausalEndpointStage3Bridge):
         if next(teacher.parameters()).device != device:
             raise ValueError("student and teacher must share a device")
         self.teacher_mode = teacher_mode
-        self.accelerated = _sm103(device)
-        self.cuda_graph = cuda_graph and self.accelerated
+        self.accelerated = (_sm103(device) and rollout_chunks == 1
+                            and not (qm_absent_null_sink or gdn2_l5_soft_occ_freeze))
+        self._rollout_graph = (cuda_graph and compile_student and rollout_chunks > 1
+                               and not isinstance(student, DDP) and _sm103(device)
+                               and getattr(teacher.config, "d_model", None) == 2048
+                               and raw.config.d_model == 1024)
+        self.cuda_graph = cuda_graph and (self.accelerated or self._rollout_graph)
         self.stats = defaultdict(int, dict.fromkeys(_STAIR_STATS, 0))
         self._repair_counts = (torch.zeros(len(_REPAIR_STATS), device=device, dtype=torch.int64)
-                               if use_fp8_staircase else None)
+                               if use_fp8_staircase and self.accelerated else None)
         # Keep FP8 counters device-resident even when clients inspect stats.
         if self._repair_counts is not None:
             self.stats.update(zip(_REPAIR_STATS, self._repair_counts.unbind(), strict=True))
@@ -877,6 +1625,7 @@ class Stage3TrainAccelBridge(g62.CausalEndpointStage3Bridge):
         self._plan = self._signature = self._stack = self.master = None
         self._training_plan = self._training_key = None
         self._train_stream = None
+        self._object_streams = ()
         ddp = isinstance(student, DDP)
         if (self.cuda_graph and ddp and student.static_graph
                 and torch.cuda.current_stream(device) != torch.cuda.default_stream(device)
@@ -890,8 +1639,10 @@ class Stage3TrainAccelBridge(g62.CausalEndpointStage3Bridge):
             dynamic = ddp and not student.static_graph
             _init_bridge(self, teacher, raw if dynamic else student, fast=False, allow_live_repo=allow_live_repo)
             # G59 installs G39's function as an instance attribute.
-            self._prepare_chunk = _prepare_chunk
+            self._prepare_chunk = partial(_prepare_chunk, rollout_chunks=rollout_chunks)
             stack.callback(super().close)
+            self.q4.sync_ddp_denoms = bool(ddp)
+            self._closed_ablation = {}
             if dynamic:
                 self._group = student.process_group
                 if dist.get_world_size(self._group) != dist.get_world_size():
@@ -900,6 +1651,20 @@ class Stage3TrainAccelBridge(g62.CausalEndpointStage3Bridge):
                 self.writer_aux = DDP(self.writer_aux, process_group=self._group, static_graph=False)
                 if not student.find_unused_parameters and getattr(raw.decoder, "aux_heads", None) is not None:
                     stack.enter_context(raw.register_forward_hook(_anchor_unused_aux))
+            if rollout_chunks > 1 and _sm103(device) and raw.config.d_model == 1024:
+                stack.enter_context(_channels_last(raw, ddp))
+            if ddp and rollout_chunks > 1:
+                _rollout_grad_layout(stack, raw)
+            if gdn2_l5_soft_occ_freeze:
+                _soft_freeze(raw, stack)
+            if qm_absent_null_sink:
+                if ddp and not hasattr(raw.qm_refiner, "absent_null_sink"):
+                    raise ValueError("enable qm_absent_null_sink in prepare_g65_student_for_ddp before wrapping")
+                if not hasattr(raw.qm_refiner, "absent_null_sink") or getattr(raw, "_g65_prepared_sink", False):
+                    stack.callback(delattr, raw.qm_refiner, "absent_null_sink")
+                    if getattr(raw, "_g65_prepared_sink", False):
+                        stack.callback(delattr, raw, "_g65_prepared_sink")
+                _install_sink(raw, stack)
             if self.accelerated:
                 self._window = g63a._RGBWindows(teacher, teacher_mode)
                 self.master = _install_student(stack, raw, allow_live_repo,
@@ -930,7 +1695,7 @@ class Stage3TrainAccelBridge(g62.CausalEndpointStage3Bridge):
     def staircase_stats(self):
         """Logging only. The optional FP8 counters live on device across graph replays."""
         counts = [0] * len(_REPAIR_STATS) if self._repair_counts is None else self._repair_counts.tolist()
-        return {**dict(zip(_REPAIR_STATS, counts, strict=True)), **{k: self.stats[k] for k in _STAIR_STATS}}
+        return {**dict(zip(_REPAIR_STATS, counts, strict=True)), **{k: int(self.stats[k]) for k in _STAIR_STATS}}
 
     def _stair_snapshot(self):
         if self._g29_stats is None:
@@ -969,6 +1734,10 @@ class Stage3TrainAccelBridge(g62.CausalEndpointStage3Bridge):
             if stack is not None:
                 try:
                     self._drop_graph()
+                    # Preserve only the leased tensors for post-close export.
+                    if self.qm_absent_null_sink or self.gdn2_l5_soft_occ_freeze:
+                        state = _raw(self.student).state_dict()
+                        self._closed_ablation = {k: state[k].clone() for k in _ABLATION_KEYS if k in state}
                 finally:
                     stack.close()
 
@@ -1028,8 +1797,179 @@ class Stage3TrainAccelBridge(g62.CausalEndpointStage3Bridge):
         self.stats["prefix_calls"] += 2
         return tuple(tuple(t.clone(memory_format=torch.contiguous_format) for t in row) for row in outputs)
 
+    @torch.no_grad()
+    def _window_targets(self, frames, prompt, objects, start):
+        if start == 0:
+            return self._targets(frames[:, :16], prompt, objects)
+        rows = []
+        for end in (start + 8, start + 16):
+            # G63A sliding window: retain the immutable prompt and the
+            # W-1 most recent frames, including this endpoint.
+            window = torch.cat((frames[:, :1], frames[:, end-self.teacher_window+1:end]), 1)
+            if hasattr(self.teacher, "encode_rgb_stem_2d") and self._lease._teacher_single_object:
+                b, k, h, w = prompt.shape
+                pm = prompt.reshape(b*k, 1, h, w)
+                result = self.teacher(_expand(window, k), pm, query_only_last_n=1)
+                rows.append((result["mask_logits"][:, -1].reshape(b, k, h, w).float().clone(),
+                             result["occ_logits"][:, -1].reshape(b, k).float().clone()))
+            else:
+                rows.append(self._teacher_endpoint(window, prompt))
+            self.stats["prefix_calls"] += 1
+        return rows
+
+    def _chunk_loss(self, batch, mask, occ, features, targets, anchor, *, q4_only=False):
+        b, k, h, w = batch.prompt.shape
+        labels = batch.label_valid_mask
+        if labels is None:
+            labels = batch.valid_frame_mask
+        context, objects = batch.context_frame_mask, batch.valid_objects
+        truth = batch.target_masks.detach()
+        if labels is not None:
+            truth = truth.masked_fill(~labels.bool()[..., None, None, None], 0)
+        ok = g59._valid_pixels(truth, batch.ignore_pixel_mask)
+        truth = truth.masked_fill(~ok, 0.)
+        unknown = (~(truth > .5).any((-2, -1)) & ~ok.all((-2, -1)) & objects[:, None]).any(2)
+        for flags in (batch.unknown_void_frames, batch.target_vanished):
+            if flags is not None:
+                unknown |= flags.bool()
+        sup = context & ~unknown
+        if labels is not None:
+            sup &= labels.bool()
+        if batch.supervise_frame_mask is not None:
+            sup &= batch.supervise_frame_mask.bool()
+        if anchor is None:
+            sup[:, 0] = False
+        common = dict(valid_objects=objects, sample_weights=batch.sample_weights)
+        # Q4 and the writer both reserve row zero for a prompt. Prepend
+        # the actual prompt on continuation chunks so frame 16/32/48 is
+        # supervised normally and never used to re-seed the writer.
+        def prepend(t, first=None):
+            if anchor is None or t is None:
+                return t
+            first = torch.zeros_like(t[:, :1]) if first is None else first
+            return torch.cat((first, t), 1)
+
+        ignore = prepend(~ok)
+        shared = (ignore & objects[:, None, :, None, None]).any(2, keepdim=True)
+        hard_frames = prepend(sup) & ~shared.flatten(2).all(-1)
+        y = prepend(truth.float(), batch.prompt[:, None].float())
+        pred = prepend(mask)
+        hard, _ = self.q4(pred, y, occ_logits=prepend(occ), valid_frame_mask=hard_frames,
+                          ignore_pixel_mask=shared, return_metrics=False, **common)
+        if q4_only:
+            return hard
+        if targets:
+            tm, to = (torch.stack(pair, 1) for pair in zip(*targets, strict=True))
+        else:
+            tm, to = mask.new_zeros((b, 2, k, h, w)), occ.new_zeros((b, 2, k))
+        endpoints = _endpoint_kd(mask, occ, tm, to, truth, group=self._group, context_frame_mask=context,
+            label_valid_mask=labels, supervise_frame_mask=sup, ignore_pixel_mask=~ok,
+            unknown_void_frames=unknown, target_vanished=batch.target_vanished,
+            unlabeled_kd_gate=self.unlabeled_kd_gate,
+            hard_gt_only=batch.hard_only(self), **common)
+        mid = self.writer_aux(prepend(features, anchor), batch.prompt.reshape(b*k, 1, h, w))
+        if batch.hard_only(self):
+            aux = mid["admit_logit"][:0].sum()
+        else:
+            aux, _ = self._writer_loss({"mid": mid}, mask_logits=pred, target_masks=y,
+                unknown_void_frames=prepend(unknown), valid_frame_mask=prepend(context, context[:, :1]),
+                supervise_frame_mask=prepend(sup), ignore_pixel_mask=ignore,
+                distractor_mask=prepend(batch.distractor_mask), sync_ddp_denoms=self._group is not None, **common)
+        kd = endpoints.loss
+        return g59.Stage3Result(hard + g59.WRITER_WEIGHT * aux + kd, mask, occ, hard, aux, kd, endpoints, tm, to, mid)
+
+    def _rollout(self, batch, backward_scale=None):
+        if not self.active or self.teacher.training:
+            raise RuntimeError("rollout requires an active bridge and frozen teacher")
+        frames, prompt, objects, context = batch.prepare(self)
+        if batch.target_masks.shape != (*frames.shape[:2], *prompt.shape[1:]):
+            raise ValueError("expected target_masks [B,T,K,H,W]")
+        batch = batch._replace(frames=frames, prompt=prompt, valid_objects=objects, context_frame_mask=context)
+        raw = _raw(self.student)
+        stream = _Rollout(raw, self.gdn2_l5_soft_occ_freeze)
+        count = prompt.size(0) * prompt.size(1)
+        if self._rollout_graph and count > 1 and hasattr(raw, "qm_refiner"):
+            if len(self._object_streams) != count:
+                self._object_streams = tuple(torch.cuda.Stream(device=frames.device) for _ in range(count))
+            stream.object_streams = self._object_streams
+        if isinstance(self.student, DDP):
+            # Dynamic reducers without unused-parameter discovery also need
+            # edges to the diagnostic heads detached by the IC2 controller.
+            dynamic = not self.student.static_graph and not self.student.find_unused_parameters
+            stream.ddp_anchors = tuple(p for name, p in raw.named_parameters()
+                if name.startswith(("stem.prompt_s4.", "patch_embed.prompt_")) or
+                (dynamic and name.startswith(("decoder.iter_corr.unc_head.", "decoder.iter_corr.pass1_mask_head.",
+                                              "mid_corr_block.mf_bank.mid_occ_head."))))
+        anchor = None
+        outputs, parts, metrics = [], [], []
+        with self._lease._lock, ExitStack() as stack:
+            stack.callback(stream.close)
+            stream.recompute = backward_scale is not None and (
+                self.checkpoint_large_blocks is True or
+                (self.checkpoint_large_blocks == "auto" and frames.size(-1) >= 1024))
+            if stream.recompute:
+                _checkpoint_large_blocks(stack, raw, force=True)
+                self.stats["checkpoint_calls"] += 1
+            stack.enter_context(patch.object(raw, "forward", stream))
+            for i in range(self.rollout_chunks):
+                chunk = batch.chunk(i)
+                targets = () if batch.hard_only(self) else self._window_targets(frames, prompt, objects, i*16)
+                out = self.student(chunk.frames, prompt, valid_objects=objects, return_aux=False)
+                if backward_scale is None:
+                    parts.append((chunk, out, targets, anchor))
+                else:
+                    result = self._chunk_loss(chunk, out["mask_logits"], out["occ_logits"],
+                                              out["features"], targets, anchor)
+                    metrics.append(_loss_metrics(result))
+                    with torch.autocast(frames.device.type, enabled=False):
+                        _backward(self, result, backward_scale / self.rollout_chunks)
+                    del result
+                if i == 0:
+                    anchor = out["features"][:, :1].detach().clone()
+                self.stats["rollout_chunks"] += 1
+                del out
+            if backward_scale is not None:
+                return torch.stack(metrics).mean(0)
+            # Manual forward exposes the complete logits in the loss graph
+            # for diagnostics. train_step above releases each graph immediately.
+            mask, occ = (torch.cat([o[name] for _, o, _, _ in parts], 1)
+                         for name in ("mask_logits", "occ_logits"))
+            for i, (chunk, o, targets, anchor) in enumerate(parts):
+                sl = slice(i*16, (i+1)*16)
+                outputs.append(self._chunk_loss(chunk, mask[:, sl], occ[:, sl], o["features"], targets, anchor))
+
+        def mean(name):
+            return torch.stack([getattr(row, name) for row in outputs]).mean()
+
+        endpoints = g59.EndpointKD(*(torch.cat(values, 0 if i < 2 else 1)
+                                     for i, values in enumerate(zip(*(o.endpoints for o in outputs), strict=True))))
+        mid = dict(outputs[0].writer_aux)
+        for key in ("writer_tok", "writer_fg_frame", "admit_logit", "admit_prob"):
+            mid[key] = torch.cat([o.writer_aux[key][:, int(i > 0):] for i, o in enumerate(outputs)], 1)
+        return g59.Stage3Result(mean("loss"), mask, occ, mean("hard_loss"), mean("writer_aux_loss"),
+            mean("kd_loss"), endpoints, *(torch.cat([getattr(o, key) for o in outputs], 1) for key in _LOGITS), mid)
+
+    def _rollout_step(self, batch, optimizer, zero_grad, step_optimizer, loss_scale):
+        if zero_grad:
+            self.zero_grad()
+        with torch.autocast("cuda", dtype=torch.bfloat16, enabled=batch.frames.is_cuda):
+            metrics = self._rollout(batch, loss_scale)
+        if self._pending_metrics is not None:
+            self._record_veto(self._pending_metrics)
+        self._pending_metrics = metrics
+        self._pending_hard_only &= batch.hard_only(self)
+        if step_optimizer:
+            norm = self.finish_step(optimizer)
+        else:
+            norm = _grad_norm(self)
+            self._record_veto(metrics, norm)
+        return torch.cat((metrics, norm.detach().float().reshape(1)))
+
     def _forward(self, frames, prompt, *, target_masks, **kwargs):
-        out = _Call(self)(frames, prompt, target_masks=target_masks, **kwargs)
+        if self.rollout_chunks == 1:
+            out = _Call(self)(frames, prompt, target_masks=target_masks, **kwargs)
+        else:
+            out = self._rollout(_TrainBatch(frames, prompt, target_masks, **kwargs))
         if torch.is_grad_enabled() and self.student.training:
             # A manual caller may issue several forwards before backward.
             # Fold in the previous metrics before replacing the snapshot.
@@ -1049,7 +1989,9 @@ class Stage3TrainAccelBridge(g62.CausalEndpointStage3Bridge):
 
             def on_backward(grad):
                 before = self._stair_snapshot()
-                torch.autograd.graph.queue_callback(partial(self._finish_manual_backward, metrics, before))
+                queue = (getattr(torch.autograd.graph, "queue_callback", None)
+                         or torch.autograd.Variable._execution_engine.queue_callback)
+                queue(partial(self._finish_manual_backward, metrics, before))
 
             out.loss.register_hook(on_backward)
         return out
@@ -1089,15 +2031,14 @@ class Stage3TrainAccelBridge(g62.CausalEndpointStage3Bridge):
             graph = self._can_capture(frames, zero_grad, step_optimizer, loss_scale)
             key = self._training_signature(batch) if graph else None
             if ddp and self._train_stream is not None and self.student.require_backward_grad_sync:
-                # Even a rank-local change must retire both NCCL graphs.
-                # 0 = eager only, 1 = restart warmup, 2 = keep current plan.
+                # Graph transitions are host metadata. Ranks must agree on
+                # the transition before launching captured NCCL operations.
+                # Validate the contract on device without reading a CUDA vote.
                 status = 0 if not graph else 1 + int(key == self._training_key)
                 vote = torch.full((), status, dtype=torch.int32, device=frames.device)
-                dist.all_reduce(vote, op=dist.ReduceOp.MIN, group=self._group)
-                status = vote.item()
-                graph = status != 0
-                if status == 1 and self._training_key is not None:
-                    self._drop_graph()
+                dist.all_reduce(vote, op=dist.ReduceOp.SUM, group=self._group)
+                torch._assert_async(vote == status * dist.get_world_size(self._group),
+                                    "retire DDP graphs on all ranks before asymmetric changes")
             if graph:
                 metrics, _ = self._update(optimizer, batch, key=key)
             else:
@@ -1107,12 +2048,21 @@ class Stage3TrainAccelBridge(g62.CausalEndpointStage3Bridge):
                 if self._training_key is not None:
                     self._drop_graph()
                 with self.writer_aux.no_sync() if unsynced else nullcontext():
-                    out, norm, _ = _train_step(self, optimizer, batch, zero_grad=zero_grad,
-                                               step_optimizer=step_optimizer, loss_scale=loss_scale)
-                metrics = _metrics(out, norm)
+                    if self.rollout_chunks > 1:
+                        metrics = self._rollout_step(batch, optimizer, zero_grad, step_optimizer, loss_scale)
+                    else:
+                        out, norm, _ = _train_step(self, optimizer, batch, zero_grad=zero_grad,
+                                                   step_optimizer=step_optimizer, loss_scale=loss_scale)
+                        metrics = _metrics(out, norm)
+            def status_tensor(value):
+                if not torch.is_tensor(value):
+                    return torch.full((), value, device=metrics.device)
+                if value.is_cuda:
+                    value.record_stream(torch.cuda.current_stream(value.device))
+                return value.clone()
             return dict(zip(_FIELDS, metrics.unbind(), strict=True),
-                        vetoed_steps=torch.full((), self.stats["vetoed_steps"], device=metrics.device),
-                        step_vetoed=torch.full((), step_optimizer and self.step_vetoed, device=metrics.device))
+                        vetoed_steps=status_tensor(self.stats["vetoed_steps"]),
+                        step_vetoed=status_tensor(step_optimizer and self.step_vetoed))
 
     def _can_capture(self, frames, zero_grad, step_optimizer, loss_scale):
         if not (self.cuda_graph and zero_grad and step_optimizer and loss_scale == 1.
@@ -1128,6 +2078,11 @@ class Stage3TrainAccelBridge(g62.CausalEndpointStage3Bridge):
                 and self.student.require_backward_grad_sync and self.writer_aux.require_backward_grad_sync
                 and self._train_stream is not None and self._train_stream != torch.cuda.default_stream(frames.device)
                 and dist.get_backend(self._group) == "nccl")
+
+    def retire_ddp_graph(self):
+        """Call on every rank before changing a single rank's input geometry."""
+        with self._lease._lock:
+            self._drop_graph()
 
     def _training_signature(self, batch):
         return (tuple((x.device, x.dtype, x.shape, x.stride()) if torch.is_tensor(x) else x for x in batch),
@@ -1161,6 +2116,16 @@ class Stage3TrainAccelBridge(g62.CausalEndpointStage3Bridge):
 
     def _update_on_stream(self, opt, batch, reference):
         warmup = _DDP_WARMUP if isinstance(self.student, DDP) else _SINGLE_WARMUP
+        if self._rollout_graph:
+            if self._warm < warmup:
+                metrics = self._rollout_step(batch, opt, True, True, 1.)
+                self._warm += 1
+                return metrics, None
+            self.zero_grad()
+            if self._training_plan is None:
+                self._training_plan = _StaticRollout(self, batch)
+                self.stats["train_captures"] += 1
+            return self._training_plan.step(self, opt, batch), None
         if self._warm < warmup:
             out, norm, parity = _train_step(self, opt, batch, reference=reference)
             if self._plan is None and not batch.hard_only(self):
@@ -1185,7 +2150,7 @@ class Stage3TrainAccelBridge(g62.CausalEndpointStage3Bridge):
             return self.trainable.load_state_dict(state_dict, strict=strict)
 
     def make_optimizer(self, lr=1e-4, **kwargs):
-        kwargs.setdefault("fused", next(self.trainable.parameters()).is_cuda)
+        kwargs.setdefault("fused", self.rollout_chunks > 1 or next(self.trainable.parameters()).is_cuda)
         return torch.optim.AdamW(self.trainable_parameters(), lr=lr, **kwargs)
 
     def _reset_pending(self):
@@ -1215,7 +2180,33 @@ class Stage3TrainAccelBridge(g62.CausalEndpointStage3Bridge):
         if self._group is not None:
             dist.all_reduce(bad_flag, op=dist.ReduceOp.MAX, group=self._group)
         self._reset_pending()
-        self.step_vetoed = bad_flag.item() > 0
+        gated_ema = getattr(self.ema_callback, "step_if", None)
+        if (isinstance(optimizer, torch.optim.AdamW) and all(group["fused"] for group in optimizer.param_groups)
+                and (self.ema_callback is None or gated_ema is not None)):
+            # Fused AdamW's AMP contract skips decay, moments and parameter
+            # writes and rolls back each step counter when found_inf == 1.
+            if hard_only:
+                self.writer_aux.zero_grad(set_to_none=True)
+            if hasattr(optimizer, "found_inf"):
+                raise RuntimeError("optimizer already has an active AMP scaler")
+            optimizer.found_inf = bad_flag.float()
+            try:
+                optimizer.step()
+            finally:
+                del optimizer.found_inf
+            self.step_vetoed = bad_flag.bool()
+            self.stats["vetoed_steps"] = self.stats["vetoed_steps"] + bad_flag.long()
+            # Preserve accepted gradients for diagnostics. A rejected
+            # update must not poison later accumulation, including NaNs.
+            for parameter in self.trainable.parameters():
+                if parameter.grad is not None:
+                    parameter.grad.masked_fill_(self.step_vetoed, 0.)
+            if gated_ema is not None:
+                gated_ema(~self.step_vetoed)
+            return
+        # Arbitrary optimizers and zero-argument Python callbacks have no
+        # device predicate. Keep their synchronous eager contract.
+        self.step_vetoed = bool(bad_flag)
         if self.step_vetoed:
             # The optimizer may own only the student. Keep graph-owned buffers intact.
             self.trainable.zero_grad(set_to_none=True)
@@ -1239,9 +2230,67 @@ class Stage3TrainAccelBridge(g62.CausalEndpointStage3Bridge):
 
     def export_clean_student(self, *, bare=None):
         raw = _raw(self.student)
+        policy = g63b._dustbin_policy(raw)
+        if bare is raw:
+            raise ValueError("bare student must be independent of the training lease")
+        if bare is not None and g63b._dustbin_policy(bare) != policy:
+            raise ValueError("bare student dustbin policy mismatch")
         if bare is None:
-            bare = g63b._student(next(raw.parameters()).device, raw.config.img_size)
-        return super().export_clean_student(bare=bare)
+            bare = type(raw)(copy.deepcopy(raw.config))
+            if hasattr(raw, "qm_refiner"):
+                from second_opt.vos.sm103_speedups import query_mask_k2_sm103 as qm
+                qm.patch_walnut_h4k4_query_mask_k2(bare, copy.deepcopy(raw.qm_refiner.cfg),
+                                                  strict_pattern=False, iter1_aux=False)
+            bare.to(next(raw.parameters()).device)
+            _apply_dustbin(bare, policy)
+        if _save_dustbin not in bare._state_dict_hooks.values():
+            bare.register_state_dict_post_hook(_save_dustbin)
+        state = raw.state_dict()
+        state.update(self._closed_ablation)
+        _restore_ablation(bare, state, "")
+        bare.load_state_dict(state, strict=True)
+        if g63b._dustbin_policy(bare) != policy:
+            raise RuntimeError("export changed dustbin policy")
+        return bare.eval()
+
+
+_ABLATION_KEYS = ("qm_refiner.absent_null_sink", "blocks.5.mixer.occ_freeze_scale",
+                  "blocks.5.mixer.occ_freeze_bias")
+
+
+def _save_dustbin(raw, state, prefix, metadata):
+    # PyTorch persists local metadata even in a weights-only state dict.
+    # Keep the strict native tensor keys unchanged.
+    metadata["g65_dustbin"] = g63b._dustbin_policy(raw)
+
+
+def _apply_dustbin(raw, policy):
+    overrides = policy.get("overrides", {})
+    modules = {name: mod for name, mod in raw.named_modules() if hasattr(mod, "scale_norm_dustbin")}
+    if not isinstance(overrides, dict) or overrides.keys() - modules.keys():
+        raise ValueError("unknown dustbin override")
+    base = g63b._dustbin_settings(policy["scale_norm_dustbin"], policy["dustbin_ref_tokens"])
+    settings = {name: g63b._dustbin_settings(**value) for name, value in overrides.items()}
+    for name, owner in (("", raw.config), *modules.items()):
+        for key, value in settings.get(name, base).items():
+            setattr(owner, key, value)
+    if g63b._dustbin_policy(raw) != policy:
+        raise ValueError("inconsistent dustbin policy")
+
+
+def _restore_ablation(raw, state, prefix, metadata=None, *args):
+    if metadata and "g65_dustbin" in metadata:
+        _apply_dustbin(raw, metadata["g65_dustbin"])
+    # Persistent keys also carry the enable bits through weights-only
+    # checkpoints. Default-OFF checkpoints keep the native tensor schema.
+    sink = prefix + _ABLATION_KEYS[0] in state
+    freeze = all(prefix + key in state for key in _ABLATION_KEYS[1:])
+    if sink and "_cross_attn" not in vars(raw.qm_refiner):
+        _install_sink(raw)
+    if freeze and not raw.blocks[5].mixer.use_occ_freeze:
+        _soft_freeze(raw)
+    if sink or freeze:
+        raw._g65_ablations = dict(qm_absent_null_sink=sink, gdn2_l5_soft_occ_freeze=freeze)
 
 
 def _student(device, size):
@@ -1256,18 +2305,27 @@ def _student(device, size):
         delta_num_anchors=0, mfbank_causal_best=True, ic2_causal_proto=True,
         hyena_backend="triton" if device.type == "cuda" else "pytorch", grad_checkpoint=False).to(device)
     qm.patch_walnut_h4k4_query_mask_k2(raw, strict_pattern=False, iter1_aux=False)
+    raw.register_load_state_dict_pre_hook(_restore_ablation)
+    raw.register_state_dict_post_hook(_save_dustbin)
     return raw.train()
 
 
 def install_g65_stage3_train_accel(teacher, student, *, teacher_mode="bf16_exact",
-                                  use_fp8_staircase: bool = False, **options):
-    return Stage3TrainAccelBridge(teacher, student, teacher_mode=teacher_mode,
+                                  use_fp8_staircase: bool = False, rollout_chunks: int = 1,
+                                  gdn2_l5_soft_occ_freeze: bool | None = None, qm_absent_null_sink: bool | None = None,
+                                  **options):
+    return Stage3TrainAccelBridge(teacher, student, teacher_mode=teacher_mode, rollout_chunks=rollout_chunks,
+                                  gdn2_l5_soft_occ_freeze=gdn2_l5_soft_occ_freeze,
+                                  qm_absent_null_sink=qm_absent_null_sink,
                                   use_fp8_staircase=use_fp8_staircase, **options)
 
 
 def build_g65_stage3_train_accel_bridge(teacher=None, student=None, *, checkpoint=None, device=None,
                                        size=512, teacher_mode="bf16_exact", use_fp8_staircase: bool = False,
-                                       allow_live_repo=True, **options):
+                                       allow_live_repo=True, rollout_chunks: int = 1,
+                                       gdn2_l5_soft_occ_freeze: bool | None = None, qm_absent_null_sink: bool | None = None,
+                                       **options):
+    _rollout_length(rollout_chunks)
     if (teacher is None) == (checkpoint is None):
         raise ValueError("provide exactly one teacher or checkpoint")
     if teacher is None:
@@ -1278,7 +2336,9 @@ def build_g65_stage3_train_accel_bridge(teacher=None, student=None, *, checkpoin
         _verify(allow_live_repo)
         student = _student(next(teacher.parameters()).device, size)
     return install_g65_stage3_train_accel(teacher, student, teacher_mode=teacher_mode,
-                                          use_fp8_staircase=use_fp8_staircase, allow_live_repo=allow_live_repo, **options)
+                                          rollout_chunks=rollout_chunks, gdn2_l5_soft_occ_freeze=gdn2_l5_soft_occ_freeze,
+                                          qm_absent_null_sink=qm_absent_null_sink, use_fp8_staircase=use_fp8_staircase,
+                                          allow_live_repo=allow_live_repo, **options)
 
 
 class _Profile:
@@ -1353,6 +2413,20 @@ def _values(tensor):
     return dict(zip(_FIELDS, values, strict=True))
 
 
+def _rollout_grad_layout(stack, raw):
+    # cuDNN can assign an arbitrary stride to a singleton axis (notably
+    # depthwise convolutions). Only correct metadata, never change values.
+    def match(grad, *, stride):
+        if grad.stride() != stride and all(n == 1 or want == got for n, want, got in
+                                           zip(grad.shape, stride, grad.stride(), strict=True)):
+            return grad.as_strided(grad.shape, stride)
+        return grad
+
+    for p in raw.parameters():
+        if p.requires_grad and 1 in p.shape:
+            stack.enter_context(p.register_hook(partial(match, stride=p.stride())))
+
+
 def _match_pointwise_grad_strides(raw):
     # cuDNN may return (C,1,C,C) for a vanilla (C,1,1,1) kernel.
     # Only the singleton axes differ. Keep the original weights, buckets
@@ -1397,7 +2471,29 @@ def _load_student(raw, student_ckpt):
         before = path.stat()
         binding = _student_binding(path)
         checkpoint = torch.load(path, map_location="cpu", weights_only=True, mmap=True)
-        raw.load_state_dict(checkpoint.get("model_state_dict", checkpoint), strict=True)
+        state = checkpoint.get("model_state_dict", checkpoint)
+        policy = getattr(state, "_metadata", {}).get("", {}).get("g65_dustbin")
+        config = checkpoint.get("model_config", {})
+        declared = checkpoint.get("dustbin_policy")
+        if declared is not None:
+            if policy is not None and policy != declared:
+                raise ValueError("conflicting checkpoint dustbin policy")
+            policy = declared
+        if policy is not None:
+            if any(config[k] != policy[k] or type(config[k]) is not type(policy[k])
+                   for k in ("scale_norm_dustbin", "dustbin_ref_tokens") if k in config):
+                raise ValueError("model_config conflicts with dustbin policy")
+        elif "scale_norm_dustbin" in config or "dustbin_ref_tokens" in config:
+            policy = g63b._dustbin_settings(config.get("scale_norm_dustbin", False),
+                                            config.get("dustbin_ref_tokens", 1024))
+        if policy is not None:
+            _apply_dustbin(raw, policy)
+            if _save_dustbin not in raw._state_dict_hooks.values():
+                raw.register_state_dict_post_hook(_save_dustbin)
+        _restore_ablation(raw, state, "")
+        raw.load_state_dict(state, strict=True)
+        if policy is not None and g63b._dustbin_policy(raw) != policy:
+            raise RuntimeError("checkpoint changed dustbin policy")
         after = path.stat()
         if not os.path.samestat(before, after) or before.st_ctime_ns != after.st_ctime_ns:
             raise RuntimeError("student_ckpt changed while loading")
@@ -1423,12 +2519,15 @@ def _make(teacher, size, mode, distributed, *, student_ckpt=None, **options):
                 student = DDP(raw, device_ids=[device.index], bucket_cap_mb=25, static_graph=True)
                 _match_pointwise_grad_strides(raw)
         return g62.build_pr2i_realsoup_stage3_bridge(teacher, student, size=size, fast=True)
-    with g65_ddp_stream(device) if distributed and device.type == "cuda" else nullcontext():
+    eager = (options.get("rollout_chunks", 1) > 1 or options.get("gdn2_l5_soft_occ_freeze")
+             or options.get("qm_absent_null_sink"))
+    with g65_ddp_stream(device) if distributed and device.type == "cuda" and not eager else nullcontext():
         student = None
         if distributed or student_ckpt is not None:
             student = _load_student(_student(device, size), student_ckpt)
         if distributed:
-            raw = prepare_g65_student_for_ddp(student)
+            raw = (prepare_g65_student_for_ddp(student, qm_absent_null_sink=True)
+                   if options.get("qm_absent_null_sink") else prepare_g65_student_for_ddp(student))
             student = DDP(raw, device_ids=[device.index], bucket_cap_mb=25, static_graph=True)
         return build_g65_stage3_train_accel_bridge(teacher, student, size=size, teacher_mode=mode, **options)
 
@@ -1437,7 +2536,7 @@ def _backward(bridge, out, loss_scale=1.):
     # Both eager training and static graph capture use this backward path.
     with bridge._count_stairs() if isinstance(bridge, Stage3TrainAccelBridge) else nullcontext():
         (out.loss if loss_scale == 1. else out.loss * loss_scale).backward()
-        if out.loss.is_cuda:
+        if out.loss.is_cuda and (not isinstance(bridge, Stage3TrainAccelBridge) or bridge.accelerated):
             g63a._providers().g29.finalize_g29_qm_grads(_raw(bridge.student))
 
 
@@ -1598,6 +2697,7 @@ def _measure(teacher, size, mbs, mode, warmup, iters, profile=False, reference=N
             stats.update({k: counters[k] - initial[k] for k in _STAIR_STATS})
         else:
             stats.update(bridge.staircase_stats())
+            stats["vetoed_steps"] = int(stats.get("vetoed_steps", 0))
         _check_staircase(stats)
         chunks = mbs // math.gcd(mbs, _teacher_cap(size, mbs))
         eager = _DDP_WARMUP if distributed else _SINGLE_WARMUP
@@ -1806,6 +2906,10 @@ def _smoke(teacher, mode, *, steps=None, size=512, distributed=False, static_gra
             for j in range(accum):
                 seed = _SEED + (i * accum + j) * world + rank
                 change = distributed and static_graph and i == steps - 1 and i >= _DDP_WARMUP + 2
+                if change:
+                    # All ranks enter this explicit geometry boundary even
+                    # though only rank one changes its local batch size.
+                    bridge.retire_ddp_graph()
                 batch = g62.procedural_batch(1 + rank if change else 1, size, 2,
                                               device=device, seed=seed, occlusions=True)
                 if distributed:
@@ -1846,7 +2950,7 @@ def _smoke(teacher, mode, *, steps=None, size=512, distributed=False, static_gra
                       compiled_regions=list(bridge.compiled_regions),
                       accelerated=bridge.accelerated, frames=16, grad_accum=accum, steps=steps,
                       **_loaded_student(bridge),
-                      metrics=rows, engines=dict(bridge.stats), mode=mode, gpu_index=1,
+                      metrics=rows, engines={k: int(v) for k, v in bridge.stats.items()}, mode=mode, gpu_index=1,
                       peak_vram_gib=torch.cuda.max_memory_allocated()/2**30)
         if distributed:
             if student.static_graph != static_graph or bridge.writer_aux.static_graph != static_graph:
@@ -1908,7 +3012,128 @@ def _gather(value):
     return rows
 
 
-def _ddp(rank, port, warmup, iters, *, hard_gt_only=False, student_ckpt=_S2_STUDENT):
+def _rollout_metrics(row):
+    if row["step_vetoed"] != 0:
+        raise RuntimeError("rollout update vetoed")
+    return dict(_values(_training_values(row)), step_vetoed=0)
+
+
+def _valid_rollout_metrics(row, max_grad_norm=_MAX_GRAD_NORM):
+    return (isinstance(row, dict) and set(row) == {*_FIELDS, "step_vetoed"} and row["step_vetoed"] == 0
+            and all(type(v) in (int, float) and math.isfinite(v) for v in row.values())
+            and 0 < row["grad_norm"] <= max_grad_norm)
+
+
+def _validate_rollout_rows(section, frames, binding):
+    _check_student(section, binding, require_s2=True)
+    cases = section.get("cases", {})
+    if frames not in (48, 64) or set(cases) != {f"{size}:{frames}" for size in (512, 1024)}:
+        raise RuntimeError("missing rollout cases")
+    for size, mbs in ((512, 2), (1024, 1)):
+        yield size, mbs, cases[f"{size}:{frames}"]
+
+
+def _rollout_limit_ms(size, frames):
+    return (4500 if size == 512 else 6500) * (frames / 48.0)
+
+
+def _validate_rollout_row(row, frames, size, mbs, binding, *, ddp, min_samples, max_grad_norm):
+    _check_benchmark_row(row, binding)
+    times = row.get("step_ms", [])
+    warmup = row.get("warmup")
+    engines = row["engines"]
+    if ((row.get("hw"), row.get("frames"), row.get("mbs"), row.get("objects")) != (size, frames, mbs, 2)
+            or row.get("options") != {"rollout_chunks": frames//16} or row.get("hard_gt_only") is not False
+            or type(warmup) is not int or warmup <= (_DDP_WARMUP if ddp else _SINGLE_WARMUP)
+            or not isinstance(times, list) or len(times) < min_samples or row.get("iters") != len(times)
+            or not all(type(ms) in (int, float) and 0 < ms < math.inf for ms in times)
+            or row.get("ms_per_step") != statistics.median(times)
+            or row["ms_per_step"] > _rollout_limit_ms(size, frames)
+            or not 0 < row.get("peak_vram_gib", 0) <= 210
+            or engines.get("vetoed_steps") != 0
+            or engines.get("rollout_chunks") != frames//16 * (warmup + len(times))
+            or engines.get("train_replays", 0) != (0 if ddp else warmup + len(times) - _SINGLE_WARMUP)
+            or len(row.get("metrics", [])) != warmup + len(times)
+            or not all(_valid_rollout_metrics(m, max_grad_norm) for m in row["metrics"])):
+        raise RuntimeError("invalid rollout benchmark")
+
+
+def _validate_single_rollout(section, frames, binding):
+    for size, mbs, row in _validate_rollout_rows(section, frames, binding):
+        _validate_rollout_row(row, frames, size, mbs, binding, ddp=False,
+                              min_samples=_MIN_ITERS, max_grad_norm=_MAX_GRAD_NORM)
+
+
+def _validate_rollout(section, frames, binding, *, min_samples=_MIN_ITERS, max_grad_norm=_MAX_GRAD_NORM):
+    """Validate eager NCCL evidence independently of single-device graph replays."""
+    for size, mbs, case in _validate_rollout_rows(section, frames, binding):
+        ranks = case.get("ranks")
+        if not isinstance(ranks, list) or len(ranks) != 2:
+            raise RuntimeError("rollout requires both participating ranks")
+        for rank, row in enumerate(ranks):
+            if (row.get("rank") != rank or row.get("hostname") != _HOSTS[rank][0]
+                    or row.get("backend") != "nccl" or row.get("world_size") != 2
+                    or row.get("gpu_index") != 1 or "GB300" not in row.get("gpu", "")):
+                raise RuntimeError("invalid rollout rank")
+            _validate_rollout_row(row, frames, size, mbs, binding, ddp=True,
+                                  min_samples=min_samples, max_grad_norm=max_grad_norm)
+        left, right = ranks
+        if (left["warmup"] != right["warmup"] or left["iters"] != right["iters"]
+                or any(not math.isclose(u["grad_norm"], v["grad_norm"], rel_tol=1e-5)
+                       for u, v in zip(left["metrics"], right["metrics"], strict=True))):
+            raise RuntimeError("inconsistent rollout rank records")
+        # Use the slower participant at each step, even when it alternates.
+        worst = statistics.median(map(max, zip(left["step_ms"], right["step_ms"], strict=True)))
+        if worst > _rollout_limit_ms(size, frames):
+            raise RuntimeError("rollout worst-rank timing")
+
+
+def _rollout_benchmark(teacher, warmup, iters, student_ckpt, hard_gt_only, distributed, options):
+    chunks = options.get("rollout_chunks", 1)
+    device = next(teacher.parameters()).device
+    rank = dist.get_rank() if distributed else 0
+    cases = {}
+    for size, mbs in ((512, 2), (1024, 1)):
+        gc.collect()
+        torch.cuda.empty_cache()
+        torch.cuda.reset_peak_memory_stats(device)
+        with _make(teacher, size, "bf16_exact", distributed, student_ckpt=student_ckpt,
+                   hard_gt_only=hard_gt_only, **options) as bridge:
+            opt = bridge.make_optimizer()
+            times, metrics = [], []
+            for i in range(warmup + iters):
+                clips = [g62.procedural_batch(mbs, size, 2, seed=_SEED+1000*rank+i*chunks+j,
+                                              device=device) for j in range(chunks)]
+                x, y = (torch.cat([row[n] for row in clips], 1) for n in (0, 2))
+                if distributed:
+                    dist.barrier()
+                torch.cuda.synchronize(device)
+                start = time.perf_counter()
+                result = bridge.train_step(x, clips[0][1], target_masks=y, optimizer=opt)
+                torch.cuda.synchronize(device)
+                elapsed = 1000 * (time.perf_counter() - start)
+                if i >= warmup:
+                    times.append(elapsed)
+                metrics.append(_rollout_metrics(result))
+            engines = {key: int(value) for key, value in bridge.stats.items()}
+            _check_staircase(engines)
+            row = dict(**_loaded_student(bridge), hw=size, frames=16*chunks, mbs=mbs, objects=2,
+                       step_ms=times, metrics=metrics, warmup=warmup, iters=iters,
+                       ms_per_step=statistics.median(times), peak_vram_gib=torch.cuda.max_memory_allocated()/2**30,
+                       engines=engines, options=options, hard_gt_only=hard_gt_only)
+            key = f"{size}:{16*chunks}"
+            if distributed:
+                row.update(rank=rank, hostname=socket.gethostname(), backend=dist.get_backend(),
+                           world_size=dist.get_world_size(), gpu_index=1, gpu=torch.cuda.get_device_name())
+                cases[key] = dict(ranks=_gather(row))
+            else:
+                cases[key] = row
+            print(key, json.dumps(row, allow_nan=False), flush=True)
+        del bridge, opt, clips, x, y, result
+    return cases
+
+
+def _ddp(rank, port, warmup, iters, *, hard_gt_only=False, student_ckpt=_S2_STUDENT, **options):
     """Run one guarded NCCL worker on each member of the GB300 pair."""
     from datetime import timedelta
     warmup = max(warmup, _DDP_WARMUP + 1)
@@ -1925,6 +3150,18 @@ def _ddp(rank, port, warmup, iters, *, hard_gt_only=False, student_ckpt=_S2_STUD
         if any(h != hashes for h in _gather(hashes)):
             raise RuntimeError("DDP sources differ")
         teacher = g62.load_pr2i_frozen_soup_teacher(SOUP7, device)
+        if options:
+            cases = _rollout_benchmark(teacher, warmup, iters, student_ckpt, hard_gt_only, True, options)
+            if any(h != hashes for h in _gather(files_sha256(student_ckpt))):
+                raise RuntimeError("DDP sources changed")
+            if (rank == 0 and not hard_gt_only and student_ckpt == _S2_STUDENT
+                    and set(options) == {"rollout_chunks"} and options["rollout_chunks"] in (3, 4)):
+                frames = 16 * options["rollout_chunks"]
+                binding = _student_binding(student_ckpt)
+                section = dict(**binding, cases=cases)
+                _validate_rollout(section, frames, binding)
+                _save_section(f"rollout_{frames}", section, hashes)
+            return cases
         if hard_gt_only:
             return _hard_benchmark(teacher, warmup, iters, distributed=True, student_ckpt=student_ckpt)
         smoke = {}
@@ -1985,7 +3222,7 @@ def files_sha256(student_ckpt=_S2_STUDENT):
 def _save_section(name, result, hashes):
     path = result["student_ckpt"]
     if hashes != files_sha256(path) or g61._source() != _SIM / "src":
-        raise RuntimeError("requires unchanged inputs in sim_live_walnut_pr2j_v7")
+        raise RuntimeError("requires unchanged inputs in sim_live_walnut_pr2k")
     binding = dict(student_ckpt=path, student_ckpt_sha256=hashes["student_ckpt"])
     _check_student(result, binding)
     report = dict(**binding, wave=_WAVE, version=_VERSION, stale_sections=[], commit=_COMMIT,
@@ -2106,13 +3343,22 @@ def _hard_benchmark(teacher, warmup, iters, *, distributed=False, student_ckpt=_
         print("hard_gt_only", json.dumps(row, allow_nan=False), flush=True)
 
 
-def benchmark(*, warmup=3, iters=_MIN_ITERS, hard_gt_only=False, student_ckpt=_S2_STUDENT):
+def benchmark(*, warmup=3, iters=_MIN_ITERS, hard_gt_only=False, student_ckpt=_S2_STUDENT, **options):
     if warmup < 3 or iters < 1:
         raise ValueError("three warmups include graph recording, followed by at least one timed step")
     device, name = _gpu1()
     hashes = files_sha256(student_ckpt)
     teacher = g62.load_pr2i_frozen_soup_teacher(SOUP7, device)
     binding = dict(student_ckpt=str(Path(student_ckpt).resolve()), student_ckpt_sha256=hashes["student_ckpt"])
+    if options:
+        cases = _rollout_benchmark(teacher, warmup, iters, student_ckpt, hard_gt_only, False, options)
+        if (not hard_gt_only and student_ckpt == _S2_STUDENT and set(options) == {"rollout_chunks"}
+                and options["rollout_chunks"] in (3, 4)):
+            frames = 16 * options["rollout_chunks"]
+            section = dict(**binding, cases=cases)
+            _validate_single_rollout(section, frames, binding)
+            _save_section(f"single_rollout_{frames}", section, hashes)
+        return cases
     tables = {}
     smoke = {}
     with torch._dynamo.config.patch(recompile_limit=64, optimize_ddp=True):
@@ -2139,7 +3385,7 @@ def benchmark(*, warmup=3, iters=_MIN_ITERS, hard_gt_only=False, student_ckpt=_S
                     row["summary"][mode]["meets_native_1_4x"] is True for row in tables.values() for mode in _MODES),
                 audit_sm103a=audit_sm103a(), allocation_policy=os.environ.get("PYTORCH_ALLOC_CONF"),
                 batch_source="G62 procedural two-object clips, seed 5900 + step, real frozen Soup7",
-                objective="G65 v5 band-balanced endpoint KD on both G62 and G65 model stacks",
+                objective="G65 v6 band-balanced endpoint KD on both G62 and G65 model stacks",
                 paired_statistic="Arithmetic mean of forward and reverse medians, synchronized wall clock",
                 profile_statistic="CUDA event median and maximum allocated GiB by stage, separate run",
                 memory_statistic="Max allocated GiB including graph capture. Reserved GiB also provided.",
@@ -2160,6 +3406,43 @@ class _CaptureDispatch(torch.utils._python_dispatch.TorchDispatchMode):
         if func == torch.ops.aten._local_scalar_dense.default and args[0].is_cuda:
             raise RuntimeError("synchronous scalar read inside G65 graph")
         return func(*args, **(kwargs or {}))
+
+
+class _StaticRollout:
+    """Record the full sequence so KV admissions stay dynamic on replay.
+
+    Chunk backward and detach occur inside the graph. AdamW, the finite
+    check and EMA remain outside and run exactly once per accepted update.
+    """
+
+    def __init__(self, bridge, batch):
+        self.inputs = _TrainBatch(*(x.clone() if torch.is_tensor(x) else x for x in batch))
+        self.graph = torch.cuda.CUDAGraph()
+        parameters = list(bridge.trainable.parameters())
+        before = dict(bridge.stats)
+        with _capture_graph(self.graph, stream=torch.cuda.current_stream()), _CaptureDispatch():
+            with torch.autocast("cuda", dtype=torch.bfloat16):
+                metrics = bridge._rollout(self.inputs, 1.)
+            self.norm = torch.nn.utils.clip_grad_norm_(parameters, 1.)
+            self.metrics = torch.cat((metrics, self.norm.float().reshape(1)))
+        self.grads = [(p, p.grad) for p in parameters]
+        self.counts = {key: value-before.get(key, 0) for key, value in bridge.stats.items()
+                       if key in ("rollout_chunks", "checkpoint_calls", "prefix_calls", "stem_calls")}
+        for key, value in self.counts.items():
+            bridge.stats[key] -= value
+
+    def step(self, bridge, optimizer, batch):
+        for dst, src in zip(self.inputs, batch, strict=True):
+            if torch.is_tensor(dst):
+                dst.copy_(src)
+        self.graph.replay()
+        for p, grad in self.grads:
+            p.grad = grad
+        for key, value in self.counts.items():
+            bridge.stats[key] += value
+        bridge.stats["train_replays"] += 1
+        bridge._commit(optimizer, self.metrics, self.norm, hard_only=batch.hard_only(bridge))
+        return self.metrics.clone()
 
 
 class _StaticTrainStep:
@@ -2435,6 +3718,9 @@ def _validate(report):
             if (check["future_frame_max_abs"] or check["future_frame_grad_max_abs"]
                     or not 0 < check["endpoint_grad_max_abs"] < math.inf):
                 raise RuntimeError("future leakage")
+    for frames in (48, 64):
+        _validate_single_rollout(report[f"single_rollout_{frames}"], frames, binding)
+        _validate_rollout(report[f"rollout_{frames}"], frames, binding)
     _validate_cases(bench, 1, binding)
     _validate_cases(ddp, 2, binding)
     if bench["speedups"] != _speedups(report):
@@ -2458,6 +3744,24 @@ def validate_report():
     return _validate(json.loads(BENCH_JSON.read_text()))
 
 
+_ROLLOUT_DEFAULTS = dict(rollout_chunks=1, teacher_window=16,
+                         gdn2_l5_soft_occ_freeze=None, qm_absent_null_sink=None)
+
+
+def _rollout_arguments(parser):
+    parser.add_argument("--rollout-chunks", type=int, choices=(1, 3, 4), default=1)
+    parser.add_argument("--teacher-window", type=int, choices=(16, 24), default=16)
+    parser.add_argument("--gdn2-l5-soft-occ-freeze", action=argparse.BooleanOptionalAction, default=None)
+    parser.add_argument("--qm-absent-null-sink", action=argparse.BooleanOptionalAction, default=None)
+
+
+def _rollout_options(parser, args):
+    options = {k: getattr(args, k) for k, v in _ROLLOUT_DEFAULTS.items() if getattr(args, k) != v}
+    if options and not (args.bench or args.ddp):
+        parser.error("rollout options require --bench or --ddp")
+    return options
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     command = parser.add_mutually_exclusive_group(required=True)
@@ -2471,13 +3775,16 @@ def main():
     parser.add_argument("--port", type=int, default=29655)
     parser.add_argument("--cpu", action="store_true", help="run CPU pytest while retaining GPU visibility settings")
     parser.add_argument("--hard-gt-only", action="store_true", help="train on Q4 alone and print separate results")
+    _rollout_arguments(parser)
     args = parser.parse_args()
+    options = _rollout_options(parser, args)
     if args.hard_gt_only and not (args.bench or args.ddp):
         parser.error("--hard-gt-only requires --bench or --ddp")
     if args.cpu and not args.pytest:
         parser.error("--cpu requires --pytest")
     if args.bench:
-        benchmark(warmup=args.warmup, iters=args.iters, hard_gt_only=args.hard_gt_only, student_ckpt=args.student_ckpt)
+        benchmark(warmup=args.warmup, iters=args.iters, hard_gt_only=args.hard_gt_only,
+                  student_ckpt=args.student_ckpt, **options)
     elif args.pytest:
         _pytest(cpu=args.cpu, student_ckpt=args.student_ckpt)
     elif args.ddp:
@@ -2485,7 +3792,7 @@ def main():
             parser.error("--ddp needs --rank 0 or 1, at least three warmups and a timed step")
         with torch._dynamo.config.patch(recompile_limit=64, optimize_ddp=False):
             _ddp(args.rank, args.port, args.warmup, args.iters, hard_gt_only=args.hard_gt_only,
-                 student_ckpt=args.student_ckpt)
+                 student_ckpt=args.student_ckpt, **options)
     else:
         report = validate_report()
         print("Validated", BENCH_JSON, report["bench"]["max_mbs"])

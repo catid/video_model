@@ -47,7 +47,7 @@ def _hooks():
 def test_root_discovery_and_pin(tmp_path, monkeypatch):
     assert runner._discover_root(None) == runner._discover_root(ROOT / "src") == ROOT
     monkeypatch.setattr(sys, "path", [])
-    assert runner._discover_root(None) == runner._REPO.parent / "cache/walnut_pr2j_v7_src"
+    assert runner._discover_root(None) == runner._REPO.parent / "cache/walnut_pr2k_src"
     assert runner._sha(Path(ev.__file__)) == runner._EVAL_SHA256 == "5770aa780eaa3d3cb1e9efdd30f77078660c4b641cfb8a926ad8e0192905903c"
     with pytest.raises(ValueError, match="pr2i-root"):
         runner._discover_root(tmp_path)
@@ -134,7 +134,7 @@ def test_gpu_free_merge(tmp_path, monkeypatch, flag):
 class Student(torch.nn.Module):
     def __init__(self, iou=True):
         super().__init__()
-        self.config = SimpleNamespace(preset_name="student", causal_temporal=True)
+        self.config = SimpleNamespace(preset_name="student", causal_temporal=True, dustbin_ref_tokens=256)
         self.qm_refiner = SimpleNamespace(active_loop_k=2)
         self.iou = iou
         self.eval()
@@ -158,6 +158,7 @@ class FakeStream:
         self.gdn2_gluon_calls = self.gdn2_wave6_calls = 0
         self.model = model
         self.graph = cuda_graph
+        self.dustbin = dict(scale_norm_dustbin=True, dustbin_ref_tokens=model.config.dustbin_ref_tokens)
         self._graphs = []
         self.replays = self.steps = self.closed = 0
         self.prompts = []
@@ -231,7 +232,8 @@ def fake(monkeypatch):
     def load(path, *, which="ema", **kwargs):
         return model, dict(which=which, ckpt_rgb_norm="minus1_1", ckpt_sha256="sha")
 
-    provider = SimpleNamespace(_PRESET="student", build_pr2i_128m_o1_cudagraph_streamer=build)
+    provider = SimpleNamespace(_PRESET="student", _load_native=runner._provider()._load_native,
+                               build_pr2i_128m_o1_cudagraph_streamer=build)
     monkeypatch.setattr(runner, "_provider", lambda: provider)
     monkeypatch.setattr(ev, "load_streaming_model", load)
     return model, streams
@@ -665,6 +667,7 @@ def test_native_merge_rejects_mixed_engines(fake, davis, tmp_path, mode):
     meta = stateful.pop("accelerator")
     assert meta["name"] == "G63B" and meta["revision"] == meta["runner_revision"] == "v3"
     assert meta["controller"]["kv_policy"] == "fifo"
+    assert meta["dustbin"] == dict(scale_norm_dustbin=True, dustbin_ref_tokens=256)
     assert meta["source_sha256"]["g68a"] == runner._sha(runner._MODULE)
     assert native == stateful
     with pytest.raises(ValueError, match="Config hash mismatch"):
@@ -672,6 +675,11 @@ def test_native_merge_rejects_mixed_engines(fake, davis, tmp_path, mode):
     with pytest.raises(ValueError, match="Config hash mismatch"):
         runner.main(["--merge-shards", str(tmp_path)])
     assert not (tmp_path / "summary.json").exists()
+    fake[0].config.dustbin_ref_tokens = 4096
+    run(0, mode)
+    with pytest.raises(ValueError, match="Config hash mismatch"):
+        ev.main(["--merge-shards", str(tmp_path)])
+    fake[0].config.dustbin_ref_tokens = 256
     run(0, "cuda_graph" if mode == "eager" else "eager")
     ev.main(["--merge-shards", str(tmp_path)])
     cfg = json.loads((tmp_path / "summary.json").read_text())["config"]
@@ -716,6 +724,22 @@ def test_real_sharding_scoring_and_parity(fake, davis, tmp_path):
     assert arms["cuda_graph"] == arms["eager"] == arms["off"]
 
 
+@pytest.mark.parametrize("backend", ["pytorch", "triton"])
+def test_certification_applies_arch1_to_both_gates(monkeypatch, backend):
+    args = runner._cert_args(ev, ["--ckpt", "student.pt", "--override-arch1", "on"])
+    g = runner._provider()
+    model = g._student("cpu", 64, dustbin_ref_tokens=256).eval()
+    assert g._dustbin_policy(model) == dict(scale_norm_dustbin=False, dustbin_ref_tokens=256)
+
+    def load(path, **kwargs):
+        assert kwargs["hyena_backend"] == backend
+        return model, {}
+
+    monkeypatch.setattr(ev, "load_streaming_model", load)
+    student, _ = runner._cert_student(ev, args, "cpu", backend)
+    assert g._dustbin_policy(student) == dict(scale_norm_dustbin=True, dustbin_ref_tokens=256)
+
+
 def test_certification_calculation_and_parity_failure():
     row = dict(metrics={"J": 0.6}, per_frame_sha256="a", cohort={"n_videos": 2},
                max_shard_wall_s=3., total_shard_wall_s=4.)
@@ -744,7 +768,11 @@ def test_certification_cli(fake, davis, monkeypatch, tmp_path):
     monkeypatch.setattr(runner, "_CERT_ROOT", tmp_path)
     monkeypatch.setattr(cert, "_environment", lambda: (torch.device("cpu"), {"gpu": "simulated"}))
     monkeypatch.setattr(cert, "files_sha256", lambda *a: dict(module="m", tests="t", checkpoint="sha"))
-    monkeypatch.setattr(cert, "_stream_case", lambda *a, **kw: {"frames": 64, "replays": 64})
+    def stream_case(*args, **kwargs):
+        assert kwargs["controller"]["protect_recent"] == 2
+        return {"frames": 64, "replays": 64}
+
+    monkeypatch.setattr(cert, "_stream_case", stream_case)
     monkeypatch.setattr(runner._provider(), "_VERSION", "v3", raising=False)
     benchmark = runner._benchmark_arm
     scratch = set()
@@ -759,7 +787,8 @@ def test_certification_cli(fake, davis, monkeypatch, tmp_path):
     davis[davis.index("--device") + 1] = "auto"
     davis[davis.index("--which") + 1] = "model"
     dest = tmp_path / "cert.json"
-    runner.main(["--certify-out-json", str(dest), "--g63b-kv-policy", "spread", "--", *davis])
+    runner.main(["--certify-out-json", str(dest), "--g63b-kv-policy", "spread",
+                 "--g63b-protect-recent", "2", "--", *davis])
     assert len(scratch) == 1 and not scratch.pop().exists()
     result = json.loads(dest.read_text())
     assert result["passed"] and result["stale_sections"] == [] and result["version"] == "v3"
@@ -769,6 +798,8 @@ def test_certification_cli(fake, davis, monkeypatch, tmp_path):
     assert result["parity_gate_2"]["frames"] == 6
     assert result["parity_gate_2"]["controller"] == fake[1][0].controller
     assert result["parity_gate_2"]["controller"]["kv_policy"] == "spread"
+    assert result["parity_gate_2"]["controller"]["protect_recent"] == 2
+    assert result["accelerator"]["controller"]["protect_recent"] == 2
     assert result["parity_gate_2"]["max_abs"]["qm_coarse_logits"] == 0
     assert result["projection_8x_b300_325v"]["gpus"] == 8
     assert all(len(row["ranks"]) == 2 for row in result["davis_2_shard"].values())
@@ -845,6 +876,7 @@ def test_controller_flags_frozen_model_and_retained_history(fake, pixels, monkey
     model.weight = torch.nn.Parameter(torch.ones(1))
     opts, rest = runner._parse_args([
         "--g63b-kv-policy", "transformed_age_qual", "--g63b-qm-prompt-alpha", "0.0625",
+        "--g63b-protect-recent", "2",
         "--g63b-qm-vis-gate", "--g63b-ic2-dyn-decay", "0.94", "--g63b-ic2-slot-aligned",
         "--g63b-mf-delayed-rel", "--g63b-zero-copy-kv", "--g63b-pool-kv"])
     assert not rest
@@ -858,6 +890,7 @@ def test_controller_flags_frozen_model_and_retained_history(fake, pixels, monkey
         result = ev.infer_video(_video(26, (4,)), _factory(model), img_size=16, io_workers=1)
     assert not model.weight.requires_grad and streams[0].controller == policy
     assert result.frame_meta[1][25].mem_indices == [5]
+    assert policy["protect_recent"] == report["accelerator"]["controller"]["protect_recent"] == 2
     assert report["accelerator"]["controller"]["mf_num_mature"] == 4
     assert report["accelerator"]["controller"]["asym_kv_mode"] == "pool_t_gt_0"
 
@@ -931,3 +964,79 @@ def test_cold_eager_prompt_parking_preserves_both_tracks(pool):
                 for k in g._LOGITS:
                     assert g._bitwise(out[k], expected[obj][t][k])
                 state.save(shared)
+
+
+def test_protect_recent_cli_limits_and_shard_hash(fake, davis, tmp_path):
+    assert runner._controller(runner._parse_args([])[0])["protect_recent"] == 0
+    for value in ("-1", "14", "True", "2.0"):
+        with pytest.raises(SystemExit):
+            runner._parse_args(["--g63b-protect-recent", value])
+    for i, value in enumerate(("0", "2")):
+        runner.main(["--g63b-kv-policy", "transformed_age_qual", "--g63b-protect-recent", value,
+                     *davis, "--shard", f"{i}/2", "--out", str(tmp_path)])
+    with pytest.raises(ValueError, match="Config hash mismatch"):
+        ev.merge_shard_outputs(tmp_path)
+
+
+@torch.no_grad()
+def test_real_s2_g65_wrapped_checkpoint_preserves_mf_policy(tmp_path):
+    from gb300_speedup_lab.walnut_h4k4_lab import g65_pr2i_g62_stage3_train_accel_sm103 as train
+    from gb300_speedup_lab.walnut_h4k4_lab import run_g63b_certify_128m_ckpt as cert
+    from gb300_speedup_lab.walnut_h4k4_lab.tests.test_g62_pr2i_stage3_realsoup_repin_sm103 import ProbeTeacher
+
+    if not train._S2_STUDENT.is_file():
+        pytest.skip("requires real S2 student checkpoint")
+    g = runner._provider()
+    device = torch.device("cpu")
+    raw = train._load_student(train._student(device, 64), train._S2_STUDENT)
+    mf = raw.mid_corr_block.mf_bank
+    mf.scale_norm_dustbin, mf.dustbin_ref_tokens = True, 256
+    policy = dict(scale_norm_dustbin=False, dustbin_ref_tokens=1024, overrides={
+        "mid_corr_block.mf_bank": dict(scale_norm_dustbin=True, dustbin_ref_tokens=256)})
+    assert g._effective_dustbin_policy(raw) == policy
+    frames, prompt, _ = g.g62.procedural_batch(1, 64, 1, seed=7)
+    with train.install_g65_stage3_train_accel(ProbeTeacher(), raw) as bridge:
+        clean = bridge.export_clean_student()
+    expected = clean(frames, prompt, return_aux=False)["mask_logits"]
+
+    def check(model):
+        assert g._effective_dustbin_policy(model) == policy
+        logits = model(frames, prompt, return_aux=False)["mask_logits"]
+        assert (logits - expected).abs().max().item() == 0.
+
+    check(raw.eval())
+    exported = g._certify_export(raw, clean, frames, prompt)
+    assert exported["dustbin"] == policy and exported["bitwise_max_abs"] == 0.
+    path = tmp_path / "wrapped.pt"
+    state = clean.state_dict()
+    assert state._metadata[""]["g65_dustbin"] == policy
+    payload = dict(model_config=clean.config.to_dict(), model_state_dict=state,
+                   g3_qm_cfg=clean.qm_refiner.cfg.to_dict())
+    torch.save(payload, path)
+    ckpt = cert._Checkpoint.load(path, cert._sha(path), "auto")
+    assert ckpt.key == "model_state_dict" and ckpt.which == "raw"
+    student = cert._build_student(g, ckpt, None)
+    student.load_state_dict(ckpt.state, strict=True)
+    reference, _, native = cert._load_eval(ev, ckpt, student, device)
+    assert native
+    for model in (student, reference):
+        cert._check_weights(g, model, ckpt.state)
+        check(model)
+        model.mid_corr_block.mf_bank.dustbin_ref_tokens = 1024
+        with pytest.raises(RuntimeError, match="serialized dustbin"):
+            cert._check_weights(g, model, ckpt.state)
+    args = runner._cert_args(ev, ["--ckpt", str(path), "--which", "raw"])
+    check(runner._cert_student(ev, args, "cpu", "pytorch")[0])
+    for mode in ("off", "eager"):
+        with runner._hooks(ev, mode, False, runner._report(ROOT, mode)):
+            loaded, _ = ev.load_streaming_model(path, which="raw", hyena_backend="pytorch")
+            check(loaded)
+            with pytest.raises(RuntimeError, match="serialized dustbin"):
+                ev.apply_model_arch_overrides(loaded, override_arch1="off")
+    state._metadata[""]["g65_dustbin"] = dict(policy, dustbin_ref_tokens=512)
+    torch.save(payload, path)
+    broken = cert._Checkpoint.load(path, cert._sha(path), "raw")
+    with pytest.raises(ValueError, match="model_config conflicts"):
+        cert._build_student(g, broken, None)
+    with pytest.raises(ValueError, match="model_config conflicts"):
+        runner._cert_student(ev, args, "cpu", "pytorch")

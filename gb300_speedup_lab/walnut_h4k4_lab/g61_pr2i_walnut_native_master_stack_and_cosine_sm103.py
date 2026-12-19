@@ -1,6 +1,6 @@
 """Wave G61-PR2I-Walnut-Native-MasterStack-And-Cosine-SM103 v2.
 
-Put the patched PR-2J-v7 src tree on PYTHONPATH. Acquire after Walnut's fast stack
+Put the patched PR-2K src tree on PYTHONPATH. Acquire after Walnut's fast stack
 and before regional compile or DDP. Keep the lease through optimizer.step().
 If using F4, install before partitioning and add lease.f4.loss(out, targets)
 to the training loss. Stage-3 optimizes bridge.trainable.parameters() and
@@ -37,9 +37,9 @@ _MODULE = Path(__file__).resolve()
 _TESTS = _MODULE.parent / "tests" / ("test_" + _MODULE.name)
 _REPO = _MODULE.parents[2]
 _CACHE = _REPO.parent / "cache"
-_SRC = _CACHE / "walnut_pr2j_v7_src/src"
+_SRC = _CACHE / "walnut_pr2k_src/src"
 _WORK = _CACHE / "tmp_g61"
-_SIM = _WORK / "sim_live_walnut_pr2j_v7"
+_SIM = _WORK / "sim_live_walnut_pr2k"
 _OUTPUT = _REPO.parent / "walnut_h4k4_runs/g61_pr2i_walnut_native_master_stack_and_cosine_gb300_bench.json"
 
 
@@ -129,12 +129,12 @@ _PR2I = MappingProxyType({
     "second_opt.optimizers.shampoo": "b708c965a1998d6591869f2f62b000d12005f79dd5224ed04d888abfeb62f4ff",
     "second_opt.train": "5f85924586a553a6a59c81bdab6c810b932a8280adadd91ac78a6b7e099ff18c",
     "second_opt.vos.__init__": "ea20878dea9f430e557c299ed09aa32cf0e3d8bca6ce89cb08305ef9227aceab",
-    "second_opt.vos.attention_3d": "ab52ddeec721ff5f16e5fbca63c2e65f6f73a635ef4804ba5e5a26e23b8e88a2",
+    "second_opt.vos.attention_3d": "fcdb93ee89b66ecc7e7942158c9d70b17f28e2be4506e856d3d872e8596449ec",
     "second_opt.vos.attnres_triton": "636c508080554f7ac1d2c9014d8db61a74a0b501347471420a46b835f60d8562",
     "second_opt.vos.causal_objdist_q8_triton": "e5d8831bc0f4082690544a824007efc450526fdf64256f571e486665ff5a1caa",
     "second_opt.vos.corr_kernels": "9f4e383e29e54b2f1250b22f4c1c089fff1acbcc71380ae1447bcc44e28ad590",
     "second_opt/vos/csrc/ddp_bf16_zclip_hook.cu": "2b8c9342ab64c8190919f7b5965400d3742420b7a6382ecd935ba222efbbbbc7",
-    "second_opt.vos.data": "09c0929fe3faaa12f58ab8a23e5ee7a97a3d25d4522d91fc9739c2841d943066",
+    "second_opt.vos.data": "a726da43e24a35b48fdf0ccd615952ca605ca52f0c6637e44cca0f5e32d087e6",
     "second_opt.vos.ema_clip": "cf8b624899618bdac8d11febf18fcbd0c3b64115997abe8623f1871d576295e4",
     "second_opt.vos.eval_v4": "36fe29af9f9a7a6d3f1ec4cfdd194419e2c58afa7f883ab9536025393c82f2a5",
     "second_opt.vos.fp8_fused": "473ef23a08a92dfd283e25e7fdd23327cc998e55ede0bc13ea1edec8a56cd7c0",
@@ -152,19 +152,19 @@ _PR2I = MappingProxyType({
     "second_opt.vos.gmoe.topk_select": "de7ef308a0e880e9400a760d583f7f64673f39e8c8f5eb6e37d564812d9672b5",
     "second_opt.vos.gmoe.triton_fullf": "18ccd1ab0db3e76847767bd2df8d459560a83967cd9b3bf1e5ffb834da5c9808",
     "second_opt.vos.gmoe.triton_grouped": "c41e0d83cded40551abbaa3fa1c48fc93e84fb080623d18123fbf0aaded19061",
-    "second_opt.vos.graft_harness": "32b6504ff6b5c012809223765811f4e1e03ca89c57432b655e43a26a29e3d4ea",
+    "second_opt.vos.graft_harness": "937300869e703cf09c95dd1ffadead60c1480b22794862a9a41b208dfccbb195",
     "second_opt.vos.hier_rec_mem_triton": "dd4b644db7f49edfadfcb26c37cd16cfa78c92334d5a7d09ed3170be287d2261",
     "second_opt.vos.hyena_nd": "c2b06c4207eedc6d6b6574ca2ca0654cda1af5334066c7b122b15ecb65f3be87",
     "second_opt.vos.loss_kernels": "3865e4647f24f1b81238c57a4b6524be22ce45ba74552e8b7ce055c64d9b2122",
-    "second_opt.vos.loss_kernels_q4": "42c08d3a78924283f2c6733a8f60080d629612b95bbefd30042d98f8332f5394",
+    "second_opt.vos.loss_kernels_q4": "161a1d31a7ac41dd48e95e9b45d98b0628b5e51e2d7115d4bcd086738fe82f8c",
     "second_opt.vos.loss_kernels_q4_gen20d": "21d88a576a6655e7c4bf8830f3a14107069f19d6c81e97e536b27ffb43ac732d",
     "second_opt.vos.metrics": "893647462c32b94a0fc8e55ba8d5dbb5d62fd49678229fc888fec94751d535c0",
     "second_opt.vos.model_soup": "1634d3248256a55e280384db74928a136432f36ec50a202f4ba0abe462c7d500",
-    "second_opt.vos.models": "dadd25103a43e6209762b49352f698496186aa8c93deda62cc109f9db27094bc",
+    "second_opt.vos.models": "2b6c6e1c5b0dcc1c9b0b5d8ff082158a0c1e78cef88904b4db8ec1036bb485e9",
     "second_opt.vos.nvfp4_mlp": "2068b70661c192aafd4cb937de81373ba34e9eee4946611305e7fbeade537387",
     "second_opt.vos.nvfp4_mlp_gluon_sm103": "8a7eb3468aa3e3ecd9063433a09520bdb0d0d3fb33063bd945fe59daeec779df",
     "second_opt.vos.nvfp4_qkv": "c750a1d210541fded27513b547dfe3e832df456a020416fc03d75308ce54f251",
-    "second_opt.vos.object_bank_v1": "fbbbebb2c6e0deb5ff9701ccd37e41ac06f92c7a3412443074ca3ebb2fa18cfc",
+    "second_opt.vos.object_bank_v1": "7e9990943c0f488e36f5698ab2e8fb24542607c640f0021e4dcbf4d8a6e02b91",
     "second_opt.vos.phase6_hygiene": "a56b33cd798cf61de50ba2d9fd0a68ee36af33fca1a8e08d6d980f2a78a1ef95",
     "second_opt.vos.pre_mem_vis": "23dbe929125299573857def61c8faccc80b8dd1e0d956ad8a5e21451fe54f831",
     "second_opt.vos.regional_compile": "16b22719a57ec27445c17e0ad1b814befeb885013651fbc90bea14e836746c07",
@@ -212,8 +212,8 @@ _PR2I = MappingProxyType({
     "second_opt.vos.sm103_speedups.stem_tma_dw3x3_gn_sm103": "e53e29723b5fbd427c2f2439215e2c6b08bc0adb3a8bd18d12f785cc672ef48d",
     "second_opt.vos.sprint_vos": "29c6390eae3e4401fcbd14b479cc52710c5dea2e8d9cbf5d7703a9c742995110",
     "second_opt.vos.synthetic_t16": "0580ca31b7a509cf3aff657247dab7260274e443b7aa9780585f985c7eb9a3ed",
-    "second_opt.vos.train_vos": "b60e85cbace1ea5302b76b70db038c374dface3c97a243cc3ff59ebf0262d93f",
-    "second_opt.vos.vos_aug_triton": "be8460654e1695f080bf994806c0078064084e05c98092a8cc66d9fd723c0d54",
+    "second_opt.vos.train_vos": "4ba31f2d4ade94868dc66100ed34295836a2b7bfe5d5f5220ded28b9af01b731",
+    "second_opt.vos.vos_aug_triton": "0d5a48cc2f27bd3d7d2dff442103ef4307075b3406954810ecf70cf80bb84a9b",
     "second_opt.vos.ws2_losses": "3ae0edc384ace1fa0f6f539ab1a5c2b68b747d9baeffdbb50d279961b270cac0",
     "second_opt.vos.yaad_ettt": "54ed21692914faaad016d5c5e5cd13c7e77496bb4ce17b2cbbdcfffafab7cafe",
 })
@@ -273,10 +273,14 @@ def strip_objbank_state_dict(state_dict, *, allow_live_repo=True):
     return sys.modules[_BANK].strip_objbank_state_dict(state_dict)
 
 
+_SCALE_MIN = math.log(1.0)
+_SCALE_MAX = math.log(32.0)
+
+
 class _ScaleGradient(torch.autograd.Function):
     """Use the native sink, reduction order and strict clamp for the scale VJP.
 
-    G58 reduces tile partials. PR-2I uses a single FP32 reduction. Recompute only the
+    G58 reduces tile partials. PR-2K uses a single FP32 reduction. Recompute only the
     scale derivative from the same projected inputs and incoming gradient.
     The output and Q/K/V backward still use the two G58 kernels.
     """
@@ -295,7 +299,7 @@ class _ScaleGradient(torch.autograd.Function):
             keys = torch.cat((_safe_l2_norm_fp32(k), sink), 2)
             values = torch.cat((v, sink), 2)
             cosine = _safe_l2_norm_fp32(q) @ keys.transpose(-1, -2)
-            gain = scale.clamp(-2., 4.).exp()
+            gain = scale.clamp(_SCALE_MIN, _SCALE_MAX).exp()
             mask = torch.nn.functional.pad(valid, (0, 1), value=True)[:, None, None, :]
             logits = cosine * gain[None, :, None, None]
             prob = logits.masked_fill(~mask, -1e4).softmax(-1)
@@ -303,12 +307,12 @@ class _ScaleGradient(torch.autograd.Function):
             dp = grad @ values.transpose(-1, -2)
             dz = torch.ops.aten._softmax_backward_data.default(dp, prob, -1, torch.float32)
             ds = (dz.masked_fill(~mask, 0.) * cosine).sum((0, 2, 3)) * gain
-            ds = torch.where((scale > -2.) & (scale < 4.), ds, 0.)
+            ds = torch.where((scale > _SCALE_MIN) & (scale < _SCALE_MAX), ds, 0.)
         return dy, None, None, None, ds, None
 
 
 def _cosine(q, k, v, scale, valid):
-    out = g58._cosine(q, k, v, scale.detach(), valid)
+    out = g58._cosine(q, k, v, scale.detach().clamp(_SCALE_MIN, _SCALE_MAX), valid)
     if torch.is_grad_enabled() and scale.requires_grad:
         return _ScaleGradient.apply(out, q, k, v, scale, valid)
     return out
@@ -331,8 +335,242 @@ def install_pr2i_f4_smallobj_writer_aux(model, *, weight=.04, min_area_frac=1e-4
                        max_weight_ratio=max_weight_ratio, allow_live_repo=allow_live_repo)
 
 
+def _pr2k_positives(g51, s, pos, recent, long_ok, quality, gap):
+    if s.recent_valid.size(1):
+        for x, value in ((s.recent_protos, pos), (s.recent_qual, quality.float()),
+                         (s.recent_step, s.global_frame_step), (s.recent_valid, recent)):
+            shifted = torch.cat((x[:, 1:], value[:, None]), 1)
+            x.copy_(torch.where(recent.view(-1, *([1] * (x.ndim - 1))), shifted, x))
+    live = s.long_valid
+    if not live.size(1):
+        return
+    last = s.long_step.masked_fill(~live, torch.iinfo(torch.int64).min).amax(1)
+    gap_ok = ~live.any(1) | (s.global_frame_step - last >= gap)
+    sim = g51._sim(s.long_protos, pos).masked_fill(~live, -torch.inf).amax(1)
+    novelty = 1. - torch.where(live.any(1), sim, 0.).double()
+    gram = torch.stack([x @ x.T for x in s.long_protos]).clamp(-1., 1.)
+    gram.diagonal(dim1=1, dim2=2).fill_(-1.)
+    utility = s.long_qual * (1. - gram.amax(2)).clamp_min(.05)
+    slot = g51._target(live, utility)
+    better = ~live.all(1) | (quality * novelty.clamp_min(.05) > g51._select(utility, slot).double())
+    put = g51._mask(live, slot, long_ok & gap_ok & (novelty >= .06) & better)
+    g51._write(s.long_protos, put, pos)
+    g51._write(s.long_step, put, s.global_frame_step)
+    g51._write(s.long_qual, put, quality.float())
+    live.logical_or_(put)
+
+
+def _pr2k_pos_part_ema(g51, bank, s, pool_i, z_i, gate_i, q_i, rate):
+    for b in range(pool_i.size(0)):
+        anchor = s.immutable_part_protos[b]
+        x = z_i[b]
+        weights = pool_i[b, :, None] * (6. * (x @ anchor.T)).softmax(-1)
+        mass = weights.sum(0)
+        cand = torch.cat([col[None] @ x for col in weights.unbind(1)])
+        cand = bank._safe_l2_norm_fp32(cand)
+        keep = s.part_valid[b] & (mass.double() > .05) & (g51._dot(cand, anchor).double() >= .70)
+        old = s.slow_part_protos[b]
+        a = rate * q_i[b]
+        blend = bank._safe_l2_norm_fp32((1. - a).float() * old + a.float() * cand)
+        old.copy_(torch.where((gate_i[b] & keep)[:, None], blend, old))
+
+
+def _pr2k_temporal(g51, bank, s, prob, hard, fg_px, tokens, z_enc, score, occ, iou, adm, eligible,
+                   h, w, gap, ttl, decay, caps, obs, min_area, recent_q, long_q,
+                   enable_part_ema, part_ema_rate):
+    b, n, _ = prob.shape
+    v11 = hard is not None
+    fg_mass = g51._mass(prob)
+    if v11:
+        support = (fg_px >= min_area) & (g51._mass(hard) >= .25) & (fg_mass >= .25)
+        pool = torch.where(support[..., None], prob * (hard > 0).float(), prob)
+    else:
+        support = (fg_px >= min_area) & (fg_mass.double() > 1e-3)
+        pool = prob
+    enabled = support & (g51._mass(pool).double() > 1e-3)
+    raw = g51._project(pool, tokens)
+    valid_pos = bank._valid_descriptor(raw)
+    has_fg_support = support & (~enabled | valid_pos)
+    pos = torch.where((enabled & valid_pos)[..., None], bank._safe_l2_norm_fp32(raw), 0.)
+    has_prompt = s.prompt_valid[:, 0]
+    prompt_sim = g51._dot(s.prompt_proto.expand(-1, n, -1).reshape(b * n, -1),
+                          pos.reshape(b * n, -1)).view(b, n)
+    peak = torch.where(has_prompt[:, None], prompt_sim, -torch.inf)
+    if s.part_valid.size(1):
+        part = torch.stack([g51._sim(s.immutable_part_protos, p) for p in pos.unbind(1)], 1)
+        peak = torch.maximum(peak, part.masked_fill(~s.part_valid[:, None], -torch.inf).amax(2))
+        has_anchor = has_prompt | s.part_valid.any(1)
+    else:
+        has_anchor = has_prompt
+    s_anc = torch.where((enabled & valid_pos) & has_anchor[:, None], peak.double(), -1.)
+    o, u, a = occ.double(), iou.double(), adm.double()
+    quality = .40 * o + .35 * u + .25 * a
+    if v11:
+        recent = (eligible & has_fg_support & (o >= .55) & (u >= .40) & (a >= .35)
+                  & (quality >= recent_q) & (s_anc >= .30))
+        long_ok = recent & (o >= .70) & (u >= .55) & (a >= .50) & (quality >= long_q) & (s_anc >= .42)
+    else:
+        recent = eligible & has_fg_support & (o >= .48) & (quality >= recent_q) & (s_anc >= .30)
+        long_ok = recent & (o >= .58) & (quality >= long_q) & (s_anc >= .42)
+    protect = recent | (eligible & has_fg_support & (o >= .55) & (s_anc >= .45))
+    visible = ((fg_px >= min_area) & (o >= .50)) | recent
+    drm = s.mode in g51._DRM
+    mining = drm and s.prov_neg_valid.size(1) > 0
+    if mining:
+        if v11:
+            shape = (b * n, h, w)
+            bg = g51._halo(hard.view(shape), prob.view(shape), score.reshape(shape)).view_as(prob)
+        else:
+            bg = (1. - prob) * (score > .30) * score.relu()
+        mass = g51._mass(bg)
+        raw_neg = g51._project(bg, tokens)
+        neg = bank._safe_l2_norm_fp32(raw_neg)
+        mine = eligible & (mass.double() > .01) & bank._valid_descriptor(raw_neg)
+        if v11:
+            mine &= has_fg_support & (o >= .60)
+        axes = [torch.linspace(-1., 1., size, device=prob.device, dtype=torch.float32) for size in (h, w)]
+        grid = torch.stack(torch.meshgrid(*axes, indexing="ij"), -1).view(-1, 2)
+        center = g51._divide_rows(g51._project(bg, grid), torch.where(mine, mass, 1.))
+        anchors = torch.cat((s.prompt_proto, s.immutable_part_protos), 1)
+        valid = torch.cat((s.prompt_valid, s.part_valid), 1)
+    do_part_ema = (bool(enable_part_ema) and part_ema_rate > 0. and z_enc is not None
+                   and s.part_valid.size(1) > 0)
+    if do_part_ema:
+        part_gate = long_ok & (quality >= .70) & (fg_mass.double() > .25) & s.part_valid.any(1)[:, None]
+    for i in range(n):
+        s.global_frame_step.add_(1)
+        if drm:
+            g51._age_and_cancel(s, pos[:, i], recent[:, i], ttl, decay, caps[2])
+        el_i = eligible[:, i]
+        s.absence_streak.copy_(torch.where(el_i, torch.where(visible[:, i], 0, s.absence_streak + 1),
+                                           s.absence_streak))
+        s.occ_streak.copy_(torch.where(el_i, s.absence_streak, s.occ_streak))
+        s.steps_since_trusted_write.copy_(torch.where(
+            el_i, torch.where(recent[:, i], 0, s.steps_since_trusted_write + 1),
+            s.steps_since_trusted_write))
+        _pr2k_positives(g51, s, pos[:, i], recent[:, i], long_ok[:, i], quality[:, i], gap)
+        if do_part_ema:
+            _pr2k_pos_part_ema(g51, bank, s, pool[:, i], z_enc[:, i], part_gate[:, i],
+                               quality[:, i], part_ema_rate)
+        if mining:
+            g51._mine(s, neg[:, i], center[:, i], mine[:, i], pos[:, i], protect[:, i],
+                      anchors, valid, caps, obs)
+
+
+def _pr2k_writer(original, bank):
+    g51 = g57._providers()[0]
+    native = _native_bank_member(g51, bank, "update_object_bank_post_chunk")
+
+    @torch.no_grad()
+    @wraps(native)
+    def write(
+        *, replay=False, mode, incoming_state, mid_out, dec_out, mask_logits, occ_logits,
+        pred_iou=None, d_bank=128, num_parts=4, recent_slots=6, long_slots=8, prov_neg_slots=6,
+        drm_slots=8, part_ema_rate=.03, min_confirm_obs=None, prov_neg_ttl=12,
+        max_anchor_sim_cap=.80, max_pos_sim_cap=.78, cancel_reacq_sim=.72, drm_decay=None,
+        min_long_gap=4, objbank_update_last_n=None, objbank_v11_gates=False,
+        min_fg_area_px=4, enable_pos_bank_part_ema=False,
+        recent_q_thresh=None, long_q_thresh=None,
+    ):
+        norm_mode = bank.normalize_objbank_mode(mode)
+        if norm_mode == "writer_aux_only":
+            return None
+        if replay or norm_mode == "none":
+            return bank.clone_detached_tree(incoming_state) if incoming_state is not None else None
+        if mask_logits.ndim != 5:
+            raise ValueError(f"Expected 5D mask_logits, got shape={tuple(mask_logits.shape)}")
+        b, t, k, height, width = mask_logits.shape
+        n = t - 1 if objbank_update_last_n is None else objbank_update_last_n
+        if not isinstance(n, int) or not 0 <= n < t:
+            raise ValueError(f"objbank_update_last_n={n} must exclude prompt slot zero (T={t})")
+        rows = b * k
+        old = incoming_state
+        if old is not None and (old.mode != norm_mode or old.prompt_proto.size(0) != rows):
+            raise ValueError("Object-bank mode or batch geometry changed within episode")
+        s = (bank.clone_detached_tree(old) if old is not None and old.initialized
+             else bank.make_empty_object_bank_state(
+                 rows, mode=norm_mode, device=mask_logits.device, d_bank=d_bank, num_parts=num_parts,
+                 recent_slots=recent_slots, long_slots=long_slots,
+                 prov_neg_slots=prov_neg_slots, drm_slots=drm_slots, initialized=True))
+        if s.absence_streak is None:
+            s.absence_streak = s.occ_streak.detach().clone()
+        if s.steps_since_trusted_write is None:
+            s.steps_since_trusted_write = torch.zeros_like(s.occ_streak)
+        decoder, parts = norm_mode == "decoder_compic2", norm_mode == "prompt_parts"
+        out = dec_out if decoder else mid_out
+        if out is None or (decoder and "writer_tok" not in out):
+            return s
+        v11 = bool(objbank_v11_gates)
+        eff_anchor, eff_pos = bank.resolve_drm_similarity_caps(
+            objbank_v11_gates=v11, max_anchor_sim_cap=max_anchor_sim_cap,
+            max_pos_sim_cap=max_pos_sim_cap, cancel_reacq_sim=cancel_reacq_sim)
+        caps = (eff_anchor, eff_pos, eff_pos)
+        decay = (.90 if v11 else .96) if drm_decay is None else float(drm_decay)
+        obs = (3 if v11 else 2) if min_confirm_obs is None else int(min_confirm_obs)
+
+        def frames(x):
+            x = x.detach().float()
+            if x.ndim == 3 and x.shape[1:] == (t, k):
+                x = x.transpose(1, 2)
+            return x.contiguous().view(rows, t)
+
+        with torch.autocast(device_type=mask_logits.device.type, enabled=False):
+            g51._seed(s, out, decoder, old is not None, caps)
+            if not n or not rows:
+                return s
+            if decoder or parts:
+                s.global_frame_step.add_(n)
+            if parts and (part_ema_rate <= 0. or not s.part_valid.size(1)):
+                return s
+            z = out["z_enc" if parts else "writer_tok"].detach()[:, -n:].float()
+            h, w, d = z.shape[2:]
+            z = z.reshape(rows, n, h * w, d)
+            mask = mask_logits.detach()[:, -n:].float().transpose(1, 2).reshape(rows * n, height, width)
+            ok = torch.isfinite(mask).flatten(1).all(1)
+            logits = frames(occ_logits)
+            eligible = torch.isfinite(logits)
+            eligible[:, -n:] &= ok.view(rows, n)
+            occ = torch.where(eligible, logits, 0.).clamp(-20., 20.).sigmoid()[:, -n:]
+            iou = occ if pred_iou is None else frames(pred_iou)[:, -n:]
+            eligible = eligible[:, -n:] & torch.isfinite(iou)
+            iou = iou.clamp(0., 1.)
+            if "admit_prob" in out:
+                eligible &= torch.isfinite(out["admit_prob"].detach().reshape(rows, t)[:, -n:])
+            p = torch.nn.functional.interpolate(
+                mask.sigmoid()[:, None], (h, w), mode="area").reshape(rows, n, h * w)
+            if parts:
+                g51._parts(s, p, z, eligible, .5 * occ.double() + .5 * iou.double(), part_ema_rate)
+            else:
+                score = out["s_pos_map"].detach()[:, -n:].float().reshape(rows, n, h * w)
+                if decoder:
+                    g51._decoder(s, p, z, score, eligible, decay, eff_anchor)
+                else:
+                    fg_bin = mask > 0.
+                    fg_px = fg_bin.sum(dim=(-2, -1)).view(rows, n)
+                    hard = (torch.nn.functional.interpolate(
+                        fg_bin.float()[:, None], (h, w), mode="area").reshape(rows, n, h * w)
+                        if v11 else None)
+                    adm = out["admit_prob"].detach().float().reshape(rows, t)[:, -n:]
+                    z_enc = out.get("z_enc")
+                    if isinstance(z_enc, torch.Tensor):
+                        z_enc = z_enc.detach()[:, -n:].float().reshape(rows, n, h * w, d)
+                    else:
+                        z_enc = None
+                    _pr2k_temporal(
+                        g51, bank, s, p, hard, fg_px, z, z_enc, score, occ, iou, adm, eligible,
+                        h, w, int(min_long_gap), int(prov_neg_ttl), decay, caps, obs,
+                        max(1, int(min_fg_area_px)),
+                        .42 if recent_q_thresh is None else float(recent_q_thresh),
+                        .50 if long_q_thresh is None else float(long_q_thresh),
+                        enable_pos_bank_part_ema, float(part_ema_rate))
+        return s
+
+    return write
+
+
 _install = _bind(g57.install_pr2h_production_stack, _DEFAULT_PIN=_DEFAULT_PIN,
-                 verify_walnut_upstream_hashes=verify_pr2i_upstream_hashes)
+                 verify_walnut_upstream_hashes=verify_pr2i_upstream_hashes,
+                 _h_writer=_pr2k_writer)
 
 
 def _cuda_fresh(attn, native):

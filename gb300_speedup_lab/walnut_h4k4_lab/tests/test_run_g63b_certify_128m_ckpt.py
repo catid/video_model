@@ -1,4 +1,4 @@
-"""CPU-only checks for the G66B checkpoint runner. No device discovery or capture."""
+"""G66B checkpoint tests, with optional GPU1 dustbin parity coverage."""
 from __future__ import annotations
 
 from contextlib import nullcontext
@@ -14,20 +14,21 @@ import torch
 with pytest.MonkeyPatch.context() as _imports:
     _cache = Path(__file__).resolve().parents[4] / "cache"
     if importlib.util.find_spec("second_opt") is None:
-        _imports.syspath_prepend(str(_cache / "walnut_pr2j_v7_src/src"))
+        _imports.syspath_prepend(str(_cache / "walnut_pr2k_src/src"))
     _imports.setattr(torch.cuda, "is_available", lambda: False)
     _imports.setattr(torch.cuda, "device_count", lambda: 0)
     from gb300_speedup_lab.walnut_h4k4_lab import run_g63b_certify_128m_ckpt as runner
 
 
 @pytest.fixture(autouse=True)
-def cpu_only(monkeypatch):
+def cpu_only(monkeypatch, request):
+    if "dustbin_device" in request.fixturenames:
+        return
     monkeypatch.setenv("SECOND_HYENA_OWNED_CUDA_BUILD", "0")
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
     monkeypatch.setattr(torch.cuda, "device_count", lambda: 0)
     monkeypatch.setattr(torch.cuda, "_lazy_init", lambda: pytest.fail("CUDA initialization in CPU test"))
-    from gb300_speedup_lab.walnut_h4k4_lab import g63b_pr2i_g62_128m_o1_cudagraph_fps_sm103 as g
-    monkeypatch.setattr(g, "audit_sm103a", lambda: [
+    monkeypatch.setattr(runner, "_audit_controllers", lambda g, device: [
         dict(kernel="_g28b2_age_plan_kernel"), dict(kernel="_g28b2_fa3d_kv_prep_stage_bhld_kernel")])
 
 
@@ -39,7 +40,7 @@ def test_source_prefers_explicit_then_importable_then_patched_mirror(tmp_path, m
     spec = SimpleNamespace(origin=str(package / "__init__.py"))
     monkeypatch.setattr(runner.importlib.util, "find_spec", lambda _: spec)
     assert runner._source(None) == second / "src"
-    mirror = _cache / "walnut_pr2j_v7_src"
+    mirror = _cache / "walnut_pr2k_src"
     assert runner._source(mirror) == mirror / "src"
     monkeypatch.setattr(runner.importlib.util, "find_spec", lambda _: None)
     assert runner._source(None) == mirror / "src"
@@ -545,6 +546,8 @@ def test_bare_323_tensor_strict_load_and_qm_gate(tmp_path, monkeypatch, which, a
 
     @torch.no_grad()
     def stream_case(g, student, size, dtype, **kwargs):
+        if kwargs.get("target") is not None:
+            assert kwargs["controller"]["protect_recent"] == 0
         # Substitute a real CPU carry probe for the 512 BF16 graph probe.
         if size != 512 or dtype != torch.bfloat16:
             return dict(passed=True)
@@ -589,6 +592,9 @@ def test_pinned_cpu_student_strict_load_smoke_and_frozen_qm_fails(tmp_path, monk
 
     def stream_case(g, student, size, dtype, objects=1, **kwargs):
         calls.append((size, dtype, objects, kwargs.get("target")))
+        if kwargs.get("target") is not None:
+            controller = kwargs["controller"]
+            assert controller["protect_recent"] == (0 if controller["kv_policy"] == "fifo" else 2)
         assert not student.training and not any(t.requires_grad for t in student.parameters())
         assert not student.qm_refiner.delta_gates.count_nonzero()
         assert not student.qm_refiner.out_gate.count_nonzero()
@@ -610,11 +616,12 @@ def test_pinned_cpu_student_strict_load_smoke_and_frozen_qm_fails(tmp_path, monk
         assert hashes["module"] == runner._sha(runner._MODULE)
         assert hashes.items() >= g.g62._STAGE3_PINS.items()
         assert runner.main(["--ckpt", str(path), "--out-json", str(out), "--pr2i-root", str(src.parent),
-                            "--min-fps-512", "231", "--min-fps-1024", "99", "--fail-on-gate"]) == 1
+                            "--g63b-protect-recent", "2", "--min-fps-512", "231", "--min-fps-1024", "99", "--fail-on-gate"]) == 1
     assert calls == [(512, torch.bfloat16, 1, 231.), (1024, torch.bfloat16, 1, 99.),
                      (512, torch.bfloat16, 1, 231.), (1024, torch.bfloat16, 1, 99.),
                      (512, torch.float32, 1, None), (1024, torch.bfloat16, 2, None)]
     report = json.loads(out.read_text())
+    assert report["provenance"] == runner._controller_provenance(g, 2)
     assert all(row["passed"] for row in report["bench"].values())
     assert report["require_active_qm"] and not report["qm_active"]
     assert not report["passed"] and report["version"] == "v5" and report["stale_sections"] == []
@@ -622,6 +629,7 @@ def test_pinned_cpu_student_strict_load_smoke_and_frozen_qm_fails(tmp_path, monk
     cert = report["checkpoint"]
     assert cert["checkpoint_sha256"] == cert["eval_ckpt_sha256"] == hashes["checkpoint"] == runner._sha(path)
     assert cert["eval_original_file"] and cert["which"] == "ema" and cert["weights_unchanged"]
+    assert cert["dustbin"] == dict(scale_norm_dustbin=False, dustbin_ref_tokens=1024)
     assert cert["build_vos_model_strict"] and cert["eval_vos_streaming_strict"] and cert["extra_tensors"] == 0
     assert cert["infer_video"]["predicted_frames"] == [1, 2]
     for k in (1, 2):
@@ -646,7 +654,7 @@ def test_bf16_dispatch_must_be_gluon(gluon, wave):
 def test_trained_controller_policy_and_source_pin():
     with runner._release(runner._source(None)) as g:
         assert g._VERSION == "v3" and runner._VERSION == "v5"
-        assert g.FULL_CONTROLLER == dict(kv_policy="transformed_age_qual", quality_mode="occ_fg_conf",
+        assert g.FULL_CONTROLLER == dict(protect_recent=0, kv_policy="transformed_age_qual", quality_mode="occ_fg_conf",
                                          min_commit_qual=.12, qm_prompt_alpha=.0625, qm_vis_gate=True,
                                          ic2_dyn_decay=.94, ic2_slot_aligned=True, mf_delayed_rel=True,
                                          pool_kv=True, zero_copy_kv=True)
@@ -803,3 +811,116 @@ def test_stream_case_requires_cold_eager_isolation(monkeypatch):
     with pytest.raises(RuntimeError, match="interleaved_aba isolation failed"):
         runner._stream_case(g, student, 16, torch.bfloat16, objects=2)
     assert calls == [True, False]
+
+
+@pytest.fixture(scope="module")
+def dustbin_device():
+    return "cuda" if torch.cuda.is_available() else "cpu"
+
+
+@pytest.mark.parametrize("size", [512, 1024])
+@pytest.mark.parametrize("ref_tokens", [256, 1024, 4096])
+def test_checkpoint_native_dustbin(dustbin_device, size, ref_tokens):
+    from gb300_speedup_lab.walnut_h4k4_lab.tests.test_g28_128m_o1_stream_sm103 import _check_native_dustbin
+
+    with runner._release(runner._source(None)) as g, runner._cpu_threads():
+        policy = dict(scale_norm_dustbin=True, dustbin_ref_tokens=ref_tokens)
+        config = g._student("cpu", size).config.to_dict()
+        payload = dict(model_preset=g._PRESET, model_config=dict(config, **policy))
+        ckpt = SimpleNamespace(payload=payload, key="ema_state_dict", state={})
+        student = runner._build_student(g, ckpt, None).to(dustbin_device)
+        assert g._dustbin_policy(student) == policy
+        with g.build_pr2i_128m_o1_cudagraph_streamer(student, allow_live_repo=True) as stream:
+            assert stream.dustbin == policy
+            _check_native_dustbin(stream._engine, size, ref_tokens)
+
+
+@pytest.mark.parametrize("invalid", [float("nan"), 0, "on", None])
+def test_invalid_dustbin_policy_rejected_before_constructor(invalid):
+    with runner._release(runner._source(None)) as g:
+        payload = dict(model_preset=g._PRESET, model_config=dict(scale_norm_dustbin=invalid))
+        ckpt = SimpleNamespace(payload=payload, key="ema_state_dict", state={})
+        with pytest.raises(ValueError, match="scale_norm_dustbin"):
+            runner._build_student(g, ckpt, None)
+
+
+def test_matching_nonfinite_anchor_weight_fails_certification():
+    with runner._release(runner._source(None)) as g:
+        anchor = torch.nn.Module()
+        anchor.register_parameter("dustbin_cos", torch.nn.Parameter(torch.tensor(float("inf"))))
+        with pytest.raises(RuntimeError, match="nonfinite.*dustbin_cos"):
+            runner._check_weights(g, anchor, {"dustbin_cos": anchor.dustbin_cos.detach().clone()})
+
+
+def test_age_ptx_requires_both_protection_specializations():
+    expected = {"a": 0, "b": 2}
+    rows = [dict(kernel="_g28b2_age_plan_kernel", ptx_sha256=sha) for sha in expected]
+    with pytest.raises(RuntimeError, match="missing protect_recent"):
+        runner._check_age_ptx(rows[:1], expected)
+    assert [r["protect_recent"] for r in runner._check_age_ptx(rows, expected)] == [0, 2]
+
+
+def test_protected_controller_parser_and_provenance():
+    parser = runner._parser()
+    required = ["--ckpt", "in", "--out-json", "out"]
+    with runner._release(runner._source(None)) as g:
+        def provenance(*extra):
+            args = parser.parse_args([*required, *extra])
+            return runner._controller_provenance(g, args.g63b_protect_recent)
+
+        baseline = provenance()
+        assert baseline == provenance("--g63b-protect-recent", "0")
+        protected = provenance("--g63b-protect-recent", "2")
+        assert protected["config_hash"] != baseline["config_hash"]
+        assert protected["controller"] == dict(g.FULL_CONTROLLER, protect_recent=2)
+        assert baseline["controller"] == g.FULL_CONTROLLER and g.FULL_CONTROLLER["protect_recent"] == 0
+        assert provenance("--g63b-protect-recent", "13")["controller"]["protect_recent"] == 13
+        for invalid in ("-1", "14", "2.0", "True"):
+            with pytest.raises(SystemExit):
+                provenance("--g63b-protect-recent", invalid)
+        for invalid in (-1, 14, 2., True):
+            with pytest.raises(ValueError, match="protect_recent"):
+                runner._controller_provenance(g, invalid)
+
+
+@torch.no_grad()
+def test_real_s2_protected_controller_saturation_reset(dustbin_device):
+    path = _cache / "g71_refs/s2_student_clean_final.pt"
+    if not path.is_file():
+        pytest.skip("requires real S2 student checkpoint")
+    args = runner._parser().parse_args(["--ckpt", str(path), "--out-json", "unused",
+                                        "--g63b-protect-recent", "2"])
+    with runner._release(runner._source(None)) as g, runner._cpu_threads():
+        ckpt = runner._Checkpoint.load(path, runner._sha(path), args.which)
+        student = runner._build_student(g, ckpt, None)
+        student.load_state_dict(ckpt.state, strict=True)
+        controller = runner._controller_provenance(g, args.g63b_protect_recent)["controller"]
+        cuda = dustbin_device == "cuda"
+        dtype, size = (torch.bfloat16, 512) if cuda else (torch.float32, 64)
+        student.to(dustbin_device)
+        frames, mask = g._video(size, 64, dtype, 1, dustbin_device, 1234)
+        if not cuda:
+            # Independent noise at 64² can fail every quality gate. Translate the
+            # prompt frame so saturation still requires real accepted writes.
+            frames = tuple(frames[0].roll(i % 4, -1) for i in range(65))
+        with g.PR2ICUDAGraph128MStreamer(student, cuda_graph=False, **controller) as eager:
+            eager.reset(frames[0], mask)
+            outputs = []
+            replacements = 0
+            for i, frame in enumerate(frames[1:], 1):
+                previous = eager.fifo_step.clone() if i > 14 else None
+                out = eager.step(frame)
+                outputs.append({k: out[k].clone() for k in g._LOGITS})
+                if previous is not None and (previous > 0).all() and eager.fifo_step[0, -1] == i:
+                    assert torch.equal(eager.fifo_step[:, -3:-1], previous[:, -2:])
+                    replacements += 1
+            assert replacements and (eager.fifo_step > 0).all()
+            history = eager.fifo_step.clone()
+        with g.PR2ICUDAGraph128MStreamer(student, cuda_graph=cuda, **controller) as replay:
+            for _ in range(2):
+                replay.reset(frames[0], mask)
+                assert replay.fifo_step is None or (replay.fifo_step == -1).all()
+                for ref, frame in zip(outputs, frames[1:], strict=True):
+                    assert (g._delta(ref, replay.step(frame)) == 0).all()
+                assert torch.equal(history, replay.fifo_step)
+            assert replay.replays == (128 if cuda else 0)

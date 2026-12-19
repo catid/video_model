@@ -45,7 +45,7 @@ _EVAL_SHA256 = "5770aa780eaa3d3cb1e9efdd30f77078660c4b641cfb8a926ad8e0192905903c
 _MODULE = Path(__file__).resolve()
 _TESTS = _MODULE.parent / "tests" / ("test_" + _MODULE.name)
 _REPO = _MODULE.parents[2]
-_DEFAULT_ROOT = _REPO.parent / "cache/walnut_pr2j_v7_src"
+_DEFAULT_ROOT = _REPO.parent / "cache/walnut_pr2k_src"
 _CERT_ROOT = _REPO.parent / "cache"
 _FIFO_REQUIRED = "G63B O(1) requires --window 16 --mem-policy recent_fifo"
 _BLOCK = 16
@@ -55,6 +55,7 @@ def _parse_args(argv):
     parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
     parser.add_argument("--g63b-mode", choices=("cuda_graph", "eager", "off"), default="cuda_graph")
     parser.add_argument("--g63b-kv-policy", choices=("fifo", "spread", "transformed_age_qual"), default="fifo")
+    parser.add_argument("--g63b-protect-recent", type=int, choices=range(14), default=0)
     parser.add_argument("--g63b-quality-mode", choices=("fg_conf", "occ_fg_conf"))
     parser.add_argument("--g63b-min-commit-qual", type=float, default=0.12)
     parser.add_argument("--g63b-qm-prompt-alpha", type=float, default=0.)
@@ -79,15 +80,15 @@ def _parse_args(argv):
 
 def _controller(opts):
     return {key: getattr(opts, "g63b_" + key) for key in (
-        "kv_policy", "quality_mode", "min_commit_qual", "qm_prompt_alpha", "qm_vis_gate",
+        "kv_policy", "protect_recent", "quality_mode", "min_commit_qual", "qm_prompt_alpha", "qm_vis_gate",
         "ic2_dyn_decay", "ic2_slot_aligned", "mf_delayed_rel", "pool_kv", "zero_copy_kv")}
 
 
-def _provenance(policy):
+def _provenance(policy, dustbin):
     sources = dict(g63b=_MODULE.with_name("g63b_pr2i_g62_128m_o1_cudagraph_fps_sm103.py"),
                    g28=_MODULE.with_name("g28_128m_o1_stream_sm103.py"), g68a=_MODULE)
     return dict(name="G63B", revision="v3", runner="G68A", runner_revision=_VERSION,
-                source_sha256={k: _sha(v) for k, v in sources.items()},
+                source_sha256={k: _sha(v) for k, v in sources.items()}, dustbin=dustbin,
                 controller=dict(policy, k_mem=16, mf_num_mature=4 if policy["mf_delayed_rel"] else 0,
                                 asym_kv_mode="pool_t_gt_0" if policy["pool_kv"] else "match_causal_full"))
 
@@ -148,6 +149,7 @@ def _evaluator(root):
                              "--g63b-stats-json PATH, --g63b-require-eligible, --certify-out-json PATH. "
                              f"{_FIFO_REQUIRED}. Controller options include "
                              "--g63b-kv-policy {fifo,spread,transformed_age_qual}, "
+                             "--g63b-protect-recent INT (0..13, default 0), "
                              "--g63b-quality-mode {fg_conf,occ_fg_conf}, --g63b-min-commit-qual 0.12, "
                              "--g63b-qm-prompt-alpha FLOAT, --g63b-qm-vis-gate, "
                              "--g63b-ic2-dyn-decay FLOAT, --g63b-ic2-slot-aligned, "
@@ -403,10 +405,12 @@ def _supports_memory(window, policy):
 def _hooks(ev, mode, required, report):
     native_load = ev.load_streaming_model
     native_iter = ev.iter_infer_videos_batched
+    native_overrides = ev.apply_model_arch_overrides
     native_hash = ev.compute_config_hash
     sessions = {}
     loaded = None
     pending_config = None
+    serialized_policy = None
     graph = mode == "cuda_graph"
 
     def fallback(reason):
@@ -433,13 +437,14 @@ def _hooks(ev, mode, required, report):
 
     @wraps(native_load)
     def load(*args, **kwargs):
-        nonlocal loaded
+        nonlocal loaded, serialized_policy
         if required and mode == "off":
             raise RuntimeError("--g63b-require-eligible conflicts with off mode")
-        result = native_load(*args, **kwargs)
+        result = _provider()._load_native(ev, native_load, *args, **kwargs)
         if sessions and loaded is not result[0]:
             raise RuntimeError("Cannot replace the model of an active G63B shard")
         loaded, meta = result
+        serialized_policy = meta.get("g65_dustbin")
         report["models_loaded"] += 1
         report.update(ckpt_sha256=meta.get("ckpt_sha256"), which=meta.get("which"))
         if mode != "off":
@@ -449,6 +454,13 @@ def _hooks(ev, mode, required, report):
                     or not getattr(cfg, "causal_temporal", False)
                     or getattr(getattr(loaded, "qm_refiner", None), "active_loop_k", None) != 2):
                 fallback("expected a causal G62 128M SlimB+IC2 QM-K2 checkpoint")
+        return result
+
+    @wraps(native_overrides)
+    def apply_overrides(model, **kwargs):
+        result = native_overrides(model, **kwargs)
+        if model is loaded and serialized_policy is not None:
+            _provider()._check_dustbin(model, serialized_policy)
         return result
 
     @wraps(native_iter)
@@ -475,7 +487,7 @@ def _hooks(ev, mode, required, report):
                 session = _Stream(stream, graph, report)
                 stack.callback(session.close)
                 sessions[key] = session
-                report["accelerator"] = _provenance(report["controller"])
+                report["accelerator"] = _provenance(report["controller"], stream.dustbin)
                 if pending_config is not None:
                     # Bind only a successfully built stream, before PR-2I writes the shard.
                     del pending_config["config_hash"]
@@ -496,6 +508,7 @@ def _hooks(ev, mode, required, report):
 
     with ExitStack() as stack:
         with (patch.object(ev, "load_streaming_model", load),
+              patch.object(ev, "apply_model_arch_overrides", apply_overrides),
               patch.object(ev, "compute_config_hash", config_hash),
               patch.object(ev, "iter_infer_videos_batched", infer)):
             yield
@@ -697,6 +710,18 @@ def _cert_args(ev, argv):
     return args
 
 
+def _cert_student(ev, args, device, backend):
+    g = _provider()
+    model, meta = g._load_native(ev, ev.load_streaming_model, args.ckpt, which=args.which, device=device,
+                                 hyena_backend=backend, g5_router_compat=bool(args.g5_router_compat))
+    ev.apply_model_arch_overrides(model, override_arch1=args.override_arch1,
+                                  override_arch2=args.override_arch2,
+                                  override_causal_best=args.override_causal_best)
+    if "g65_dustbin" in meta:
+        g._check_dustbin(model, meta["g65_dustbin"])
+    return model.requires_grad_(False), meta
+
+
 def certify_runner(ev, root, argv, controller=None):
     """Run fresh end-to-end gates, including native J/F and HMM scoring."""
     from gb300_speedup_lab.walnut_h4k4_lab import run_g63b_certify_128m_ckpt as cert
@@ -726,17 +751,15 @@ def certify_runner(ev, root, argv, controller=None):
 
     files = hashes()
     with cert._cpu_threads():
-        cpu, meta = ev.load_streaming_model(args.ckpt, which=args.which, device="cpu", hyena_backend="pytorch")
-        cpu.requires_grad_(False)
+        cpu, meta = _cert_student(ev, args, "cpu", "pytorch")
         norm = args.rgb_norm
         if norm == "auto":
             norm = "minus1_1" if meta["ckpt_rgb_norm"] == "minus1_1" else "imagenet"
         video, _ = tasks[0].build_inputs()
         gate2 = _causal_gate(ev, cpu, video, norm if args.imagenet_norm else "none", controller)
         del cpu
-        student, _ = ev.load_streaming_model(args.ckpt, which=args.which, device=device, hyena_backend="triton")
+        student, _ = _cert_student(ev, args, device, "triton")
         # Reuse G66B's 64-query raw mask/occ/QM comparison and cross-video reset probe.
-        student.requires_grad_(False)
         parity = cert._stream_case(g, student, args.img_size, getattr(ev.torch, args.dtype), controller=controller)
         del student
         common = [*argv, "--datasets", "davis2017", "--device", str(device),

@@ -1,6 +1,7 @@
 """Release and end-to-end checks for the G63A streaming accelerator."""
 from __future__ import annotations
 
+from collections import Counter
 import hashlib
 import importlib.util
 import json
@@ -15,7 +16,7 @@ with pytest.MonkeyPatch.context() as _paths:
     _repo = Path(__file__).resolve().parents[3]
     _paths.syspath_prepend(str(_repo))
     if importlib.util.find_spec("second_opt") is None:
-        _paths.syspath_prepend(str(_repo.parent / "cache/walnut_pr2j_v7_src/src"))
+        _paths.syspath_prepend(str(_repo.parent / "cache/walnut_pr2k_src/src"))
     from gb300_speedup_lab.walnut_h4k4_lab import g63a_pr2i_w24_soup7_streaming_eval_accel_sm103 as g
 
 
@@ -54,8 +55,9 @@ def test_source_identity_and_live_policy(upstream, monkeypatch):
     src = g._source()
     assert g._COMMIT == "b920b5e87d2b0d5c9c77d8aea907c2b636063322"
     actual = g.verify_pr2i_hashes(allow_live_repo=True)
-    assert g._TREE == "2dfa7c4d5254541ca633885d67c143ac11f7792c0b37a2d69cefd4358c19152a"
+    assert g._TREE == "b287200ee57a688a43e53c6f096d4f96b1e885e186a3fbd01694b05c7a05bd03"
     assert actual["eval_vos_streaming"] == "5770aa780eaa3d3cb1e9efdd30f77078660c4b641cfb8a926ad8e0192905903c"
+    assert actual["second_opt.vos.models"] == "2b6c6e1c5b0dcc1c9b0b5d8ff082158a0c1e78cef88904b4db8ec1036bb485e9"
     assert len(actual) == 103
     for file in (src / "second_opt").rglob("*"):
         if file.suffix in (".py", ".cu"):
@@ -219,6 +221,43 @@ def test_mask_iou_and_fp8_measurements():
         g._parity(a, (right * float("nan"), None, None), "fp8_fast")
 
 
+def test_hygiene_clean_tracked_checkout(monkeypatch, tmp_path):
+    import subprocess
+
+    def git(*args):
+        return subprocess.check_output(["git", "-c", "user.name=Test", "-c", "user.email=test@example.org",
+                                        *args], cwd=tmp_path, text=True)
+
+    module = tmp_path / g._MODULE.name
+    tests = tmp_path / "tests" / ("test_" + module.name)
+    tests.parent.mkdir()
+    module.write_text(g._MODULE.read_text())
+    tests.write_text(Path(__file__).read_text())
+    git("init", "-q")
+    git("add", ".")
+    git("commit", "-qm", "fixture")
+    assert len(git("ls-files").splitlines()) == 2
+    monkeypatch.setattr(g, "_MODULE", module)
+    monkeypatch.setattr(g, "_REPO", tmp_path)
+    monkeypatch.setattr(g, "_WORK", tmp_path / "work")
+    assert not g._hygiene()["git_diff"]
+    tests.write_text("import unexpected_package")
+    with pytest.raises(RuntimeError, match="diff="):
+        g._hygiene()
+    git("add", ".")
+    git("commit", "-qm", "bad import")
+    with pytest.raises(RuntimeError, match="unexpected_package"):
+        g._hygiene()
+    git("checkout", "-q", "HEAD~1")
+    stale = tmp_path / "stale.pyc"
+    stale.touch()
+    try:
+        with pytest.raises(RuntimeError, match="stale.pyc"):
+            g._hygiene()
+    finally:
+        stale.unlink()
+
+
 def test_release_report_if_present(upstream):
     assert g._VERSION == "v5"
     if not g.BENCH_JSON.is_file():
@@ -230,14 +269,15 @@ def test_release_report_if_present(upstream):
     hashes = g.files_sha256()
     assert hashes["g71c"] == g._sha(g._MODULE.parent / "g71c_teacher_g1_objbank_ic2_sm103.py")
     if report["version"] == "v4":
-        # Pin the entire pre-PR-2J-v7 report and check all unchanged inputs.
+        # Pin the entire pre-PR-2K report and check all unchanged inputs.
         assert hashlib.sha256(raw).hexdigest() == "8565f4f4901dd3c1464ac0994e54a47cd4ada5795687098759b3800f3462aa08"
         archived = report["files_sha256"]
         assert archived.keys() == hashes.keys() - {"g71c"}
         assert {k for k in archived if archived[k] != hashes[k]} == {
             "module", "tests", "eval_vos_streaming", "second_opt.vos.attention_3d", "second_opt.vos.data",
             "second_opt.vos.ema_clip", "second_opt.vos.self_kd", "second_opt.vos.train_vos",
-            "second_opt.vos.vos_aug_triton",
+            "second_opt.vos.vos_aug_triton", "second_opt.vos.models", "second_opt.vos.object_bank_v1",
+            "second_opt.vos.graft_harness", "second_opt.vos.loss_kernels_q4",
         }
     else:
         assert report["version"] == g._VERSION
@@ -529,7 +569,7 @@ def test_soup_config_guards(soup, monkeypatch, guard):
     elif guard == "asym_kv_min_hw":
         for block in attention:
             monkeypatch.setattr(block.mixer, guard, 64)
-    # A short causal clip bounds PR-2I's explicit quadratic attention masks.
+    # A short causal clip bounds PR-2K's explicit quadratic attention masks.
     window = 4 if "causal" in guard else 24
     ad, run = g._window(ev, model, window, 768, 3, False, attached=True)
     ref = run()
@@ -703,6 +743,21 @@ def test_exact_eager_fft_matches_native_and_reduces_peak(soup, batch, length):
         assert torch.equal(ref.view(torch.int16), out.view(torch.int16))
 
 
+@torch.inference_mode()
+def test_exact_stem_preserves_native_batches(soup):
+    _, model = soup
+    gen = torch.Generator(device="cuda").manual_seed(72)
+    frames = torch.randn(6, 1, 3, 768, 768, device="cuda", generator=gen)
+    with torch.autocast("cuda", dtype=torch.bfloat16, cache_enabled=False):
+        native = model.encode_rgb_stem_2d
+        for include_f2 in (False, True):
+            ref = native(frames, include_f2=include_f2)
+            with g.install_pr2i_w24_streaming_eval_accel(model):
+                assert "encode_rgb_stem_2d" not in vars(model)
+                out = model.encode_rgb_stem_2d(frames, include_f2=include_f2)
+                torch.testing.assert_close(out, ref, rtol=0, atol=0)
+
+
 def test_small_stem_misses(soup):
     _, model = soup
     with torch.inference_mode(), torch.autocast("cuda", dtype=torch.bfloat16):
@@ -828,7 +883,7 @@ def test_real_soup_gpu1(soup, request):
 def test_g63a_v5_1_defaults_and_validation(upstream):
     _, models = upstream
     assert g._VERSION == "v5"
-    assert g._REVISION == "v5.2"
+    assert g._REVISION == "v5.3"
     import inspect
     sig = inspect.signature(g.install_pr2i_w24_streaming_eval_accel)
     assert sig.parameters["max_graphs"].default == 4
@@ -1215,7 +1270,8 @@ def test_g71c_soup_bank_graph(soup, monkeypatch, suppress_first):
             for key, value in vars(bare["objbank_next_state"]).items():
                 current = getattr(first["objbank_next_state"], key)
                 if isinstance(value, torch.Tensor):
-                    torch.testing.assert_close(current, value, rtol=0, atol=0)
+                    torch.testing.assert_close(current, value, rtol=0, atol=0,
+                                               msg=lambda diff: f"{key} {diff}")
                 else:
                     assert current == value
 
@@ -1256,3 +1312,324 @@ def test_g71c_soup_g1_w24(soup):
     ms = {k: statistics.median(v) for k, v in times.items()}
     print("W24 1024 DAVIS strict exact, median ms", ms,
           "G1 speedup", ms["off"] / ms["on"], "total", ms["bare"] / ms["on"])
+
+
+def _simulate_stem(ev, n, capacity, window=24):
+    class Cache(g._BeladyStem, ev._VideoRGBStemCache):
+        pass
+
+    uses = g._spread_uses(ev._evenly_spread_indices, n, [0], window, 1)
+    new = Cache(uses=uses, capacity=capacity, pinned_indices=[0])
+    lru = ev._VideoRGBStemCache(capacity=capacity, pinned_indices=[0])
+    data = torch.randn(n, 11, generator=torch.Generator().manual_seed(72))
+    retained = []
+
+    def storage(cache):
+        # Deduplicate allocations, counting even dead rows retained by a slice.
+        return sum({x.untyped_storage().data_ptr(): x.untyped_storage().nbytes()
+                    for row in cache._entries["a"].values() for x in row}.values())
+
+    def read(cache, ids):
+        cache.clear_step_f2()
+        missing = [i for i in ids if not cache.has_frame("a", i)]
+        # No encode may consume a future image, even if its index is scheduled.
+        assert max(missing) <= now
+        encoded = [x.contiguous() for x in data[missing].split((3, 4, 4), 1)]
+        for row, i in enumerate(missing):
+            cache.put_triplet("a", i, *(x[row] for x in encoded), protected=set(ids))
+        return torch.stack([torch.cat(cache.get_triplet("a", i)) for i in ids])
+
+    for now in range(1, n):
+        hist = ev._evenly_spread_indices(now - 1, window - 2, spread_v2=True)
+        ids = [0, *(i + 1 for i in hist), now]
+        expected = read(lru, ids)
+        actual = read(new, ids)
+        assert torch.equal(expected.view(torch.int32), actual.view(torch.int32))
+        assert torch.equal(actual, data[ids])
+        assert max(new._entries["a"]) == now and len(new._entries["a"]) <= capacity
+        if now >= capacity * 2 and now % 20 == 0:
+            assert storage(new) == capacity * data[0].nbytes
+            retained.append((storage(lru), storage(new)))
+    return lru.misses, new.misses, retained
+
+
+@pytest.mark.parametrize("capacity", [64, 128])
+def test_spread_v2_misses_and_storage(upstream, capacity):
+    ev, _ = upstream
+    totals = [_simulate_stem(ev, n, capacity) for n in (200, 400, 600, 800, 1000)]
+    old = sum(x for x, _, _ in totals)
+    new = sum(y for _, y, _ in totals)
+    retained = [pair for _, _, samples in totals for pair in samples]
+    before, after = map(sum, zip(*retained))
+    print("spread-v2 W24", capacity, [(x, y) for x, y, _ in totals], "miss saving", 1-new/old,
+          "retained bytes/sample", before/len(retained), after/len(retained), "saving", 1-after/before)
+    # At 1000 frames both capacities reach the audit target. Shorter clips
+    # can exceed it, so enforce a floor on aggregate savings.
+    assert 1-new/old >= .30
+    last_old, last_new, _ = totals[-1]
+    assert .30 <= 1 - last_new / last_old <= .45
+    assert 1-after/before >= .49
+
+
+@pytest.mark.parametrize("side", [64, 72])
+@torch.inference_mode()
+def test_spatial_hyena_across_lengths(soup, side):
+    _, model = soup
+    mx = model.blocks[0].mixer
+    size = 16 * side
+    from second_opt.vos import hyena_nd
+
+    original = mx._eval_filter_cache
+    native_fft = hyena_nd._hyena640_fftconv2d_fwd_op
+    timings = []
+    with g.install_pr2i_w24_streaming_eval_accel(model, allow_cuda_graphs=False) as lease, \
+            torch.autocast("cuda", dtype=torch.bfloat16, cache_enabled=False):
+        state = lease.state
+        spatial = state.spatial_filters
+        counts = state.counters
+        for t in (4, 8, 16, 24):
+            x = torch.randn(1, t, side, side, mx.d_in, device="cuda", dtype=torch.bfloat16)
+
+            def cold():
+                # Disable the native joint cache and restore its unpatched FFT.
+                with g.patch.object(mx, "_eval_filter_cache_enabled", False), \
+                        g.patch.object(hyena_nd, "_hyena640_fftconv2d_fwd_op", native_fft):
+                    return mx(x)
+
+            ref = cold()
+            prior_hits = counts["spatial_hits"]
+            with g._engines(model, size, state.stages, [], counts, eager_cache={}, spatial=spatial):
+                out = mx(x)
+                assert torch.equal(out.view(torch.int16), ref.view(torch.int16))
+                assert counts["spatial_builds"] == 1
+                assert counts["spatial_hits"] - prior_hits == int(t != 4)
+                assert len(spatial) == (1 if side == 64 else 2)
+                assert all(key[2:4] == (2*side, 2*side) for key in spatial)
+                # Paired full mixer times, including temporal synthesis on both arms.
+                samples = [[], []]
+                for i in range(6):
+                    for arm in (i % 2, 1 - i % 2):
+                        mx._eval_filter_cache.clear()
+                        start, stop = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+                        start.record()
+                        if arm:
+                            mx(x)
+                        else:
+                            cold()
+                        stop.record()
+                        stop.synchronize()
+                        samples[arm].append(start.elapsed_time(stop))
+                timings.append(tuple(statistics.median(v) for v in samples))
+            assert mx._eval_filter_cache is original
+        a, b = map(sum, zip(*timings))
+        print("HyenaND", size, "cold / spatial ms", timings, "speedup", a/b)
+    assert not spatial and mx._eval_filter_cache is original
+
+
+@torch.inference_mode()
+def test_spatial_invalidation_on_weight_mutation(soup):
+    _, model = soup
+    mx = model.blocks[0].mixer
+    weight = mx.kernel_gen.out_linear.weight
+    with g.install_pr2i_w24_streaming_eval_accel(model, allow_cuda_graphs=False) as lease, \
+            torch.autocast("cuda", dtype=torch.bfloat16):
+        spatial = lease.state.spatial_filters
+        x = torch.randn(1, 5, 3, 1024, 1024, device="cuda")
+        pm = torch.ones(1, 1, 1024, 1024, device="cuda")
+        model(x[:, :4], pm, query_only_last_n=1)
+        key, = (k for k in spatial if k[:2] == g._spatial_signature(mx))
+        filt = spatial[key][0]
+        model(x, pm, query_only_last_n=1)
+        assert spatial[key][0] is filt
+        assert lease.stats()["spatial_hits"] == 4
+        # Increment the version without perturbing the shared Soup7 checkpoint.
+        weight.add_(0.)
+        model(x, pm, query_only_last_n=1)
+        assert key not in spatial
+        new_key, = (k for k in spatial if k[:2] == g._spatial_signature(mx))
+        assert spatial[new_key][0] is not filt
+        assert lease.stats()["spatial_builds"] == 8
+    assert not spatial
+
+
+@torch.inference_mode()
+def test_spread_real_stem_eviction_and_future_isolation(upstream):
+    ev, models = upstream
+    model = tiny(models)
+    frames = torch.randn(64, 1, 3, 64, 64)
+    altered = frames.clone()
+    altered[48:].normal_(std=100)
+
+    class Cache(g._BeladyStem, ev._VideoRGBStemCache):
+        pass
+
+    def run(cache, video, ids):
+        cache.clear_step_f2()
+        missing = [i for i in ids if not cache.has_frame("rgb", i)]
+        enc = model.encode_rgb_stem_2d(video[missing], include_f2=False)
+        for i, fi in enumerate(missing):
+            cache.put_triplet("rgb", fi, *(enc[k][i, 0] for k in ("f4_rgb", "x_rgb", "phi_in_n")),
+                              protected=set(ids))
+        return [torch.stack(rows) for rows in zip(*(cache.get_triplet("rgb", fi) for fi in ids))]
+
+    opts = dict(capacity=18, pinned_indices=[0])
+    uses = g._spread_uses(ev._evenly_spread_indices, 64, [0], 12, 1)
+    lru = ev._VideoRGBStemCache(**opts)
+    cache, changed = (Cache(uses=uses, **opts) for _ in range(2))
+    for now in range(1, 48):
+        ids = [0, *(i + 1 for i in ev._evenly_spread_indices(now - 1, 10, spread_v2=True)), now]
+        ref = run(lru, frames, ids)
+        actual = run(cache, frames, ids)
+        other = run(changed, altered, ids)
+        for a, b, c in zip(ref, actual, other, strict=True):
+            assert torch.equal(a.view(torch.int32), b.view(torch.int32))
+            assert torch.equal(b.view(torch.int32), c.view(torch.int32))
+    assert cache.misses == changed.misses < lru.misses
+
+
+@torch.no_grad()
+def test_spatial_hyena_shared_readout(upstream):
+    from second_opt.vos.hyena_nd import HyenaND3D
+
+    torch.manual_seed(42)
+    a, b = (HyenaND3D(64, film_mode="none", backend="pytorch",
+                      spatial_temporal_mode="2d_plus_1d_bidir").eval() for _ in range(2))
+    b.kernel_gen.out_linear.weight = a.kernel_gen.out_linear.weight
+    x = torch.randn(1, 4, 64, 64, 64)
+    spatial, counts = {}, Counter()
+    for mx in (a, b):
+        cache = g._SpatialFilters(mx, spatial, counts)
+        with g.patch.object(mx, "_eval_filter_cache_enabled", False):
+            ref = mx(x)
+        with g.patch.object(mx, "_eval_filter_cache", cache):
+            assert torch.equal(mx(x).view(torch.int32), ref.view(torch.int32))
+    assert counts == {"spatial_builds": 2}
+    with g.patch.object(b, "_eval_filter_cache", cache):
+        for builds, tensor in enumerate((b.mask.std_param, b.kernel_gen.coord_h,
+                                         b.kernel_gen.pos_linear.weight, b.shortcut), start=3):
+            tensor.add_(.01)
+            with g.patch.object(b, "_eval_filter_cache_enabled", False):
+                ref = b(x)
+            assert torch.equal(b(x).view(torch.int32), ref.view(torch.int32))
+            assert counts["spatial_builds"] == builds
+
+
+def test_belady_same_step_second_object(upstream):
+    ev, _ = upstream
+
+    class Cache(g._BeladyStem, ev._VideoRGBStemCache):
+        pass
+
+    prompts = [0, 5]
+    uses = g._spread_uses(ev._evenly_spread_indices, 400, prompts, 24, 1)
+    cache = Cache(uses=uses, capacity=64, pinned_indices=prompts)
+    data = torch.arange(400)
+    for now in range(1, 400):
+        cache.clear_step_f2()
+        for prompt in prompts:
+            if now <= prompt:
+                continue
+            history = ev._evenly_spread_indices(now - prompt - 1, 22, spread_v2=True)
+            ids = [prompt, *(prompt + 1 + i for i in history), now]
+            if now == 74:
+                assert (15 in ids) == (prompt == 5)
+                assert cache.has_frame("rgb", 15)
+            if now == 91 and prompt == 5:
+                assert 25 not in ids and 46 not in ids
+                assert {25, 46} <= cache.slots["rgb"].keys()
+                assert cache._next("rgb", 25, now) == 96
+                assert cache._next("rgb", 46, now) == 94
+            for fi in ids:
+                if not cache.has_frame("rgb", fi):
+                    cache.put_triplet("rgb", fi, data[fi], data[fi], data[fi], protected=set(ids))
+            assert [int(cache.get_triplet("rgb", fi)[0]) for fi in ids] == ids
+            assert len(cache.slots["rgb"]) <= 64
+        if now == 91:
+            assert cache.has_frame("rgb", 46) and not cache.has_frame("rgb", 25)
+
+
+@pytest.mark.parametrize("device,dtype", [("cpu", "float32"), ("cuda", "bfloat16")])
+@torch.inference_mode()
+def test_spread_v2_1000_frame_bitwise_logits(upstream, device, dtype):
+    ev, models = upstream
+    if device == "cuda":
+        if not torch.cuda.is_available():
+            pytest.skip("GB300 required")
+        assert torch.cuda.device_count() == 1 and torch.cuda.get_device_capability() == (10, 3)
+
+    torch.manual_seed(42)
+    model = tiny(models).to(device)
+    frames = torch.randint(256, (1000, 3, 32, 32), dtype=torch.uint8)
+    prompt = torch.zeros(1, 32, 32)
+    prompt[:, 8:24, 8:24] = 1
+    cfg = ev.SlidingWindowConfig(window_size=24, img_size=32, dtype=dtype, tta="none",
+                                 mem_policy="spread", stream_spread_v2=True)
+
+    def run(capacity, *, accelerated=False, belady=False):
+        ad = ev.SlidingWindowStreamingAdapter(model, cfg, device=device)
+        assert ad._use_amp == (device == "cuda")
+        video = g.SimpleNamespace(_use_device_frame_ring=False, _use_rgb_stem_cache=True,
+                                  _stem_cache=None, _stem_cache_capacity=capacity, _pinned_prompt_indices=(0,),
+                                  n_frames=len(frames), chunk_n=1, replay_mem_map=None)
+        scope = g.install_pr2i_w24_streaming_eval_accel(model, mode="bf16_exact") if accelerated else g.nullcontext()
+        results = []
+        with scope, g.belady_stem_cache(ev) if belady else g.nullcontext():
+            assert "encode_rgb_stem_2d" not in vars(model)
+            ev._StreamingVideoRunner._ensure_video_caches_for_adapter(video, ad)
+            cache = video._stem_cache
+            assert isinstance(cache, g._BeladyStem) == belady
+            assert cache.capacity == capacity
+            if not accelerated:
+                assert type(cache) is ev._VideoRGBStemCache
+            assert ("encode_rgb_stem_2d" in vars(model)) == belady
+            ad.attach_video_caches(stem_cache=cache)
+
+            # Frame zero supplies the prompt. Every arm starts cold with
+            # [0, 1] and emits the same 999 query frames.
+            for now in range(1, len(frames)):
+                history = ev._evenly_spread_indices(now - 1, 22, spread_v2=True)
+                ids = [0, *(i + 1 for i in history), now]
+                if now == 77:
+                    view = next(iter(cache._entries.values()))
+                    expected = [12, 17, 22, 77] if capacity == 64 and not belady else [77]
+                    assert [i for i in ids if i not in view] == expected
+                cache.clear_step_f2()
+                results.append(ad._forward_windows_tta_batch(
+                    [[frames[i] for i in ids]], [prompt], adapters=[ad], n_new=1, slice_to_n_new=True,
+                    window_frame_ids_batch=[ids]))
+        assert "encode_rgb_stem_2d" not in vars(model)
+        # Compare all mask, occlusion and IoU predictions with one row per query.
+        outputs = [torch.stack(column).flatten(1) for column in zip(*results, strict=True)]
+        return torch.cat(outputs, dim=1), cache.misses
+
+    def exact(actual, oracle):
+        assert actual.dtype == oracle.dtype == torch.float32
+        assert torch.isfinite(actual).all()
+        assert torch.equal(actual.view(torch.int32), oracle.view(torch.int32))
+
+    threads = torch.get_num_threads()
+    torch.set_num_threads(1)
+    try:
+        # Both native oracles run before any accelerator lease or monkeypatch.
+        # PR-2K takes integer capacities. One slot per frame prevents eviction.
+        native, misses = run(64)
+        unlimited, unique = run(len(frames))
+        assert unique == len(frames)
+        default, count = run(64, accelerated=True)
+        assert count == misses == 11559
+        exact(default, native)
+        print(dtype, "1000 frames, bf16_exact vs native LRU64", count, "misses, 0.0 ULP")
+        for cap, expected in ((64, 8062), (128, 5312), (len(frames), unique)):
+            actual, count = run(cap, accelerated=True, belady=True)
+            assert count == expected
+            exact(actual, unlimited)
+            delta = (actual - native).abs()
+            peak = delta.max().item()
+            print(dtype, "Belady", cap, count, "misses, 0.0 ULP vs native cap=inf",
+                  "max abs vs native LRU64", peak, "frame 77", delta[76].max().item())
+            if device == "cpu":
+                assert 0 < delta[76].max().item() <= peak <= 5e-6
+            else:
+                assert peak == 0.0166015625
+    finally:
+        torch.set_num_threads(threads)

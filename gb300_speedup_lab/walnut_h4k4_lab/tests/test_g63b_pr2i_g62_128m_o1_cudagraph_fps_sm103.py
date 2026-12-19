@@ -1,4 +1,4 @@
-"""G63B v3 release tests against the PR-2J-v7 patched sources."""
+"""G63B v3 release tests against the PR-2K patched sources."""
 from __future__ import annotations
 
 import hashlib
@@ -13,7 +13,7 @@ import torch
 
 with pytest.MonkeyPatch.context() as _imports:
     if importlib.util.find_spec("second_opt") is None:
-        _imports.syspath_prepend(str(Path(__file__).resolve().parents[4] / "cache/walnut_pr2j_v7_src/src"))
+        _imports.syspath_prepend(str(Path(__file__).resolve().parents[4] / "cache/walnut_pr2k_src/src"))
     from gb300_speedup_lab.walnut_h4k4_lab import g63b_pr2i_g62_128m_o1_cudagraph_fps_sm103 as g
 
 
@@ -219,6 +219,8 @@ def test_fingerprints_and_report_if_current():
             "module", "tests", "g28", "g62", "g62_tests", "attention_3d", "self_kd", "eval_vos_streaming",
             "second_opt.vos.attention_3d", "second_opt.vos.data", "second_opt.vos.ema_clip",
             "second_opt.vos.self_kd", "second_opt.vos.train_vos", "second_opt.vos.vos_aug_triton",
+            "q4", "second_opt.vos.models", "second_opt.vos.loss_kernels_q4",
+            "second_opt.vos.object_bank_v1", "second_opt.vos.graft_harness",
         }
     else:
         assert row["version"] == "v3" and row["files_sha256"] == hashes
@@ -296,18 +298,21 @@ def test_freeze_and_post_prompt_carry():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires GPU1")
-def test_controller_bf16_replay_and_slot_alignment():
+@pytest.mark.parametrize("recent", [0, 2])
+def test_controller_bf16_replay_and_slot_alignment(recent):
     model = g._student("cuda", 256).eval()
     frames, mask = g._video(256, 32, torch.bfloat16, 2, "cuda", 59)
-    options = dict(g.FULL_CONTROLLER, min_commit_qual=0.)
+    options = dict(g.FULL_CONTROLLER, min_commit_qual=0., protect_recent=recent)
     with (g.PR2ICUDAGraph128MStreamer(model, **options) as graph,
           g.PR2ICUDAGraph128MStreamer(model, **options, cuda_graph=False) as eager):
         for s in (graph, eager):
             s.reset(frames[0], mask)
             assert sum(e.qm_seed.nbytes for e in s._engines) == 2 * 8192
             assert sum(e.ic2_slots.nbytes for e in s._engines) == 2 * 7280
-        for frame in frames[1:]:
+        for t, frame in enumerate(frames[1:], 1):
             a, b = eager.step(frame), graph.step(frame)
+            if recent and t > recent:
+                assert graph.fifo_step[:, -3:].tolist() == [[t-2, t-1, t]] * 2
             assert all(torch.equal(a[k], b[k]) for k in g._LOGITS)
             for i, (left, right) in enumerate(zip(eager._engines, graph._engines, strict=True)):
                 assert torch.equal(left.ic2_slots, right.ic2_slots)
@@ -327,11 +332,11 @@ def test_rejects_changed_grad_flags_between_episodes():
 
 
 @pytest.mark.parametrize("aligned", [True, False])
-@pytest.mark.parametrize("fault", ["occupancy_and_carry", "features"])
+@pytest.mark.parametrize("fault", ["occupancy_and_carry", "features", "final_mask"])
 def test_nonfinite_query_cannot_poison_next_frame(aligned, fault):
     student = g._student("cpu", 64).eval()
     frames, mask = g._video(64, 3, torch.float32, 1, "cpu", 123)
-    options = dict(g.FULL_CONTROLLER, ic2_slot_aligned=aligned, min_commit_qual=0. if aligned else .12)
+    options = dict(g.FULL_CONTROLLER, ic2_slot_aligned=aligned, min_commit_qual=0.)
     with g.PR2ICUDAGraph128MStreamer(student, **options) as stream:
         stream.reset(frames[0], mask)
         stream.step(frames[1])
@@ -342,7 +347,7 @@ def test_nonfinite_query_cannot_poison_next_frame(aligned, fault):
             assert engine.ic2_slots.numel() == 1820
             assert engine.ic2_slots.count_nonzero() > 0
             state["slots"] = engine.ic2_slots
-            state["timestamps"] = stream.fifo_step
+        state["timestamps"] = stream.fifo_step
         state["qm"] = engine.qm_state
         prior = {k: v.clone() for k, v in state.items()}
 
@@ -352,7 +357,15 @@ def test_nonfinite_query_cannot_poison_next_frame(aligned, fault):
         def poison_carry(_module, _inputs, out):
             return (*out[:2], torch.full_like(out[2], float("nan")), *out[3:])
 
-        if fault == "occupancy_and_carry":
+        if fault == "final_mask":
+            def bad_pixel(_module, _inputs, out):
+                out[..., 0, 0] = float("nan")
+                return out
+
+            with student.decoder.s2_convex_up.register_forward_hook(bad_pixel):
+                rejected = stream.step(frames[2])
+                assert rejected["mask_logits"].isnan().sum() == 1
+        elif fault == "occupancy_and_carry":
             with (student.decoder.occ_head.register_forward_hook(poison),
                   student.qm_refiner.register_forward_hook(poison_carry)):
                 rejected = stream.step(frames[2])
@@ -418,3 +431,155 @@ def test_nan_rgb_query_and_four_clean_frames(device):
         stream.reset(frames[0], prompt)
         for frame, expected in zip(frames[1:], masks, strict=True):
             assert torch.equal(stream.step(frame.nan_to_num())["mask_logits"], expected)
+
+
+@pytest.mark.parametrize("size", [512, 1024])
+@pytest.mark.parametrize("ref_tokens", [256, 1024, 4096])
+def test_stream_native_dustbin(size, ref_tokens):
+    from gb300_speedup_lab.walnut_h4k4_lab.tests.test_g28_128m_o1_stream_sm103 import _check_native_dustbin
+
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    policy = dict(scale_norm_dustbin=True, dustbin_ref_tokens=ref_tokens)
+    student = g._student(device, size, **policy).eval()
+    with g.PR2ICUDAGraph128MStreamer(student, cuda_graph=False) as eager:
+        assert eager.dustbin == policy
+        _check_native_dustbin(eager._engine, size, ref_tokens)
+        if device == "cuda":
+            frames, mask = g._video(size, 16, torch.bfloat16, 1, device, g._SEED)
+            with g.PR2ICUDAGraph128MStreamer(student, cuda_graph=True) as graph:
+                assert graph.dustbin == policy
+                eager.reset(frames[0], mask)
+                graph.reset(frames[0], mask)
+                for frame in frames[1:]:
+                    left, right = eager.step(frame), graph.step(frame)
+                    assert all(g._bitwise(left[k], right[k]) for k in g._LOGITS)
+                assert graph.replays == 16
+        student.mid_corr_block.mf_bank.dustbin_ref_tokens += 1
+        with pytest.raises(RuntimeError, match="student changed"):
+            eager.reset(torch.zeros(1, 3, size, size, device=device), torch.ones(1, 1, size, size, device=device))
+
+
+def test_mid_mask_nan_query_two_and_four_clean_queries():
+    with torch.random.fork_rng(devices=[]):
+        torch.random.default_generator.manual_seed(124)
+        student = g._student("cpu", 64).eval()
+    frames, mask = g._video(64, 6, torch.float32, 1, "cpu", 123)
+
+    def one_nan(_module, _inputs, out):
+        out[0, 0] = float("nan")
+        return out
+
+    with g.PR2ICUDAGraph128MStreamer(student, **g.FULL_CONTROLLER) as stream:
+        stream.reset(frames[0], mask)
+        stream.step(frames[1])
+        engine = stream._engine
+        mf = engine.mf_state
+        protected = (mf.k_bank, mf.m_bank, mf.step_bank, mf.conf_bank, engine.ic2_slots, engine.qm_state)
+        before = [x.clone() for x in protected]
+        with student.mid_corr_block.mf_bank.mid_mask_head.register_forward_hook(one_nan):
+            stream.step(frames[2])
+        assert engine._last_q.item() == 0
+        for old, new in zip(before, protected, strict=True):
+            assert torch.equal(old, new)
+        assert torch.isfinite(engine.gdn2_states[5]).all()
+        for frame in frames[3:]:
+            assert torch.isfinite(stream.step(frame)["mask_logits"]).all()
+            assert torch.isfinite(mf.m_bank).all()
+            assert torch.isfinite(engine.gdn2_states[5]).all()
+            for state in engine.hyena_states.values():
+                assert torch.isfinite(state.hist_ring).all() and torch.isfinite(state.h_ring_blc).all()
+
+
+def test_dustbin_policy_strict_and_immutable_after_reset():
+    settings = dict(scale_norm_dustbin=True, dustbin_ref_tokens=256)
+    student = g._student("cpu", 64, **settings).eval()
+    assert g._dustbin_policy(student) == settings
+    frames, mask = g._video(64, 1, torch.float32, 1, "cpu", 123)
+    mods = (student.anchor_cv_in, student.mid_corr_block.mf_bank)
+    with g.PR2ICUDAGraph128MStreamer(student) as stream:
+        stream.reset(frames[0], mask)
+        for key, changed in (("dustbin_ref_tokens", 4096), ("scale_norm_dustbin", False)):
+            for mod in mods:
+                setattr(mod, key, changed)
+            with pytest.raises(RuntimeError, match="student changed"):
+                stream.step(frames[1])
+            assert stream.step_idx == 1
+            for mod in mods:
+                setattr(mod, key, settings[key])
+        stream.step(frames[1])
+    for invalid in (float("nan"), 1, "off", None):
+        mods[0].scale_norm_dustbin = invalid
+        with pytest.raises(ValueError, match="scale_norm_dustbin"):
+            g._dustbin_policy(student)
+        with pytest.raises(ValueError, match="scale_norm_dustbin"):
+            g._student("cpu", 64, scale_norm_dustbin=invalid)
+
+
+def test_clean_export_roundtrips_nondefault_dustbin():
+    policy = dict(scale_norm_dustbin=True, dustbin_ref_tokens=256)
+    clean, cert = g.export_clean_student(size=64, **policy)
+    assert g._dustbin_policy(clean) == cert["dustbin"] == policy
+    assert cert["bitwise_max_abs"] == 0.
+
+
+def test_protect_recent_validated_and_frozen():
+    model = g._student("cpu", 64).eval()
+    frames, mask = g._video(64, 1, torch.float32, 1, "cpu", 8)
+    for invalid in (True, False, -1, 14, 2., "2"):
+        with pytest.raises(ValueError, match="protect_recent"):
+            g.build_pr2i_128m_o1_cudagraph_streamer(model, protect_recent=invalid)
+    with g.build_pr2i_128m_o1_cudagraph_streamer(model, protect_recent=2) as stream:
+        stream.reset(frames[0], mask)
+        assert stream._engine.cfg.protect_recent == 2
+        object.__setattr__(stream._engine.cfg, "protect_recent", 0)
+        with pytest.raises(RuntimeError, match="protect_recent"):
+            stream.step(frames[1])
+        assert stream.step_idx == 1
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="requires GPU1"))])
+def test_protect_recent_zero_matches_implicit_baseline_through_wrap(device):
+    model = g._student(device, 64).eval()
+    frames, mask = g._video(64, 21, torch.float32, 1, device, 8)
+    opts = dict(kv_policy="transformed_age_qual", zero_copy_kv=True, min_commit_qual=0.)
+    with (g.PR2ICUDAGraph128MStreamer(model, **opts) as baseline,
+          g.PR2ICUDAGraph128MStreamer(model, **opts, protect_recent=0) as explicit):
+        for t, frame in enumerate(frames):
+            a, b = [s.step(frame) if t else s.reset(frame, mask) for s in (baseline, explicit)]
+            assert all(torch.equal(a[key], b[key]) for key in g._LOGITS)
+            if t:
+                assert torch.equal(baseline.fifo_step, explicit.fifo_step)
+
+
+@pytest.mark.parametrize("bad", [
+    None, {}, {"overrides": []},
+    dict(scale_norm_dustbin=0, dustbin_ref_tokens=1024),
+    dict(scale_norm_dustbin=False, dustbin_ref_tokens=True),
+    dict(scale_norm_dustbin=False, dustbin_ref_tokens=1024, extra=1),
+    dict(scale_norm_dustbin=False, dustbin_ref_tokens=1024, overrides={}),
+    dict(scale_norm_dustbin=False, dustbin_ref_tokens=1024, overrides={"mf": None}),
+    dict(scale_norm_dustbin=False, dustbin_ref_tokens=1024,
+         overrides={"mf": dict(scale_norm_dustbin=True, dustbin_ref_tokens=0)}),
+    dict(scale_norm_dustbin=False, dustbin_ref_tokens=1024,
+         overrides={"mf": dict(scale_norm_dustbin=False, dustbin_ref_tokens=1024)}),
+])
+def test_invalid_serialized_dustbin_rejected(bad):
+    state = torch.nn.Linear(1, 1).state_dict()
+    state._metadata[""]["g65_dustbin"] = bad
+    with pytest.raises(ValueError, match="dustbin"):
+        g._checkpoint_dustbin({}, state)
+
+
+def test_dustbin_declarations_and_modules_must_match():
+    model = g._student("cpu", 64)
+    state = model.state_dict()
+    base = g._dustbin_policy(model)
+    policy = dict(base, overrides={"missing": g._dustbin_settings(True, 256)})
+    state._metadata[""]["g65_dustbin"] = policy
+    with pytest.raises(ValueError, match="unknown dustbin"):
+        g._restore_dustbin(model, g._checkpoint_dustbin({}, state))
+    with pytest.raises(ValueError, match="conflicting checkpoint"):
+        g._checkpoint_dustbin({"dustbin_policy": base}, state)
+    with pytest.raises(ValueError, match="model_config"):
+        g._checkpoint_dustbin({"model_config": dict(base, dustbin_ref_tokens=256)}, state)

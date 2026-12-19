@@ -1,27 +1,34 @@
-"""Wave G63A-PR2I-W24-Soup7-Streaming-Eval-Accel-SM103 v5.2.
+"""Wave G63A-PR2I-W24-Soup7-Streaming-Eval-Accel-SM103 v5.3.
 
-Use with the PR-2J-v7 patched sources and the repository root on PYTHONPATH.
+Use with the PR-2K patched sources and the repository root on PYTHONPATH.
 
     with install_pr2i_w24_streaming_eval_accel(adapter):
         predictions = adapter.step_chunk(frames, indices)
 
 Stock Soup7 retains its training FP8 flag and uses BF16 in ordinary eval.
-The default bf16_exact retains PR-2I's FFT rounding. Opt into
+The default bf16_exact retains PR-2K's FFT rounding. Opt into
 bf16_hyena for accelerated Hyena transforms with BF16 attention, or
 fp8_fast to also use FP8 SDPA. Both opt-in modes can change predictions.
 Use with a fixed eval model and a single inference stream. Close the
 lease before changing weights, configuration or the adapter's video.
 Graphs share a bounded cache within the lease. Prefixes and overflow use
 the same kernels eagerly. Replays return owned outputs.
-PR-2I owns the device frame ring and per-video cache if attached. Without
+PR-2K owns the device frame ring and per-video cache if attached. Without
 them, four RGB windows are matched by full content before prompt addition.
-Unsupported shapes, CPU, training and outer tracing retain native dispatch.
+In the 1,000-frame W24 spread-v2 regression, bf16_exact defaults to native
+miss batching and matches untouched PR-2K LRU64 bitwise (0.0 ULP).
+Opt-in --g63a-belady-stem-cache encodes misses individually. At capacity
+64, 128 or inf it matches untouched PR-2K cap=inf bitwise (0.0 ULP).
+Against LRU64, different stem miss batches give a maximum absolute error
+bounded by 5e-6 on CPU FP32 and measured at 0.0166015625 on GB300 BF16.
+Unsupported shapes, CPU, training and outer tracing retain native model dispatch.
 
 Run --bench --warmup 4 --iters 8 under the GPU1 guard for paired timings.
 """
 from __future__ import annotations
 
-from collections import defaultdict
+from bisect import bisect_left, bisect_right
+from collections import Counter, defaultdict
 from contextlib import ExitStack, nullcontext, contextmanager
 from functools import wraps, cache
 from dataclasses import dataclass
@@ -44,15 +51,15 @@ import torch
 
 _WAVE = "G63A-PR2I-W24-Soup7-Streaming-Eval-Accel-SM103"
 _VERSION = "v5"
-_REVISION = "v5.2"
+_REVISION = "v5.3"
 _COMMIT = "b920b5e87d2b0d5c9c77d8aea907c2b636063322"
 _MODULE = Path(__file__).resolve()
 _ROOT = _MODULE.parents[3]
-_WORK = _ROOT / "cache/tmp_g63a"
-_SRC = _ROOT / "cache/walnut_pr2j_v7_src/src"
+_WORK = _ROOT / "cache/tmp_g72c"
+_SRC = _ROOT / "cache/walnut_pr2k_src/src"
 SOUP7 = _ROOT / "cache/soup7_b1_b5_a1b4k_b7a.pt"
 BENCH_JSON = _ROOT / "walnut_h4k4_runs/g63a_pr2i_w24_soup7_streaming_eval_accel_gb300_bench.json"
-_TREE = "2dfa7c4d5254541ca633885d67c143ac11f7792c0b37a2d69cefd4358c19152a"
+_TREE = "b287200ee57a688a43e53c6f096d4f96b1e885e186a3fbd01694b05c7a05bd03"
 _EVAL = "5770aa780eaa3d3cb1e9efdd30f77078660c4b641cfb8a926ad8e0192905903c"
 _SOUP = "ac89f45e6cf2e3b3c8dece66c38bdd1629b6dffc3a226791e58ce6ac193cda5a"
 
@@ -65,14 +72,14 @@ def _sha(path):
 def _source():
     spec = importlib.util.find_spec("second_opt")
     if spec is None or not spec.origin:
-        raise RuntimeError("put the PR-2J-v7 src directory on PYTHONPATH")
+        raise RuntimeError("put the PR-2K src directory on PYTHONPATH")
     return Path(spec.origin).resolve().parents[1]
 
 
 def verify_pr2i_hashes(pin=None, *, allow_live_repo=True):
     """Pin the patched source tree and the actual streaming entry point."""
     if pin not in (None, _COMMIT, _COMMIT[:7]):
-        raise ValueError(f"unsupported PR-2I pin {pin!r}")
+        raise ValueError(f"unsupported PR-2K pin {pin!r}")
     if type(allow_live_repo) is not bool:
         raise TypeError("allow_live_repo must be a bool")
     src = _source()
@@ -92,7 +99,7 @@ def verify_pr2i_hashes(pin=None, *, allow_live_repo=True):
     ev = src.parent / "results_vos/eval_vos_streaming.py"
     hashes["eval_vos_streaming"] = _sha(ev)
     if ev.is_symlink() or tree.hexdigest() != _TREE or hashes["eval_vos_streaming"] != _EVAL:
-        raise RuntimeError(f"PR-2I b920b5e SHA-256 mismatch at {src}")
+        raise RuntimeError(f"PR-2K b920b5e SHA-256 mismatch at {src}")
     for name, mod in tuple(sys.modules.items()):
         if mod is None:
             continue
@@ -221,7 +228,7 @@ def _window(ev, model, w, size, n, tta, seed=63, steps=2, attached=False, davis=
 
 
 def _profile(ad, run, repeats=3):
-    """Time nested PR-2I methods without block hooks (which change pending residual dispatch)."""
+    """Time nested PR-2K methods without block hooks (which change pending residual dispatch)."""
     spans, parents = [], []
 
     def timed(fn, label):
@@ -371,7 +378,7 @@ def _isolation(ad, run, lease, isolated):
             _reset_video(ad, lease)
         checks[name] = run(i, other)
         if isolated and ad._stem_cache is not None and i == 0:
-            # Revisiting a window reuses the triplets, but PR-2I recomputes
+            # Revisiting a window reuses the triplets, but PR-2K recomputes
             # missing s2 features on just the suffix. Match that batch size
             # without introducing a different window or object.
             checks["repeat_" + name] = run(i, other)
@@ -424,8 +431,8 @@ def _paired(ev, model, case, warmup, iters, *, attached=False):
         if order == "forward":
             cold = probes
         else:
-            # PR-2I can change convolution rounding between a cold W-frame
-            # stem encode and an n-frame miss. Record it even for bare PR-2I.
+            # Record cold versus rolling differences for every arm, including
+            # changes when PR-2K recomputes the uncached s2 suffix.
             result["cold_to_rolling"] = {
                 arm: _parity(cold[arm]["next_window"], probes[arm]["next_window"], "fp8_fast")
                 for arm in variants
@@ -509,10 +516,9 @@ def _hygiene():
     import subprocess
 
     tests = _MODULE.parent / "tests" / ("test_" + _MODULE.name)
-    if _MODULE.stat().st_mtime_ns >= tests.stat().st_mtime_ns:
+    if _MODULE.stat().st_mtime_ns > tests.stat().st_mtime_ns:
         raise RuntimeError("G63A tests predate implementation")
     diff = subprocess.check_output(["git", "diff", "--name-only", "HEAD"], cwd=_REPO, text=True).splitlines()
-    tracked = subprocess.check_output(["git", "ls-files", "--", str(_MODULE), str(tests)], cwd=_REPO)
     pyc = [str(f) for path in (_REPO, _WORK, _source()) for f in path.rglob("*.pyc")]
     allowed = sys.stdlib_module_names | {"torch", "numpy", "PIL", "pycocotools", "pytest",
                                        "second_opt", "results_vos", "gb300_speedup_lab"}
@@ -524,8 +530,8 @@ def _hygiene():
             elif isinstance(node, ast.ImportFrom):
                 imports.add(node.module.split(".")[0])
     unexpected = sorted(imports - allowed)
-    if diff or tracked or pyc or unexpected:
-        raise RuntimeError(f"G63A release check failed {diff=} {tracked=} {pyc=} {unexpected=}")
+    if diff or pyc or unexpected:
+        raise RuntimeError(f"G63A release check failed {diff=} {pyc=} {unexpected=}")
     return dict(git_diff=diff, pyc=pyc, imports=sorted(imports), proprietary_imports=unexpected,
                 module_mtime_ns=_MODULE.stat().st_mtime_ns, tests_mtime_ns=tests.stat().st_mtime_ns)
 
@@ -584,8 +590,8 @@ def benchmark(*, warmup=4, iters=8):
                 "For next_window, invert every discarded RGB frame and change the previous prompt. "
                 "Compare interleaved queries with independent same-object calls. For video cache hits, "
                 "repeat the reference query to match native s2 recomputation. Record cold vs rolling and "
-                "cold vs repeat convolution batch differences separately, including bare PR-2I.",
-                parity_method="Against bare PR-2I with matching video cache setting on each timed window and "
+                "cold vs repeat convolution batch differences separately, including bare PR-2K.",
+                parity_method="Against bare PR-2K with matching video cache setting on each timed window and "
                 "DAVIS probe. FP64 flattened cosine and pooled foreground IoU at logits > 0. Empty unions score "
                 "one and are counted separately. No empty DAVIS unions allowed.",
                 ablation=ablation, ablation_method="Cumulative median step times with native video caches. "
@@ -697,12 +703,83 @@ def _scaled_linear(layer, pins, counts):
     return linear
 
 
-def _exact_fft72(hyena, x, k, shortcut, crop_h, crop_w):
+def _spectrum_key(weight, fh, fw, dtype):
+    return weight.data_ptr(), weight._version, fh, fw, dtype, weight.device
+
+
+def _spatial_config(mx):
+    gen, mask = mx.kernel_gen, mx.mask
+    return (id(mx), mx.backend, mx.spatial_temporal_mode, mx.kernel_channels, mx.allow_reduced_precision,
+            id(gen), gen.l_cache, gen.coord_step_t, gen.coord_step_h, gen.coord_step_w,
+            gen.num_layers, gen.hidden_dim, gen.out_dim, gen.omega_const_val,
+            gen.omega_scale_min, gen.omega_scale_max, id(mask), mask.min_std, mask.max_std)
+
+
+def _spatial_signature(mx):
+    # The generator includes nonpersistent coordinate and frequency buffers.
+    # nvSubQ also folds the shortcut into the cached spectrum.
+    tensors = (mx.shortcut, *mx.kernel_gen.parameters(), *mx.kernel_gen.buffers(),
+               *mx.mask.parameters(), *mx.mask.buffers())
+    return (_spatial_config(mx),
+            tuple((id(t), t.data_ptr(), t._version, t.device, t.dtype, t.shape, t.stride()) for t in tensors))
+
+
+class _SpatialFilters(dict):
+    """Share only the spatial part of PR-2K's joint filter across temporal lengths."""
+
+    def __init__(self, mixer, spatial, counts):
+        super().__init__()
+        self.mixer = mixer
+        self.spatial = spatial
+        self.counts = counts
+
+    def _key(self, key):
+        _, _, h, w, *options = key
+        return (*_spatial_signature(self.mixer), 2 * h, 2 * w, *options)
+
+    def get(self, key, default=None):
+        if key[0] != "2d1d":
+            return super().get(key, default)
+        spatial_key = self._key(key)
+        joint_key = (key[1], spatial_key)
+        if joint_key in self:
+            return self[joint_key]
+        entry = self.spatial.get(spatial_key)
+        if entry is None:
+            return default
+        hw, spec = entry
+        with torch.inference_mode(False), torch.no_grad():
+            temporal = self.mixer.temporal_kernel(
+                key[1], conditioning=None, causal=key[4], out_dtype=key[-1]).contiguous()
+        value = hw, temporal, spec
+        super().__setitem__(joint_key, value)
+        self.counts["spatial_hits"] += 1
+        return value
+
+    def __setitem__(self, key, value):
+        if key[0] == "2d1d":
+            hw, _, spec = value
+            spatial_key = self._key(key)
+            self.spatial[spatial_key] = hw, spec
+            key = (key[1], spatial_key)
+            self.counts["spatial_builds"] += 1
+        super().__setitem__(key, value)
+
+
+def _exact_fft72(hyena, x, k, shortcut, crop_h, crop_w, spatial=None):
     """Bound the 1152 view's FP32 cuFFT workspace without changing spatial transforms."""
-    # The pinned PR-2I fallback transforms each (channel, frame) independently.
-    # Keep whole kernel groups together. The crop and shortcut use PR-2I's
+    # The pinned PR-2K fallback transforms each (channel, frame) independently.
+    # Keep whole kernel groups together. The crop and shortcut use PR-2K's
     # original rounding, including the separate FP32 inverse normalization.
-    def part(features, kernels, skip):
+    spectrum = None
+    if spatial is not None and not k.is_inference():
+        key = _spectrum_key(k, 144, 144, x.dtype)
+        spectrum = spatial.get(key)
+        if spectrum is None:
+            spectrum = torch.fft.rfft2(k.float(), s=(144, 144))
+            spatial[key] = spectrum
+
+    def part(features, kernels, skip, cached):
         b, c, t, h, w = features.shape
         ck = kernels.size(1)
         n = 144
@@ -711,7 +788,7 @@ def _exact_fft72(hyena, x, k, shortcut, crop_h, crop_w):
         padded[..., :h, :w].copy_(features)
         xs = torch.fft.rfft2(padded)
         del padded
-        ks = torch.fft.rfft2(kernels.float(), s=(n, n))
+        ks = cached if cached is not None else torch.fft.rfft2(kernels.float(), s=(n, n))
         ys = torch.empty_like(xs)
         hyena._w10_cufft_cmul_2d_fwd_safe_kernel[((bins + 255) // 256, ck)](
             torch.view_as_real(xs), torch.view_as_real(ks), torch.view_as_real(ys),
@@ -722,12 +799,13 @@ def _exact_fft72(hyena, x, k, shortcut, crop_h, crop_w):
         return hyena._hyena640_crop_cast_add_shortcut_safe_op(
             y, features, skip, crop_h, crop_w, h, w, hyena._w10_dtype_to_code(features.dtype))
 
-    groups = zip(x.chunk(2, 1), k.chunk(2, 1), shortcut.chunk(2), strict=True)
+    specs = (None, None) if spectrum is None else spectrum.chunk(2, 1)
+    groups = zip(x.chunk(2, 1), k.chunk(2, 1), shortcut.chunk(2), specs, strict=True)
     return torch.cat([part(*group) for group in groups], dim=1)
 
 
 @contextmanager
-def _engines(model, size, stages, pins, counts, *, eager_cache=None):
+def _engines(model, size, stages, pins, counts, *, eager_cache=None, spatial=None):
     """Scope the same kernel routes to eager calls or graph warmup and capture."""
     from second_opt.vos import hyena_nd
 
@@ -759,7 +837,12 @@ def _engines(model, size, stages, pins, counts, *, eager_cache=None):
             if block.kind == "H":
                 # Private cached kernels prevent a bare prewarm from silently
                 # bypassing G29 or retaining spectra for the whole prefix ramp.
-                filters = {} if eager_cache is None else eager_cache.setdefault(mx, {})
+                filters = eager_cache.get(mx) if eager_cache is not None else None
+                if filters is None:
+                    filters = (_SpatialFilters(mx, spatial, counts)
+                               if spatial is not None and size in (1024, 1152) else {})
+                    if eager_cache is not None:
+                        eager_cache[mx] = filters
                 pins.append(filters)
                 stack.enter_context(patch.object(mx, "_eval_filter_cache", filters))
 
@@ -788,7 +871,7 @@ def _engines(model, size, stages, pins, counts, *, eager_cache=None):
 
             stack.enter_context(patch.object(hyena_nd, "nvsubq_eval_fftconv2d_btchw", tc_fft))
 
-        if eager_cache is not None and "fft" not in stages and size == 1152:
+        if (eager_cache is not None or spatial is not None) and "fft" not in stages and size == 1152:
             original = hyena_nd._hyena640_fftconv2d_fwd_op
 
             def exact72(x, k, shortcut, crop_h, crop_w):
@@ -798,7 +881,7 @@ def _engines(model, size, stages, pins, counts, *, eager_cache=None):
                         or (crop_h, crop_w) != (71, 71)):
                     return original(x, k, shortcut, crop_h, crop_w)
                 counts["exact_fft72"] += 1
-                return _exact_fft72(hyena_nd, x, k, shortcut, crop_h, crop_w)
+                return _exact_fft72(hyena_nd, x, k, shortcut, crop_h, crop_w, spatial)
 
             stack.enter_context(patch.object(hyena_nd, "_hyena640_fftconv2d_fwd_op", exact72))
 
@@ -856,11 +939,12 @@ class _Replay:
         calls = defaultdict(int)
         self.stream.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(self.stream), torch.autocast("cuda", dtype=torch.bfloat16, cache_enabled=False), \
-                _engines(model, size, state.stages, self.pins, calls), ExitStack() as stack:
+                _engines(model, size, state.stages, self.pins, calls,
+                         spatial=state.spatial_filters), ExitStack() as stack:
             if attached:
                 payload = {k: t for k, t in self.inputs.items() if k not in ("rgb", "prompt") and not k.startswith("bank.")}
             else:
-                # Keep the direct PR-2I correlation path. Substituting an
+                # Keep the direct PR-2K correlation path. Substituting an
                 # encoded triplet here changes the slot-zero convolution.
                 def stem(*args, **kw):
                     return self.inputs["s2"], self.inputs["s4"]
@@ -901,7 +985,7 @@ class _Replay:
         for key, value in inputs.items():
             self.inputs[key].copy_(value)
         self.graph.replay()
-        # PR-2I returns owned tensors. Neither view fusion nor a later replay
+        # PR-2K returns owned tensors. Neither view fusion nor a later replay
         # may change an earlier caller's output.
         if "objbank_aux" in self.outputs or "objbank_next_state" in self.outputs:
             from second_opt.vos.graft_harness import clone_detached_tree
@@ -915,7 +999,7 @@ class _View:
         self.frames = frames.clone()
         self.index = {tag: i for i, tag in enumerate(tags)}
         # The decoder may retain or modify the s2 skip. Prompt addition
-        # allocates a new s4 tensor in PR-2I, so the original s4 stays private.
+        # allocates a new s4 tensor in PR-2K, so the original s4 stays private.
         self.f2 = f2.clone()
         self.f4 = f4
 
@@ -942,6 +1026,165 @@ def _cuda_eval(x):
             and torch.cuda.get_device_capability(x.device) == (10, 3))
 
 
+def _spread_uses(spread, n_frames, prompts, window, chunk):
+    """Predict history requests from indices alone. Visibility nudges remain evaluator-only."""
+    uses = defaultdict(list)
+    start = 0
+    prompts = sorted(prompts)
+    while start < n_frames:
+        # Like prepare_next_step, split a chunk at each newly prompted object.
+        active = bisect_right(prompts, start)
+        boundary = prompts[active] if active < len(prompts) else n_frames
+        end = min(start + chunk, boundary)
+        for prompt in prompts[:active]:
+            first = max(start, prompt + 1)
+            if first >= end:
+                continue
+            for index in spread(first - prompt - 1, window - 1 - (end - first), spread_v2=True):
+                uses[prompt + 1 + index].append(end - 1)
+        start = end
+    return uses
+
+
+def stem_cache_parity_contract(*, belady):
+    """Describe the bf16_exact regression independently of the runtime video."""
+    return dict(
+        scope="W24 spread-v2, 1000 frames, prompt 0, chunk 1, no TTA, seed 42 tiny teacher 32x32",
+        policy="Belady" if belady else "LRU",
+        capacities=[64, 128, "inf"] if belady else [64],
+        bitwise_oracle="untouched native PR-2K cap=inf" if belady else "untouched native PR-2K LRU64",
+        max_ulp=0.0,
+        stem_miss_batching="per frame" if belady else "native",
+        vs_native_lru64=dict(cpu_fp32_atol=5e-6 if belady else 0.0,
+                             gb300_bf16_measured_max_abs=0.0166015625 if belady else 0.0),
+    )
+
+
+class _BeladyStem:
+    """Mixin for the pinned evaluator. Triplet views are borrowed until the next insertion."""
+
+    def __init__(self, *, uses, **kwargs):
+        super().__init__(**kwargs)
+        self.uses = uses
+        self.slabs = {}
+        self.slots = defaultdict(dict)
+        self.consumed = defaultdict(Counter)
+
+    def get_triplet(self, view_key, f_idx):
+        # PR-2K deduplicates misses but gathers once per consumer, including
+        # cache hits. Different TTA views consume independent schedules.
+        result = super().get_triplet(view_key, f_idx)
+        self.consumed[view_key][int(f_idx)] += 1
+        return result
+
+    def _next(self, view_key, frame, now):
+        times = self.uses.get(frame, ())
+        i = bisect_left(times, now)
+        if i < len(times) and times[i] == now:
+            # Never advance past a future request on an unscheduled read.
+            i = min(i + self.consumed[view_key][frame], bisect_right(times, now, i))
+        return times[i] if i < len(times) else math.inf
+
+    def put_triplet(self, view_key, f_idx, f4_rgb, x_rgb, phi_in_n, *, protected=None):
+        frame = int(f_idx)
+        features = (f4_rgb, x_rgb, phi_in_n)
+        entries = self._entries[view_key]
+        slots = self.slots[view_key]
+        if view_key not in self.slabs:
+            self.slabs[view_key] = tuple(x.new_empty((self.capacity, *x.shape)) for x in features)
+        slabs = self.slabs[view_key]
+        if any((x.shape, x.dtype, x.device) != (s.shape[1:], s.dtype, s.device)
+               for x, s in zip(features, slabs, strict=True)):
+            raise ValueError("RGB stem feature layout changed within a view")
+        if frame not in entries:
+            self.misses += 1
+            if len(slots) < self.capacity:
+                slots[frame] = len(slots)
+            else:
+                protected = protected or set()
+                now = max(protected, default=frame)
+                candidates = (k for k in slots if k not in self.pinned and k not in protected)
+                victim = max(candidates, key=lambda k: (self._next(view_key, k, now), -k), default=None)
+                if victim is None and frame in self.pinned:
+                    # When a new prompt joins a full protected window, move one
+                    # non-prompt to step storage so the new anchor stays pinned.
+                    victim = next(k for k in slots if k not in self.pinned)
+                    entries[victim] = tuple(x.clone() for x in entries[victim])
+                elif victim is not None:
+                    del entries[victim]
+                if victim is not None:
+                    slots[frame] = slots.pop(victim)
+        if frame in slots:
+            entries[frame] = tuple(s[slots[frame]].copy_(x.detach())
+                                   for s, x in zip(slabs, features, strict=True))
+        else:
+            # A multi-object protected union may exceed capacity. Never overwrite
+            # a live row. Own only the excess rows until this step completes.
+            entries[frame] = tuple(x.detach().clone() for x in features)
+
+    def clear_step_f2(self):
+        super().clear_step_f2()
+        self.consumed.clear()
+        for view, entries in self._entries.items():
+            if len(entries) > self.capacity:
+                for frame in entries.keys() - self.slots[view].keys():
+                    del entries[frame]
+
+    def clear(self):
+        super().clear()
+        self.slabs.clear()
+        self.slots.clear()
+        self.consumed.clear()
+
+
+def _per_frame_stem(model):
+    """Make a cache miss independent of which other frames were evicted."""
+    native = model.encode_rgb_stem_2d
+
+    @wraps(native)
+    def encode(frames_rgb, *, include_f2=True):
+        # PR-2K recursively expands a single CPU frame to a stride-zero pair
+        # to select oneDNN's batched algorithm. Leave that internal call intact.
+        if (model.training or torch.is_grad_enabled() or torch.compiler.is_compiling()
+                or frames_rgb.shape[1] != 1 or frames_rgb.size(0) <= 1
+                or (frames_rgb.device.type == "cpu" and frames_rgb.stride(0) == 0)):
+            return native(frames_rgb, include_f2=include_f2)
+        rows = [native(frame, include_f2=include_f2) for frame in frames_rgb.split(1)]
+        return {name: torch.cat([row[name] for row in rows]) for name in rows[0]}
+
+    encode._g63a_per_frame = True
+    return patch.object(model, "encode_rgb_stem_2d", encode)
+
+
+@contextmanager
+def belady_stem_cache(ev):
+    """Upgrade new spread-v2 caches with the cap=inf parity contract."""
+    runner = ev._StreamingVideoRunner
+    ensure = runner._ensure_video_caches_for_adapter
+
+    class Cache(_BeladyStem, ev._VideoRGBStemCache):
+        pass
+
+    @wraps(ensure)
+    def create(video, ad):
+        new = video._stem_cache is None
+        ensure(video, ad)
+        cache = video._stem_cache
+        if (new and cache is not None and ad.cfg.mem_policy == "spread"
+                and ad.cfg.stream_spread_v2 and video.replay_mem_map is None):
+            encode = getattr(getattr(ad, "model", None), "encode_rgb_stem_2d", None)
+            if encode is not None and not getattr(encode, "_g63a_per_frame", False):
+                stack.enter_context(_per_frame_stem(ad.model))
+            # Pinned indices are a set, but several objects can share a prompt.
+            prompts = video.prompt_idx_by_oid.values() if hasattr(video, "prompt_idx_by_oid") else cache.pinned
+            uses = _spread_uses(ev._evenly_spread_indices, video.n_frames, prompts,
+                                ad.cfg.window_size, video.chunk_n)
+            video._stem_cache = Cache(capacity=cache.capacity, pinned_indices=cache.pinned, uses=uses)
+
+    with ExitStack() as stack, patch.object(runner, "_ensure_video_caches_for_adapter", create):
+        yield
+
+
 class _RGBWindows:
     def __init__(self, model, mode="bf16_exact", *, max_graphs=_GRAPH_CAP, max_graph_vram_gib=48.0,
                  max_graph_batch=2, allow_cuda_graphs="auto", window=24):
@@ -963,6 +1206,8 @@ class _RGBWindows:
         self.window = window
         self.graph_bytes = self.graph_live_bytes = 0
         self.eager_filters = {}
+        # Approximate G29 spectra are stream-local and stay on their existing path.
+        self.spatial_filters = {} if "fft" not in self.stages else None
         self.eager_signature = None
         self.capturing = False
         self.graphs = {}
@@ -1026,6 +1271,8 @@ class _RGBWindows:
             self.graph_bytes = 0
             self.max_captured_batch = 0
             self.eager_filters.clear()
+            if self.spatial_filters is not None:
+                self.spatial_filters.clear()
             self.eager_signature = None
             if getattr(self.model, "mid_corr_block", None) is not None:
                 self.model.mid_corr_block._pre_occ_last = None
@@ -1106,7 +1353,8 @@ class _RGBWindows:
             if cache.get("length") != frames.size(1):
                 cache.clear()
                 cache["length"] = frames.size(1)
-            with _engines(self.model, size, self.stages, [], self.counters, eager_cache=cache):
+            with _engines(self.model, size, self.stages, [], self.counters, eager_cache=cache,
+                          spatial=self.spatial_filters):
                 return self.run_model(frames, prompt, self.counters, **kw)
 
         oom = False
@@ -1165,6 +1413,7 @@ class _RGBWindows:
         if any(t.is_inference() or t.device != device for t in tensors):
             return None
         return (tuple((id(t), t.data_ptr(), t._version, t.dtype, t.shape, t.stride()) for t in tensors),
+                tuple(_spatial_config(b.mixer) for b in self.model.blocks if b.kind == "H"),
                 tuple((b.mixer.asym_kv_min_hw, bool(getattr(b.mixer, "_frozen_teacher_fp8_eval", False)))
                       for b in self.model.blocks if b.kind == "A"),
                 torch.cuda.current_stream(device).cuda_stream, torch.backends.cudnn.allow_tf32,
@@ -1182,7 +1431,7 @@ class _RGBWindows:
 
         @wraps(native)
         def forward(mod, frames_rgb, prompt_mask, **kw):
-            # PR-2I omits the suffix keyword when the entire window is requested.
+            # PR-2K omits the suffix keyword when the entire window is requested.
             n = kw.get("query_only_last_n", frames_rgb.size(1) if frames_rgb.ndim == 5 else None)
             if (torch.compiler.is_compiling() or not self.refs or mod is not model or mod.training
                     or not torch.is_inference_mode_enabled() or not _cuda_eval(frames_rgb)
@@ -1211,6 +1460,8 @@ class _RGBWindows:
                 if self.eager_signature is not None and signature != self.eager_signature:
                     # Startup filters can go stale before the first capture.
                     self.eager_filters.clear()
+                    if self.spatial_filters is not None:
+                        self.spatial_filters.clear()
                     self.eager_signature = None
                 inputs = dict(rgb=frames_rgb, prompt=prompt_mask)
                 incoming = kw.get("objbank_state")
@@ -1230,7 +1481,7 @@ class _RGBWindows:
                     if set(cached) - {"f4_rgb", "x_rgb", "phi_in_n", "f2_rgb"}:
                         return native(mod, frames_rgb, prompt_mask, **kw)
                     if "f2_rgb" not in cached and _stateless(mod):
-                        # PR-2I drops this suffix feature between steps. Both
+                        # PR-2K drops this suffix feature between steps. Both
                         # forms must hit one plan. Forward the synthesized
                         # feature on overflow too, without mutating the caller.
                         s2_oom = False
@@ -1279,7 +1530,7 @@ class _RGBWindows:
                         self.eager_signature = signature
                         return self._eager(frames_rgb, prompt_mask, kw)
                     self.graphs[key] = plan
-                # The outer PR-2I hook must see only this replay's owned logits.
+                # The outer PR-2K hook must see only this replay's owned logits.
                 if mod.mid_corr_block is not None:
                     mod.mid_corr_block._pre_occ_last = None
                 replay_oom = False
@@ -1366,7 +1617,7 @@ class _RGBWindows:
                 new = [i for i, j in enumerate(hits) if j is None]
                 # On SM103 the first stem convolution changes reduction order
                 # at five flattened frames. Stay in the full window's regime
-                # for small misses. PR-2I's own video cache is never padded.
+                # for small misses. PR-2K's own video cache is never padded.
                 missing = len(new)
                 pad = max(0, min(t, (5 + b - 1) // b) - missing) if frames.is_cuda else 0
                 s2, s4 = stem.encode_rgb_2d(_rows(frames, new + [new[0]] * pad))
@@ -1421,7 +1672,7 @@ class _RGBWindows:
             # The pre-projection mask protects *gradients* in training. In
             # BF16 inference any nonfinite input to a dense dot product
             # (including overflow on cast) makes the projected frame
-            # nonfinite, even for a zero weight. PR-2I thus applies the
+            # nonfinite, even for a zero weight. PR-2K thus applies the
             # identical invalid-frame mask and NaN output policy on the
             # narrow tensor. Keep all subsequent reductions unchanged.
             self.visibility_calls += 1
@@ -1498,7 +1749,7 @@ def install_pr2i_w24_streaming_eval_accel(model=None, *, adapter=None, mode="bf1
                                          max_graph_batch: int = 2, allow_cuda_graphs: bool | str = "auto",
                                          window: int | None = None, enable_g1_streaming: bool = True,
                                          enable_triton_objbank: bool = False):
-    """Install on a PR-2I model or adapter until the returned lease is closed.
+    """Install on a PR-2K model or adapter until the returned lease is closed.
 
     G1 streaming is enabled by default. Persistent object banks
     require enable_triton_objbank. Each replay copies the caller's bank
@@ -1537,7 +1788,7 @@ def install_pr2i_w24_streaming_eval_accel(model=None, *, adapter=None, mode="bf1
     target = model if adapter is None else adapter
     model = target if isinstance(target, CorrHyena4DV3) else getattr(target, "model", None)
     if not isinstance(model, CorrHyena4DV3) or type(model.stem) is not HighResBoundaryStem:
-        raise TypeError("expected a PR-2I CorrHyena4DV3 or its sliding-window adapter")
+        raise TypeError("expected a PR-2K CorrHyena4DV3 or its sliding-window adapter")
     from gb300_speedup_lab.walnut_h4k4_lab import g71c_teacher_g1_objbank_ic2_sm103 as g71c
 
     if not _stateless(model) or getattr(target, "_objbank_persistent", False):

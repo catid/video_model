@@ -17,7 +17,7 @@ import torch
 
 with pytest.MonkeyPatch.context() as imports:
     if importlib.util.find_spec("second_opt") is None:
-        imports.syspath_prepend(str(Path(__file__).resolve().parents[4] / "cache/walnut_pr2j_v7_src/src"))
+        imports.syspath_prepend(str(Path(__file__).resolve().parents[4] / "cache/walnut_pr2k_src/src"))
     from gb300_speedup_lab.walnut_h4k4_lab import g67_pr2i_g65_async_prefetch_triton_aug_sm103 as g
     from gb300_speedup_lab.walnut_h4k4_lab.tests.test_g62_pr2i_stage3_realsoup_repin_sm103 import (
         ProbeTeacher, tiny,
@@ -45,9 +45,9 @@ def _batch():
 def test_release_pins(monkeypatch):
     assert g._SRC == g.g65._SRC == g.g65.g62._SRC
     assert g._verify() == g.g65.g61._source()
-    assert g._VERSION == g.g65._VERSION == "v5"
+    assert g._VERSION == g.g65._VERSION == "v6"
     assert g._G65_SHA256 == g.g65._sha(g.g65._MODULE)
-    with patch.object(g, "_G65_SHA256", "0" * 64), pytest.raises(RuntimeError, match="G65 v5 source"):
+    with patch.object(g, "_G65_SHA256", "0" * 64), pytest.raises(RuntimeError, match="G65 v6 source"):
         g._verify()
     assert g._header()["stale_sections"] == []
     assert g._COMMIT == "b920b5e87d2b0d5c9c77d8aea907c2b636063322"
@@ -59,7 +59,7 @@ def test_release_pins(monkeypatch):
     with pytest.raises(RuntimeError, match="incompatible"):
         g._verify()
     monkeypatch.setattr(g.g65, "_VERSION", "v2")
-    with pytest.raises(RuntimeError, match="v5"):
+    with pytest.raises(RuntimeError, match="v6"):
         g._verify()
 
 
@@ -194,9 +194,9 @@ def test_ddp_reconciles_engines_rank_and_metrics(tmp_path, monkeypatch):
             g._validate_ddp(ddp)
 
 
-def test_sim_live_walnut_pr2j_v7(manifest):
+def test_sim_live_walnut_pr2k(manifest):
     root = g.g65.g61._source()
-    live = manifest.parent / "sim_live_walnut_pr2j_v7"
+    live = manifest.parent / "sim_live_walnut_pr2k"
     src = live / "src"
     for path in (root / "second_opt").rglob("*"):
         if path.suffix in (".py", ".cu"):
@@ -627,7 +627,7 @@ def test_rectangular_sibling_distractors_from_memmap(bsz):
 
 
 @pytest.mark.parametrize("key,value", [("anchor_swap_prob", 1.), ("temporal_reverse_prob", .5),
-                                       ("temporal_stride_prob", .5), ("scale_jitter_prob", -1.),
+                                       ("temporal_stride_prob", .5), ("tiny_zoom_prob", .1), ("scale_jitter_prob", -1.),
                                        ("copy_paste_prob", float("nan")), ("occ_aug_prob", 1.1)])
 def test_schedule_safety(manifest, key, value):
     with g.build_g67_stage3_prefetch_aug_loader(manifest, "cpu", batch_size=1) as a:
@@ -664,7 +664,7 @@ def test_clean_tail_always_rewinds_both_queues(manifest, base_lw, direct):
 
 
 @pytest.mark.parametrize("base_lw", [0., .3])
-def test_pr2j_v7_default_probs_cooldown(manifest, base_lw):
+def test_pr2k_default_probs_cooldown(manifest, base_lw):
     # Exercise the real upstream defaults without enabling reversal in training.
     def native_defaults(loader, device, **options):
         assert options["temporal_reverse_prob"] == 0.
@@ -827,7 +827,7 @@ def test_rectangular_cuda_matches_independent_strided_triton_draw(bsz):
             x = x.to(device)
             return torch.stack((x, x), dim=-1)[..., 1]
 
-        # PR-2J-v7's 32-slot augmentation ABI and rank-zero Philox seed. Build
+        # PR-2K's 32-slot augmentation ABI and rank-zero Philox seed. Build
         # these independently so a missing or misrouted G67 option is visible.
         probs = torch.tensor([.5, .75, .75, 0., .5, .45, 0., 0., 0., .55, 0., 0., 0., .25, .1, 0.,
                               0., 2., 8., .45, .6, .65, 0., 1., .35, .55, 1., 0., 0., 0., 0., 0.], device=device)
@@ -1229,7 +1229,7 @@ def test_two_batch_quota_lookahead_preserves_draws(manifest, policy):
         loader = g.data.DistributedVOSLoader(
             ds, 1, shuffle=False, seed=103 if policy == "shared_repeat" else 42, shared_quota_pool=pool,
             long_window_quota_pool=pool if policy == "shared_window" else None,
-            long_window_domain_caps={"procedural": 2} if policy in ("repeat", "shared_repeat") else None,
+            long_window_domain_caps={"ovis": 2} if policy in ("repeat", "shared_repeat") else None,
             long_window_prob=float(policy in ("repeat", "shared_window", "shared_repeat")))
         if policy == "reclaimed":
             loader._reclaimed_indices.extend([9, 7, 13])
@@ -1280,3 +1280,367 @@ def test_two_batch_quota_lookahead_preserves_draws(manifest, policy):
         assert sorted(initial) == [1, 3, 9, 10, 11]
     for a, b in zip(reference, actual, strict=True):
         _assert_same_views(a, b)
+
+
+@pytest.mark.parametrize("chunks", [3, 4])
+def test_rollout_stage3_view_and_long_void_bits(tmp_path, chunks):
+    t = chunks*16
+    path = g._fixture(tmp_path, 64, 8, rollout_chunks=chunks)
+    meta = json.loads(path.read_text())
+    for row in meta["shards"][0]["clips"]:
+        row["unknown_void_frames"] = [row["frame_indices"][i] for i in (7, 31, t-1)]
+    path.write_text(json.dumps(meta))
+    with g.build_g67_stage3_prefetch_aug_loader(path, "cpu", batch_size=1, target_batch_size=2,
+            max_batch_size=2, rollout_chunks=chunks, long_window_prob=0., augment=False, shuffle=False) as loader:
+        batch = loader.prefetcher.next_batch()
+        assert batch.unknown_void_frames.nonzero().tolist() == [[b, i] for b in (0, 1) for i in (7, 31, t-1)]
+        batch.target_vanished[:, 17::16] = True
+        batch.frames[0, 27] = float("nan")
+        view = g.stage3_view(batch, rollout_chunks=chunks)
+        assert view.rollout_chunks == chunks and view.frames.shape == (2, t, 3, 64, 64)
+        assert not view.context_frame_mask[0, 27:].any()
+        assert view.context_frame_mask[1].all()
+        assert not view.supervise_frame_mask[view.unknown_void_frames | view.target_vanished].any()
+        assert view.supervise_frame_mask[1, 16::16].all()
+        for i, chunk in enumerate(view.chunks()):
+            assert chunk.prompt is view.prompt and chunk.valid_objects is view.valid_objects
+            for name in ("frames", "target_masks", "label_valid_mask", "ignore_pixel_mask", "context_frame_mask",
+                         "supervise_frame_mask", "unknown_void_frames", "target_vanished", "distractor_mask"):
+                assert torch.equal(getattr(chunk, name), getattr(view, name)[:, i*16:(i+1)*16])
+        assert next(loader).rollout_chunks == chunks
+
+
+@pytest.mark.parametrize("mode", ["--bench", "--ddp"])
+def test_rollout_cli(mode, monkeypatch):
+    monkeypatch.setattr(sys, "argv", ["g67", mode, "--rank", "0", "--rollout-chunks", "4"])
+    with patch.object(g, "files_sha256", return_value={}), \
+            patch.object(g, "benchmark" if mode == "--bench" else "_ddp",
+                         return_value={"cases": {"512:64": {"ranks": [{}]}}}) as run, \
+            patch.object(g, "_validate_rollout"), \
+            patch.object(g, "_save") as save:
+        g.main()
+        assert save.call_args.args[0] == mode[2:] + "_64"
+        assert run.call_args.kwargs["rollout_chunks"] == 4 and not run.call_args.kwargs["use_fp8_staircase"]
+
+
+@gpu
+@pytest.mark.parametrize("chunks", [3, 4])
+def test_rollout_triton_prefetch(tmp_path, chunks):
+    device, _ = g.g65._gpu1()
+    path = g._fixture(tmp_path, 64, 8, rollout_chunks=chunks)
+    with g.build_g67_stage3_prefetch_aug_loader(path, device, batch_size=2, multi_obj_k=2,
+            rollout_chunks=chunks, long_window_prob=0.) as loader:
+        view = next(loader)
+        assert view.frames.shape == (2, chunks*16, 3, 64, 64)
+        assert view.target_vanished.shape == (2, chunks*16)
+        assert all(part.frames.size(1) == 16 for part in view.chunks())
+
+
+@pytest.mark.parametrize("length", [48, 64])
+def test_rollout_every_suffix_preserves_earlier_outputs(length):
+    rgb = torch.randint(256, (2, length, 32, 32, 3), dtype=torch.uint8,
+                        generator=torch.Generator().manual_seed(1))
+    masks = torch.zeros(2, length, 32, 32)
+    masks[:, :, 8:24, 8:24] = 1.
+    valid = torch.ones(2, length, dtype=torch.bool)
+
+    def draw(x, y, v):
+        result, lost = g._augment_cpu(x, y, v, generator=torch.Generator().manual_seed(40),
+            occ_aug_prob=1., b1_longstride_prob=1., copy_paste_prob=1., hard_distractor_prob=1.,
+            scale_jitter_prob=.8, frame_blur_prob=.4, frame_photo_drift_prob=.25)
+        return (*result, lost)
+
+    baseline = draw(rgb, masks, valid)
+    for cut in range(1, length):
+        x, y, v = rgb.clone(), masks.clone(), valid.clone()
+        x[:, cut:].bitwise_not_()
+        y[:, cut:] = 0.
+        v[:, cut:] = False
+        changed = draw(x, y, v)
+        for a, b in zip(baseline, changed, strict=True):
+            if a is not None:
+                assert torch.equal(a[:, :cut], b[:, :cut]), cut
+
+
+@pytest.mark.parametrize("length,frame,seed", [
+    (48, 15, 40), (64, 15, 70), (48, 7, 35), (48, 23, 31), (48, 31, 22),
+    (48, 47, 3), (64, 7, 35), (64, 31, 77), (64, 63, 3),
+    (48, 15, 35), (48, 23, 35), (48, 31, 35), (64, 15, 35), (64, 31, 35), (64, 63, 35),
+])
+def test_rollout_future_annotation_exact_zero(length, frame, seed):
+    cut = frame
+    torch.manual_seed(123)
+    rgb = torch.randint(256, (1, length, 32, 32, 3), dtype=torch.uint8,
+                        generator=torch.Generator().manual_seed(1))
+    masks = torch.zeros(1, length, 32, 32)
+    masks[:, :, 8:24, 8:24] = 1
+    changed = masks.clone()
+    changed[:, frame] = 0
+
+    def augment(y):
+        return g._augment_cpu(rgb, y, torch.ones(1, length, dtype=torch.bool),
+            hflip_prob=0., affine_prob=0., color_jitter_prob=0., temporal_reverse_prob=0.,
+            b1_longstride_prob=.45, b1_occ_prob=.6, occ_aug_v2=True, occ_aug_prob=.5,
+            occ_max_frames=4, rgb_norm="minus1_1", generator=torch.Generator().manual_seed(seed))[0]
+
+    with g.g65.install_g65_stage3_train_accel(ProbeTeacher(), tiny(), rollout_chunks=length//16) as bridge:
+        def probe(z):
+            x = z[0].float().detach().requires_grad_()
+            sup = torch.zeros(1, length, dtype=torch.bool)
+            sup[:, cut-7:cut] = True
+            out = bridge(x, z[1][:, 0].float(), target_masks=z[1].bool(), supervise_frame_mask=sup)
+            logits = out.mask_logits[:, :cut].float()
+            grad, = torch.autograd.grad(out.hard_loss, x)
+            assert grad[:, :cut].count_nonzero() and not grad[:, cut:].count_nonzero()
+            return x[:, :cut].detach(), z[1][:, :cut], logits.detach(), out.occ_logits[:, :cut].detach(), out.hard_loss.detach(), grad[:, :cut]
+
+        with patch.object(g.data, "gpu_vos_augment", wraps=g.data.gpu_vos_augment) as run:
+            a, b = augment(masks), augment(changed)
+            assert run.call_count == 2
+            assert all(call.kwargs[k] == 0 for call in run.call_args_list for k in g._BASE_WARP)
+        assert not torch.equal(a[1][:, frame], b[1][:, frame])
+        for first, second in zip(probe(a), probe(b), strict=True):
+            assert (first.float() - second.float()).abs().max().item() == 0.
+
+
+def test_rollout_vanished_pixel_from_native_warp():
+    script = """
+import torch
+from gb300_speedup_lab.walnut_h4k4_lab import g67_pr2i_g65_async_prefetch_triton_aug_sm103 as g
+from gb300_speedup_lab.walnut_h4k4_lab.tests.test_g65_pr2i_g62_stage3_train_accel_sm103 import ProbeTeacher, tiny
+
+ident = (1., 0., 0., 0., 1., 0.)
+src = torch.zeros(64, 64)
+src[32, 32] = 1
+warped, valid, present, down = g.aug.vos_aug_ref_warp_mask_and_vanish(src, ident, 16, 16)
+assert down and not warped.any() and not valid and not present
+packed = torch.zeros(1, 48, 64, 8, dtype=torch.uint8)
+packed[:, 7::16, 32, 4] = 1
+stats = torch.zeros(48, 7, dtype=torch.int64)
+stats[7::16, 0] = 1
+labels = torch.ones(1, 48, dtype=torch.bool)
+labels[:, 7::16] = valid
+pres = torch.zeros_like(labels)
+lost = torch.empty_like(labels)
+g._base_visibility[(48, 1)](packed, stats, torch.arange(48, dtype=torch.int32),
+    torch.tensor(ident).repeat(48, 1), labels, None, pres, lost, 64, 64, 8, 16, 16, 1, True, 256, 48)
+assert torch.equal(lost, ~labels)
+zoom = (1.3, 0., 0., 0., 1.3, 0.)
+src.zero_()
+src[34, 34] = 1
+warped, ok, survives, down = g.aug.vos_aug_ref_warp_mask_and_vanish(src, zoom, 64, 64)
+assert down and ok and survives and warped.any()
+single = torch.zeros(1, 1, 64, 8, dtype=torch.uint8)
+single[0, 0, 34, 4] = 4
+missing = torch.ones(1, dtype=torch.bool)
+g._base_visibility[(1, 1)](single, torch.ones(1, 7, dtype=torch.int64), torch.zeros(1, dtype=torch.int32),
+    torch.tensor(zoom), labels, None, pres, missing, 64, 64, 8, 64, 64, 1, False, 256, 1)
+assert not missing.any()
+batch = g.data.VOSBatch(torch.zeros(1, 48, 3, 16, 16), torch.ones(1, 1, 16, 16),
+    torch.zeros(1, 48, 1, 16, 16), labels, pres, None, torch.ones(1), torch.zeros(1, dtype=torch.long))
+batch.target_vanished = lost
+view = g.stage3_view(batch, rollout_chunks=3)
+with g.g65.install_g65_stage3_train_accel(ProbeTeacher(), tiny(), rollout_chunks=3,
+                                         unlabeled_kd_gate=True) as bridge:
+    for chunk in view.chunks():
+        assert chunk.target_vanished[0, 7] and not chunk.supervise_frame_mask[0, 7]
+        mask = torch.zeros_like(chunk.target_masks, dtype=torch.float32, requires_grad=True)
+        occ = torch.zeros(1, 16, 1, requires_grad=True)
+        tm, to = torch.full_like(mask[:, 7::8], 4.), torch.full_like(occ[:, 7::8], 4.)
+        def kd(veto):
+            return g.g65._endpoint_kd(mask, occ, tm, to, chunk.target_masks, unlabeled_kd_gate=True,
+                label_valid_mask=chunk.label_valid_mask, target_vanished=veto)
+        control = kd(None)
+        assert control.mask_gate[0, 0] and control.occ_gate[0, 0]
+        hard, _ = bridge.q4(mask, chunk.target_masks.float(), occ_logits=occ, valid_objects=chunk.valid_objects,
+                            valid_frame_mask=chunk.supervise_frame_mask, return_metrics=False)
+        for loss in (hard, kd(chunk.target_vanished).loss):
+            for grad in torch.autograd.grad(loss, (mask, occ)):
+                assert grad[:, 7].abs().max().item() == 0.
+"""
+    subprocess.run([sys.executable, "-B", "-c", script], check=True, timeout=90,
+                   env=dict(os.environ, CUDA_VISIBLE_DEVICES="", TRITON_INTERPRET="1"))
+
+
+def test_long_void_registry_and_engine_json():
+    reads = g._ResolvedReads(None, None, 12)
+    for i in range(1024):
+        slots = reads._reserve([i, (1 << 63) + i])
+        assert reads._resolve(torch.from_numpy(slots)).tolist() == [i, i - (1 << 63)]
+    assert reads.patterns.nbytes == 13 * 8
+    assert reads._reserve([0, 0]) == [0, 0]
+    assert reads._resolve(torch.tensor([0])).item() == 0
+    with g.g65.install_g65_stage3_train_accel(ProbeTeacher(), tiny(), rollout_chunks=3,
+                                             use_fp8_staircase=True) as bridge:
+        bridge.stats["rollout_chunks"] = 3
+        bridge.stats["extra"] = torch.tensor(1)
+        report = g._check_replays(bridge, {}, 1)
+        assert all(type(value) is int for value in report["engines"].values())
+        json.dumps(report, allow_nan=False)
+
+
+@pytest.mark.parametrize("module", [g.g65, g])
+@pytest.mark.parametrize("command", ["--bench", "--ddp"])
+def test_both_rollout_cli_policies(module, command):
+    args = ["bench", command, "--rank", "0", "--rollout-chunks", "3", "--teacher-window", "24",
+            "--gdn2-l5-soft-occ-freeze", "--qm-absent-null-sink"]
+    with patch.object(sys, "argv", args), patch.object(module, "files_sha256", return_value={}), \
+            patch.object(module, "benchmark" if command == "--bench" else "_ddp",
+                         return_value={"cases": {"512:48": {"ranks": [{}]}}}) as run:
+        module.main()
+    expected = dict(rollout_chunks=3, teacher_window=24, gdn2_l5_soft_occ_freeze=True, qm_absent_null_sink=True)
+    assert expected.items() <= run.call_args.kwargs.items()
+
+
+@gpu
+def test_live_rollout_annotation_smoke(tmp_path):
+    device, _ = g.g65._gpu1()
+    path = g._fixture(tmp_path, 64, 8, rollout_chunks=3)
+    raw = g.g65._load_student(g.g65._student(device, 64), g.g65._S2_STUDENT)
+    with g.g65.install_g65_stage3_train_accel(ProbeTeacher().to(device), raw, rollout_chunks=3) as bridge:
+        report = g._rollout_causality(bridge, path, dict(rollout_chunks=3))
+        for cut in range(7, 48, 8):
+            check = report[str(cut)]
+            assert check["annotation_changed"] and check["prefix_frames"] == cut
+            assert check["max_abs"] == dict(rgb=0., targets=0., mask_logits=0., occ_logits=0., q4_loss=0., rgb_grad=0.)
+
+def test_tiny_zoom_rejected_and_geometry_stable():
+    assert g._AUG["tiny_zoom_prob"] == 0.
+    rgb = torch.zeros((1, 48, 64, 64, 3), dtype=torch.uint8)
+    masks = torch.zeros(1, 48, 64, 64)
+    masks[:, :16, 4:10, 4:10] = 1
+    masks[:, 16:, 4:24, 4:24] = 1
+    valid = torch.ones(1, 48, dtype=torch.bool)
+    opts = dict(hflip_prob=1., affine_prob=0., color_jitter_prob=0., temporal_reverse_prob=0.,
+                occ_aug_prob=0., b1_longstride_prob=0., min_prompt_pixels=12, rgb_norm="minus1_1",
+                generator=torch.Generator().manual_seed(7))
+    with pytest.raises(ValueError, match="tiny_zoom_prob"):
+        g._augment_cpu(rgb, masks, valid, tiny_zoom_prob=1., **opts)
+    result, _ = g._augment_cpu(rgb, masks, valid, **opts)
+    assert torch.equal(result[1][:, :, 0], masks.flip(-1))
+
+
+@pytest.mark.parametrize("slots,draws", [(6, 1), (8, 2), (6, 15)])
+def test_rollout_one_probability_snapshot_no_host_wait(slots, draws):
+    import threading
+
+    class Pending:
+        def query(self):
+            return False
+
+        def synchronize(self):
+            pytest.fail("host waited for an in-flight probability copy")
+
+    pf = object.__new__(g._GuardedPrefetcher)
+    pf._target_t_len = 64
+    pf._aug_rng_lock = threading.RLock()
+    pf._copy_stream = SimpleNamespace(record_event=Pending)
+    pf._probs_host_ring = [torch.zeros(32) for _ in range(slots)]
+    pf._probs_host_np_ring = [slot.numpy() for slot in pf._probs_host_ring]
+    pf._probs_copy_events = [None] * slots
+    pf._probs_gpu = torch.empty(32)
+    pf._probs_ring_idx = 0
+    pf._has_void_metadata = False
+    pf.training = pf.augment = True
+    pf.multi_obj_k = 1
+    pf.get_target_size = lambda: 32
+    pf._mark_vanished = lambda *args: None
+    staged = []
+
+    def plan(self, rgb, masks, *args):
+        # Exercise the real pinned-ring staging code with all previous
+        # copies pending, including beyond the normal in-flight depth.
+        idx = self._probs_ring_idx
+        self._stage_probs_to_gpu((float(len(staged)+1),))
+        staged.append(self._probs_host_ring[idx])
+        return object(), Pending(), None
+
+    rgb = torch.zeros(1, 64, 32, 32, 3, dtype=torch.uint8)
+    with patch.object(g.data.AsyncVOSBatchPrefetcher, "_run_gpu_aug_from_tensors", plan):
+        for _ in range(draws):
+            pf._run_gpu_aug_from_tensors(rgb, rgb[..., 0], None, None, None)
+    assert len(staged) == draws and pf._probs_ring_idx == draws % slots
+    assert [buf[0].item() for buf in staged] == list(range(1, draws+1))
+
+
+def test_rollout_causal_schedule_cannot_restore_overlays(tmp_path):
+    path = g._fixture(tmp_path, 32, 8, rollout_chunks=4)
+    with g.build_g67_stage3_prefetch_aug_loader(path, "cpu", batch_size=1, rollout_chunks=4,
+            long_window_prob=0., aug_kwargs=dict(occ_aug_prob=1., b1_longstride_prob=1.)) as adapter:
+        for scale in (0., 1.):
+            adapter.set_aug_scale(scale)
+            adapter.set_aug_probs(occ_aug_prob=1., b1_longstride_prob=1., occluder_sweep_prob=1.)
+            assert all(adapter.prefetcher.aug_kwargs.get(k, 0.) == 0. for k in g._BASE_TRITON)
+
+
+@pytest.mark.parametrize("frames", [48, 64])
+def test_rollout_two_resolution_rank_gate(frames):
+    from gb300_speedup_lab.walnut_h4k4_lab.tests.test_g65_pr2i_g62_stage3_train_accel_sm103 import (
+        _check_rollout_timing, _rollout_section,
+    )
+    binding = dict(student_ckpt=str(g.g65._S2_STUDENT), student_ckpt_sha256=g.g65._S2_STUDENT_SHA256)
+
+    def evidence(samples):
+        section = _rollout_section(binding, frames, samples=samples)
+        for case in section["cases"].values():
+            case.update(**binding, backend="nccl", world_size=2, graph_breaks=0, sync_max_abs=0., reducer_warnings=0)
+            for row in case["ranks"]:
+                causal = {str(i): dict(prefix_frames=i, annotation_changed=True,
+                          max_abs=dict(rgb=0., targets=0., mask_logits=0., occ_logits=0., q4_loss=0., rgb_grad=0.))
+                          for i in range(7, frames, 8)}
+                row.update(static_graph=True, writer_static_graph=True, graph_breaks=0, reducer_warnings=0,
+                    nan_count=0, sync_max_abs=0., teardown=g._TEARDOWN, loss_backend=g._LOSS_BACKEND,
+                    teacher_chunks=frames//16, graph_replays=0, teacher_replays=0, replay_fraction=0.,
+                    causality=causal, export=dict(bitwise_max_abs=0., extra_tensors=0, future_frame_max_abs=0.,
+                    build_vos_model_strict=True, eval_vos_streaming_strict=True, bitwise_state_tensors=1,
+                    tensors=1, channels_last_bitwise=True))
+        return section
+
+    section = evidence(g.g65._MIN_ITERS)
+    _check_rollout_timing(g._validate_rollout, section, frames, binding)
+    with pytest.raises(RuntimeError, match="rollout"):
+        g._validate_rollout(evidence(1), frames, binding)
+    for case in section["cases"].values():
+        ranks = case["ranks"]
+        with patch.dict(case, ranks=ranks[:1]), pytest.raises(RuntimeError, match="rollout"):
+            g._validate_rollout(section, frames, binding)
+        with patch.dict(ranks[0]["metrics"][0], grad_norm=10001.), \
+                patch.dict(ranks[1]["metrics"][0], grad_norm=10001.), pytest.raises(RuntimeError, match="rollout"):
+            g._validate_rollout(section, frames, binding)
+        with patch.dict(ranks[1]["causality"]["15"]["max_abs"], q4_loss=1.), pytest.raises(RuntimeError):
+            g._validate_rollout(section, frames, binding)
+
+
+def test_rollout_veto_rejected():
+    with g.g65.install_g65_stage3_train_accel(ProbeTeacher(), tiny(), rollout_chunks=3) as bridge:
+        row = dict.fromkeys(g.g65._FIELDS, torch.tensor(1.))
+        row.update(grad_norm=torch.tensor(10001.), step_vetoed=torch.tensor(True))
+        with pytest.raises(RuntimeError, match="vetoed"):
+            g._step_metrics(bridge, row)
+        bridge.stats.update(rollout_chunks=3, vetoed_steps=1)
+        with pytest.raises(RuntimeError, match="vetoed"):
+            g._check_replays(bridge, {}, 1)
+
+@gpu
+def test_long_void_staging_nonblocking():
+    device, _ = g.g65._gpu1()
+    reads = g._ResolvedReads(None, None, 4)
+    stream = torch.cuda.Stream(device=device)
+    rows = []
+
+    class Transfers(torch.utils._python_dispatch.TorchDispatchMode):
+        copies = 0
+
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            if func == torch.ops.aten.copy_.default and args[0].is_cuda and not args[1].is_cuda:
+                assert args[1].is_pinned() and args[2] is True
+                self.copies += 1
+            return func(*args, **(kwargs or {}))
+
+    with torch.cuda.stream(stream), Transfers() as trace:
+        for i in range(10):
+            slots = reads._reserve([i, (1 << 63) + i])
+            idx = torch.from_numpy(slots).pin_memory().to(device, non_blocking=True)
+            rows.append(reads._resolve(idx))
+    stream.synchronize()
+    assert trace.copies and torch.stack(rows).tolist() == [[i, i - (1 << 63)] for i in range(10)]

@@ -17,7 +17,7 @@ import torch.distributed as dist
 from torch.nn.parallel import DistributedDataParallel as DDP
 
 _CACHE = Path(__file__).resolve().parents[4] / "cache"
-_SRC = _CACHE / "walnut_pr2j_v7_src/src"
+_SRC = _CACHE / "walnut_pr2k_src/src"
 _COMMIT = "b920b5e87d2b0d5c9c77d8aea907c2b636063322"
 with pytest.MonkeyPatch.context() as _imports:
     if importlib.util.find_spec("second_opt") is None:
@@ -63,14 +63,17 @@ def test_pin_complete_live_tree_and_mixed_origins(monkeypatch):
             key = ".".join(rel.with_suffix("").parts) if path.suffix == ".py" else rel.as_posix()
             expected[key] = hashlib.sha256(path.read_bytes()).hexdigest()
     assert len(hashes) == 102 and hashes == expected
-    assert g._TREE_SHA256 == "2dfa7c4d5254541ca633885d67c143ac11f7792c0b37a2d69cefd4358c19152a"
+    assert g._TREE_SHA256 == "b287200ee57a688a43e53c6f096d4f96b1e885e186a3fbd01694b05c7a05bd03"
     changed = {
-        "second_opt.vos.attention_3d": "ab52ddeec721ff5f16e5fbca63c2e65f6f73a635ef4804ba5e5a26e23b8e88a2",
-        "second_opt.vos.data": "09c0929fe3faaa12f58ab8a23e5ee7a97a3d25d4522d91fc9739c2841d943066",
+        "second_opt.vos.attention_3d": "fcdb93ee89b66ecc7e7942158c9d70b17f28e2be4506e856d3d872e8596449ec",
+        "second_opt.vos.data": "a726da43e24a35b48fdf0ccd615952ca605ca52f0c6637e44cca0f5e32d087e6",
         "second_opt.vos.ema_clip": "cf8b624899618bdac8d11febf18fcbd0c3b64115997abe8623f1871d576295e4",
         "second_opt.vos.self_kd": "8e1fc1654bee17feacf15d560e83774036bfab5df89a0c6d392d58f8ef298135",
-        "second_opt.vos.train_vos": "b60e85cbace1ea5302b76b70db038c374dface3c97a243cc3ff59ebf0262d93f",
-        "second_opt.vos.vos_aug_triton": "be8460654e1695f080bf994806c0078064084e05c98092a8cc66d9fd723c0d54",
+        "second_opt.vos.train_vos": "4ba31f2d4ade94868dc66100ed34295836a2b7bfe5d5f5220ded28b9af01b731",
+        "second_opt.vos.vos_aug_triton": "0d5a48cc2f27bd3d7d2dff442103ef4307075b3406954810ecf70cf80bb84a9b",
+        "second_opt.vos.models": "2b6c6e1c5b0dcc1c9b0b5d8ff082158a0c1e78cef88904b4db8ec1036bb485e9",
+        "second_opt.vos.object_bank_v1": "7e9990943c0f488e36f5698ab2e8fb24542607c640f0021e4dcbf4d8a6e02b91",
+        "second_opt.vos.loss_kernels_q4": "161a1d31a7ac41dd48e95e9b45d98b0628b5e51e2d7115d4bcd086738fe82f8c",
     }
     assert hashes.items() >= g._STAGE3_PINS.items() >= changed.items()
     if root == _SRC:

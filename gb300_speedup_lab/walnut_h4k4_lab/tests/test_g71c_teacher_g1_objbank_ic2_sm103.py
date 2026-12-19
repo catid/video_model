@@ -1,8 +1,11 @@
-"""PR-2J-v7 writer, streaming and causal regressions. Run with -s for GB300 measurements."""
+"""PR-2K writer, streaming and causal regressions. Run with -s for GB300 measurements."""
 from __future__ import annotations
 
 import importlib.util
 import inspect
+import os
+import subprocess
+import sys
 from pathlib import Path
 import statistics
 import time
@@ -14,7 +17,7 @@ with pytest.MonkeyPatch.context() as paths:
     repo = Path(__file__).resolve().parents[3]
     paths.syspath_prepend(str(repo))
     if importlib.util.find_spec("second_opt") is None:
-        paths.syspath_prepend(str(repo.parent / "cache/walnut_pr2j_v7_src/src"))
+        paths.syspath_prepend(str(repo.parent / "cache/walnut_pr2k_src/src"))
     from gb300_speedup_lab.walnut_h4k4_lab import g71c_teacher_g1_objbank_ic2_sm103 as g
     from gb300_speedup_lab.walnut_h4k4_lab import ptx_barrier_scan as scan
     from second_opt.vos import object_bank_v1 as bank, sm103_speedups
@@ -82,6 +85,22 @@ def _equal(ref, actual):
             assert expected == result
 
 
+def test_standalone_writer_rejects_mixed_origin(monkeypatch, tmp_path):
+    original = bank.update_object_bank_post_chunk
+    copy = tmp_path / "object_bank_v1.py"
+    copy.write_bytes(Path(bank.__file__).read_bytes())
+    with monkeypatch.context() as patch:
+        patch.setattr(bank, "__file__", str(copy))
+        with pytest.raises(RuntimeError, match="mixed sources"):
+            g.install_g71c_objbank_triton()
+        assert bank.update_object_bank_post_chunk is original
+    with g.install_g71c_objbank_triton():
+        monkeypatch.setattr(bank, "__file__", str(copy))
+        with pytest.raises(RuntimeError, match="mixed sources"):
+            g.install_g71c_objbank_triton()
+    assert bank.update_object_bank_post_chunk is original
+
+
 def test_nested_writer_teardown():
     original = bank.update_object_bank_post_chunk
     kw = _case("cpu", d=16)
@@ -135,6 +154,596 @@ def test_fused_pool(gpu, monkeypatch, hp, v11):
     _equal(ref, actual)
 
 
+@torch.no_grad()
+def _centroid_boundary(device="cpu"):
+    kw = _case(device, "pos_provisional_drm", False, t=2, hp=8, d=16, scale=1)
+    kw.update(recent_slots=2, long_slots=3, prov_neg_slots=2, drm_slots=3)
+    kw["mask_logits"].fill_(-100.)
+    mid = kw["mid_out"]
+    mid["s_pos_map"].zero_()
+    mid["s_pos_map"][0, 1, -1, -1] = .302
+    mid["live_prompt_proto"].zero_()[..., 0] = 1
+    mid["live_part_valid"].zero_()
+    mid["writer_tok"].zero_()[..., 1] = 1
+    state = bank.update_object_bank_post_chunk(**kw)
+    state.prov_neg_centroid[0, 0] = torch.tensor([1., .39999992])
+    kw["incoming_state"] = state
+    bound = g._WRITER_SIGNATURE.bind(**kw)
+    bound.apply_defaults()
+    native = bank.update_object_bank_post_chunk(**kw)
+    fast = g._write(bound.arguments, [])
+    _equal(native, fast)
+    if device == "cpu":
+        assert native.prov_neg_valid.all() and not native.drm_valid.any()
+        assert native.prov_neg_centroid[0, 1].tolist() == [1., 1.]
+    else:
+        print("CUDA boundary, native / fast DRM counts", native.drm_valid.sum().item(),
+              fast.drm_valid.sum().item())
+        assert native.drm_valid.sum().item() == 1
+        assert not native.prov_neg_valid.any()
+
+
+def test_centroid_promotion_boundary_cuda(gpu):
+    _centroid_boundary(gpu)
+
+
+def test_centroid_promotion_boundary():
+    # Triton selects the interpreter at import time. Keep GPU JIT tests isolated.
+    subprocess.run([sys.executable, "-c",
+                    "import runpy, sys; runpy.run_path(sys.argv[1])['_centroid_boundary']()", __file__],
+                   env=dict(os.environ, TRITON_INTERPRET="1", CUDA_VISIBLE_DEVICES=""), check=True)
+
+
+@torch.no_grad()
+def _astra_case():
+    # Keep the original seed-7103 CPU draws even when replaying on CUDA.
+    kw = _case("cpu", "pos_bank", False, b=1, t=2, d=128, hp=8, scale=1)
+    mid = kw["mid_out"]
+    kw["mask_logits"].fill_(-9)[:, 1, 0, 0, :4] = 9
+    mid["writer_tok"].copy_(mid["live_prompt_proto"][:, :, None, None])
+    mid["live_part_valid"].zero_()
+    mid["admit_prob"].fill_(.9)
+    kw["pred_iou"].fill_(.9)
+    kw["occ_logits"].fill_(4)
+    return kw
+
+
+def _astra_writer(kw, device):
+    kernels = []
+    if device == "cpu":
+        # CPU dispatch delegates to PR-2K. Exercise the interpreted scan directly.
+        bound = g._WRITER_SIGNATURE.bind(**kw)
+        bound.apply_defaults()
+        fast = g._write(bound.arguments, kernels)
+        assert len(kernels) == 2
+    else:
+        old = torch.cuda.get_sync_debug_mode()
+        try:
+            torch.cuda.set_sync_debug_mode("error")
+            fast = g._dispatch(kw, kernels)
+        finally:
+            torch.cuda.set_sync_debug_mode(old)
+        assert [k.name for k in kernels] == ["_pool_kernel", "_descriptor_kernel", "_scan_kernel"]
+    return fast
+
+
+def _astra_direction(kw, seed):
+    kw["mask_logits"].fill_(-128)[:, 1, 0, 0, :4] = 128
+    u = torch.zeros(128, dtype=torch.float64)
+    u[:64] = 0.125
+    kw["mid_out"]["writer_tok"].copy_(u)
+    v = torch.randn(128, dtype=torch.float64, generator=torch.Generator().manual_seed(seed))
+    return u, v
+
+
+def _astra_anchor(u, v):
+    v = v - u * (v @ u)
+    v = v / v.norm()
+    return (0.30 * u + 0.91**0.5 * v).float()
+
+
+@torch.no_grad()
+def _astra_boundary(seed, device):
+    from torch.utils._pytree import tree_map_only
+
+    kw = _astra_case()
+    mid = kw["mid_out"]
+    if seed == 3:
+        u, v = _astra_direction(kw, seed)
+        mid["live_prompt_proto"].copy_(u)
+    else:
+        assert seed == 7103
+        # Reconstruct the original midpoint independently of the fixed writer.
+        # The old interpreter pooled four FMAs per lane, then opposite halves.
+        w = kw["mask_logits"][0, 1, 0].flatten().sigmoid()
+        z = mid["writer_tok"][0, 1].flatten(0, 1)
+        p = bank._safe_l2_norm_fp32(w @ z).double()
+        lanes = w[::4, None] * z[::4]
+        for i in range(1, 4):
+            lanes = lanes.addcmul(w[i::4, None], z[i::4])
+        while len(lanes) > 1:
+            lo, hi = lanes.chunk(2)
+            lanes = lo + hi
+        q = bank._safe_l2_norm_fp32(lanes[0]).double()
+        u = (p + q) / (p + q).norm()
+        v = p - q
+    anchor = _astra_anchor(u, v)
+    if seed == 7103:
+        assert p.float() @ anchor > .30 > q.float() @ anchor
+
+    kw = tree_map_only(torch.Tensor, lambda x: x.to(device), kw)
+    anchor = anchor.to(device)
+    assert bank.update_object_bank_post_chunk is g._NATIVE_WRITER
+
+    # Check the pooled descriptor before admission can hide a rounding error.
+    desc = bank.update_object_bank_post_chunk(**kw).recent_protos[0, -1]
+    weights = kw["mask_logits"][0, 1, 0].flatten().sigmoid()
+    tokens = kw["mid_out"]["writer_tok"][0, 1].flatten(0, 1)
+    assert torch.equal(desc, bank._safe_l2_norm_fp32(weights @ tokens))
+    assert torch.equal(desc, _astra_writer(kw, device).recent_protos[0, -1])
+    if seed == 3:
+        assert torch.equal(desc, u.float().to(device))
+    kw["mid_out"]["live_prompt_proto"][0, 0].copy_(anchor)
+    native = bank.update_object_bank_post_chunk(**kw)
+    sim = desc.dot(anchor).item()
+    assert abs(sim - .30) < 1e-6
+    writes = int(seed == 3) if device == "cuda" else int(seed == 7103)
+    assert int(sim >= .30) == native.recent_valid.sum().item() == writes
+    assert native.steps_since_trusted_write.item() == 1 - writes
+    fast = _astra_writer(kw, device)
+    _equal(native, fast)
+    print("Astra", device, seed, "similarity", sim, "writes / steps since write",
+          native.recent_valid.sum().item(), native.steps_since_trusted_write.item())
+
+
+@pytest.mark.parametrize("seed", [7103, 3])
+def test_astra_midpoint_admission_cuda(gpu, seed):
+    _astra_boundary(seed, gpu)
+
+
+@torch.no_grad()
+def _astra_part_admission(device):
+    from torch.utils._pytree import tree_map_only
+
+    assert bank.update_object_bank_post_chunk is g._NATIVE_WRITER
+
+    def check(seed, parts, original_prompt=False):
+        kw = _astra_case()
+        mid = kw["mid_out"]
+        u, v = _astra_direction(kw, seed)
+        anchor = _astra_anchor(u, v)
+        if parts:
+            if not original_prompt:
+                mid["live_prompt_proto"].copy_(-u)
+            mid["live_part_valid"][0, :parts] = True
+            mid["live_part_protos"][0, :parts].copy_(anchor)
+        else:
+            mid["live_prompt_proto"].copy_(anchor)
+        kw = tree_map_only(torch.Tensor, lambda x: x.to(device), kw)
+        native = bank.update_object_bank_post_chunk(**kw)
+        assert native.part_valid.sum().item() == parts
+        desc = u.float().to(device)
+        sim = torch.dot(desc, native.prompt_proto[0, 0]).item()
+        if parts:
+            valid_imm = native.immutable_part_protos[0, native.part_valid[0]]
+            sim = max(sim, (valid_imm @ desc).amax().item())
+        assert abs(sim - .30) < 1e-6
+        writes = int(sim >= .30)
+        assert native.recent_valid.sum().item() == writes
+        assert native.steps_since_trusted_write.item() == 1 - writes
+        assert native.absence_streak.item() == 0
+        fast = _astra_writer(kw, device)
+        try:
+            _equal(native, fast)
+        except AssertionError as exc:
+            raise AssertionError(f"{device=} {parts=} {seed=} {sim=}") from exc
+        if original_prompt:
+            if device == "cpu":
+                assert sim == 0.29999998211860657
+            print("Astra original prompt", device, seed, "part similarity", sim, "writes", writes)
+        return writes
+
+    check(3, 1, original_prompt=True)
+    for parts in (0, 1, 4):
+        writes = sum(check(seed, parts) for seed in range(100))
+        assert 0 < writes < 100
+        print(f"Astra {device} parts={parts} mismatches=0/100 writes={writes}")
+
+
+def _carbon_direction(d, cap, seed):
+    u = torch.zeros(d, dtype=torch.float64)
+    if d == 128:
+        u[:64] = .125
+    else:
+        u[:16] = .25
+    v = torch.randn(d, dtype=torch.float64, generator=torch.Generator().manual_seed(seed))
+    v -= u * (v @ u)
+    return u.float(), (cap * u + (1 - cap**2)**.5 * (v / v.norm())).float()
+
+
+@torch.no_grad()
+def _carbon_boundaries(device):
+    from torch.utils._pytree import tree_map_only
+
+    assert bank.update_object_bank_post_chunk is g._NATIVE_WRITER
+
+    def check(kw):
+        kw = tree_map_only(torch.Tensor, lambda x: x.to(device), kw)
+        ref = bank.update_object_bank_post_chunk(**kw)
+        if device == "cpu":
+            bound = g._WRITER_SIGNATURE.bind(**kw)
+            bound.apply_defaults()
+            actual = g._write(bound.arguments, [])
+        else:
+            old = torch.cuda.get_sync_debug_mode()
+            try:
+                torch.cuda.set_sync_debug_mode("error")
+                actual = g.update_object_bank_post_chunk(**kw)
+            finally:
+                torch.cuda.set_sync_debug_mode(old)
+        _equal(ref, actual)
+        return ref
+
+    u, imm = _carbon_direction(128, .70, 0)
+    for mode in ("prompt_parts", "pos_bank"):
+        kw = _astra_case()
+        kw.update(mode=mode, part_ema_rate=.5, enable_pos_bank_part_ema=True, min_fg_area_px=1)
+        kw["mask_logits"].fill_(-128)[0, 1, 0, 0, 0] = 128
+        mid = kw["mid_out"]
+        mid["live_prompt_proto"].copy_(u)
+        mid["live_part_valid"][0, 0] = True
+        mid["live_part_protos"][0, 0].copy_(imm)
+        mid["z_enc"] = mid["writer_tok"].copy_(u)
+        ref = check(kw)
+        assert not torch.equal(ref.slow_part_protos[0, 0], ref.immutable_part_protos[0, 0])
+
+    # Seed 3 also distinguishes CUDA sum from dot on the 48-channel decoder.
+    for seed in (0, 3):
+        u, fg = _carbon_direction(48, .78, seed)
+        kw = _case("cpu", "decoder_compic2", True, t=2, d=48, hp=48, scale=1)
+        kw["mask_logits"].fill_(-128)
+        dec = kw["mid_out"]
+        kw.update(mid_out=None, dec_out=dec)
+        dec["live_prompt_proto"].copy_(fg)
+        dec["writer_tok"].copy_(u)
+        dec["s_pos_map"].zero_()[0, 1, 0, 0] = 1.
+        assert check(kw).dec_comp_valid.tolist() == [[True, False, False, False]]
+
+    u, pos = _carbon_direction(128, .72, 3)
+    kw = _case("cpu", "pos_drm_presence", False, t=3, scale=1)
+    kw.update(num_parts=0, recent_slots=1, long_slots=1, prov_neg_slots=1, drm_slots=1)
+    kw["mask_logits"].fill_(-128)
+    mid = kw["mid_out"]
+    for key in ("live_part_protos", "live_part_valid"):
+        mid[key] = mid[key][:, :0]
+    mid["live_prompt_proto"].copy_(-u)
+    mid["writer_tok"].copy_(u)
+    mid["s_pos_map"].zero_()[0, 1:, 7, 7] = 1.
+    kw = tree_map_only(torch.Tensor, lambda x: x.to(device), kw)
+    state = bank.update_object_bank_post_chunk(**kw, objbank_update_last_n=0)
+    state.recent_valid.fill_(True)
+    state.long_valid.fill_(True)
+    state.recent_protos.copy_(pos)
+    state.long_protos.copy_(pos)
+    kw["incoming_state"] = state
+    with pytest.MonkeyPatch.context() as patch:
+        if device == "cpu":
+            # Exercise the CUDA GEMV order under the interpreter. Grace uses
+            # the same reduction for one and two rows and would miss the bug.
+            run = g._scan_kernel.run
+            patch.setattr(g._scan_kernel, "run", lambda *args, **opts: run(*args[:-1], True, **opts))
+        assert check(dict(kw, objbank_update_last_n=1)).prov_neg_valid.item()
+        assert check(kw).drm_valid.item()
+
+
+def test_carbon_boundaries_cuda(gpu):
+    _carbon_boundaries(gpu)
+
+
+def test_carbon_boundaries_interpreter():
+    subprocess.run([sys.executable, "-c",
+                    "import runpy, sys, torch; torch.set_num_threads(2); "
+                    "runpy.run_path(sys.argv[1])['_carbon_boundaries']('cpu')", __file__],
+                   env=dict(os.environ, TRITON_INTERPRET="1", CUDA_VISIBLE_DEVICES=""), check=True)
+
+
+def _seed_negative(state, stage, old, v11):
+    if stage == "confirmed":
+        state.drm_valid[0, 0] = True
+        state.drm_protos[0, 0].copy_(old)
+        state.drm_strength[0, 0] = .5
+    else:
+        state.prov_neg_valid[0, 0] = True
+        state.prov_neg_protos[0, 0].copy_(old)
+        state.prov_neg_centroid[0, 0].fill_(1.)
+        state.prov_neg_count[0, 0] = 2 if v11 else 1
+
+
+@torch.no_grad()
+def _astra_positive_memory(device):
+    from torch.utils._pytree import tree_map_only
+
+    assert bank.update_object_bank_post_chunk is g._NATIVE_WRITER
+    cap = .72
+    e = torch.zeros(128, dtype=torch.float64)
+    e[-1] = 1.
+
+    def check(seed, v11, memory, stage="initial"):
+        kw = _astra_case()
+        kw.update(mode="pos_drm_presence", objbank_v11_gates=v11)
+        u, v = _astra_direction(kw, seed)
+        mid = kw["mid_out"]
+        mid["live_prompt_proto"].copy_(e)
+        mid["writer_tok"][0, 1, 0, :4] = e
+        mid["s_pos_map"].zero_()[0, 1, 7, 7] = 1.
+        kw = tree_map_only(torch.Tensor, lambda x: x.to(device), kw)
+        state = bank.update_object_bank_post_chunk(**kw, objbank_update_last_n=0)
+        kw["incoming_state"] = state
+        neg = u.float().to(device)
+        if stage == "initial":
+            v -= u * (v @ u)
+            positive = (cap * u + (1 - cap**2)**.5 * (v / v.norm())).float()
+            candidate = neg
+        else:
+            # Freeze Astra's CPU fixture on both devices. Only the normalized
+            # blend hits the boundary, with both input descriptors below it.
+            gen = torch.Generator().manual_seed(seed)
+
+            def orthogonal(*basis):
+                x = torch.randn(128, dtype=torch.float64, generator=gen)
+                x[-1] = 0.
+                for axis in basis:
+                    x -= axis * (axis @ x)
+                return x / x.norm()
+
+            axis = orthogonal(u)
+            old = (.875 * u + (1 - .875**2)**.5 * axis).float()
+            pre = .8 * old + .2 * u.float() if stage == "confirmed" else .65 * old + .35 * u.float()
+            blend = bank._safe_l2_norm_fp32(pre).double()
+            positive = (cap * (blend / blend.norm()) + .36 * e
+                        + (1 - cap**2 - .36**2)**.5 * orthogonal(u, axis)).float()
+            candidate = bank._safe_l2_norm_fp32(pre.to(device))
+            assert positive @ old < cap and positive @ u.float() < cap
+            _seed_negative(state, stage, old, v11)
+        if memory in ("single", "dot"):
+            # Keep recognizable foreground but suppress its write to isolate
+            # the one-row GEMV and the independent torch.dot veto.
+            kw.update(recent_q_thresh=1., long_q_thresh=1.)
+        if memory == "dot":
+            mid = kw["mid_out"]
+            mid["writer_tok"][0, 1, 0, :4].copy_(positive)
+            state.prompt_proto[0, 0].copy_(positive)
+        elif memory in ("recent", "single"):
+            state.recent_valid[0, -1] = True
+            state.recent_protos[0, -1].copy_(positive)
+        else:
+            state.long_valid[0, 0] = True
+            state.long_protos[0, 0].copy_(positive)
+
+        native = bank.update_object_bank_post_chunk(**kw)
+        live = torch.cat((native.recent_protos[native.recent_valid], native.long_protos[native.long_valid]))
+        if memory == "dot":
+            assert live.size(0) == 0
+            sim = torch.dot(candidate, bank._safe_l2_norm_fp32(positive.to(device) * 4))
+        else:
+            assert live.size(0) == (1 if memory == "single" else 3)
+            sim = (live @ candidate).amax()
+        assert abs(sim.item() - cap) < 1e-6
+        allowed = sim.item() < cap if memory == "dot" else bool(sim < cap)
+        if device == "cpu" and memory != "dot" and (seed == 0 or stage != "initial"):
+            assert sim.item() == 0.7199999690055847 and allowed
+        try:
+            fast = _astra_writer(kw, device)
+            _equal(native, fast)
+            if stage == "initial":
+                assert native.prov_neg_valid.any().item() == allowed
+                if seed == 0:
+                    for _ in range(2):
+                        native = bank.update_object_bank_post_chunk(**dict(kw, incoming_state=native))
+                        fast = _astra_writer(dict(kw, incoming_state=fast), device)
+                        _equal(native, fast)
+                    assert native.drm_valid.any().item() == allowed
+            elif stage == "provisional":
+                assert native.drm_valid.any().item() == allowed
+                assert native.prov_neg_valid.any().item() != allowed
+            else:
+                assert (native.drm_age[0, 0].item() == 0) == allowed
+                expected = (.45 if v11 else .48) + (.25 if allowed else 0.)
+                assert native.drm_strength[0, 0].item() == pytest.approx(expected)
+        except AssertionError as exc:
+            raise AssertionError(f"{device=} {v11=} {memory=} {stage=} {seed=} {sim=}") from exc
+        return allowed
+
+    for v11 in (True, False):
+        for memory in ("recent", "long"):
+            writes = sum(check(seed, v11, memory) for seed in range(100))
+            assert 0 < writes < 100
+            print(f"Astra positive {device} {v11=} {memory} mismatches=0/100 {writes=}")
+        for memory in ("single", "dot"):
+            for seed in range(8):
+                check(seed, v11, memory)
+        for seed, stage in ((16, "provisional"), (90, "confirmed")):
+            allowed = check(seed, v11, "recent", stage)
+            print(f"Astra positive {device} {v11=} {stage} {seed=} {allowed=}")
+
+
+def test_astra_positive_memory_cuda(gpu):
+    _astra_positive_memory(gpu)
+
+
+def test_astra_positive_memory_interpreter():
+    subprocess.run([sys.executable, "-c",
+                    "import runpy, sys, torch; torch.set_num_threads(2); "
+                    "runpy.run_path(sys.argv[1])['_astra_positive_memory']('cpu')", __file__],
+                   env=dict(os.environ, TRITON_INTERPRET="1", CUDA_VISIBLE_DEVICES=""), check=True)
+
+
+@torch.no_grad()
+def _astra_drm_collision(device):
+    from torch.utils._pytree import tree_map_only
+
+    assert bank.update_object_bank_post_chunk is g._NATIVE_WRITER
+
+    def check(seed, parts, v11, stage):
+        kw = _astra_case()
+        kw.update(mode="pos_drm_presence", objbank_v11_gates=v11)
+        mid = kw["mid_out"]
+        cap = .78 if v11 else .80
+        u, v = _astra_direction(kw, seed)
+        neg = u.float().to(device)
+        candidate = neg
+        v = v - u * (v @ u)
+        if stage != "initial":
+            # Both inputs clear the cap. Only the normalized blend lies
+            # on the boundary. Keep v orthogonal to their entire plane.
+            old = .875 * neg
+            old[64] = (1 - .875**2)**.5
+            v[64] = 0
+            candidate = bank._safe_l2_norm_fp32(
+                .8 * old + .2 * neg if stage == "confirmed" else .65 * old + .35 * neg)
+            u = candidate.cpu().double()
+            u /= u.norm()
+        v = v / v.norm()
+        anchor = (cap * u + (1 - cap**2)**.5 * v).float()
+        e = torch.zeros(128)
+        e[-1] = 1.
+        mid["live_prompt_proto"].copy_(e if parts else anchor)
+        mid["live_part_valid"][0, :parts] = True
+        mid["live_part_protos"][0, :parts].copy_(anchor)
+        mid["writer_tok"][0, 1, 0, :4] = e
+        mid["s_pos_map"].zero_()[0, 1, 7, 7] = 1.
+        kw = tree_map_only(torch.Tensor, lambda x: x.to(device), kw)
+
+        if stage != "initial":
+            state = bank.update_object_bank_post_chunk(**kw, objbank_update_last_n=0)
+            kw["incoming_state"] = state
+            _seed_negative(state, stage, old, v11)
+
+        native = bank.update_object_bank_post_chunk(**kw)
+        anchors = torch.cat((native.prompt_proto[0], native.immutable_part_protos[0, native.part_valid[0]]))
+        sim = (anchors @ candidate).amax()
+        assert anchors.shape == (parts + 1, 128) and abs(sim.item() - cap) < 1e-6
+        allowed = bool(sim <= cap)
+        if stage == "initial":
+            assert native.prov_neg_valid.any().item() == allowed
+        else:
+            assert (anchors @ neg).amax() < cap and (anchors @ old).amax() < cap
+            if stage == "confirmed":
+                assert (native.drm_age[0, 0].item() == 0) == allowed
+            else:
+                assert native.drm_valid.any().item() == allowed
+        try:
+            fast = _astra_writer(kw, device)
+            _equal(native, fast)
+            if stage == "initial" and parts == 1 and seed == (0 if v11 else 8):
+                assert native.recent_valid.sum().item() == 1
+                if device == "cpu":
+                    assert sim.item() == (0.7800000905990601 if v11 else 0.8000000715255737)
+                for _ in range(2):
+                    native = bank.update_object_bank_post_chunk(**dict(kw, incoming_state=native))
+                    fast = _astra_writer(dict(kw, incoming_state=fast), device)
+                    _equal(native, fast)
+                assert native.drm_valid.any().item() == allowed
+                print(f"Astra DRM {device} {seed=} {cap=} sim={sim.item()} confirmed={int(allowed)}")
+        except AssertionError as exc:
+            raise AssertionError(f"{device=} {cap=} {parts=} {stage=} {seed=} {sim=}") from exc
+        return allowed
+
+    for v11 in (True, False):
+        for parts in (0, 1, 4):
+            for stage in ("initial", "provisional", "confirmed"):
+                writes = sum(check(seed, parts, v11, stage) for seed in range(100))
+                assert 0 < writes < 100
+                print(f"Astra DRM {device} {v11=} {parts=} {stage} mismatches=0/100 {writes=}")
+
+
+def test_astra_drm_collision_cuda(gpu):
+    _astra_drm_collision(gpu)
+
+
+def test_astra_drm_collision_interpreter():
+    subprocess.run([sys.executable, "-c",
+                    "import runpy, sys, torch; torch.set_num_threads(2); "
+                    "runpy.run_path(sys.argv[1])['_astra_drm_collision']('cpu')", __file__],
+                   env=dict(os.environ, TRITON_INTERPRET="1", CUDA_VISIBLE_DEVICES=""), check=True)
+
+
+def test_astra_part_admission_cuda(gpu):
+    _astra_part_admission(gpu)
+
+
+@torch.no_grad()
+def test_astra_part_graph_replay(gpu):
+    from torch.utils._pytree import tree_map_only
+
+    kw = _astra_case()
+    kw["mode"] = "pos_drm_presence"
+    u, v = _astra_direction(kw, 3)
+    kw["mid_out"]["live_part_protos"][0, 3].copy_(_astra_anchor(u, v))
+    kw = tree_map_only(torch.Tensor, lambda x: x.to(gpu), kw)
+    valid = kw["mid_out"]["live_part_valid"]
+    _astra_writer(kw, gpu)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        actual = g.update_object_bank_post_chunk(**kw)
+    # Replay with non-prefix valid slots and changing GEMV sizes.
+    for count in (0, 1, 2, 3, 4):
+        valid[:, 4 - count:] = True
+        graph.replay()
+        _equal(bank.update_object_bank_post_chunk(**kw), actual)
+
+
+def test_astra_admission_interpreter():
+    subprocess.run([sys.executable, "-c",
+                    "import runpy, sys, torch; torch.set_num_threads(2); "
+                    "tests = runpy.run_path(sys.argv[1]); "
+                    "tests['_astra_boundary'](7103, 'cpu'); tests['_astra_boundary'](3, 'cpu'); "
+                    "tests['_astra_part_admission']('cpu')", __file__],
+                   env=dict(os.environ, TRITON_INTERPRET="1", CUDA_VISIBLE_DEVICES=""), check=True)
+
+
+@torch.no_grad()
+def test_descriptor_admission_boundary_cuda(gpu):
+    # Four nearly cancelling positives make the FP32 GEMV order observable.
+    kw = _case(gpu, "pos_bank", False, t=2, hp=8, scale=1)
+    mid = kw["mid_out"]
+    mid["live_part_valid"].zero_()
+    mid["admit_prob"].fill_(1.)
+    kw["occ_logits"].fill_(4.)
+    kw["pred_iou"].fill_(1.)
+    logits = kw["mask_logits"][0, 1, 0].flatten()
+    logits.fill_(-100.)
+    logits[:4] = 1.
+    tokens = mid["writer_tok"][0, 1].flatten(0, 1)
+    tokens[2:4] = torch.nn.functional.normalize(-tokens[:2] + .02 * tokens[24:26], dim=1)
+    weights = logits.sigmoid()
+    desc = bank._safe_l2_norm_fp32(weights @ tokens)
+    # An alternative summation only constructs the input. The unmodified
+    # PR-2K CUDA writer below is the sole oracle for both decisions.
+    products = weights[:4, None] * tokens[:4]
+    alt = bank._safe_l2_norm_fp32((products[0] + products[2]) + (products[1] + products[3]))
+
+    def unit(v):
+        return v / v.norm()
+
+    midpoint = unit(desc.double() + alt.double())
+    delta = desc.double() - alt.double()
+    axis = unit(delta - midpoint * delta.dot(midpoint))
+    for sign in (1, -1):
+        anchor = (.30 * midpoint + sign * (1 - .30**2)**.5 * axis).float()
+        mid["live_prompt_proto"][0, 0].copy_(anchor)
+        sim, other = desc.dot(anchor).item(), alt.dot(anchor).item()
+        assert abs(sim - .30) < 1.e-5 and (sim - .30) * (other - .30) < 0
+        native = bank.update_object_bank_post_chunk(**kw)
+        kernels = []
+        fast = g._dispatch(kw, kernels)
+        assert "_descriptor_kernel" in [k.name for k in kernels]
+        print("CUDA descriptor similarity", sim, other, "native / fast writes",
+              native.recent_valid.sum().item(), fast.recent_valid.sum().item())
+        assert native.recent_valid.sum().item() == int(sign > 0)
+        _equal(native, fast)
+
+
 def test_background_mass_boundary(gpu):
     # Scaling by 1/64 puts the two neighboring FP32 values on opposite
     # sides of Python's 0.01. Inspect bit 5 before descriptor validation.
@@ -147,17 +756,17 @@ def test_background_mass_boundary(gpu):
     quality = torch.empty(4, dtype=torch.float64, device=gpu)
     center = torch.empty(4, 2, device=gpu)
     g._pool_kernel[(4,)](soft, None, None, spatial, torch.empty_like(soft), torch.empty_like(soft),
-                         center, flags, valid, score, score, score, quality, 8, 8, 64, False, True,
+                         center, flags, valid, score, score, score, quality, valid, 0.42, 0.50, 8, 8, 64, False, True, True,
                          num_warps=4, enable_fp_fusion=False)
     assert ((flags & 32) != 0).tolist() == [False, True, False, False]
 
 
 def test_v1_mass_boundary(gpu):
-    # One pixel of probability 0.5 among 500 pixels pools to the FP32
-    # neighbor just above 1e-3. The second video falls just below it.
+    # A positive sub-ULP perturbation keeps sigmoid at 0.5 but passes hard support.
     kw = _case(gpu, "pos_bank", False, b=2, t=2, hp=1, d=16)
     logits = torch.full((2, 2, 1, 20, 25), -100., device=gpu)
-    logits[0, 1, 0, 0, 0] = 0.
+    kw["min_fg_area_px"] = 1
+    logits[0, 1, 0, 0, 0] = 1.e-9
     logits[1, 1, 0, 0, 0] = -1.e-5
     kw["mask_logits"] = logits
     mid = kw["mid_out"]
@@ -298,13 +907,46 @@ def _check_ic2_future(device, source, existing):
     assert ic2.unpatch_ic2_fused_proto_margin(mod) == 1
 
 
+_PTX_FLAGS = (("-O3",), ("-O3", "-lineinfo", "--regAllocOptLevel=2"), ("-O3", "--register-usage-level=2"))
+
+
+@pytest.mark.parametrize("slots", [1, 2, 4, 8, 16])
+def test_offline_sm103a_drm_scan_spills(slots):
+    from triton.backends.compiler import GPUTarget
+    from triton.compiler import ASTSource
+
+    constants = dict(PartKeep=None, D=128, WIDTH=128, A=min(5, slots), R=slots, L=slots,
+                     P=slots, M=slots, S=slots, DRM=True, GAP=1, TTL=12, DECAY=.90,
+                     OBS=3, ACAP=.78, PCAP=.72, CUDA=True)
+    types = [
+        "*fp32", "*fp32", "*fp32", "*i32", "*fp64", "*fp32", "*u1", "*fp32", "*fp32",
+        "*fp32", "*fp32", "*i64", "*u1", "*fp32", "*fp32", "*i64", "*u1",
+        "*fp32", "*i32", "*i32", "*fp32", "*u1", "*fp32", "*fp32", "*i32", "*u1",
+        "*i64", "*i32", "*i32", "constexpr", "i32",
+    ] + ["constexpr"] * (len(constants) - 1)
+    signature = dict(zip(g._scan_kernel.arg_names, types, strict=True))
+    attrs = {(i,): [["tt.divisibility", 16]] for i, typ in enumerate(types) if typ.startswith("*")}
+    src = ASTSource(g._scan_kernel, signature, constexprs=constants, attrs=attrs)
+    obj = g.triton.compile(src, target=GPUTarget("cuda", 103, 32),
+                           options={"num_warps": 8, "enable_fp_fusion": False})
+    ptx = obj.asm["ptx"]
+    assert ".target sm_103a" in ptx
+    assert not scan.scan(ptx)
+    regs, stack, stores, loads = scan.ptxas_stats(ptx, _PTX_FLAGS)
+    assert 0 < regs <= 255 and (stack, stores, loads) == (0, 0, 0)
+    print(f"offline S={slots}", regs, "regs", (stack, stores, loads), "B stack/spill stores/spill loads")
+
+
 @pytest.mark.parametrize("mode,v11", [("pos_bank", False), ("pos_provisional_drm", False),
                                       ("pos_drm_presence", True), ("prompt_parts", True),
                                       ("decoder_compic2", True)])
 @pytest.mark.parametrize("hp", [48, 64, 72])
 def test_graph_and_spills(gpu, mode, v11, hp):
     kw = _case(gpu, mode, v11, hp=hp, t=24, scale=16, d=48 if mode == "decoder_compic2" else 128)
-    if mode == "prompt_parts":
+    ema = mode in ("pos_drm_presence", "pos_bank")
+    if ema:
+        kw.update(enable_pos_bank_part_ema=True, recent_q_thresh=0.46, long_q_thresh=0.62, min_fg_area_px=9)
+    if mode == "prompt_parts" or ema:
         mid = kw["mid_out"]
         mid["z_enc"] = torch.nn.functional.normalize(
             mid["live_part_protos"][:, :1, None, None] + mid["writer_tok"] * 0.15, dim=-1)
@@ -345,36 +987,47 @@ def test_graph_and_spills(gpu, mode, v11, hp):
         expected = ["_competitor_descriptor_kernel", "_competitor_scan"]
     else:
         expected = ["_pool_kernel", "_descriptor_kernel", "_scan_kernel"]
+        if ema:
+            assert not torch.equal(ref.slow_part_protos, ref.immutable_part_protos)
+            expected.extend(["_descriptor_kernel", "_parts_scan"])
     assert [k.name for k in kernels] == expected
     for kernel in kernels:
         ptx = kernel.asm["ptx"]
         assert ".target sm_103a" in ptx
         assert not scan.scan(ptx)
-        regs, stack, stores, loads = scan.ptxas_stats(ptx)
+        regs, stack, stores, loads = scan.ptxas_stats(ptx, _PTX_FLAGS)
         print(hp * 16, mode, kernel.name, kernel.metadata.shared, "B shared", regs, "regs",
               (stack, stores, loads), "B stack/spill stores/spill loads")
-        assert (stack, stores, loads) == (0, 0, 0)
+        assert 0 < regs <= 255 and (stack, stores, loads) == (0, 0, 0)
         assert kernel.metadata.shared < 16384
 
 
 @pytest.mark.parametrize("mode,v11", [("pos_provisional_drm", False), ("pos_drm_presence", True)])
-def test_drm_compact_slots_zero_spills(gpu, mode, v11):
-    """Ensure compact (recent_slots=2, long_slots=3) Stage-B DRM scan has 0/0/0 B SM103a spills."""
+@pytest.mark.parametrize("recent,long", [(2, 3), (12, 16)])
+def test_drm_compact_slots_zero_spills(gpu, mode, v11, recent, long):
+    """Exercise both padded scan widths with and without spare slots."""
     kw = _case(gpu, mode, v11, b=2, k=2, hp=64, t=8, scale=16)
-    kw.update(recent_slots=2, long_slots=3, objbank_update_last_n=4)
+    kw.update(recent_slots=recent, long_slots=long, objbank_update_last_n=4)
     kw["incoming_state"] = bank.update_object_bank_post_chunk(**kw)
     ref = bank.update_object_bank_post_chunk(**kw)
     kernels = []
-    out = g._dispatch(kw, kernels)
+    old = torch.cuda.get_sync_debug_mode()
+    try:
+        torch.cuda.set_sync_debug_mode("error")
+        out = g._dispatch(kw, kernels)
+    finally:
+        torch.cuda.set_sync_debug_mode(old)
     _equal(ref, out)
     scan_kernels = [k for k in kernels if k.name == "_scan_kernel"]
     assert len(scan_kernels) == 1
     ptx = scan_kernels[0].asm["ptx"]
     assert ".target sm_103a" in ptx
     assert not scan.scan(ptx)
-    regs, stack, stores, loads = scan.ptxas_stats(ptx)
-    assert (stack, stores, loads) == (0, 0, 0)
+    regs, stack, stores, loads = scan.ptxas_stats(ptx, _PTX_FLAGS)
+    assert 0 < regs <= 255 and (stack, stores, loads) == (0, 0, 0)
     assert scan_kernels[0].metadata.shared < 16384
+    print(mode, f"slots={recent}/{long}", scan_kernels[0].metadata.shared, "B shared", regs, "regs",
+          (stack, stores, loads), "B stack/spill stores/spill loads")
 
 
 def _measure(run, iterations=25):
@@ -481,3 +1134,63 @@ def test_cancel_and_prompt_only_restore(gpu):
     carry.recent_step = carry.recent_step[:, :-1]
     with pytest.raises(ValueError, match="recent"):
         g.update_object_bank_post_chunk(**kw)
+
+
+@pytest.mark.parametrize("v11", [False, True])
+@pytest.mark.parametrize("area", [0, 4, 9])
+def test_pr2k_support_visibility_and_legacy_carry(gpu, area, v11):
+    kw = _case(gpu, "pos_bank", v11, b=7, t=2, scale=1)
+    kw.update(min_fg_area_px=area, recent_q_thresh=0.72, long_q_thresh=0.99)
+    mid = kw["mid_out"]
+    mid["admit_prob"].fill_(0.9)
+    kw["pred_iou"].fill_(0.9)
+    kw["occ_logits"].fill_(4)
+    logits = kw["mask_logits"].fill_(-9)
+    for row, count in enumerate([0, 1, 3, 4, 9, 16, 16]):
+        logits[row, 1].flatten()[:count] = 9
+    mid["writer_tok"][:] = mid["live_prompt_proto"][:, :, None, None]
+    mid["writer_tok"][5, 1].zero_()  # Failed descriptor still counts as visible.
+    kw["pred_iou"][6].fill_(0.1)
+    carry = bank.make_empty_object_bank_state(7, mode="pos_bank", device=gpu)
+    carry.occ_streak.fill_(5)
+    carry.absence_streak = carry.steps_since_trusted_write = None
+    kw["incoming_state"] = carry
+    out = g.update_object_bank_post_chunk(**kw)
+    _equal(bank.update_object_bank_post_chunk(**kw), out)
+    support = [count >= max(1, area) for count in [0, 1, 3, 4, 9, 16, 16]]
+    assert out.absence_streak.tolist() == [0 if yes else 6 for yes in support]
+    assert out.steps_since_trusted_write.tolist() == [int(not yes) for yes in support[:5]] + [1, 1]
+    assert not out.long_valid.any()
+    assert carry.absence_streak is carry.steps_since_trusted_write is None
+    kw.update(incoming_state=out, long_q_thresh=0.7)
+    kw["occ_logits"].fill_(-0.04)  # A legacy write at 0.49 is visible.
+    kw["recent_q_thresh"] = 0.6
+    _equal(bank.update_object_bank_post_chunk(**kw), g.update_object_bank_post_chunk(**kw))
+
+
+@pytest.mark.parametrize("dedup", [None, False, True])
+@torch.no_grad()
+def test_pr2k_timestamp_reader(gpu, monkeypatch, dedup):
+    kw = _case(gpu, "pos_bank", t=2)
+    ref = bank.update_object_bank_post_chunk(**kw)
+    out = g.update_object_bank_post_chunk(**kw)
+    _equal(ref, out)
+    # Dedup belongs to the reader. Both writes survive with the same stamp.
+    assert out.recent_step[0, -1] == out.long_step[0, 0] == 1
+    reader = bank.RevisedTBank1MidBranch(128, mode="pos_bank", objbank_cosine_attn=True,
+                                         dedup_pos_slots=dedup).cuda().eval()
+    masks = []
+    attend = reader._safe_sink_cross_attention
+
+    def record(z, tokens, roles, valid):
+        masks.append(valid.clone())
+        return attend(z, tokens, roles, valid)
+
+    monkeypatch.setattr(reader, "_safe_sink_cross_attention", record)
+    x = kw["mid_out"]["writer_tok"]
+    pm = torch.ones(1, 1, 32, 32, device=gpu)
+    expected = reader(x, pm, bank_state=ref)
+    actual = reader(x, pm, bank_state=out)
+    assert torch.equal(masks[0], masks[1])
+    assert masks[1][0, -8].item() == (dedup is False)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)

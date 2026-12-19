@@ -1,6 +1,6 @@
 """G63B-PR2I-G62-128M-O1-CUDAGraph-FPS-SM103 v3.
 
-Put the patched PR-2J-v7 src on PYTHONPATH or use the cached mirror.
+Put the patched PR-2K src on PYTHONPATH or use the cached mirror.
 Run the benchmark with --bench --warmup 32 --iters 128.
 
     with build_pr2i_128m_o1_cudagraph_streamer(student.eval()) as stream:
@@ -17,6 +17,7 @@ all CUDA graphs including the short prefixes. State is bounded at 16 slots.
 from __future__ import annotations
 
 import argparse
+from collections.abc import Mapping
 from copy import copy
 import gc
 import hashlib
@@ -41,14 +42,14 @@ _MODULE = Path(__file__).resolve()
 _TESTS = _MODULE.parent / "tests" / ("test_" + _MODULE.name)
 _REPO = _MODULE.parents[2]
 _ROOT = _REPO.parent
-_WORK = _ROOT / "cache/tmp_g71b"
-_SRC = _ROOT / "cache/walnut_pr2j_v7_src/src"
+_WORK = _ROOT / "cache/tmp_g72a"
+_SRC = _ROOT / "cache/walnut_pr2k_src/src"
 BENCH_JSON = _ROOT / "walnut_h4k4_runs/g63b_pr2i_g62_128m_o1_cudagraph_fps_gb300_bench.json"
 _PRESET = "corrgdn2_2h2g4a_asym_mfbank_fast2tap_v2_slimb_hprefp8_ic2_2048_l8"
 _SEED = 6362
 _LOGITS = ("mask_logits", "occ_logits", "qm_coarse_logits")
 _TARGETS = {512: (250, 4.), 1024: (100, 10.)}
-FULL_CONTROLLER = dict(kv_policy="transformed_age_qual", quality_mode="occ_fg_conf",
+FULL_CONTROLLER = dict(protect_recent=0, kv_policy="transformed_age_qual", quality_mode="occ_fg_conf",
                        min_commit_qual=0.12, qm_prompt_alpha=0.0625, qm_vis_gate=True,
                        ic2_dyn_decay=0.94, ic2_slot_aligned=True, mf_delayed_rel=True,
                        pool_kv=True, zero_copy_kv=True)
@@ -100,7 +101,118 @@ def files_sha256(checkpoint=SOUP7):
     return hashes
 
 
-def _student(device, size):
+def _dustbin_settings(scale_norm_dustbin, dustbin_ref_tokens):
+    if type(scale_norm_dustbin) is not bool:
+        raise ValueError("scale_norm_dustbin must be a bool")
+    if type(dustbin_ref_tokens) is not int or dustbin_ref_tokens < 1:
+        raise ValueError("dustbin_ref_tokens must be a positive integer")
+    return dict(scale_norm_dustbin=scale_norm_dustbin, dustbin_ref_tokens=dustbin_ref_tokens)
+
+
+def _module_dustbin(obj):
+    return _dustbin_settings(getattr(obj, "scale_norm_dustbin", False),
+                             getattr(obj, "dustbin_ref_tokens", 1024))
+
+
+def _effective_dustbin_policy(student):
+    """Record effective PR-2K settings, including any per-module overrides."""
+    base = _module_dustbin(student.config)
+    overrides = {name: settings for name, m in student.named_modules()
+                 if hasattr(m, "scale_norm_dustbin") and (settings := _module_dustbin(m)) != base}
+    return dict(base, overrides=overrides) if overrides else base
+
+
+# G65's export hook uses this name.
+_dustbin_policy = _effective_dustbin_policy
+
+
+def _validated_dustbin(policy):
+    """Copy the exact G65 schema, rejecting coercions and redundant overrides."""
+    fields = {"scale_norm_dustbin", "dustbin_ref_tokens"}
+
+    def settings(value):
+        if not isinstance(value, Mapping) or value.keys() != fields:
+            raise ValueError("invalid dustbin settings")
+        return _dustbin_settings(**value)
+
+    if not isinstance(policy, Mapping) or policy.keys() - fields - {"overrides"}:
+        raise ValueError("invalid checkpoint dustbin policy")
+    base = settings({k: policy[k] for k in fields if k in policy})
+    if "overrides" not in policy:
+        return base
+    overrides = policy["overrides"]
+    if not isinstance(overrides, Mapping) or not overrides:
+        raise ValueError("invalid dustbin overrides")
+    checked = {}
+    for name, value in overrides.items():
+        if not isinstance(name, str) or not name or (setting := settings(value)) == base:
+            raise ValueError("invalid dustbin override")
+        checked[name] = setting
+    return dict(base, overrides=checked)
+
+
+def _checkpoint_dustbin(payload, state):
+    """Read the selected state before the evaluator copies it to a plain dict."""
+    metadata = getattr(state, "_metadata", {})
+    if not isinstance(metadata, Mapping) or not isinstance(metadata.get("", {}), Mapping):
+        raise ValueError("invalid state_dict dustbin metadata")
+    root = metadata.get("", {})
+    policy = _validated_dustbin(root["g65_dustbin"]) if "g65_dustbin" in root else None
+    if "dustbin_policy" in payload:
+        declared = _validated_dustbin(payload["dustbin_policy"])
+        if policy is not None and declared != policy:
+            raise ValueError("conflicting checkpoint dustbin policy")
+        policy = declared
+    config = payload.get("model_config")
+    if config is not None:
+        if not isinstance(config, Mapping):
+            raise ValueError("expected a model_config mapping")
+        base = _dustbin_settings(config.get("scale_norm_dustbin", False), config.get("dustbin_ref_tokens", 1024))
+        if policy is not None and any(policy[k] != base[k] for k in base if k in config):
+            raise ValueError("model_config conflicts with dustbin policy")
+    return policy
+
+
+def _check_dustbin(model, policy):
+    if policy is not None and _effective_dustbin_policy(model) != policy:
+        raise RuntimeError("model differs from serialized dustbin policy")
+
+
+def _restore_dustbin(model, policy):
+    if policy is None:
+        return
+    modules = {name: mod for name, mod in model.named_modules() if hasattr(mod, "scale_norm_dustbin")}
+    overrides = policy.get("overrides", {})
+    unknown = overrides.keys() - modules.keys()
+    if unknown:
+        raise ValueError(f"unknown dustbin override: {sorted(unknown)}")
+    for name, owner in (("", model.config), *modules.items()):
+        settings = overrides.get(name, policy)
+        owner.scale_norm_dustbin = settings["scale_norm_dustbin"]
+        owner.dustbin_ref_tokens = settings["dustbin_ref_tokens"]
+    _check_dustbin(model, policy)
+
+
+def _load_native(ev, load, *args, **kwargs):
+    """Keep PR-2K's strict loader and capture its actual raw/EMA selection."""
+    policy = None
+
+    def select(payload, which):
+        nonlocal policy
+        tensors = ev.load_checkpoint_state_dict(payload, which=which)
+        policy = _checkpoint_dustbin(payload, payload[ev.STATE_DICT_KEYS[which]])
+        return tensors
+
+    native = g62._bind(load, load_checkpoint_state_dict=select)
+    model, meta = native(*args, **kwargs)
+    _restore_dustbin(model, policy)
+    if policy is not None:
+        meta["g65_dustbin"] = policy
+    return model, meta
+
+
+def _student(device, size, *, scale_norm_dustbin=False, dustbin_ref_tokens=1024):
+    settings = _dustbin_settings(scale_norm_dustbin, dustbin_ref_tokens)
     # Same SlimB+IC2 overrides as G34/G54. Mount the evaluator's native
     # QM-K2 from the outset. The carry rule is not a state_dict tensor.
     from second_opt.vos import models
@@ -111,6 +223,7 @@ def _student(device, size):
         _PRESET, d_model=1024, d_ff=5120, kernel_groups=128, img_size=size, t_len=16,
         causal_temporal=True, spatial_temporal_mode="2d_plus_1d_causal", num_registers=0,
         delta_num_anchors=0, mfbank_causal_best=True, ic2_causal_proto=True,
+        **settings,
         hyena_backend=backend, grad_checkpoint=False)
     qm.patch_walnut_h4k4_query_mask_k2(model, strict_pattern=False, iter1_aux=False)
     return model.to(device)
@@ -127,8 +240,8 @@ def _load_eval(path, device):
     sys.modules[spec.name] = module
     try:
         spec.loader.exec_module(module)
-        return module.load_streaming_model(path, which="raw", device=device,
-                                           hyena_backend="triton" if device.type == "cuda" else "pytorch")
+        return _load_native(module, module.load_streaming_model, path, which="raw", device=device,
+                            hyena_backend="triton" if device.type == "cuda" else "pytorch")
     finally:
         del sys.modules[spec.name]
         cv2.setNumThreads(threads)
@@ -147,8 +260,13 @@ def _certify_export(raw, clean, frames, prompt):
     if (raw.state_dict().keys() != state.keys() or any("writer_aux" in key for key in state)
             or clean.mid_corr_block.mid_q_norm._forward_hooks):
         raise RuntimeError("unclean G54 student export")
-    strict = _student(device, clean.config.img_size).eval()
+    strict = _student(device, clean.config.img_size, **_module_dustbin(clean.config)).eval()
+    policy = _checkpoint_dustbin({"model_config": clean.config.to_dict()}, state) or _module_dustbin(clean.config)
+    _check_dustbin(raw, policy)
+    _check_dustbin(clean, policy)
+    _restore_dustbin(strict, policy)
     strict.load_state_dict(state, strict=True)
+    _check_dustbin(strict, policy)
     _WORK.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=_WORK) as scratch:
         path = Path(scratch) / "student.pt"
@@ -156,6 +274,7 @@ def _certify_export(raw, clean, frames, prompt):
                         model_state_dict=state, g3_qm_cfg=clean.qm_refiner.cfg.to_dict(),
                         rgb_norm=g62.RGB_NORM, router_rev=g62.ROUTER_REV), path)
         loaded, meta = _load_eval(path, device)
+    _check_dustbin(loaded, policy)
     with torch.no_grad(), torch.autocast(device.type, dtype=torch.bfloat16, enabled=device.type == "cuda"):
         ref = raw.eval()(frames, prompt, return_aux=False)
         fields = [k for k, v in ref.items() if torch.is_tensor(v)]
@@ -179,7 +298,7 @@ def _certify_export(raw, clean, frames, prompt):
                 fields=fields, tensors=len(state), parameters=sum(p.numel() for p in clean.parameters()),
                 build_vos_model_strict=True, eval_vos_streaming_strict=True, which=meta["which"],
                 checkpoint_sha256=meta["ckpt_sha256"], preset=meta["model_preset"],
-                forward_shape=list(frames.shape))
+                dustbin=_dustbin_policy(clean), forward_shape=list(frames.shape))
 
 
 def _active_gates(student):
@@ -191,11 +310,12 @@ def _active_gates(student):
 
 
 def export_clean_student(checkpoint=SOUP7, *, device="cpu", size=512, train_step=False,
-                         allow_live_repo=True):
+                         allow_live_repo=True, scale_norm_dustbin=False, dustbin_ref_tokens=1024):
     """Return (clean eval model, certificate). Optionally run two endpoint KD updates."""
     _verify(allow_live_repo)
     device = torch.device(device)
-    raw = _student(device, size).train()
+    settings = _dustbin_settings(scale_norm_dustbin, dustbin_ref_tokens)
+    raw = _student(device, size, **settings).train()
     frames, prompt, truth = g62.procedural_batch(1, size, 1, device=device, seed=_SEED)
     training = dict(steps=0)
     with g62.build_pr2i_realsoup_stage3_bridge(
@@ -222,7 +342,7 @@ def export_clean_student(checkpoint=SOUP7, *, device="cpu", size=512, train_step
                 opt.step()
                 opt.zero_grad(set_to_none=True)
         writer_tensors = len(bridge.writer_aux.state_dict())
-    clean = bridge.export_clean_student(bare=_student(device, size))
+    clean = bridge.export_clean_student(bare=_student(device, size, **settings))
     if train_step:
         training["delta_gates_nonzero"] = _active_gates(clean)
     cert = _certify_export(raw, clean, frames, prompt)
@@ -268,7 +388,7 @@ class PR2ICUDAGraph128MStreamer:
     """
 
     def __init__(self, student, *, k_mem=16, dtype=None, cuda_graph=None, allow_live_repo=True,
-                 kv_policy="fifo", quality_mode=None, min_commit_qual=0.12,
+                 kv_policy="fifo", protect_recent: int = 0, quality_mode=None, min_commit_qual=0.12,
                  qm_prompt_alpha=0., qm_vis_gate=False, ic2_dyn_decay=1.,
                  ic2_slot_aligned=False, mf_delayed_rel=False, pool_kv=False, zero_copy_kv=False):
         _verify(allow_live_repo)
@@ -294,15 +414,24 @@ class PR2ICUDAGraph128MStreamer:
         if any(p.device != self.device or p.dtype not in (self.dtype, torch.float32)
                for p in student.parameters()):
             raise ValueError("model parameters must match stream device and precision")
+        g28._validate_protect_recent(protect_recent, k_mem - 2)
+        self._protect_recent = protect_recent
         self.k_mem = k_mem
         if kv_policy not in ("fifo", "spread", "transformed_age_qual"):
             raise ValueError("unsupported G63B kv_policy")
         if quality_mode is None:
             quality_mode = "occ_fg_conf" if kv_policy == "transformed_age_qual" else "fg_conf"
+        self.dustbin = _dustbin_policy(student)
+        # These Python attributes are baked into graphs. Cache just their
+        # owners to avoid a model traversal on every replay.
+        self._dustbin_owners = tuple((obj, obj.scale_norm_dustbin, obj.dustbin_ref_tokens)
+                                     for obj in (cfg, *student.modules())
+                                     if hasattr(obj, "scale_norm_dustbin"))
         self._student = student.requires_grad_(False)
         model = _pack_convolutions(student) if self.dtype == torch.bfloat16 else student
         self._engine = g28.G28B2SlimB128MStreamEngine(model, g28.G28B2StreamConfig(
-            k_mem=k_mem, kv_policy=kv_policy, quality_mode=quality_mode, min_commit_qual=min_commit_qual,
+            k_mem=k_mem, kv_policy=kv_policy, protect_recent=protect_recent,
+            quality_mode=quality_mode, min_commit_qual=min_commit_qual,
             qm_prompt_alpha=qm_prompt_alpha, qm_vis_gate=qm_vis_gate, ic2_dyn_decay=ic2_dyn_decay,
             ic2_slot_aligned=ic2_slot_aligned, mf_delayed_rel=mf_delayed_rel,
             mf_num_mature=4 if mf_delayed_rel else 0, zero_copy_kv=zero_copy_kv,
@@ -357,6 +486,15 @@ class PR2ICUDAGraph128MStreamer:
             raise RuntimeError("streamer closed")
         if self._student.training or self._engine._dirty_epoch:
             raise RuntimeError("student changed, rebuild streamer")
+        for engine in self._engines:
+            recent = engine.cfg.protect_recent
+            if type(recent) is not int or recent != self._protect_recent:
+                raise RuntimeError("protect_recent changed, rebuild streamer")
+        for obj, enabled, ref in self._dustbin_owners:
+            tokens = getattr(obj, "dustbin_ref_tokens", None)
+            if (getattr(obj, "scale_norm_dustbin", None) is not enabled
+                    or type(tokens) is not int or tokens != ref):
+                raise RuntimeError("student changed dustbin policy, rebuild streamer")
         if self._owner is not None and self._owner != torch.cuda.current_stream(self.device):
             raise RuntimeError("use the same CUDA stream for the entire session")
         if (frame.device != self.device or frame.dtype not in (torch.float32, torch.bfloat16)
@@ -375,6 +513,7 @@ class PR2ICUDAGraph128MStreamer:
         current = (*self._student.parameters(), *self._student.buffers())
         if (any(p.requires_grad for p in self._student.parameters())
                 or any(m.training for m in self._student.modules())
+                or _dustbin_policy(self._student) != self.dustbin
                 or len(current) != len(self._weights)
                 or any(old is not new for old, new in zip(self._weights, current, strict=True))
                 or tuple(version(p) for p in self._weights) != self._versions):
@@ -509,6 +648,7 @@ class PR2ICUDAGraph128MStreamer:
             self._engines = ()
             self._student = None
             self._weights = ()
+            self._dustbin_owners = ()
             self._engine = self._owner = self._input = self._outputs = self._pointers = None
             self.step_idx = 0
 
@@ -516,9 +656,9 @@ class PR2ICUDAGraph128MStreamer:
 
 
 def build_pr2i_128m_o1_cudagraph_streamer(student, *, k_mem=16, dtype=None, cuda_graph=None,
-                                        allow_live_repo=True, **controller):
+                                        allow_live_repo=True, protect_recent: int = 0, **controller):
     return PR2ICUDAGraph128MStreamer(student, k_mem=k_mem, dtype=dtype, cuda_graph=cuda_graph,
-                                    allow_live_repo=allow_live_repo, **controller)
+                                    allow_live_repo=allow_live_repo, protect_recent=protect_recent, **controller)
 
 
 _MODES = {"O3": ("-O3",), "RA2": ("-O3", "-lineinfo", "--regAllocOptLevel=2"),

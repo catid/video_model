@@ -31,13 +31,13 @@ _REPLAY_SCOPE = "g66b_saturated_replay"
 _FULL_WINDOW_ATOL = 5e-4
 _FULL_WINDOW_RTOL = 1e-4
 _G63B = "093578e32a61e36b69fd08a1290152e2763d9dd0"
-_G63B_SHA = "1b13e1bd26607a2b9c57412d93a0bfde202b12c3bb2e213c9f4837a61e43aba1"
+_G63B_SHA = "ea7b3c133e92a017cc598522086ef6eb6b7a7487ff8e118b121bc5ae28f3c02b"
 _PR2I = "b920b5e87d2b0d5c9c77d8aea907c2b636063322"
 _MODULE = Path(__file__).resolve()
 _LAB = _MODULE.parent
 _TESTS = _LAB / "tests" / ("test_" + _MODULE.name)
 _REPO = _MODULE.parents[2]
-_DEFAULT_ROOT = _REPO.parent / "cache/walnut_pr2j_v7_src"
+_DEFAULT_ROOT = _REPO.parent / "cache/walnut_pr2k_src"
 _STATE_KEYS = {"ema_state_dict": "ema", "model_state_dict": "raw", "state_dict": "raw"}
 
 
@@ -69,7 +69,7 @@ def _release(src):
         from gb300_speedup_lab.walnut_h4k4_lab import g63b_pr2i_g62_128m_o1_cudagraph_fps_sm103 as g
 
         if g._VERSION != "v3" or g._COMMIT != _PR2I or _sha(Path(g.__file__)) != _G63B_SHA:
-            raise RuntimeError("expected G63B v3 with the PR-2J-v7 source pins")
+            raise RuntimeError("expected G63B v3 with the PR-2K source pins")
         if g._verify(allow_live_repo=True) != src:
             raise RuntimeError(f"PR-2I import did not resolve to {src}")
         yield g
@@ -205,6 +205,8 @@ def _build_student(g, ckpt, preset):
     from second_opt.vos.sm103_speedups import query_mask_k2_sm103 as qm
 
     config = _model_config(g, ckpt, preset)
+    # Validate the serialized types before the model constructor can coerce them.
+    policy = g._checkpoint_dustbin(ckpt.payload, ckpt.state)
     opts = {k: v for k, v in config.items() if k in models.VOSModelConfig.__dataclass_fields__
             and k not in ("preset_name", "hyena_backend", "grad_checkpoint")}
     if opts:
@@ -219,21 +221,27 @@ def _build_student(g, ckpt, preset):
         qm.patch_walnut_h4k4_query_mask_k2(model, cfg=cfg, strict_pattern=False, iter1_aux=False)
     if model.qm_refiner.active_loop_k != 2 or not model.config.causal_temporal:
         raise ValueError("expected a causal QM-K2 student")
+    g._restore_dustbin(model, policy)
     return model.eval().requires_grad_(False)
 
 
-def _check_weights(g, model, state):
+def _check_weights(g, model, state, policy=None):
     """Catch loader casts that lose information and any subsequent in-place updates."""
+    g._check_dustbin(model, policy if policy is not None else g._checkpoint_dustbin({}, state))
     actual = model.state_dict()
     if actual.keys() != state.keys():
         raise RuntimeError("model and checkpoint keys differ")
     for name, original in state.items():
         value = actual[name].cpu()
+        if not torch.isfinite(value).all() or not torch.isfinite(original).all():
+            raise RuntimeError(f"nonfinite checkpoint weight at {name}")
         if not g._bitwise(value, original.to(value.dtype)) or not g._bitwise(value.to(original.dtype), original):
             raise RuntimeError(f"checkpoint weight changed at {name}")
 
 
 def _load_eval(ev, ckpt, student, device):
+    from gb300_speedup_lab.walnut_h4k4_lab import g63b_pr2i_g62_128m_o1_cudagraph_fps_sm103 as g
+
     # A wrapped checkpoint must stand on its own, even with sparse metadata.
     path, sha = ckpt.path, ckpt.sha256
     native = ckpt.key is not None
@@ -250,6 +258,9 @@ def _load_eval(ev, ckpt, student, device):
         if (meta["which"] != ckpt.which or meta["ckpt_sha256"] != sha
                 or meta["model_preset"] != student.config.preset_name):
             raise RuntimeError("evaluator loaded a different checkpoint, preset or weight selection")
+    policy = g._checkpoint_dustbin(ckpt.payload, ckpt.state)
+    g._check_dustbin(student, policy)
+    g._restore_dustbin(model, policy)
     return model.requires_grad_(False), meta, native
 
 
@@ -457,7 +468,7 @@ def _paired(g, eager, graph, frames, mask, warmup, iters, target, state_bytes):
                 passed=all(pair["g63b"]["passed"] for pair in pairs.values()))
 
 
-def _long_parity(g, eager, graph, frames, mask):
+def _long_parity(g, eager, graph, frames, mask, *, protect_recent=0):
     """Check every logit, QM carry and bank timestamp at every step, with cumulative gates."""
     eager.reset(frames[0], mask)
     graph.reset(frames[0], mask)
@@ -468,7 +479,10 @@ def _long_parity(g, eager, graph, frames, mask):
         raise RuntimeError("long-horizon parity requires four KV banks per arm")
     banks = [bank for engine in engines for bank in engine.kv_banks.values()]
     admitted = None
+    replacements = []
     for i, frame in enumerate(frames[1:2049], 1):
+        if protect_recent:
+            previous = graph.fifo_step.clone()
         a, b = eager.step(frame), graph.step(frame)
         states = torch.stack([engine.qm_state.float() for engine in engines])
         rms = states.square().mean(dim=(-2, -1)).sqrt().amax()
@@ -481,6 +495,12 @@ def _long_parity(g, eager, graph, frames, mask):
         admitted = occupied if admitted is None else admitted | occupied
         dropped = (admitted & ~occupied).any()
         mismatch = (steps != graph.fifo_step).any() | (valid != (steps > 0)).any() | (steps > i).any()
+        if protect_recent:
+            current = graph.fifo_step
+            replaced = (previous > 0).all(-1) & (current[:, -1] == i)
+            lost = (previous[:, -protect_recent:] != current[:, -protect_recent-1:-1]).any(-1)
+            mismatch |= (replaced & lost).any()
+            replacements.append(replaced)
         errors.append(torch.cat((g._delta(a, b), qm[None], mismatch[None].float())))
 
         # Read the actual scores before replay overwrites them. FIFO defaults
@@ -512,6 +532,11 @@ def _long_parity(g, eager, graph, frames, mask):
                                 kv_slots_stored=slots, fifo_step=graph.fifo_step.tolist())
     if len(rows) != 3:
         raise RuntimeError("long-horizon parity needs 2048 frames")
+    if protect_recent:
+        count = int(torch.stack(replacements).sum())
+        if not count:
+            raise RuntimeError("protected controller never replaced a saturated slot")
+        rows["2048"]["protected_replacements"] = count
     return rows
 
 
@@ -620,7 +645,8 @@ def _stream_case(g, student, size, dtype, objects=1, *, warmup=0, iters=0, targe
                                                    shared=_arm_dispatch("shared", shared))
         if target is None:
             return dict(row, **_dispatch(eager, graph))
-        horizons = _long_parity(g, eager, graph, frames, mask)
+        horizons = _long_parity(g, eager, graph, frames, mask,
+                                protect_recent=(controller or {}).get("protect_recent", 0))
         if controller and controller.get("pool_kv"):
             if any(b.L0 != 4 * b.L for b in graph._engine.kv_banks.values()):
                 raise RuntimeError("pool_t_gt_0 did not pool the dynamic KV")
@@ -649,6 +675,36 @@ def _stream_case(g, student, size, dtype, objects=1, *, warmup=0, iters=0, targe
                     **_dispatch(eager, graph), **timed)
 
 
+def _audit_controllers(g, device):
+    """Always audit the baseline and two-slot specializations, independent of the timed policy."""
+    provider = g._provider()
+    phys = torch.arange(14, device=device).view(1, 14)
+    step = torch.tensor([[*range(100, 1201, 100), 1201, 1202]], device=device)
+    qual = torch.ones_like(step, dtype=torch.float32)
+    now = step.new_tensor([1203])
+    expected = {}
+    for recent in (0, 2):
+        plan, kernel = provider._launch_age_plan(step, phys, qual, step >= 0, now, qual.new_ones(1),
+                                                 .12, protect_recent=recent)
+        victim = provider._compute_kv_evict_idx_int64(
+            policy="transformed_age_qual", fifo_valid=(step >= 0)[:, None], fifo_step=step[:, None],
+            prompt_step=step.new_zeros((1, 1)), cur_step=now, fifo_qual=qual[:, None], protect_recent=recent)
+        keep = phys[:, :13] + (phys[:, :13] >= victim).long()
+        if not torch.equal(plan["keep"], keep) or (int(victim) >= 12) != (recent == 0):
+            raise RuntimeError(f"age planner parity failed for protect_recent={recent}")
+        expected[hashlib.sha256(kernel.asm["ptx"].encode()).hexdigest()] = recent
+    return _check_age_ptx(g.audit_sm103a(), expected)
+
+
+def _check_age_ptx(audit, expected):
+    for row in audit:
+        if row["kernel"] == "_g28b2_age_plan_kernel" and row["ptx_sha256"] in expected:
+            row["protect_recent"] = expected[row["ptx_sha256"]]
+    if {r["protect_recent"] for r in audit if "protect_recent" in r} != {0, 2}:
+        raise RuntimeError("missing protect_recent PTX specialization")
+    return audit
+
+
 def _environment():
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 3):
         raise RuntimeError("G63B certification requires Blackwell SM103")
@@ -670,25 +726,36 @@ def _cpu_threads():
         torch.set_num_threads(threads)
 
 
+def _controller_provenance(g, recent):
+    g._provider()._validate_protect_recent(recent, 14)
+    controller = dict(g.FULL_CONTROLLER, protect_recent=recent)
+    config = dict(k_mem=16, controller=controller)
+    encoded = json.dumps(config, sort_keys=True, separators=(",", ":")).encode()
+    return dict(config, config_hash=hashlib.sha256(encoded).hexdigest())
+
+
 def certify(args):
     if args.iters < _MIN_ITERS:
         raise ValueError(f"certification requires at least {_MIN_ITERS} timed queries per arm")
     path = args.ckpt.expanduser().resolve(strict=True)
     src = _source(args.pr2i_root)
     with _release(src) as g, _cpu_threads():
+        provenance = _controller_provenance(g, args.g63b_protect_recent)
         hashes = files_sha256(g, src, path)
         ckpt = _Checkpoint.load(path, hashes["checkpoint"], args.which)
         cpu = _build_student(g, ckpt, args.preset)
+        policy = g._checkpoint_dustbin(ckpt.payload, ckpt.state) or g._module_dustbin(cpu.config)
         expected = set(cpu.state_dict())
         extras = ckpt.extra_tensor_paths(expected)
         missing = ckpt.missing_tensor_paths(expected)
         checkpoint = dict(path=str(path), checkpoint_sha256=ckpt.sha256, which=ckpt.which,
                           requested_which=args.which, state_key=ckpt.key, preset=cpu.config.preset_name,
+                          dustbin=policy,
                           tensors=len(ckpt.state), extra_tensors=len(extras), extra_tensor_paths=extras,
                           missing_tensor_paths=missing)
         report = dict(wave=_WAVE, version=_VERSION, stale_sections=[], files_sha256=hashes,
                       commit=_PR2I, g63b_base_commit=_G63B, g63b_version=g._VERSION, source=str(src),
-                      allow_live_repo=True, seed=g._SEED, checkpoint=checkpoint,
+                      allow_live_repo=True, seed=g._SEED, checkpoint=checkpoint, provenance=provenance,
                       require_active_qm=args.require_active_qm, passed=False,
                       full_window_atol=args.full_window_atol, full_window_rtol=args.full_window_rtol)
         # Preserve the audit result even when strict loading would reject the
@@ -699,10 +766,10 @@ def certify(args):
             raise ValueError(f"{ckpt.key} must map names to tensors")
         cpu.load_state_dict(ckpt.state, strict=True)
         device, env = _environment()
-        _check_weights(g, cpu, ckpt.state)
+        _check_weights(g, cpu, ckpt.state, policy)
         with _evaluator(g._eval_path(src)) as ev:
             student, meta, native = _load_eval(ev, ckpt, cpu, device)
-            _check_weights(g, student, ckpt.state)
+            _check_weights(g, student, ckpt.state, policy)
             smoke = _infer_video(ev, student, meta)
         checkpoint.update(parameters=sum(p.numel() for p in student.parameters()),
                           build_vos_model_strict=True, eval_vos_streaming_strict=True,
@@ -710,26 +777,26 @@ def certify(args):
                           rgb_norm=meta["ckpt_rgb_norm"], tf32_mode=meta["tf32_mode"], infer_video=smoke)
         causal = {str(k): _causal_window(g, cpu, k, args.full_window_atol, args.full_window_rtol)
                   for k in (1, 2)}
-        _check_weights(g, cpu, ckpt.state)
+        _check_weights(g, cpu, ckpt.state, policy)
         if not all(row["passed"] for row in causal.values()):
             return dict(report, environment=env, causal_window=causal)
         del cpu
         bench, full = {}, {}
         # Hold QM stabilization fixed when comparing the KV policies. The
         # ungated carry can grow unbounded beyond the native T=16 window.
-        fifo = dict(kv_policy="fifo", quality_mode="occ_fg_conf", qm_vis_gate=True,
+        fifo = dict(kv_policy="fifo", protect_recent=0, quality_mode="occ_fg_conf", qm_vis_gate=True,
                     qm_prompt_alpha=g.FULL_CONTROLLER["qm_prompt_alpha"])
-        for results, controller in ((bench, fifo), (full, g.FULL_CONTROLLER)):
+        for results, controller in ((bench, fifo), (full, provenance["controller"])):
             for size, target in ((512, args.min_fps_512), (1024, args.min_fps_1024)):
                 results[str(size)] = _stream_case(g, student, size, torch.bfloat16, warmup=args.warmup,
                                                   iters=args.iters, target=target, controller=controller)
         fp32 = _stream_case(g, student, 512, torch.float32)
         multi = _stream_case(g, student, 1024, torch.bfloat16, objects=2)
-        audit = g.audit_sm103a()
+        audit = _audit_controllers(g, device)
         names = {r["kernel"] for r in audit}
         if not {"_g28b2_age_plan_kernel", "_g28b2_fa3d_kv_prep_stage_bhld_kernel"} <= names:
             raise RuntimeError("missing controller PTX")
-        _check_weights(g, student, ckpt.state)
+        _check_weights(g, student, ckpt.state, policy)
         if files_sha256(g, src, path) != hashes:
             raise RuntimeError("source or checkpoint changed during certification")
         checkpoint["weights_unchanged"] = True
@@ -761,12 +828,14 @@ def _write_json(path, report):
         tmp.unlink(missing_ok=True)
 
 
-def main(argv=None):
+def _parser():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.ArgumentDefaultsHelpFormatter)
     parser.add_argument("--ckpt", required=True, type=Path)
     parser.add_argument("--out-json", required=True, type=Path)
     parser.add_argument("--which", choices=("auto", "ema", "raw"), default="auto", help="weight selection")
     parser.add_argument("--pr2i-root", type=Path, help="Walnut checkout or src directory")
+    parser.add_argument("--g63b-protect-recent", type=int, choices=range(14), default=0,
+                        help="newest dynamic slots protected from transformed-age eviction")
     parser.add_argument("--warmup", type=int, default=32, help="untimed steps per arm")
     parser.add_argument("--iters", type=int, default=_MIN_ITERS, help="timed queries per arm")
     parser.add_argument("--min-fps-512", type=float, default=250., help="minimum graph FPS in each order at 512")
@@ -779,6 +848,11 @@ def main(argv=None):
     parser.add_argument("--require-active-qm", action=argparse.BooleanOptionalAction, default=True,
                         help="require the QM-K2 carry to affect query 2")
     parser.add_argument("--fail-on-gate", action="store_true", help="exit 1 after writing a failed gate")
+    return parser
+
+
+def main(argv=None):
+    parser = _parser()
     args = parser.parse_args(argv)
     if args.warmup < 14:
         parser.error("warmup must fill 14 slots")

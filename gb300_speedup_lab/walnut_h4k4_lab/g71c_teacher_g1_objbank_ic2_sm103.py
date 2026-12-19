@@ -1,4 +1,4 @@
-"""G71-C runtime extensions for the pinned PR-2J-v7 teacher.
+"""G71-C runtime extensions for the pinned PR-2K teacher.
 
 All installs return closeable context managers. Model patches are local to
 the given instance. Shared Walnut entry points are reference counted.
@@ -40,10 +40,10 @@ def _streaming_trunk():
     def pinned(module, digest):
         data = Path(module.__file__).read_bytes()
         if hashlib.sha256(data).hexdigest() != digest:
-            raise RuntimeError(f"expected PR-2J-v7 at {module.__file__}")
+            raise RuntimeError(f"expected PR-2K at {module.__file__}")
         return data.decode()
 
-    native = pinned(models, "dadd25103a43e6209762b49352f698496186aa8c93deda62cc109f9db27094bc")
+    native = pinned(models, "2b6c6e1c5b0dcc1c9b0b5d8ff082158a0c1e78cef88904b4db8ec1036bb485e9")
     g1 = pinned(seams, "ab0abbd22327ccd46541d32f1c2542692a50de9d7f794cd56efea83be73a1d1a")
     start = native.index("    def forward(\n", native.index("class CorrHyena4DV3("))
     native = dedent(native[start:native.index("    def estimate_fwd_flops(", start)])
@@ -60,7 +60,7 @@ def _streaming_trunk():
               + native[native.index("    out = self.decoder("):])
     scope = {**vars(seams), "_update_objbank_output": models._update_objbank_output,
              "fused_drop_prefix_5d": _spatial_tap}
-    exec(compile(source, "<PR-2J-v7 G71-C streaming G1>", "exec"), scope)
+    exec(compile(source, "<PR-2K G71-C streaming G1>", "exec"), scope)
     return scope["forward"]
 
 
@@ -250,7 +250,9 @@ def _centroid_dot(bg, coord, N: tl.constexpr, BLOCK: tl.constexpr):
 # infinities to finite values). Each row belongs to just one object/frame.
 @triton.jit
 def _pool_kernel(Soft, Hard, Halo, Spatial, FG, BG, Center, Flags, Valid, Occ, IoU, Admit, Quality,
-                 HP: tl.constexpr, WP: tl.constexpr, BLOCK: tl.constexpr, V11: tl.constexpr, DRM: tl.constexpr):
+                 AreaOK, RECENT_Q: tl.constexpr, LONG_Q: tl.constexpr,
+                 HP: tl.constexpr, WP: tl.constexpr, BLOCK: tl.constexpr, V11: tl.constexpr, DRM: tl.constexpr,
+                 CUDA: tl.constexpr):
     N: tl.constexpr = HP * WP
     row = tl.program_id(0)
     j = tl.arange(0, BLOCK)
@@ -267,13 +269,15 @@ def _pool_kernel(Soft, Hard, Halo, Spatial, FG, BG, Center, Flags, Valid, Occ, I
     else:
         support = mass > min_mass
         fg = s
+    area_ok = tl.load(AreaOK + row)
+    support &= area_ok
     tl.store(FG + off, fg, j < N)
     valid = tl.load(Valid + row)
     occ = tl.load(Occ + row).to(tl.float64)
     iou = tl.load(IoU + row).to(tl.float64)
     admit = tl.load(Admit + row).to(tl.float64)
-    # Flag bits 0..5 encode eligible, usable mass, recent, long,
-    # recognizable foreground, and permission to mine a negative.
+    # Flag bits 0..6 encode eligible, usable mass, recent, long,
+    # recognizable foreground, permission to mine a negative and visibility.
     # The original scalar gates compare exact FP32 inputs to Python doubles.
     q = (occ * tl.full((), 0.40, tl.float64) + iou * tl.full((), 0.35, tl.float64)
          + admit * 0.25)
@@ -286,8 +290,8 @@ def _pool_kernel(Soft, Hard, Halo, Spatial, FG, BG, Center, Flags, Valid, Occ, I
     else:
         recent = occ >= tl.full((), 0.48, tl.float64)
         long_ok = occ >= tl.full((), 0.58, tl.float64)
-    recent &= support & (q >= tl.full((), 0.42, tl.float64))
-    long_ok &= q >= tl.full((), 0.50, tl.float64)
+    recent &= support & (q >= tl.full((), RECENT_Q, tl.float64))
+    long_ok &= q >= tl.full((), LONG_Q, tl.float64)
     has_desc = support & (tl.sum(fg, 0).to(tl.float64) > min_mass)
     recognizable = support & (occ >= tl.full((), 0.55, tl.float64))
     flags = (valid.to(tl.int32) | (has_desc.to(tl.int32) << 1) | (recent.to(tl.int32) << 2)
@@ -306,11 +310,21 @@ def _pool_kernel(Soft, Hard, Halo, Spatial, FG, BG, Center, Flags, Valid, Occ, I
         finite = tl.abs(bg_mass) < float("inf")
         mine &= finite & (bg_mass.to(tl.float64) > tl.full((), 0.01, tl.float64))
         flags |= mine.to(tl.int32) << 5
-        inv = tl.div_rn(1., tl.maximum(bg_mass, 0.01))
+        # ATen divides by a Python scalar via a rounded FP32 reciprocal
+        # on CUDA. The CPU interpreter reference uses direct division.
+        mass = tl.maximum(bg_mass, 0.01)
         y_coord = _coordinate(j // WP, HP)
         x_coord = _coordinate(j % WP, WP)
-        tl.store(Center + 2 * row, _centroid_dot(bg, y_coord, N, BLOCK) * inv)
-        tl.store(Center + 2 * row + 1, _centroid_dot(bg, x_coord, N, BLOCK) * inv)
+        y = _centroid_dot(bg, y_coord, N, BLOCK)
+        x = _centroid_dot(bg, x_coord, N, BLOCK)
+        if CUDA:
+            inv = tl.div_rn(tl.full((), 1., tl.float32), mass)
+            cy, cx = y * inv, x * inv
+        else:
+            cy, cx = tl.div_rn(y, mass), tl.div_rn(x, mass)
+        tl.store(Center + 2 * row, cy)
+        tl.store(Center + 2 * row + 1, cx)
+    flags |= (area_ok & (occ >= 0.5)).to(tl.int32) << 6
     tl.store(Flags + row, flags)
 
 
@@ -364,13 +378,8 @@ def _write_slots(X, b, idx, d, val, S: tl.constexpr, D: tl.constexpr):
 
 
 @triton.jit
-def _sim(slots, vec):
-    return tl.sum(slots * vec[None, :], 1)
-
-
-@triton.jit
-def _best(slots, valid, vec):
-    values = tl.where(valid, _sim(slots, vec), -float("inf"))
+def _valid_max(dots, valid):
+    values = tl.where(valid, dots, -float("inf"))
     return tl.where(tl.sum((values != values).to(tl.int32), 0) > 0, float("nan"), tl.max(values, 0))
 
 
@@ -380,11 +389,100 @@ def _select(slots, mask):
 
 
 @triton.jit
-def _unit(v):
+def _columns(x, ROWS: tl.constexpr, COLS: tl.constexpr):
+    # Split low bits first, retaining column order for serial FP32 operations.
+    cols = (x,)
+    for level in tl.static_range(COLS.bit_length() - 1):
+        even = ()
+        odd = ()
+        for i in tl.static_range(1 << level):
+            a, b = tl.split(tl.reshape(cols[i], (ROWS, COLS >> (level + 1), 2)))
+            even += (a,)
+            odd += (b,)
+        cols = even + odd
+    return cols
+
+
+@triton.jit
+def _ordered_sum(x, ROWS: tl.constexpr, COLS: tl.constexpr):
+    # Keep the CUDA GEMV partials distributed. Splitting all 16 or 32
+    # lanes at once replicates them across threads and spills the scan.
+    if COLS >= 16:
+        acc = tl.full((ROWS, 1), 0., tl.float32)
+        for i in tl.range(COLS, num_stages=1, loop_unroll_factor=1):
+            acc += tl.gather(x, tl.full((ROWS, 1), i, tl.int32), axis=1)
+        return tl.reshape(acc, (ROWS,))
+    cols = _columns(x, ROWS, COLS)
+    acc = cols[0]
+    for i in tl.static_range(1, COLS):
+        acc += cols[i]
+    return tl.reshape(acc, (ROWS,))
+
+
+@triton.jit
+def _gemv_lanes(anchor, vec, S: tl.constexpr, LANES: tl.constexpr, STRIDED: tl.constexpr):
+    K: tl.constexpr = 128 // LANES
+    if STRIDED:
+        anchor = tl.permute(tl.reshape(anchor, (S, K, LANES)), (0, 2, 1))
+        vec = tl.trans(tl.reshape(vec, (K, LANES)))
+    a = _columns(anchor, S * LANES, K)
+    v = _columns(vec, LANES, K)
+    dots = tl.full((S, LANES), 0., tl.float32)
+    for i in tl.static_range(K):
+        dots = tl.fma(tl.reshape(a[i], (S, LANES)), tl.reshape(v[i], (1, LANES)), dots)
+    return dots
+
+
+@triton.jit
+def _sim(slots, vec, CUDA: tl.constexpr, D: tl.constexpr, ROWS: tl.constexpr,
+         DOT: tl.constexpr = False, GRAM: tl.constexpr = False):
+    # ROWS is the native matrix height, which can differ from the padded
+    # slot count. A one-row GEMV and a vector dot use different reductions.
+    S: tl.constexpr = slots.shape[0]
+    if D != 128:
+        return tl.sum(slots * vec[None, :], 1)
+    elif CUDA:
+        if DOT:
+            # GB300 torch.dot folds adjacent products before the butterfly.
+            pairs = tl.sum(tl.reshape(slots * vec[None, :], (S, 64, 2)), 2)
+            return tl.reshape(_butterfly(pairs, S, 64, 1), (S,))
+        elif ROWS == 1:
+            return _ordered_sum(_gemv_lanes(slots, vec, S, 32, False), S, 32)
+        else:
+            return _ordered_sum(_gemv_lanes(slots, vec, S, 16, True), S, 16)
+    else:
+        if GRAM:
+            return tl.reshape(_gemv_lanes(slots, vec, S, 1, True), (S,))
+        # Grace CPU GEMV and dot use four strided accumulators and pairwise adds.
+        lanes = _gemv_lanes(slots, vec, S, 4, True)
+        return tl.sum(tl.sum(tl.reshape(lanes, (S, 2, 2)), 2), 1)
+
+
+@triton.jit
+def _single(row, vec, CUDA: tl.constexpr, D: tl.constexpr, DOT: tl.constexpr = False):
+    return tl.reshape(_sim(row[None, :], vec, CUDA, D, 1, DOT), ())
+
+
+@triton.jit
+def _best(slots, valid, vec, CUDA: tl.constexpr, D: tl.constexpr):
+    many = _valid_max(_sim(slots, vec, CUDA, D, slots.shape[0]), valid)
+    if CUDA and D == 128:
+        one = _single(_select(slots, valid), vec, CUDA, D)
+        return tl.where(tl.sum(valid.to(tl.int32), 0) == 1, one, many)
+    return many
+
+
+@triton.jit
+def _unit(v, CUDA: tl.constexpr = True):
     # CUDA sum uses four adjacent FP32 elements per lane at D=128.
     # Preserve its within-lane order before the butterfly reduction.
     sq = v * v
-    if v.shape[0] == 128:
+    if v.shape[0] == 128 and not CUDA:
+        # ATen CPU sum folds stride 32, then stride 8, then consecutive lanes.
+        groups = tl.permute(tl.reshape(sq, (4, 4, 8)), (2, 1, 0))
+        lanes = _sum_four(_sum_four(groups, 128), 32)
+        from_sq = tl.reshape(_ordered_sum(lanes, 1, 8), ())
+    elif v.shape[0] == 128:
         from_sq = tl.sum(_sum_four(sq, 128), 0)
     elif v.shape[0] == 64:
         from_sq = tl.sum(_butterfly32(tl.sum(tl.reshape(sq, (2, 32, 1)), 0), 1), 0)
@@ -397,19 +495,26 @@ def _unit(v):
 
 
 @triton.jit
-def _separate(v, anchor, av, recent, rv, long_mem, lv, pos, veto,
-              anchor_cap: tl.constexpr, pos_cap: tl.constexpr):
-    a = _best(anchor, av, v)
-    r = _best(recent, rv, v)
-    l = _best(long_mem, lv, v)
-    return ((a > -float("inf")) & (a <= anchor_cap) & (r < pos_cap) & (l < pos_cap)
-            & (~veto | (tl.sum(v * pos, 0).to(tl.float64) < tl.full((), pos_cap, tl.float64))))
+def _separate(v, a, recent, rv, long_mem, lv, pos, veto,
+              anchor_cap: tl.constexpr, pos_cap: tl.constexpr, CUDA: tl.constexpr, D: tl.constexpr):
+    # PR-2K compacts the two banks together. Only a single valid row in
+    # their union uses the contiguous float4 GEMV on GB300.
+    r = _valid_max(_sim(recent, v, CUDA, D, 2), rv)
+    l = _valid_max(_sim(long_mem, v, CUDA, D, 2), lv)
+    clear = (r < pos_cap) & (l < pos_cap)
+    if CUDA and D == 128:
+        count = tl.sum(rv.to(tl.int32) + lv.to(tl.int32), 0)
+        row = _select(recent, rv) + _select(long_mem, lv)
+        clear = tl.where(count == 1, _single(row, v, CUDA, D) < pos_cap, clear)
+    dot = _single(v, pos, CUDA, D, True)
+    return ((a > -float("inf")) & (a <= anchor_cap) & clear
+            & (~veto | (dot.to(tl.float64) < tl.full((), pos_cap, tl.float64))))
 
 
 @triton.jit
 def _long_write(mem, qual, stamp, valid, idx, pos, score, step, admit,
-                L: tl.constexpr, GAP: tl.constexpr):
-    sim = _best(mem, valid, pos)
+                L: tl.constexpr, GAP: tl.constexpr, CUDA: tl.constexpr, D: tl.constexpr):
+    sim = _best(mem, valid, pos, CUDA, D)
     latest = tl.max(tl.where(valid, stamp, -9223372036854775807), 0)
     free = tl.min(tl.where((idx < L) & ~valid, idx, L), 0)
     nonempty = tl.sum(valid.to(tl.int32), 0) > 0
@@ -418,8 +523,13 @@ def _long_write(mem, qual, stamp, valid, idx, pos, score, step, admit,
     # Stream Gram rows instead of materializing L x L x D. Uniform
     # control flow keeps all CTA barriers outside data-dependent branches.
     closest = tl.full(idx.shape, -1., tl.float32)
-    for i in range(L):
-        dots = _sim(mem, _select(mem, idx == i))
+    # The interpreter can skip the serial CPU Gram calculation until
+    # replacement is possible. Keep the CUDA loop bound static.
+    rows = L
+    if not CUDA:
+        rows = tl.where(insert & (free == L), L, 0)
+    for i in range(rows):
+        dots = _sim(mem, _select(mem, idx == i), CUDA, D, L, GRAM=True)
         closest = tl.maximum(closest, tl.where(idx == i, -1., dots))
     utility = tl.where(idx < L, qual * tl.maximum(0.05, 1. - closest), float("inf"))
     weakest = tl.argmin(utility, 0)
@@ -431,13 +541,13 @@ def _long_write(mem, qual, stamp, valid, idx, pos, score, step, admit,
 
 
 @triton.jit
-def _scan_kernel(Pos, Neg, Center, Flags, Quality, Anchor, AnchorValid,
+def _scan_kernel(Pos, Neg, Center, Flags, Quality, Anchor, AnchorValid, AnchorScores, NegAnchorSim,
                  Recent, RecentQual, RecentStep, RecentValid, Long, LongQual, LongStep, LongValid,
-                 Prov, Count, Age, XY, ProvValid, Drm, Strength, DrmAge, DrmValid, Step, Streak,
+                 Prov, Count, Age, XY, ProvValid, Drm, Strength, DrmAge, DrmValid, Step, Absence, SinceWrite, PartKeep,
                  n, D: tl.constexpr, WIDTH: tl.constexpr, A: tl.constexpr, R: tl.constexpr,
                  L: tl.constexpr, P: tl.constexpr, M: tl.constexpr, S: tl.constexpr,
                  DRM: tl.constexpr, GAP: tl.constexpr, TTL: tl.constexpr, DECAY: tl.constexpr,
-                 OBS: tl.constexpr, ACAP: tl.constexpr, PCAP: tl.constexpr):
+                 OBS: tl.constexpr, ACAP: tl.constexpr, PCAP: tl.constexpr, CUDA: tl.constexpr):
     # One program owns all mutable slots for a BK row. No cross-CTA
     # coordination, atomics, or data-dependent host work between frames.
     b = tl.program_id(0)
@@ -445,6 +555,10 @@ def _scan_kernel(Pos, Neg, Center, Flags, Quality, Anchor, AnchorValid,
     d = tl.arange(0, WIDTH)
     anchor = _read_slots(Anchor, b, j, d, A, D)
     av = tl.load(AnchorValid + b * A + j, j < A, False)
+    # Each row stores the prompt dot followed by GEMVs of lengths 1..A-1.
+    part_count = tl.sum((av & (j != 0)).to(tl.int32), 0)
+    part_start = 1 + part_count * (part_count - 1) // 2
+    prompt_valid = tl.load(AnchorValid + b * A)
     recent = _read_slots(Recent, b, j, d, R, D)
     ri = b * R + j
     rq = tl.load(RecentQual + ri, j < R, 0.)
@@ -469,7 +583,8 @@ def _scan_kernel(Pos, Neg, Center, Flags, Quality, Anchor, AnchorValid,
         strength = tl.load(Strength + mi, j < M, 0.)
         da = tl.load(DrmAge + mi, j < M, 0)
     step = tl.load(Step + b)
-    streak = tl.load(Streak + b)
+    absence = tl.load(Absence + b)
+    since_write = tl.load(SinceWrite + b)
     # Represent the FIFO as a circular buffer until the final store.
     head = tl.full((), 0, tl.int32)
     for i in tl.range(0, n, num_stages=1):
@@ -479,9 +594,18 @@ def _scan_kernel(Pos, Neg, Center, Flags, Quality, Anchor, AnchorValid,
         eligible = (flag & 1) != 0
         pos = tl.load(Pos + row * D + d, d < D, 0.)
         score = tl.load(Quality + row)
-        sim = _best(anchor, av, pos).to(tl.float64)
+        scores = AnchorScores + row * (1 + A * (A - 1) // 2)
+        prompt_sim = tl.where(prompt_valid, tl.load(scores), -float("inf"))
+        part_sim = tl.max(tl.load(scores + part_start + j, j < part_count, -float("inf")), 0)
+        sim = tl.where(part_sim > prompt_sim, part_sim, prompt_sim)
+        sim = tl.where(prompt_valid | (part_count > 0), sim, -1.).to(tl.float64)
         accepted = eligible & ((flag & 6) == 6) & (sim >= tl.full((), 0.30, tl.float64))
-        streak = tl.where(accepted, 0, streak + eligible.to(tl.int32))
+        visible = accepted | (eligible & ((flag & 64) != 0))
+        absence = tl.where(visible, 0, absence + eligible.to(tl.int32))
+        since_write = tl.where(accepted, 0, since_write + eligible.to(tl.int32))
+        admit = accepted & ((flag & 8) != 0) & (sim >= tl.full((), 0.42, tl.float64))
+        if PartKeep is not None:
+            tl.store(PartKeep + row, admit)
         if R > 0:
             put = accepted & (j == head)
             recent = tl.where(put[:, None], pos[None, :], recent)
@@ -490,13 +614,12 @@ def _scan_kernel(Pos, Neg, Center, Flags, Quality, Anchor, AnchorValid,
             rv = rv | put
             head = (head + accepted.to(tl.int32)) % R
         if L > 0:
-            admit = accepted & ((flag & 8) != 0) & (sim >= tl.full((), 0.42, tl.float64))
-            long_mem, lq, lt, lv = _long_write(long_mem, lq, lt, lv, j, pos, score, step, admit, L, GAP)
+            long_mem, lq, lt, lv = _long_write(long_mem, lq, lt, lv, j, pos, score, step, admit, L, GAP, CUDA, D)
         if DRM:
             # Expiry and cancellation precede mining even on a frame
             # whose foreground write replaces the last matching positive.
             age += pv.to(tl.int32)
-            discard = pv & ((age > TTL) | (accepted & (_sim(prov, pos) >= PCAP)))
+            discard = pv & ((age > TTL) | (accepted & (_sim(prov, pos, CUDA, D, P) >= PCAP)))
             pv = pv & ~discard
             prov = tl.where(discard[:, None], 0., prov)
             count = tl.where(discard, 0, count)
@@ -505,7 +628,7 @@ def _scan_kernel(Pos, Neg, Center, Flags, Quality, Anchor, AnchorValid,
             cx = tl.where(discard, 0., cx)
             da += dv.to(tl.int32)
             strength = tl.where(tl.sum(dv.to(tl.int32), 0) > 0, strength * DECAY, strength)
-            evict = dv & ((strength < 0.15) | (accepted & (_sim(drm, pos) >= PCAP)))
+            evict = dv & ((strength < 0.15) | (accepted & (_sim(drm, pos, CUDA, D, M) >= PCAP)))
             dv = dv & ~evict
             drm = tl.where(evict[:, None], 0., drm)
             strength = tl.where(evict, 0., strength)
@@ -516,19 +639,22 @@ def _scan_kernel(Pos, Neg, Center, Flags, Quality, Anchor, AnchorValid,
                 x = tl.load(Center + 2 * row + 1)
                 veto = accepted | (((flag & 16) != 0) & (sim >= tl.full((), 0.45, tl.float64)))
                 mine = eligible & ((flag & 32) != 0)
-                mine &= _separate(neg, anchor, av, recent, rv, long_mem, lv, pos, veto, ACAP, PCAP)
-                ds = tl.where(dv, _sim(drm, neg), -2.)
+                mine &= _separate(neg, tl.load(NegAnchorSim + row), recent, rv, long_mem, lv,
+                                  pos, veto, ACAP, PCAP, CUDA, D)
+                ds = tl.where(dv, _sim(drm, neg, CUDA, D, M), -2.)
                 hit_d = tl.max(ds, 0).to(tl.float64) >= tl.full((), 0.84, tl.float64)
                 best_d = tl.argmax(ds, 0)
                 near = tl.sqrt_rn((cy - y) * (cy - y) + (cx - x) * (cx - x)) <= 0.60
-                ps = tl.where(pv & near, _sim(prov, neg), -2.)
+                ps = tl.where(pv & near, _sim(prov, neg, CUDA, D, P), -2.)
                 hit_p = tl.max(ps, 0) >= 0.76
                 best_p = tl.argmax(ps, 0)
                 # Exactly one blend needs a second collision check.
                 old_d = _select(drm, j == best_d)
                 old_p = _select(prov, j == best_p)
-                blend = _unit(tl.where(hit_d, 0.8 * old_d + 0.2 * neg, 0.65 * old_p + 0.35 * neg))
-                safe = _separate(blend, anchor, av, recent, rv, long_mem, lv, pos, veto, ACAP, PCAP)
+                blend = _unit(tl.where(hit_d, 0.8 * old_d + 0.2 * neg, 0.65 * old_p + 0.35 * neg), CUDA)
+                blend_sim = _best(anchor, av, blend, CUDA, D)
+                safe = _separate(blend, blend_sim, recent, rv, long_mem, lv,
+                                 pos, veto, ACAP, PCAP, CUDA, D)
                 match = hit_d | hit_p
                 write = mine & (~match | safe)
                 next_count = tl.max(tl.where(j == best_p, count, 0), 0) + 1
@@ -554,7 +680,8 @@ def _scan_kernel(Pos, Neg, Center, Flags, Quality, Anchor, AnchorValid,
                 new_p = tl.where(promote, 0., tl.where(hit_p, blend, neg))
                 prov = tl.where(put_p[:, None], new_p[None, :], prov)
     tl.store(Step + b, step)
-    tl.store(Streak + b, streak)
+    tl.store(Absence + b, absence)
+    tl.store(SinceWrite + b, since_write)
     if R > 0:
         dest = (j + R - head) % R
         _write_slots(Recent, b, tl.where(j < R, dest, R), d, recent, R, D)
@@ -590,9 +717,16 @@ def _descriptors(weights, tokens):
 
 
 def _pool_descriptors(weights, tokens, kernels, bg=None):
+    """Match PR-2K's CUDA GEMV before normalization and the 0.30 admission gate.
+
+    The 8x8 path uses the same four consecutive FMAs per lane even for
+    identical tokens. CPU GEMV has a different order, so CPU dispatch
+    stays with the native writer.
+    """
     rows, cells, d = tokens.shape
     drm = bg is not None
-    if (d == 128 and cells in (2304, 4096, 5184)) or (cells == 64 and d % 8 == 0):
+    # Direct CPU interpreter runs need ATen's CPU pooling order.
+    if tokens.is_cuda and ((d == 128 and cells in (2304, 4096, 5184)) or (cells == 64 and d % 8 == 0)):
         # GB300 uses nine vector-aligned splits at teacher resolutions
         # and a single four-products-per-lane reduction for small maps.
         chunk = 128 if cells == 64 else triton.cdiv(cells, 9 * 8) * 8
@@ -702,7 +836,7 @@ def _write_competitors(kw, state, n, acap, decay, kernels):
         raise ValueError("incompatible competitor width")
     spatial = dec["s_pos_map"][:, -n:].float().reshape(rows, cells)
     weights = (1. - soft.reshape(rows, cells)) * (spatial > 0.35)
-    if d == 48 and cells in (2304, 4096, 5184):
+    if tokens.is_cuda and d == 48 and cells in (2304, 4096, 5184):
         mass = weights.new_empty(rows)
         raw = tokens.new_empty((rows, d))
         kernels.append(_competitor_descriptor_kernel[(d // 4, rows)](
@@ -711,12 +845,14 @@ def _write_competitors(kw, state, n, acap, decay, kernels):
     else:
         mass = weights.sum(1)
         raw, _ = _pool_descriptors(weights, tokens, kernels)
-    raw = raw * mass.clamp_min(0.01).reciprocal()[:, None]
+    raw = (raw * mass.clamp_min(0.01).reciprocal()[:, None] if tokens.is_cuda
+           else raw / mass.clamp_min(0.01)[:, None])
     candidate = bank._safe_l2_norm_fp32(raw)
     valid &= (mass.double() > 0.01) & bank._valid_descriptor(raw)
     valid &= state.dec_fg_valid.expand(bk, n).reshape(rows)
     if state.dec_fg_proto is not None:
-        sim = (candidate.view(bk, n, d) * state.dec_fg_proto).sum(-1)
+        sim = torch.stack([torch.dot(candidate[i * n + j], state.dec_fg_proto[i, 0])
+                           for i in range(bk) for j in range(n)]).view(bk, n)
         valid &= ~(sim.flatten().double() > acap)
     kernels.append(_competitor_scan[(bk,)](
         candidate, valid, state.dec_comp_protos, state.dec_comp_valid, state.dec_comp_strength,
@@ -728,19 +864,24 @@ def _write_competitors(kw, state, n, acap, decay, kernels):
 def _write_parts(kw, state, n, kernels):
     state.global_frame_step += n
     rate = kw["part_ema_rate"]
-    bk, parts, d = state.immutable_part_protos.shape
-    if rate <= 0 or not parts:
+    if rate <= 0 or not state.part_valid.size(1):
         return state
     z, _, soft, valid, occ, iou, _ = _frontier(kw, n, kw["mid_out"], "z_enc")
-    rows, cells, _ = z.shape
     quality = 0.5 * (occ.double() + iou.double())
+    return _update_parts(state, n, kernels, rate, z, soft, soft, quality, valid)
+
+
+def _update_parts(state, n, kernels, rate, z, soft, pool, quality, valid):
+    rows, cells, d = z.shape
+    bk, parts, _ = state.immutable_part_protos.shape
     valid &= (quality >= 0.70) & (soft.flatten(1).sum(1).double() > 0.25)
     imm = state.immutable_part_protos
     scores = torch.bmm(z.reshape(bk, n * cells, d), imm.transpose(1, 2)).view(rows, cells, parts)
-    weights = soft.view(rows, cells, 1) * torch.softmax(6. * scores, -1)
+    weights = pool.view(rows, cells, 1) * torch.softmax(6. * scores, -1)
     raw, _ = _pool_descriptors(weights.transpose(1, 2), z, kernels)
-    cand = bank._safe_l2_norm_fp32(raw)
-    sim = (cand.view(bk, n, parts, d) * imm[:, None]).sum(-1)
+    cand = bank._safe_l2_norm_fp32(raw).view(rows * parts, d)
+    sim = torch.stack([torch.dot(cand[(i * n + j) * parts + p], imm[i, p])
+                       for i in range(bk) for j in range(n) for p in range(parts)]).view(bk, n, parts)
     keep = valid[:, None] & (weights.sum(1).double() > 0.05)
     keep &= (state.part_valid[:, None] & (sim.double() >= 0.70)).view(rows, parts)
     kernels.append(_parts_scan[(bk,)](
@@ -790,7 +931,10 @@ def _pool(kw, n, drm, kernels):
     if admit is None:
         raise KeyError("admit_prob")
     v11 = bool(kw["objbank_v11_gates"])
-    hard = torch.nn.functional.adaptive_avg_pool2d((logits > 0).float(), (hp, wp)) if v11 else None
+    binary = logits > 0.
+    area_ok = binary.sum((-2, -1)).flatten() >= max(1, int(kw["min_fg_area_px"]))
+    recent_q, long_q = kw["recent_q_thresh"], kw["long_q_thresh"]
+    hard = torch.nn.functional.adaptive_avg_pool2d(binary.float(), (hp, wp)) if v11 else None
     halo = torch.nn.functional.max_pool2d((hard > 0).float(), 5, 1, 2) if v11 and drm else None
     sp = mid["s_pos_map"][:, -n:].float().reshape(rows, cells).contiguous() if drm else None
     fg = soft.new_empty((rows, cells))
@@ -800,18 +944,24 @@ def _pool(kw, n, drm, kernels):
     quality = soft.new_empty(rows, dtype=torch.float64)
     kernels.append(_pool_kernel[(rows,)](
         soft, hard, halo, sp, fg, bg, center, flags, valid, occ, iou, admit, quality,
-        hp, wp, triton.next_power_of_2(cells), v11, drm, num_warps=4, enable_fp_fusion=False))
+        area_ok, 0.42 if recent_q is None else float(recent_q), 0.50 if long_q is None else float(long_q),
+        hp, wp, triton.next_power_of_2(cells), v11, drm, soft.is_cuda, num_warps=4, enable_fp_fusion=False))
 
     raw, raw_neg = _pool_descriptors(fg, tokens, kernels, bg)
-    pos = bank._safe_l2_norm_fp32(raw)
-    # A bad descriptor skips this frame entirely. A finite empty frame
-    # still increments the rejection streak and may mine a v1 negative.
-    flags &= ~(((flags & 2) != 0) & ~bank._valid_descriptor(raw)).int()
+    # Batch the independent descriptor rows so DRM pays for one set of
+    # ATen norm/validity launches. Keep the native FP32 reduction over D.
+    descriptors = torch.stack((raw, raw_neg)) if drm else raw[None]
+    normalized = bank._safe_l2_norm_fp32(descriptors)
+    usable = bank._valid_descriptor(descriptors)
+    pos = normalized[0]
+    # Cancellation rejects support, but preserves visibility, aging and legacy mining.
+    bad = ((flags & 2) != 0) & ~usable[0]
+    flags &= ~(bad.int() * (2 | 4 | 16 | (32 if v11 else 0)))
     neg = None
     if drm:
-        neg = bank._safe_l2_norm_fp32(raw_neg)
-        flags &= ~((~bank._valid_descriptor(raw_neg)).int() << 5)
-    return pos, neg, center, flags, quality
+        neg = normalized[1]
+        flags &= ~((~usable[1]).int() << 5)
+    return (pos, neg, center, flags, quality), soft, fg
 
 
 def _check_carry(state, bk, device):
@@ -824,6 +974,9 @@ def _check_carry(state, bk, device):
             or state.slow_part_protos.shape != (bk, parts, d)
             or state.global_frame_step.shape != (bk,) or state.occ_streak.shape != (bk,)):
         raise ValueError("inconsistent object-bank anchor or counter geometry")
+    for counter in (state.absence_streak, state.steps_since_trusted_write):
+        if counter is not None and counter.shape != (bk,):
+            raise ValueError("inconsistent object-bank counter geometry")
     for prefix, extra in (("recent", ("qual", "step")), ("long", ("qual", "step")),
                           ("prov_neg", ("age", "count")), ("drm", ("strength", "age"))):
         valid = getattr(state, prefix + "_valid")
@@ -841,6 +994,45 @@ def _check_carry(state, bk, device):
             raise ValueError("inconsistent decoder competitor geometry")
     if any(x.device != device for x in vars(state).values() if isinstance(x, torch.Tensor)):
         raise ValueError("object-bank carry and logits must share a device")
+
+
+def _anchor_scores(pos, state, n):
+    """PR-2K evaluates the prompt dot and valid-part GEMV separately.
+
+    A one-row GEMV rounds differently from both torch.dot and a multi-row
+    GEMV on GB300. Compact valid slots first, then select the matching GEMV
+    size on device. Boolean indexing on CUDA would synchronize the host and
+    prevent graph capture. The scan reads only the prefix result for the
+    current valid count (at most four parts in the teacher).
+    """
+    valid = state.part_valid
+    bk, parts = valid.shape
+    imm = state.immutable_part_protos
+    if parts:
+        order = valid.argsort(dim=1, descending=True, stable=True)
+        imm = imm.gather(1, order[..., None].expand_as(imm))
+    scores = []
+    for i in range(bk):
+        for j in range(n):
+            vec = pos[i * n + j]
+            scores.append(torch.dot(vec, state.prompt_proto[i, 0]).view(1))
+            for count in range(1, parts + 1):
+                scores.append(imm[i, :count] @ vec)
+    return torch.cat(scores)
+
+
+def _neg_anchor_sim(neg, anchor, valid, n):
+    """Select PR-2K's exact compact GEMV size without CUDA boolean indexing."""
+    bk, slots = valid.shape
+    order = valid.argsort(dim=1, descending=True, stable=True)
+    compact = anchor.gather(1, order[..., None].expand_as(anchor))
+    scores = torch.cat([compact[b, :count] @ neg[b * n + i]
+                        for b in range(bk) for i in range(n) for count in range(1, slots + 1)])
+    count = valid.sum(1, keepdim=True)
+    j = torch.arange(slots, device=neg.device)
+    index = count * (count - 1) // 2 + j
+    selected = scores.view(bk, n, -1).gather(2, index[:, None].expand(-1, n, -1))
+    return selected.masked_fill((j >= count)[:, None], -torch.inf).amax(2)
 
 
 def _write(kw, kernels):
@@ -868,6 +1060,10 @@ def _write(kw, kernels):
         state = bank.make_empty_object_bank_state(
             bk, mode=mode, device=mask.device, **{key: kw[key] for key in (
                 "d_bank", "num_parts", "recent_slots", "long_slots", "prov_neg_slots", "drm_slots")})
+    if state.absence_streak is None:
+        state.absence_streak = state.occ_streak.clone()
+    if state.steps_since_trusted_write is None:
+        state.steps_since_trusted_write = torch.zeros_like(state.occ_streak)
     v11 = bool(kw["objbank_v11_gates"])
     drm = mode in ("pos_provisional_drm", "pos_drm_presence")
     acap, pcap = bank.resolve_drm_similarity_caps(**{key: kw[key] for key in (
@@ -879,10 +1075,11 @@ def _write(kw, kernels):
     if mid is None:
         return state
     prompt, parts = mid["live_prompt_proto"].float(), mid["live_part_protos"].float()
-    seed = ~state.prompt_valid & mid["live_prompt_valid"].bool() & bank._valid_descriptor(prompt)
+    valid_live = bank._valid_descriptor(torch.cat((prompt, parts), 1))
+    seed = ~state.prompt_valid & mid["live_prompt_valid"].bool() & valid_live[:, :1]
     state.prompt_proto = torch.where(seed[..., None], prompt, state.prompt_proto)
     state.prompt_valid |= seed
-    add = ~state.part_valid & state.prompt_valid & mid["live_part_valid"].bool() & bank._valid_descriptor(parts)
+    add = ~state.part_valid & state.prompt_valid & mid["live_part_valid"].bool() & valid_live[:, 1:]
     state.immutable_part_protos = torch.where(add[..., None], parts, state.immutable_part_protos)
     state.slow_part_protos = torch.where(add[..., None], parts, state.slow_part_protos)
     state.part_valid |= add
@@ -904,16 +1101,31 @@ def _write(kw, kernels):
         raise ValueError("incompatible object-bank anchors")
     dims = [x.size(1) for x in (av, state.recent_valid, state.long_valid, state.prov_neg_valid, state.drm_valid)]
     obs = kw["min_confirm_obs"]
-    pooled = _pool(kw, n, drm, kernels)
+    pooled, soft, fg = _pool(kw, n, drm, kernels)
+    flags, quality = pooled[-2:]
+    z = mid.get("z_enc")
+    ema = (kw["enable_pos_bank_part_ema"] and kw["part_ema_rate"] > 0
+           and state.part_valid.size(1) and isinstance(z, torch.Tensor))
+    keep = torch.empty_like(flags, dtype=torch.bool) if ema else None
+    anchor_scores = _anchor_scores(pooled[0], state, n)
+    neg_anchor_sim = _neg_anchor_sim(pooled[1], anchor, av, n) if drm else None
     kernels.append(_scan_kernel[(bk,)](
-        *pooled, anchor, av, state.recent_protos, state.recent_qual, state.recent_step, state.recent_valid,
+        *pooled, anchor, av, anchor_scores, neg_anchor_sim,
+        state.recent_protos, state.recent_qual, state.recent_step, state.recent_valid,
         state.long_protos, state.long_qual, state.long_step, state.long_valid,
         state.prov_neg_protos, state.prov_neg_count, state.prov_neg_age, state.prov_neg_centroid,
         state.prov_neg_valid, state.drm_protos, state.drm_strength, state.drm_age, state.drm_valid,
-        state.global_frame_step, state.occ_streak, n, d, triton.next_power_of_2(d),
+        state.global_frame_step, state.absence_streak, state.steps_since_trusted_write, keep,
+        n, d, triton.next_power_of_2(d),
         *dims, triton.next_power_of_2(max(dims)), drm, int(kw["min_long_gap"]), int(kw["prov_neg_ttl"]),
-        decay, (3 if v11 else 2) if obs is None else int(obs), acap, pcap,
+        decay, (3 if v11 else 2) if obs is None else int(obs), acap, pcap, mask.is_cuda,
         num_warps=8 if drm else 4, enable_fp_fusion=False))
+    # Legacy carry may differ from absence until the first eligible frame.
+    eligible = (flags.view(bk, n) & 1).any(1)
+    state.occ_streak = torch.where(eligible, state.absence_streak, state.occ_streak)
+    if ema:
+        tokens = z[:, -n:].float().reshape(bk * n, fg.size(1), d)
+        _update_parts(state, n, kernels, kw["part_ema_rate"], tokens, soft, fg, quality, keep)
     return state
 
 
@@ -945,4 +1157,10 @@ def _install_writer(stack):
 
 def install_g71c_objbank_triton():
     """Install the SM103 post-chunk writer until the last lease closes."""
+    from gb300_speedup_lab.walnut_h4k4_lab import g63a_pr2i_w24_soup7_streaming_eval_accel_sm103 as g63a
+
+    # Verify the whole tree and loaded origins even on nested acquisitions.
+    hashes = g63a.verify_pr2i_hashes()
+    if hashes["second_opt.vos.object_bank_v1"] != "7e9990943c0f488e36f5698ab2e8fb24542607c640f0021e4dcbf4d8a6e02b91":
+        raise RuntimeError("PR-2K ObjectBank writer SHA-256 mismatch")
     return _acquire("writer", _install_writer)

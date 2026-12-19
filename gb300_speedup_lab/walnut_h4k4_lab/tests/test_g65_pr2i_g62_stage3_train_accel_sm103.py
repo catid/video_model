@@ -15,7 +15,7 @@ import pytest
 import torch
 import torch.distributed as dist
 
-_SRC = Path(__file__).resolve().parents[4] / "cache/walnut_pr2j_v7_src/src"
+_SRC = Path(__file__).resolve().parents[4] / "cache/walnut_pr2k_src/src"
 _GPU = os.environ.get("G65_TEST_DEVICE") != "cpu" and torch.cuda.is_available()
 with pytest.MonkeyPatch.context() as _imports:
     if importlib.util.find_spec("second_opt") is None:
@@ -41,7 +41,7 @@ def isolate():
 
 
 def test_pin_and_release_policy(monkeypatch):
-    assert g._VERSION == "v5"
+    assert g._VERSION == "v6"
     assert g._COMMIT == "b920b5e87d2b0d5c9c77d8aea907c2b636063322"
     assert len(g.g62.verify_pr2i_stage3_hashes()) == 102
     assert g._SRC == _SRC
@@ -488,7 +488,7 @@ def test_static_step_replay_reads_current_inputs_and_grads():
         b.veto_norm_max = 1e-12
         veto = update(c)
         assert veto["step_vetoed"] and veto["vetoed_steps"] == 1
-        assert all(p.grad is None for p in b.trainable.parameters())
+        assert all(p.grad is None or not p.grad.count_nonzero() for p in b.trainable.parameters())
         b.veto_norm_max = 1e4
         assert not update(a)["step_vetoed"]
     assert b._training_plan is None and b._plan is None
@@ -585,7 +585,7 @@ def test_ddp_replay_starts_after_reducer_timing_window():
     class Wrapper:
         pass
 
-    bridge = SimpleNamespace(student=Wrapper(), _plan=object(), _training_plan=None, _warm=0)
+    bridge = SimpleNamespace(student=Wrapper(), _plan=object(), _training_plan=None, _warm=0, _rollout_graph=False)
     update = g.Stage3TrainAccelBridge._update_on_stream
     with patch.object(g, "DDP", Wrapper), patch.object(g, "_metrics", return_value="eager"), \
             patch.object(g, "_train_step", return_value=(None, None, None)) as eager, \
@@ -1214,6 +1214,89 @@ def _synthetic_section(world, path, limits):
     return dict(**binding, cases=cases, warmup=warmup, iters=iters, max_mbs=g._rollup(cases))
 
 
+def _rollout_section(binding, frames, *, ddp=True, samples=g._MIN_ITERS):
+    warmup = (g._DDP_WARMUP if ddp else g._SINGLE_WARMUP) + 1
+    cases = {}
+    for size, mbs in ((512, 2), (1024, 1)):
+        ms = (4500. if size == 512 else 6500.) * (frames / 48.)
+        ranks = []
+        for rank, (host, _) in enumerate(g._HOSTS):
+            engines = dict(stair_fallback=0, vetoed_steps=0, train_replays=0 if ddp else samples+1,
+                           rollout_chunks=(warmup+samples)*(frames//16))
+            ranks.append(dict(**binding, hw=size, frames=frames, mbs=mbs, objects=2, warmup=warmup,
+                iters=samples, step_ms=[ms]*samples, ms_per_step=ms, peak_vram_gib=210., engines=engines,
+                options={"rollout_chunks": frames//16}, hard_gt_only=False, backend="nccl", world_size=2,
+                rank=rank, hostname=host, gpu_index=1, gpu="GB300",
+                metrics=[dict(dict.fromkeys(g._FIELDS, 1.), step_vetoed=0) for _ in range(warmup+samples)]))
+        cases[f"{size}:{frames}"] = dict(ranks=ranks) if ddp else ranks[0]
+    return dict(**binding, cases=cases)
+
+
+def _check_rollout_timing(validate, section, frames, binding):
+    validate(section, frames, binding)  # Both resolutions at their scaled limits.
+    for size in (512, 1024):
+        left, right = section["cases"][f"{size}:{frames}"]["ranks"]
+        slow = dict(step_ms=[90000.] * left["iters"], ms_per_step=90000.)
+        with patch.dict(left, slow), patch.dict(right, slow), pytest.raises(RuntimeError, match="invalid rollout benchmark"):
+            validate(section, frames, binding)
+        # Each local median passes, but alternating slow ranks miss the deadline.
+        limit = left["ms_per_step"]
+        with patch.dict(left, step_ms=[limit+1]*40 + [limit]*60), \
+                patch.dict(right, step_ms=[limit]*60 + [limit+1]*40), pytest.raises(RuntimeError, match="worst-rank"):
+            validate(section, frames, binding)
+
+
+@pytest.mark.parametrize("frames", [48, 64])
+def test_rollout_rank_evidence(frames):
+    binding = dict(student_ckpt=str(g._S2_STUDENT), student_ckpt_sha256=g._S2_STUDENT_SHA256)
+    validate = g._validate_rollout
+    section = _rollout_section(binding, frames)
+    _check_rollout_timing(validate, section, frames, binding)
+    for count in (1, g._MIN_ITERS-1):
+        with pytest.raises(RuntimeError, match="rollout"):
+            validate(_rollout_section(binding, frames, samples=count), frames, binding)
+    for case in section["cases"].values():
+        ranks = case["ranks"]
+        row = ranks[1]
+        for target, change in ((case, dict(ranks=ranks[:1])), (row, dict(rank=0)),
+                               (row, dict(peak_vram_gib=210.01)), (row["engines"], dict(train_replays=1)),
+                               (row["metrics"][0], dict(step_vetoed=1)), (row["metrics"][-1], dict(grad_norm=2.))):
+            with patch.dict(target, change), pytest.raises(RuntimeError, match="rollout"):
+                validate(section, frames, binding)
+        for norm in (10001., float("inf"), float("nan")):
+            with patch.dict(ranks[0]["metrics"][-1], grad_norm=norm), \
+                    patch.dict(row["metrics"][-1], grad_norm=norm), pytest.raises(RuntimeError, match="rollout"):
+                validate(section, frames, binding)
+
+
+@pytest.mark.parametrize("frames", [48, 64])
+def test_rollout_ddp_cli_saves_both_ranks(frames):
+    from contextlib import ExitStack
+
+    binding = dict(student_ckpt=str(g._S2_STUDENT), student_ckpt_sha256=g._S2_STUDENT_SHA256)
+    section = _rollout_section(binding, frames)
+    hashes = {"student_ckpt": binding["student_ckpt_sha256"]}
+    with ExitStack() as stack:
+        def stub(owner, name, **kwargs):
+            return stack.enter_context(patch.object(owner, name, **kwargs))
+
+        argv = ["g65", "--ddp", "--rank", "0", "--rollout-chunks", str(frames//16)]
+        stack.enter_context(patch.object(g.sys, "argv", argv))
+        stub(socket, "gethostname", return_value=g._HOSTS[0][0])
+        stub(socket, "socket")
+        stub(g, "_gpu1", return_value=(torch.device("cpu"), "GB300"))
+        stub(dist, "init_process_group")
+        stub(dist, "destroy_process_group")
+        stub(g, "files_sha256", return_value=hashes)
+        stub(g, "_gather", side_effect=lambda value: [value, value])
+        stub(g.g62, "load_pr2i_frozen_soup_teacher")
+        stub(g, "_student_binding", return_value=binding)
+        stub(g, "_rollout_benchmark", return_value=section["cases"])
+        save = stub(g, "_save_section")
+        g.main()
+        save.assert_called_once_with(f"rollout_{frames}", section, hashes)
+
+
 def test_validate_rejects_consistent_seven_byte_non_s2_report(tmp_path):
     path = tmp_path / "student.pt"
     path.write_bytes(b"student")
@@ -1256,11 +1339,17 @@ def test_validate_rejects_consistent_seven_byte_non_s2_report(tmp_path):
     report = dict(**binding, files_sha256=dict(student_ckpt=digest), stale_sections=[], version=g._VERSION,
                   commit=g._COMMIT, wave=g._WAVE, source=str(g._SIM / "src"), checkpoint=str(g.SOUP7),
                   pytest_cpu=gate, pytest_gpu1=gate, ddp=ddp, bench=bench)
+    for frames in (48, 64):
+        report[f"single_rollout_{frames}"] = _rollout_section(binding, frames, ddp=False)
+        report[f"rollout_{frames}"] = _rollout_section(binding, frames)
+    cases = report["rollout_64"]["cases"]
     bench["speedups"] = g._speedups(report)
     with patch.object(g, "files_sha256", return_value=report["files_sha256"]):
         # Prove the rest of the report passes when the fixture digest is the expected one.
         with patch.object(g, "_S2_STUDENT_SHA256", digest):
             assert g._validate(report) is report
+            with patch.dict(cases["512:64"]["ranks"][1]["metrics"][0], step_vetoed=1), pytest.raises(RuntimeError, match="rollout"):
+                g._validate(report)
         with pytest.raises(RuntimeError, match="unexpected S2 student_ckpt_sha256"):
             g._validate(report)
 
@@ -1331,3 +1420,580 @@ def test_benchmark_cli_student_checkpoint(args):
         g.main()
     assert bench.call_args.kwargs["iters"] == 100
     assert bench.call_args.kwargs["student_ckpt"] == (Path("override.pt") if args else g._S2_STUDENT)
+
+
+def test_rollout_single_chunk_v5_path():
+    device = torch.device("cuda" if _GPU else "cpu")
+    raw = g._student(device, 64) if _GPU else tiny()
+    teacher = g.g62.load_pr2i_frozen_soup_teacher(g.SOUP7, device) if _GPU else ProbeTeacher()
+    x, p, y = g.g62.procedural_batch(1, 64, 1, seed=47, device=device)
+    with g.install_g65_stage3_train_accel(teacher, raw, rollout_chunks=1,
+            gdn2_l5_soft_occ_freeze=False, qm_absent_null_sink=False, compile_student=False) as bridge:
+        assert not bridge.use_fp8_staircase
+        # The independent single-call v5 objective has no rollout aggregation.
+        ref = g._Call(bridge)(x, p, target_masks=y)
+        out = bridge(x, p, target_masks=y)
+        for a, b in zip(out[:6], ref[:6], strict=True):
+            assert torch.equal(a, b)
+        for a, b in zip(torch.autograd.grad(out.loss, (out.mask_logits, out.occ_logits)),
+                        torch.autograd.grad(ref.loss, (ref.mask_logits, ref.occ_logits)), strict=True):
+            assert torch.equal(a, b)
+
+
+@pytest.fixture
+def deterministic_rollout():
+    # Atomic interpolation backward can otherwise vary even on identical
+    # CUDA inputs. Demand exact equality, including for RGB gradients.
+    previous = torch.get_deterministic_debug_mode()
+    torch.use_deterministic_algorithms(True)
+    try:
+        yield
+    finally:
+        torch.set_deterministic_debug_mode(previous)
+
+
+@pytest.mark.parametrize("chunks,window", [(3, 16), (4, 24)])
+def test_rollout_causal_gradients_and_veto(chunks, window, deterministic_rollout):
+    device = torch.device("cuda" if _GPU else "cpu")
+    x, p, y = g.g62.procedural_batch(1, 64, 1, seed=47, device=device)
+    x, y = (a.repeat(1, chunks, 1, 1, 1) for a in (x, y))
+    teacher = ProbeTeacher().to(device)
+    void = torch.zeros(x.shape[:2], dtype=torch.bool, device=device)
+    lost = torch.zeros_like(void)
+    void[:, 7::16] = lost[:, 15::16] = True
+    void[:, 4::16] = lost[:, 11::16] = True
+    opts = dict(target_masks=y, unknown_void_frames=void, target_vanished=lost,
+                label_valid_mask=~(void | lost))
+    with g.install_g65_stage3_train_accel(teacher, tiny().to(device), rollout_chunks=chunks,
+            teacher_window=window, unlabeled_kd_gate=True) as bridge:
+        assert not bridge.cuda_graph
+        with pytest.raises(ValueError, match="rollout_chunks"):
+            bridge(x[:, :16], p, target_masks=y[:, :16])
+        x.requires_grad_()
+        out = bridge(x, p, **opts)
+        assert out.mask_logits.shape == y.shape and out.teacher_mask_logits.shape == y[:, 7::8].shape
+        assert not out.endpoints.mask_gate.any() and not out.endpoints.occ_gate.any()
+        for i, (rgb, _) in enumerate(teacher.calls):
+            end = 8 * (i+1)
+            expected = x[:, :end] if end <= window else torch.cat((x[:, :1], x[:, end-window+1:end]), 1)
+            assert torch.equal(rgb, expected)
+        grads = torch.autograd.grad(out.loss, (out.mask_logits, out.occ_logits), retain_graph=True)
+        for grad in grads:
+            assert torch.isfinite(grad).all() and not grad[void | lost].count_nonzero()
+            assert all(part.count_nonzero() for part in grad.chunk(chunks, 1))
+            assert grad[:, 16::16].count_nonzero()
+        # Differentiate the penultimate chunk independently. No future RGB
+        # or autograd path through a preceding chunk's state is permitted.
+        cut = x.size(1)-16
+        def prefix(result, inputs):
+            signal = result.mask_logits[:, cut-16:cut].float().mean() + result.occ_logits[:, cut-16:cut].float().mean()
+            return torch.autograd.grad(signal, inputs)[0]
+        grad = prefix(out, x)
+        assert not grad[:, :cut-16].count_nonzero() and not grad[:, cut:].count_nonzero()
+        assert grad[:, cut-16:cut].count_nonzero()
+        changed = x.detach().clone()
+        changed[:, cut:].neg_()
+        changed.requires_grad_()
+        other = bridge(changed, p, **opts)
+        for name in ("mask_logits", "occ_logits", *g._LOGITS):
+            n = cut // 8 if name in g._LOGITS else cut
+            assert torch.equal(getattr(out, name)[:, :n], getattr(other, name)[:, :n])
+        assert torch.equal(grad, prefix(other, changed))
+        assert not torch.equal(out.mask_logits[:, cut:], other.mask_logits[:, cut:])
+        with torch.no_grad():
+            dense = bridge(x, p, target_masks=y)
+        assert dense.endpoints.occ_gate.reshape(1, chunks, 2, 1).any(2).all()
+
+
+@pytest.mark.parametrize("chunks", [True, 0, 2, 5, 3.0])
+def test_rollout_invalid_length(chunks):
+    with pytest.raises(ValueError, match="rollout_chunks"):
+        g.install_g65_stage3_train_accel(ProbeTeacher(), tiny(), rollout_chunks=chunks)
+
+
+def test_rollout_static_ddp_accumulation():
+    if dist.is_initialized():
+        pytest.skip("requires a private reducer")
+    dist.init_process_group("gloo", store=dist.HashStore(), rank=0, world_size=1)
+    try:
+        x, p, y = g.g62.procedural_batch(1, 64, 1, seed=23)
+        x, y = (a.repeat(1, 3, 1, 1, 1) for a in (x, y))
+        with g.install_g65_stage3_train_accel(ProbeTeacher(), g.DDP(tiny(), static_graph=True),
+                                              rollout_chunks=3) as bridge:
+            assert bridge.q4.sync_ddp_denoms
+            opt = bridge.make_optimizer(lr=0.)
+            opts = dict(target_masks=y, optimizer=opt)
+            first = bridge.train_step(x, p, **opts, step_optimizer=False, loss_scale=.5)
+            second = bridge.train_step(x, p, **opts, zero_grad=False, loss_scale=.5)
+            assert not second["step_vetoed"] and torch.isfinite(second["grad_norm"])
+            torch.testing.assert_close(first["grad_norm"]*2, second["grad_norm"])
+            assert bridge.stats["rollout_chunks"] == 6
+            assert all(t.grad is None or t.grad.isfinite().all() for t in bridge.trainable_parameters())
+    finally:
+        dist.destroy_process_group()
+
+
+@torch.no_grad()
+def test_rollout_s2_matches_g63b_controller():
+    raw = g._load_student(g._student(torch.device("cpu"), 64), g._S2_STUDENT).eval()
+    x, p, _ = g.g62.procedural_batch(1, 64, 1, seed=7)
+    stream = g._Rollout(raw)
+    with g.g63b.PR2ICUDAGraph128MStreamer(raw, **g.g63b.FULL_CONTROLLER) as ref:
+        for chunk in range(4):
+            actual = stream(x, p)
+            for t in range(16):
+                expected = ref.step(x[:, t]) if t or chunk else ref.reset(x[:, 0], p)
+                for key in ("mask_logits", "occ_logits"):
+                    torch.testing.assert_close(actual[key][:, t:t+1], expected[key], rtol=1e-4, atol=1e-4)
+            engine = ref._engine
+            assert torch.equal(stream.bank.step, next(iter(engine.kv_banks.values())).step)
+            assert stream.bank.step.shape == (1, 14) and stream.bank.valid.all()
+            assert stream.ic2_slots.shape[1] == 14
+            assert torch.equal(stream.mf_state.step_bank, engine.mf_state.step_bank)
+            for name in ("qm_seed", "qm_state", "ic2_slots", "mf_reliability"):
+                torch.testing.assert_close(getattr(stream, name), getattr(engine, name), rtol=5e-4, atol=5e-4)
+    assert stream.step_idx == 64
+
+
+def test_rollout_s2_ablation_gradients_and_export():
+    device = torch.device("cuda" if _GPU else "cpu")
+    raw = g._load_student(g._student(device, 64), g._S2_STUDENT)
+    teacher = ProbeTeacher().to(device)
+    x, p, y = g.g62.procedural_batch(1, 64, 1, seed=7, device=device)
+    mixer = raw.blocks[5].mixer
+    with torch.no_grad():
+        original = raw(x, p, return_aux=False)
+    with g.install_g65_stage3_train_accel(teacher, raw, qm_absent_null_sink=True) as bridge:
+        with torch.no_grad():
+            initial = raw(x, p, return_aux=False)
+        for key in ("mask_logits", "occ_logits"):
+            assert torch.equal(initial[key], original[key])
+        token = raw.qm_refiner.absent_null_sink
+        assert token.count_nonzero() == 0
+    with g.install_g65_stage3_train_accel(teacher, raw, qm_absent_null_sink=True,
+                                          gdn2_l5_soft_occ_freeze=True, rollout_chunks=3) as bridge:
+        token = raw.qm_refiner.absent_null_sink
+        assert mixer.use_occ_freeze
+        # An absent query holds the old memory. The same logits on the
+        # prompt and a visible query leave their update coefficients alone.
+        coeff = torch.full((1, 3, 1, 1), .5, device=device)
+        logits = torch.tensor([[-100., -100., 100.]], device=device)
+        decay, erase, write, _ = mixer._apply_occ_freeze(coeff, coeff, coeff, logits, 1, 3)
+        assert decay.flatten().tolist() == [.5, 1., .5]
+        assert write.flatten().tolist() == [.5, 0., .5]
+        assert erase.flatten()[1] < 1e-6
+        opts = dict(target_masks=y.repeat(1, 3, 1, 1, 1), optimizer=bridge.make_optimizer())
+        result = bridge.train_step(x.repeat(1, 3, 1, 1, 1), p, **opts)
+        assert not result["step_vetoed"] and 0 < result["grad_norm"] < float("inf")
+        for param in (token, mixer.gate_up.weight, raw.mid_corr_block.mf_bank.mid_occ_head.weight):
+            assert param.grad.isfinite().all() and param.grad.count_nonzero()
+        assert token.count_nonzero()
+    assert not mixer.use_occ_freeze and mixer.occ_freeze_scale is None
+    assert "_cross_attn" not in raw.qm_refiner.__dict__
+    exported = bridge.export_clean_student()
+    assert torch.equal(exported.qm_refiner.absent_null_sink, token)
+    assert exported.blocks[5].mixer.use_occ_freeze and not hasattr(exported, "writer_aux")
+
+
+@pytest.mark.skipif(not _GPU, reason="GB300 required")
+def test_rollout_1024_soup7_memory():
+    device, _ = g._gpu1()
+    gc.collect()
+    torch.cuda.empty_cache()
+    torch.cuda.reset_peak_memory_stats()
+    teacher = g.g62.load_pr2i_frozen_soup_teacher(g.SOUP7, device)
+    with g._make(teacher, 1024, "bf16_exact", False, student_ckpt=g._S2_STUDENT, rollout_chunks=3) as bridge:
+        x, p, y = g.g62.procedural_batch(1, 1024, 2, seed=7, device=device)
+        x, y = x.repeat(1, 3, 1, 1, 1), y.repeat(1, 3, 1, 1, 1)
+        opt = bridge.make_optimizer()
+        for _ in range(g._SINGLE_WARMUP + 1):
+            bridge.train_step(x, p, target_masks=y, optimizer=opt)
+        assert isinstance(bridge._training_plan, g._StaticRollout)
+        replays = bridge.stats["train_replays"]
+        previous = torch.cuda.get_sync_debug_mode()
+        try:
+            torch.cuda.set_sync_debug_mode("error")
+            with g._CaptureDispatch():
+                result = bridge.train_step(x, p, target_masks=y, optimizer=opt)
+        finally:
+            torch.cuda.set_sync_debug_mode(previous)
+        assert bridge.stats["train_replays"] == replays + 1
+        assert not result["step_vetoed"] and 0 < result["grad_norm"] < float("inf")
+        assert torch.cuda.max_memory_allocated(device) <= 210 * 2**30
+
+
+@torch.no_grad()
+@pytest.mark.parametrize("batch,objects", [(1, 1), (1, 2), (2, 1)])
+def test_rollout_s2_boundary_admission(deterministic_rollout, batch, objects):
+    raw = g._load_student(g._student(torch.device("cpu"), 64), g._S2_STUDENT).eval()
+    x, p, _ = g.g62.procedural_batch(1, 64, 1, seed=8)
+    raw.decoder.occ_head[-1].bias.fill_(-6.542870998382568)
+    stream = g._Rollout(raw)
+    with g.g63b.PR2ICUDAGraph128MStreamer(raw, **g.g63b.FULL_CONTROLLER) as ref:
+        ref.reset(x[:, 0], p)
+        count = batch * objects
+        frames = x.repeat(batch, 1, 1, 1, 1)
+        prompts = p.repeat(batch, objects, 1, 1).reshape(count, 1, 64, 64)
+        stream._tick(g._expand(frames[:, :1], objects), prompts)
+        for tick in (1, 2):
+            expected = ref.step(x[:, tick])
+            actual = stream._tick(g._expand(frames[:, tick:tick+1], objects), prompts)
+            for key in ("mask_logits", "occ_logits"):
+                assert torch.equal(actual[key], expected[key].expand_as(actual[key]))
+            assert torch.equal(stream.last_quality, ref._engine._last_q.expand(count))
+            bank = next(iter(ref._engine.kv_banks.values()))
+            for name in ("valid", "step", "phys"):
+                assert torch.equal(getattr(stream.bank, name), getattr(bank, name).expand(count, -1))
+            if tick == 1:
+                assert (stream.last_quality - .12).abs().max() < 1e-6
+                assert not stream.bank.valid.any()
+
+
+def test_q4_two_rank_sparse_global_denominators():
+    valid = torch.arange(16)[None] < torch.tensor([[2], [16]])
+
+    def grad(q4, frames):
+        masks = torch.ones(*frames.shape, 1, 8, 8)
+        occ = torch.zeros(*frames.shape, 1, requires_grad=True)
+        loss, _ = q4(torch.zeros_like(masks), masks, occ_logits=occ, valid_frame_mask=frames,
+                     valid_objects=torch.ones(len(frames), 1, dtype=torch.bool), return_metrics=False)
+        return torch.autograd.grad(loss, occ)[0]
+
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), tiny()) as bridge:
+        expected = grad(bridge.q4, valid)
+    with patch.object(dist, "is_initialized", return_value=True), patch.object(dist, "get_world_size", return_value=2), \
+            g.install_g65_stage3_train_accel(ProbeTeacher(), tiny(), rollout_chunks=3) as bridge:
+        assert not bridge.q4.sync_ddp_denoms
+        with patch.object(dist, "all_reduce", side_effect=AssertionError("standalone collective")):
+            assert torch.equal(grad(bridge.q4, valid), expected)
+        bridge.q4.sync_ddp_denoms = True  # simulate both participating ranks
+        # Record the actual PR-2K denominator packs, then replay both
+        # ranks with identical collective sums and average their gradients.
+        packs = [[], []]
+        for rank in range(2):
+            with patch.object(dist, "all_reduce", lambda x, **kw: packs[rank].append(x.clone())):
+                grad(bridge.q4, valid[rank:rank+1])
+        assert packs[0] and len(packs[0]) == len(packs[1])
+        grads = []
+        for rank in range(2):
+            other = iter(packs[1-rank])
+            with patch.object(dist, "all_reduce", lambda x, **kw: x.add_(next(other))):
+                grads.append(grad(bridge.q4, valid[rank:rank+1]))
+    assert torch.equal(torch.cat(grads) / 2, expected)
+    assert torch.equal(expected[valid][:, 0][1:2], torch.tensor([-.03125]))
+
+
+@torch.no_grad()
+def test_export_lease_cleanup_and_dustbin_roundtrip(tmp_path):
+    raw = g._load_student(g._student(torch.device("cpu"), 64), g._S2_STUDENT)
+    mf = raw.mid_corr_block.mf_bank
+    mf.scale_norm_dustbin, mf.dustbin_ref_tokens = True, 256
+    x, p, _ = g.g62.procedural_batch(1, 64, 1, seed=7)
+    native = set(raw.state_dict())
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), raw, rollout_chunks=3,
+            gdn2_l5_soft_occ_freeze=True, qm_absent_null_sink=True) as bridge:
+        raw.qm_refiner.absent_null_sink.fill_(1.)
+        raw.blocks[5].mixer.occ_freeze_bias.fill_(.125)
+        expected = raw.eval()(x, p, return_aux=False)["mask_logits"]
+        active = bridge.export_clean_student()
+        assert torch.equal(active(x, p, return_aux=False)["mask_logits"], expected)
+        del active
+    assert set(raw.state_dict()) == native
+    assert "_cross_attn" not in vars(raw.qm_refiner) and not raw.blocks[5].mixer.use_occ_freeze
+    clean = bridge.export_clean_student()
+    assert clean.config == raw.config
+    assert g.g63b._dustbin_policy(clean) == g.g63b._dustbin_policy(raw)
+    with pytest.raises(ValueError, match="dustbin"):
+        bridge.export_clean_student(bare=g._student(torch.device("cpu"), 64))
+    assert set(g._ABLATION_KEYS) <= clean.state_dict().keys()
+    path = tmp_path / "active.pt"
+    torch.save(clean.state_dict(), path)
+    fresh = g._student(torch.device("cpu"), 64)
+    restored = g._load_student(fresh, path).eval()
+    assert restored._g65_ablations == clean._g65_ablations
+    assert g.g63b._dustbin_policy(restored) == g.g63b._dustbin_policy(raw)
+    for key in clean._g65_ablations:
+        with pytest.raises(ValueError, match="conflicts"):
+            g.install_g65_stage3_train_accel(ProbeTeacher(), restored, **{key: False})
+    for options in ({}, clean._g65_ablations):
+        with g.install_g65_stage3_train_accel(ProbeTeacher(), restored.train(), rollout_chunks=3, **options) as resumed:
+            assert resumed.gdn2_l5_soft_occ_freeze and resumed.qm_absent_null_sink
+            assert restored.blocks[5].mixer.occ_freeze_bias == .125
+            stream = g._Rollout(restored.eval(), resumed.gdn2_l5_soft_occ_freeze)
+            stream._tick(x[:, :1], p)
+            query = stream._tick(x[:, 1:2], p)["mask_logits"]
+            if options:
+                assert torch.equal(query, previous)
+            previous = query
+    restored.eval()
+    assert (restored(x, p, return_aux=False)["mask_logits"] - expected).abs().max().item() == 0.
+    torch.save(dict(model_config=dict(scale_norm_dustbin=True), model_state_dict=clean.state_dict()), path)
+    with pytest.raises(ValueError, match="model_config"):
+        g._load_student(restored, path)
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), raw.train(), rollout_chunks=3) as default:
+        assert set(default.export_clean_student().state_dict()) == native
+
+
+def test_batched_kv_rejection_without_host_lengths():
+    model = tiny()
+    stream = g._Rollout(model)
+    x, p, _ = g.g62.procedural_batch(2, 64, 1, seed=8)
+    # Force different valid prefix lengths for two objects. The rejected
+    # slot must be overwritten and padding must receive zero probability.
+    with patch.object(torch.Tensor, "tolist", side_effect=AssertionError("host read")):
+        stream._tick(x[:, :1], p)
+        stream._tick(x[:, 1:2], p)
+        stream.bank.valid.zero_()
+        stream.bank.valid[0, -1] = True
+        outputs = []
+        sdpa = torch.nn.functional.scaled_dot_product_attention
+
+        def check(q, k, v, **opts):
+            out = sdpa(q, k, v, **opts)
+            mask = opts.get("attn_mask")
+            if mask is not None:
+                assert mask.shape == (2, 1, 1, 48)
+                assert mask[0].all() and mask[1, :, :, :32].all() and not mask[1, :, :, 32:].any()
+                ref = sdpa(q[1:], k[1:, :, :32], v[1:, :, :32], enable_gqa=opts["enable_gqa"])
+                torch.testing.assert_close(out[1:], ref)
+                outputs.append(out)
+            return out
+
+        with patch.object(g.F, "scaled_dot_product_attention", check):
+            stream._tick(x[:, 2:3], p)
+    assert len(outputs) == len(model.blocks)
+
+def test_rollout_age_interpreter_padded_storage():
+    import subprocess
+    import sys
+    script = """
+import torch
+from gb300_speedup_lab.walnut_h4k4_lab.tests.test_g65_pr2i_g62_stage3_train_accel_sm103 import g, tiny
+x, p, _ = g.g62.procedural_batch(2, 64, 1, seed=8)
+s = g._Rollout(tiny())
+s._tick(x[:, :1], p)
+bank = s.bank
+assert bank.phys.stride() == (14, 1)
+# A padded source keeps even a faulty second program in bounds.
+backing = torch.arange(28)
+bank.phys = backing[:14].expand(2, -1)
+original = bank.plan_commit
+def inspect(*args, **kwargs):
+    global phys
+    phys = bank.phys
+    assert phys.is_contiguous()
+    return original(*args, **kwargs)
+bank.plan_commit = inspect
+s._tick(x[:, 1:2], p)
+out = torch.empty_like(phys)
+s.g._g28b2_age_plan_kernel[(2,)](bank.step, phys, bank.qual, s.step_t, torch.zeros(2), .12,
+    torch.empty_like(bank.step), out, torch.empty_like(bank.qual), torch.empty_like(bank.valid),
+    torch.empty(2,13,dtype=torch.long), torch.empty(2,1,dtype=torch.bool))
+assert torch.equal(out, backing[:14].expand(2, -1))
+"""
+    subprocess.run([sys.executable, "-B", "-c", script], check=True, timeout=90,
+                   env=dict(os.environ, TRITON_INTERPRET="1", CUDA_VISIBLE_DEVICES=""))
+
+
+@pytest.mark.parametrize("length", [37, 64])
+def test_mf_tile_sum_cpu_multiple_seeds(length):
+    import numpy as np
+
+    x = torch.stack([torch.randn(16, length, generator=torch.Generator().manual_seed(seed))
+                     for seed in range(64)]).requires_grad_()
+    padded = np.pad(x.detach().numpy(), ((0, 0), (0, 0), (0, 64 - length)))
+    out = g._mf_tile_sum(x)
+    assert torch.equal(out, torch.from_numpy(padded.sum(axis=-1, keepdims=True)))
+    upstream = torch.randn_like(out)
+    grad, = torch.autograd.grad(out, x, upstream)
+    assert grad.is_contiguous() and torch.equal(grad, upstream.expand_as(x))
+
+
+def test_mf_exp2_cpu_exact_gradient():
+    import numpy as np
+
+    x = torch.randn(16, 64, requires_grad=True)
+    expected = torch.from_numpy(np.exp2(x.detach().numpy()))
+    out = g._mf_exp2(x)
+    assert torch.equal(out, expected)
+    upstream = torch.randn_like(out)
+    grad, = torch.autograd.grad(out, x, upstream)
+    assert torch.equal(grad, upstream * expected * math.log(2.0))
+
+
+def test_mf_log2_cpu_exact_gradient():
+    import numpy as np
+
+    x = (1 + 64 * torch.rand(16, 64)).requires_grad_()
+    out = g._mf_log2(x)
+    assert torch.equal(out, torch.from_numpy(np.log2(x.detach().numpy())))
+    upstream = torch.randn_like(out)
+    grad, = torch.autograd.grad(out, x, upstream)
+    assert torch.equal(grad, upstream / (x * math.log(2.0)))
+
+
+@pytest.mark.parametrize("mask,weight,expected,seed", [
+    (.5046690702, .2244665027, .279296875, None),
+    (torch.tensor(.55).bfloat16().float().sigmoid(), torch.tensor(.9251971244812012).square(), .384765625, None),
+    (.6, .1627604216, .2734375, None),
+    pytest.param(None, torch.tensor(.8736051321029663).square(), .345703125, 19, id="nonuniform-seed19"),
+    pytest.param(None, torch.tensor(.8026307225227356).square(), .330078125 if _GPU else .33203125, 8, id="nonuniform-seed8"),
+])
+def test_rollout_mf_read_normalization(mask, weight, expected, seed):
+    device = g._gpu1()[0] if _GPU else torch.device("cpu")
+    _check_mf_read(device, mask, weight, expected, seed, math.log(2048), .5, .5)
+
+
+@pytest.mark.parametrize("seed,logit,dust,expected,feature,p_dust", [
+    (None, None, math.log(1571), .35546875, .56640625, .43359375),
+    (8, 2.59375, 7.375986099243164, .404296875, .5625, .4375),
+    (19, .90625, 6.403781890869141, .486328125, .7734375, .2275390625),
+])
+def test_rollout_mf_read_cpu_non_power_of_two_dust(seed, logit, dust, expected, feature, p_dust):
+    weight = .5009971857070923 if logit is None else torch.tensor(logit).sigmoid().square()
+    _check_mf_read(torch.device("cpu"), .5046690702, weight, expected, seed, dust, feature, p_dust)
+
+
+@pytest.mark.parametrize("n,weight,dust,expected,feature,p_dust", [
+    # Torch exp2 rounds the first mask warp up to .34375.
+    (1024, .35127835, math.log(1469), .341796875, .58203125, .41796875),
+    (1414, .5009971857070923, math.log(1469), .412109375, .65625, .341796875),
+    # Torch log2 rounds the dust probability down to .0218505859375.
+    (120, .5009971857070923, 1.6820560693740845, .61328125, .9765625, .02197265625),
+])
+def test_rollout_mf_read_cpu_dustbin_rounding(n, weight, dust, expected, feature, p_dust):
+    _check_mf_read(torch.device("cpu"), .5046690702, weight, expected, None, dust, feature, p_dust, n=n)
+
+
+def _check_mf_read(device, mask, weight, expected, seed, dust, feature, p_dust, *, n=1024):
+    from types import SimpleNamespace
+
+    s = g._Rollout(tiny().to(device))
+    s.mf_state = SimpleNamespace(conf_bank=torch.zeros(1, 2, device=device))
+    c = 128
+    q = torch.zeros(1, n, c, dtype=torch.bfloat16, device=device)
+    k = torch.zeros(1, 2, n, c, dtype=q.dtype, device=device)
+    q[..., 0] = k[..., 1] = 1.
+    masks = torch.ones(1, 2, n, 2, device=device)
+    if seed is not None:
+        noise = torch.randn(1, n, 1, generator=torch.Generator().manual_seed(seed))
+        masks[:, 0] = noise.bfloat16().float().sigmoid()
+    else:
+        masks[:, 0] = float(mask)
+    prev = torch.zeros(1, dtype=torch.int32, device=device)
+    wp = torch.tensor([float(weight)], device=device, requires_grad=True)
+    one = torch.ones_like(wp)
+    dust = torch.tensor([dust], device=device, requires_grad=True)
+    args = (q.requires_grad_(), k.requires_grad_(), masks, prev, prev+1, wp, one, one*16,
+            dust, torch.zeros(1, n, device=device))
+    for s.recompute in (False, True):
+        out = s._read_bank(*args, out_buf=None)
+        assert out.shape == (1, n, c + 6)
+        assert (out[..., :2] == expected).all() and (out[..., -2] == p_dust).all()
+        assert torch.equal(out[..., 2:2+c], k[:, 0] * feature)
+        assert not out[..., -4:-2].count_nonzero()  # margin and foreground score
+        assert torch.equal(out[..., -1], args[-1].to(q.dtype))
+        if q.is_cuda:
+            # Compare all channels, including feature warp and dustbin, at zero ULP.
+            assert torch.equal(out, s.g.g28b2_mf_bank_stream_t1(*args))
+        loss = out[..., 0].sum() + out[..., 3].sum() + out[..., -2].sum()
+        grads = torch.autograd.grad(loss, (q, k, wp, dust))
+        assert all(t.isfinite().all() and t.count_nonzero() for t in grads)
+        assert grads[2] > 0
+        if not s.recompute:
+            baseline, baseline_grads = out.detach(), grads
+        else:
+            assert torch.equal(out, baseline)
+            assert all(torch.equal(a, b) for a, b in zip(grads, baseline_grads, strict=True))
+
+
+@torch.no_grad()
+def test_rollout_nonfinite_midpoint_and_reset():
+    raw = g._load_student(g._student(torch.device("cpu"), 64), g._S2_STUDENT).eval()
+    raw.decoder.occ_head[-1].bias.fill_(2.)
+    x, p, _ = g.g62.procedural_batch(1, 64, 1, seed=8)
+    def corrupt(module, inputs, output):
+        result = output.clone()
+        result[0, 0] = float("nan")
+        return result
+    mid = raw.mid_corr_block
+    stream = g._Rollout(raw)
+    with mid.mid_to_corr.register_forward_hook(corrupt), pytest.raises((ValueError, RuntimeError), match="nonfinite prompt"):
+        stream._tick(x[:, :1], p)
+    assert stream.step_idx == 0 and not stream.kv and not stream.gdn and not stream.hyena
+    for i in (0, 1):
+        stream._tick(x[:, i:i+1], p)
+    assert stream.bank.valid.sum() == 1
+    before = [v.clone() for v in (stream.ic2_slots, stream.qm_state, stream.dec_state.ic2_phi_prev,
+                                 stream.dec_state.ic2_fg_dyn_num, stream.bank.step)]
+    with mid.mf_bank.mid_mask_head.register_forward_hook(corrupt):
+        stream._tick(x[:, 2:3], p)
+    assert stream.last_quality == 0 and stream.mf_reliability == 0
+    for old, new in zip(before, (stream.ic2_slots, stream.qm_state, stream.dec_state.ic2_phi_prev,
+                                 stream.dec_state.ic2_fg_dyn_num, stream.bank.step), strict=True):
+        assert torch.equal(old, new)
+    prior = stream.gdn[5].S.clone()
+    with mid.mid_to_corr.register_forward_hook(corrupt):
+        stream._tick(x[:, 3:4], p)
+    assert torch.equal(prior, stream.gdn[5].S)
+    for i in (4, 5):
+        assert stream._tick(x[:, i:i+1], p)["mask_logits"].isfinite().all()
+
+def test_static_rollout_optimizer_no_host_reads():
+    class Count(torch.utils._python_dispatch.TorchDispatchMode):
+        reads = 0
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            if func == torch.ops.aten._local_scalar_dense.default:
+                self.reads += 1
+            return func(*args, **(kwargs or {}))
+
+    class EMA:
+        def step_if(self, accepted):
+            self.accepted = accepted
+
+    class Replay:
+        def replay(self):
+            pass
+
+    ema = EMA()
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), tiny(), rollout_chunks=3, ema_callback=ema) as b:
+        opt = b.make_optimizer()
+        p = next(b.trainable_parameters())
+        plan = object.__new__(g._StaticRollout)
+        plan.inputs = batch = g._TrainBatch(None, None, None)
+        plan.grads = [(p, torch.ones_like(p))]
+        plan.graph, plan.counts = Replay(), {}
+        plan.metrics, plan.norm = torch.ones(len(g._FIELDS)), torch.tensor(1.)
+        with Count() as trace:
+            plan.step(b, opt, batch)
+        assert trace.reads == 0 and ema.accepted
+        snapshot = [p.clone(), *(v.clone() for v in opt.state[p].values())]
+        plan.norm.fill_(10001.)
+        plan.grads[0][1].fill_(float("nan"))
+        with Count() as trace:
+            plan.step(b, opt, batch)
+        assert trace.reads == 0 and not ema.accepted and b.step_vetoed
+        for old, new in zip(snapshot, (p, *opt.state[p].values()), strict=True):
+            assert torch.equal(old, new)
+        assert not p.grad.count_nonzero()
+        plan.grads[0][1].fill_(1.)
+        plan.norm.fill_(1.)
+        plan.step(b, opt, batch)
+        assert ema.accepted and opt.state[p]["step"] == 2
+
+@pytest.mark.parametrize("kind", ["hyena", "gdn"])
+def test_recurrence_rejects_only_faulted_object(kind):
+    import copy
+    s = g._Rollout(tiny())
+    s.step_idx = 2
+    state = s.ss._HyenaBlockState() if kind == "hyena" else s.ss._GDN2BlockState()
+    keys = ("short_hist", "h_ring", "z_ring") if kind == "hyena" else ("S", "theta_prev", "WU_prev")
+    for key in keys:
+        setattr(state, key, torch.ones(2, 3, 2, 2, 2))
+    proposed = copy.copy(state)
+    for key in keys:
+        setattr(proposed, key, getattr(state, key) + 1)
+    getattr(proposed, keys[1])[1, 0, 0] = float("nan")
+    s._commit_recurrence(state, proposed, 2, False)
+    for key in keys:
+        assert (getattr(state, key)[0] == 2).all() and (getattr(state, key)[1] == 1).all()

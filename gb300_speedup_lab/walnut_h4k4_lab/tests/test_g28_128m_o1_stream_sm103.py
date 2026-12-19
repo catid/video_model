@@ -55,8 +55,8 @@ _LAB = _HERE.parent
 _REPO = _LAB.parents[1]
 if importlib.util.find_spec("gb300_speedup_lab") is None and str(_REPO) not in sys.path:
     sys.path.append(str(_REPO))
-if importlib.util.find_spec("second_opt") is None and str(_REPO / "b300_400m_scratch" / "src") not in sys.path:
-    sys.path.append(str(_REPO / "b300_400m_scratch" / "src"))
+if importlib.util.find_spec("second_opt") is None:
+    sys.path.append(str(_REPO.parent / "cache/walnut_pr2k_src/src"))
 
 from second_opt.vos.models import VOSModelConfig, build_vos_model  # noqa: E402
 from gb300_speedup_lab.alf_128m.alf_module import SLIMB_IC2_128M_BASE_PRESET  # noqa: E402
@@ -1863,7 +1863,7 @@ def test_sm103_kernels_and_mfbank_reg_cap_ptx_gate() -> None:
             assert _cos(yg.cpu(), yc) > 0.9999
 
     # 3. Exercise low-register Flash MFBank T=1 at 512^2 (N=1024) & 1024^2 (N=4096), c_mf=128
-    for N, K_slots in ((1024, 9), (4096, 10)):
+    for N, K_slots, normalized in ((1024, 9, False), (4096, 10, False), (4096, 10, True)):
         q_mf = F.normalize(torch.randn(2, N, 128, device=dev), dim=-1).to(torch.bfloat16)
         k_mf = F.normalize(torch.randn(2, K_slots, N, 128, device=dev), dim=-1).to(torch.bfloat16)
         m_mf = torch.rand(2, K_slots, N, 2, device=dev, dtype=torch.float32)
@@ -1874,7 +1874,10 @@ def test_sm103_kernels_and_mfbank_reg_cap_ptx_gate() -> None:
         sc_mf = torch.tensor([14.0], device=dev, dtype=torch.float32)
         zd_mf = torch.tensor([1.2], device=dev, dtype=torch.float32)
         pm_mf = torch.rand(2, N, device=dev, dtype=torch.float32)
-        out_gpu = G.g28b2_mf_bank_stream_t1(q_mf, k_mf, m_mf, tp_mf, tb_mf, wp_mf, wb_mf, sc_mf, zd_mf, pm_mf)
+        out_gpu = G.g28b2_mf_bank_stream_t1(
+            q_mf, k_mf, m_mf, tp_mf, tb_mf, wp_mf, wb_mf, sc_mf, zd_mf, pm_mf,
+            scale_norm_dustbin=normalized,
+        )
         out_ref = G.g28b2_mf_bank_stream_t1(
             q_mf.cpu(), k_mf.cpu(), m_mf.cpu(), tp_mf.cpu(), tb_mf.cpu(),
             wp_mf.cpu(), wb_mf.cpu(), sc_mf.cpu(), zd_mf.cpu(), pm_mf.cpu(),
@@ -2415,7 +2418,8 @@ def test_occ_quality_nonfinite_fails_closed():
 
 @pytest.mark.parametrize("zero_copy", [False, True])
 @pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=requires_sm103)])
-def test_transformed_age_quality_admission_and_physical_slots(zero_copy, device):
+@pytest.mark.parametrize("recent", [0, 2])
+def test_transformed_age_quality_admission_and_physical_slots(zero_copy, device, recent):
     b = G._G28B2KVBankBHLD(14)
     z = torch.zeros(2, 1, 1, 1, device=device)
     b.stage_t0(z, z)
@@ -2427,13 +2431,13 @@ def test_transformed_age_quality_admission_and_physical_slots(zero_copy, device)
         for i, slot in enumerate(b.staging_slot(zero_copy).tolist()):
             b.buf_k[i, 0, 1 + slot] = t
         plan = b.plan_commit(torch.tensor(q, device=device), torch.tensor([t], device=device), policy="transformed_age_qual",
-                             min_gap=4, num_key=2, zero_copy=zero_copy)
+                             min_gap=4, num_key=2, zero_copy=zero_copy, protect_recent=recent)
         b.apply_commit_inplace(plan)
         for i, history in enumerate(kept):
             if q[i] >= .12:
                 if len(history) == 14:
                     z_age = [t**.625] + [(t - s)**.625 for s, _ in history] + [0]
-                    history.pop(min(range(14), key=lambda j:
+                    history.pop(min(range(14 - recent), key=lambda j:
                                     (z_age[j] - z_age[j+2]) * (.25 + .75 * history[j][1])))
                 history.append((t, q[i]))
             expected = [s for s, _ in history]
@@ -2575,3 +2579,335 @@ def test_direct_graph_replay_sanitizes_private_rgb_without_allocations(dtype):
         assert private is engine._cg_frame_in and torch.equal(private[:, 0], clean)
         assert result["mask_logits"].isfinite().all()
         torch.testing.assert_close(frame, original, equal_nan=True)
+
+
+@torch.no_grad()
+def _check_native_dustbin(engine, size, ref_tokens):
+    """Compare both T=1 dustbin probability maps with the PR-2K forwards."""
+    model = engine.model
+    anchor, mf = model.anchor_cv_in, model.mid_corr_block.mf_bank
+    for mod in (anchor, mf):
+        assert mod.scale_norm_dustbin and mod.dustbin_ref_tokens == ref_tokens
+    dev = mf.logit_scale.device
+    cuda = dev.type == "cuda"
+    dt = torch.bfloat16 if cuda else torch.float32
+    h = size // 16
+    mask = torch.zeros(1, 1, size, size, device=dev)
+    mask[..., :size // 2, :size // 2] = 1
+    m0 = G._dual_area_max_prompt(mask, h, h).flatten(2).transpose(1, 2).to(dt)
+    phi = F.normalize(torch.randn(1, 1, h, h, mf.c_mf, device=dev), dim=-1).to(dt)
+    x = torch.randn(1, 1, h, h, mf.d_in, device=dev, dtype=dt)
+    engine.step_t = torch.zeros(1, device=dev, dtype=torch.int64)
+
+    def step():
+        cv = engine._anchor_cv_step(anchor, phi, phi.flatten(2, 3), m0, dt)
+        bank = engine._mf_bank_step(mf, x, phi, mask, None, True, dt)
+        return cv["dense"][..., -2].clone(), bank["dense"][..., -2].clone()
+
+    with torch.autocast(dev.type, dtype=dt, enabled=cuda, cache_enabled=False):
+        expected = (anchor(phi, mask, pre_normalized=True)["p_dust"].squeeze(-1),
+                    mf(x, phi, mask)["dense"][..., -2])
+        eager = step()
+        if cuda:
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                captured = step()
+            graph.replay()
+        for actual in (eager, captured) if cuda else (eager,):
+            for got, want in zip(actual, expected, strict=True):
+                assert torch.all((want > 0) & (want < 1))
+                assert torch.equal(got.contiguous().view(torch.uint8), want.contiguous().view(torch.uint8))
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=requires_sm103)])
+@pytest.mark.parametrize("size", [512, 1024])
+@pytest.mark.parametrize("ref_tokens", [256, 1024, 4096])
+def test_native_dustbin_cross_resolution(device, size, ref_tokens):
+    model = _build_mini_slimb_128m_qm(device=device, with_qm=False)
+    for mod in (model.anchor_cv_in, model.mid_corr_block.mf_bank):
+        before = G._compute_modules_signature((mod,))
+        mod.dustbin_ref_tokens = ref_tokens + 1
+        assert G._compute_modules_signature((mod,)) != before
+        mod.scale_norm_dustbin = True
+        mod.dustbin_ref_tokens = ref_tokens
+    cfg = G.G28B2StreamConfig(use_qm=False, cuda_graph=False, compile_regions=False)
+    with G.G28B2SlimB128MStreamEngine(model, cfg) as engine:
+        _check_native_dustbin(engine, size, ref_tokens)
+
+
+@pytest.mark.parametrize("size", [512, 1024])
+@pytest.mark.parametrize("ref_tokens", [256, 1024, 4096])
+@torch.no_grad()
+def test_pr2k_five_step_mf_dustbin_and_cpu_autocast(size, ref_tokens):
+    from gb300_speedup_lab.walnut_h4k4_lab import g63b_pr2i_g62_128m_o1_cudagraph_fps_sm103 as g
+
+    model = g._student("cpu", size, scale_norm_dustbin=True, dustbin_ref_tokens=ref_tokens).eval()
+    mf = model.mid_corr_block.mf_bank
+    mf.mid_occ_head.weight.zero_()
+    mf.mid_occ_head.bias.zero_()
+    mf.mid_occ_head.weight[0, 128] = 1.
+    h = size // 16
+    mask = torch.ones(1, 1, size, size)
+    x = torch.zeros(1, 5, h, h, mf.d_in)
+    phi = torch.zeros(1, 5, h, h, mf.c_mf)
+    phi[:, :3, ..., 0] = 1.
+    phi[:, 3:, ..., 1] = 1.
+    occ = torch.zeros(1, 5, mf.occ_stats_in_dim)
+    occ[:, 3, 0] = torch.logit(torch.tensor(.6597000360488892))
+    native = mf(x, phi, mask, occ)
+    assert native["conf"][0, :4].tolist() == [1., .5, .5, .6597000360488892]
+    cfg = G.G28B2StreamConfig(mf_delayed_rel=False, cuda_graph=False, compile_regions=False)
+    with G.G28B2SlimB128MStreamEngine(model, cfg) as engine:
+        engine.step_t = torch.zeros(1, dtype=torch.int64)
+        for t in range(5):
+            sl = slice(t, t + 1)
+            row = engine._mf_bank_step(mf, x[:, sl], phi[:, sl], mask if not t else None,
+                                       occ[:, sl], t == 0, torch.float32)
+            assert torch.equal(row["dense"][..., -2], native["dense"][:, sl, ..., -2]), t
+            engine.step_t.add_(1)
+
+        mask.zero_()
+        mask[..., :size // 2, :size // 2] = 1.
+        x0, phi0 = x[:, :1].bfloat16(), phi[:, :1].bfloat16()
+        engine.step_t.zero_()
+        with torch.autocast("cpu", dtype=torch.bfloat16):
+            expected = mf(x0, phi0, mask)["dense"]
+            actual = engine._mf_bank_step(mf, x0, phi0, mask, None, True, torch.bfloat16)["dense"]
+        assert torch.equal(actual, expected)
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=requires_sm103)])
+def test_pr2k_mf_weights_after_normalization(device):
+    if device == "cpu" and os.environ.get("TRITON_INTERPRET") != "1":
+        # Triton chooses its JIT at import time. Isolate the interpreter
+        # from all other tests, including the hardware assembly checks.
+        subprocess.run([sys.executable, "-B", "-c",
+                        "from gb300_speedup_lab.walnut_h4k4_lab.tests.test_g28_128m_o1_stream_sm103 "
+                        "import test_pr2k_mf_weights_after_normalization as check; check('cpu')"],
+                       env=dict(os.environ, TRITON_INTERPRET="1", CUDA_VISIBLE_DEVICES=""), check=True)
+        return
+
+    n, c = 1024, 128
+    q = torch.zeros((1, n, c), device=device, dtype=torch.bfloat16)
+    k = torch.zeros((1, 2, n, c), device=device, dtype=q.dtype)
+    q[..., 0] = 1.
+    k[..., 1] = 1.
+    m = torch.ones((1, 2, n, 2), device=device)
+    m[:, 0] = .5046690702
+    tp = torch.zeros(1, device=device, dtype=torch.int32)
+    tb = torch.ones_like(tp)
+    wp = m.new_tensor([.2244665027])
+    one = torch.ones_like(wp)
+    dust = m.new_tensor([2048.]).log()
+    pmid = m.new_zeros(1, n)
+    if device == "cpu":
+        # All queries are identical. Interpret one tile with all 2048 keys.
+        kernel = G._g28b2_mf_bank_stream_t1_fwd_kernel
+        out = q.new_empty(1, 64, c + 6)
+        kernel[(1, 1)](q, k, m, tp, tb, wp, one, one, dust, out, pmid, 2, n,
+                       FG_THRESH=.05, C=c, BLOCK_Q=64, BLOCK_K=64)
+        assert (out[..., :2] == .279296875).all()
+    else:
+        from second_opt.vos.corr_kernels import triton_mf_bank_flash_q2
+
+        out = G.g28b2_mf_bank_stream_t1(q, k, m, tp, tb, wp, one, one, dust, pmid)
+        native = triton_mf_bank_flash_q2(
+            torch.cat((q[:, None], k), 1), torch.cat((m[:, :1], m), 1),
+            (tp + 1).expand(1, 3), (tb + 1).expand(1, 3), wp.expand(1, 3), one.expand(1, 3), one, dust)
+        assert torch.equal(out[..., :2], native["p_warp_mf"][:, 0])
+    assert (out[..., -2] == .5).all()
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=requires_sm103)])
+@pytest.mark.parametrize("zero_copy", [False, True])
+def test_zero_threshold_requires_finite_admission(device, zero_copy):
+    bank = G._G28B2KVBankBHLD(14)
+    z = torch.zeros(4, 1, 1, 1, device=device)
+    bank.stage_t0(z, z)
+    bank.ensure_allocated(4, 1, 1, 1, z.device, z.dtype)
+    bank.next_stage_offset()
+    plan = bank.plan_commit(z.new_tensor([0., 0., float("nan"), float("inf")]),
+                            torch.ones(1, device=device, dtype=torch.long),
+                            policy="transformed_age_qual", min_gap=4, num_key=2,
+                            zero_copy=zero_copy, min_commit_qual=0.,
+                            admissible=torch.tensor([True, False, True, True], device=device))
+    bank.apply_commit_inplace(plan)
+    assert bank.valid.sum(1).tolist() == [1, 0, 0, 0]
+
+
+def test_hyena_and_gdn2_reject_nonfinite_recurrent_writes():
+    model = _build_mini_slimb_128m_qm(d_model=64)
+    cfg = G.G28B2StreamConfig(cuda_graph=False, compile_regions=False)
+    frame = torch.randn(1, 3, 64, 64)
+    with G.G28B2SlimB128MStreamEngine(model, cfg) as engine:
+        engine.reset(frame, torch.ones(1, 1, 64, 64))
+        engine.step(frame)
+        # Feed nonfinite projected values to both Hyena history stages
+        # and downstream GDN2, independently of the midpoint mask guard.
+        def corrupt(_module, _args, value):
+            return torch.full_like(value, float("nan"))
+
+        state_before = engine.gdn2_states[5].clone()
+        with (model.blocks[4].mixer.wq.register_forward_hook(corrupt),
+              model.blocks[4].mixer.wv.register_forward_hook(corrupt)):
+            engine.step(frame)
+        assert torch.equal(engine.gdn2_states[5], state_before)
+        for state in engine.hyena_states.values():
+            assert torch.isfinite(state.hist_ring).all() and torch.isfinite(state.h_ring_blc).all()
+        assert torch.isfinite(engine.gdn2_states[5]).all()
+        assert torch.isfinite(engine.step(frame)["mask_logits"]).all()
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=requires_sm103)])
+def test_fifo_rejects_invalid_prefix_and_saturated_writes(device):
+    bank = G._G28B2KVBankBHLD(14)
+    z = torch.zeros(2, 1, 1, 1, device=device)
+    bank.stage_t0(z, z)
+    bank.ensure_allocated(2, 1, 1, 1, z.device, z.dtype)
+    expected = [[], []]
+    for t in range(1, 34):
+        bank.next_stage_offset()
+        valid = [t % 4 != 0, t % 3 != 1]
+        for i, slot in enumerate(bank.staging_slot(False).tolist()):
+            bank.buf_k[i, 0, 1 + slot, 0] = t
+        plan = bank.plan_commit(z.new_zeros(2), torch.tensor([t], device=device), policy="fifo",
+                                min_gap=4, num_key=2, admissible=torch.tensor(valid, device=device))
+        bank.apply_commit_inplace(plan)
+        for i, admit in enumerate(valid):
+            if admit:
+                expected[i] = (expected[i] + [t])[-14:]
+            assert bank.step[i, bank.valid[i]].tolist() == expected[i]
+            idx = bank.phys[i, bank.valid[i]]
+            assert bank.buf_k[i, 0, idx + 1, 0].tolist() == expected[i]
+
+
+@pytest.mark.parametrize("invalid", [-1, 14, 15, True, False, 2., "2", None])
+def test_protect_recent_strict_bounds(invalid):
+    with pytest.raises(ValueError, match="protect_recent"):
+        G.G28B2StreamConfig(protect_recent=invalid)
+    step = torch.arange(1, 15).view(1, 1, 14)
+    with pytest.raises(ValueError, match="protect_recent"):
+        G._compute_kv_evict_idx_int64(policy="transformed_age_qual", fifo_valid=step >= 0, fifo_step=step,
+                                      prompt_step=torch.zeros(1, 1), cur_step=torch.tensor([15]),
+                                      protect_recent=invalid)
+    with pytest.raises(ValueError, match="protect_recent"):
+        G._launch_age_plan(step[:, 0], step[:, 0], step[:, 0].float(), step[:, 0] >= 0,
+                           torch.tensor([15]), torch.ones(1), .12, protect_recent=invalid)
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=requires_sm103)])
+def test_age_plan_dense_metadata_and_protected_suffix(device):
+    if device == "cpu" and os.environ.get("TRITON_INTERPRET") != "1":
+        subprocess.run([sys.executable, "-B", "-c",
+                        "from gb300_speedup_lab.walnut_h4k4_lab.tests.test_g28_128m_o1_stream_sm103 "
+                        "import test_age_plan_dense_metadata_and_protected_suffix as check; check('cpu')"],
+                       env=dict(os.environ, TRITON_INTERPRET="1", CUDA_VISIBLE_DEVICES=""), check=True)
+        return
+
+    storage = torch.arange(28, device=device)
+    phys = storage[:14].expand(2, -1)
+    assert phys.stride() == (0, 1)
+    step = storage.new_tensor([*range(100, 1201, 100), 1201, 1202]).expand(2, -1)
+    valid = (step[0] >= 0).expand(2, -1)
+    now = storage.new_tensor([1203])
+    # Force each of the two recent slots to be the unique baseline victim.
+    for victim in (12, 13):
+        qual = torch.ones(14, 2, device=device).t()
+        qual[:, victim] = 0.
+        quality = qual.new_tensor([1., 0.])
+        args = dict(policy="transformed_age_qual", fifo_step=step[:, None], fifo_valid=valid[:, None],
+                    fifo_qual=qual[:, None], prompt_step=step.new_zeros((2, 1)), cur_step=now)
+        base = G._compute_kv_evict_idx_int64(**args)
+        assert base.tolist() == [[victim], [victim]]
+        inputs = (step, phys, qual, valid, now, quality, .12)
+        default, _ = G._launch_age_plan(*inputs)
+        for recent in (0, 2, 13):
+            idx = G._compute_kv_evict_idx_int64(**args, protect_recent=recent)
+            actual, kernel = G._launch_age_plan(*inputs, protect_recent=recent)
+            if device == "cuda":
+                assert kernel.n_spills == 0
+            assert (idx < 14 - recent).all()
+            if not recent:
+                assert torch.equal(idx, base)
+                for key in ("step", "phys", "valid", "qual", "accept", "keep"):
+                    assert torch.equal(actual[key], default[key])
+            keep = phys[:, :13] + (phys[:, :13] >= idx).long()
+            assert torch.equal(actual["keep"], keep)
+            assert actual["accept"].tolist() == [[True], [False]]
+            for key, old, new in (("phys", phys, 14), ("step", step, 1203),
+                                  ("qual", qual, 1.), ("valid", valid, True)):
+                result = actual[key]
+                assert result.is_contiguous()
+                assert torch.equal(result[1], old[1])  # No row-1 padding reads on rejection.
+                assert torch.equal(result[0, :-1], old[0, keep[0]])
+                assert result[0, -1] == new
+    assert torch.equal(storage, torch.arange(28, device=device))
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=requires_sm103)])
+def test_real_s2_mid_to_corr_nan_during_reset(device):
+    from gb300_speedup_lab.walnut_h4k4_lab import g63b_pr2i_g62_128m_o1_cudagraph_fps_sm103 as stream
+    from gb300_speedup_lab.walnut_h4k4_lab import run_g63b_certify_128m_ckpt as cert
+
+    path = _REPO.parent / "cache/g71_refs/s2_student_clean_final.pt"
+    if not path.is_file():
+        pytest.skip("requires real S2 student checkpoint")
+    ckpt = cert._Checkpoint.load(path, cert._sha(path), "auto")
+    model = cert._build_student(stream, ckpt, None)
+    model.load_state_dict(ckpt.state, strict=True)
+    model.to(device)
+    frames, mask = stream._video(64, 4, torch.float32, 1, device, 8)
+    cfg = G.G28B2StreamConfig(cuda_graph=False, compile_regions=False, kv_policy="transformed_age_qual")
+
+    def inject_one_nan(_module, _args, out):
+        bad = out.clone()
+        bad[0, 0] = float("nan")
+        return bad
+
+    with G.G28B2SlimB128MStreamEngine(model, cfg) as engine:
+        engine.reset(frames[0], mask)
+        assert engine.phi0_mid.shape[-1] == 192
+        with model.mid_corr_block.mid_to_corr.register_forward_hook(inject_one_nan):
+            with pytest.raises(ValueError, match="nonfinite prompt mid correlation"):
+                engine.reset(frames[0], mask)
+        assert engine.step_idx == 0 and engine.phi0_mid.count_nonzero() == 0
+        assert engine.phi_prev_mid.count_nonzero() == 0
+        with pytest.raises(ValueError, match="requires prompt_mask"):
+            engine.step(frames[1])
+        engine.reset(frames[0], mask)
+        for frame in frames[1:]:
+            logits = engine.step(frame)["mask_logits"]
+            assert logits.numel() == 4096 and logits.isfinite().all()
+
+
+def test_reject_nonfinite_prompt_kv_before_replacing_existing_anchor():
+    bank = G._G28B2KVBankBHLD(14)
+    clean = torch.ones(1, 1, 4, 2)
+    bank.stage_t0(clean, clean)
+    bad = clean.clone()
+    bad[0, 0, 0, 0] = float("inf")
+    for pair in ((bad, clean), (clean, bad)):
+        with pytest.raises(ValueError, match="nonfinite prompt KV"):
+            bank.stage_t0(*pair)
+        assert torch.equal(bank.t0_k, clean) and torch.equal(bank.t0_v, clean)
+
+
+def test_prompt_and_current_only_commit_is_noop():
+    cfg = G.G28B2StreamConfig(k_mem=2)
+    assert cfg == G.G28B2StreamConfig(k_mem=2, protect_recent=0)
+    assert cfg.cap_dyn == 0 and not cfg.gated_kv
+    bank = G._G28B2KVBankBHLD(cfg.cap_dyn)
+    prompt = torch.ones(1, 1, 2, 4)
+    bank.stage_t0(prompt, prompt)
+    bank.ensure_allocated(1, 1, 2, 4, prompt.device, prompt.dtype)
+    for zero_copy in (False, True):
+        assert bank.next_stage_offset() == (2, 4)
+        plan = bank.plan_commit(torch.ones(1), torch.tensor([1]), policy="transformed_age_qual",
+                                min_gap=1, num_key=1, zero_copy=zero_copy, protect_recent=cfg.protect_recent)
+        assert plan == {"noop": True}
+        bank.apply_commit_inplace(plan)
+        assert not bank.pending and bank.n_valid == 0 and bank.step.shape == (1, 0)
+        assert torch.equal(bank.buf_k[:, :, :2], prompt)
+    for invalid in (1, -1, False, 0.):
+        with pytest.raises(ValueError, match="protect_recent"):
+            G.G28B2StreamConfig(k_mem=2, protect_recent=invalid)

@@ -12,7 +12,7 @@ import torch
 
 with pytest.MonkeyPatch.context() as _imports:
     if importlib.util.find_spec("second_opt") is None:
-        _imports.syspath_prepend(str(Path(__file__).resolve().parents[4] / "cache/walnut_pr2j_v7_src/src"))
+        _imports.syspath_prepend(str(Path(__file__).resolve().parents[4] / "cache/walnut_pr2k_src/src"))
     from gb300_speedup_lab.walnut_h4k4_lab import g61_pr2i_walnut_native_master_stack_and_cosine_sm103 as g
 
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
@@ -225,7 +225,7 @@ def test_cosine_exact_scale_derivative(amp, m, edges):
     scale = mid.read_attn_log_scale
     if edges:
         with torch.no_grad():
-            scale.copy_(torch.tensor([-2., 4., 2., 4.01], device=DEVICE))
+            scale.copy_(torch.tensor([g._SCALE_MIN, g._SCALE_MAX, 2., g._SCALE_MAX + .01], device=DEVICE))
     q = torch.randn(2, 67, 128, device=DEVICE, requires_grad=True)
     k = torch.randn(2, m, 128, device=DEVICE)
     valid = torch.rand(2, m, device=DEVICE) > .2
@@ -433,7 +433,123 @@ def test_pairing_checks_exact_inputs_and_exposes_loss_drift():
             g._compare("W4_v371", dict(rows, production=dict(prod, **{name: g._tensor_digest([("weight", params)])})))
 
 
-def test_atomic_sim_creation_and_pr2j_v7_hashes(tmp_path, monkeypatch):
+def test_pr2k_replay_preserves_incoming_objbank_state():
+    from second_opt.vos import graft_harness, object_bank_v1 as bank
+    model = tiny("pos_bank", cosine=True).to(DEVICE)
+    incoming = bank.make_empty_object_bank_state(1, mode="pos_bank", device=DEVICE)
+    kw = dict(
+        mode="pos_bank",
+        mask_logits=torch.zeros(1, 2, 1, 8, 8, device=DEVICE),
+        occ_logits=torch.zeros(1, 2, 1, device=DEVICE),
+        mid_out={},
+        dec_out=None,
+        incoming_state=incoming,
+    )
+    with graft_harness.suppress_carry_staging_guard():
+        native = bank.update_object_bank_post_chunk(**kw)
+        with g.install_pr2i_production_stack(model, enable_cosine=True):
+            installed = bank.update_object_bank_post_chunk(**kw)
+    assert native is not None and installed is not None and installed is not incoming
+    assert torch.equal(installed.global_frame_step, native.global_frame_step)
+
+
+def test_pr2k_writer_zero_scalar_sync_and_exact_parity():
+    from torch.utils._python_dispatch import TorchDispatchMode
+    from second_opt.vos import object_bank_v1 as bank
+
+    class ScalarSyncCounter(TorchDispatchMode):
+        def __init__(self):
+            self.count = 0
+
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            if func is torch.ops.aten._local_scalar_dense.default:
+                self.count += 1
+            return func(*args, **(kwargs or {}))
+
+    gen = torch.Generator().manual_seed(2026)
+    b, t, k, h, w, hp, wp, d = 2, 4, 1, 32, 32, 2, 2, 16
+    rows = b * k
+    anchor = bank._safe_l2_norm_fp32(torch.randn(rows, 1, d, generator=gen))
+    parts = bank._safe_l2_norm_fp32(torch.randn(rows, 4, d, generator=gen))
+    w_tok = anchor[:, :, None, None, :].expand(rows, t, hp, wp, d).clone()
+    w_tok[0, 2, :, :, :] = -w_tok[0, 2, :, :, :]  # force opposing/different descriptor on row 0 frame 2
+    w_tok[1, 1, 0, :, :] = 1.0
+    w_tok[1, 1, 1, :, :] = -1.0  # cancelling descriptor on row 1 frame 1
+    z_enc = parts[:, 0:1, None, None, :].expand(rows, t, hp, wp, d).clone()
+    mask_logits = torch.full((b, t, k, h, w), -6.0)
+    mask_logits[0, 1, 0, :8, :8] = 4.0
+    mask_logits[0, 2, 0, :1, :2] = 4.0  # 2 px < min_fg_area_px=4
+    mask_logits[0, 3, 0, :16, :16] = 4.0
+    mask_logits[1, 1, 0, :, :] = 4.0  # uniform positive weight -> cancels w_tok[1, 1]
+    mask_logits[1, 2, 0, :12, :12] = 4.0
+    mask_logits[1, 3, 0, :, :] = -9.0  # empty mask
+    occ_logits = torch.tensor([[[3.0], [3.0], [3.0], [3.0]], [[3.0], [3.0], [2.5], [-4.0]]])
+    pred_iou = torch.tensor([[[0.9], [0.9], [0.85], [0.9]], [[0.9], [0.9], [0.8], [0.1]]])
+    admit_prob = torch.full((rows, t), 0.9)
+    s_pos_map = torch.full((rows, t, hp, wp), 0.8)
+    s_pos_map[:, :, 1, 1] = 0.9
+    mid_out = {
+        "live_prompt_proto": anchor,
+        "live_prompt_valid": torch.ones(rows, 1, dtype=torch.bool),
+        "live_part_protos": parts,
+        "live_part_valid": torch.ones(rows, 4, dtype=torch.bool),
+        "writer_tok": w_tok,
+        "z_enc": z_enc,
+        "admit_prob": admit_prob,
+        "s_pos_map": s_pos_map,
+    }
+    model = tiny("pos_bank", cosine=True)
+    for mode, v11, part_ema in (
+        ("pos_bank", False, False),
+        ("pos_bank", True, True),
+        ("pos_provisional_drm", False, False),
+        ("pos_drm_presence", True, True),
+        ("prompt_parts", False, False),
+    ):
+        kw = dict(
+            mode=mode,
+            incoming_state=None,
+            mid_out=mid_out,
+            dec_out=None,
+            mask_logits=mask_logits,
+            occ_logits=occ_logits,
+            pred_iou=pred_iou,
+            d_bank=d,
+            num_parts=4,
+            min_fg_area_px=4,
+            enable_pos_bank_part_ema=part_ema,
+            recent_q_thresh=0.45,
+            long_q_thresh=0.55,
+            objbank_v11_gates=v11,
+        )
+        native = bank.update_object_bank_post_chunk(**kw)
+        with g.install_pr2i_production_stack(model, enable_cosine=True):
+            counter = ScalarSyncCounter()
+            with counter:
+                fast = bank.update_object_bank_post_chunk(**kw)
+        assert counter.count == 0, f"expected 0 scalar syncs for mode={mode} v11={v11}, got {counter.count}"
+        for field in (
+            "prompt_proto", "prompt_valid", "immutable_part_protos", "slow_part_protos", "part_valid",
+            "recent_protos", "recent_qual", "recent_step", "recent_valid",
+            "long_protos", "long_qual", "long_step", "long_valid",
+            "prov_neg_protos", "prov_neg_count", "prov_neg_age", "prov_neg_centroid", "prov_neg_valid",
+            "drm_protos", "drm_strength", "drm_age", "drm_valid",
+            "global_frame_step", "occ_streak", "absence_streak", "steps_since_trusted_write",
+        ):
+            ref_val = getattr(native, field)
+            got_val = getattr(fast, field)
+            assert (ref_val is None) == (got_val is None), f"None mismatch on {mode}/{field}"
+            if isinstance(ref_val, torch.Tensor):
+                if ref_val.is_floating_point():
+                    assert torch.allclose(got_val, ref_val, atol=1e-6, rtol=1e-6), (
+                        f"float mismatch on {mode} v11={v11} {field}: max={(got_val - ref_val).abs().max().item()}"
+                    )
+                else:
+                    assert torch.equal(got_val, ref_val), f"exact mismatch on {mode} v11={v11} {field}: {got_val} != {ref_val}"
+
+
+def test_atomic_sim_creation_and_pr2k_hashes(tmp_path, monkeypatch):
+    import os
     import shutil
     src_root = tmp_path / "src_root"
     for name in ("src", "scripts", "tests", "results_vos"):
@@ -446,6 +562,7 @@ def test_atomic_sim_creation_and_pr2j_v7_hashes(tmp_path, monkeypatch):
     monkeypatch.setattr(g, "_SIM", sim)
     monkeypatch.setattr(g, "_WORK", work)
     old_path = list(sys.path)
+    old_env = os.environ.copy()
     try:
         g._environment()
         assert (sim / ".sim_src_sha").exists()
@@ -462,3 +579,5 @@ def test_atomic_sim_creation_and_pr2j_v7_hashes(tmp_path, monkeypatch):
         assert g._MODULE.stat().st_mtime_ns < g._TESTS.stat().st_mtime_ns
     finally:
         sys.path[:] = old_path
+        os.environ.clear()
+        os.environ.update(old_env)

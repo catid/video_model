@@ -1,6 +1,6 @@
 """Wave G62-PR2I-Stage3-RealSoup-RePin-SM103 v1.
 
-Put PR-2J-v7 src on PYTHONPATH. For DDP, wrap the student with static_graph=True
+Put PR-2K src on PYTHONPATH. For DDP, wrap the student with static_graph=True
 first. Keep the bridge open through backward and optimizer.step().
 
     with build_pr2i_realsoup_stage3_bridge(checkpoint=path, student=student) as b:
@@ -37,7 +37,7 @@ _COMMIT = "b920b5e87d2b0d5c9c77d8aea907c2b636063322"
 _PIN = _COMMIT[:7]
 _MODULE = Path(__file__).resolve()
 _ROOT = _MODULE.parents[3]
-_SRC = _ROOT / "cache/walnut_pr2j_v7_src/src"
+_SRC = _ROOT / "cache/walnut_pr2k_src/src"
 SOUP7 = _ROOT / "cache/soup7_b1_b5_a1b4k_b7a.pt"
 BENCH_JSON = _ROOT / "walnut_h4k4_runs/g62_pr2i_stage3_realsoup_repin_gb300_bench.json"
 
@@ -59,17 +59,17 @@ procedural_batch = g59.procedural_batch
 # SHA256 over sorted src-relative paths, NUL separators and binary file
 # digests. This covers unloaded kernels as well. Report individual hash
 # failures for the Stage-3 modules before executing additional imports.
-_TREE_SHA256 = "2dfa7c4d5254541ca633885d67c143ac11f7792c0b37a2d69cefd4358c19152a"
+_TREE_SHA256 = "b287200ee57a688a43e53c6f096d4f96b1e885e186a3fbd01694b05c7a05bd03"
 _STAGE3_PINS = {
-    "second_opt.vos.attention_3d": "ab52ddeec721ff5f16e5fbca63c2e65f6f73a635ef4804ba5e5a26e23b8e88a2",
-    "second_opt.vos.data": "09c0929fe3faaa12f58ab8a23e5ee7a97a3d25d4522d91fc9739c2841d943066",
+    "second_opt.vos.attention_3d": "fcdb93ee89b66ecc7e7942158c9d70b17f28e2be4506e856d3d872e8596449ec",
+    "second_opt.vos.data": "a726da43e24a35b48fdf0ccd615952ca605ca52f0c6637e44cca0f5e32d087e6",
     "second_opt.vos.ema_clip": "cf8b624899618bdac8d11febf18fcbd0c3b64115997abe8623f1871d576295e4",
     "second_opt.vos.self_kd": "8e1fc1654bee17feacf15d560e83774036bfab5df89a0c6d392d58f8ef298135",
-    "second_opt.vos.train_vos": "b60e85cbace1ea5302b76b70db038c374dface3c97a243cc3ff59ebf0262d93f",
-    "second_opt.vos.vos_aug_triton": "be8460654e1695f080bf994806c0078064084e05c98092a8cc66d9fd723c0d54",
-    "second_opt.vos.models": "dadd25103a43e6209762b49352f698496186aa8c93deda62cc109f9db27094bc",
-    "second_opt.vos.object_bank_v1": "fbbbebb2c6e0deb5ff9701ccd37e41ac06f92c7a3412443074ca3ebb2fa18cfc",
-    "second_opt.vos.loss_kernels_q4": "42c08d3a78924283f2c6733a8f60080d629612b95bbefd30042d98f8332f5394",
+    "second_opt.vos.train_vos": "4ba31f2d4ade94868dc66100ed34295836a2b7bfe5d5f5220ded28b9af01b731",
+    "second_opt.vos.vos_aug_triton": "0d5a48cc2f27bd3d7d2dff442103ef4307075b3406954810ecf70cf80bb84a9b",
+    "second_opt.vos.models": "2b6c6e1c5b0dcc1c9b0b5d8ff082158a0c1e78cef88904b4db8ec1036bb485e9",
+    "second_opt.vos.object_bank_v1": "7e9990943c0f488e36f5698ab2e8fb24542607c640f0021e4dcbf4d8a6e02b91",
+    "second_opt.vos.loss_kernels_q4": "161a1d31a7ac41dd48e95e9b45d98b0628b5e51e2d7115d4bcd086738fe82f8c",
     "second_opt.vos.metrics": "893647462c32b94a0fc8e55ba8d5dbb5d62fd49678229fc888fec94751d535c0",
 }
 
