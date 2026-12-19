@@ -1,4 +1,4 @@
-"""G63B-PR2I-G62-128M-O1-CUDAGraph-FPS-SM103 v2.
+"""G63B-PR2I-G62-128M-O1-CUDAGraph-FPS-SM103 v3.
 
 Put the patched PR-2J-v7 src on PYTHONPATH or use the cached mirror.
 Run the benchmark with --bench --warmup 32 --iters 128.
@@ -35,19 +35,23 @@ import time
 import torch
 
 _WAVE = "G63B-PR2I-G62-128M-O1-CUDAGraph-FPS-SM103"
-_VERSION = "v2"
+_VERSION = "v3"
 _COMMIT = "b920b5e87d2b0d5c9c77d8aea907c2b636063322"
 _MODULE = Path(__file__).resolve()
 _TESTS = _MODULE.parent / "tests" / ("test_" + _MODULE.name)
 _REPO = _MODULE.parents[2]
 _ROOT = _REPO.parent
-_WORK = _ROOT / "cache/tmp_g63b"
+_WORK = _ROOT / "cache/tmp_g71b"
 _SRC = _ROOT / "cache/walnut_pr2j_v7_src/src"
 BENCH_JSON = _ROOT / "walnut_h4k4_runs/g63b_pr2i_g62_128m_o1_cudagraph_fps_gb300_bench.json"
 _PRESET = "corrgdn2_2h2g4a_asym_mfbank_fast2tap_v2_slimb_hprefp8_ic2_2048_l8"
 _SEED = 6362
 _LOGITS = ("mask_logits", "occ_logits", "qm_coarse_logits")
-_TARGETS = {512: (225, 4.44), 1024: (85, 11.76)}
+_TARGETS = {512: (250, 4.), 1024: (100, 10.)}
+FULL_CONTROLLER = dict(kv_policy="transformed_age_qual", quality_mode="occ_fg_conf",
+                       min_commit_qual=0.12, qm_prompt_alpha=0.0625, qm_vis_gate=True,
+                       ic2_dyn_decay=0.94, ic2_slot_aligned=True, mf_delayed_rel=True,
+                       pool_kv=True, zero_copy_kv=True)
 
 if __name__ == "__main__":
     sys.path.insert(0, str(_REPO))
@@ -257,13 +261,16 @@ def _pack_convolutions(student):
 class PR2ICUDAGraph128MStreamer:
     """One prompt, fourteen history slots and one current slot per attention layer.
 
-    Reuse G28's T=1 Hyena, GDN2, full-resolution attention, IC2 and QM
+    Freezes the supplied student. Reuses G28's T=1 Hyena, GDN2, attention, IC2 and QM
     operators. A graph per KV length keeps invalid slots out of SDPA, even
     on the first step. The graphs share scratch and never execute concurrently.
     The eager path executes the very same transition, including its KV policy.
     """
 
-    def __init__(self, student, *, k_mem=16, dtype=None, cuda_graph=None, allow_live_repo=True):
+    def __init__(self, student, *, k_mem=16, dtype=None, cuda_graph=None, allow_live_repo=True,
+                 kv_policy="fifo", quality_mode=None, min_commit_qual=0.12,
+                 qm_prompt_alpha=0., qm_vis_gate=False, ic2_dyn_decay=1.,
+                 ic2_slot_aligned=False, mf_delayed_rel=False, pool_kv=False, zero_copy_kv=False):
         _verify(allow_live_repo)
         g28 = _provider()
         cfg = student.config
@@ -288,20 +295,48 @@ class PR2ICUDAGraph128MStreamer:
                for p in student.parameters()):
             raise ValueError("model parameters must match stream device and precision")
         self.k_mem = k_mem
-        self._student = student
+        if kv_policy not in ("fifo", "spread", "transformed_age_qual"):
+            raise ValueError("unsupported G63B kv_policy")
+        if quality_mode is None:
+            quality_mode = "occ_fg_conf" if kv_policy == "transformed_age_qual" else "fg_conf"
+        self._student = student.requires_grad_(False)
         model = _pack_convolutions(student) if self.dtype == torch.bfloat16 else student
         self._engine = g28.G28B2SlimB128MStreamEngine(model, g28.G28B2StreamConfig(
-            k_mem=k_mem, kv_policy="fifo", asym_kv_mode="match_causal_full",
+            k_mem=k_mem, kv_policy=kv_policy, quality_mode=quality_mode, min_commit_qual=min_commit_qual,
+            qm_prompt_alpha=qm_prompt_alpha, qm_vis_gate=qm_vis_gate, ic2_dyn_decay=ic2_dyn_decay,
+            ic2_slot_aligned=ic2_slot_aligned, mf_delayed_rel=mf_delayed_rel,
+            mf_num_mature=4 if mf_delayed_rel else 0, zero_copy_kv=zero_copy_kv,
+            asym_kv_mode="pool_t_gt_0" if pool_kv else "match_causal_full",
             compile_regions=False, cuda_graph=False))
         # Hold the model storage for the entire graph lifetime. Check
         # versions before reset can invalidate any packed weight caches.
         self._weights = (*student.parameters(), *student.buffers())
         self._versions = tuple(g28._safe_version(p) for p in self._weights)
+        self._engines = (self._engine,)
         self._graphs = []
         self._owner = self._input = self._outputs = self._pointers = None
         self._shape = None
         self.step_idx = 0
         self.replays = 0
+        self.logical_frames = self.gdn2_gluon_calls = self.gdn2_wave6_calls = 0
+        self._dispatch = []
+
+    def _counts(self):
+        return (sum(e.gdn2_gluon_calls for e in self._engines),
+                sum(e.gdn2_wave6_calls for e in self._engines))
+
+    def _pointers_now(self):
+        return tuple(e._anchor_ptr_sig() for e in self._engines)
+
+    def _dispatch_delta(self, before):
+        gluon, wave6 = self._counts()
+        return gluon - before[0], wave6 - before[1]
+
+    @property
+    def fifo_step(self):
+        """Borrowed prompt-relative integer history, oldest first, -1 for empty slots."""
+        steps = [next(iter(e.kv_banks.values())).step for e in self._engines]
+        return steps[0] if len(steps) == 1 else torch.cat(steps)
 
     def __enter__(self):
         return self
@@ -314,7 +349,8 @@ class PR2ICUDAGraph128MStreamer:
         return bool(self._graphs)
 
     def state_breakdown(self):
-        return self._engine.state_breakdown()
+        sizes = [e.state_breakdown() for e in self._engines]
+        return {key: sum(row[key] for row in sizes) for key in sizes[0]}
 
     def _check(self, frame):
         if self._engine is None:
@@ -335,27 +371,31 @@ class PR2ICUDAGraph128MStreamer:
                               enabled=self.dtype == torch.bfloat16, cache_enabled=False)
 
     def _seed(self, prompt):
-        e = self._engine
         version = _provider()._safe_version
         current = (*self._student.parameters(), *self._student.buffers())
-        if (any(m.training for m in self._student.modules())
+        if (any(p.requires_grad for p in self._student.parameters())
+                or any(m.training for m in self._student.modules())
                 or len(current) != len(self._weights)
                 or any(old is not new for old, new in zip(self._weights, current, strict=True))
                 or tuple(version(p) for p in self._weights) != self._versions):
             raise RuntimeError("student changed, rebuild streamer")
-        e.reset()
-        if e.step_t is None:
-            e.step_t = torch.zeros(1, device=self.device, dtype=torch.int64)
-        mask = e._bind_prompt_mask(prompt, target_device=self.device)
-        return e._run_tick_body(self._input, mask, is_step0=True, dt=self.dtype)
+        outputs = []
+        for i, e in enumerate(self._engines):
+            e.reset()
+            if e.step_t is None:
+                e.step_t = torch.zeros(1, device=self.device, dtype=torch.int64)
+            mask = e._bind_prompt_mask(prompt[i:i+1], target_device=self.device)
+            outputs.append(e._run_tick_body(self._input, mask, is_step0=True, dt=self.dtype))
+        return {key: torch.cat([out[key] for out in outputs], dim=0).transpose(0, 2)
+                for key in _LOGITS}
 
     def _transition(self):
-        out = self._engine._run_tick_body(self._input, None, is_step0=False, dt=self.dtype)
-        for key in _LOGITS:
-            self._outputs[key].copy_(out[key].transpose(0, 2))
+        for i, engine in enumerate(self._engines):
+            out = engine._run_tick_body(self._input, None, is_step0=False, dt=self.dtype)
+            for key in _LOGITS:
+                self._outputs[key][:, :, i:i+1].copy_(out[key].transpose(0, 2))
 
     def _capture(self, prompt):
-        e = self._engine
         side = torch.cuda.Stream(device=self.device)
         side.wait_stream(self._owner)
         try:
@@ -365,17 +405,19 @@ class PR2ICUDAGraph128MStreamer:
                 for _ in range(self.k_mem):
                     self._transition()
                 self._seed(prompt)
-                self._pointers = e._anchor_ptr_sig()
+                self._pointers = self._pointers_now()
                 pool = torch.cuda.graph_pool_handle()
                 for _ in range(self.k_mem - 1):
                     graph = torch.cuda.CUDAGraph()
+                    before = self._counts()
                     graph.capture_begin(pool=pool)
                     try:
                         self._transition()
                     finally:
                         graph.capture_end()
+                    self._dispatch.append(self._dispatch_delta(before))
                     self._graphs.append(graph)
-                if e._anchor_ptr_sig() != self._pointers:
+                if self._pointers_now() != self._pointers:
                     raise RuntimeError("state moved during graph capture")
         finally:
             self._owner.wait_stream(side)
@@ -390,7 +432,7 @@ class PR2ICUDAGraph128MStreamer:
                 or prompt_mask.shape[-2:] != (h, w) or prompt_mask.is_complex()):
             raise ValueError("expected [1,K,H,W] prompt with K=1 or 2")
         k = prompt_mask.shape[1]
-        if self._shape is not None and k != self._input.size(0):
+        if self._shape is not None and k != len(self._engines):
             raise ValueError("object count changed, rebuild streamer")
         self.step_idx = 0
         with torch.inference_mode(False), torch.no_grad(), self._amp():
@@ -398,26 +440,39 @@ class PR2ICUDAGraph128MStreamer:
                 self._shape = prompt_frame.shape
                 if self.device.type == "cuda":
                     self._owner = torch.cuda.current_stream(self.device)
-                self._input = torch.empty(k, 1, 3, h, w, device=self.device, dtype=self.dtype)
-            self._input.copy_(prompt_frame)
+                # Batch-dependent BF16 kernels can round differently for K=2.
+                # Capture both K=1 transitions in one graph, sharing RGB and
+                # packed weights but no recurrent storage.
+                self._input = torch.empty(1, 1, 3, h, w, device=self.device, dtype=self.dtype)
+                if k == 2:
+                    second = _provider().G28B2SlimB128MStreamEngine(self._engine.model, self._engine.cfg)
+                    self._engines = (self._engine, second)
+            # Clean the private RGB buffer before seeding and capture warmup.
+            self._input.copy_(prompt_frame).nan_to_num_(nan=0., posinf=0., neginf=0.)
             mask = prompt_mask.reshape(k, 1, h, w)
             try:
+                before = self._counts()
                 out = self._seed(mask)
+                # Count logical frames only, excluding warmup and capture.
+                gluon, wave6 = self._dispatch_delta(before)
                 if self._outputs is None:
-                    self._outputs = {key: torch.empty_like(out[key].transpose(0, 2)) for key in _LOGITS}
+                    self._outputs = {key: torch.empty_like(out[key]) for key in _LOGITS}
                 if self.cuda_graph and not self._graphs:
                     with torch.cuda.device(self.device):
                         self._capture(mask)
                     # Capture advances host-side KV lengths. Re-seed all state
                     # in place so neither warmup nor capture consumes a frame.
                     out = self._seed(mask)
-                if self._graphs and self._engine._anchor_ptr_sig() != self._pointers:
+                if self._graphs and self._pointers_now() != self._pointers:
                     raise RuntimeError("reset moved graph inputs")
                 for key in _LOGITS:
-                    self._outputs[key].copy_(out[key].transpose(0, 2))
+                    self._outputs[key].copy_(out[key])
             except BaseException:
                 self.close()
                 raise
+        self.logical_frames += 1
+        self.gdn2_gluon_calls += gluon
+        self.gdn2_wave6_calls += wave6
         self.step_idx = 1
         return dict(self._outputs)
 
@@ -427,13 +482,20 @@ class PR2ICUDAGraph128MStreamer:
         self._check(frame_t)
         if not self.step_idx:
             raise RuntimeError("call reset(prompt_frame, prompt_mask) first")
-        self._input.copy_(frame_t)
+        self._input.copy_(frame_t).nan_to_num_(nan=0., posinf=0., neginf=0.)
         if self.cuda_graph:
-            self._graphs[min(self.step_idx, self.k_mem - 1) - 1].replay()
+            index = min(self.step_idx, self.k_mem - 1) - 1
+            self._graphs[index].replay()
+            gluon, wave6 = self._dispatch[index]
             self.replays += 1
         else:
             with torch.inference_mode(False), torch.no_grad(), self._amp():
+                before = self._counts()
                 self._transition()
+                gluon, wave6 = self._dispatch_delta(before)
+        self.logical_frames += 1
+        self.gdn2_gluon_calls += gluon
+        self.gdn2_wave6_calls += wave6
         self.step_idx += 1
         return dict(self._outputs)
 
@@ -442,7 +504,9 @@ class PR2ICUDAGraph128MStreamer:
             if self._owner is not None:
                 self._owner.synchronize()
             self._graphs.clear()
-            self._engine.close()
+            for engine in self._engines:
+                engine.close()
+            self._engines = ()
             self._student = None
             self._weights = ()
             self._engine = self._owner = self._input = self._outputs = self._pointers = None
@@ -452,9 +516,9 @@ class PR2ICUDAGraph128MStreamer:
 
 
 def build_pr2i_128m_o1_cudagraph_streamer(student, *, k_mem=16, dtype=None, cuda_graph=None,
-                                        allow_live_repo=True):
+                                        allow_live_repo=True, **controller):
     return PR2ICUDAGraph128MStreamer(student, k_mem=k_mem, dtype=dtype, cuda_graph=cuda_graph,
-                                    allow_live_repo=allow_live_repo)
+                                    allow_live_repo=allow_live_repo, **controller)
 
 
 _MODES = {"O3": ("-O3",), "RA2": ("-O3", "-lineinfo", "--regAllocOptLevel=2"),
@@ -472,6 +536,7 @@ def _audit_ptx(name, ptx):
             or not re.search(r"\.entry\s+" + re.escape(name) + r"\b", code)):
         raise RuntimeError(f"unsafe or missing {name} {counts}")
     stats = {}
+    _WORK.mkdir(parents=True, exist_ok=True)
     for mode, flags in _MODES.items():
         regs, stack, stores, loads = scan.ptxas_stats(ptx, (flags,), arch="sm_103a", tmp_dir=str(_WORK))
         if not regs or stack or stores or loads:
@@ -506,22 +571,28 @@ def _gate(diff, tol, label):
     return dict(zip(_LOGITS, diff.tolist(), strict=True))
 
 
+def _qm_state(stream):
+    states = [e.qm_state for e in stream._engines]
+    return states[0] if len(states) == 1 else torch.cat(states)
+
+
 @torch.no_grad()
 def _qm_probe(stream, frame0, mask, queries):
     """Replay an identical prefix with only the first query's QM update suppressed."""
     stream.reset(frame0, mask)
-    seed = stream._engine.qm_state.clone()
+    seed = _qm_state(stream).clone()
     stream.step(queries[0])
-    first = stream._engine.qm_state.clone()
+    first = _qm_state(stream).clone()
     out = stream.step(queries[1])
     active = {k: out[k].clone() for k in ("qm_coarse_logits", "mask_logits")}
-    second = stream._engine.qm_state
+    second = _qm_state(stream)
     change = (second.float() - first.float()).abs().amax((1, 2))
 
     stream.reset(frame0, mask)
     stream.step(queries[0])
     # Keep the prompt and all other recurrent state, including the KV history.
-    stream._engine.qm_state.copy_(seed)
+    for i, engine in enumerate(stream._engines):
+        engine.qm_state.copy_(seed[i:i+1])
     suppressed = stream.step(queries[1])
     effect = {k: (v.float() - suppressed[k].float()).abs().amax((0, 1, 3, 4))
               for k, v in active.items()}
@@ -575,26 +646,43 @@ def _video(size, count, dtype, objects, device, seed):
     return frames.unbind(), prompt
 
 
+def _check_history(stream, count):
+    for engine in stream._engines:
+        _check_engine_history(engine, count, stream.device)
+
+
+def _check_engine_history(engine, count, device):
+    if (int(engine.step_t) != count + 1 or len(engine.gdn2_states) != 2 or len(engine.kv_banks) != 4
+            or not all(torch.isfinite(t).all() and t.count_nonzero() for t in engine.gdn2_states.values())):
+        raise RuntimeError("missing or stale temporal state")
+    first_bank = next(iter(engine.kv_banks.values()))
+    cfg = engine.cfg
+    for bank in engine.kv_banks.values():
+        if (bank.buf_k.size(2) != bank.L0 + 15 * bank.L or bank.buf_k.shape != bank.buf_v.shape
+                or (cfg.asym_kv_mode == "match_causal_full" and bank.L0 != bank.L)):
+            raise RuntimeError("wrong KV bank geometry")
+        if (not torch.equal(first_bank.step, bank.step) or bank.step.dtype != torch.int64
+                or (bank.step > count).any() or ((bank.step[..., 1:] > 0)
+                & (bank.step[..., 1:] <= bank.step[..., :-1])).any()):
+            raise RuntimeError("invalid or divergent KV timestamps")
+        if cfg.kv_policy == "fifo" and count >= 14:
+            history = torch.arange(count - 13, count + 1, device=device)
+            if not torch.equal(bank.step, history.expand_as(bank.step)):
+                raise RuntimeError("wrong KV history after wraparound")
+
+
 def _ring_check(stream, count, probe):
-    e = stream._engine
+    state = _qm_state(stream)
     nonzero = _active_gates(stream._student)
     first, change, effect = probe
-    if e.qm_state is None or e.qm_state.shape != first.shape:
+    if state is None or state.shape != first.shape:
         raise RuntimeError("missing QM state")
-    final_change = (e.qm_state.float() - first.float()).abs().amax((1, 2))
+    final_change = (state.float() - first.float()).abs().amax((1, 2))
     # Require both motion and a causal effect on the logits for every object.
     activity = torch.stack((change, final_change, *effect.values()))
     if not (activity.isfinite() & (activity > 0)).all():
         raise RuntimeError(f"inactive QM carry: {activity.tolist()}")
-    if (int(e.step_t) != count + 1 or len(e.gdn2_states) != 2 or len(e.kv_banks) != 4
-            or not all(torch.isfinite(t).all() and t.count_nonzero() for t in e.gdn2_states.values())):
-        raise RuntimeError("missing or stale temporal state")
-    for bank in e.kv_banks.values():
-        expected = torch.arange(count - 13, count + 1, device=stream.device)
-        if (bank.L0 != bank.L or bank.buf_k.size(2) != 16 * bank.L
-                or bank.buf_k.shape != bank.buf_v.shape
-                or not torch.equal(bank.step, expected.expand_as(bank.step))):
-            raise RuntimeError("wrong KV history after wraparound")
+    _check_history(stream, count)
     return dict(delta_gates_nonzero=nonzero, query_1_to_2_max_abs=change.tolist(),
                 query_1_to_last_max_abs=final_change.tolist(),
                 suppressed_logits_max_abs={k: v.tolist() for k, v in effect.items()})
@@ -614,12 +702,12 @@ def _parity(eager, graph, frames, mask):
     original = [{k: v.clone() for k, v in b.items()}]
     diffs = [_delta(a, b)]
     qm_diffs = []
-    ptrs = graph._engine._anchor_ptr_sig()
+    ptrs = graph._pointers_now()
     ids = [id(g) for g in graph._graphs]
     for x in frames[1:]:
         a, b = eager.step(x), graph.step(x)
         diffs.append(_delta(a, b))
-        qm_diffs.append((eager._engine.qm_state.float() - graph._engine.qm_state.float()).abs().amax())
+        qm_diffs.append((_qm_state(eager).float() - _qm_state(graph).float()).abs().amax())
         original.append({k: v.clone() for k, v in b.items()})
     qm = dict(graph=_ring_check(graph, 64, graph_probe), eager=_ring_check(eager, 64, eager_probe))
     qm_max_abs = float(torch.stack(qm_diffs).max())
@@ -628,6 +716,7 @@ def _parity(eager, graph, frames, mask):
     if graph.replays - before != 64:
         raise RuntimeError("expected graph replay on every query")
     parity = _gate(torch.stack(diffs).amax(0), tol, "graph vs eager")
+    history = next(iter(graph._engine.kv_banks.values())).step.reshape(-1, 14)[0].tolist()
     # Interpose another video with a different anchor, fill its bank, then
     # compare every output of the original episode, including the prompt.
     graph.reset(frames[-1], 1. - mask)
@@ -638,11 +727,21 @@ def _parity(eager, graph, frames, mask):
     for ref, x in zip(original[1:], frames[1:], strict=True):
         leaks.append(_delta(ref, graph.step(x)))
     _gate(torch.stack(leaks).amax(0), 0., "cross-video leak")
-    if graph._engine._anchor_ptr_sig() != ptrs or ids != [id(g) for g in graph._graphs]:
+    # Re-run the same prefix with a perturbed suffix in the input storage.
+    changed = torch.stack(frames)
+    changed[33:].neg_()
+    future = [_delta(original[0], graph.reset(changed[0], mask))]
+    for i in range(1, 65):
+        observed = graph.step(changed[i])
+        if i <= 32:
+            future.append(_delta(original[i], observed))
+    _gate(torch.stack(future).amax(0), 0., "future-frame leakage")
+    if graph._pointers_now() != ptrs or ids != [id(g) for g in graph._graphs]:
         raise RuntimeError("reset replaced graph or state")
     return dict(dtype=str(graph.dtype), size=mask.size(-1), objects=mask.size(1),
                 frames=64, replays=64, tolerance=tol, max_abs=parity, cross_video_max_abs=float(torch.stack(leaks).max()),
-                graph_count=len(ids), persistent_reset=True, kv_history=list(range(51, 65)),
+                graph_count=len(ids), persistent_reset=True, kv_history=history,
+                future_frame_max_abs=float(torch.stack(future).max()),
                 state_bytes=graph.state_breakdown(), qm=qm, qm_state_max_abs=qm_max_abs)
 
 
@@ -659,6 +758,17 @@ def _allocations():
                                         "allocated_bytes.all.current", "reserved_bytes.all.current")}
 
 
+def _frame_percentiles(samples_ms):
+    """Inclusive sample quantiles, with FPS computed from individual frame durations."""
+    if len(samples_ms) < 2 or not all(math.isfinite(t) and t > 0 for t in samples_ms):
+        raise RuntimeError("invalid frame timings")
+    fps = [1000 / t for t in samples_ms]
+    return dict(median_ms=statistics.median(samples_ms),
+                p95_ms=statistics.quantiles(samples_ms, n=20, method="inclusive")[-1],
+                median_fps=statistics.median(fps),
+                p95_fps=statistics.quantiles(fps, n=20, method="inclusive")[-1])
+
+
 def _measure(stream, frames, mask, warmup, iters):
     queries = frames[warmup+1:]
     if len(queries) != iters:
@@ -667,10 +777,16 @@ def _measure(stream, frames, mask, warmup, iters):
     stream.reset(frames[0], mask)
     for x in frames[1:warmup+1]:
         stream.step(x)
-    stream.reset(frames[0], mask)
-    begin, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+    # Never time prefix graphs or a partially occupied, quality-gated bank.
+    if warmup < 14 or any(not bank.valid.all() for e in stream._engines for bank in e.kv_banks.values()):
+        raise RuntimeError("timing requires 14 committed history frames per object")
+    initial_history = stream.fifo_step.tolist()
+    # Materialize lazy CUDA event handles outside the timed interval.
+    events = [torch.cuda.Event(enable_timing=True) for _ in range(iters + 1)]
+    for event in events:
+        event.record()
     before = stream.replays
-    stream_ptrs = stream._engine._anchor_ptr_sig()
+    stream_ptrs = stream._pointers_now()
     output_ptrs = [t.data_ptr() for t in stream._outputs.values()]
     torch.cuda.synchronize()
     stats = _allocations()
@@ -679,27 +795,29 @@ def _measure(stream, frames, mask, warmup, iters):
         torch.cuda.set_sync_debug_mode("error")
     try:
         start = time.perf_counter()
-        begin.record()
-        for x in queries:
+        events[0].record()
+        for i, x in enumerate(queries, 1):
             out = stream.step(x)
-        end.record()
+            events[i].record()
     finally:
         if stream.cuda_graph:
             torch.cuda.set_sync_debug_mode(prev)
-    end.synchronize()
+    events[-1].synchronize()
     wall = (time.perf_counter() - start) * 1000 / iters
-    ms = begin.elapsed_time(end) / iters
+    ms = events[0].elapsed_time(events[-1]) / iters
+    samples = [left.elapsed_time(right) for left, right in zip(events, events[1:])]
     delta = {k: v - stats[k] for k, v in _allocations().items()}
     replays = stream.replays - before
     if stream.cuda_graph and (any(delta.values()) or replays != iters
-                              or stream_ptrs != stream._engine._anchor_ptr_sig()
+                              or stream_ptrs != stream._pointers_now()
                               or output_ptrs != [v.data_ptr() for v in out.values()]):
         raise RuntimeError(f"non-static graph replay {delta}, {replays=}")
-    qm = _ring_check(stream, iters, probe)
+    qm = _ring_check(stream, warmup + iters, probe)
     if not all(torch.isfinite(x).all() for x in out.values()):
         raise RuntimeError("nonfinite timing result")
     return dict(ms_per_frame=ms, fps=1000/ms, wall_ms_per_frame=wall, wall_fps=1000/wall,
-                replays=replays, allocator_deltas=delta, sync_debug=stream.cuda_graph, qm=qm)
+                **_frame_percentiles(samples),
+                initial_history=initial_history, replays=replays, allocator_deltas=delta, sync_debug=stream.cuda_graph, qm=qm)
 
 
 def _paired(student, size, warmup, iters):
@@ -770,7 +888,7 @@ def benchmark(*, warmup=32, iters=128):
     _provider().reset_runtime_compiled_manifest()
     bench = {str(size): _paired(student, size, warmup, iters) for size in _TARGETS}
     fp32 = check_graph_parity(student, size=512, dtype=torch.float32)
-    multi = check_graph_parity(student, size=128, dtype=torch.bfloat16, objects=2)
+    multi = check_graph_parity(student, size=256, dtype=torch.bfloat16, objects=2)
     audit = audit_sm103a()
     _hygiene()
     if hashes != files_sha256():

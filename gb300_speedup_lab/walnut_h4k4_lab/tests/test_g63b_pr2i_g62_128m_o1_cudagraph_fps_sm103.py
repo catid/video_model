@@ -1,10 +1,11 @@
-"""G63B v2 release tests against the PR-2J-v7 patched sources."""
+"""G63B v3 release tests against the PR-2J-v7 patched sources."""
 from __future__ import annotations
 
 import hashlib
 import importlib.util
 import json
 import math
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -52,7 +53,7 @@ def _assert_parity(result, objects):
 
 def test_release_and_origins(monkeypatch):
     assert g._COMMIT == "b920b5e87d2b0d5c9c77d8aea907c2b636063322"
-    assert g._VERSION == "v2" and g.g62._VERSION == "v1"
+    assert g._VERSION == "v3" and g.g62._VERSION == "v1"
     root = g._verify(allow_live_repo=True)
     assert g._sha(g._eval_path(root)) == "5770aa780eaa3d3cb1e9efdd30f77078660c4b641cfb8a926ad8e0192905903c"
     assert len(g.g62.verify_pr2i_stage3_hashes()) == 102
@@ -208,18 +209,19 @@ def test_fingerprints_and_report_if_current():
         return
     raw = g.BENCH_JSON.read_bytes()
     row = json.loads(raw)
-    assert row["version"] == "v2" and row["stale_sections"] == []
-    # The pre-PR-2J-v7 archive also has version v2. Only its exact bytes qualify.
+    assert row["stale_sections"] == []
+    # Only the byte-pinned v2 archive qualifies as a historical result.
     if hashlib.sha256(raw).hexdigest() == "0fc22b4fa734342e0e92a9df6d558498a0c2b8adba6036c088da8c4f2e82cb1b":
+        assert row["version"] == "v2"
         archived = row["files_sha256"]
         assert archived.keys() == hashes.keys()
         assert {k for k in hashes if archived[k] != hashes[k]} == {
-            "module", "tests", "g62", "g62_tests", "attention_3d", "self_kd", "eval_vos_streaming",
+            "module", "tests", "g28", "g62", "g62_tests", "attention_3d", "self_kd", "eval_vos_streaming",
             "second_opt.vos.attention_3d", "second_opt.vos.data", "second_opt.vos.ema_clip",
             "second_opt.vos.self_kd", "second_opt.vos.train_vos", "second_opt.vos.vos_aug_triton",
         }
     else:
-        assert row["files_sha256"] == hashes
+        assert row["version"] == "v3" and row["files_sha256"] == hashes
         assert g._MODULE.stat().st_mtime_ns < g._TESTS.stat().st_mtime_ns < g.BENCH_JSON.stat().st_mtime_ns
     assert (row["warmup"], row["iters"]) == (32, 128)
     assert row["passed"] and row["ptx_audit"]
@@ -245,7 +247,7 @@ def test_fingerprints_and_report_if_current():
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires GPU1")
 @pytest.mark.parametrize("size,dtype,objects", [
     (512, torch.bfloat16, 1), (1024, torch.bfloat16, 1),
-    (512, torch.float32, 1), (128, torch.bfloat16, 2),
+    (512, torch.float32, 1), (256, torch.bfloat16, 2),
 ])
 def test_gpu1_captured_prefix_wrap_reset_and_zero_alloc(exported, size, dtype, objects):
     assert torch.cuda.get_device_capability() == (10, 3)
@@ -269,8 +271,150 @@ def test_gpu1_captured_prefix_wrap_reset_and_zero_alloc(exported, size, dtype, o
 def test_hygiene_scans_active_verify_root(tmp_path, monkeypatch):
     alt_src = tmp_path / "alt_src"
     alt_src.mkdir()
-    (alt_src / "bad.pyc").write_bytes(b"")
     monkeypatch.setattr(g, "_verify", lambda: alt_src)
     monkeypatch.setattr(g.subprocess, "check_output", lambda *a, **kw: b"")
-    with pytest.raises(RuntimeError, match="unexpected bytecode"):
+    with tempfile.NamedTemporaryFile(dir=alt_src, suffix=".pyc"), pytest.raises(RuntimeError, match="unexpected bytecode"):
         g._hygiene()
+
+
+def test_freeze_and_post_prompt_carry():
+    student = g._student("cpu", 64).eval()
+    assert any(p.requires_grad for p in student.parameters())
+    frames, mask = g._video(64, 18, torch.float32, 1, "cpu", 123)
+    with g.PR2ICUDAGraph128MStreamer(student, **dict(g.FULL_CONTROLLER, qm_prompt_alpha=1.,
+                                                       min_commit_qual=1.)) as st:
+        assert not any(p.requires_grad for p in student.parameters())
+        st.reset(frames[0], mask)
+        e = st._engine
+        seed = e.qm_seed.clone()
+        for x in frames[1:]:
+            st.step(x)
+        assert torch.equal(seed, e.qm_seed) and torch.equal(e.qm_state, seed)
+        assert e.ic2_slots.nbytes == 7280 and e.ic2_slots.count_nonzero() == 0
+        assert (st.fifo_step == -1).all()
+        assert e.mf_state.best_score.item() == pytest.approx(.95)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires GPU1")
+def test_controller_bf16_replay_and_slot_alignment():
+    model = g._student("cuda", 256).eval()
+    frames, mask = g._video(256, 32, torch.bfloat16, 2, "cuda", 59)
+    options = dict(g.FULL_CONTROLLER, min_commit_qual=0.)
+    with (g.PR2ICUDAGraph128MStreamer(model, **options) as graph,
+          g.PR2ICUDAGraph128MStreamer(model, **options, cuda_graph=False) as eager):
+        for s in (graph, eager):
+            s.reset(frames[0], mask)
+            assert sum(e.qm_seed.nbytes for e in s._engines) == 2 * 8192
+            assert sum(e.ic2_slots.nbytes for e in s._engines) == 2 * 7280
+        for frame in frames[1:]:
+            a, b = eager.step(frame), graph.step(frame)
+            assert all(torch.equal(a[k], b[k]) for k in g._LOGITS)
+            for i, (left, right) in enumerate(zip(eager._engines, graph._engines, strict=True)):
+                assert torch.equal(left.ic2_slots, right.ic2_slots)
+                for bank in right.kv_banks.values():
+                    assert torch.equal(bank.step, eager.fifo_step[i:i+1])
+        assert graph.gdn2_gluon_calls == 2 * 66 and graph.gdn2_wave6_calls == 0
+        assert (graph.fifo_step > 0).all()
+
+
+def test_rejects_changed_grad_flags_between_episodes():
+    student = g._student("cpu", 64).eval()
+    frames, prompt = g._video(64, 1, torch.float32, 1, "cpu", 3)
+    with g.PR2ICUDAGraph128MStreamer(student) as stream:
+        next(student.parameters()).requires_grad_(True)
+        with pytest.raises(RuntimeError, match="student changed"):
+            stream.reset(frames[0], prompt)
+
+
+@pytest.mark.parametrize("aligned", [True, False])
+@pytest.mark.parametrize("fault", ["occupancy_and_carry", "features"])
+def test_nonfinite_query_cannot_poison_next_frame(aligned, fault):
+    student = g._student("cpu", 64).eval()
+    frames, mask = g._video(64, 3, torch.float32, 1, "cpu", 123)
+    options = dict(g.FULL_CONTROLLER, ic2_slot_aligned=aligned, min_commit_qual=0. if aligned else .12)
+    with g.PR2ICUDAGraph128MStreamer(student, **options) as stream:
+        stream.reset(frames[0], mask)
+        stream.step(frames[1])
+        engine = stream._engine
+        state = {k: v for k, v in vars(engine.dec_state).items()
+                 if k.startswith("ic2_") and torch.is_tensor(v)}
+        if aligned:
+            assert engine.ic2_slots.numel() == 1820
+            assert engine.ic2_slots.count_nonzero() > 0
+            state["slots"] = engine.ic2_slots
+            state["timestamps"] = stream.fifo_step
+        state["qm"] = engine.qm_state
+        prior = {k: v.clone() for k, v in state.items()}
+
+        def poison(_module, _inputs, out):
+            return torch.full_like(out, float("nan"))
+
+        def poison_carry(_module, _inputs, out):
+            return (*out[:2], torch.full_like(out[2], float("nan")), *out[3:])
+
+        if fault == "occupancy_and_carry":
+            with (student.decoder.occ_head.register_forward_hook(poison),
+                  student.qm_refiner.register_forward_hook(poison_carry)):
+                rejected = stream.step(frames[2])
+                assert rejected["occ_logits"].isnan().all()
+        else:
+            with student.decoder.iter_corr.s8_sem_proj.register_forward_hook(poison):
+                stream.step(frames[2])
+        assert engine._last_q.item() == 0.
+        for name, value in state.items():
+            assert torch.equal(value, prior[name]), name
+        recovered = stream.step(frames[3])
+        assert all(torch.isfinite(x).all() for x in (*state.values(), *recovered.values()))
+
+
+def test_frame_percentiles_use_individual_latencies_and_rates():
+    stats = g._frame_percentiles([1., 2., 4.])
+    assert stats == pytest.approx(dict(median_ms=2., p95_ms=3.8, median_fps=500., p95_fps=950.))
+    for samples in ([1.], [0., 1.], [float("nan"), 1.]):
+        with pytest.raises(RuntimeError, match="timings"):
+            g._frame_percentiles(samples)
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="requires GPU1"))])
+def test_nonfinite_prompt_matches_clean_reset_and_queries(device):
+    student = g._student(device, 64).eval()
+    frames, prompt = g._video(64, 3, torch.float32, 2, device, 123)
+    dirty = prompt.clone()
+    dirty[0, 0, 0, :3] = prompt.new_tensor([float("nan"), float("inf"), -float("inf")])
+    rgb = frames[0].clone()
+    rgb[0, 0, 0, 0] = float("nan")
+    with g.PR2ICUDAGraph128MStreamer(student, **g.FULL_CONTROLLER) as stream:
+        def clip(frame, mask):
+            out = stream.reset(frame, mask)
+            engine = stream._engine
+            result = [engine.qm_state.clone(), engine.qm_seed.clone(), out["mask_logits"].clone()]
+            for x in frames[1:]:
+                result.append(stream.step(x)["mask_logits"].clone())
+            return result
+
+        observed = clip(rgb, dirty)
+        reference = clip(rgb.nan_to_num(), prompt)
+        assert dirty[0, 0, 0, 0].isnan() and rgb[0, 0, 0, 0].isnan()
+        for actual, expected in zip(observed, reference, strict=True):
+            assert actual.isfinite().all() and torch.equal(actual, expected)
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="requires GPU1"))])
+def test_nan_rgb_query_and_four_clean_frames(device):
+    student = g._student(device, 64).eval()
+    frames, prompt = g._video(64, 8, torch.float32, 1, device, 123)
+    frames[4][0, 1, 20, 21] = float("nan")
+    with g.PR2ICUDAGraph128MStreamer(student, **g.FULL_CONTROLLER) as stream:
+        stream.reset(frames[0], prompt)
+        masks = []
+        for frame in frames[1:]:
+            out = stream.step(frame)
+            assert all(t.isfinite().all() for t in out.values())
+            masks.append(out["mask_logits"].clone())
+        assert all(t.isfinite().all() for t, _ in stream._engine._snapshot_mutable_state())
+        assert frames[4][0, 1, 20, 21].isnan()
+        stream.reset(frames[0], prompt)
+        for frame, expected in zip(frames[1:], masks, strict=True):
+            assert torch.equal(stream.step(frame.nan_to_num())["mask_logits"], expected)

@@ -26,6 +26,9 @@ def cpu_only(monkeypatch):
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
     monkeypatch.setattr(torch.cuda, "device_count", lambda: 0)
     monkeypatch.setattr(torch.cuda, "_lazy_init", lambda: pytest.fail("CUDA initialization in CPU test"))
+    from gb300_speedup_lab.walnut_h4k4_lab import g63b_pr2i_g62_128m_o1_cudagraph_fps_sm103 as g
+    monkeypatch.setattr(g, "audit_sm103a", lambda: [
+        dict(kernel="_g28b2_age_plan_kernel"), dict(kernel="_g28b2_fa3d_kv_prep_stage_bhld_kernel")])
 
 
 def test_source_prefers_explicit_then_importable_then_patched_mirror(tmp_path, monkeypatch):
@@ -95,7 +98,7 @@ def checkpoint_cli(tmp_path, monkeypatch):
         code = runner.main(["--ckpt", str(path), "--out-json", str(out), "--which", which, "--fail-on-gate"])
         assert code == (0 if passed else 1)
         report = json.loads(out.read_text())
-        assert report["version"] == "v4" and report["passed"] is passed
+        assert report["version"] == "v5" and report["passed"] is passed
         assert ("bench" in report) is passed
         return report["checkpoint"]
 
@@ -223,11 +226,11 @@ def test_evaluator_rejects_non_native_alias_without_repackaging(tmp_path):
 @pytest.mark.parametrize("passed,flag,code", [(True, True, 0), (False, False, 0), (False, True, 1)])
 def test_cli_fps_exit_after_writing(monkeypatch, tmp_path, passed, flag, code):
     path = tmp_path / "cert.json"
-    report = {"version": "v4", "passed": passed, "stale_sections": []}
+    report = {"version": "v5", "passed": passed, "stale_sections": []}
 
     def certify(args):
-        assert (args.warmup, args.iters, args.which) == (32, 128, "auto")
-        assert (args.min_fps_512, args.min_fps_1024) == (225., 85.)
+        assert (args.warmup, args.iters, args.which) == (32, 512, "auto")
+        assert (args.min_fps_512, args.min_fps_1024) == (250., 100.)
         assert (args.full_window_atol, args.full_window_rtol) == (5e-4, 1e-4)
         assert args.pr2i_root == tmp_path and args.preset is None
         assert args.require_active_qm is True
@@ -398,13 +401,40 @@ def test_error_closes_every_constructed_stream(failure):
     assert closed == ([False] if failure == "create" else [True, False])
 
 
-@pytest.mark.parametrize("fault", ["slow", "alloc", "sync", "invalid_sync", "state", "replay", None])
-def test_paired_requires_both_directions_and_static_replay(fault):
+@pytest.mark.parametrize("iters", [2, 511])
+def test_short_benchmark_cannot_certify(tmp_path, iters, capsys):
+    with pytest.raises(SystemExit) as exc:
+        runner.main(["--ckpt", "student.pt", "--out-json", str(tmp_path / "cert.json"),
+                     "--iters", str(iters)])
+    assert exc.value.code == 2
+    assert "at least 512" in capsys.readouterr().err
+
+
+def test_profiler_scope_counters_and_missing_launches():
+    def event(name, start, end=0):
+        return SimpleNamespace(name=name, time_range=SimpleNamespace(start=start, end=end))
+
+    trace = [event("cudaDeviceSynchronize", 1), event(runner._REPLAY_SCOPE, 2, 10),
+             event("cudaGraphLaunch", 3), event("cudaMemcpyAsync", 4), event("Memcpy DtoD", 5),
+             event("cudaGraphLaunch", 6), event("cudaDeviceSynchronize", 10)]
+    assert runner._replay_counts(trace, 2)["host_syncs"] == 0
+    with pytest.raises(RuntimeError, match="incomplete"):
+        runner._replay_counts(trace, 3)
+    with pytest.raises(RuntimeError, match="scope"):
+        runner._replay_counts([], 2)
+    trace.extend([event("cudaStreamSynchronize", 7), event("cudaDeviceSynchronize", 8),
+                  event("cudaMemcpyAsync", 9), event("Memcpy DtoH (Device -> Pageable)", 11)])
+    assert runner._replay_counts(trace, 2)["host_syncs"] == 3
+
+
+@pytest.mark.parametrize("fault", ["slow", "alloc", "sync", "invalid_sync", "profile", "state", "replay", None])
+def test_paired_requires_both_directions_and_static_replay(fault, monkeypatch):
     calls = []
     eager = SimpleNamespace(_outputs={})
     state = dict(total_bytes=128)
     graph = SimpleNamespace(_outputs={}, state_breakdown=lambda: {} if fault == "state" else state)
-    frames = tuple(range(161))
+    frames = (torch.empty(1, 3, 16, 16),) * 161
+    monkeypatch.setattr(runner, "_profile_replay", lambda *_: dict(host_syncs=int(fault == "profile")))
 
     def measure(stream, video, mask, warmup, iters):
         assert video is frames and (warmup, iters) == (32, 128)
@@ -412,12 +442,13 @@ def test_paired_requires_both_directions_and_static_replay(fault):
         fps = 224 if fault == "slow" and len(calls) == 3 else 226
         sync_debug = "off" if fault == "invalid_sync" else fault != "sync"
         return dict(fps=fps, ms_per_frame=1000 / fps, sync_debug=sync_debug,
+                    median_ms=4., p95_ms=5., median_fps=250., p95_fps=260.,
                     replays=127 if fault == "replay" else 128,
                     allocator_deltas={"allocation.all.allocated": int(fault == "alloc")})
 
     g = SimpleNamespace(_measure=measure, g62=SimpleNamespace(_bind=lambda fn, **_: fn),
                         _gate=lambda *_: None, _delta=lambda *_: None)
-    if fault in ("alloc", "sync", "invalid_sync", "state", "replay"):
+    if fault in ("alloc", "sync", "invalid_sync", "profile", "state", "replay"):
         with pytest.raises(RuntimeError, match="non-static"):
             runner._paired(g, eager, graph, frames, None, 32, 128, 225., state)
     else:
@@ -442,13 +473,21 @@ def test_active_carry_uses_state_only_and_replays_borrowed_outputs(monkeypatch):
 
         def __init__(self, model, *, dtype, cuda_graph, **kwargs):
             self._student, self.dtype, self.replays = model, dtype, 0
+            self.gdn2_gluon_calls, self.gdn2_wave6_calls = 2, 0
             self._graphs = [object() for _ in range(15)] if cuda_graph else []
             state = torch.zeros(1, 1, 1)
             buf = torch.zeros(1, 1, 16)
             bank = SimpleNamespace(L=1, L0=1, buf_k=buf, buf_v=buf, step=torch.arange(51, 65))
-            self._engine = SimpleNamespace(qm_state=state, _anchor_ptr_sig=state.data_ptr,
+            self._engine = SimpleNamespace(cfg=SimpleNamespace(kv_policy="fifo", asym_kv_mode="match_causal_full"),
+                                           qm_state=state, _anchor_ptr_sig=state.data_ptr,
                                            gdn2_states=dict.fromkeys(range(2), torch.ones(1)),
                                            kv_banks=dict.fromkeys(range(4), bank))
+
+            self._engines = (self._engine,)
+            self.logical_frames = 1
+
+        def _pointers_now(self):
+            return self._engine._anchor_ptr_sig()
 
         def output(self):
             state = self._engine.qm_state
@@ -566,17 +605,19 @@ def test_pinned_cpu_student_strict_load_smoke_and_frozen_qm_fails(tmp_path, monk
         del model
         hashes = runner.files_sha256(g, src, path)
         assert hashes["g63b"] == runner._G63B_SHA
+        assert hashes["run_g63b_eval"] == runner._sha(runner._LAB / "run_g63b_eval_vos_streaming.py")
         assert hashes["tests"] == hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
         assert hashes["module"] == runner._sha(runner._MODULE)
         assert hashes.items() >= g.g62._STAGE3_PINS.items()
         assert runner.main(["--ckpt", str(path), "--out-json", str(out), "--pr2i-root", str(src.parent),
                             "--min-fps-512", "231", "--min-fps-1024", "99", "--fail-on-gate"]) == 1
     assert calls == [(512, torch.bfloat16, 1, 231.), (1024, torch.bfloat16, 1, 99.),
-                     (512, torch.float32, 1, None), (128, torch.bfloat16, 2, None)]
+                     (512, torch.bfloat16, 1, 231.), (1024, torch.bfloat16, 1, 99.),
+                     (512, torch.float32, 1, None), (1024, torch.bfloat16, 2, None)]
     report = json.loads(out.read_text())
     assert all(row["passed"] for row in report["bench"].values())
     assert report["require_active_qm"] and not report["qm_active"]
-    assert not report["passed"] and report["version"] == "v4" and report["stale_sections"] == []
+    assert not report["passed"] and report["version"] == "v5" and report["stale_sections"] == []
     assert report["files_sha256"] == hashes and report["allow_live_repo"]
     cert = report["checkpoint"]
     assert cert["checkpoint_sha256"] == cert["eval_ckpt_sha256"] == hashes["checkpoint"] == runner._sha(path)
@@ -592,3 +633,173 @@ def test_pinned_cpu_student_strict_load_smoke_and_frozen_qm_fails(tmp_path, monk
 def test_certify_base_commit_and_g63b_sha():
     assert runner._G63B_SHA == runner._sha(runner._LAB / "g63b_pr2i_g62_128m_o1_cudagraph_fps_sm103.py")
     assert runner._G63B.startswith("093578e")
+
+
+@pytest.mark.parametrize("gluon,wave", [(0, 0), (1000, 1)])
+def test_bf16_dispatch_must_be_gluon(gluon, wave):
+    arm = SimpleNamespace(dtype=torch.bfloat16, gdn2_gluon_calls=gluon, gdn2_wave6_calls=wave,
+                          logical_frames=4, _engines=(None,))
+    with pytest.raises(RuntimeError, match="GDN2 dispatch"):
+        runner._dispatch(arm, arm)
+
+
+def test_trained_controller_policy_and_source_pin():
+    with runner._release(runner._source(None)) as g:
+        assert g._VERSION == "v3" and runner._VERSION == "v5"
+        assert g.FULL_CONTROLLER == dict(kv_policy="transformed_age_qual", quality_mode="occ_fg_conf",
+                                         min_commit_qual=.12, qm_prompt_alpha=.0625, qm_vis_gate=True,
+                                         ic2_dyn_decay=.94, ic2_slot_aligned=True, mf_delayed_rel=True,
+                                         pool_kv=True, zero_copy_kv=True)
+
+
+@pytest.mark.parametrize("api,counter", [
+    ("cuStreamSynchronize", "stream_syncs"),
+    ("cuStreamSynchronize_ptsz", "stream_syncs"),
+    ("cuCtxSynchronize", "device_syncs"),
+    ("cuEventSynchronize", "event_syncs"),
+])
+def test_driver_sync_inside_512_launch_trace(api, counter):
+    def event(name, start, end=None):
+        return SimpleNamespace(name=name, time_range=SimpleNamespace(start=start, end=end))
+
+    events = [event(runner._REPLAY_SCOPE, 1, 515), event(api, 0), event(api, 515)]
+    events.extend(event("cudaGraphLaunch", i) for i in range(2, 514))
+    assert runner._replay_counts(events, 512)["host_syncs"] == 0
+    events.append(event(api, 514))
+    counts = runner._replay_counts(events, 512)
+    assert counts[counter] == counts["host_syncs"] == 1
+
+
+def test_kineto_sync_records_include_driver_only_and_deduplicate_runtime():
+    def event(name, start, end):
+        return SimpleNamespace(name=name, time_range=SimpleNamespace(start=start, end=end))
+
+    trace = [event("Stream Sync", 0, 1), event(runner._REPLAY_SCOPE, 2, 20),
+             event("cudaGraphLaunch", 3, 4), event("cudaStreamSynchronize", 5, 10),
+             event("cuStreamSynchronize", 6, 9), event("Stream Sync", 7, 8),
+             event("Stream Sync", 11, 12), event("Context Sync", 13, 14),
+             event("Event Sync", 15, 16), event("Context Sync", 20, 21)]
+    counts = runner._replay_counts(trace, 1)
+    assert counts["host_syncs"] == 4 and counts["stream_syncs"] == 2
+    assert counts["event_syncs"] == counts["device_syncs"] == 1
+
+
+@pytest.mark.parametrize("arm", ["eager", "graph"])
+@pytest.mark.parametrize("gluon,wave", [(0, 0), (6, 0), (8, 1)])
+def test_dispatch_rejects_one_bad_arm(arm, gluon, wave):
+    streams = {name: SimpleNamespace(dtype=torch.bfloat16, logical_frames=4, _engines=(None,),
+                                     gdn2_gluon_calls=8, gdn2_wave6_calls=0) for name in ("eager", "graph")}
+    streams[arm].gdn2_gluon_calls = gluon
+    streams[arm].gdn2_wave6_calls = wave
+    with pytest.raises(RuntimeError, match=f"GDN2 dispatch failure in {arm}"):
+        runner._dispatch(**streams)
+
+
+@pytest.mark.parametrize("fault,reason", [
+    ("rms", "qm_state RMS"), ("quality", "nonfinite quality"), ("empty", "empty dynamic"),
+    ("drop_early", "empty dynamic KV history through 64"),
+    ("drop_middle", "empty dynamic KV history through 512"),
+    ("drop_late", "empty dynamic KV history through 2048"),
+    ("timestamp", "parity failed"), ("mask_logits", "nonfinite"), ("occ_logits", "nonfinite"),
+])
+def test_long_parity_rejects_matching_unhealthy_streams(fault, reason):
+    from gb300_speedup_lab.walnut_h4k4_lab import g63b_pr2i_g62_128m_o1_cudagraph_fps_sm103 as g
+
+    class Stream:
+        def reset(self, frame, mask):
+            self.replays = 0
+            banks = {i: SimpleNamespace(step=torch.ones(1, 1, dtype=torch.long),
+                                        valid=torch.ones(1, 1, dtype=torch.bool)) for i in range(4)}
+            self.fifo_step = banks[0].step
+            self._engine = SimpleNamespace(kv_banks=banks, cfg=SimpleNamespace(quality_mode="occ_fg_conf"),
+                                           qm_state=torch.ones(1, 1, 1), _last_q=torch.ones(1))
+
+        def step(self, frame):
+            self.replays += 1
+            bad = self.replays == 4
+            self._engine.qm_state.fill_(1e6 if bad and fault == "rms" else 1.)
+            self._engine._last_q.fill_(float("nan") if bad and fault == "quality" else 1.)
+            drop_at = {"drop_early": 4, "drop_middle": 65, "drop_late": 2047}.get(fault)
+            empty = fault == "empty" or self.replays == drop_at
+            for i, bank in self._engine.kv_banks.items():
+                bank.step.fill_(-1 if empty else 1 + int(bad and i == 3 and fault == "timestamp"))
+                bank.valid.fill_(not empty)
+            return {k: torch.tensor([float("inf") if bad and k == fault else 0.]) for k in g._LOGITS}
+
+    with pytest.raises(RuntimeError, match=reason):
+        runner._long_parity(g, Stream(), Stream(), [None] * 2049, None)
+
+
+@pytest.mark.parametrize("fault", [None, "simultaneous", "interleaved_aba", "staggered_prompt"])
+def test_k2_checks_each_schedule_against_independent_tracks(fault):
+    from gb300_speedup_lab.walnut_h4k4_lab import g63b_pr2i_g62_128m_o1_cudagraph_fps_sm103 as g
+
+    class Stream:
+        def __init__(self, role, objects=1):
+            self.role, self.resets = role, 0
+            self._engines = tuple(SimpleNamespace(qm_state=torch.zeros(1)) for _ in range(objects))
+            self._engine = e = self._engines[0]
+            e.kv_banks, e.dec_state = {}, SimpleNamespace()
+            e._prompt_area_t = e.phi0_in = e.m0_2ch_in = e.phi0_mid = e.m0_2ch_mid = None
+            e._anchor_ptr_sig = e.qm_state.data_ptr
+            e._materialize_prompt_kv = lambda: None
+            e._snapshot_mutable_state = lambda: [(e.qm_state, e.qm_state.clone())]
+            self._outputs = {k: torch.zeros(1, 1, objects) for k in g._LOGITS}
+
+        def reset(self, frame, mask):
+            self.resets += 1
+            self.step_idx = 0
+            for i, engine in enumerate(self._engines):
+                engine.qm_state.fill_(mask[0, i].item())
+            return self.step(frame)
+
+        def step(self, frame):
+            self.step_idx += 1
+            for i, engine in enumerate(self._engines):
+                engine.qm_state.add_(frame + self.step_idx)
+                for out in self._outputs.values():
+                    out[0, 0, i] = engine.qm_state[0]
+            if ((self.role == "pair" and fault == "simultaneous")
+                    or (self.role == "shared" and self.resets == 2 and fault == "interleaved_aba")
+                    or (self.role == "shared" and self.resets == 4 and fault == "staggered_prompt")):
+                if self.step_idx == 2:
+                    self._outputs["occ_logits"][..., -1] += 1
+            return self._outputs
+
+    args = (g, Stream("pair", 2), Stream("reference"), Stream("shared"), range(6), torch.tensor([[1., 9.]]))
+    if fault:
+        with pytest.raises(RuntimeError, match=f"{fault} isolation"):
+            runner._isolation(*args, delay=2)
+    else:
+        row = runner._isolation(*args, delay=2)
+        assert row["bitwise"] and row["delayed_prompt_frame"] == 2
+        assert all(row[f"{case}_max_abs"] == 0 for case in ("simultaneous", "interleaved_aba", "staggered_prompt"))
+
+
+def test_stream_case_requires_cold_eager_isolation(monkeypatch):
+    state = dict(total_bytes=1)
+    student = torch.nn.Linear(1, 1)
+    calls = []
+
+    def build(model, *, cuda_graph, **kwargs):
+        return SimpleNamespace(captured=cuda_graph, reset=lambda *_: None, step=lambda *_: None,
+                               close=lambda: None, state_breakdown=lambda: state)
+
+    def isolation(g, pair, reference, shared, frames, mask):
+        assert pair.captured == reference.captured == shared.captured
+        assert reference is not shared and shared is not pair
+        calls.append(shared.captured)
+        if not shared.captured:
+            raise RuntimeError("interleaved_aba isolation failed")
+
+    monkeypatch.setattr(runner, "_isolation", isolation)
+    monkeypatch.setattr(runner, "_arm_dispatch", lambda *_: {})
+    parity = dict(state_bytes=state, frames=64, replays=64, graph_count=15, persistent_reset=True,
+                  cross_video_max_abs=0., max_abs={"mask_logits": 0.}, qm_state_max_abs=0.)
+    g = SimpleNamespace(_SEED=1, _video=lambda *_: ((1, 2), 0),
+                        _parity=SimpleNamespace(__wrapped__=lambda *_: parity),
+                        g62=SimpleNamespace(_bind=lambda fn, **_: fn),
+                        build_pr2i_128m_o1_cudagraph_streamer=build)
+    with pytest.raises(RuntimeError, match="interleaved_aba isolation failed"):
+        runner._stream_case(g, student, 16, torch.bfloat16, objects=2)
+    assert calls == [True, False]

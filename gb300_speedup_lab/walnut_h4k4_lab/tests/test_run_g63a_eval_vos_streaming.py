@@ -158,7 +158,8 @@ def loader(ev, monkeypatch):
         return output
 
     def evaluate(argv):
-        assert ev.load_streaming_model("soup.pt", which="ema") is output
+        model, meta = ev.load_streaming_model("soup.pt", which="ema")
+        assert model is output[0] and meta["which"] == "ema"
 
     monkeypatch.setattr(ev, "load_streaming_model", native)
     monkeypatch.setattr(ev, "main", evaluate)
@@ -183,13 +184,14 @@ def test_install_mode_and_stats(ev, loader, monkeypatch, tmp_path, mode):
     runner.main([*flags, "--g63a-stats-json", str(path)])
     report = json.loads(path.read_text())
     assert report["mode"] == (mode or "bf16_exact") and report["models_loaded"] == 1
-    assert report["success"] and report["version"] == "v3"
+    assert report["success"] and report["version"] == "v4"
     if mode == "off":
         assert calls == report["leases"] == []
     else:
         assert calls == [(loader, dict(mode=mode or "bf16_exact", allow_live_repo=True,
                                        max_graphs=4, max_graph_batch=2, max_graph_vram_gib=48.0,
-                                       allow_cuda_graphs="auto", window=8))]
+                                       allow_cuda_graphs="auto", window=8,
+                                       enable_g1_streaming=True, enable_triton_objbank=False))]
         assert lease.closed and report["leases"] == [lease.stats()]
         assert (report["captures"], report["replays"]) == (2, 7)
 
@@ -522,8 +524,10 @@ def test_real_sharded_cli(ev, davis, gpu, tmp_path):
         assert sorted(p.name for p in out.iterdir()) == sorted(p.name for p in vanilla.iterdir())
         summary = _read(out / "summary.json")
         assert summary.keys() == reference.keys()
-        assert summary["config"].keys() == reference["config"].keys()
-        assert summary["config"]["config_hash"] == reference["config"]["config_hash"]
+        assert summary["config"].keys() == reference["config"].keys() | {"accelerator"}
+        opts, _ = runner._parse_args(["--g63a-mode", mode])
+        assert summary["config"]["accelerator"] == runner._provenance(opts)
+        assert summary["config"]["config_hash"] != reference["config"]["config_hash"]
         assert summary["config"]["cohort_verified"] and summary["config"]["merged_from_shards"] == 2
         if mode == "bf16_exact":
             for rank in range(2):
@@ -554,3 +558,47 @@ def test_run_g63a_v3_graph_policy_flags():
     ):
         with pytest.raises(SystemExit):
             runner._parse_args(bad_argv)
+
+
+def test_v4_g71c_flags_and_config_hash(ev, monkeypatch, tmp_path):
+    from gb300_speedup_lab.walnut_h4k4_lab import g63a_pr2i_w24_soup7_streaming_eval_accel_sm103 as g
+    from gb300_speedup_lab.walnut_h4k4_lab import g71c_teacher_g1_objbank_ic2_sm103 as ext
+
+    assert runner._VERSION == "v4"
+    installs = []
+    model = object()
+    native = {"which": "ema"}
+    monkeypatch.setattr(ev, "load_streaming_model", lambda: (model, native))
+
+    def install(target, **kwargs):
+        assert target is model
+        installs.append(kwargs)
+        return Lease()
+
+    monkeypatch.setattr(g, "install_pr2i_w24_streaming_eval_accel", install)
+    configs = []
+    for flags in ([], ["--no-g63a-g1-streaming"], ["--g63a-triton-objbank"],
+                  ["--g63a-mode=bf16_hyena"], ["--g63a-mode=fp8_fast"]):
+        opts, tail = runner._parse_args([*flags, "--img-size", "1024"])
+        assert tail == ["--img-size", "1024"]
+        report = dict(models_loaded=0)
+        with runner._hook_loader(ev, opts, report):
+            _, meta = ev.load_streaming_model()
+        assert native == {"which": "ema"}
+        identity = meta["accelerator"]
+        assert identity == report["accelerator"]
+        assert (identity["name"], identity["revision"]) == ("G63A", "v5.2")
+        assert identity["precision_mode"] == opts.g63a_mode
+        assert identity["source_sha256"] == _sha(g._MODULE)
+        assert identity["g71c_sha256"] == _sha(Path(ext.__file__))
+        assert identity["runner_sha256"] == _sha(_MODULE)
+        assert identity["enable_g1_streaming"] == installs[-1]["enable_g1_streaming"] == opts.g63a_g1_streaming
+        assert identity["enable_triton_objbank"] == installs[-1]["enable_triton_objbank"] == opts.g63a_triton_objbank
+        assert identity["enable_ic2_causal_guard"] is True
+        configs.append(dict(meta, config_hash=ev.compute_config_hash(meta)))
+    assert len({row["config_hash"] for row in configs}) == len(configs)
+    for rank in (0, 1):
+        shard = dict(config=configs[rank], shard_idx=rank, num_shards=2, object_records=[], total_forwards=0)
+        (tmp_path / f"shard_{rank}_of_2.objects.json").write_text(json.dumps(shard))
+    with pytest.raises(ValueError, match="Config hash mismatch"):
+        ev.merge_shard_outputs(tmp_path)

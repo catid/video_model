@@ -41,7 +41,7 @@ def isolate():
 
 
 def test_pin_and_release_policy(monkeypatch):
-    assert g._VERSION == "v4"
+    assert g._VERSION == "v5"
     assert g._COMMIT == "b920b5e87d2b0d5c9c77d8aea907c2b636063322"
     assert len(g.g62.verify_pr2i_stage3_hashes()) == 102
     assert g._SRC == _SRC
@@ -51,6 +51,15 @@ def test_pin_and_release_policy(monkeypatch):
     else:
         with pytest.raises(RuntimeError, match="disabled"):
             g._verify(False)
+    with monkeypatch.context() as versions:
+        for b in ("v2", "v3"):
+            for a in ("v4", "v5"):
+                versions.setattr(g.g63a, "_VERSION", a)
+                versions.setattr(g.g63b, "_VERSION", b)
+                g._verify()
+        versions.setattr(g.g63b, "_VERSION", "v4")
+        with pytest.raises(RuntimeError, match="incompatible"):
+            g._verify()
     original = g.g62.g57._sha
     monkeypatch.setattr(g.g62.g57, "_sha", lambda p: "0"*64 if p.name == "self_kd.py" else original(p))
     with pytest.raises(RuntimeError, match="SHA-256"):
@@ -121,7 +130,7 @@ def test_validity_and_void_match_g62():
     with g.install_g65_stage3_train_accel(teacher, student) as bridge:
         b = bridge(x, p, **kw)
         assert all(z[1].isfinite().all() for z in teacher.calls)
-        for key in ("loss", "hard_loss", "kd_loss", "writer_aux_loss"):
+        for key in ("hard_loss", "writer_aux_loss"):
             torch.testing.assert_close(getattr(a, key), getattr(b, key), atol=0, rtol=0)
         torch.testing.assert_close(a.teacher_mask_logits[:, :, 0], b.teacher_mask_logits[:, :, 0])
         assert torch.equal(teacher.calls[-1][0], x.repeat_interleave(2, 0))
@@ -289,7 +298,9 @@ def test_soup7_cpu_shared_stem_and_strict_export():
             ref = bridge._teacher_endpoint(x[:, :n], p)
             torch.testing.assert_close(out.teacher_mask_logits[:, i], ref[0], rtol=1e-4, atol=2e-5)
             torch.testing.assert_close(out.teacher_occ_logits[:, i], ref[1], rtol=1e-4, atol=2e-5)
-        assert out.endpoints.mask_gate.any()
+        # A diffuse teacher can agree on occupancy while soft IoU is below the ramp.
+        assert out.endpoints.occ_gate.any()
+        assert torch.equal(out.endpoints.mask_gate, out.endpoints.occ_gate & (out.endpoints.iou > .35))
         out.loss.backward()
         opt = bridge.make_optimizer()
         assert bridge.finish_step(opt).isfinite()
@@ -307,15 +318,38 @@ def test_endpoint_value_and_gradient(dtype):
     x, _, y = g.g62.procedural_batch(2, 64, 2, seed=7, device=device, occlusions=True)
     mask = x[:, :, :2].to(dtype).requires_grad_()
     occ = torch.zeros(y.shape[:3], device=device, dtype=dtype, requires_grad=True)
-    tm = y[:, 7::8].float() * 6 - 3
-    tm[0, 0, 1, 0, 0] = float("nan")
+    tm = y[:, 7::8].float() * 12 - 6
+    tm[0, 0, 1, 0, 2] = float("nan")
     to = torch.where(y[:, 7::8].any((-1, -2)), 4., -4.)
-    args = mask, occ, tm, to, y
-    a, b = g.g62.endpoint_kd_loss(*args), g._endpoint_kd(*args)
-    assert a.mask_gate.any() and (a.occ_gate & ~a.mask_gate).any()
-    for u, v in zip(a, b, strict=True):
+    # Dense non-contiguous ignore, fractional weights, and a nonfinite teacher.
+    ignore = torch.zeros_like(y)
+    ignore[..., :2] = True
+    weights = torch.tensor([.1, .25], device=device)
+    with patch.object(g.g62, "endpoint_kd_loss", side_effect=AssertionError("unfused")):
+        kd = g._endpoint_kd(mask, occ, tm, to, y, ignore_pixel_mask=ignore, sample_weights=weights)
+    assert kd.mask_gate.any() and not (kd.occ_gate & ~kd.mask_gate).any()
+    assert not kd.mask_gate[0, 0, 1]
+    from second_opt.vos.self_kd import SelfKDConfig, compute_self_kd_loss
+    cfg = SelfKDConfig(weight=1., mask_weight=1., occ_weight=0., band_balance=True)
+    ref_mask, ref_occ = [], []
+    # The native criterion excludes t=0. Invoke it on each endpoint with
+    # a dummy prompt so the two denominators remain independent.
+    for i, frame in enumerate((7, 15)):
+        ref_loss, _ = compute_self_kd_loss(
+            mask[:, [0, frame]], tm[:, [i, i]], y[:, [0, frame]], cfg=cfg,
+            ignore_pixel_mask=ignore[:, [0, frame]], sample_weights=weights,
+            sync_ddp_denoms=False)
+        ref_mask.append(ref_loss)
+        eligible = y[:, frame].any((-1, -2)) & tm[:, i].isfinite().all((-1, -2))
+        eff = weights[:, None] * eligible
+        bce = torch.nn.functional.binary_cross_entropy_with_logits(
+            occ[:, frame].float(), to[:, i].sigmoid(), reduction="none")
+        ref_occ.append((eff * bce).sum() / eff.sum().clamp_min(1e-6))
+    ref = torch.stack(ref_mask).float(), torch.stack(ref_occ).float()
+    for u, v in zip(ref, kd[:2], strict=True):
         torch.testing.assert_close(u, v, atol=1e-6, rtol=1e-5)
-    for u, v in zip(torch.autograd.grad(a.loss, (mask, occ)), torch.autograd.grad(b.loss, (mask, occ)), strict=True):
+    loss = (ref[0] + .1 * ref[1]).mean()
+    for u, v in zip(torch.autograd.grad(loss, (mask, occ)), torch.autograd.grad(kd.loss, (mask, occ)), strict=True):
         torch.testing.assert_close(u, v, atol=1e-7, rtol=1e-5)
     if device == "cuda":
         assert len(g.audit_sm103a()) >= 2
@@ -324,9 +358,7 @@ def test_endpoint_value_and_gradient(dtype):
 @pytest.mark.parametrize("teacher,student", [(1e8, 0.), (-1e8, 0.), (1e8, 2.), (-1e8, -2.),
                                                (1e8, -1e8), (-1e8, 1e8), (1e8, 1e8), (-1e8, -1e8)])
 def test_saturated_finite_mask_kl(teacher, student):
-    if not _GPU:
-        pytest.skip("GB300 required")
-    device, _ = g.g62._gb300()
+    device = "cuda" if _GPU else "cpu"
     s = torch.full((1, 2, 1, 17, 19), student, device=device, requires_grad=True)
     t = torch.full_like(s, teacher)
     kl, _ = g._MaskKL.apply(s, t, t > 0)
@@ -592,7 +624,7 @@ def test_unlabeled_endpoint_confidence_and_missing_targets(fill):
     device = "cuda" if _GPU else "cpu"
     shape = (8, 16, 2, 32, 64)
     mask = torch.zeros(shape, device=device, requires_grad=True)
-    occ = torch.full(shape[:3], -6., device=device, requires_grad=True)
+    occ = torch.full(shape[:3], -2., device=device, requires_grad=True)
     truth = torch.zeros_like(mask)
     truth[:, 7] = fill
     tm = torch.full_like(mask[:, 7::8], -4.)
@@ -893,3 +925,409 @@ def test_nccl_veto_rank_one_only(injected):
                                               allow_nan=False), flush=True)
     finally:
         dist.destroy_process_group()
+
+
+def test_staircase_defaults_and_scoped_repair_hook():
+    from contextlib import ExitStack
+    from unittest.mock import MagicMock
+    from gb300_speedup_lab.walnut_h4k4_lab import (
+        g29_128m_fp8_staircase_and_fast_teacher_v2_sm103 as g29,
+        g52_pr2g_stage3_live_kd_sm103 as g52,
+    )
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), tiny()) as bridge:
+        assert not bridge.use_fp8_staircase and not bridge.unlabeled_kd_gate
+        assert not any(bridge.staircase_stats().values())
+        bridge._g29_stats = dict.fromkeys(g._STAIR_STATS, 2)
+        with bridge._count_stairs():
+            bridge._g29_stats["stair_bf16_fwd"] += 1
+            bridge._g29_stats["stair_bf16_bwd"] += 1
+        assert bridge.stats["stair_bf16_fwd"] == bridge.stats["stair_bf16_bwd"] == 1
+        assert bridge.stats["stair_fallback"] == 0
+    with pytest.raises(TypeError, match="use_fp8_staircase"):
+        g.install_g65_stage3_train_accel(ProbeTeacher(), tiny(), use_fp8_staircase=1)
+    raw = tiny()
+    counters = torch.zeros(4, dtype=torch.int64)
+    kernel = MagicMock()
+    with patch.object(g.g61, "install_pr2i_production_stack"), patch.object(g52, "_decoder_scope"), \
+            patch.object(g29, "install_g29_student") as install, \
+            patch.object(g29, "_g29_stair_repair_flags_kernel", MagicMock(), create=True), \
+            patch.object(g29, "_g29_stair_repair_kernel", kernel, create=True):
+        with ExitStack() as stack:
+            g._install_student(stack, raw, True)
+            install.assert_called_once_with(raw, use_fp8_staircase=False, enable_strict_causal_guard=True)
+            assert g29._g29_stair_repair_kernel is kernel
+        with ExitStack() as stack:
+            g._install_student(stack, raw, True, use_fp8_staircase=True, repair_counts=counters)
+            assert install.call_args.kwargs["use_fp8_staircase"]
+            # Prefix 0 includes registers. Prefix 1 has a NaN only. Prefix 2
+            # has dS overflow on both heads with a simultaneous LSE hit on one.
+            flags = torch.tensor([[1, 0, 1], [0, 1, 1]], dtype=torch.int32)
+            lse = torch.zeros(2, 14)
+            lse[0, 0], lse[0, 10], lse[1, 9] = -75., 76., float("nan")
+            with patch.object(torch.Tensor, "item", side_effect=AssertionError("sync")), \
+                    patch.object(torch.Tensor, "tolist", side_effect=AssertionError("sync")):
+                g29._g29_stair_repair_flags_kernel[(3, 2)](lse, None, None, flags, 14, 2, 4, BLOCK=256)
+                for kv in (False, True):
+                    g29._g29_stair_repair_kernel[(4, 2, 3)](
+                        flags, *([None] * 13), 14, 12, 2, 4, 6, 3, .1, KV=kv)
+            assert counters.tolist() == [4, 2, 2, 6 * 6 + 4 * 9 + 2 * 4 * 12]
+        assert g29._g29_stair_repair_kernel is kernel
+
+
+def test_band_balance_ramp_agreement_and_fractional_denominator():
+    device = "cuda" if _GPU else "cpu"
+    s = torch.zeros((3, 16, 1, 1, 8), device=device, requires_grad=True)
+    occ = torch.zeros(s.shape[:3], device=device, requires_grad=True)
+    y = torch.ones_like(s, dtype=torch.bool)
+    y[..., 4:] = False
+    ignore = torch.zeros_like(y)
+    ignore[..., -1] = True
+    p = torch.tensor([[.99, .99, .99, .20, .4, .05, .05, .99],
+                      [.99, .99, .99, .99, .4, .05, .05, .99],
+                      [.25, .25, .25, .25, .4, .05, .05, .99]], device=device)
+    tm = p.logit()[:, None, None, None].expand(-1, 2, -1, -1, -1)
+    to = torch.ones_like(occ[:, 7::8])
+    sw = torch.tensor([.1, .2, .3], device=device)
+    kd = g._endpoint_kd(s, occ, tm, to, y, ignore_pixel_mask=ignore, sample_weights=sw)
+    assert kd.mask_gate[:, 0, 0].tolist() == [True, True, False]
+    assert kd.occ_gate.all()
+    torch.testing.assert_close(kd.iou[:, 0, 0], p[:, :4].sum(1) / 4.5)
+    grad, = torch.autograd.grad(kd.mask_kl[0], s)
+    assert not grad[:, 15].any() and not grad[2].any()
+    assert not grad[0, 7, 0, 0, 3] and not grad[..., -1].any()
+    ramps = ((p[:, :4].sum(1) / 4.5 - .35) / .35).clamp(0, 1)
+    eff = ramps * sw
+    # Uncertain background at index 4 is ROI. The two far pixels split the other half.
+    expected = 2 * (.5 - (p.logit() / 2).sigmoid()) * (eff / eff.sum())[:, None]
+    expected[0, 3] = 0
+    expected[0, :5] *= .5 / 4
+    expected[1, :5] *= .5 / 5
+    expected[:, 5:7] *= .5 / 2
+    expected[:, 7] = 0
+    torch.testing.assert_close(grad[:, 7, 0, 0], expected)
+
+
+@pytest.mark.parametrize("labeled", [False, True])
+def test_absent_guard_and_unknown_override(labeled):
+    s = torch.zeros(4, 16, 1, 2, 2, requires_grad=True)
+    o = torch.zeros(s.shape[:3], requires_grad=True)
+    with torch.no_grad():
+        o[1] = -8
+    y = torch.zeros_like(s, dtype=torch.bool)
+    tm = torch.full_like(s[:, 7::8], -5.)
+    to = torch.full_like(o[:, 7::8], -4.)
+    to[2] = torch.logit(torch.tensor(.121 if labeled else .051))
+    unknown = torch.zeros(s.shape[:2], dtype=torch.bool)
+    unknown[3] = True
+    labels = torch.full_like(unknown, labeled)
+    kd = g._endpoint_kd(s, o, tm, to, y, label_valid_mask=labels, unlabeled_kd_gate=True,
+                        unknown_void_frames=unknown)
+    assert kd.occ_gate[:, 0, 0].tolist() == [True, False, False, False]
+    assert not kd.mask_gate.any()
+    ds, do = torch.autograd.grad(kd.loss, (s, o))
+    assert not ds.any() and not do[1:].any() and do[0, 7] > 0
+    assert g.OCC_ABS_MAX == .12
+    if labeled:
+        to[2] = torch.logit(torch.tensor(.119))
+        kd = g._endpoint_kd(s, o, tm, to, y, unknown_void_frames=unknown)
+        assert kd.occ_gate[2].all()
+
+
+@pytest.mark.parametrize("labeled", [True, False])
+@pytest.mark.parametrize("veto", ["unknown_void_frames", "target_vanished"])
+def test_endpoint_veto_no_kd_or_hard_gradient(labeled, veto):
+    x, p, y = g.g62.procedural_batch(1, 64, 2, seed=107)
+    unknown = torch.zeros(1, 16, dtype=torch.bool)
+    unknown[:, 7::8] = True
+    labels = torch.ones_like(unknown)
+    labels[:, 7::8] = labeled
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), tiny(), unlabeled_kd_gate=True) as bridge:
+        out = bridge(x, p, target_masks=y, label_valid_mask=labels, **{veto: unknown})
+        assert out.kd_loss == 0 and not out.endpoints.occ_gate.any() and not out.endpoints.mask_gate.any()
+        for term in (out.hard_loss, out.kd_loss):
+            grads = torch.autograd.grad(term, (out.mask_logits, out.occ_logits), retain_graph=True)
+            assert all(torch.count_nonzero(d[:, 7::8]) == 0 for d in grads)
+
+
+def test_repair_kernel_accumulates_across_tiles_and_launches():
+    import subprocess
+    import sys
+
+    script = """
+import torch
+from gb300_speedup_lab.walnut_h4k4_lab import g65_pr2i_g62_stage3_train_accel_sm103 as g
+flags = torch.zeros((90, 3), dtype=torch.int32)
+flags[0, 0] = flags[0, 2] = flags[-1, 1] = flags[-1, 2] = 1
+lse = torch.zeros(90, 14)
+lse[0, 0], lse[0, 10], lse[-1, 9] = -75., 76., float("nan")
+counters = torch.arange(4, dtype=torch.int64)
+for i in range(2):
+    g._g65_repair_counts[(1,)](flags, lse, counters, flags.numel(), 3, 14, 2, 4, 6, 3, BLOCK=256, num_warps=1)
+    assert counters.tolist() == [4*(i+1), 1+2*(i+1), 2+2*(i+1), 3+168*(i+1)]
+"""
+    subprocess.run([sys.executable, "-B", "-c", script], check=True, timeout=60,
+                   env=dict(os.environ, CUDA_VISIBLE_DEVICES="", TRITON_INTERPRET="1"))
+
+
+def test_offline_sm103a_dense_kl_and_repair_spills():
+    """Compile and assemble without opening a CUDA device."""
+    from triton.backends.compiler import GPUTarget
+    from triton.compiler import ASTSource
+    audit = g.g62._bind(g.g63b._audit_ptx, _WORK=Path(os.environ.get("TRITON_CACHE_DIR", g._WORK)))
+
+    def assemble(kernel, signature, constants):
+        args = dict(zip(kernel.arg_names, signature, strict=True))
+        attrs = {(i,): [["tt.divisibility", 16]] for i, arg in enumerate(signature) if arg.startswith("*")}
+        src = ASTSource(kernel, args, constexprs=constants, attrs=attrs)
+        obj = g.triton.compile(src, target=GPUTarget("cuda", 103, 32), options={"num_warps": 1})
+        report = audit(obj.name, obj.asm["ptx"])
+        assert set(report["by_mode"]) == {"O3", "RA2", "RUL2"}
+        for row in report["by_mode"].values():
+            assert row["stack_B"] == row["spill_stores_B"] == row["spill_loads_B"] == 0
+
+    for size in (512, 1024):
+        for dtype in ("*fp32", "*bf16"):
+            inputs = [dtype, "*fp32", "*u1", "*u1"]
+            constants = dict(N=size**2, BLOCK=256)
+            assemble(g._g65_kl_fwd, inputs + ["*fp32", "*u1", "*fp64", "constexpr", "constexpr"], constants)
+            assemble(g._g65_kl_bwd, inputs + ["*u1", "*fp32", dtype, "constexpr", "constexpr"], constants)
+    assemble(g._g65_repair_counts, ["*i32", "*fp32", "*i64"] + ["i32"] * 7 + ["constexpr"],
+             dict(BLOCK=256))
+
+
+def test_fp64_iou_boundary_disables_mask_loss_and_gradient():
+    # Ten foreground pixels give 3.5 + 5.79 ULPs of intersection.
+    # A background pixel adds 4.22 ULPs to the union of 10. Each tiny
+    # contribution rounds toward the even 6 or 4 ULPs in FP32 regardless
+    # of the reduction tree. The other probabilities are exactly 0, .5, 1.
+    logits = torch.tensor([100., 100., 100., 0., -13.4931043, *([-100.] * 5), -12.4231045])
+    tm = logits.expand(1, 2, 1, 1, -1).contiguous()
+    s = torch.ones(1, 16, 1, 1, logits.numel(), requires_grad=True)
+    o = torch.zeros(s.shape[:3])
+    truth = torch.ones_like(s, dtype=torch.bool)
+    truth[..., -1] = False
+    p = tm.sigmoid()
+    gt = truth[:, 7::8]
+    inter, union = p * gt, torch.where(gt, 1., p)
+    iou32 = inter.sum(-1) / union.sum(-1)
+    iou64 = inter.double().sum(-1) / union.double().sum(-1)
+    assert (iou32 > .35).all() and (iou64 < .35).all()
+    kd = g._endpoint_kd(s, o, tm, torch.ones_like(o[:, 7::8]), truth)
+    assert not kd.mask_gate.any() and torch.equal(kd.mask_kl, torch.zeros(2))
+    assert not torch.autograd.grad(kd.mask_kl.sum(), s)[0].any()
+
+
+@pytest.mark.parametrize("mode", ["g62", *g._MODES])
+def test_benchmark_loads_clean_student_before_bridge(mode):
+    from gb300_speedup_lab.walnut_h4k4_lab import g54_stage3_student_writer_aux_live_kd_sm103 as g54
+    raw = tiny()
+    expected = {name: torch.ones_like(t) for name, t in raw.state_dict().items()}
+    with patch.object(g54, "build_student", return_value=raw), patch.object(g, "_student", return_value=raw), \
+            patch.object(torch, "load", return_value={"model_state_dict": expected}) as load, \
+            patch.object(g.g62, "build_pr2i_realsoup_stage3_bridge") as baseline, \
+            patch.object(g, "build_g65_stage3_train_accel_bridge") as accelerated:
+        g._make(ProbeTeacher(), 512, mode, False, student_ckpt=g._S2_STUDENT)
+        assert load.call_args.args[0] == g._S2_STUDENT
+        assert raw._g65_student_binding == dict(student_ckpt=str(g._S2_STUDENT),
+                                                student_ckpt_sha256=g._S2_STUDENT_SHA256)
+        assert (baseline if mode == "g62" else accelerated).call_args.args[1] is raw
+        torch.testing.assert_close(raw.state_dict(), expected)
+
+
+@pytest.mark.parametrize("manual", [False, True])
+def test_backward_only_staircase_fallback(manual):
+    x, p, y = g.g62.procedural_batch(1, 64, 2, seed=71)
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), tiny()) as bridge:
+        bridge._g29_stats = dict.fromkeys(g._STAIR_STATS, 7)
+
+        def fallback(grad):
+            bridge._g29_stats["stair_bf16_bwd"] += 1
+            bridge._g29_stats["stair_fallback"] += 1
+
+        with next(bridge.student.parameters()).register_hook(fallback):
+            if manual:
+                out = bridge(x, p, target_masks=y)
+                assert bridge.stats["stair_fallback"] == 0
+                out.loss.backward()
+            else:
+                bridge.train_step(x, p, target_masks=y, optimizer=bridge.make_optimizer())
+        stats = bridge.staircase_stats()
+        assert stats["stair_bf16_fwd"] == 0
+        assert stats["stair_bf16_bwd"] == stats["stair_fallback"] == 1
+
+
+def test_checkpoint_pin_and_actual_file(tmp_path):
+    path = tmp_path / "student.pt"
+    torch.save(tiny().state_dict(), path)
+    raw = g._load_student(tiny(), path)
+    row = dict(**raw._g65_student_binding, engines=dict(stair_fallback=0))
+    assert row["student_ckpt_sha256"] == g._sha(path)
+    g._check_benchmark_row(row, require_s2=False)
+    for binding in (None, raw._g65_student_binding):
+        with pytest.raises(RuntimeError, match="unexpected S2"):
+            g._check_benchmark_row(row, binding)
+    with patch.object(g, "_S2_STUDENT", path), pytest.raises(RuntimeError, match="unexpected S2"):
+        g._load_student(tiny(), path)
+    path.write_bytes(b"changed")
+    with pytest.raises(RuntimeError, match="student_ckpt_sha256"):
+        g._check_benchmark_row(row)
+    path.unlink()
+    with pytest.raises(RuntimeError, match="existing student_ckpt"):
+        g._check_benchmark_row(row)
+
+
+def test_pgscand_only_counts_direct_and_kswapd():
+    vmstat = "pgscan_kswapd 42\npgscan_direct 3\npgscan_direct_throttle 7\npgscan_file 500\n"
+    with patch.object(Path, "read_text", return_value=vmstat):
+        assert g._pgscand() == 45
+
+
+def _synthetic_section(world, path, limits):
+    eager = g._DDP_WARMUP if world == 2 else g._SINGLE_WARMUP
+    warmup, iters = eager + 1, 100
+    binding = g._student_binding(path)
+    metrics = dict.fromkeys(g._FIELDS, 1.)
+    logits = dict(mean_abs=0., rmse=0., max_abs=0.)
+    parity = dict(student_gradient_cosine=1., gradient_tensors=1, metrics=metrics,
+                  abs_delta=dict.fromkeys(g._FIELDS, 0.), teacher_mask_logits=logits, teacher_occ_logits=logits)
+
+    def measure(teacher, size, mbs, mode, warmup, iters, *, student_ckpt, **kwargs):
+        assert student_ckpt == path
+        chunks = mbs // math.gcd(mbs, g._teacher_cap(size, mbs))
+        engines = dict(stair_fallback=0, captures=1, replays=chunks * (warmup + iters),
+                       train_captures=1, train_replays=warmup + iters - eager,
+                       checkpoint_calls=warmup if g._use_checkpoint("auto", size, mbs) else 0)
+        ms = 10000. if mode == "g62" else limits.get((size, mbs), 1.)
+        common = dict(**binding, graph_breaks=0, step_ms=[ms] * iters, startup_s=14.9, pgscand_delta=0,
+                      engines=engines if mode != "g62" else dict(stair_fallback=0), parity=parity)
+        ranks = [dict(**common, rank=i, sync_max_abs=0., accelerated=mode != "g62",
+                      compiled_regions=[] if mode == "g62" else list(g._DDP_REGIONS)) for i in range(world)]
+        return dict(**common, mode=mode, hw=size, frames=16, mbs=mbs, world_size=world, warmup=warmup, iters=iters,
+                    ranks=ranks if world == 2 else None, ms_per_step=ms, clips_per_s=1000*world*mbs/ms, peak_vram_gib=1.,
+                    offload_gib=kwargs.get("offload", 0), metrics=[metrics] * (warmup + iters),
+                    stages=["teacher_t8_fwd", "teacher_t16_fwd", "student_fwd", "student_bwd",
+                            "q4_loss", "g54_writer_aux", "self_kd", "optimizer"])
+
+    with patch.object(g, "_measure", measure):
+        cases = {f"{s}:16_mbs{b}": dict(g._bench_case(None, s, b, warmup, iters, distributed=world == 2,
+                                                     student_ckpt=path), reducer_warnings=0) for s, b in g._CASES}
+    return dict(**binding, cases=cases, warmup=warmup, iters=iters, max_mbs=g._rollup(cases))
+
+
+def test_validate_rejects_consistent_seven_byte_non_s2_report(tmp_path):
+    path = tmp_path / "student.pt"
+    path.write_bytes(b"student")
+    binding = g._student_binding(path)
+    digest = binding["student_ckpt_sha256"]
+    assert path.stat().st_size == 7 and digest != g._S2_STUDENT_SHA256
+
+    def rank(i, static):
+        steps = g._DDP_WARMUP + 3 if static else 4
+        regions = list(g._DDP_REGIONS) if static else []
+        parity = dict(loss_abs_delta=0., student_gradient_cosine=1., writer_aux_gradient_cosine=1.)
+        return dict(**binding, rank=i, world_size=2, hw=512, frames=16, gpu_index=1, gpu="GB300",
+                    hostname=g._HOSTS[i][0], address=g._HOSTS[i][1], backend="nccl", accelerated=True,
+                    optimize_ddp=False, static_graph=static, writer_static_graph=static, shape_change_fallback=static,
+                    steps=steps, grad_accum=1 if static else 2, no_sync_steps=0 if static else steps,
+                    compiled_regions=regions, unique_graphs=len(regions), sync_max_abs=0., graph_breaks=0,
+                    reducer_warnings=0, engines=dict(stair_fallback=0, train_captures=int(static),
+                                                    train_replays=2 if static else 0),
+                    metrics=[{}] * (steps if static else 2 * steps), replay_parity=parity,
+                    accumulation_parity=dict(**parity, reference_mbs=2, microbatch=1, grad_accum=2,
+                                             grad_norm_relative_error=0.))
+
+    ddp = _synthetic_section(2, path, {})
+    ddp.update(backend="nccl", world_size=2, reducer_warnings=0, target_speedup=g._DDP_TARGET,
+               min_gradient_cosine=g._MIN_COSINE, compiled_regions=list(g._DDP_REGIONS), checkpoint_large_blocks="auto",
+               min_speedup=min(c["summary"][m]["speedup"] for c in ddp["cases"].values() for m in g._MODES),
+               ranks=[rank(i, True) for i in range(2)], accumulation_ranks=[rank(i, False) for i in range(2)])
+    probe = dict(future_frame_max_abs=0., future_frame_grad_max_abs=0., endpoint_grad_max_abs=1.)
+    smoke = dict(**binding, graph_breaks=0, accelerated=True, unique_graphs=len(g._REGIONS), steps=2,
+                 engines=dict(stair_fallback=0), causality=dict(t7=probe, t15=probe),
+                 export=dict(extra_tensors=0, bitwise_max_abs=0., build_vos_model_strict=True, eval_vos_streaming_strict=True))
+    stats = dict(registers=1, stack_B=0, spill_loads_B=0, spill_stores_B=0)
+    audit = [dict(kernel=k, atomics=0, div64=0, pred_barriers=0, target="sm_103a",
+                  by_mode=dict.fromkeys(("O3", "RA2", "RUL2"), stats)) for k in ("_g65_kl_fwd", "_g65_kl_bwd")]
+    bench = _synthetic_section(1, path, {})
+    bench.update(gpu_index=1, capability=[10, 3], gpu="GB300", smoke=dict.fromkeys(g._MODES, smoke), audit_sm103a=audit,
+                 compile_scope=dict(backend="inductor", mode="default", dynamic=False, fullgraph=True,
+                                    optimize_ddp=True, regions=list(g._REGIONS)))
+    gate = dict(**binding, passed=True, summary="1 passed")
+    report = dict(**binding, files_sha256=dict(student_ckpt=digest), stale_sections=[], version=g._VERSION,
+                  commit=g._COMMIT, wave=g._WAVE, source=str(g._SIM / "src"), checkpoint=str(g.SOUP7),
+                  pytest_cpu=gate, pytest_gpu1=gate, ddp=ddp, bench=bench)
+    bench["speedups"] = g._speedups(report)
+    with patch.object(g, "files_sha256", return_value=report["files_sha256"]):
+        # Prove the rest of the report passes when the fixture digest is the expected one.
+        with patch.object(g, "_S2_STUDENT_SHA256", digest):
+            assert g._validate(report) is report
+        with pytest.raises(RuntimeError, match="unexpected S2 student_ckpt_sha256"):
+            g._validate(report)
+
+
+@pytest.mark.parametrize("world", [1, 2])
+def test_validate_cases_requires_trained_student_and_zero_fallback(world, tmp_path, monkeypatch):
+    path = tmp_path / "student.pt"
+    path.write_bytes(b"student")
+    binding = g._student_binding(path)
+    monkeypatch.setattr(g, "_S2_STUDENT_SHA256", binding["student_ckpt_sha256"])
+    limits = {(512, 12): 1200., (1024, 4): 2600.}
+    section = _synthetic_section(world, path, limits)
+    g._validate_cases(section, world)
+    with patch.dict(section, iters=1), pytest.raises(RuntimeError, match="100 post-warmup"):
+        g._validate_cases(section, world)
+    for key in limits:
+        with patch.dict(limits, {key: 5000.}), pytest.raises(RuntimeError, match="ms_per_step"):
+            g._validate_cases(_synthetic_section(world, path, limits), world)
+    case = section["cases"]["1024:16_mbs4"]
+    other = tmp_path / "other.pt"
+    other.write_bytes(b"another checkpoint")
+    alternate = g._student_binding(other)
+    with patch.dict(section, alternate), pytest.raises(RuntimeError, match="student_ckpt"):
+        g._validate_cases(section, world, binding)
+    rows = [case["forward"]["g62"], case["reverse"]["fp8_fast"]]
+    rows.append(case["profile"] if world == 1 else rows[1]["ranks"][1])
+    for arm in rows:
+        for change in (dict(student_ckpt=None), alternate, dict(student_ckpt_sha256=""),
+                       dict(student_ckpt_sha256="x"*64), dict(student_ckpt_sha256="0"*64)):
+            with patch.dict(arm, change), pytest.raises(RuntimeError, match="student_ckpt"):
+                g._validate_cases(section, world)
+        for field, value in (("startup_s", 20.), ("startup_s", 15.), ("pgscand_delta", 1)):
+            with patch.dict(arm, {field: value}), pytest.raises(RuntimeError, match=field):
+                g._validate_cases(section, world)
+        with patch.dict(arm["engines"], stair_fallback=1), pytest.raises(RuntimeError, match="staircase fallback"):
+            g._validate_cases(section, world)
+        with patch.dict(arm["engines"]), pytest.raises(RuntimeError, match="staircase fallback"):
+            del arm["engines"]["stair_fallback"]
+            g._validate_cases(section, world)
+
+
+def test_benchmark_rejects_staircase_fallback():
+    g._check_staircase({"stair_fallback": 0})
+    with pytest.raises(RuntimeError, match="staircase fallback"):
+        g._check_staircase({"stair_fallback": 1})
+
+
+@pytest.mark.parametrize("veto", ["target_vanished", "unknown_void_frames"])
+def test_unlabeled_veto_blocks_positive_and_absent_pseudo_labels(veto):
+    s = torch.zeros(1, 16, 1, 2, 2, requires_grad=True)
+    o = torch.zeros(s.shape[:3], requires_grad=True)
+    tm = torch.full_like(s[:, 7::8], 5.)
+    tm[:, 1] = -5.
+    to = tm[..., 0, 0]
+    labels = torch.zeros(s.shape[:2], dtype=torch.bool)
+    args = (s, o, tm, to, torch.zeros_like(s, dtype=torch.bool))
+    options = dict(label_valid_mask=labels, unlabeled_kd_gate=True)
+    control = g._endpoint_kd(*args, **options)
+    assert control.occ_gate.all() and control.mask_gate[:, 0].all()
+    kd = g._endpoint_kd(*args, **options, **{veto: ~labels})
+    assert kd.loss.item() == 0.
+    assert all(not grad.any() for grad in torch.autograd.grad(kd.loss, (s, o)))
+
+
+@pytest.mark.parametrize("args", [[], ["--student-ckpt", "override.pt"]])
+def test_benchmark_cli_student_checkpoint(args):
+    with patch.object(g.sys, "argv", ["g65", "--bench", *args]), patch.object(g, "benchmark") as bench:
+        g.main()
+    assert bench.call_args.kwargs["iters"] == 100
+    assert bench.call_args.kwargs["student_ckpt"] == (Path("override.pt") if args else g._S2_STUDENT)

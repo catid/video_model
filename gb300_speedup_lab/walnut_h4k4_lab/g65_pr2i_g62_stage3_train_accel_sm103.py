@@ -1,4 +1,4 @@
-"""Wave G65-PR2I-G62-Stage3-Train-Accel-SM103 v4.
+"""Wave G65-PR2I-G62-Stage3-Train-Accel-SM103 v5.
 
 Put PR-2J-v7 src on PYTHONPATH. For NCCL graph replay, create both reducers
 on one non-default stream. The bridge retains that stream for train_step.
@@ -31,18 +31,24 @@ larger. True and False override the automatic policy.
 
 Use context_frame_mask for decoded slots and label_valid_mask for annotations.
 An internal missing annotation preserves all finite RGB. unlabeled_kd_gate
-enables high-confidence teacher targets there. hard_gt_only selects Q4
+enables high-confidence teacher targets there. Explicit unknown_void_frames
+and target_vanished veto both hard and teacher supervision. hard_gt_only selects Q4
 alone. An optional zero-argument ema_callback runs after accepted updates.
 train_step reports step_vetoed and cumulative vetoed_steps. finish_step
 keeps its scalar norm return and publishes the decision on the bridge.
+
+The student uses G28-A2 BF16 physical staircase attention by default.
+use_fp8_staircase=True enables G29 FP8 and device-side repair counters.
+Call bridge.staircase_stats() at a logging boundary to read these counters.
 
 The frozen teacher must stay immutable during a lease. The graph owns only
 one shape at a time. No video features survive as inputs to the next call.
 
 The release CLI uses --ddp --rank 0 on gemini1 and --ddp --rank 1 on
 gemini2, each with only GPU 1 visible. --bench runs the single-GPU arm.
+Both use the clean S2 student by default. --student-ckpt overrides its path.
 Use three warmups for one GPU and at least twelve for DDP, including
-the first graph replay. Time three steps per execution order by default.
+the first graph replay. Certification requires at least 100 timed steps per execution order.
 """
 from __future__ import annotations
 
@@ -57,6 +63,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import socket
 import statistics
 import sys
@@ -71,7 +78,7 @@ import triton.language as tl
 from torch.nn.parallel import DistributedDataParallel as DDP
 
 _WAVE = "G65-PR2I-G62-Stage3-Train-Accel-SM103"
-_VERSION = "v4"
+_VERSION = "v5"
 _COMMIT = "b920b5e87d2b0d5c9c77d8aea907c2b636063322"
 _MODULE = Path(__file__).resolve()
 _TESTS = _MODULE.parent / "tests" / ("test_" + _MODULE.name)
@@ -83,6 +90,10 @@ BENCH_JSON = _ROOT / "walnut_h4k4_runs/g65_pr2i_g62_stage3_train_accel_gb300_ben
 _MODES = ("bf16_exact", "fp8_fast")
 _CASES = ((512, 4), (512, 8), (512, 12), (1024, 2), (1024, 4))
 _SEED = 5900
+_S2_STUDENT = _ROOT / "cache/g71_refs/s2_student_clean_final.pt"
+_S2_STUDENT_SHA256 = "99045cd6f63303cec2a6916dc6a5b97b2a1d60f7f6e8d479039683ae3c84f1b7"
+_MIN_ITERS = 100
+_STEP_LIMIT_MS = {(512, 12): 1200., (1024, 4): 2600.}
 _MIN_COSINE = .999
 _DDP_TARGET = 1.25
 # DDP samples CUDA timing events for its first ten iterations. Run one
@@ -121,7 +132,8 @@ def _sm103(device):
 
 
 def _verify(allow_live_repo=True):
-    if ((g62._COMMIT, g62._VERSION, g61._VERSION, g63b._VERSION) != (_COMMIT, "v1", "v2", "v2")
+    if ((g62._COMMIT, g62._VERSION, g61._VERSION) != (_COMMIT, "v1", "v2")
+            or g63b._VERSION not in ("v2", "v3")
             or g63a._VERSION not in ("v4", "v5")):
         raise RuntimeError("incompatible Stage-3 release")
     g62.verify_pr2i_stage3_hashes(_COMMIT, allow_live_repo=allow_live_repo)
@@ -144,45 +156,70 @@ _init_bridge = g62._bind(g59.CausalEndpointStage3Bridge.__init__, g57=_Stage3, _
 
 # Each program owns one disjoint tile. A small deterministic reduction
 # across tiles precedes gating so neither endpoint borrows the other's
-# denominator. The backward recomputes two sigmoids instead of saving maps.
+# denominator. Backward recomputes the pixel gates instead of saving maps.
 _PTX = {}
 
 
+OCC_ABS_MAX = 0.12
+
+
 @triton.jit
-def _g65_kl_fwd(S, T, Y, Partial, N: tl.constexpr, BLOCK: tl.constexpr):
+def _pixel_bands(S, T, Y, Ignore, idx, inside, missing):
+    s = tl.load(S + idx, inside, 0.).to(tl.float32)
+    t = tl.load(T + idx, inside, 0.).to(tl.float32)
+    y = tl.load(Y + idx, inside, 0.).to(tl.float32)
+    valid = inside & (missing | ((y >= -0.5) & (y <= 1.5)))
+    if Ignore is not None:
+        valid = valid & ~tl.load(Ignore + idx, inside, 0).to(tl.int1)
+    gt = valid & ~missing & (y > 0.5)
+    finite = tl.abs(t) < float("inf")
+    p = tl.sigmoid(t)
+    agree = tl.where(gt, p, 1. - p)
+    keep = valid & finite & (tl.abs(s) < float("inf")) & (missing | (agree >= 0.25))
+    # An opt-in unlabeled row has no GT bands. Use a single full-frame mean.
+    roi = keep & ~missing & (gt | ((p > 0.15) & (p < 0.85)))
+    return s, t, valid, gt, finite, p, roi, keep & ~roi
+
+
+@triton.jit
+def _g65_kl_fwd(S, T, Y, Ignore, Weights, Missing, Partial, N: tl.constexpr, BLOCK: tl.constexpr):
     tile = tl.program_id(0)
     row = tl.program_id(1)
     j = tile * BLOCK + tl.arange(0, BLOCK)
-    idx = row * N + j
-    s = tl.load(S + idx, j < N, 0.).to(tl.float32) * 0.5
-    t = tl.load(T + idx, j < N, 0.).to(tl.float32)
-    truth = tl.load(Y + idx, j < N, 0).to(tl.int1)
-    pred = t > 0.
-    bad = (t != t) | (tl.abs(t) == float("inf"))
+    missing = tl.load(Missing + row).to(tl.int1)
+    s, t, valid, gt, finite, p1, roi, bg = _pixel_bands(
+        S, T, Y, Ignore, row * N + j, j < N, missing)
+    s = s * 0.5
     z = t * 0.5
-    # Remove the linear parts before subtracting. At |z|=5e7, forming
-    # softplus(s) - softplus(z) first can erase the entire student loss.
+    # Remove the linear parts before subtracting, even at |z|=5e7.
     p = tl.sigmoid(z)
     cross = tl.where(s >= 0., 1. - p, -p) * s + tl.log(1. + tl.exp(-tl.abs(s)))
     entropy = tl.where(z >= 0., 1. - p, -p) * z + tl.log(1. + tl.exp(-tl.abs(z)))
     kl = cross - entropy
-    out = Partial + (row * tl.num_programs(0) + tile) * 5
-    tl.store(out, tl.sum(kl, 0))
-    tl.store(out + 1, tl.sum(truth.to(tl.int32), 0))
-    tl.store(out + 2, tl.sum(pred.to(tl.int32), 0))
-    tl.store(out + 3, tl.sum((truth & pred).to(tl.int32), 0))
-    tl.store(out + 4, tl.sum(bad.to(tl.int32), 0))
+    scale = 4. * tl.load(Weights + row)
+    out = Partial + (row * tl.num_programs(0) + tile) * 10
+    tl.store(out, tl.sum(tl.where(roi, kl, 0.), 0) * scale)
+    tl.store(out + 1, tl.sum(tl.where(bg, kl, 0.), 0) * scale)
+    tl.store(out + 2, tl.sum(roi.to(tl.int32), 0))
+    tl.store(out + 3, tl.sum(bg.to(tl.int32), 0))
+    # Soft IoU uses all valid pixels, before the student or agreement gates.
+    tl.store(out + 4, tl.sum(tl.where(gt & finite, p1, 0.).to(tl.float64), 0))
+    tl.store(out + 5, tl.sum(tl.where(gt, 1., tl.where(valid & finite, p1, 0.)).to(tl.float64), 0))
+    tl.store(out + 6, tl.sum(gt.to(tl.int32), 0))
+    tl.store(out + 7, tl.sum((valid & (t > 0.)).to(tl.int32), 0))
+    tl.store(out + 8, tl.sum(valid.to(tl.int32), 0))
+    tl.store(out + 9, tl.sum((valid & ~finite).to(tl.int32), 0))
 
 
 @triton.jit
-def _g65_kl_bwd(S, T, Grad, DS, N: tl.constexpr, BLOCK: tl.constexpr):
+def _g65_kl_bwd(S, T, Y, Ignore, Missing, Grad, DS, N: tl.constexpr, BLOCK: tl.constexpr):
     row = tl.program_id(1)
     j = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     idx = row * N + j
-    s = tl.load(S + idx, j < N, 0.).to(tl.float32) * 0.5
-    t = tl.load(T + idx, j < N, 0.).to(tl.float32) * 0.5
-    weight = tl.load(Grad + row)
-    delta = (tl.sigmoid(s) - tl.sigmoid(t)) * (2. / N) * weight
+    missing = tl.load(Missing + row).to(tl.int1)
+    s, t, _, _, _, _, roi, bg = _pixel_bands(S, T, Y, Ignore, idx, j < N, missing)
+    weight = tl.where(roi, tl.load(Grad + 2 * row), tl.where(bg, tl.load(Grad + 2 * row + 1), 0.))
+    delta = (tl.sigmoid(s * 0.5) - tl.sigmoid(t * 0.5)) * (2. * weight)
     tl.store(DS + idx, tl.where(weight != 0., delta, 0.), j < N)
 
 
@@ -191,153 +228,176 @@ def _remember(kernel):
         _PTX.setdefault(kernel.name, {})[kernel.hash] = kernel
 
 
+def _cpu_bands(s, t, y, ignore, missing):
+    missing = missing[..., None, None]
+    valid = g59._valid_pixels(y.masked_fill(missing, 0), ignore)
+    gt = valid & ~missing & (y > .5)
+    p = t.float().sigmoid()
+    keep = valid & t.isfinite() & s.isfinite() & (missing | (torch.where(gt, p, 1 - p) >= .25))
+    roi = keep & ~missing & (gt | ((p > .15) & (p < .85)))
+    return valid, gt, roi, keep & ~roi
+
+
+def _cpu_totals(s, t, y, ignore, weights, missing):
+    valid, gt, roi, bg = _cpu_bands(s, t, y, ignore, missing)
+    p = torch.where(valid & t.isfinite(), t.float().sigmoid(), 0.)
+    z = t.float() * .5
+    bce = torch.nn.functional.binary_cross_entropy_with_logits
+    kl = bce(s.float() * .5, z.sigmoid(), reduction="none") - bce(z, z.sigmoid(), reduction="none")
+
+    def total(x):
+        return x.sum((-2, -1), dtype=torch.float32)
+
+    return torch.stack((total(torch.where(roi, kl, 0.)) * (4 * weights),
+                        total(torch.where(bg, kl, 0.)) * (4 * weights), total(roi), total(bg),
+                        (p * gt).sum((-2, -1), dtype=torch.float64),
+                        torch.where(gt, 1., p).sum((-2, -1), dtype=torch.float64),
+                        total(gt), total(valid & (t > 0)),
+                        total(valid), total(valid & ~t.isfinite())), -1)
+
+
 class _MaskKL(torch.autograd.Function):
+    """Weighted T=2 KL per endpoint. Only two inverse band counts per row survive forward."""
+
     @staticmethod
-    def forward(ctx, s, t, y):
+    def forward(ctx, s, t, y, ignore=None, sample_weights=None, missing=None):
+        if y.shape != s.shape or t.shape != s.shape or s.ndim != 5:
+            raise ValueError("expected aligned [B,2,K,H,W] mask tensors")
+        s, t, y = s.contiguous(), t.contiguous(), y.contiguous()
+        shape = s.shape[:3]
         n = s.size(-1) * s.size(-2)
-        grid = (triton.cdiv(n, 256), s.numel() // n)
-        partial = s.new_empty((grid[1], grid[0], 5), dtype=torch.float32)
-        _remember(_g65_kl_fwd[grid](s, t, y, partial, n, 256, num_warps=1))
-        ctx.save_for_backward(s, t)
-        ctx.grid, ctx.n = grid, n
-        totals = partial.sum(1).view(*s.shape[:3], 5)
-        counts = totals[..., 1:]
+        if ignore is not None:
+            if ignore.ndim == 4:
+                ignore = ignore.unsqueeze(2)
+            ignore = ignore.bool().expand_as(y).contiguous()
+        if sample_weights is None:
+            weights = s.new_ones(shape, dtype=torch.float32)
+        else:
+            weights = sample_weights.float().reshape(shape[0], 1, -1).expand(shape).contiguous()
+        if missing is None:
+            missing = s.new_zeros(shape, dtype=torch.bool)
+        else:
+            missing = missing.expand(shape).contiguous()
+        if s.is_cuda:
+            grid = (triton.cdiv(n, 256), s.numel() // n)
+            # Preserve the FP64 soft-IoU sums across both reduction levels.
+            partial = s.new_empty((grid[1], grid[0], 10), dtype=torch.float64)
+            _remember(_g65_kl_fwd[grid](s, t, y, ignore, weights, missing, partial, n, 256, num_warps=1))
+            ctx.grid, ctx.n = grid, n
+            totals = partial.sum(1).view(*shape, 10)
+        else:
+            totals = _cpu_totals(s, t, y, ignore, weights, missing)
+        counts = totals[..., 2:]
+        bands = counts[..., :2].float()
+        # With one nonempty band it gets full weight. Empty rows have no gradient.
+        active = (bands > 0).float()
+        inv = active / bands.clamp_min(1) / active.sum(-1, keepdim=True).clamp_min(1)
+        ctx.save_for_backward(s, t, y, ignore, missing, inv * weights.unsqueeze(-1))
         ctx.mark_non_differentiable(counts)
-        return totals[..., 0] * (4. / n), counts
+        return (totals[..., :2].float() * inv).sum(-1), counts
 
     @staticmethod
     def backward(ctx, dkl, unused):
-        s, t = ctx.saved_tensors
-        ds = torch.empty_like(s)
-        _remember(_g65_kl_bwd[ctx.grid](s, t, dkl.contiguous(), ds, ctx.n, 256, num_warps=1))
-        return ds, None, None
+        s, t, y, ignore, missing, inv = ctx.saved_tensors
+        grad = (inv * dkl.unsqueeze(-1)).contiguous()
+        if s.is_cuda:
+            ds = torch.empty_like(s)
+            with torch.cuda.device(s.device):
+                _remember(_g65_kl_bwd[ctx.grid](s, t, y, ignore, missing, grad, ds, ctx.n, 256, num_warps=1))
+        else:
+            _, _, roi, bg = _cpu_bands(s, t, y, ignore, missing)
+            w = torch.where(roi, grad[..., 0, None, None], torch.where(bg, grad[..., 1, None, None], 0.))
+            delta = ((s.float() * .5).sigmoid() - (t.float() * .5).sigmoid()) * (2 * w)
+            ds = torch.where(w != 0, delta, 0.).to(s.dtype)
+        return (ds, None, None, None, None, None)[:len(ctx.needs_input_grad)]
 
 
 def _endpoint_kd(mask, occ, tm, to, truth, *, group=None, valid_objects=None,
                  valid_frame_mask=None, supervise_frame_mask=None, ignore_pixel_mask=None,
-                 unknown_void_frames=None, sample_weights=None, context_frame_mask=None,
+                 unknown_void_frames=None, target_vanished=None, sample_weights=None, context_frame_mask=None,
                  label_valid_mask=None, unlabeled_kd_gate=False, hard_gt_only=False):
-    """Keep the labeled objective intact and pool both kinds of KD by head and endpoint."""
+    """Pool labeled and opt-in missing-label rows once, independently by head and endpoint."""
     if hard_gt_only:
         empty = torch.zeros_like(to, dtype=torch.bool)
         zero = mask.new_zeros(2, dtype=torch.float32)
         return g59.EndpointKD(zero, zero, empty.float(), empty, empty)
+    if (mask.ndim != 5 or mask.shape[1] != 16 or truth.shape != mask.shape or occ.shape != mask.shape[:3]
+            or tm.shape != mask[:, 7::8].shape or to.shape != occ[:, 7::8].shape
+            or not (mask.device == tm.device == to.device == truth.device == occ.device)):
+        raise ValueError("misaligned endpoint tensors")
     if label_valid_mask is None:
         label_valid_mask = valid_frame_mask
     if context_frame_mask is None:
         context_frame_mask = torch.ones_like(occ[..., 0], dtype=torch.bool)
     context = torch.cummin(context_frame_mask.to(torch.int8), dim=1).values.bool()
     labels = torch.ones_like(context) if label_valid_mask is None else label_valid_mask.bool()
+    missing = ~labels[:, 7::8, None]
     supervised = context & labels
     if supervise_frame_mask is not None:
         supervised &= supervise_frame_mask.bool()
-    # Missing targets have no pixel semantics (even NaN and void sentinels).
-    # Never infer an ignore or absence decision from them.
-    if label_valid_mask is not None and label_valid_mask is not context_frame_mask:
-        truth = truth.masked_fill(~labels[..., None, None, None], 0)
-    extra = unlabeled_kd_gate and label_valid_mask is not None
-    labeled = _labeled_kd(mask, occ, tm, to, truth, group=None if extra else group,
-                          valid_objects=valid_objects, valid_frame_mask=context,
-                          supervise_frame_mask=supervised, ignore_pixel_mask=ignore_pixel_mask,
-                          unknown_void_frames=unknown_void_frames, sample_weights=sample_weights)
-    if not extra:
-        return labeled
 
-    with torch.autocast(mask.device.type, enabled=False):
-        t, logits = tm.detach().float(), to.detach().float()
-        prob = logits.sigmoid()
-        pred_frac = (t > 0).float().mean((-2, -1))
-        ok = (context & ~labels)[:, 7::8, None] & t.isfinite().all((-2, -1)) & logits.isfinite()
-        if valid_objects is not None:
-            ok &= valid_objects[:, None, :].bool()
-        if ignore_pixel_mask is not None:
-            ok &= ~ignore_pixel_mask[:, 7::8].bool().flatten(2).any(-1, keepdim=True)
-        if unknown_void_frames is not None:
-            ok &= ~unknown_void_frames[:, 7::8, None].bool()
-        sw = torch.ones_like(prob)
-        if sample_weights is not None:
+    with torch.autocast(mask.device.type, enabled=False), (
+            torch.cuda.device(mask.device) if mask.is_cuda else nullcontext()):
+        o = occ[:, 7::8].float()
+        logits = to.detach().float()
+        if sample_weights is None:
+            sw = logits.new_ones((mask.size(0), 1, 1))
+        else:
             sw = sample_weights.detach().float().reshape(mask.size(0), 1, -1)
             sw = torch.where(sw.isfinite() & (sw > 0), sw, 0.)
-            ok &= sw > 0
-        mg = ok & (prob >= .85) & (pred_frac >= .001)
-        absent = ok & (prob <= .05) & (pred_frac < .0005)
-        o = occ[:, 7::8].float()
-        og = (mg | absent) & o.isfinite()
-        keep = mg[..., None, None]
-        z = torch.where(keep, t / g62.TEMPERATURE, 0.)
-        s = torch.where(keep, mask[:, 7::8].float() / g62.TEMPERATURE, 0.)
-        bce = torch.nn.functional.binary_cross_entropy_with_logits
-        p = z.sigmoid()
-        kl = (bce(s, p, reduction="none") - bce(z, p, reduction="none")).mean((-2, -1)) * g62.TEMPERATURE**2
-        occupancy = bce(torch.where(og, o, 0.), torch.where(og, prob, 0.), reduction="none")
-        # Reconstruct local numerators before the one global reduction. A
-        # rank with no labels or no confident teacher rows still participates.
-        counts = (torch.stack((labeled.mask_gate, labeled.occ_gate)) * sw).sum((1, 3))
-        sums = torch.stack((labeled.mask_kl, labeled.occ_bce)) * counts
-        weights = torch.stack((mg, og)) * sw
-        sums = sums + (torch.stack((kl, occupancy)) * weights).sum((1, 3))
-        counts = counts + weights.sum((1, 3))
-        if group is not None:
-            packed = torch.cat((sums.detach(), counts))
-            dist.all_reduce(packed, group=group)
-            sums = packed[:2] + (sums - sums.detach()) * dist.get_world_size(group)
-            counts = packed[2:]
-        losses = sums / torch.where(counts > 0, counts, 1.)
-        return g59.EndpointKD(*losses.unbind(), labeled.iou, labeled.mask_gate | mg, labeled.occ_gate | og)
-
-
-def _labeled_kd(mask, occ, tm, to, truth, *, group=None, valid_objects=None,
-                 valid_frame_mask=None, supervise_frame_mask=None, ignore_pixel_mask=None,
-                 unknown_void_frames=None, sample_weights=None):
-    # Partial void and continuous labels retain the exact G62 pixel policy.
-    if (not _sm103(mask.device) or truth.dtype != torch.bool or ignore_pixel_mask is not None
-            or sample_weights is not None or torch.compiler.is_compiling()):
-        return g62.endpoint_kd_loss(mask, occ, tm, to, truth, group=group, valid_objects=valid_objects,
-                                    valid_frame_mask=valid_frame_mask, supervise_frame_mask=supervise_frame_mask,
-                                    ignore_pixel_mask=ignore_pixel_mask, unknown_void_frames=unknown_void_frames,
-                                    sample_weights=sample_weights)
-    if (mask.ndim != 5 or mask.shape[1] != 16 or truth.shape != mask.shape or occ.shape != mask.shape[:3]
-            or tm.shape != mask[:, 7::8].shape or to.shape != occ[:, 7::8].shape
-            or not (mask.device == tm.device == to.device == truth.device == occ.device)):
-        raise ValueError("misaligned endpoint tensors")
-    with torch.autocast("cuda", enabled=False), torch.cuda.device(mask.device):
-        kl, counts = _MaskKL.apply(mask[:, 7::8].contiguous(), tm.detach().contiguous(),
-                                    truth[:, 7::8].contiguous())
-        o = occ[:, 7::8].float()
-        gt, pred, inter, bad = counts.unbind(-1)
-        union = gt + pred - inter
-        iou = torch.where(union == 0, 1., inter / union.clamp_min(1))
-        prob = to.detach().float().sigmoid()
-        eligible = (bad == 0) & to.isfinite()
+        ignore = None if ignore_pixel_mask is None else ignore_pixel_mask[:, 7::8]
+        kl, counts = _MaskKL.apply(mask[:, 7::8], tm.detach(), truth[:, 7::8], ignore, sw, missing)
+        nr, nb, inter, union, gt, pred, valid, bad = counts.unbind(-1)
+        iou = inter.double() / union.double().clamp_min(1e-6)
+        ramp = ((iou - .35) / .35).clamp(0., 1.).float()
+        prob = logits.sigmoid()
+        ok = context[:, 7::8, None] & (bad == 0) & logits.isfinite() & (sw > 0)
         if valid_objects is not None:
-            eligible &= valid_objects[:, None].bool()
-        for flag in (valid_frame_mask, supervise_frame_mask):
-            if flag is not None:
-                eligible &= flag[:, 7::8, None].bool()
-        if unknown_void_frames is not None:
-            eligible &= ~unknown_void_frames[:, 7::8, None].bool()
-        visible = gt > 0
-        mg = eligible & visible & (iou >= g62.MIN_IOU) & (prob >= g62.OCC_VIS_MIN)
-        absent = (eligible & ~visible & (prob <= g62.OCC_ABS_MAX)
-                  & (pred / (mask.size(-1)*mask.size(-2)) < g62.ABS_FG_AREA_MAX))
-        og = (mg | absent) & o.isfinite() & (visible | (o.detach() > to))
+            ok &= valid_objects[:, None].bool()
+        # Veto before the labeled and pseudo-label paths diverge.
+        for flags in (unknown_void_frames, target_vanished):
+            if flags is not None:
+                ok &= ~flags[:, 7::8, None].bool()
+        eligible = ok & supervised[:, 7::8, None]
+        full = valid == mask.size(-1) * mask.size(-2)
+        visible = eligible & (gt > 0) & (prob >= g62.OCC_VIS_MIN)
+        absent = eligible & (gt == 0) & full & (prob <= OCC_ABS_MAX) & (
+            pred < g62.ABS_FG_AREA_MAX * valid)
+        mg = visible & (ramp > 0) & (nr + nb > 0)
+        if unlabeled_kd_gate and label_valid_mask is not None:
+            # A real ignore anywhere in a sparse frame vetoes pseudo-labels for all objects.
+            extra = ok & missing & full.all(-1, keepdim=True)
+            pseudo = extra & (prob >= .85) & (pred >= .001 * valid)
+            absent |= extra & (prob <= .05) & (pred < .0005 * valid)
+            visible |= pseudo
+            mg |= pseudo & (nr + nb > 0)
+            ramp = torch.where(pseudo, 1., ramp)
+        og = (visible | (absent & (o.detach() > logits))) & o.isfinite()
         bce = torch.nn.functional.binary_cross_entropy_with_logits(
             torch.where(og, o, 0.), torch.where(og, prob, 0.), reduction="none")
-        gates = torch.stack((mg, og))
-        sums = torch.where(gates, torch.stack((kl, bce)), 0.).sum((1, 3))
-        den = gates.float().sum((1, 3))
+        # KL already includes sample weight. Use the same effective weights in
+        # the global denominator, including fractional weights below one.
+        wm = torch.where(mg, ramp, 0.)
+        wo = og.float() * sw
+        sums = torch.stack((torch.where(mg, kl * wm, 0.), bce * wo)).sum((1, 3))
+        den = torch.stack((wm * sw, wo)).sum((1, 3))
         if group is not None:
             packed = torch.cat((sums.detach(), den))
             dist.all_reduce(packed, group=group)
             sums = packed[:2] + (sums - sums.detach()) * dist.get_world_size(group)
             den = packed[2:]
-        return g59.EndpointKD(*(sums / den.clamp_min(1)).unbind(), iou, mg, og)
+        return g59.EndpointKD(*(sums / torch.where(den > 0, den, 1.)).unbind(), iou.float(), mg, og)
+
+
+def _valid_kernel_set(names):
+    required = {"_g65_kl_fwd", "_g65_kl_bwd"}
+    return required <= names <= required | {"_g65_repair_counts"}
 
 
 def audit_sm103a():
     """Assemble the actual G65 runtime specializations under all three policies."""
     audit = g62._bind(g63b._audit_ptx, _WORK=_WORK)
-    if set(_PTX) != {"_g65_kl_fwd", "_g65_kl_bwd"}:
+    if not _valid_kernel_set(set(_PTX)):
         raise RuntimeError("missing G65 kernel executions")
     rows = []
     for name, variants in sorted(_PTX.items()):
@@ -363,6 +423,7 @@ class _TrainBatch(NamedTuple):
     label_valid_mask: torch.Tensor | None = None
     hard_gt_only: bool = False
     unknown_void_frames: torch.Tensor | None = None
+    target_vanished: torch.Tensor | None = None
 
     def options(self):
         return dict(zip(self._fields[3:], self[3:], strict=True))
@@ -444,6 +505,12 @@ class _Call:
         x, p, objects, context = batch.prepare(self.bridge)
         labels = batch.label_valid_mask if batch.label_valid_mask is not None else batch.valid_frame_mask
         supervise = _supervision(context, labels, objects, batch.supervise_frame_mask)
+        for name in ("unknown_void_frames", "target_vanished"):
+            flags = getattr(batch, name)
+            if flags is not None:
+                if flags.shape != context.shape:
+                    raise ValueError(f"expected {name} [B,T]")
+                supervise &= ~flags.bool()
         if labels is not None:
             # Do this before G59 computes its implicit pixel-void flags.
             target_masks = target_masks.masked_fill(~labels.bool()[..., None, None, None], 0)
@@ -451,6 +518,7 @@ class _Call:
         if hard_only:
             self.targets = ()
         kd = partial(_endpoint_kd, context_frame_mask=context, label_valid_mask=labels,
+                     target_vanished=batch.target_vanished,
                      unlabeled_kd_gate=self.bridge.unlabeled_kd_gate, hard_gt_only=hard_only)
         if batch.distractor_mask is not None:
             self._writer_loss = partial(self._writer_loss, distractor_mask=batch.distractor_mask)
@@ -468,7 +536,7 @@ class _Call:
     def __call__(self, frames, prompt, **kwargs):
         # Decide from the original clip batch, before expansion over objects
         # or teacher chunking. This scope includes static step recording.
-        with self._lease._lock, ExitStack() as stack:
+        with self._lease._lock, self.bridge._count_stairs(), ExitStack() as stack:
             if self.bridge.accelerated and _use_checkpoint(
                     self.bridge.checkpoint_large_blocks, frames.size(-1), frames.size(0)):
                 _checkpoint_large_blocks(stack, _raw(self.student),
@@ -657,7 +725,83 @@ def _anchor_unused_aux(module, args, out):
     return out
 
 
-def _install_student(stack, raw, allow_live_repo):
+_STAIR_STATS = ("stair_bf16_fwd", "stair_bf16_bwd", "stair_fallback")
+_REPAIR_STATS = ("repair_total_heads", "repair_lse_heads", "repair_nonlse_heads", "repair_qk_pairs")
+
+
+@triton.jit
+def _g65_repair_counts(Flags, LSE, Counts, N, T, Lq, R, HW, First, Khw, BLOCK: tl.constexpr):
+    # One warp owns the counters on the training stream. Scan flags in
+    # tiles and visit LSE only for flagged prefixes. No scratch or atomics.
+    total = tl.full((), 0, tl.int32)
+    high = tl.full((), 0, tl.int32)
+    pairs = tl.full((), 0, tl.int64)
+    for base in range(0, N, BLOCK):
+        indices = base + tl.arange(0, BLOCK)
+        pending = tl.load(Flags + indices, indices < N, other=0) != 0
+        index = tl.min(tl.where(pending, indices, N), 0)
+        while index < N:
+            bh, t = index // T, index % T
+            # Only prefix zero includes registers.
+            start = tl.where(t == 0, 0, R + t * HW)
+            end = R + (t + 1) * HW
+            threshold = tl.full((), 0, tl.int32)
+            for i in range(start, end, BLOCK):
+                rows = i + tl.arange(0, BLOCK)
+                lse = tl.load(LSE + bh.to(tl.int64) * Lq + rows, rows < end, other=0.)
+                threshold |= tl.max((tl.abs(lse) >= 75.).to(tl.int32), 0)
+            total += 1
+            high += threshold
+            pairs += (end - start).to(tl.int64) * (First + t * Khw)
+            pending = pending & (indices > index)
+            index = tl.min(tl.where(pending, indices, N), 0)
+    if total:
+        tl.store(Counts, tl.load(Counts) + total)
+        tl.store(Counts + 1, tl.load(Counts + 1) + high)
+        tl.store(Counts + 2, tl.load(Counts + 2) + (total - high))
+        tl.store(Counts + 3, tl.load(Counts + 3) + pairs)
+
+
+class _RepairTelemetry:
+    """Join G29's LSE and final flags to the matching dQ launch, even on concurrent streams."""
+
+    def __init__(self, kernel, counters, *, producing=False):
+        self.kernel, self.counters, self.producing = kernel, counters, producing
+
+    def __getitem__(self, grid):
+        launch = self.kernel[grid]
+
+        def produce(lse, amax, scales, flags, *args, **kwargs):
+            result = launch(lse, amax, scales, flags, *args, **kwargs)
+            # Each backward owns its flags. Avoid global state and device reads.
+            if flags.device == self.counters.device:
+                flags._g65_lse = lse
+            return result
+
+        def run(flags, *args, **kwargs):
+            if not kwargs["KV"] and flags.device == self.counters.device:
+                lse = flags._g65_lse
+                del flags._g65_lse
+                lq, _, r, hw, first, khw = args[13:19]
+                if flags.is_cuda:
+                    _remember(_g65_repair_counts[(1,)](
+                        flags, lse, self.counters, flags.numel(), flags.size(1),
+                        lq, r, hw, first, khw, BLOCK=256, num_warps=1))
+                else:
+                    t = torch.arange(flags.size(1))
+                    hits = lse.view(flags.size(0), lq).abs() >= 75.
+                    threshold = hits[:, r:].reshape(*flags.shape, hw).any(-1)
+                    threshold[:, 0] |= hits[:, :r].any(-1)
+                    total = flags.sum()
+                    high = (flags.bool() & threshold).sum()
+                    pairs = (flags.long() * (hw + (t == 0) * r) * (first + t * khw)).sum()
+                    self.counters.add_(torch.stack((total, high, total - high, pairs)))
+            return launch(flags, *args, **kwargs)
+
+        return produce if self.producing else run
+
+
+def _install_student(stack, raw, allow_live_repo, *, use_fp8_staircase: bool = False, repair_counts=None):
     from second_opt.vos.attention_3d import FlashAttention3D
     from gb300_speedup_lab.walnut_h4k4_lab import (
         g29_128m_fp8_staircase_and_fast_teacher_v2_sm103 as g29,
@@ -671,7 +815,13 @@ def _install_student(stack, raw, allow_live_repo):
             and not any(getattr(m, "_g1_save_qkv_spatial_installed", False) for m in raw.modules())):
         stack.callback(qm._g1.unpatch_walnut_h4k4_g1_fusions, raw)
         qm.apply_g1_fusions_preserving_g3_order(raw)
-    stack.enter_context(g29.install_g29_student(raw, use_fp8_staircase=True, enable_strict_causal_guard=True))
+    stack.enter_context(g29.install_g29_student(raw, use_fp8_staircase=use_fp8_staircase,
+                                                 enable_strict_causal_guard=True))
+    if use_fp8_staircase and repair_counts is not None:
+        producer = _RepairTelemetry(g29._g29_stair_repair_flags_kernel, repair_counts, producing=True)
+        stack.enter_context(patch.object(g29, "_g29_stair_repair_flags_kernel", producer))
+        hook = _RepairTelemetry(g29._g29_stair_repair_kernel, repair_counts)
+        stack.enter_context(patch.object(g29, "_g29_stair_repair_kernel", hook))
     for block in raw.blocks:
         if isinstance(block.mixer, FlashAttention3D):
             g52._adapt_student_attention(block.mixer, stack, g29)
@@ -683,8 +833,12 @@ class Stage3TrainAccelBridge(g62.CausalEndpointStage3Bridge):
 
     def __init__(self, teacher, student, *, teacher_mode="bf16_exact", cuda_graph=True,
                  compile_student=True, checkpoint_large_blocks="auto", allow_live_repo=True,
-                 unlabeled_kd_gate: bool = False, hard_gt_only: bool = False, veto_norm_max: float = 1e4,
+                 use_fp8_staircase: bool = False, unlabeled_kd_gate: bool = False,
+                 hard_gt_only: bool = False, veto_norm_max: float = 1e4,
                  ema_callback=None):
+        if type(use_fp8_staircase) is not bool:
+            raise TypeError("use_fp8_staircase must be bool")
+        self.use_fp8_staircase = use_fp8_staircase
         if type(unlabeled_kd_gate) is not bool or type(hard_gt_only) is not bool:
             raise TypeError("unlabeled_kd_gate and hard_gt_only must be bool")
         if not math.isfinite(veto_norm_max) or veto_norm_max <= 0:
@@ -710,7 +864,15 @@ class Stage3TrainAccelBridge(g62.CausalEndpointStage3Bridge):
         self.teacher_mode = teacher_mode
         self.accelerated = _sm103(device)
         self.cuda_graph = cuda_graph and self.accelerated
-        self.stats = defaultdict(int)
+        self.stats = defaultdict(int, dict.fromkeys(_STAIR_STATS, 0))
+        self._repair_counts = (torch.zeros(len(_REPAIR_STATS), device=device, dtype=torch.int64)
+                               if use_fp8_staircase else None)
+        # Keep FP8 counters device-resident even when clients inspect stats.
+        if self._repair_counts is not None:
+            self.stats.update(zip(_REPAIR_STATS, self._repair_counts.unbind(), strict=True))
+        else:
+            self.stats.update(dict.fromkeys(_REPAIR_STATS, 0))
+        self._g29_stats = None
         self.compiled_regions = ()
         self._plan = self._signature = self._stack = self.master = None
         self._training_plan = self._training_key = None
@@ -740,7 +902,10 @@ class Stage3TrainAccelBridge(g62.CausalEndpointStage3Bridge):
                     stack.enter_context(raw.register_forward_hook(_anchor_unused_aux))
             if self.accelerated:
                 self._window = g63a._RGBWindows(teacher, teacher_mode)
-                self.master = _install_student(stack, raw, allow_live_repo)
+                self.master = _install_student(stack, raw, allow_live_repo,
+                                               use_fp8_staircase=use_fp8_staircase,
+                                               repair_counts=self._repair_counts)
+                self._g29_stats = g63a._providers().g29.G29_STATS
                 stack.enter_context(_channels_last(raw, ddp))
                 if compile_student and (not ddp or self._train_stream is not None):
                     self.compiled_regions = _DDP_REGIONS if ddp else _REGIONS
@@ -761,6 +926,29 @@ class Stage3TrainAccelBridge(g62.CausalEndpointStage3Bridge):
     @property
     def active(self):
         return self._stack is not None
+
+    def staircase_stats(self):
+        """Logging only. The optional FP8 counters live on device across graph replays."""
+        counts = [0] * len(_REPAIR_STATS) if self._repair_counts is None else self._repair_counts.tolist()
+        return {**dict(zip(_REPAIR_STATS, counts, strict=True)), **{k: self.stats[k] for k in _STAIR_STATS}}
+
+    def _stair_snapshot(self):
+        if self._g29_stats is None:
+            return {}
+        return {k: (self.stats[k], self._g29_stats[k]) for k in _STAIR_STATS}
+
+    def _record_stairs(self, before):
+        # Count overlapping scopes (e.g. two losses in one backward) only once.
+        for k, (local, total) in before.items():
+            self.stats[k] = local + (self._g29_stats[k] - total)
+
+    @contextmanager
+    def _count_stairs(self):
+        before = self._stair_snapshot()
+        try:
+            yield
+        finally:
+            self._record_stairs(before)
 
     def _drop_graph(self):
         if self._training_plan is None and self._plan is None and not self._warm:
@@ -857,8 +1045,13 @@ class Stage3TrainAccelBridge(g62.CausalEndpointStage3Bridge):
         if torch.is_grad_enabled() and self.student.training and out.loss.requires_grad:
             # Manual backward has no step_optimizer flag. Observe the accumulated
             # gradients before another backward can cancel a catastrophic norm.
-            check = partial(self._check_manual_norm, self._pending_metrics)
-            out.loss.register_hook(lambda grad: torch.autograd.graph.queue_callback(check))
+            metrics = self._pending_metrics
+
+            def on_backward(grad):
+                before = self._stair_snapshot()
+                torch.autograd.graph.queue_callback(partial(self._finish_manual_backward, metrics, before))
+
+            out.loss.register_hook(on_backward)
         return out
 
     __call__ = forward
@@ -866,7 +1059,8 @@ class Stage3TrainAccelBridge(g62.CausalEndpointStage3Bridge):
     def train_step(self, frames, prompt, *, target_masks, optimizer, zero_grad=True,
                    step_optimizer=True, loss_scale=1.0, context_frame_mask=None, label_valid_mask=None,
                    valid_objects=None, valid_frame_mask=None, supervise_frame_mask=None, ignore_pixel_mask=None,
-                   sample_weights=None, unknown_void_frames=None, distractor_mask=None, hard_gt_only=False):
+                   sample_weights=None, unknown_void_frames=None, target_vanished=None,
+                   distractor_mask=None, hard_gt_only=False):
         """Train on one microbatch and return unscaled losses and the gradient norm.
 
         For N equal-weight microbatches use loss_scale=1/N, zero_grad on
@@ -886,7 +1080,7 @@ class Stage3TrainAccelBridge(g62.CausalEndpointStage3Bridge):
         ddp = isinstance(self.student, DDP)
         batch = _TrainBatch(frames, prompt, target_masks, valid_objects, valid_frame_mask, supervise_frame_mask,
                             ignore_pixel_mask, sample_weights, distractor_mask, context_frame_mask,
-                            label_valid_mask, hard_gt_only, unknown_void_frames)
+                            label_valid_mask, hard_gt_only, unknown_void_frames, target_vanished)
         with self._lease._lock, torch.cuda.device(frames.device) if frames.is_cuda else nullcontext():
             if not self.active or not self.student.training or not self.writer_aux.training:
                 raise RuntimeError("train_step requires an active training bridge")
@@ -1010,7 +1204,8 @@ class Stage3TrainAccelBridge(g62.CausalEndpointStage3Bridge):
             bad |= ~torch.isfinite(norm) | (norm > self.veto_norm_max)
         self._pending_veto = bad if self._pending_veto is None else self._pending_veto | bad
 
-    def _check_manual_norm(self, metrics):
+    def _finish_manual_backward(self, metrics, before):
+        self._record_stairs(before)
         self._record_veto(metrics, _grad_norm(self))
 
     def _commit(self, optimizer, metrics, norm, *, hard_only=False):
@@ -1064,12 +1259,15 @@ def _student(device, size):
     return raw.train()
 
 
-def install_g65_stage3_train_accel(teacher, student, *, teacher_mode="bf16_exact", **options):
-    return Stage3TrainAccelBridge(teacher, student, teacher_mode=teacher_mode, **options)
+def install_g65_stage3_train_accel(teacher, student, *, teacher_mode="bf16_exact",
+                                  use_fp8_staircase: bool = False, **options):
+    return Stage3TrainAccelBridge(teacher, student, teacher_mode=teacher_mode,
+                                  use_fp8_staircase=use_fp8_staircase, **options)
 
 
 def build_g65_stage3_train_accel_bridge(teacher=None, student=None, *, checkpoint=None, device=None,
-                                       size=512, teacher_mode="bf16_exact", allow_live_repo=True, **options):
+                                       size=512, teacher_mode="bf16_exact", use_fp8_staircase: bool = False,
+                                       allow_live_repo=True, **options):
     if (teacher is None) == (checkpoint is None):
         raise ValueError("provide exactly one teacher or checkpoint")
     if teacher is None:
@@ -1080,7 +1278,7 @@ def build_g65_stage3_train_accel_bridge(teacher=None, student=None, *, checkpoin
         _verify(allow_live_repo)
         student = _student(next(teacher.parameters()).device, size)
     return install_g65_stage3_train_accel(teacher, student, teacher_mode=teacher_mode,
-                                          allow_live_repo=allow_live_repo, **options)
+                                          use_fp8_staircase=use_fp8_staircase, allow_live_repo=allow_live_repo, **options)
 
 
 class _Profile:
@@ -1168,29 +1366,79 @@ def _match_pointwise_grad_strides(raw):
             p.register_hook(match)
 
 
-def _make(teacher, size, mode, distributed, **options):
+def _student_binding(path):
+    if not isinstance(path, (str, Path)) or not str(path).strip() or not Path(path).is_file():
+        raise RuntimeError("trained benchmark requires an existing student_ckpt")
+    path = Path(path).resolve()
+    digest = _sha(path)
+    if path == _S2_STUDENT.resolve() and digest != _S2_STUDENT_SHA256:
+        raise RuntimeError("unexpected S2 student_ckpt_sha256")
+    return dict(student_ckpt=str(path), student_ckpt_sha256=digest)
+
+
+def _check_student(row, binding=None, *, require_s2=False):
+    # Hash once per validation, then require that exact file and digest on
+    # every nested row. Never use another row's unverified SHA as the pin.
+    if binding is None:
+        binding = _student_binding(row.get("student_ckpt"))
+    digest = row.get("student_ckpt_sha256")
+    if (not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest)
+            or row.get("student_ckpt") != binding["student_ckpt"] or digest != binding["student_ckpt_sha256"]):
+        raise RuntimeError("inconsistent student_ckpt or student_ckpt_sha256")
+    # Custom runs may use other weights. Certification pins the contents at any path.
+    if require_s2 and digest != _S2_STUDENT_SHA256:
+        raise RuntimeError("unexpected S2 student_ckpt_sha256")
+    return binding
+
+
+def _load_student(raw, student_ckpt):
+    if student_ckpt is not None:
+        path = Path(student_ckpt)
+        before = path.stat()
+        binding = _student_binding(path)
+        checkpoint = torch.load(path, map_location="cpu", weights_only=True, mmap=True)
+        raw.load_state_dict(checkpoint.get("model_state_dict", checkpoint), strict=True)
+        after = path.stat()
+        if not os.path.samestat(before, after) or before.st_ctime_ns != after.st_ctime_ns:
+            raise RuntimeError("student_ckpt changed while loading")
+        raw._g65_student_binding = binding
+    return raw
+
+
+def _loaded_student(bridge):
+    return getattr(_raw(bridge.student), "_g65_student_binding",
+                   dict(student_ckpt=None, student_ckpt_sha256=None))
+
+
+def _make(teacher, size, mode, distributed, *, student_ckpt=None, **options):
     torch.manual_seed(_SEED)
     device = next(teacher.parameters()).device
     if mode == "g62":
         student = None
-        if distributed:
+        if distributed or student_ckpt is not None:
             from gb300_speedup_lab.walnut_h4k4_lab import g54_stage3_student_writer_aux_live_kd_sm103 as g54
-            raw = g54.build_student(device, size=size, t_len=16).train()
-            student = DDP(raw, device_ids=[device.index], bucket_cap_mb=25, static_graph=True)
-            _match_pointwise_grad_strides(raw)
+            raw = _load_student(g54.build_student(device, size=size, t_len=16).train(), student_ckpt)
+            student = raw
+            if distributed:
+                student = DDP(raw, device_ids=[device.index], bucket_cap_mb=25, static_graph=True)
+                _match_pointwise_grad_strides(raw)
         return g62.build_pr2i_realsoup_stage3_bridge(teacher, student, size=size, fast=True)
     with g65_ddp_stream(device) if distributed and device.type == "cuda" else nullcontext():
         student = None
+        if distributed or student_ckpt is not None:
+            student = _load_student(_student(device, size), student_ckpt)
         if distributed:
-            raw = prepare_g65_student_for_ddp(_student(device, size))
+            raw = prepare_g65_student_for_ddp(student)
             student = DDP(raw, device_ids=[device.index], bucket_cap_mb=25, static_graph=True)
         return build_g65_stage3_train_accel_bridge(teacher, student, size=size, teacher_mode=mode, **options)
 
 
 def _backward(bridge, out, loss_scale=1.):
-    (out.loss if loss_scale == 1. else out.loss * loss_scale).backward()
-    if out.loss.is_cuda:
-        g63a._providers().g29.finalize_g29_qm_grads(_raw(bridge.student))
+    # Both eager training and static graph capture use this backward path.
+    with bridge._count_stairs() if isinstance(bridge, Stage3TrainAccelBridge) else nullcontext():
+        (out.loss if loss_scale == 1. else out.loss * loss_scale).backward()
+        if out.loss.is_cuda:
+            g63a._providers().g29.finalize_g29_qm_grads(_raw(bridge.student))
 
 
 class _Offload:
@@ -1224,6 +1472,9 @@ def _grad_norm(bridge):
     return torch.nn.utils.get_total_norm([p.grad for p in bridge.trainable.parameters() if p.grad is not None])
 
 
+_benchmark_objective = g62._bind(g62.CausalEndpointStage3Bridge.__call__, endpoint_kd_loss=_endpoint_kd)
+
+
 def _train_step(bridge, opt, batch, profile=None, reference=None, *, zero_grad=True,
                 step_optimizer=True, loss_scale=1.):
     frames, prompt, truth = batch[:3]
@@ -1236,7 +1487,9 @@ def _train_step(bridge, opt, batch, profile=None, reference=None, *, zero_grad=T
             bridge.zero_grad()
         else:
             opt.zero_grad(set_to_none=True)
-    forward = bridge._forward if g65 else bridge
+    # Keep the benchmark's G62 model stack, but compare gradients under
+    # the same v5 objective. The legacy full-frame KL has different gradients.
+    forward = bridge._forward if g65 else partial(_benchmark_objective, bridge)
     with torch.autocast("cuda", dtype=torch.bfloat16, enabled=frames.is_cuda):
         out = forward(frames, prompt, target_masks=truth, **options)
     if profile:
@@ -1273,10 +1526,17 @@ def _check_graphs(start):
     return dict(graph_breaks=max(a, b), unique_graphs=c)
 
 
+def _pgscand():
+    fields = dict(line.split() for line in Path("/proc/vmstat").read_text().splitlines())
+    return int(fields["pgscan_kswapd"]) + int(fields["pgscan_direct"])
+
+
 def _measure(teacher, size, mbs, mode, warmup, iters, profile=False, reference=None, offload=0,
-             distributed=False, hard_gt_only=False):
+             distributed=False, hard_gt_only=False, student_ckpt=None):
+    """Startup includes lease setup and warmup up to the first synchronized timed step."""
     if profile and mode != "g62":
         raise ValueError("profile the vanilla arm only")
+    startup = time.perf_counter()
     gc.collect()
     torch.cuda.empty_cache()
     times, samples, rows, peaks = [], [], [], []
@@ -1284,8 +1544,13 @@ def _measure(teacher, size, mbs, mode, warmup, iters, profile=False, reference=N
     before = _breaks()
     rank = dist.get_rank() if distributed else 0
     world = dist.get_world_size() if distributed else 1
-    with _make(teacher, size, mode, distributed, hard_gt_only=hard_gt_only) as bridge:
+    with _make(teacher, size, mode, distributed, student_ckpt=student_ckpt, hard_gt_only=hard_gt_only) as bridge:
+        binding = _loaded_student(bridge)
         if mode == "g62":
+            # The comparison bridge has no per-lease staircase telemetry.
+            # Measure its dispatch counters over the entire run, including backward.
+            counters = g63a._providers().g29.G29_STATS
+            initial = {k: counters[k] for k in _STAIR_STATS}
             opt = torch.optim.AdamW(bridge.trainable.parameters(), lr=1e-4, foreach=True)
         else:
             opt = bridge.make_optimizer()
@@ -1299,6 +1564,9 @@ def _measure(teacher, size, mbs, mode, warmup, iters, profile=False, reference=N
                     dist.barrier()
                 torch.cuda.synchronize()
                 torch.cuda.reset_peak_memory_stats()
+                if i == warmup:
+                    startup_s = time.perf_counter() - startup
+                    initial_scans = _pgscand()
                 start = time.perf_counter()
                 ref = reference if i == 0 else None
                 if mode == "g62":
@@ -1314,6 +1582,8 @@ def _measure(teacher, size, mbs, mode, warmup, iters, profile=False, reference=N
                     parity = check
                 torch.cuda.synchronize()
                 elapsed = (time.perf_counter() - start) * 1000
+                if i == warmup + iters - 1:
+                    pgscand_delta = _pgscand() - initial_scans
             if i >= warmup:
                 times.append(elapsed)
                 if timer:
@@ -1324,6 +1594,11 @@ def _measure(teacher, size, mbs, mode, warmup, iters, profile=False, reference=N
             rows.append(_values(metrics))
             del metrics, batch
         stats = dict(getattr(bridge, "stats", {}))
+        if mode == "g62":
+            stats.update({k: counters[k] - initial[k] for k in _STAIR_STATS})
+        else:
+            stats.update(bridge.staircase_stats())
+        _check_staircase(stats)
         chunks = mbs // math.gcd(mbs, _teacher_cap(size, mbs))
         eager = _DDP_WARMUP if distributed else _SINGLE_WARMUP
         if mode != "g62" and (stats.get("replays", 0) != (0 if hard_gt_only else (warmup + iters) * chunks)
@@ -1336,13 +1611,19 @@ def _measure(teacher, size, mbs, mode, warmup, iters, profile=False, reference=N
     ranks = None
     graphs = _check_graphs(before)
     if distributed:
-        ranks = _gather(dict(rank=rank, step_ms=times, sync_max_abs=sync, peak_vram_gib=max(allocated), engines=stats,
+        ranks = _gather(dict(**binding, startup_s=startup_s, pgscand_delta=pgscand_delta,
+                             rank=rank, step_ms=times, sync_max_abs=sync, peak_vram_gib=max(allocated), engines=stats,
                              compiled_regions=list(getattr(bridge, "compiled_regions", ())),
                              accelerated=getattr(bridge, "accelerated", False), parity=parity, **graphs))
+        for row in ranks:
+            _check_student(row, binding)
+        startup_s = max(r["startup_s"] for r in ranks)
+        pgscand_delta = sum(r["pgscand_delta"] for r in ranks)
         times = [max(pair) for pair in zip(*(r["step_ms"] for r in ranks), strict=True)]
         allocated.extend(r["peak_vram_gib"] for r in ranks)
     median = statistics.median(times)
     result = dict(mode=mode, hw=size, mbs=mbs, frames=16, objects=2, warmup=warmup, iters=iters,
+                  **binding, startup_s=startup_s, pgscand_delta=pgscand_delta,
                   world_size=world, ranks=ranks, step_ms=times, ms_per_step=median, clips_per_s=1000*world*mbs/median,
                   peak_vram_gib=max(peaks + allocated), peak_reserved_gib=max(reserved),
                   timed_allocated_gib=peaks, optimizer="AdamW", fused=opt.defaults["fused"] is True,
@@ -1414,7 +1695,8 @@ def _causal(bridge, batch):
     result = {}
     for i, n in enumerate((8, 16)):
         ref, signal = run(x, gt, i)
-        grad, = torch.autograd.grad(signal, x)
+        with bridge._count_stairs():
+            grad, = torch.autograd.grad(signal, x)
         changed, labels = x.detach().clone(), gt.clone()
         changed[:, n:].neg_()
         labels[:, n:] = ~labels[:, n:]
@@ -1496,7 +1778,7 @@ def _check_replay(result):
         raise RuntimeError(f"DDP replay mismatch {result}")
 
 
-def _smoke(teacher, mode, *, steps=None, size=512, distributed=False, static_graph=True):
+def _smoke(teacher, mode, *, steps=None, size=512, distributed=False, static_graph=True, student_ckpt=None):
     if steps is None:
         steps = _DDP_WARMUP + 3 if distributed and static_graph else 4
     torch._dynamo.reset()
@@ -1505,7 +1787,7 @@ def _smoke(teacher, mode, *, steps=None, size=512, distributed=False, static_gra
     device = next(teacher.parameters()).device
     torch.manual_seed(_SEED)
     with g65_ddp_stream(device) if distributed and static_graph else nullcontext():
-        raw = _student(device, size)
+        raw = _load_student(_student(device, size), student_ckpt)
         student = (DDP(prepare_g65_student_for_ddp(raw), device_ids=[device.index],
                        bucket_cap_mb=25, static_graph=static_graph) if distributed else raw)
         lease = install_g65_stage3_train_accel(teacher, student, teacher_mode=mode)
@@ -1559,9 +1841,11 @@ def _smoke(teacher, mode, *, steps=None, size=512, distributed=False, static_gra
                     del out
                 rows.append(_values(metrics))
         opt.zero_grad(set_to_none=True)
+        _check_staircase(bridge.stats)
         result = dict(rank=rank, world_size=world, gpu=torch.cuda.get_device_name(device), hw=size,
                       compiled_regions=list(bridge.compiled_regions),
                       accelerated=bridge.accelerated, frames=16, grad_accum=accum, steps=steps,
+                      **_loaded_student(bridge),
                       metrics=rows, engines=dict(bridge.stats), mode=mode, gpu_index=1,
                       peak_vram_gib=torch.cuda.max_memory_allocated()/2**30)
         if distributed:
@@ -1574,6 +1858,8 @@ def _smoke(teacher, mode, *, steps=None, size=512, distributed=False, static_gra
                           address=_HOSTS[rank][1], backend=dist.get_backend(), optimize_ddp=torch._dynamo.config.optimize_ddp)
         else:
             result["causality"] = _causal(bridge, batch)
+            result["engines"].update(bridge.staircase_stats())
+            _check_staircase(result["engines"])
         result.update(_check_graphs(before))
         if not distributed and result["unique_graphs"] < len(_REGIONS):
             raise RuntimeError("incomplete regional capture")
@@ -1622,7 +1908,7 @@ def _gather(value):
     return rows
 
 
-def _ddp(rank, port, warmup, iters, *, hard_gt_only=False):
+def _ddp(rank, port, warmup, iters, *, hard_gt_only=False, student_ckpt=_S2_STUDENT):
     """Run one guarded NCCL worker on each member of the GB300 pair."""
     from datetime import timedelta
     warmup = max(warmup, _DDP_WARMUP + 1)
@@ -1632,7 +1918,7 @@ def _ddp(rank, port, warmup, iters, *, hard_gt_only=False):
         raise RuntimeError(f"rank {rank} requires {host}")
     with socket.socket() as check:
         check.bind((address, 0))
-    hashes = files_sha256()
+    hashes = files_sha256(student_ckpt)
     dist.init_process_group("nccl", rank=rank, world_size=2, device_id=device,
                             init_method=f"tcp://{_HOSTS[0][1]}:{port}", timeout=timedelta(minutes=20))
     try:
@@ -1640,11 +1926,11 @@ def _ddp(rank, port, warmup, iters, *, hard_gt_only=False):
             raise RuntimeError("DDP sources differ")
         teacher = g62.load_pr2i_frozen_soup_teacher(SOUP7, device)
         if hard_gt_only:
-            return _hard_benchmark(teacher, warmup, iters, distributed=True)
+            return _hard_benchmark(teacher, warmup, iters, distributed=True, student_ckpt=student_ckpt)
         smoke = {}
         for static, key in ((True, "static"), (False, "accumulation")):
             with _reducer_audit() as audit:
-                row = _smoke(teacher, "bf16_exact", distributed=True, static_graph=static)
+                row = _smoke(teacher, "bf16_exact", distributed=True, static_graph=static, student_ckpt=student_ckpt)
             row.update(audit)
             smoke[key] = _gather(row)
             print(key, json.dumps(row, allow_nan=False), flush=True)
@@ -1652,14 +1938,15 @@ def _ddp(rank, port, warmup, iters, *, hard_gt_only=False):
         for size, mbs in _CASES:
             key = f"{size}:16_mbs{mbs}"
             with _reducer_audit() as audit:
-                cases[key] = _bench_case(teacher, size, mbs, warmup, iters, distributed=True)
+                cases[key] = _bench_case(teacher, size, mbs, warmup, iters, distributed=True, student_ckpt=student_ckpt)
             cases[key]["reducer_warnings"] = sum(_gather(audit["reducer_warnings"]))
             (_WORK / f"ddp_progress_{rank}.json").write_text(json.dumps(cases, allow_nan=False))
-        if any(h != hashes for h in _gather(files_sha256())):
+        if any(h != hashes for h in _gather(files_sha256(student_ckpt))):
             raise RuntimeError("DDP sources changed")
         warnings = sum(r["reducer_warnings"] for ranks in smoke.values() for r in ranks)
         warnings += sum(case["reducer_warnings"] for case in cases.values())
-        data = dict(backend=dist.get_backend(), world_size=2, hw=512, frames=16,
+        data = dict(student_ckpt=str(Path(student_ckpt).resolve()), student_ckpt_sha256=hashes["student_ckpt"],
+                    backend=dist.get_backend(), world_size=2, hw=512, frames=16,
                     compiled_regions=list(_DDP_REGIONS), checkpoint_large_blocks="auto",
                     ranks=smoke["static"], accumulation_ranks=smoke["accumulation"], reducer_warnings=warnings,
                     warmup=warmup, iters=iters, cases=cases, max_mbs=_rollup(cases),
@@ -1667,15 +1954,16 @@ def _ddp(rank, port, warmup, iters, *, hard_gt_only=False):
                     min_speedup=min(c["summary"][m]["speedup"] for c in cases.values() for m in _MODES),
                     paired_statistic="Median of per-step max rank times, mean of both orders. MBS per rank.")
         if rank == 0:
-            _validate_cases(data, 2)
+            _validate_cases(data, 2, require_s2=False)
             _save_section("ddp", data, hashes)
     finally:
         dist.destroy_process_group()
 
 
-def files_sha256():
+def files_sha256(student_ckpt=_S2_STUDENT):
     _verify()
     hashes = g63b.files_sha256(SOUP7)
+    hashes["student_ckpt"] = _student_binding(student_ckpt)["student_ckpt_sha256"]
     hashes["g63b"] = hashes.pop("module")
     hashes["g63b_tests"] = hashes.pop("tests")
     if hashes["soup7"] != g63a._SOUP:
@@ -1695,9 +1983,12 @@ def files_sha256():
 
 
 def _save_section(name, result, hashes):
-    if hashes != files_sha256() or g61._source() != _SIM / "src":
+    path = result["student_ckpt"]
+    if hashes != files_sha256(path) or g61._source() != _SIM / "src":
         raise RuntimeError("requires unchanged inputs in sim_live_walnut_pr2j_v7")
-    report = dict(wave=_WAVE, version=_VERSION, stale_sections=[], commit=_COMMIT,
+    binding = dict(student_ckpt=path, student_ckpt_sha256=hashes["student_ckpt"])
+    _check_student(result, binding)
+    report = dict(**binding, wave=_WAVE, version=_VERSION, stale_sections=[], commit=_COMMIT,
                   source=str(g61._source()), files_sha256=hashes, checkpoint=str(SOUP7),
                   torch=torch.__version__, triton=triton.__version__, seed=_SEED,
                   kd_frames=[7, 15], teacher_prefixes=[8, 16], hard_frames=list(range(1, 16)),
@@ -1755,7 +2046,8 @@ def _rollup(tables):
     return results
 
 
-def _bench_case(teacher, size, mbs, warmup, iters, *, distributed=False):
+def _bench_case(teacher, size, mbs, warmup, iters, *, distributed=False, student_ckpt=_S2_STUDENT):
+    measure = partial(_measure, teacher, size, mbs, student_ckpt=student_ckpt)
     result = dict(hw=size, frames=16, mbs=mbs, objects=2)
     # Avoid a rank-local allocation failure while its peer is in a collective.
     # Native G62 at 1024x4 exceeds one GB300. Only the single-GPU arm
@@ -1763,20 +2055,20 @@ def _bench_case(teacher, size, mbs, warmup, iters, *, distributed=False):
     offload = 32 if distributed and (size, mbs) == (1024, 4) else 0
     if not distributed:
         try:
-            result["profile"] = _measure(teacher, size, mbs, "g62", warmup, iters, profile=True)
+            result["profile"] = measure("g62", warmup, iters, profile=True)
         except torch.cuda.OutOfMemoryError as exc:
             result["vanilla_oom"] = dict(error=str(exc), peak_vram_gib=torch.cuda.max_memory_allocated()/2**30)
             offload = 32
         if offload:
-            result["profile"] = _measure(teacher, size, mbs, "g62", warmup, iters, profile=True, offload=offload)
+            result["profile"] = measure("g62", warmup, iters, profile=True, offload=offload)
     result["comparison_baseline"] = "g62_saved_tensor_offload" if offload else "g62"
     modes = ("g62", *_MODES)
     for order, variants in (("forward", modes), ("reverse", modes[::-1])):
         arms = result[order] = {}
         reference = {} if order == "forward" else None
         for mode in variants:
-            row = _measure(teacher, size, mbs, mode, warmup, iters, reference=reference,
-                           offload=offload if mode == "g62" else 0, distributed=distributed)
+            row = measure(mode, warmup, iters, reference=reference,
+                          offload=offload if mode == "g62" else 0, distributed=distributed)
             arms[mode] = row
             print(size, mbs, order, mode, row["ms_per_step"], row["peak_vram_gib"], row["parity"], flush=True)
         for row in arms.values():
@@ -1806,37 +2098,38 @@ def _gate_parity(row):
             raise RuntimeError(f"step-1 {name} mismatch {diff}")
 
 
-def _hard_benchmark(teacher, warmup, iters, *, distributed=False):
+def _hard_benchmark(teacher, warmup, iters, *, distributed=False, student_ckpt=_S2_STUDENT):
     """Report the Q4-only arm separately from the frozen G62 KD parity tables."""
     for size, mbs in _CASES:
         row = _measure(teacher, size, mbs, "bf16_exact", warmup, iters,
-                       distributed=distributed, hard_gt_only=True)
+                       distributed=distributed, hard_gt_only=True, student_ckpt=student_ckpt)
         print("hard_gt_only", json.dumps(row, allow_nan=False), flush=True)
 
 
-def benchmark(*, warmup=3, iters=4, hard_gt_only=False):
+def benchmark(*, warmup=3, iters=_MIN_ITERS, hard_gt_only=False, student_ckpt=_S2_STUDENT):
     if warmup < 3 or iters < 1:
         raise ValueError("three warmups include graph recording, followed by at least one timed step")
     device, name = _gpu1()
-    hashes = files_sha256()
+    hashes = files_sha256(student_ckpt)
     teacher = g62.load_pr2i_frozen_soup_teacher(SOUP7, device)
+    binding = dict(student_ckpt=str(Path(student_ckpt).resolve()), student_ckpt_sha256=hashes["student_ckpt"])
     tables = {}
     smoke = {}
     with torch._dynamo.config.patch(recompile_limit=64, optimize_ddp=True):
         if hard_gt_only:
-            return _hard_benchmark(teacher, warmup, iters)
+            return _hard_benchmark(teacher, warmup, iters, student_ckpt=student_ckpt)
         for mode in _MODES:
-            smoke[mode] = _smoke(teacher, mode)
+            smoke[mode] = _smoke(teacher, mode, student_ckpt=student_ckpt)
             print("smoke", mode, smoke[mode], flush=True)
         for size, mbs in _CASES:
             key = f"{size}:16_mbs{mbs}"
-            row = tables[key] = _bench_case(teacher, size, mbs, warmup, iters)
-            partial = dict(files_sha256=hashes, warmup=warmup, iters=iters, cases=tables,
+            row = tables[key] = _bench_case(teacher, size, mbs, warmup, iters, student_ckpt=student_ckpt)
+            partial = dict(**binding, files_sha256=hashes, warmup=warmup, iters=iters, cases=tables,
                            smoke=smoke, audit_sm103a=audit_sm103a())
             (_WORK / "bench_progress.json").write_text(json.dumps(partial, allow_nan=False))
             for mode in _MODES:
                 _gate_parity(row["forward"][mode]["parity"])
-    data = dict(gpu=name, gpu_index=1, device_capacity_gib=torch.cuda.get_device_properties(device).total_memory/2**30,
+    data = dict(**binding, gpu=name, gpu_index=1, device_capacity_gib=torch.cuda.get_device_properties(device).total_memory/2**30,
                 warmup=warmup, iters=iters, smoke=smoke, cases=tables, max_mbs=_rollup(tables),
                 capability=list(torch.cuda.get_device_capability(device)), cuda=torch.version.cuda,
                 compile_scope=dict(backend="inductor", mode="default", dynamic=False, fullgraph=True,
@@ -1846,12 +2139,13 @@ def benchmark(*, warmup=3, iters=4, hard_gt_only=False):
                     row["summary"][mode]["meets_native_1_4x"] is True for row in tables.values() for mode in _MODES),
                 audit_sm103a=audit_sm103a(), allocation_policy=os.environ.get("PYTORCH_ALLOC_CONF"),
                 batch_source="G62 procedural two-object clips, seed 5900 + step, real frozen Soup7",
+                objective="G65 v5 band-balanced endpoint KD on both G62 and G65 model stacks",
                 paired_statistic="Arithmetic mean of forward and reverse medians, synchronized wall clock",
                 profile_statistic="CUDA event median and maximum allocated GiB by stage, separate run",
                 memory_statistic="Max allocated GiB including graph capture. Reserved GiB also provided.",
                 target_speedup=1.4, parity_gate=dict(min_student_gradient_cosine=_MIN_COSINE, atol=.01,
                                                         rtol=.02, max_teacher_logit_rmse=.5))
-    _validate_cases(data, 1)
+    _validate_cases(data, 1, require_s2=False)
     return _save_section("bench", data, hashes)
 
 
@@ -1884,6 +2178,7 @@ class _StaticTrainStep:
         self.plan = bridge._plan
         self.parameters = list(bridge.trainable.parameters())
         pool = self.plan.graph.pool() if self.plan is not None else None
+        before = {k: bridge.stats[k] for k in _STAIR_STATS}
         with g61._kv_scope(), _capture_graph(self.graph, stream=self.stream, pool=pool):
             with torch.autocast("cuda", dtype=torch.bfloat16):
                 out = _Call(bridge, self.targets)(*self.inputs[:2], target_masks=self.inputs[2],
@@ -1892,6 +2187,10 @@ class _StaticTrainStep:
                 _backward(bridge, out)
             self.norm = torch.nn.utils.clip_grad_norm_(self.parameters, 1.)
             self.metrics = _metrics(out, self.norm)
+        # Capture runs the Python dispatch counters once, but executes no
+        # device work. Attribute these calls to each actual replay instead.
+        self.stairs = {k: bridge.stats[k] - before[k] for k in _STAIR_STATS}
+        bridge.stats.update(before)
         self.grads = [p.grad for p in self.parameters]
 
     def step(self, bridge, opt, batch, targets):
@@ -1904,6 +2203,8 @@ class _StaticTrainStep:
             for dst, src in zip(fixed, new, strict=True):
                 dst.copy_(src)
         self.graph.replay()
+        for k, value in self.stairs.items():
+            bridge.stats[k] += value
         for p, grad in zip(self.parameters, self.grads, strict=True):
             p.grad = grad
         bridge._commit(opt, self.metrics, self.norm, hard_only=batch.hard_only(bridge))
@@ -1925,10 +2226,10 @@ def _static_update(bridge, opt, batch, plan):
     return plan, plan.step(bridge, opt, batch, targets)
 
 
-def _pytest(*, cpu=False):
+def _pytest(*, cpu=False, student_ckpt=_S2_STUDENT):
     import subprocess
 
-    hashes = files_sha256()
+    hashes = files_sha256(student_ckpt)
     gpu = not cpu and os.environ.get("CUDA_VISIBLE_DEVICES") != ""
     if gpu:
         _gpu1()
@@ -1942,7 +2243,8 @@ def _pytest(*, cpu=False):
     if "passed" not in summary or gpu and "skipped" in summary:
         raise RuntimeError(summary)
     _save_section("pytest_gpu1" if gpu else "pytest_cpu",
-                  dict(passed=True, summary=summary, args=args), hashes)
+                  dict(passed=True, summary=summary, args=args, student_ckpt=str(Path(student_ckpt).resolve()),
+                       student_ckpt_sha256=hashes["student_ckpt"]), hashes)
 
 
 def _speedups(report):
@@ -1961,11 +2263,39 @@ def _check_ddp_speed(case):
                                f"paired {paired:.4f}x, slower order {worst:.4f}x")
 
 
-def _validate_cases(section, world):
+def _check_staircase(engines):
+    fallback = engines.get("stair_fallback")
+    if type(fallback) is not int or fallback != 0:
+        raise RuntimeError("missing or unexpected staircase fallback counter")
+
+
+def _check_benchmark_row(row, binding=None, *, require_s2=True):
+    _check_student(row, binding, require_s2=require_s2)
+    _check_staircase(row.get("engines", {}))
+
+
+def _check_pressure_and_startup(row):
+    startup, scans = row.get("startup_s"), row.get("pgscand_delta")
+    if type(startup) not in (int, float) or not 0 <= startup < 15.:
+        raise RuntimeError("startup_s must be below 15 seconds")
+    if type(scans) is not int or scans != 0:
+        raise RuntimeError("pgscand_delta must be zero")
+
+
+def _validate_cases(section, world, binding=None, *, require_s2=True):
+    binding = _check_student(section, binding, require_s2=require_s2)
+    check_row = partial(_check_benchmark_row, binding=binding, require_s2=require_s2)
+    for row in section.get("smoke", {}).values():
+        check_row(row)
+    for key in ("ranks", "accumulation_ranks"):
+        for row in section.get(key, ()):
+            check_row(row)
     cases = section["cases"]
     warmup, iters = section["warmup"], section["iters"]
     eager = _DDP_WARMUP if world == 2 else _SINGLE_WARMUP
-    if (warmup <= eager or iters < 1 or set(cases) != {f"{s}:16_mbs{b}" for s, b in _CASES}
+    if type(iters) is not int or iters < _MIN_ITERS:
+        raise RuntimeError("certification requires at least 100 post-warmup iters")
+    if (warmup <= eager or set(cases) != {f"{s}:16_mbs{b}" for s, b in _CASES}
             or section["max_mbs"] != _rollup(cases)):
         raise RuntimeError("incomplete timing matrix or invalid rollup")
     for size, mbs in _CASES:
@@ -1978,7 +2308,12 @@ def _validate_cases(section, world):
         if world == 1:
             stages = {"teacher_t8_fwd", "teacher_t16_fwd", "student_fwd", "student_bwd",
                       "q4_loss", "g54_writer_aux", "self_kd", "optimizer"}
-            if not stages.issubset(case["profile"]["stages"]) or bool(case.get("vanilla_oom")) != offload:
+            profile = case["profile"]
+            check_row(profile)
+            _check_pressure_and_startup(profile)
+            if (profile["mode"] != "g62" or profile["world_size"] != 1 or profile.get("ranks") is not None
+                    or profile["warmup"] != warmup or profile["iters"] != iters or len(profile["step_ms"]) != iters
+                    or not stages.issubset(profile["stages"]) or bool(case.get("vanilla_oom")) != offload):
                 raise RuntimeError("invalid baseline profile")
         if case["comparison_baseline"] not in ("g62", "g62_saved_tensor_offload"):
             raise RuntimeError("unknown baseline")
@@ -1988,12 +2323,17 @@ def _validate_cases(section, world):
             _check_ddp_speed(case)
         for order in ("forward", "reverse"):
             arms = case[order]
+            if set(arms) != {"g62", *_MODES}:
+                raise RuntimeError("unexpected benchmark arms")
             for mode in ("g62", *_MODES):
                 arm = arms[mode]
+                check_row(arm)
+                _check_pressure_and_startup(arm)
                 times = arm["step_ms"]
                 ms = arm["ms_per_step"]
                 if ((arm["mode"], arm["hw"], arm["frames"], arm["mbs"], arm["world_size"])
                         != (mode, size, 16, mbs, world) or arm["graph_breaks"]
+                        or (world == 1 and arm.get("ranks") is not None)
                         or arm["warmup"] != warmup or arm["iters"] != iters
                         or len(times) != iters or not all(0 < t < math.inf for t in times)
                         or ms != statistics.median(times) or arm["clips_per_s"] != 1000 * world * mbs / ms
@@ -2005,6 +2345,8 @@ def _validate_cases(section, world):
                        or values["grad_norm"] <= 0 for values in arm["metrics"]):
                     raise RuntimeError("invalid training metrics")
                 if mode != "g62":
+                    if ms > _STEP_LIMIT_MS.get((size, mbs), math.inf):
+                        raise RuntimeError(f"ms_per_step exceeds ceiling for {size} mbs={mbs} {mode}")
                     engines = arm["engines"]
                     chunks = mbs // math.gcd(mbs, _teacher_cap(size, mbs))
                     if (engines["captures"] != 1 or engines["replays"] != chunks * (warmup + iters)
@@ -2016,24 +2358,33 @@ def _validate_cases(section, world):
                         _gate_parity(arm["parity"])
                 if world == 2:
                     ranks = arm["ranks"]
-                    if ([r["rank"] for r in ranks] != [0, 1] or any(
-                            r["graph_breaks"] or r["sync_max_abs"] or r["accelerated"] != (mode != "g62")
-                            or r["engines"] != arm["engines"]
-                            or r["compiled_regions"] != ([] if mode == "g62" else list(_DDP_REGIONS))
-                            for r in ranks) or times != [max(ts) for ts in zip(*(r["step_ms"] for r in ranks), strict=True)]):
-                        raise RuntimeError("invalid DDP timing")
-                    if mode != "g62" and order == "forward":
-                        for r in ranks:
+                    if [r["rank"] for r in ranks] != [0, 1]:
+                        raise RuntimeError("missing DDP timing rank")
+                    for r in ranks:
+                        check_row(r)
+                        _check_pressure_and_startup(r)
+                        if (len(r["step_ms"]) != iters or not all(0 < t < math.inf for t in r["step_ms"])
+                                or r["graph_breaks"] or r["sync_max_abs"] or r["accelerated"] != (mode != "g62")
+                                or r["engines"] != arm["engines"]
+                                or r["compiled_regions"] != ([] if mode == "g62" else list(_DDP_REGIONS))):
+                            raise RuntimeError("invalid DDP timing rank")
+                        if mode != "g62" and order == "forward":
                             _gate_parity(r["parity"])
+                    if (arm["startup_s"] != max(r["startup_s"] for r in ranks)
+                            or times != [max(ts) for ts in zip(*(r["step_ms"] for r in ranks), strict=True)]):
+                        raise RuntimeError("invalid DDP timing")
 
 
 def _validate(report):
-    if (report["files_sha256"] != files_sha256() or report["stale_sections"] != []
+    binding = _check_student(report, require_s2=True)
+    if (report["files_sha256"].get("student_ckpt") != binding["student_ckpt_sha256"]
+            or report["files_sha256"] != files_sha256(binding["student_ckpt"]) or report["stale_sections"] != []
             or report["version"] != _VERSION or report["commit"] != _COMMIT or report["wave"] != _WAVE
             or report["source"] != str(_SIM / "src") or report["checkpoint"] != str(SOUP7)):
         raise RuntimeError("stale G65 report")
     for key in ("pytest_cpu", "pytest_gpu1"):
         gate = report[key]
+        _check_student(gate, binding)
         if (gate["passed"] is not True or "passed" not in gate["summary"]
                 or key == "pytest_gpu1" and "skipped" in gate["summary"]):
             raise RuntimeError("missing pytest gates")
@@ -2084,12 +2435,12 @@ def _validate(report):
             if (check["future_frame_max_abs"] or check["future_frame_grad_max_abs"]
                     or not 0 < check["endpoint_grad_max_abs"] < math.inf):
                 raise RuntimeError("future leakage")
-    _validate_cases(bench, 1)
-    _validate_cases(ddp, 2)
+    _validate_cases(bench, 1, binding)
+    _validate_cases(ddp, 2, binding)
     if bench["speedups"] != _speedups(report):
         raise RuntimeError("mismatched speedups")
     audit = bench["audit_sm103a"]
-    if {r["kernel"] for r in audit} != {"_g65_kl_fwd", "_g65_kl_bwd"}:
+    if not _valid_kernel_set({r["kernel"] for r in audit}):
         raise RuntimeError("missing kernel audit")
     for row in audit:
         if row["atomics"] or row["div64"] or row["pred_barriers"] or row["target"] != "sm_103a":
@@ -2112,8 +2463,10 @@ def main():
     command = parser.add_mutually_exclusive_group(required=True)
     for name in ("bench", "ddp", "pytest", "validate"):
         command.add_argument("--" + name, action="store_true")
+    parser.add_argument("--student-ckpt", type=Path, default=_S2_STUDENT,
+                        help="strict student weights for all benchmark arms (default trained S2)")
     parser.add_argument("--warmup", type=int, default=3)
-    parser.add_argument("--iters", type=int, default=3)
+    parser.add_argument("--iters", type=int, default=_MIN_ITERS)
     parser.add_argument("--rank", type=int, choices=(0, 1))
     parser.add_argument("--port", type=int, default=29655)
     parser.add_argument("--cpu", action="store_true", help="run CPU pytest while retaining GPU visibility settings")
@@ -2124,14 +2477,15 @@ def main():
     if args.cpu and not args.pytest:
         parser.error("--cpu requires --pytest")
     if args.bench:
-        benchmark(warmup=args.warmup, iters=args.iters, hard_gt_only=args.hard_gt_only)
+        benchmark(warmup=args.warmup, iters=args.iters, hard_gt_only=args.hard_gt_only, student_ckpt=args.student_ckpt)
     elif args.pytest:
-        _pytest(cpu=args.cpu)
+        _pytest(cpu=args.cpu, student_ckpt=args.student_ckpt)
     elif args.ddp:
         if args.rank is None or args.warmup < 3 or args.iters < 1:
             parser.error("--ddp needs --rank 0 or 1, at least three warmups and a timed step")
         with torch._dynamo.config.patch(recompile_limit=64, optimize_ddp=False):
-            _ddp(args.rank, args.port, args.warmup, args.iters, hard_gt_only=args.hard_gt_only)
+            _ddp(args.rank, args.port, args.warmup, args.iters, hard_gt_only=args.hard_gt_only,
+                 student_ckpt=args.student_ckpt)
     else:
         report = validate_report()
         print("Validated", BENCH_JSON, report["bench"]["max_mbs"])

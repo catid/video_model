@@ -119,11 +119,14 @@ from second_opt.vos.models import (
 )
 
 from gb300_speedup_lab.walnut_h4k4_lab.alf_and_query_mask_dropin import QM_INDUCTOR_OPTIONS_SPILL_FREE
-from gb300_speedup_lab.walnut_h4k4_lab.phase7_128m_online_distill import KV_POLICIES, compute_kv_evict_idx
+from gb300_speedup_lab.walnut_h4k4_lab.phase7_128m_online_distill import KV_POLICIES as _BASE_POLICIES, compute_kv_evict_idx
+
 from gb300_speedup_lab.walnut_h4k4_lab.stateful_streaming_128m import (
     _DecoderState,
     _dual_path_s4_step,
 )
+
+KV_POLICIES = (*_BASE_POLICIES, "transformed_age_qual")
 
 _clamp_with_inward_grad = getattr(
     _vos_models,
@@ -807,11 +810,24 @@ def compute_fg_conf_quality_g28b2(probs: torch.Tensor) -> torch.Tensor:
         raise ValueError(f"probs must have >= 2 spatial dims, got shape {tuple(probs.shape)}")
     _check_tensor_storage_bounds(probs, "probs")
     p_f = _materialize_clean(probs).detach().float()
+    return _fg_conf_and_area(p_f)[0]
+
+
+def _fg_conf_and_area(p_f: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     fg = p_f >= 0.5
-    fg_cnt = fg.float().sum(dim=(-2, -1))
-    fg_sum = torch.where(fg, p_f, torch.zeros_like(p_f)).sum(dim=(-2, -1))
-    q = torch.where(fg_cnt >= 4.0, fg_sum / fg_cnt.clamp_min(1.0), torch.zeros_like(fg_cnt))
-    return q.clamp(0.0, 1.0)
+    area = fg.float().sum(dim=(-2, -1))
+    total = torch.where(fg, p_f, 0.).sum(dim=(-2, -1))
+    q = torch.where(area >= 4., total / area.clamp_min(1.), 0.)
+    return q.clamp_(0., 1.), area
+
+
+def _finite_rows(x: torch.Tensor) -> torch.Tensor:
+    # amax propagates NaNs. Check before sigmoid or clipping can hide infinities.
+    # Reduce in the native layout (including channels-last). The ordered
+    # comparison rejects both infinities and NaNs in one device operation.
+    if x.numel() == x.shape[0]:
+        return x.detach().reshape(-1).abs() < float("inf")
+    return x.detach().abs().amax(tuple(range(1, x.ndim))) < float("inf")
 
 
 def g28b2_frame_quality(
@@ -832,36 +848,39 @@ def g28b2_frame_quality(
     ml_c = _materialize_clean(mask_logits)
     dev = ml_c.device
     B = int(ml_c.shape[0])
-    probs = torch.sigmoid(ml_c.detach().float().reshape(B, int(ml_c.shape[-2]), int(ml_c.shape[-1])))
-    q = compute_fg_conf_quality_g28b2(probs)
-    if mode == "occ_fg_conf":
-        if occ_logits is not None:
-            if not isinstance(occ_logits, torch.Tensor) or occ_logits.is_complex() or not occ_logits.is_floating_point():
-                raise TypeError(f"occ_logits must be a real floating-point tensor, got {type(occ_logits)!r}")
-            if occ_logits.device != dev:
-                raise ValueError(f"occ_logits expected device {dev}, got {occ_logits.device}")
-            _check_tensor_storage_bounds(occ_logits, "occ_logits")
-            occ_c = _materialize_clean(occ_logits)
-            if int(occ_c.shape[0]) != B or int(occ_c.numel()) < B:
-                raise ValueError(f"occ_logits shape {tuple(occ_c.shape)} incompatible with batch B={B}")
-            occ_raw = occ_c.detach().float().reshape(B, -1)[:, 0]
-            occ_cl = torch.where(torch.isnan(occ_raw), torch.full_like(occ_raw, 40.0), occ_raw.clamp(-40.0, 40.0))
-            q = q * torch.sigmoid(occ_cl)
-        if prompt_area is not None:
-            if not isinstance(prompt_area, torch.Tensor) or prompt_area.is_complex():
-                raise TypeError(f"prompt_area must be a real tensor, got {type(prompt_area)!r}")
-            if prompt_area.device != dev:
-                raise ValueError(f"prompt_area expected device {dev}, got {prompt_area.device}")
-            _check_tensor_storage_bounds(prompt_area, "prompt_area")
-            pa_c = _materialize_clean(prompt_area).detach().float()
-            if tuple(int(s) for s in pa_c.shape) != (B,):
-                raise ValueError(f"prompt_area expected shape {(B,)}, got {tuple(pa_c.shape)}")
-            area = (probs >= 0.5).float().sum(dim=(-2, -1))
-            bad = (pa_c > 0) & ((area < 0.25 * pa_c) | (area > 4.0 * pa_c))
-            q = torch.where(bad, torch.zeros_like(q), q)
-    elif mode != "fg_conf":
+    if mode not in ("fg_conf", "occ_fg_conf"):
         raise ValueError(f"Unsupported quality_mode {mode!r}")
-    return q
+    logits = ml_c.detach().float().reshape(B, int(ml_c.shape[-2]), int(ml_c.shape[-1]))
+    finite = _finite_rows(logits)
+    probs = torch.sigmoid(logits)
+    q, area = _fg_conf_and_area(probs)
+    if occ_logits is not None:
+        if not isinstance(occ_logits, torch.Tensor) or occ_logits.is_complex() or not occ_logits.is_floating_point():
+            raise TypeError(f"occ_logits must be a real floating-point tensor, got {type(occ_logits)!r}")
+        if occ_logits.device != dev:
+            raise ValueError(f"occ_logits expected device {dev}, got {occ_logits.device}")
+        _check_tensor_storage_bounds(occ_logits, "occ_logits")
+        occ_c = _materialize_clean(occ_logits)
+        if int(occ_c.shape[0]) != B or int(occ_c.numel()) < B:
+            raise ValueError(f"occ_logits shape {tuple(occ_c.shape)} incompatible with batch B={B}")
+        occ = occ_c.detach().float().reshape(B, -1)
+        finite = finite & _finite_rows(occ)
+        if mode == "occ_fg_conf":
+            q = q * occ[:, 0].clamp(-40., 40.).sigmoid()
+    if prompt_area is not None:
+        if not isinstance(prompt_area, torch.Tensor) or prompt_area.is_complex():
+            raise TypeError(f"prompt_area must be a real tensor, got {type(prompt_area)!r}")
+        if prompt_area.device != dev:
+            raise ValueError(f"prompt_area expected device {dev}, got {prompt_area.device}")
+        _check_tensor_storage_bounds(prompt_area, "prompt_area")
+        pa_c = _materialize_clean(prompt_area).detach().float()
+        if tuple(int(s) for s in pa_c.shape) != (B,):
+            raise ValueError(f"prompt_area expected shape {(B,)}, got {tuple(pa_c.shape)}")
+        finite = finite & (pa_c.abs() < float("inf"))
+        if mode == "occ_fg_conf":
+            bad = (pa_c > 0) & ((area < 0.25 * pa_c) | (area > 4.0 * pa_c))
+            finite = finite & ~bad
+    return torch.where(finite, q, 0.)
 
 
 # =============================================================================
@@ -1206,6 +1225,7 @@ if _HAS_TRITON:
         LAM_PER_HEAD: tl.constexpr,
         SAVE_V_BHLD: tl.constexpr,
         HALF_D: tl.constexpr,
+        stage_ptr=None,
     ):
         """Fused `K-Norm + K-RoPE + V-RMSNorm + v0_resid + Direct BHLD KV-Bank Stage`!
 
@@ -1223,6 +1243,8 @@ if _HAS_TRITON:
         H64 = tl.full((), Hkv, tl.int64)
         TOT64 = tl.full((), TOT_L, tl.int64)
         OFF64 = tl.full((), SLOT_OFF, tl.int64)
+        if stage_ptr is not None:
+            OFF64 += tl.load(stage_ptr + b64).to(tl.int64) * L64
         D64 = tl.full((), 2 * HALF_D, tl.int64)
         HD64 = tl.full((), HALF_D, tl.int64)
         d_f = tl.full((), 2 * HALF_D, tl.float32)
@@ -1288,6 +1310,45 @@ if _HAS_TRITON:
             sv_off = ((b64 * H64 + h64) * L64 + l64) * D64
             tl.store(v_save_ptr + sv_off + offs_h, vb0)
             tl.store(v_save_ptr + sv_off + HD64 + offs_h, vb1)
+
+    @triton.jit
+    def _g28b2_age_plan_kernel(step, phys, qual, now, quality, threshold,
+                               next_step, next_phys, next_qual, next_valid, keep, accept):
+        """One warp per object. The prompt is timestamp zero, empty rows are -1."""
+        b = tl.program_id(0)
+        j = tl.arange(0, 16)
+        off = b * 14 + j
+        live = j < 14
+        t = tl.load(now)
+        s = tl.load(step + off, live, -1)
+        p = tl.load(phys + off, live, 0)
+        q = tl.load(qual + off, live, 0.)
+        left = tl.load(step + off - 1, (j > 0) & live, 0)
+        right = tl.load(step + off + 1, j < 13, t)
+        # z = age**(5/8), with integer subtraction before FP64 conversion.
+        a = (t - tl.maximum(left, 0)).to(tl.float64)
+        c = (t - tl.maximum(right, 0)).to(tl.float64)
+        za = tl.sqrt(a) * tl.sqrt(tl.sqrt(tl.sqrt(a)))
+        zc = tl.sqrt(c) * tl.sqrt(tl.sqrt(tl.sqrt(c)))
+        score = (za - zc) * (0.25 + 0.75 * q.to(tl.float64))
+        rank = tl.where(live, tl.where(s < 0, -1., score), float("inf"))
+        victim = tl.argmin(rank, axis=0, tie_break_left=True)
+        n = tl.sum((s >= 0).to(tl.int32), 0)
+        spare = tl.where(n < 14, n.to(tl.int64), 105 - tl.sum(p, 0))
+        x = tl.load(quality + b).to(tl.float32)
+        ok = (x >= threshold) & (x <= 1.)
+        src = j + (j >= victim).to(tl.int32)
+        tl.store(keep + b * 13 + j, src, j < 13)
+        tl.store(accept + b, ok)
+        src_off = b * 14 + src
+        ns = tl.load(step + src_off, j < 13, t)
+        np = tl.load(phys + src_off, j < 13, spare)
+        nq = tl.load(qual + src_off, j < 13, x)
+        result = tl.where(ok, ns, s)
+        tl.store(next_step + off, result, live)
+        tl.store(next_valid + off, result >= 0, live)
+        tl.store(next_phys + off, tl.where(ok, np, p), live)
+        tl.store(next_qual + off, tl.where(ok, nq, q), live)
 
     @triton.jit(do_not_specialize=["Hkv", "TOT_L", "L0", "L_SLOT", "M_CAP", "D_DIM"])
     def _g28b2_kv_bank_commit_slot_kernel(
@@ -2113,13 +2174,19 @@ class G28B2StreamConfig:
     mf_num_mature: int = 0
     """Mature `MFBank` champion slots (`0` matches `Phase7OnlineStreamer` recent-only ring bit-for-bit;
     `4` retains long-occlusion `t_prev` champions per `sweep3_stream_tta_400m_128m.md` §4)."""
-    kv_policy: Literal["two_timescale", "fifo", "recent_fifo", "quality", "spread"] = "two_timescale"
+    kv_policy: Literal["two_timescale", "fifo", "recent_fifo", "quality", "spread", "transformed_age_qual"] = "two_timescale"
     num_key: int = 2
     mem_min_gap: int = 4
     quality_mode: Literal["fg_conf", "occ_fg_conf"] = "fg_conf"
     asym_kv_mode: Literal["match_causal_full", "pool_t_gt_0"] = "match_causal_full"
     """`match_causal_full` (default) preserves exact causal parity vs `CorrHyena4DV3(causal_temporal=True)` & `G17`;
     `pool_t_gt_0` activates `2x2` `AsymKV` on `t > 0` with cached `AsymKV` RoPE (`0` per-tick `build_3d_rope_cos_sin`)."""
+    min_commit_qual: float = 0.12
+    zero_copy_kv: bool = False
+    qm_prompt_alpha: float = 0.0
+    qm_vis_gate: bool = False
+    mf_delayed_rel: bool = False
+    ic2_slot_aligned: bool = False
     ic2_dyn_decay: float = 1.0
     use_qm: bool = True
     qm_loop_k: int | None = None
@@ -2133,6 +2200,9 @@ class G28B2StreamConfig:
     `off` matches `Phase7OnlineStreamer(prefix_mode='auto')` for Phase-7 causal `QM-K2` students (`alf_module.py:685`)."""
 
     def __post_init__(self) -> None:
+        for key in ("min_commit_qual", "qm_prompt_alpha", "ic2_dyn_decay"):
+            if not 0 <= getattr(self, key) <= 1:
+                raise ValueError(f"{key} must be in [0,1]")
         if int(self.k_mem) < 2:
             raise ValueError(f"k_mem must be >= 2, got {self.k_mem}")
         if self.kv_policy not in KV_POLICIES:
@@ -2161,6 +2231,11 @@ class G28B2StreamConfig:
     @property
     def cap_dyn(self) -> int:
         return max(0, int(self.k_mem) - 2)
+
+    @property
+    def gated_kv(self) -> bool:
+        # Slot-aligned IC2 can veto a write even at threshold zero.
+        return self.ic2_slot_aligned or (self.kv_policy == "transformed_age_qual" and self.min_commit_qual > 0)
 
     @property
     def eff_graph_warmup(self) -> int:
@@ -2207,7 +2282,18 @@ def _compute_kv_evict_idx_int64(
     )
 
     if pol == "spread":
+        # Phase7 uses quality only to break equal integer spans.
         valid_score = span + 1e-2 * q_slot + recency
+    elif pol == "transformed_age_qual":
+        # Subtract in int64 before converting even for very large timestamps.
+        # Match _g28b2_age_plan_kernel exactly. Only exact ties go
+        # to the leftmost slot, without perturbing the score by recency.
+        def transformed_age(t):
+            root = (cur_t64 - t).clamp_min(0).double().sqrt()
+            return root * root.sqrt().sqrt()
+
+        span = transformed_age(prev_t) - transformed_age(next_t)
+        valid_score = span * (0.25 + 0.75 * q_slot)
     elif pol == "quality":
         gap_thr = float(2 * max(int(min_gap), 1))
         crowded = (span < gap_thr).to(dtype=torch.float64)
@@ -2295,7 +2381,7 @@ class _G28B2KVBankBHLD:
     t0_v: torch.Tensor | None = None
     L0: int = 0
     L: int = 0
-    n_valid: int = 0
+    n_valid: int = 0  # Host prefix length for staging/capture. Only valid tracks admissions.
     cur_slot: int = 0
     has_t0: bool = False
     pending: bool = False
@@ -2409,6 +2495,16 @@ class _G28B2KVBankBHLD:
         self.pending = True
         return off, off + self.L
 
+    def staging_slot(self, zero_copy: bool) -> torch.Tensor:
+        # Physical slots stay dense while filling, including after rejection.
+        # Once full the sole free address is the complement of the live set.
+        count = self.valid.sum(1)
+        if not zero_copy:
+            return count
+        m = self.cap_dyn
+        spare = m * (m + 1) // 2 - self.phys.sum(1)
+        return torch.where(count < m, count, spare)
+
     def plan_commit(
         self,
         q_new: torch.Tensor,
@@ -2417,6 +2513,9 @@ class _G28B2KVBankBHLD:
         policy: str,
         min_gap: int,
         num_key: int,
+        min_commit_qual: float = 0.12,
+        zero_copy: bool = False,
+        admissible: torch.Tensor | None = None,
     ) -> dict[str, Any]:
         assert self.phys is not None and self.step is not None and self.valid is not None and self.qual is not None
         assert self.prompt_step is not None
@@ -2425,6 +2524,21 @@ class _G28B2KVBankBHLD:
         dev = self.phys.device
         if M == 0:
             return {"noop": True}
+        if (M == 14 and policy == "transformed_age_qual" and zero_copy
+                and _HAS_TRITON and self.step.is_cuda):
+            plan = dict(step=torch.empty_like(self.step), phys=torch.empty_like(self.phys),
+                        qual=torch.empty_like(self.qual), valid=torch.empty_like(self.valid),
+                        keep=self.step.new_empty((B, 13)), accept=self.valid.new_empty((B, 1)),
+                        zero_copy=True)
+            if admissible is not None:
+                # Zero is a valid quality when the threshold is disabled.
+                q_new = torch.where(admissible, q_new, -1.)
+            with torch.cuda.device(dev):
+                _launch_g28b2(_g28b2_age_plan_kernel, "_g28b2_age_plan_kernel", (B,),
+                              self.step, self.phys, self.qual, cur_step_t, q_new.contiguous(),
+                              float(min_commit_qual), plan["step"], plan["phys"], plan["qual"],
+                              plan["valid"], plan["keep"], plan["accept"], num_warps=1)
+            return plan
         if M > 1:
             evict = _compute_kv_evict_idx_int64(
                 policy=policy,
@@ -2442,14 +2556,21 @@ class _G28B2KVBankBHLD:
         r = torch.arange(M - 1, device=dev, dtype=torch.long).view(1, M - 1)
         keep = r + (r >= evict.unsqueeze(1)).to(dtype=torch.long)
         cur_col = cur_step_t.reshape(1, 1).to(dtype=torch.int64).expand(B, 1)
-        q_clean = torch.nan_to_num(q_new.detach().float().view(B, 1), nan=0.0, posinf=1.0, neginf=0.0).clamp(0.0, 1.0)
-        return {
-            "p": p.squeeze(1).contiguous(),
-            "phys": torch.cat([self.phys.gather(1, keep), p], dim=1),
-            "step": torch.cat([self.step.gather(1, keep), cur_col], dim=1),
-            "valid": torch.cat([self.valid.gather(1, keep), torch.ones((B, 1), device=dev, dtype=torch.bool)], dim=1),
-            "qual": torch.cat([self.qual.gather(1, keep), q_clean], dim=1),
-        }
+        q_clean = torch.nan_to_num(q_new.detach().float().view(B, 1), nan=0., posinf=0., neginf=0.).clamp(0., 1.)
+        accept = q_clean >= (min_commit_qual if policy == "transformed_age_qual" else 0.)
+        if admissible is not None:
+            accept = accept & admissible[:, None]
+        dst = self.staging_slot(True)[:, None] if zero_copy else p
+
+        def advance(old, value):
+            return torch.where(accept, torch.cat((old.gather(1, keep), value), 1), old)
+
+        # The copy kernel ignores -1. Before saturation the current KV is
+        # already at the first empty address, even if the host prefix is full.
+        copy_slot = torch.where(accept & self.valid.all(1, keepdim=True), p, -1)
+        return dict(p=copy_slot.flatten(), zero_copy=zero_copy, keep=keep, accept=accept,
+                    phys=advance(self.phys, dst), step=advance(self.step, cur_col),
+                    valid=advance(self.valid, torch.ones_like(accept)), qual=advance(self.qual, q_clean))
 
     def apply_commit_inplace(self, plan: dict[str, Any]) -> None:
         if not self.pending:
@@ -2461,7 +2582,7 @@ class _G28B2KVBankBHLD:
         if M == 0 or plan.get("noop", False):
             return
         B, Hkv, tot_l, D = (int(s) for s in self.buf_k.shape)
-        if self.cur_slot == M:
+        if self.cur_slot == M and not plan["zero_copy"]:
             p_slot = plan["p"]
             slot_ld = self.L * D
             BLOCK_E = 256
@@ -2766,6 +2887,8 @@ class G28B2SlimB128MStreamEngine:
 
         self.hyena_states: dict[int, _G28B2HyenaState] = {}
         self.gdn2_states: dict[int, torch.Tensor] = {}
+        self.gdn2_gluon_calls = self.gdn2_wave6_calls = 0
+        self.qm_seed = self.ic2_slots = self.mf_reliability = None
         self.kv_banks: dict[int, _G28B2KVBankBHLD] = {}
         self.q_bhld_bufs: dict[int, torch.Tensor] = {}
         self.mf_state: _G28B2MFBankRingState | None = None
@@ -2875,6 +2998,7 @@ class G28B2SlimB128MStreamEngine:
         self.mf_state = None
         self.motion_state = None
         self.qm_state = None
+        self.qm_seed = self.ic2_slots = self.mf_reliability = None
         self.dec_state = _DecoderState()
         self.phi0_in = None
         self.m0_2ch_in = None
@@ -3146,7 +3270,7 @@ class G28B2SlimB128MStreamEngine:
             self.q_bhld_bufs,
             self.mf_state,
             self.motion_state,
-            self.qm_state,
+            self.qm_state, self.qm_seed, self.ic2_slots, self.mf_reliability,
             self.dec_state,
             self._cg_frame_in,
             self._cg_out,
@@ -3588,6 +3712,9 @@ class G28B2SlimB128MStreamEngine:
         dst_dev = pm4.device if target_device is None else target_device
         with torch.inference_mode(False), torch.no_grad():
             pm_f = pm4.detach().to(device=dst_dev, dtype=torch.float32).contiguous()
+            # Treat invalid pixels as background before any prompt consumer
+            # (stem, anchors, IC2, QM or area). Never edit the caller's mask.
+            pm_f = torch.nan_to_num(pm_f, nan=0., posinf=0., neginf=0.)
             self._prompt_mask_t0 = pm_f
             B = int(pm_f.shape[0])
             # Use strict `> 0.5` binarization matching `eval_vos_streaming.py:1317` (`sweep3` §3)
@@ -3989,7 +4116,8 @@ class G28B2SlimB128MStreamEngine:
                 S_buf = torch.zeros((B, H, D, D), device=x_in.device, dtype=torch.float32)
             self.gdn2_states[idx] = S_buf
 
-        if x_in.is_cuda and (not mixer.use_m3) and (D == 128):
+        # Gluon requires BF16. Keep the independent FP32 reference in PyTorch.
+        if x_in.is_cuda and dt == torch.bfloat16 and (not mixer.use_m3) and (D == 128):
             if pin_here:
                 vis_in = torch.ones((B, 1), device=x_in.device, dtype=torch.float32)
                 vis_is_logit = False
@@ -4006,6 +4134,11 @@ class G28B2SlimB128MStreamEngine:
             gluon_mod = _get_gdn2_gluon_sm103() if bool(getattr(mixer, "use_gluon_gdn2", True)) else None
             init_opt = S_buf if (not is_step0) else None
             if gluon_mod is not None and gluon_mod._can_use_gluon_gdn2_core(q_all, N, D):
+                # cache_fwd_intermediates=False forces Wave6 for any grad input.
+                needs_grad = any(t is not None and t.requires_grad for t in
+                                 (q_all, k_all, v_all, sqrt_pi, a_t, sb_t, w_t, o_nw_c, d_sk_c, init_opt))
+                self.gdn2_gluon_calls += int(not needs_grad)
+                self.gdn2_wave6_calls += int(needs_grad)
                 out_4d, S_next = gluon_mod.gdn2_gluon_core(
                     q_all, k_all, v_all, sqrt_pi, a_t, sb_t, w_t, o_nw_c, d_sk_c,
                     cos, sin, init_opt,
@@ -4015,6 +4148,7 @@ class G28B2SlimB128MStreamEngine:
                 )
             else:
                 init_arg = S_buf if (not is_step0) else torch.empty((1,), device=x_in.device, dtype=torch.float32)
+                self.gdn2_wave6_calls += 1
                 out_4d, S_next = _GDN2CoreWave6Fn.apply(
                     q_all, k_all, v_all, sqrt_pi, a_t, sb_t, w_t, o_nw_c, d_sk_c,
                     cos, sin, init_arg, (not is_step0), 0, 1, N, H, bool(mixer.use_2d_rope), float(mixer.rms_norm_eps),
@@ -4178,6 +4312,25 @@ class G28B2SlimB128MStreamEngine:
             kc, ks = qc, qs
         return qc, qs, kc, ks
 
+    def _dynamic_kv_stride(self, mixer, hp: int, wp: int) -> int:
+        if (self.cfg.asym_kv_mode == "pool_t_gt_0" and mixer.asym_kv_pool
+                and mixer.asym_kv_stride > 1 and min(hp, wp) >= mixer.asym_kv_min_hw):
+            return int(mixer.asym_kv_stride)
+        return 1
+
+    def _materialize_prompt_kv(self) -> None:
+        """Move staged prompt KV to the same persistent storage the first query uses."""
+        for idx, bank in self.kv_banks.items():
+            key = bank.t0_k
+            if key is None:
+                continue
+            assert self.phi_prev_in is not None
+            hp, wp = self.phi_prev_in.shape[2:4]
+            stride = self._dynamic_kv_stride(self.model.blocks[idx].mixer, hp, wp)
+            length = ((hp + stride - 1) // stride) * ((wp + stride - 1) // stride)
+            b, heads, _, dim = key.shape
+            bank.ensure_allocated(b, heads, length, dim, key.device, key.dtype)
+
     def _fa3d_step(
         self,
         idx: int,
@@ -4187,6 +4340,7 @@ class G28B2SlimB128MStreamEngine:
         need_v0: bool,
         is_step0: bool,
         dt: torch.dtype,
+        staging: dict,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         mixer = blk.mixer
         B, _one, Hp, Wp, C = (int(s) for s in x_in.shape)
@@ -4216,18 +4370,12 @@ class G28B2SlimB128MStreamEngine:
         )
 
         h_q = self._norm(blk.norm1, x_in.reshape(B, HW, C), dt)
-        pool_kv = bool(
-            (not is_step0)
-            and self.cfg.asym_kv_mode == "pool_t_gt_0"
-            and mixer.asym_kv_pool
-            and mixer.asym_kv_stride > 1
-            and min(Hp, Wp) >= mixer.asym_kv_min_hw
-        )
+        s = 1 if is_step0 else self._dynamic_kv_stride(mixer, Hp, Wp)
+        pool_kv = s > 1
         q_cos, q_sin, k_cos, k_sin = self._get_step_rope(mixer, Hp, Wp, pool_kv, x_in.device)
 
         q_blhd = _clean_contig_param(self._lin(h_q.reshape(B * HW, C), mixer.wq, dt).reshape(B, HW, Hq, D), "fa3d.q", (B, HW, Hq, D), x_in.device)
         if pool_kv:
-            s = int(mixer.asym_kv_stride)
             if s == 2 and (Hp % 2 == 0) and (Wp % 2 == 0):
                 h_kv = (
                     h_q.view(B, Hp // 2, 2, Wp // 2, 2, C)
@@ -4376,6 +4524,13 @@ class G28B2SlimB128MStreamEngine:
         bank.ensure_allocated(B, Hkv, L_kv_t, D, x_in.device, dt)
         assert bank.buf_k is not None and bank.buf_v is not None
         slot_off, end_off = bank.next_stage_offset()
+        gated = self.cfg.gated_kv
+        stage = None
+        if gated or self.cfg.zero_copy_kv:
+            if "slot" not in staging:
+                staging["slot"] = bank.staging_slot(self.cfg.zero_copy_kv)
+            stage = staging["slot"]
+            slot_off = bank.L0
         tot_l = int(bank.buf_k.shape[2])
 
         if can_tri_fa and max(HW, L_kv_t) <= ((1 << 31) - 1):
@@ -4445,6 +4600,7 @@ class G28B2SlimB128MStreamEngine:
                     HAS_V0=has_v0,
                     LAM_PER_HEAD=lam_per_head,
                     SAVE_V_BHLD=bool(need_v0),
+                    stage_ptr=stage,
                     HALF_D=hd,
                     num_warps=nw,
                 )
@@ -4463,13 +4619,35 @@ class G28B2SlimB128MStreamEngine:
                 lam_f = torch.sigmoid(lam_c.float())
                 lam_v = lam_f.view(1, Hkv, 1, 1) if lam_f.numel() == Hkv else lam_f.reshape(1, 1, 1, 1)
                 v_cur = ((1.0 - lam_v) * v_cur.float() + lam_v * v0_aligned.float()).to(dtype=dt)
-            bank.buf_k[:, :, slot_off:end_off].copy_(k_cur)
-            bank.buf_v[:, :, slot_off:end_off].copy_(v_cur)
+            for buf, value in ((bank.buf_k, k_cur), (bank.buf_v, v_cur)):
+                if stage is None:
+                    buf[:, :, slot_off:end_off].copy_(value)
+                else:
+                    slots = buf[:, :, bank.L0:].view(B, Hkv, -1, bank.L, D)
+                    select = torch.arange(slots.size(2), device=stage.device) == stage[:, None]
+                    slots.copy_(torch.where(select[:, None, :, None, None], value[:, :, None], slots))
             v_ret = v_cur if need_v0 else None
 
         k_all = bank.buf_k[:, :, :end_off]
         v_all = bank.buf_v[:, :, :end_off]
-        attn_out = F.scaled_dot_product_attention(q_bhld, k_all, v_all, is_causal=False, enable_gqa=mixer.enable_gqa)
+        if gated:
+            if bank.L not in staging:
+                lengths = bank.L0 + (bank.valid.sum(1, dtype=torch.int32) + 1) * bank.L
+                cu_q = torch.arange(2, device=x_in.device, dtype=torch.int32) * HW
+                staging[bank.L] = cu_q, torch.stack((torch.zeros_like(lengths), lengths), 1)
+            cu_q, cu_k = staging[bank.L]
+            if can_tri_fa:
+                # Device-resident cumulative lengths exclude rejected slots without
+                # materializing a quadratic attention mask or unpacking BHLD.
+                rows = [torch.ops.aten._cudnn_attention_forward(
+                    q_bhld[i].transpose(0, 1), k_all[i].transpose(0, 1), v_all[i].transpose(0, 1),
+                    None, cu_q, cu_k[i], HW, end_off, False)[0] for i in range(B)]
+                attn_out = (rows[0][None] if B == 1 else torch.stack(rows)).transpose(1, 2)
+            else:
+                mask = torch.arange(end_off, device=x_in.device) < cu_k[:, 1, None, None, None]
+                attn_out = F.scaled_dot_product_attention(q_bhld, k_all, v_all, attn_mask=mask, enable_gqa=mixer.enable_gqa)
+        else:
+            attn_out = F.scaled_dot_product_attention(q_bhld, k_all, v_all, is_causal=False, enable_gqa=mixer.enable_gqa)
         o_flat = attn_out.transpose(1, 2).reshape(B * HW, mixer.d_attn)
         mix_out = self._lin(o_flat, mixer.wo, dt).view(B, 1, Hp, Wp, C) if mixer.wo is not None else o_flat.view(B, 1, Hp, Wp, C)
         x_mid = x_in + mix_out
@@ -4772,20 +4950,28 @@ class G28B2SlimB128MStreamEngine:
         else:
             # 1. Select causal `t_prev` winner over valid slots in `[0 .. cand_slots - 1]` using device `step_t`!
             valid_c = st.step_bank >= 0
-            lag = (self.step_t.reshape(1, 1).to(torch.float64) - 1.0 - st.step_bank.to(torch.float64)).clamp_min(0.0)
-            is_t0_slot = st.step_bank == 0
-            pen = 0.08 * lag.clamp_max(6.0) + 1e-4 * lag + torch.where(is_t0_slot, 0.10, 0.0)
-            # Chronological tie-break: if equal FP32 score (`conf - pen`), prefer EARLIER `step_idx`!
-            raw_sc = st.conf_bank - pen.to(torch.float32)
-            # Order candidates by chronological `step_bank` via tiny separated tie-break OR explicit chronological rank
-            # Note: `Phase7OnlineStreamer` orders `[t0_entry, *recent_ring]` in strictly ascending `step_idx`, where
-            # `argmax` picks the first (earliest `step_idx`) maximum on exact FP32 ties!
-            # Sorting `cand_slots <= 20` by `(valid ? step : INT64_MAX)` reproduces exact chronological `argmax` tie-breaking!
-            order_key = torch.where(valid_c, st.step_bank, torch.full_like(st.step_bank, torch.iinfo(torch.int64).max))
-            chron_perm = torch.argsort(order_key, dim=1)
-            sc_chron = torch.where(valid_c.gather(1, chron_perm), raw_sc.gather(1, chron_perm), torch.full_like(raw_sc, -1e9))
-            win_chron = sc_chron.argmax(dim=1, keepdim=True)
-            tp_slot_l = chron_perm.gather(1, win_chron).squeeze(1)  # [B] int64 physical slot!
+            if self.cfg.mf_delayed_rel:
+                # A second head already reads the immutable prompt. Reuse it
+                # only if no completed, reliable history is available.
+                scores = torch.where(st.step_bank > 0, st.conf_bank, 0.)
+                best = scores.amax(1, keepdim=True)
+                tied = valid_c & (scores == best)
+                tp_slot_l = torch.where(tied, st.step_bank, torch.iinfo(torch.int64).max).argmin(1)
+            else:
+                lag = (self.step_t.reshape(1, 1).to(torch.float64) - 1.0 - st.step_bank.to(torch.float64)).clamp_min(0.0)
+                is_t0_slot = st.step_bank == 0
+                pen = 0.08 * lag.clamp_max(6.0) + 1e-4 * lag + torch.where(is_t0_slot, 0.10, 0.0)
+                # Chronological tie-break: if equal FP32 score (`conf - pen`), prefer EARLIER `step_idx`!
+                raw_sc = st.conf_bank - pen.to(torch.float32)
+                # Order candidates by chronological `step_bank` via tiny separated tie-break OR explicit chronological rank
+                # Note: `Phase7OnlineStreamer` orders `[t0_entry, *recent_ring]` in strictly ascending `step_idx`, where
+                # `argmax` picks the first (earliest `step_idx`) maximum on exact FP32 ties!
+                # Sorting `cand_slots <= 20` by `(valid ? step : INT64_MAX)` reproduces exact chronological `argmax` tie-breaking!
+                order_key = torch.where(valid_c, st.step_bank, torch.full_like(st.step_bank, torch.iinfo(torch.int64).max))
+                chron_perm = torch.argsort(order_key, dim=1)
+                sc_chron = torch.where(valid_c.gather(1, chron_perm), raw_sc.gather(1, chron_perm), torch.full_like(raw_sc, -1e9))
+                win_chron = sc_chron.argmax(dim=1, keepdim=True)
+                tp_slot_l = chron_perm.gather(1, win_chron).squeeze(1)  # [B] int64 physical slot!
             tp_slot = tp_slot_l.to(torch.int32)
             tb_slot = torch.full((B,), best_slot, device=x_mid_t.device, dtype=torch.int32)
             w_prev = st.conf_bank.gather(1, tp_slot_l.unsqueeze(1)).squeeze(1).square()
@@ -4808,14 +4994,15 @@ class G28B2SlimB128MStreamEngine:
 
         if not is_step0:
             # 2. Update running causal champion `best_slot` (strict `>` preserves first tie & first NaN!)
-            score_cur = conf_cur_b
-            better = score_cur > st.best_score
-            # Update `best` slice in-place via `torch.where` on `[B, N, C]` (`best_slot` is 1 single slot!)
-            b3 = better.view(B, 1, 1)
-            st.k_bank[:, best_slot].copy_(torch.where(b3, phi_cur_bnc, st.k_bank[:, best_slot]))
-            st.m_bank[:, best_slot].copy_(torch.where(b3, m_mem_cur, st.m_bank[:, best_slot]))
-            st.best_conf.copy_(torch.where(better, conf_cur_b, st.best_conf))
-            st.best_score.copy_(torch.where(better, score_cur, st.best_score))
+            if not self.cfg.mf_delayed_rel:
+                score_cur = conf_cur_b
+                better = score_cur > st.best_score
+                # Update `best` slice in-place via `torch.where` on `[B, N, C]` (`best_slot` is 1 single slot!)
+                b3 = better.view(B, 1, 1)
+                st.k_bank[:, best_slot].copy_(torch.where(b3, phi_cur_bnc, st.k_bank[:, best_slot]))
+                st.m_bank[:, best_slot].copy_(torch.where(b3, m_mem_cur, st.m_bank[:, best_slot]))
+                st.best_conf.copy_(torch.where(better, conf_cur_b, st.best_conf))
+                st.best_score.copy_(torch.where(better, score_cur, st.best_score))
 
             # 3. Optional mature-champion promotion before overwriting the oldest recent ring slot (`sweep3` §4)
             r_cap = st.recent_dyn_cap
@@ -5025,6 +5212,8 @@ class G28B2SlimB128MStreamEngine:
             pw_max = cv["p_warp"][..., 1].float().amax(dim=(-2, -1)).clamp(0.0, 1.0)
             conf = torch.ones_like(pw_max) if is_step0 else pw_max
         if mid.motion_gate is not None:
+            if self.cfg.mf_delayed_rel and not is_step0:
+                conf = self.mf_reliability[:, None]
             feats.append(self._motion_gate_step(mid.motion_gate, p_mid, conf, is_step0, dt))
 
         cat_mid = torch.cat(feats, dim=-1)
@@ -5046,8 +5235,9 @@ class G28B2SlimB128MStreamEngine:
         occ_logits_t: torch.Tensor,
         is_step0: bool,
         dt: torch.dtype,
-    ) -> torch.Tensor:
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
         B, _d4, H4, W4 = (int(s) for s in f4_1_t.shape)
+        finite = None
         f4_1 = f4_1_t if f4_1_t.dtype == dt else f4_1_t.to(dtype=dt)
         ds = self.dec_state
 
@@ -5077,7 +5267,6 @@ class G28B2SlimB128MStreamEngine:
             p1_eff = m0_s4.unsqueeze(1)
             u1_eff = torch.zeros_like(p1_eff)
         else:
-            occ_1 = torch.sigmoid(occ_logits_t.detach().float()).view(B, 1, 1, 1, 1)
             p1_eff = p1_raw.unsqueeze(1)
             u1_eff = u1_raw.unsqueeze(1)
 
@@ -5092,6 +5281,14 @@ class G28B2SlimB128MStreamEngine:
             phi_bhwc_f = phi_s8_f.permute(0, 1, 3, 4, 2).contiguous()
             phi_bhwc = phi_bhwc_f.to(dtype=dt)
             z_aff = phi_bhwc_f.new_zeros((B, 1, 1, H8, W8))
+
+            if not is_step0:
+                # Validate each object before decay, including raw logits whose
+                # infinities disappear under sigmoid. Never update half a row.
+                occ = occ_logits_t.detach().float().reshape(B)
+                finite = ((occ.abs() < float("inf")) & _finite_rows(f4_1) & _finite_rows(logits_s4_1)
+                          & _finite_rows(unc_logits) & _finite_rows(phi_s8_f))
+                occ_1 = torch.where(finite, occ.sigmoid(), 0.).view(B, 1, 1, 1, 1)
 
             if is_step0 or ds.ic2_e_fg0 is None or ds.ic2_e_bg0 is None:
                 if prompt_mask is not None:
@@ -5145,6 +5342,12 @@ class G28B2SlimB128MStreamEngine:
                         ds.ic2_phi_prev = phi_bhwc.detach().clone()
                         ds.ic2_p1_prev_s8 = p1_s8.detach().clone()
 
+                if self.cfg.ic2_slot_aligned:
+                    shape = (B, self.cfg.cap_dyn, 2 * c_corr + 2)
+                    if self.ic2_slots is None or self.ic2_slots.shape != shape or self.ic2_slots.device != e_fg0.device:
+                        self.ic2_slots = e_fg0.new_zeros(shape, dtype=torch.float32)
+                    else:
+                        self.ic2_slots.zero_()
                 proto_mat2 = torch.stack([e_fg0, e_bg0], dim=2)
                 sims2 = torch.bmm(phi_bhwc_f.reshape(B, H8 * W8, c_corr), proto_mat2).view(B, 1, H8, W8, 2)
                 sim_fg0 = torch.where(has_fg0.unsqueeze(1), sims2[..., 0].unsqueeze(2), z_aff)
@@ -5163,21 +5366,33 @@ class G28B2SlimB128MStreamEngine:
                 p1_dil = F.max_pool2d(p1_s8.reshape(B, 1, H8, W8), kernel_size=9, stride=1, padding=4).view(B, 1, 1, H8, W8)
                 w_bg = (p1_dil - p1_s8).clamp(0.0, 1.0) * cert_t
 
-                decay = float(max(1e-4, min(1.0, self.cfg.ic2_dyn_decay)))
-                if decay < 1.0:
-                    ds.ic2_fg_dyn_num.mul_(decay)
-                    ds.ic2_fg_dyn_den.mul_(decay)
-                    ds.ic2_bg_dyn_num.mul_(decay)
-                    ds.ic2_bg_dyn_den.mul_(decay)
-                ds.ic2_fg_dyn_num.add_((phi_s8_f * w_fg).sum(dim=(1, 3, 4)))
-                ds.ic2_fg_dyn_den.add_(w_fg.sum(dim=(1, 3, 4)))
-                ds.ic2_bg_dyn_num.add_((phi_s8_f * w_bg).sum(dim=(1, 3, 4)))
-                ds.ic2_bg_dyn_den.add_(w_bg.sum(dim=(1, 3, 4)))
+                decay = self.cfg.ic2_dyn_decay
+                if decay < 1.0 or self.cfg.ic2_slot_aligned:
+                    w_bg = w_bg * occ_1
+                updates = ((phi_s8_f * w_fg).sum((1, 3, 4)), w_fg.sum((1, 3, 4)),
+                           (phi_s8_f * w_bg).sum((1, 3, 4)), w_bg.sum((1, 3, 4)))
+                buffers = (ds.ic2_fg_dyn_num, ds.ic2_fg_dyn_den, ds.ic2_bg_dyn_num, ds.ic2_bg_dyn_den)
+                eff = 1.0 - (1.0 - decay) * occ_1.view(B, 1) if decay < 1.0 else None
+                if self.cfg.ic2_slot_aligned:
+                    # Invalid frames leave both retained slots and observation
+                    # scratch untouched. The decoder reads no stale observation.
+                    if eff is not None:
+                        self.ic2_slots.mul_(eff[:, None])
+                    prior = self.ic2_slots.sum(1)
+                    for buf, value in zip(buffers, updates):
+                        torch.where(finite[:, None], value, buf, out=buf)
+                    obs = torch.where(finite[:, None], torch.cat(updates, 1), 0.)
+                    fg_num, fg_den, bg_num, bg_den = (prior + obs).split((c_corr, 1, c_corr, 1), 1)
+                else:
+                    for buf, value in zip(buffers, updates):
+                        prior = buf if eff is None else buf * eff
+                        torch.where(finite[:, None], prior + value, buf, out=buf)
+                    fg_num, fg_den, bg_num, bg_den = buffers
 
-                has_fg_dyn = ds.ic2_fg_dyn_den > 1e-3
-                has_bg_dyn = ds.ic2_bg_dyn_den > 1e-3
-                e_fg_dyn_raw = F.normalize(ds.ic2_fg_dyn_num / ds.ic2_fg_dyn_den.clamp_min(1e-4), p=2.0, dim=-1, eps=1e-6)
-                e_bg_dyn_raw = F.normalize(ds.ic2_bg_dyn_num / ds.ic2_bg_dyn_den.clamp_min(1e-4), p=2.0, dim=-1, eps=1e-6)
+                has_fg_dyn = fg_den > 1e-3
+                has_bg_dyn = bg_den > 1e-3
+                e_fg_dyn_raw = F.normalize(fg_num / fg_den.clamp_min(1e-4), p=2.0, dim=-1, eps=1e-6)
+                e_bg_dyn_raw = F.normalize(bg_num / bg_den.clamp_min(1e-4), p=2.0, dim=-1, eps=1e-6)
                 e_fg_dyn = torch.where(has_fg_dyn, e_fg_dyn_raw, e_fg0)
                 e_bg_dyn = torch.where(has_bg_dyn, e_bg_dyn_raw, e_bg0)
                 valid_fg_dyn = has_fg_dyn.view(B, 1, 1, 1, 1) | has_fg0.unsqueeze(1)
@@ -5240,8 +5455,9 @@ class G28B2SlimB128MStreamEngine:
                 stats_3 = torch.cat([p1_warp_adj, c2d_max, c2d_margin], dim=1).to(dtype=dt)
 
         if not is_step0:
-            ds.ic2_phi_prev.copy_(phi_bhwc)
-            ds.ic2_p1_prev_s8.copy_(p1_s8)
+            valid = finite.view(B, 1, 1, 1, 1)
+            torch.where(valid, phi_bhwc, ds.ic2_phi_prev, out=ds.ic2_phi_prev)
+            torch.where(valid, p1_s8, ds.ic2_p1_prev_s8, out=ds.ic2_p1_prev_s8)
 
         if ic.fast_v2:
             cat_s8_41 = torch.cat([e_adj, proto_aff_6, stats_3], dim=1)
@@ -5269,7 +5485,8 @@ class G28B2SlimB128MStreamEngine:
             delta_f4 = _seq_forward_zero_cat(ic.iter_fb_s4, e_adj_s4, torch.cat([aux_s4_9, s4_cues_5], dim=1))
 
         gate_map = (0.25 + 0.75 * u1_eff_flat) * ic._pass2_gate
-        return f4_1_t + (gate_map.to(dtype=delta_f4.dtype) * delta_f4).to(dtype=f4_1_t.dtype)
+        refined = f4_1_t + (gate_map.to(dtype=delta_f4.dtype) * delta_f4).to(dtype=f4_1_t.dtype)
+        return refined, finite
 
     def _decoder_step(
         self,
@@ -5283,7 +5500,7 @@ class G28B2SlimB128MStreamEngine:
         occ_stats_t: torch.Tensor,
         is_step0: bool,
         dt: torch.dtype,
-    ) -> dict[str, torch.Tensor]:
+    ) -> tuple[dict[str, torch.Tensor], torch.Tensor | None]:
         dec = self.model.decoder
         dec_has_hooks = _model_has_any_hooks(dec)
         B, _one, Hp, Wp, _ = (int(s) for s in taps_t[-1].shape)
@@ -5366,8 +5583,10 @@ class G28B2SlimB128MStreamEngine:
             f_s4_eff = dec.devos_skip(f8, None, f_s4_eff)
         f4 = dec.fuse_s4[1](dec.fuse_s4[0](f8, f_s4_eff))
 
+        ic2_finite = None
         if dec.iter_corr is not None:
-            f4 = self._iter_corr_2pass_step(dec.iter_corr, f4, prompt_mask, occ_logits, is_step0=is_step0, dt=dt)
+            f4, ic2_finite = self._iter_corr_2pass_step(
+                dec.iter_corr, f4, prompt_mask, occ_logits, is_step0=is_step0, dt=dt)
 
         if (not is_step0) and (not dec_has_hooks) and self._dec_bot_fn is not None:
             logits_full = self._dec_bot_fn(f4, f_s2_t, frame_rgb_t)
@@ -5385,7 +5604,7 @@ class G28B2SlimB128MStreamEngine:
         return {
             "mask_logits": logits_full.view(B, 1, 1, out_hw[0], out_hw[1]),
             "occ_logits": occ_logits.view(B, 1, 1),
-        }
+        }, ic2_finite
 
     def _run_tick_body(
         self,
@@ -5462,6 +5681,7 @@ class G28B2SlimB128MStreamEngine:
         tap_set = set(m.tap_indices)
         n_blocks = len(m.blocks)
 
+        staging = {}
         for b_idx, blk in enumerate(m.blocks):
             orig = getattr(blk, "_orig_mod", blk)
             kind = getattr(orig, "kind", "H")
@@ -5473,7 +5693,7 @@ class G28B2SlimB128MStreamEngine:
             elif kind == "A":
                 use_v0 = bool(orig.use_value_resid and v0_t is not None)
                 x_cur, v_cap = self._fa3d_step(
-                    b_idx, orig, x_cur, v0_bhld=(v0_t if use_v0 else None), need_v0=need_v0, is_step0=is_step0, dt=dt
+                    b_idx, orig, x_cur, v0_bhld=(v0_t if use_v0 else None), need_v0=need_v0, is_step0=is_step0, dt=dt, staging=staging
                 )
                 if need_v0 and v_cap is not None:
                     v0_t = v_cap
@@ -5499,11 +5719,21 @@ class G28B2SlimB128MStreamEngine:
                 taps[-1] = qm_res[0].to(dtype=dt)
                 qm_coarse = qm_res[1]
                 q_init = qm_res[2].detach()
+                # Reset has no previous carry to fall back to. Clear just the
+                # affected object, checking the seed storage precision too.
+                finite = _finite_rows(q_init)
+                if self.cfg.qm_prompt_alpha and q_init.dtype != dt:
+                    finite = finite & _finite_rows(q_init.to(dt))
+                q_init = torch.where(finite[:, None, None], q_init, 0.)
                 if self.qm_state is not None and self.qm_state.shape == q_init.shape and self.qm_state.device == q_init.device and self.qm_state.dtype == q_init.dtype:
                     self.qm_state.copy_(q_init)
                 else:
                     with torch.inference_mode(False), torch.no_grad():
                         self.qm_state = q_init.clone()
+                if self.cfg.qm_prompt_alpha:
+                    if self.qm_seed is None or self.qm_seed.shape != q_init.shape or self.qm_seed.device != q_init.device:
+                        self.qm_seed = torch.empty_like(q_init, dtype=dt)
+                    self.qm_seed.copy_(q_init)
             else:
                 assert self.qm_state is not None
                 if _has_module_hooks(qm):
@@ -5514,11 +5744,10 @@ class G28B2SlimB128MStreamEngine:
                     self._ensure_compiled_helpers(frame_5d.device, dt)
                     ref_top, qm_coarse, q_next = self._qm_carry_fn(taps[-1], self.qm_state)
                 taps[-1] = ref_top.to(dtype=dt)
-                # Strictly IN-PLACE carry update (`0` pointer rebinding inside CUDAGraph!)
-                self.qm_state.copy_(q_next.detach())
+
 
         occ_stats = torch.cat([occ_stats_in, occ_stats_mid], dim=-1) if occ_stats_mid is not None else occ_stats_in
-        out_d = self._decoder_step(
+        out_d, ic2_finite = self._decoder_step(
             taps, f_s2, f_s4, (H, W), prompt_mask, frame_5d, u_flow_s16, occ_stats, is_step0=is_step0, dt=dt
         )
         if qm_coarse is not None:
@@ -5532,6 +5761,45 @@ class G28B2SlimB128MStreamEngine:
         )
         if is_step0:
             q_t = torch.ones_like(q_t)
+            if self.cfg.mf_delayed_rel:
+                if self.mf_reliability is None or self.mf_reliability.shape != q_t.shape or self.mf_reliability.device != q_t.device:
+                    self.mf_reliability = torch.ones_like(q_t)
+                else:
+                    self.mf_reliability.fill_(1.)
+        else:
+            if ic2_finite is not None:
+                q_t = torch.where(ic2_finite, q_t, 0.)
+            q_occ = q_t
+            if (self.cfg.qm_vis_gate or self.cfg.mf_delayed_rel) and self.cfg.quality_mode != "occ_fg_conf":
+                q_occ = g28b2_frame_quality(out_d["mask_logits"], out_d["occ_logits"],
+                                             mode="occ_fg_conf", prompt_area=self._prompt_area_t)
+            if isinstance(qm, nn.Module):
+                carry = q_next.detach()
+                carry_finite = _finite_rows(carry)
+                if ic2_finite is not None:
+                    carry_finite = carry_finite & ic2_finite
+                carry_finite = carry_finite[:, None, None]
+                # Zero visibility cannot mask a NaN in lerp. Substitute the
+                # previous state before interpolation and guard the seed blend.
+                carry = torch.where(carry_finite, carry, self.qm_state)
+                if self.cfg.qm_vis_gate:
+                    occ = out_d["occ_logits"].float().reshape(B, 1, 1)
+                    vis = (occ.sigmoid() * q_occ[:, None, None]).nan_to_num().clamp(0, 1)
+                    carry = torch.lerp(self.qm_state.float(), carry.float(), vis)
+                if self.cfg.qm_prompt_alpha:
+                    alpha = (self.step_t > 15).float() * self.cfg.qm_prompt_alpha
+                    carry = torch.lerp(carry.float(), self.qm_seed.float(), alpha)
+                torch.where(carry_finite, carry.to(self.qm_state.dtype), self.qm_state, out=self.qm_state)
+            if self.cfg.mf_delayed_rel:
+                # Soft Dice between final foreground and prompt area warped by
+                # anchor correlation. Only the following tick can read this score.
+                anchor = cv_in["p_warp"][..., 0].float().reshape(B, -1)
+                pred = F.interpolate(out_d["mask_logits"].reshape(B, 1, H, W).float().sigmoid(),
+                                     size=(Hp, Wp), mode="area").flatten(1)
+                agreement = 2 * (anchor * pred).sum(1) / (anchor + pred).sum(1).clamp_min(1e-6)
+                self.mf_reliability.copy_((q_occ * agreement).nan_to_num().clamp(0, 1))
+                st = self.mf_state
+                torch.where(st.step_bank == self.step_t, self.mf_reliability[:, None], st.conf_bank, out=st.conf_bank)
         banks = list(self.kv_banks.values())
         if (not is_step0) and banks:
             plan = banks[0].plan_commit(
@@ -5540,7 +5808,16 @@ class G28B2SlimB128MStreamEngine:
                 policy=self.cfg.kv_policy,
                 min_gap=int(self.cfg.mem_min_gap),
                 num_key=int(self.cfg.num_key),
+                min_commit_qual=self.cfg.min_commit_qual,
+                zero_copy=self.cfg.zero_copy_kv,
+                admissible=ic2_finite if self.cfg.ic2_slot_aligned else None,
             )
+            if self.cfg.ic2_slot_aligned and not plan.get("noop"):
+                ds = self.dec_state
+                obs = torch.cat((ds.ic2_fg_dyn_num, ds.ic2_fg_dyn_den, ds.ic2_bg_dyn_num, ds.ic2_bg_dyn_den), 1)
+                slots = self.ic2_slots
+                kept = slots.gather(1, plan["keep"][:, :, None].expand(-1, -1, slots.size(2)))
+                torch.where(plan["accept"][:, :, None], torch.cat((kept, obs[:, None]), 1), slots, out=slots)
             for bank in banks:
                 bank.apply_commit_inplace(plan)
 
@@ -5572,7 +5849,7 @@ class G28B2SlimB128MStreamEngine:
             self.phi0_mid,
             self.m0_2ch_mid,
             self.phi_prev_mid,
-            self.qm_state,
+            self.qm_state, self.qm_seed, self.ic2_slots, self.mf_reliability,
         ):
             _p(t_root)
         for _i, hs in sorted(self.hyena_states.items()):
@@ -5624,6 +5901,9 @@ class G28B2SlimB128MStreamEngine:
         _rec(self.phi_prev_in)
         _rec(self.phi_prev_mid)
         _rec(self.qm_state)
+        _rec(self.qm_seed)
+        _rec(self.ic2_slots)
+        _rec(self.mf_reliability)
         for hs in self.hyena_states.values():
             _rec(hs.hist_ring)
             _rec(hs.h_ring_blc)
@@ -5652,6 +5932,12 @@ class G28B2SlimB128MStreamEngine:
             _rec(getattr(ds, attr, None))
         return snaps
 
+    @staticmethod
+    def _clean_rgb(frame: torch.Tensor, dt: torch.dtype) -> torch.Tensor:
+        # Eager ticks and initial capture need a private, contiguous input.
+        rgb = torch.empty(frame.shape, device=frame.device, dtype=dt)
+        return rgb.copy_(frame).nan_to_num_(nan=0., posinf=0., neginf=0.)
+
     def _capture_steady_cudagraph(self, frame_5d: torch.Tensor, dt: torch.dtype, cg_key: tuple[Any, ...]) -> None:
         dev = frame_5d.device
         with torch.cuda.device(dev):
@@ -5663,7 +5949,7 @@ class G28B2SlimB128MStreamEngine:
             snaps = self._snapshot_mutable_state()
             n_val_bak = {k: b.n_valid for k, b in self.kv_banks.items()}
             with torch.inference_mode(False), torch.no_grad():
-                static_in = frame_5d.detach().clone()
+                static_in = self._clean_rgb(frame_5d, dt)
 
             cur_s = torch.cuda.current_stream(dev)
             gs.wait_stream(cur_s)
@@ -5703,6 +5989,10 @@ class G28B2SlimB128MStreamEngine:
         clone_outputs: bool = True,
     ) -> dict[str, Any]:
         """Advance 1 causal video frame in `O(1)` time & memory (`CUDAGraph` replay after warmup).
+
+        `info["kv_slots_stored"]` includes the prompt. With gated writes it
+        reports per-object counts as a device tensor [B] (int for CPU B=1).
+        Unconditional writes use a shared integer count.
 
         Note on `clone_outputs`:
             By default (`clone_outputs=True`), returned tensors (`mask_logits`, `occ_logits`, `qm_coarse_logits`,
@@ -5792,8 +6082,6 @@ class G28B2SlimB128MStreamEngine:
                         ac_en = False
                         comp_dt = param_dt
                     comp_mode = (ac_en, comp_dt)
-                    f_clean = _materialize_clean_contig(frame_5d)
-                    f_in = f_clean.to(dtype=comp_dt) if f_clean.dtype != comp_dt else f_clean
                     f_idx = self.frame_idx if frame_idx is None else int(frame_idx)
 
                     if cur_step_idx == 0:
@@ -5807,7 +6095,7 @@ class G28B2SlimB128MStreamEngine:
                             self._bound_shape is not None
                             and (
                                 self._bound_shape != new_shape
-                                or self._bound_dtype != f_clean.dtype
+                                or self._bound_dtype != frame_5d.dtype
                                 or self._bound_comp_dtype != comp_mode
                                 or self._bound_device != dev
                             )
@@ -5819,11 +6107,11 @@ class G28B2SlimB128MStreamEngine:
                         pm_f = self._bind_prompt_mask(pm_in, target_device=dev)
                         if int(pm_f.shape[0]) != B or tuple(int(s) for s in pm_f.shape[-2:]) != (H, W):
                             raise ValueError(
-                                f"prompt_mask shape {tuple(pm_f.shape)} incompatible with frame shape {tuple(f_clean.shape)}"
+                                f"prompt_mask shape {tuple(pm_f.shape)} incompatible with frame shape {tuple(frame_5d.shape)}"
                             )
 
                         self._bound_shape = new_shape
-                        self._bound_dtype = f_clean.dtype
+                        self._bound_dtype = frame_5d.dtype
                         self._bound_comp_dtype = comp_mode
                         self._bound_device = dev
                         with torch.inference_mode(False), torch.no_grad():
@@ -5833,7 +6121,7 @@ class G28B2SlimB128MStreamEngine:
                                 self.step_t.zero_()
                             with torch.amp.autocast(device_type=dev.type, dtype=comp_dt, enabled=ac_en):
                                 raw_out = self._run_tick_body(
-                                    f_in,
+                                    self._clean_rgb(frame_5d, comp_dt),
                                     pm_f,
                                     is_step0=True,
                                     dt=comp_dt,
@@ -5846,14 +6134,14 @@ class G28B2SlimB128MStreamEngine:
                             raise ValueError("Mid-stream prompt_mask at step_idx > 0 requires calling engine.reset(prompt_mask) first")
                         if (
                             self._bound_shape != (B, 1, 3, H, W)
-                            or self._bound_dtype != f_clean.dtype
+                            or self._bound_dtype != frame_5d.dtype
                             or self._bound_comp_dtype != comp_mode
                             or self._bound_device != dev
                         ):
                             raise ValueError(
                                 f"Frame shape/dtype/device changed mid-stream from "
                                 f"{(self._bound_shape, self._bound_dtype, self._bound_comp_dtype, self._bound_device)} to "
-                                f"{((B, 1, 3, H, W), f_clean.dtype, comp_mode, dev)}; call engine.reset() first!"
+                                f"{((B, 1, 3, H, W), frame_5d.dtype, comp_mode, dev)}; call engine.reset() first!"
                             )
 
                         min_steady_tick = max(self.cfg.eff_graph_warmup, int(self.cfg.k_mem) - 1)
@@ -5883,22 +6171,32 @@ class G28B2SlimB128MStreamEngine:
                             )
                             if self._cg is None or self._cg_key != cg_key:
                                 with torch.amp.autocast(device_type="cuda", dtype=comp_dt, enabled=ac_en):
-                                    self._capture_steady_cudagraph(f_in, comp_dt, cg_key)
+                                    self._capture_steady_cudagraph(frame_5d, comp_dt, cg_key)
                             assert self._cg is not None and self._cg_frame_in is not None and self._cg_out is not None
-                            self._cg_frame_in.copy_(f_in)
+                            self._cg_frame_in.copy_(frame_5d).nan_to_num_(nan=0., posinf=0., neginf=0.)
                             self._cg.replay()
                             _bump_stat("cudagraph_replays")
                             raw_out = self._cg_out
                             used_cg = True
                         else:
                             with torch.amp.autocast(device_type=dev.type, dtype=comp_dt, enabled=ac_en):
-                                raw_out = self._run_tick_body(f_in, None, is_step0=False, dt=comp_dt)
+                                raw_out = self._run_tick_body(
+                                    self._clean_rgb(frame_5d, comp_dt), None, is_step0=False, dt=comp_dt
+                                )
                             used_cg = False
 
                     self.step_idx = cur_step_idx + 1
                     self.frame_idx = f_idx + 1
                     first_bank = self.kv_banks.get(getattr(self.model, "first_a_idx", 2))
-                    kv_stored = (1 + first_bank.n_valid) if (first_bank is not None and first_bank.has_t0) else 0
+                    kv_stored = 0
+                    if first_bank is not None and first_bank.has_t0:
+                        kv_stored = 1 + first_bank.n_valid
+                        # Conditional admission can differ across objects even
+                        # after capture. Keep counts on device to avoid a fence.
+                        if self.cfg.gated_kv:
+                            counts = (1 + first_bank.valid.sum(dim=1) if first_bank.valid is not None
+                                      else torch.ones(B, dtype=torch.long, device=dev))
+                            kv_stored = int(counts[0]) if B == 1 and dev.type == "cpu" else counts
 
                     res: dict[str, Any] = {}
                     for k in ("mask_logits", "occ_logits", "qm_coarse_logits"):
@@ -5910,7 +6208,7 @@ class G28B2SlimB128MStreamEngine:
                         "step_idx": int(cur_step_idx),
                         "frame_idx": int(f_idx),
                         "q_score": q_out.clone() if clone_outputs else q_out,
-                        "kv_slots_stored": int(kv_stored),
+                        "kv_slots_stored": kv_stored,
                         "mem_steps": (
                             (first_bank.step.clone() if clone_outputs else first_bank.step)
                             if (first_bank is not None and first_bank.step is not None and first_bank.n_valid > 0)
@@ -5967,8 +6265,9 @@ class G28B2SlimB128MStreamEngine:
             b_gd = _nb(self.gdn2_states, s)
             b_kv = sum(_nb((b.buf_k, b.buf_v, b.phys, b.step, b.valid, b.qual, b.prompt_step), s) for b in self.kv_banks.values())
             b_mf = _nb((self.mf_state.k_bank, self.mf_state.m_bank, self.mf_state.conf_bank, self.mf_state.step_bank), s) if self.mf_state is not None else 0
-            b_qm = _nb((self.qm_state, self._prompt_area_t, self._last_q, self.step_t), s)
-            b_dec = _nb(self.dec_state, s) + _nb((self.phi0_in, self.m0_2ch_in, self.phi_prev_in, self.phi0_mid, self.m0_2ch_mid, self.phi_prev_mid, self.motion_state), s)
+            b_mf += _nb(self.mf_reliability, s)
+            b_qm = _nb((self.qm_state, self.qm_seed, self._prompt_area_t, self._last_q, self.step_t), s)
+            b_dec = _nb((self.dec_state, self.ic2_slots), s) + _nb((self.phi0_in, self.m0_2ch_in, self.phi_prev_in, self.phi0_mid, self.m0_2ch_mid, self.phi_prev_mid, self.motion_state), s)
             return {
                 "hyena": b_hy,
                 "gdn2": b_gd,

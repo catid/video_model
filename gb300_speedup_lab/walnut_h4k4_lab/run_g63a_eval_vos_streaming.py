@@ -31,7 +31,7 @@ from unittest.mock import patch
 
 
 _WAVE = "G66A-Run-G63A-Eval-VOS-Streaming-Runner"
-_VERSION = "v3"
+_VERSION = "v4"
 _COMMIT = "b920b5e87d2b0d5c9c77d8aea907c2b636063322"
 _EVAL_SHA256 = "5770aa780eaa3d3cb1e9efdd30f77078660c4b641cfb8a926ad8e0192905903c"
 _REPO = Path(__file__).resolve().parents[2]
@@ -49,6 +49,8 @@ def _parse_args(argv):
     parser.add_argument("--g63a-max-graph-batch", type=int, default=2)
     parser.add_argument("--g63a-max-graph-vram-gib", type=float, default=48.0)
     parser.add_argument("--g63a-no-graphs", action="store_true")
+    parser.add_argument("--g63a-g1-streaming", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--g63a-triton-objbank", action=argparse.BooleanOptionalAction, default=False)
     opts, forwarded = parser.parse_known_args(argv)
     if "--" in forwarded:
         forwarded.remove("--")
@@ -119,6 +121,7 @@ def _evaluator(root):
             parser.epilog = ("Runner options include --pr2i-root PATH, --g63a-mode "
                              "{off,bf16_exact,bf16_hyena,fp8_fast} (default bf16_exact), "
                              "--g63a-stats-json PATH, --g63a-require-eligible, --g63a-no-graphs, "
+                             "--[no-]g63a-g1-streaming (default on), --[no-]g63a-triton-objbank (default off), "
                              "--g63a-max-graphs N (default 4, zero disables capture), "
                              "--g63a-max-graph-batch B (default 2), and --g63a-max-graph-vram-gib G "
                              "(default 48.0). Strict TTA needs an explicit positive N to enable capture.")
@@ -140,7 +143,20 @@ def _install(model, opts):
         model, mode=opts.g63a_mode, allow_live_repo=True, max_graphs=opts.g63a_max_graphs,
         max_graph_batch=opts.g63a_max_graph_batch,
         max_graph_vram_gib=opts.g63a_max_graph_vram_gib,
-        allow_cuda_graphs=opts.allow_cuda_graphs, window=opts.window)
+        allow_cuda_graphs=opts.allow_cuda_graphs, window=opts.window,
+        enable_g1_streaming=opts.g63a_g1_streaming, enable_triton_objbank=opts.g63a_triton_objbank)
+
+
+def _provenance(opts):
+    from gb300_speedup_lab.walnut_h4k4_lab import g63a_pr2i_w24_soup7_streaming_eval_accel_sm103 as g63a
+    from gb300_speedup_lab.walnut_h4k4_lab import g71c_teacher_g1_objbank_ic2_sm103 as g71c
+
+    return dict(name="G63A", version=g63a._VERSION, revision=g63a._REVISION,
+                precision_mode=opts.g63a_mode, enable_g1_streaming=opts.g63a_g1_streaming,
+                enable_triton_objbank=opts.g63a_triton_objbank, enable_ic2_causal_guard=True,
+                source_sha256=g63a._sha(g63a._MODULE), g71c_sha256=g63a._sha(Path(g71c.__file__)),
+                runner_sha256=g63a._sha(Path(__file__)), upstream_tree_sha256=g63a._TREE,
+                providers_sha256={k: g63a._sha(v) for k, v in g63a._PROVIDERS.items()})
 
 
 @contextmanager
@@ -160,6 +176,10 @@ def _hook_loader(ev, opts, report):
             leases.append(lease)
             if opts.g63a_require_eligible and not lease.state.eligible():
                 raise RuntimeError("G63A ineligible model architecture")
+            # The pinned _make_cfg_meta expands ckpt_meta before hashing
+            # for both protocols. Keep merge-only and off runs native.
+            report["accelerator"] = _provenance(opts)
+            return result[0], dict(result[1], accelerator=report["accelerator"])
         return result
 
     try:

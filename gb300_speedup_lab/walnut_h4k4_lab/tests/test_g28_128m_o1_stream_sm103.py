@@ -2403,3 +2403,175 @@ def test_sm103_v2_gpu_audit_regressions() -> None:
     ):
         out_fp16_ac = eng_fp16_ac.run_clip(f_ig1.float(), pm_ig)["mask_logits"]
     assert out_fp16_ac.dtype == torch.float16 and torch.isfinite(out_fp16_ac.float()).all()
+
+
+def test_occ_quality_nonfinite_fails_closed():
+    ml = torch.full((4, 1, 1, 4, 4), 3.)
+    occ = torch.tensor([float("nan"), float("inf"), -float("inf"), 0.])
+    q = G.g28b2_frame_quality(ml, occ, mode="occ_fg_conf")
+    assert q[:3].tolist() == [0., 0., 0.]
+    assert q[3] == pytest.approx(0.5 * torch.sigmoid(torch.tensor(3.)).item())
+
+
+@pytest.mark.parametrize("zero_copy", [False, True])
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=requires_sm103)])
+def test_transformed_age_quality_admission_and_physical_slots(zero_copy, device):
+    b = G._G28B2KVBankBHLD(14)
+    z = torch.zeros(2, 1, 1, 1, device=device)
+    b.stage_t0(z, z)
+    b.ensure_allocated(2, 1, 1, 1, z.device, z.dtype)
+    kept = [[], []]
+    for t in range(1, 80):
+        q = [.11 if t % 3 == 0 else .12 + .1 * (t % 8), .0 if t < 30 else .95]
+        b.next_stage_offset()
+        for i, slot in enumerate(b.staging_slot(zero_copy).tolist()):
+            b.buf_k[i, 0, 1 + slot] = t
+        plan = b.plan_commit(torch.tensor(q, device=device), torch.tensor([t], device=device), policy="transformed_age_qual",
+                             min_gap=4, num_key=2, zero_copy=zero_copy)
+        b.apply_commit_inplace(plan)
+        for i, history in enumerate(kept):
+            if q[i] >= .12:
+                if len(history) == 14:
+                    z_age = [t**.625] + [(t - s)**.625 for s, _ in history] + [0]
+                    history.pop(min(range(14), key=lambda j:
+                                    (z_age[j] - z_age[j+2]) * (.25 + .75 * history[j][1])))
+                history.append((t, q[i]))
+            expected = [s for s, _ in history]
+            assert b.step[i, b.valid[i]].tolist() == expected
+            assert b.buf_k[i, 0, 1 + b.phys[i, b.valid[i]], 0].tolist() == expected
+
+
+@pytest.mark.parametrize("mode", ["fg_conf", "occ_fg_conf"])
+def test_frame_quality_rejects_one_bad_pixel_or_prompt_per_object(mode):
+    logits = torch.full((7, 1, 1, 4, 4), 3.)
+    area = torch.full((7,), 16.)
+    bad = torch.tensor([float("nan"), float("inf"), -float("inf")])
+    logits[:3, 0, 0, 1, 2] = bad
+    area[3:6] = bad
+    q = G.g28b2_frame_quality(logits, torch.ones(7), mode=mode, prompt_area=area)
+    assert q[:6].tolist() == [0.] * 6
+    assert q[6] > .12
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=requires_sm103)])
+def test_transformed_age_near_tie_evicts_same_timestamp(device):
+    bank = G._G28B2KVBankBHLD(14)
+    z = torch.zeros(1, 1, 1, 1, device=device)
+    bank.stage_t0(z, z)
+    bank.ensure_allocated(1, 1, 1, 1, z.device, z.dtype)
+    bank.step.copy_(torch.arange(1, 15, device=device))
+    bank.valid.fill_(True)
+    bank.qual.fill_(1.)
+    # Timestamp 2 scores ~3.86e-11 below 1, less than the old 1e-9/14 bias.
+    bank.qual[0, :2] = torch.tensor([.201, .190261110663414], device=device)
+    for zero_copy in (False, True):
+        plan = bank.plan_commit(torch.ones(1, device=device), torch.tensor([20], device=device),
+                                policy="transformed_age_qual", min_gap=4, num_key=2, zero_copy=zero_copy)
+        assert plan["step"].tolist() == [[1, *range(3, 15), 20]]
+
+
+def test_spread_preserves_phase7_additive_quality_at_query_16():
+    from gb300_speedup_lab.walnut_h4k4_lab.phase7_128m_online_distill import compute_kv_evict_idx
+
+    # Evict 1 at query 15. Now 2 has the lowest quality but a larger span than 3.
+    steps = torch.arange(1, 15).view(1, 1, -1)
+    quality = torch.ones_like(steps, dtype=torch.float32)
+    quality[..., :3] = torch.tensor([0., .1, .5])
+    for t, expected in [(15, 1), (16, 3)]:
+        args = dict(policy="spread", fifo_valid=steps > 0, fifo_step=steps,
+                    prompt_step=torch.zeros(1, 1, dtype=torch.long), cur_step=torch.tensor([t]),
+                    fifo_qual=quality)
+        idx = G._compute_kv_evict_idx_int64(**args)
+        assert torch.equal(idx, compute_kv_evict_idx(**args))
+        assert steps[0, 0, idx.item()] == expected
+        keep = torch.arange(14) != idx.item()
+        steps = torch.cat((steps[..., keep], steps.new_full((1, 1, 1), t)), dim=-1)
+        quality = torch.cat((quality[..., keep], quality.new_ones(1, 1, 1)), dim=-1)
+
+
+@pytest.mark.parametrize("zero_copy", [False, True])
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=requires_sm103)])
+def test_kv_slots_stored_counts_admissions_after_prefix(zero_copy, device, monkeypatch):
+    model = _build_mini_slimb_128m_qm(d_model=64, device=device)
+    cfg = G.G28B2StreamConfig(k_mem=16, kv_policy="transformed_age_qual", min_commit_qual=1.,
+                               zero_copy_kv=zero_copy, compile_regions=False, use_nvsubq_fft=False)
+    frame = torch.randn(2, 3, 64, 64, device=device)
+    mask = torch.ones(2, 1, 64, 64, device=device)
+    quality = frame.new_tensor([.99, 1.])
+    monkeypatch.setattr(G, "g28b2_frame_quality", lambda *args, **kwargs: quality)
+    with G.G28B2SlimB128MStreamEngine(model, cfg) as engine:
+        initial = engine.reset(frame, mask)
+        assert initial["info"]["kv_slots_stored"].tolist() == [1, 1]
+        for t in range(1, 20):
+            info = engine.step(frame)["info"]
+            assert info["kv_slots_stored"].tolist() == [1, 1 + min(t, 14)]
+        if device == "cuda":
+            assert info["cuda_graph"]
+        quality.fill_(1.)
+        assert engine.step(frame)["info"]["kv_slots_stored"].tolist() == [2, 15]
+        assert engine.reset(frame, mask)["info"]["kv_slots_stored"].tolist() == [1, 1]
+
+
+def test_reset_guards_nonfinite_qm_initial_state_per_object():
+    model = _build_mini_slimb_128m_qm(d_model=64)
+    cfg = G.G28B2StreamConfig(qm_prompt_alpha=.125, compile_regions=False, cuda_graph=False)
+    frame, mask = torch.randn(2, 3, 64, 64), torch.ones(2, 1, 64, 64)
+
+    def poison(_module, _args, out):
+        q = out[2].clone()
+        q[0, 0, 0] = float("nan")
+        return (*out[:2], q, *out[3:])
+
+    with G.G28B2SlimB128MStreamEngine(model, cfg) as engine:
+        engine.reset(frame, mask)
+        reference = engine.qm_state.clone()
+        reference[0].zero_()
+        with model.qm_refiner.register_forward_hook(poison):
+            engine.reset(frame, mask)
+        assert torch.equal(engine.qm_state, reference)
+        assert torch.equal(engine.qm_seed, reference)
+        assert engine.step(frame)["mask_logits"].isfinite().all()
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=requires_sm103)])
+def test_nan_rgb_query_and_four_clean_frames(device):
+    model = _build_mini_slimb_128m_qm(d_model=64, device=device)
+    cfg = G.G28B2StreamConfig(compile_regions=False, cuda_graph=False, use_nvsubq_fft=False)
+    frames = torch.randn(1, 9, 3, 64, 64, device=device)
+    mask = torch.ones(1, 1, 64, 64, device=device)
+    frames[0, 4, 1, 20, 21] = float("nan")
+    with G.G28B2SlimB128MStreamEngine(model, cfg) as engine:
+        out = engine.run_clip(frames, mask)
+        assert frames[0, 4, 1, 20, 21].isnan()
+        assert out["mask_logits"].shape[1] == 9
+        assert all(t.isfinite().all() for t in out.values())
+        assert all(t.isfinite().all() for t, _ in engine._snapshot_mutable_state())
+        clean = engine.run_clip(frames.nan_to_num(), mask)
+        assert torch.equal(out["mask_logits"], clean["mask_logits"])
+
+
+@requires_sm103
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+def test_direct_graph_replay_sanitizes_private_rgb_without_allocations(dtype):
+    model = _build_mini_slimb_128m_qm(d_model=64, device="cuda")
+    cfg = G.G28B2StreamConfig(k_mem=4, compile_regions=False, cuda_graph=True, use_nvsubq_fft=False)
+    frame = torch.randn(1, 3, 64, 64, device="cuda", dtype=dtype).transpose(-1, -2)
+    mask = torch.ones(1, 1, 64, 64, device="cuda")
+    frame[0, :, 0, 0] = frame.new_tensor([float("nan"), float("inf"), -float("inf")])
+    original = frame.clone()
+    clean = frame.bfloat16().nan_to_num(nan=0., posinf=0., neginf=0.)
+    with G.G28B2SlimB128MStreamEngine(model, cfg) as engine:
+        engine.reset(frame, mask)
+        for _ in range(engine.graph_warmup_ticks):
+            engine.step(frame, clone_outputs=False)
+        assert engine.graph_active
+        private = engine._cg_frame_in
+        torch.testing.assert_close(frame, original, equal_nan=True)
+        private.fill_(42.)
+        before = torch.cuda.memory_stats()["allocation.all.allocated"]
+        result = engine.step(frame, clone_outputs=False)
+        after = torch.cuda.memory_stats()["allocation.all.allocated"]
+        assert result["info"]["cuda_graph"] and after == before
+        assert private is engine._cg_frame_in and torch.equal(private[:, 0], clean)
+        assert result["mask_logits"].isfinite().all()
+        torch.testing.assert_close(frame, original, equal_nan=True)

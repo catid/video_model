@@ -1,6 +1,6 @@
-"""Wave G67-PR2I-G65-AsyncPrefetch-TritonAug-SM103 v4.
+"""Wave G67-PR2I-G65-AsyncPrefetch-TritonAug-SM103 v5.
 
-Put the PR-2J-v7 src directory and the lab repo on PYTHONPATH. Build G65 v4 as
+Put the PR-2J-v7 src directory and the lab repo on PYTHONPATH. Build G65 v5 as
 usual (both static DDP reducers inside g65_ddp_stream for graph replay).
 
     with bridge, wrap_g65_with_async_prefetch_augs(bridge, loader) as batches:
@@ -18,10 +18,16 @@ The caller owns the bridge. Use build_g67_stage3_prefetch_aug_loader with a
 manifest and batch_size, then pass next(batches) to an existing bridge via
 view.forward(bridge) or view.train_step(bridge, optimizer). The unit of
 causality is the sampled, augmented, chronologically ordered 16-frame clip.
+Set use_fp8_staircase on the bridge at construction. The benchmark and DDP
+CLI forward this flag independently of teacher mode. Both load the clean
+S2 student by default. Override the path with --student-ckpt. For a manifest, pass
+worker_cpus as a CPU list or rank-to-list mapping. lookahead=0 disables
+advice. K=1 skips sibling tracks unless load_siblings=True.
 """
 from __future__ import annotations
 
 import argparse
+import copy
 import ctypes
 from contextlib import contextmanager
 from datetime import timedelta
@@ -46,6 +52,7 @@ import numpy as np
 import torch
 import torch.distributed as dist
 import triton
+import triton.language as tl
 
 _MODULE = Path(__file__).resolve()
 _TESTS = _MODULE.parent / "tests" / ("test_" + _MODULE.name)
@@ -54,16 +61,15 @@ _WORK = _ROOT / "cache/tmp_g69_part_c"
 _SRC = _ROOT / "cache/walnut_pr2j_v7_src/src"
 BENCH_JSON = _ROOT / "walnut_h4k4_runs/g67_pr2i_g65_async_prefetch_triton_aug_gb300_bench.json"
 _WAVE = "G67-PR2I-G65-AsyncPrefetch-TritonAug-SM103"
-_VERSION = "v4"
+_VERSION = "v5"
+_G65_SHA256 = "e38d225811ad564efec45d5ce2bf889bd17c8cdf9629c780b4b4fe223ca8319b"
 _COMMIT = "b920b5e87d2b0d5c9c77d8aea907c2b636063322"
 _SEED = 6701
 _CASES = ((512, 12), (1024, 4))
 _MODE = "bf16_exact"
-_LOOKAHEAD = 8
+_LOOKAHEAD = 2
 _ARMS = ("sync_noaug", "sync_aug", "async_aug")
-# Stage3View always supplies pixel validity and sample weights. G65._endpoint_kd
-# dispatches these calls to G62, including during graph capture.
-_LOSS_BACKEND = "g62.endpoint_kd_loss"
+_LOSS_BACKEND = "g65._MaskKL"
 _TEARDOWN = dict(live_threads=0, stream_drained=True, queued_batches=0, pool_closed=True)
 
 if __name__ == "__main__":
@@ -73,16 +79,17 @@ if __name__ == "__main__":
 
 from gb300_speedup_lab.walnut_h4k4_lab import g65_pr2i_g62_stage3_train_accel_sm103 as g65
 from second_opt.vos import data, vos_aug_triton as aug
+from second_opt.vos.pre_mem_vis import unknown_void_to_flags
 
 
 def _verify(allow_live_repo: bool = True):
-    if (g65._VERSION, g65._COMMIT) != ("v4", _COMMIT):
-        raise RuntimeError("expected G65 v4 and PR-2J-v7")
+    if (g65._VERSION, g65._COMMIT) != ("v5", _COMMIT):
+        raise RuntimeError("expected G65 v5 and PR-2J-v7")
     root = g65.g61._source()
     g65._verify(allow_live_repo=allow_live_repo)
     # Pin the private G65 call and graph bindings. G65 verifies the PR-2J-v7 tree.
-    if g65._sha(Path(g65.__file__)) != "6994556a99230a29e22d554e9ee08cc3e08f397a33f10d4c0d416d2ee7de5f81":
-        raise RuntimeError("unexpected G65 v4 source")
+    if g65._sha(Path(g65.__file__)) != _G65_SHA256:
+        raise RuntimeError("unexpected G65 v5 source")
     for module, filename in ((data, "data.py"), (aug, "vos_aug_triton.py")):
         if Path(module.__file__).resolve() != root / "second_opt/vos" / filename:
             raise RuntimeError(f"unexpected PR-2J-v7 source for {filename}")
@@ -96,7 +103,8 @@ _AUG = dict(occ_aug_v2=True, occ_aug_prob=.5, occ_max_frames=4,
             b1_longstride_prob=.45, b1_occ_prob=.6, b1_dist_paste_prob=.65,
             b1_paste_to_distractor=True, scale_jitter_prob=.55, scale_jitter_range=(.75, 1.35),
             zoom_out_mean_pad=True, aug_downscale_aa=True, frame_photo_drift_prob=.25,
-            frame_blur_prob=.1, temporal_reverse_prob=0., anchor_swap_prob=0., temporal_stride_prob=0.)
+            frame_blur_prob=.1, prompt_jitter_prob=0., prompt_part_drop_prob=0., aspect_crop_prob=0.,
+            temporal_reverse_prob=0., anchor_swap_prob=0., temporal_stride_prob=0.)
 _WINDOW = dict(long_window_prob=.3, long_window_mode="spread", long_window_min_frames=32,
                long_window_endpoint_only=False)
 
@@ -140,7 +148,390 @@ def _check_geometry(b, t, h, w, target_hw=None, *, k=1):
         raise ValueError("int64 square scratch offset overflow")
 
 
+def _rank_cpus(cpus, rank):
+    if isinstance(cpus, dict):
+        cpus = cpus.get(rank)
+    if cpus is None:
+        return None
+    return {operator.index(c) for c in cpus} or None
+
+
+@contextmanager
+def _pinned_allocation(cpus):
+    # The native I/O pool initializer and prefetch worker also pin themselves.
+    # Allocate pinned host slots on the same NUMA node without moving training.
+    if not cpus or not hasattr(os, "sched_setaffinity"):
+        yield
+        return
+    original = os.sched_getaffinity(0)
+    os.sched_setaffinity(0, cpus)
+    try:
+        yield
+    finally:
+        os.sched_setaffinity(0, original)
+
+
+def _siblings(ds, index):
+    if not ds.load_siblings:
+        return []
+    lo, hi = ds._sib_offsets[index:index+2]
+    return ds._sib_indices[lo:hi].tolist()
+
+
+def _sources(entry, positions):
+    if entry.clip_idx >= 0:
+        return (entry.clip_idx,)
+    return dict.fromkeys(entry.frame_sources[int(t)][0] for t in positions)
+
+
+def _preview_pool(pool):
+    if pool is None:
+        return None
+    # Reuse the pinned pool's transaction snapshot to detach *all* mutable
+    # quota queues. Only the copy draws, including consumer reservations.
+    with pool._lock:
+        preview = copy.copy(pool)
+        preview._lock = threading.RLock()
+        preview._perm_cache = pool._perm_cache.copy()
+        preview._pending_failed_refunds = list(pool._pending_failed_refunds)
+        preview._begin_tx_locked()
+        preview._apply_tx_undo_locked()
+    return preview
+
+
+def _preview_sampler(sampler, base, preview):
+    if sampler is None or not sampler._has_repeat_cap():
+        return sampler
+    with sampler._draw_lock:
+        shadow = copy.copy(sampler)
+        shadow._draw_lock = threading.RLock()
+        shadow._pending_failed_lw_refunds = list(sampler._pending_failed_lw_refunds)
+        shadow._begin_lw_tx_locked()
+        shadow._apply_lw_tx_undo_locked()
+        pool = sampler._shared_quota_pool
+        shadow._shared_quota_pool = preview if pool is base else _preview_pool(pool)
+    return shadow
+
+
+class _ReadAhead:
+    """Sliding watermark over resolved draws. Keep only the active lookahead horizon."""
+
+    def __init__(self, depth):
+        self.depth = operator.index(depth)
+        if self.depth < 0:
+            raise ValueError("negative lookahead")
+        self.watermark = 0
+        self.ranges = {}
+        self.lock = threading.Lock()
+
+    def _advise(self, ds, index, *, masks_only=False):
+        sh = ds.shards[int(ds.shard_ids[index])]
+        local = int(ds.local_ids[index])
+        rows = (("masks.bin", sh.packed_w),) if masks_only else (
+            ("rgb.bin", 3 * sh.width), ("masks.bin", sh.packed_w))
+        for name, width in rows:
+            length = sh.t_len * sh.height * width
+            off = local * length
+            path = sh.shard_dir / name
+            try:
+                st = path.stat()
+                key = (st.st_dev, st.st_ino, off, length)
+                with self.lock:
+                    seen = key in self.ranges
+                    self.ranges[key] = self.watermark
+                if not seen:
+                    data.get_default_shard_fd_pool().fadvise(path, off, length, os.POSIX_FADV_WILLNEED)
+            except OSError:
+                # Advice is optional. The real read retains native error handling.
+                continue
+
+    def clip(self, ds, index):
+        if not self.depth:
+            return
+        self._advise(ds, index)
+        for sibling in _siblings(ds, index):
+            self._advise(ds, sibling, masks_only=True)
+
+    def window(self, sampler, entry, positions):
+        if self.depth:
+            for index in _sources(entry, positions):
+                self.clip(sampler.source_dataset, index)
+
+    def begin_batch(self):
+        if not self.depth:
+            return
+        self.watermark += 1
+        self.ranges = {key: tick for key, tick in self.ranges.items()
+                       if self.watermark - tick <= self.depth}
+
+    def advance(self, loader, batch, sampler, prob, mode, k, stride_prob):
+        ds = loader.dataset
+        base = loader._shared_quota_pool
+        pool = _preview_pool(base)
+        use_lw = prob > 0 and sampler is not None and len(sampler)
+        if use_lw:
+            sampler = _preview_sampler(sampler, base, pool)
+        with loader._state_lock:
+            rng = copy.deepcopy(loader._stride_rng) if use_lw or (k > 1 and ds.load_siblings) else None
+            if pool is None:
+                # Native peek stops at the current epoch. Draw on a private
+                # cursor so drop-last, carry and reclaimed rows match the loader.
+                # Epoch orders are immutable and replaced on wrap.
+                preview = copy.copy(loader)
+                preview._state_lock = threading.RLock()
+                preview._pool = preview._next_epoch_future = None
+                preview._reclaimed_indices = loader._reclaimed_indices.copy()
+                preview._reclaimed_origins = loader._reclaimed_origins.copy()
+                preview._prior_epoch_issued_ends = loader._prior_epoch_issued_ends.copy()
+        for _ in range(self.depth):
+            if pool is None:
+                rows = preview.next_indices()
+                receipt = None
+            else:
+                # Batch boundaries matter for the native quota shuffle.
+                rows, receipt = pool.draw_indices_with_receipt(
+                    batch, consumer_id=loader._pool_consumer_id, tracked_prefetch=True)
+            draws = [None] * len(rows)
+            if rng is not None:
+                draws = [np.random.default_rng(seed) for seed in
+                         rng.integers(0, 1 << 31, size=len(rows), dtype=np.int64)]
+            triggers = [i for i, draw in enumerate(draws) if use_lw and draw.random() < prob]
+            shared = pool is not None and use_lw and sampler._shared_quota_pool is pool
+            if shared:
+                # Same-manifest replacements release all triggered base
+                # draws before sampling and reclaim any unmatched rows.
+                data._refund_draw_receipt([receipt[i] for i in triggers], keep_reclaim_meta=True)
+            unmatched = []
+            replaced = []
+            for i, (index, draw) in enumerate(zip(rows, draws, strict=True)):
+                index = int(index)
+                if i in triggers:
+                    domain = ds.dataset_names[int(ds.dataset_ids[index])]
+                    picked = sampler.sample_window(domain, mode, draw, t_out=16, tracked_prefetch=True,
+                                                   consumer_id=loader._pool_consumer_id if shared else None)
+                    if picked is not None:
+                        self.window(sampler, *picked[:2])
+                        if pool is not None and not shared:
+                            replaced.append(receipt[i])
+                        continue
+                    if shared:
+                        unmatched.append(receipt[i])
+                if k > 1 and ds.load_siblings:
+                    members = [index, *_siblings(ds, index)]
+                    if len(members) > 1:
+                        if ds.t_len != 16:
+                            data.sample_monotonic_frame_indices(ds.t_len, 16, draw, long_span_prob=max(.15, stride_prob))
+                        elif stride_prob and draw.random() < stride_prob:
+                            data.sample_monotonic_frame_indices(ds.t_len, 16, draw, long_span_prob=1.)
+                        index = members[draw.permutation(len(members))[0]]
+                self.clip(ds, index)
+            if replaced:
+                # Independent windows return base rows together at batch end.
+                data._refund_draw_receipt(sorted(replaced, key=lambda e: e[5]))
+            for entry in sorted(unmatched, key=lambda e: e[5]):
+                pool.reclaim_draw(*entry[1:4], committed=False, consumer_id=entry[6], draw_seq=entry[5])
+
+
+class _Overlay:
+    """Per-call read overrides, forwarding all state changes to the real PR-2J-v7 owner."""
+
+    def __init__(self, owner, **methods):
+        self.__dict__.update(_owner=owner, **methods)
+
+    def __len__(self):
+        return len(self._owner)
+
+    def __getattr__(self, name):
+        return getattr(self._owner, name)
+
+    def __setattr__(self, name, value):
+        setattr(self._owner, name, value)
+
+
+# The pinned VOSBatch ABI drops the distinction between missing and explicitly
+# unknown labels. Carry 16 bits beside the int32 dataset ID in the existing
+# int64 slot through stacking, rewinds and H2D. No extra transfers or queues.
+_ID_MASK = (1 << 32) - 1
+
+
+class _SkipLookup:
+    def __init__(self, lut):
+        self.lut = lut
+
+    def __getitem__(self, ids):
+        return self.lut[ids & _ID_MASK]
+
+
+class _ResolvedReads:
+    """Observe the exact indices chosen by native sampling before each memmap read."""
+
+    def __init__(self, loader, advice):
+        self.loader, self.advice = loader, advice
+
+    def fill(self, indices, rgb, masks, valid, present, ignore, weights, ids, **options):
+        loader, ds = self.loader, self.loader.dataset
+        sampler = options["long_window_sampler"]
+        if not self.advice.depth and ds._unknown_void_local is None and (
+                sampler is None or sampler.source_dataset._unknown_void_local is None):
+            return loader.fill_host_buffers(indices, rgb, masks, valid, present, ignore, weights, ids, **options)
+        void = np.zeros(len(indices), dtype=np.int64)
+        self.advice.begin_batch()
+        # Independent windows refund replaced base draws only after successful
+        # I/O. Wait for that transaction before cloning the shared pool. Other
+        # policies can overlap the preview with the current batch's reads.
+        pool = loader._shared_quota_pool
+        deferred = pool is not None and sampler is not None and sampler._shared_quota_pool is not pool
+        planning = threading.Lock()
+        pending = bool(self.advice.depth)
+
+        def plan_once(*, filled=False):
+            nonlocal pending
+            if deferred and not filled:
+                return
+            with planning:
+                if pending:
+                    self.advice.advance(loader, len(indices), sampler, options["long_window_prob"],
+                                        options["long_window_mode"], options["multi_obj_k"],
+                                        options["long_span_stride_prob"])
+                    pending = False
+
+        def record(row, positions, unknown):
+            if unknown:
+                b = (row.ctypes.data - valid.ctypes.data) // valid.strides[0]
+                void[b] = sum(1 << i for i, pos in enumerate(positions) if int(pos) in unknown)
+
+        def read(fn, index, positions, k, buffers, kwargs):
+            plan_once()
+            members = [index]
+            if k > 1:
+                members.extend(_siblings(ds, index))
+                if len(members) > 1 and kwargs.get("permute_slot0"):
+                    order = copy.deepcopy(kwargs["rng"]).permutation(len(members))
+                    members = [members[j] for j in order]
+            self.advice.clip(ds, members[0])
+            if ds._unknown_void_local is not None:
+                unknown = frozenset().union(*(ds._unknown_void_local[j] for j in members[:k]))
+                record(buffers[2], range(16) if positions is None else positions, unknown)
+            args = () if positions is None else (positions,)
+            if k > 1:
+                args += (k,)
+            return fn(index, *args, *buffers, **kwargs)
+
+        dataset = _Overlay(ds,
+            read_clip_into=lambda i, *a: read(ds.read_clip_into, i, None, 1, a, {}),
+            read_clip_strided=lambda i, pos, *a: read(ds.read_clip_strided, i, pos, 1, a, {}),
+            read_multi_object_into=lambda i, k, *a, **kw: read(ds.read_multi_object_into, i, None, k, a, kw),
+            read_multi_object_strided_into=lambda i, pos, k, *a, **kw: read(
+                ds.read_multi_object_strided_into, i, pos, k, a, kw))
+        if sampler is not None:
+            def window(entry, positions, *buffers, **kwargs):
+                plan_once()
+                self.advice.window(sampler, entry, positions)
+                record(buffers[2], positions, entry.unknown_void_local)
+                return sampler.read_entry_window_into(entry, positions, *buffers, **kwargs)
+
+            options["long_window_sampler"] = _Overlay(sampler, read_entry_window_into=window)
+        # Preserve all native quota, RNG, parallel fill and rollback logic.
+        result = loader.fill_host_buffers.__func__(_Overlay(loader, dataset=dataset), indices,
+                                                  rgb, masks, valid, present, ignore, weights, ids, **options)
+        if deferred:
+            plan_once(filled=True)
+        ids |= void << 32
+        return result
+
+
+@triton.jit
+def _base_visibility(Masks, Stats, Source, Base, Valid, Objects, Present, Lost,
+                     H, W, PackedW, OutH, OutW, K: tl.constexpr, DOWN: tl.constexpr, BLOCK: tl.constexpr):
+    # Recheck only source-positive, output-empty masks. m_base is the warp
+    # *before* M2 pans, donor cutaways, sweeps, boxes and pasted occluders.
+    # This also handles a crop and an occluder landing on the same frame.
+    row, split = tl.program_id(0), tl.program_id(1)
+    splits = tl.num_programs(1)
+    out = Lost + row * splits + split
+    bt, k = row // K, row % K
+    b = bt // 16
+    src = (b * K + k) * 16 + tl.load(Source + bt)
+    candidate = (tl.load(Valid + bt) & ~tl.load(Present + row)
+                 & (tl.load(Stats + src * 7) > 0))
+    if Objects is not None:
+        candidate = candidate & tl.load(Objects + b * K + k)
+    if not candidate:
+        tl.store(out, 0)
+        return
+    mp = Masks + src.to(tl.int64) * H * PackedW
+    m = Base + bt * 6
+    area = OutH.to(tl.int64) * OutW
+    start = split.to(tl.int64) * BLOCK
+    found = tl.full((), 0, tl.int32)
+    while (start < area) & (found == 0):
+        # Pixel counts fit int32. Only the final increment may exceed it.
+        j = (start + tl.arange(0, BLOCK)).to(tl.int32)
+        x = ((j % OutW).to(tl.float32) + 0.5) * (2.0 / OutW.to(tl.float32)) - 1.0
+        y = ((j // OutW).to(tl.float32) + 0.5) * (2.0 / OutH.to(tl.float32)) - 1.0
+        sx = tl.load(m) * x + tl.load(m + 1) * y + tl.load(m + 2)
+        sy = tl.load(m + 3) * x + tl.load(m + 4) * y + tl.load(m + 5)
+        hit = aug._sample_bit_mode_dev(mp, sx, sy, H, W, PackedW, DOWN)
+        found = tl.max(tl.where(j < area, hit, 0), 0)
+        start += splits * BLOCK
+    tl.store(out, found == 0)
+
+
+def _cpu_batch(prefetcher):
+    # The eager CPU backend has no planner scratch. Replay geometry with a
+    # private generator only for draws that lost foreground, omitting overlays.
+    vanished = None
+
+    def augment(rgb, masks, *args, **kwargs):
+        nonlocal vanished
+        rng = kwargs["generator"].clone_state()
+        result = data.gpu_vos_augment(rgb, masks, *args, **kwargs)
+        vanished = masks.bool().any((-2, -1)) & result[2] & ~result[1].bool().any((2, 3, 4))
+        if kwargs["training"] and vanished.any():
+            kwargs.update(generator=rng, occ_aug_prob=0., b1_occ_prob=0., b1_dist_paste_prob=0.,
+                          copy_paste_prob=0., hard_distractor_prob=0.)
+            base = data.gpu_vos_augment(rgb, masks, *args, **kwargs)[1]
+            vanished &= ~base.bool().any((2, 3, 4))
+        return result
+
+    next_batch = g65.g62._bind(data.AsyncVOSBatchPrefetcher.next_batch, gpu_vos_augment=augment)
+    batch = next_batch(prefetcher)
+    batch.target_vanished = vanished
+    return batch
+
+
 class _GuardedPrefetcher(data.AsyncVOSBatchPrefetcher):
+    def __init__(self, loader, device, *, fadvise_lookahead=_LOOKAHEAD, use_posix_fadvise=True, **kwargs):
+        enabled = use_posix_fadvise and hasattr(os, "POSIX_FADV_WILLNEED")
+        self._advice = _ReadAhead(fadvise_lookahead)
+        if not enabled:
+            self._advice.depth = 0
+        self._reads = _ResolvedReads(loader, self._advice)
+        super().__init__(loader, device, fadvise_lookahead=fadvise_lookahead,
+                         use_posix_fadvise=use_posix_fadvise, **kwargs)
+        # Native code clamps this to >=1 even when advice is disabled.
+        self._fadvise_lookahead = fadvise_lookahead
+        self._has_void_metadata = any(ds is not None and ds._unknown_void_local is not None
+                                      for ds in (loader.dataset, self._long_window_dataset))
+        if self._has_void_metadata and self._b1_skip_ds_lut is not None:
+            self._b1_skip_ds_lut = _SkipLookup(self._b1_skip_ds_lut)
+
+    def _fill_one_slot_sync_locked(self, slot_idx):
+        # Suppress the native loop over unsubstituted indices, including its
+        # MADV fallback at lookahead=0. Leave the caller's loader unchanged.
+        loader = _Overlay(self.loader, peek_upcoming_indices=lambda depth: (), fill_host_buffers=self._reads.fill)
+        return data.AsyncVOSBatchPrefetcher._fill_one_slot_sync_locked(_Overlay(self, loader=loader), slot_idx)
+
+    def next_batch(self):
+        batch = super().next_batch() if self.is_cuda else _cpu_batch(self)
+        if not self._has_void_metadata:
+            return batch
+        ids = batch.dataset_ids
+        bits = torch.arange(32, 48, device=ids.device)
+        batch.unknown_void_frames = ((ids[:, None] >> bits) & 1).bool()
+        batch.dataset_ids = ids & _ID_MASK
+        return batch
+
     def set_target_size(self, hw):
         previous = self.get_target_size()
         super().set_target_size(hw)
@@ -148,11 +539,43 @@ class _GuardedPrefetcher(data.AsyncVOSBatchPrefetcher):
             # A retained max_hw would give the next launch larger strides.
             self._triton_aug_scratch = None
 
-    def _run_gpu_aug_from_tensors(self, rgb_g, *args, **kwargs):
+    @staticmethod
+    def _record_batch_stream(batch, stream):
+        data.AsyncVOSBatchPrefetcher._record_batch_stream(batch, stream)
+        batch.target_vanished.record_stream(stream)
+
+    def _run_gpu_aug_from_tensors(self, rgb_g, masks_p_g=None, *args, **kwargs):
         # PR-2J-v7 can resize or stack additional draws after construction.
         b, t, h, w, _ = rgb_g.shape
         _check_geometry(b, t, h, w, self.get_target_size(), k=self.multi_obj_k)
-        return super()._run_gpu_aug_from_tensors(rgb_g, *args, **kwargs)
+        # Keep the planner scratch paired with this draw until the visibility
+        # check has been enqueued on the same stream.
+        with self._aug_rng_lock:
+            batch, event, state = super()._run_gpu_aug_from_tensors(rgb_g, masks_p_g, *args, **kwargs)
+            if batch is None:
+                return batch, event, state
+            self._mark_vanished(batch, masks_p_g, b, t, h, w)
+            return batch, self._copy_stream.record_event(), state
+
+    def _mark_vanished(self, batch, masks_p_g, b, t, h, w):
+        sc = self._triton_aug_scratch
+        if sc is not None and (self.training and self.augment or self.multi_obj_k > 1):
+            oh, ow = batch.frames.shape[-2:]
+            present = batch.present_masks_k if self.multi_obj_k > 1 else batch.present_mask
+            # Split the rare empty-mask scan across CTAs even for a
+            # singleton draw. Each split owns a disjoint output byte.
+            splits = min(32, triton.cdiv(oh * ow, 256))
+            partial = present.new_empty((*present.shape, splits))
+            _base_visibility[(present.numel(), splits)](
+                masks_p_g.contiguous(), sc.stats_i, sc.t_src, sc.m_base, batch.valid_frame_mask,
+                batch.valid_objects, present, partial, h, w, masks_p_g.size(-1), oh, ow, self.multi_obj_k,
+                oh < h or ow < w, 256, num_warps=4)
+            lost = partial.all(-1)
+            batch.target_vanished = lost.any(-1) if lost.ndim == 3 else lost
+        else:
+            # K=1 without Triton augmentation can still resize the source.
+            source = masks_p_g.reshape(b, t, -1).any(-1).bool()
+            batch.target_vanished = source & batch.valid_frame_mask & ~batch.present_mask
 
 
 class Stage3View(g65._TrainBatch):
@@ -163,7 +586,7 @@ class Stage3View(g65._TrainBatch):
         # already been applied to the narrower supervision mask.
         return dict(valid_objects=self.valid_objects, valid_frame_mask=self.context_frame_mask,
                     supervise_frame_mask=self.supervise_frame_mask, ignore_pixel_mask=self.ignore_pixel_mask,
-                    sample_weights=self.sample_weights)
+                    sample_weights=self.sample_weights, unknown_void_frames=self.unknown_void_frames)
 
     def forward(self, bridge):
         return bridge(self.frames, self.prompt, target_masks=self.target_masks, **self.options())
@@ -174,7 +597,8 @@ class Stage3View(g65._TrainBatch):
 
 
 @torch.no_grad()
-def stage3_view(batch: data.VOSBatch, *, hard_gt_only: bool = False) -> Stage3View:
+def stage3_view(batch: data.VOSBatch, *, hard_gt_only: bool = False, unknown_void_frames=None,
+                target_vanished=None) -> Stage3View:
     """One view per draw. Materialize optional masks with stable shapes for capture."""
     x = batch.frames.detach()
     if x.ndim != 5 or x.shape[1:3] != (16, 3):
@@ -189,7 +613,21 @@ def stage3_view(batch: data.VOSBatch, *, hard_gt_only: bool = False) -> Stage3Vi
     _check_geometry(b, t, h, w, k=p.size(1))
     # PR-2J-v7 valid_frame_mask describes annotations. Decode success is
     # independent, including on endpoint-only and sparse-label draws.
-    labels = batch.valid_frame_mask.bool()
+
+    def merged_flags(name, explicit):
+        merged = torch.zeros((b, t), dtype=torch.bool, device=x.device)
+        for flags in (getattr(batch, name, None), explicit):
+            if flags is not None:
+                flags = unknown_void_to_flags(flags, b, t, x.device)
+                if flags.shape != (b, t):
+                    raise ValueError(f"expected {name} [B,T]")
+                flags = flags.to(device=x.device)
+                merged |= (~flags.isfinite() | (flags > .5)) if flags.is_floating_point() else flags
+        return merged
+
+    unknown = merged_flags("unknown_void_frames", unknown_void_frames)
+    vanished = merged_flags("target_vanished", target_vanished)
+    labels = batch.valid_frame_mask.bool() & ~unknown & ~vanished
     decoded = getattr(batch, "context_frame_mask", None)
     if batch.is_pad is not None:
         real = ~batch.is_pad.bool()[:, None].expand(b, t)
@@ -209,11 +647,17 @@ def stage3_view(batch: data.VOSBatch, *, hard_gt_only: bool = False) -> Stage3Vi
         distractor = torch.zeros(shape, device=x.device, dtype=torch.bool)
     elif distractor.shape != shape or distractor.device != x.device:
         raise ValueError("expected distractor_mask [B,16,1,H,W] on the frames device")
+    else:
+        # Distractors have a single shared channel, so exclude the union
+        # across K and never edit the producer's tensor in place.
+        valid = (context & labels & objects.any(-1, keepdim=True))[..., None, None, None]
+        distractor = distractor.bool() & valid & ~(ignore | truth).any(2, keepdim=True)
     context = context.contiguous()
     return Stage3View(x.contiguous(), p.contiguous(), truth.contiguous(), objects.contiguous(),
                       context, supervise.contiguous(), ignore.contiguous(),
                       batch.sample_weights.float().reshape(b).contiguous(), distractor.bool().contiguous(),
-                      context_frame_mask=context, label_valid_mask=labels.contiguous(), hard_gt_only=hard_gt_only)
+                      context_frame_mask=context, label_valid_mask=labels.contiguous(), hard_gt_only=hard_gt_only,
+                      unknown_void_frames=unknown.contiguous(), target_vanished=vanished.contiguous())
 
 
 class G67Stage3AsyncPrefetchAugAdapter:
@@ -221,13 +665,29 @@ class G67Stage3AsyncPrefetchAugAdapter:
 
     def __init__(self, loader, device, *, bridge=None, n_slots=6, gpu_queue_depth=2,
                  target_hw=None, multi_obj_k=None, dtype=torch.bfloat16, _factory=_GuardedPrefetcher,
-                 allow_live_repo: bool = True, hard_gt_only: bool = False, **settings):
+                 allow_live_repo: bool = True, hard_gt_only: bool = False, clean_occ_pan: bool = True,
+                 lookahead=None, worker_cpus=None, **settings):
         if type(hard_gt_only) is not bool:
             raise TypeError("hard_gt_only must be bool")
         self.hard_gt_only = hard_gt_only
         _verify(allow_live_repo=allow_live_repo)
         _check_probs(settings)
-        aug_kwargs = settings.get("aug_kwargs") or {}
+        if type(clean_occ_pan) is not bool:
+            raise TypeError("clean_occ_pan must be bool")
+        aug_kwargs = dict(settings.get("aug_kwargs") or {})
+        aug_kwargs.setdefault("aug_clean_occ_pan", clean_occ_pan)
+        for key in ("prompt_jitter_prob", "prompt_part_drop_prob", "aspect_crop_prob"):
+            if settings.get(key) is not None:
+                aug_kwargs.pop(key, None)
+        settings["aug_kwargs"] = aug_kwargs
+        if lookahead is not None:
+            if "fadvise_lookahead" in settings:
+                raise ValueError("specify only one lookahead")
+            settings["fadvise_lookahead"] = lookahead
+        if worker_cpus is None:
+            worker_cpus = getattr(loader, "_worker_cpus", None)
+        worker_cpus = _rank_cpus(worker_cpus, getattr(loader, "rank", 0))
+        os.environ.setdefault("VOS_SHARD_MAX_OPEN_FDS", "4096")
         _check_probs(aug_kwargs)
         if loader.dataset.t_len < 16:
             raise ValueError("Stage 3 requires at least 16 source frames")
@@ -241,7 +701,7 @@ class G67Stage3AsyncPrefetchAugAdapter:
             gpu_aug_backend="triton", rgb_norm=g65.g62.RGB_NORM,
             fadvise_lookahead=_LOOKAHEAD, use_posix_fadvise=True, double_buffer=True,
             target_t_len=16, target_hw=target_hw, multi_obj_k=k, load_distractors=True,
-            n_slots=n_slots, gpu_queue_depth=gpu_queue_depth)
+            n_slots=n_slots, gpu_queue_depth=gpu_queue_depth, worker_cpus=worker_cpus)
         # PR-2J-v7 gives explicit keyword arguments precedence over aug_kwargs.
         config.update({k: v for k, v in _AUG.items() if k not in aug_kwargs})
         config.update({k: v for k, v in settings.items() if v is not None or k not in _AUG})
@@ -255,7 +715,8 @@ class G67Stage3AsyncPrefetchAugAdapter:
         self.bridge = bridge
         self.closed = False
         self.teardown = {}
-        pf = _factory(loader, device, **config)
+        with _pinned_allocation(worker_cpus):
+            pf = _factory(loader, device, **config)
         try:
             if pf.is_cuda:
                 pf._copy_stream.wait_stream(torch.cuda.current_stream(pf.device))
@@ -360,10 +821,11 @@ def _take_kwargs(cls, options):
 
 
 def build_g67_stage3_prefetch_aug_loader(loader, device="cuda", *, batch_size=None, bridge=None,
-                                        multi_obj_k=None, rank=None, world_size=None, seed=_SEED,
+                                        multi_obj_k=None, load_siblings=None, rank=None, world_size=None, seed=_SEED,
                                         num_threads=4, worker_cpus=None, allow_live_repo: bool = True,
                                         _loader_cls=None, **options):
     """Accept a DistributedVOSLoader or a training manifest. Honor existing sampler policy."""
+    os.environ.setdefault("VOS_SHARD_MAX_OPEN_FDS", "4096")
     owned = isinstance(loader, (str, os.PathLike))
     if owned:
         if batch_size is None:
@@ -375,14 +837,21 @@ def build_g67_stage3_prefetch_aug_loader(loader, device="cuda", *, batch_size=No
         if world_size is None:
             world_size = dist.get_world_size() if dist.is_initialized() else 1
         # Window policy is inherited by the loader and then by the prefetcher.
-        dataset_config = dict(load_siblings=True, enforce_cleanroom=True, **_WINDOW)
+        worker_cpus = _rank_cpus(worker_cpus, rank)
+        if load_siblings is None:
+            load_siblings = multi_obj_k > 1
+        dataset_config = dict(load_siblings=load_siblings, eager_open_mmaps=False,
+                              enforce_cleanroom=True, **_WINDOW)
         dataset_config.update(_take_kwargs(data.VOSMemmapDataset, options))
         _check_probs(dataset_config)
         ds = data.VOSMemmapDataset(loader, **dataset_config)
         loader_cls = _loader_cls or data.DistributedVOSLoader
-        loader = loader_cls(ds, batch_size, multi_obj_k=multi_obj_k, rank=rank, world_size=world_size,
-                            seed=seed, num_threads=num_threads, worker_cpus=worker_cpus,
-                            **_take_kwargs(loader_cls, options))
+        with _pinned_allocation(worker_cpus):
+            loader = loader_cls(ds, batch_size, multi_obj_k=multi_obj_k, rank=rank, world_size=world_size,
+                                seed=seed, num_threads=num_threads, worker_cpus=worker_cpus,
+                                **_take_kwargs(loader_cls, options))
+    elif load_siblings is not None and loader.dataset.load_siblings != load_siblings:
+        raise ValueError("set load_siblings when constructing the existing dataset")
     try:
         return G67Stage3AsyncPrefetchAugAdapter(loader, device, bridge=bridge,
                                                 multi_obj_k=multi_obj_k, worker_cpus=worker_cpus,
@@ -556,8 +1025,12 @@ def _check_replays(bridge, before, count):
     chunks = 0 if hard_only else x.size(0) // math.gcd(x.size(0), cap)
     if teacher_replays != chunks * count:
         raise RuntimeError(f"expected {chunks} frozen teacher replays per update, got {teacher_replays}/{count}")
+    engines = dict(stats)
+    if hasattr(bridge, "staircase_stats"):
+        engines.update(bridge.staircase_stats())
+    g65._check_staircase(engines)
     return dict(graph_replays=replays, replay_fraction=replays / count, teacher_chunks=chunks,
-                teacher_replays=teacher_replays, engines=dict(stats))
+                teacher_replays=teacher_replays, engines=engines)
 
 
 def _shared_view_delta(bridge, view):
@@ -607,7 +1080,8 @@ def _certify_ddp_export(raw, clean, view):
                 cross_layout_bf16_max_abs=drift)
 
 
-def _smoke(teacher, manifest, rank, *, hard_gt_only=False):
+def _smoke(teacher, manifest, rank, *, student_ckpt=g65._S2_STUDENT, hard_gt_only=False,
+           use_fp8_staircase: bool = False, **loader_options):
     size, mbs, iters = 512, 2, 4
     warmup = g65._DDP_WARMUP + 1
     device = next(teacher.parameters()).device
@@ -615,12 +1089,13 @@ def _smoke(teacher, manifest, rank, *, hard_gt_only=False):
     before = g65._breaks()
     torch.cuda.reset_peak_memory_stats()
     parity = None
-    with g65._make(teacher, size, _MODE, True, hard_gt_only=hard_gt_only) as bridge, \
+    with g65._make(teacher, size, _MODE, True, hard_gt_only=hard_gt_only,
+                   student_ckpt=student_ckpt, use_fp8_staircase=use_fp8_staircase) as bridge, \
             torch.cuda.stream(bridge._train_stream):
         opt = bridge.make_optimizer()
         if not bridge.student.static_graph or not bridge.writer_aux.static_graph:
             raise RuntimeError("static DDP required on both reducers")
-        with wrap_g65_with_async_prefetch_augs(bridge, manifest, batch_size=mbs, multi_obj_k=2) as adapter:
+        with wrap_g65_with_async_prefetch_augs(bridge, manifest, batch_size=mbs, multi_obj_k=2, **loader_options) as adapter:
             for i in range(warmup + iters):
                 if i == warmup:
                     counts = dict(bridge.stats)
@@ -649,7 +1124,10 @@ def _smoke(teacher, manifest, rank, *, hard_gt_only=False):
         # augmented draw. Probe both forward outputs and suffix gradients.
         with bridge.student.no_sync(), bridge.writer_aux.no_sync():
             causal = g65._causal(bridge, view)
-        result.update(rank=rank, hostname=socket.gethostname(), gpu_index=1, gpu=torch.cuda.get_device_name(),
+        result["engines"].update(bridge.staircase_stats())
+        g65._check_staircase(result["engines"])
+        result.update(**g65._loaded_student(bridge),
+                      rank=rank, hostname=socket.gethostname(), gpu_index=1, gpu=torch.cuda.get_device_name(),
                       backend=dist.get_backend(), world_size=dist.get_world_size(), hw=size, mbs=mbs,
                       loss_backend=None if hard_gt_only else _LOSS_BACKEND, hard_gt_only=hard_gt_only,
                       frames=16, warmup=warmup, iters=iters, metrics=steps, replay_parity=parity,
@@ -662,7 +1140,7 @@ def _smoke(teacher, manifest, rank, *, hard_gt_only=False):
     return result
 
 
-def _ddp(rank, port, hashes, *, hard_gt_only=False):
+def _ddp(rank, port, hashes, *, hard_gt_only=False, **config):
     device, _ = g65._gpu1()
     host, address = g65._HOSTS[rank]
     if socket.gethostname() != host:
@@ -679,12 +1157,16 @@ def _ddp(rank, port, hashes, *, hard_gt_only=False):
         # including reducer construction, teardown and clean export.
         audit_fn = g65.g62._bind(g65._reducer_audit.__wrapped__, _WORK=_WORK)
         with contextmanager(audit_fn)() as audit, tempfile.TemporaryDirectory(dir=_WORK) as scratch:
-            row = _smoke(teacher, _fixture(Path(scratch), 512, 80), rank, hard_gt_only=hard_gt_only)
+            row = _smoke(teacher, _fixture(Path(scratch), 512, 80), rank, hard_gt_only=hard_gt_only, **config)
         row.update(audit)
         ranks = g65._gather(row)
-        if any(h != hashes for h in g65._gather(files_sha256())):
+        student_ckpt = config.get("student_ckpt", g65._S2_STUDENT)
+        if any(h != hashes for h in g65._gather(files_sha256(student_ckpt=student_ckpt))):
             raise RuntimeError("sources changed during DDP")
-        return dict(backend=dist.get_backend(), world_size=2, ranks=ranks,
+        binding = dict(student_ckpt=str(Path(student_ckpt).resolve()), student_ckpt_sha256=hashes["student_ckpt"])
+        for row in ranks:
+            g65._check_student(row, binding)
+        return dict(**binding, backend=dist.get_backend(), world_size=2, ranks=ranks,
                     reducer_warnings=sum(r["reducer_warnings"] for r in ranks),
                     sync_max_abs=max(r["sync_max_abs"] for r in ranks),
                     graph_breaks=sum(r["graph_breaks"] for r in ranks))
@@ -692,7 +1174,7 @@ def _ddp(rank, port, hashes, *, hard_gt_only=False):
         dist.destroy_process_group()
 
 
-def _source(manifest, mbs, device, arm, seed, *, multi_obj_k=2):
+def _source(manifest, mbs, device, arm, seed, *, multi_obj_k=2, **loader_options):
     if arm not in _ARMS:
         raise ValueError(f"unknown benchmark arm {arm!r}")
     async_io = arm == "async_aug"
@@ -700,10 +1182,11 @@ def _source(manifest, mbs, device, arm, seed, *, multi_obj_k=2):
         manifest, device, batch_size=mbs, rank=0, world_size=1, multi_obj_k=multi_obj_k, seed=seed,
         augment=arm != "sync_noaug", double_buffer=async_io, use_posix_fadvise=async_io,
         _loader_cls=data.DistributedVOSLoader if async_io else _SyncLoader,
-        _factory=_TimedPrefetcher if async_io else _SyncPrefetcher)
+        _factory=_TimedPrefetcher if async_io else _SyncPrefetcher, **loader_options)
 
 
-def _sweep(teacher, manifest, size, mbs, arm, seed, iters, *, hard_gt_only=False):
+def _sweep(teacher, manifest, size, mbs, arm, seed, iters, *, student_ckpt=g65._S2_STUDENT, hard_gt_only=False,
+           use_fp8_staircase: bool = False, **loader_options):
     """Independent, identically initialized leases. No warmup draw enters the timed queues."""
     async_io = arm == "async_aug"
     augmented = arm != "sync_noaug"
@@ -715,19 +1198,22 @@ def _sweep(teacher, manifest, size, mbs, arm, seed, iters, *, hard_gt_only=False
     # The graph's transient activations are allocated during capture.
     # Resetting after warmup would hide them from max_memory_allocated.
     torch.cuda.reset_peak_memory_stats()
-    with g65._make(teacher, size, _MODE, False, hard_gt_only=hard_gt_only) as bridge:
+    with g65._make(teacher, size, _MODE, False, hard_gt_only=hard_gt_only,
+                   student_ckpt=student_ckpt, use_fp8_staircase=use_fp8_staircase) as bridge:
+        binding = g65._loaded_student(bridge)
         opt = bridge.make_optimizer()
         # Warm the exact student, both teacher prefixes and both variants of
         # the augmentation planner before evicting the file-backed dataset.
         with wrap_g65_with_async_prefetch_augs(bridge, manifest, batch_size=mbs, multi_obj_k=2,
-                                              augment=augmented, seed=seed+100, long_window_prob=0.) as warm:
+                                              augment=augmented, seed=seed+100, long_window_prob=0.,
+                                              **loader_options) as warm:
             for i in range(warmup):
                 if i == 1:
                     warm.set_aug_probs(long_window_prob=1.)
                 g65._values(g65._training_values(warm.train_step(opt)))
         before = dict(bridge.stats)
         rows = []
-        with _source(manifest, mbs, device, arm, seed) as source:
+        with _source(manifest, mbs, device, arm, seed, **loader_options) as source:
             pf = source.prefetcher
             # PR-2J-v7 builds the complete index in the prefetcher constructor.
             # At this point neither the gated worker nor the caller has drawn.
@@ -769,19 +1255,20 @@ def _sweep(teacher, manifest, size, mbs, arm, seed, iters, *, hard_gt_only=False
             reserved = torch.cuda.max_memory_reserved() / 2**30
             final = pool.stats()
             cold["advisory_fd_lookups"] = sum(final[k] - initial[k] for k in ("hits", "misses"))
-        if cold["read_bytes"] <= 0 or async_io != (cold["advisory_fd_lookups"] > 0):
+        depth = pf._advice.depth
+        if cold["read_bytes"] <= 0 or bool(depth) != (cold["advisory_fd_lookups"] > 0):
             raise RuntimeError(f"expected cold I/O for {arm}, observed {cold}")
         replay = _check_replays(bridge, before, iters)
         opt.zero_grad(set_to_none=True)
         graphs = g65._check_graphs(breaks)
     ms = statistics.fmean(r["step_ms"] for r in rows)
     return dict(arm=arm, seed=seed, aug_seed=aug_seed, augment=augmented, loss_backend=None if hard_gt_only else _LOSS_BACKEND,
-                warmup=warmup, iters=iters, ms_per_step=ms, clips_per_s=mbs*1000/ms,
+                **binding, warmup=warmup, iters=iters, ms_per_step=ms, clips_per_s=mbs*1000/ms,
                 median_ms=statistics.median(r["step_ms"] for r in rows),
                 io_stall_ms=statistics.fmean(r["io_stall_ms"] for r in rows),
                 aug_ms=statistics.fmean(r["aug_ms"] for r in rows), peak_vram_gib=peak,
                 peak_reserved_gib=reserved, cold_io=cold, samples=rows,
-                fadvise_lookahead=_LOOKAHEAD if async_io else 0, long_window_indexed_before_eviction=True,
+                fadvise_lookahead=depth, long_window_indexed_before_eviction=True,
                 teardown=source.teardown, **graphs, **replay)
 
 
@@ -797,9 +1284,11 @@ def _summary(orders, mbs):
     return summary
 
 
-def benchmark(iters=6, *, hard_gt_only=False):
+def benchmark(iters=6, *, student_ckpt=g65._S2_STUDENT, hard_gt_only=False,
+              use_fp8_staircase: bool = False, **loader_options):
     device, name = g65._gpu1()
     teacher = g65.g62.load_pr2i_frozen_soup_teacher(g65.SOUP7, device)
+    binding = g65._student_binding(student_ckpt)
     cases = {}
     for size, mbs in _CASES:
         key = f"{size}:16_mbs{mbs}"
@@ -814,14 +1303,18 @@ def benchmark(iters=6, *, hard_gt_only=False):
                 orders[order] = {}
                 for arm in arms:
                     print(key, order, arm, "starting", flush=True)
-                    row = _sweep(teacher, path, size, mbs, arm, seed, iters, hard_gt_only=hard_gt_only)
+                    row = _sweep(teacher, path, size, mbs, arm, seed, iters, hard_gt_only=hard_gt_only,
+                                 student_ckpt=student_ckpt, use_fp8_staircase=use_fp8_staircase, **loader_options)
+                    g65._check_student(row, binding)
                     orders[order][arm] = row
                     print(key, order, arm, row["ms_per_step"], row["io_stall_ms"], row["aug_ms"],
                           row["peak_vram_gib"], row["cold_io"], flush=True)
         fixture["removed"] = not Path(folder).exists()
         cases[key] = dict(hw=size, mbs=mbs, frames=16, objects=2, fixture=fixture,
                           orders=orders, summary=_summary(orders, mbs))
-    return dict(gpu=name, gpu_index=1, hostname=socket.gethostname(), cases=cases, loss_backend=None if hard_gt_only else _LOSS_BACKEND,
+    return dict(**binding, gpu=name, gpu_index=1, hostname=socket.gethostname(), cases=cases,
+                loss_backend=None if hard_gt_only else _LOSS_BACKEND,
+                use_fp8_staircase=use_fp8_staircase, loader_options=loader_options,
                 baseline="sync_aug", candidate="async_aug", reference="sync_noaug",
                 timing="Mean wall time from next draw through AdamW, including first cold fill. Both orders weighted equally.",
                 warmup="Each arm warms its preprocessing and training graphs, then rebuilds the long-window index before eviction.",
@@ -898,9 +1391,9 @@ def augmentation_audit(device):
                     full_rgb_mean_abs=float((full.frames.float() - base.frames.float()).abs().mean()))
 
 
-def files_sha256(allow_live_repo: bool = True):
+def files_sha256(allow_live_repo: bool = True, *, student_ckpt=g65._S2_STUDENT):
     _verify(allow_live_repo=allow_live_repo)
-    hashes = g65.files_sha256()
+    hashes = g65.files_sha256(student_ckpt)
     hashes["g65"] = hashes.pop("module")
     hashes["g65_tests"] = hashes.pop("tests")
     for key in ("data", "vos_aug_triton"):
@@ -928,12 +1421,13 @@ def _pytest(cpu):
 def _header():
     root = g65.g61._source()
     header = dict(wave=_WAVE, version=_VERSION, commit=_COMMIT, g65_version=g65._VERSION,
+                  student_ckpt=str(g65._S2_STUDENT.resolve()), student_ckpt_sha256=g65._S2_STUDENT_SHA256,
                   source=str(root), checkpoint=str(g65.SOUP7), loss_backend=_LOSS_BACKEND,
-                  loss_backend_reason="Pixel ignore masks and sample weights select G62 endpoint KD in G65.",
+                  loss_backend_reason="G65 fuses dense validity, sample weights and band-balanced mask KL.",
                   seed=_SEED, torch=torch.__version__, triton=triton.__version__,
                   teacher_mode=_MODE, rgb_norm=g65.g62.RGB_NORM, kd_frames=[7, 15],
                   fadvise_lookahead=_LOOKAHEAD, gpu_aug_backend="triton", aug_config={**_AUG, **_WINDOW},
-                  new_triton_kernels=[], stale_sections=[])
+                  clean_occ_pan=True, use_fp8_staircase=False, new_triton_kernels=["_base_visibility"], stale_sections=[])
     return json.loads(json.dumps(header))
 
 
@@ -948,7 +1442,8 @@ def _valid_metrics(values):
             and values["grad_norm"] > 0)
 
 
-def _validate_replays(row, size, mbs, *, ddp=False):
+def _validate_replays(row, size, mbs, binding, *, ddp=False):
+    g65._check_benchmark_row(row, binding)
     engines = row["engines"]
     warmup, iters = row["warmup"], row["iters"]
     eager = g65._DDP_WARMUP if ddp else g65._SINGLE_WARMUP
@@ -963,12 +1458,13 @@ def _validate_replays(row, size, mbs, *, ddp=False):
              and engines["replays"] == chunks * teacher_steps, "inconsistent graph replay counts")
 
 
-def _validate_case(case, size, mbs):
+def _validate_case(case, size, mbs, binding=None):
     fixture = case["fixture"]
     _require((case["hw"], case["mbs"], case["frames"], case["objects"]) == (size, mbs, 16, 2)
              and fixture["clips"] == 20 * mbs and fixture["bytes"] >= 2 * 2**30 and fixture["removed"], "fixture")
     orders = case["orders"]
     _require(set(orders) == {"forward", "reverse"}, "missing paired orders")
+    binding = g65._check_student(orders["forward"]["sync_aug"], binding, require_s2=True)
     for key, arms in (("forward", _ARMS), ("reverse", _ARMS[::-1])):
         order = orders[key]
         _require(tuple(order) == arms, f"incorrect arms in {key}")
@@ -982,7 +1478,7 @@ def _validate_case(case, size, mbs):
                      and row["iters"] == ref["iters"] == orders["forward"]["sync_aug"]["iters"] == len(samples) >= 3
                      and [s["long_window_clips"] for s in samples] ==
                          [s["long_window_clips"] for s in ref["samples"]], f"unpaired sweep {arm}")
-            _validate_replays(row, size, mbs)
+            _validate_replays(row, size, mbs, binding)
             _require(not row["graph_breaks"]
                      and 0 < row["peak_vram_gib"] <= row["peak_reserved_gib"] < 256 and row["teardown"] == _TEARDOWN,
                      f"invalid replay {arm}")
@@ -1003,7 +1499,8 @@ def _validate_case(case, size, mbs):
     _require(case["summary"] == _summary(orders, mbs), "paired summary")
 
 
-def _validate_ddp(ddp):
+def _validate_ddp(ddp, binding=None):
+    binding = g65._check_student(ddp, binding, require_s2=True)
     _require(ddp["backend"] == "nccl" and ddp["world_size"] == len(ddp["ranks"]) == 2
             and ddp["graph_breaks"] == ddp["sync_max_abs"] == ddp["reducer_warnings"] == 0, "NCCL DDP")
     for rank, row in enumerate(ddp["ranks"]):
@@ -1015,7 +1512,7 @@ def _validate_ddp(ddp):
                 and row["graph_breaks"] == row["reducer_warnings"] == row["nan_count"] == row["sync_max_abs"] == 0
                 and row["shared_view_max_abs"] == 0 and row["teardown"] == _TEARDOWN
                 and row["loss_backend"] == _LOSS_BACKEND, "static DDP replay")
-        _validate_replays(row, row["hw"], row["mbs"], ddp=True)
+        _validate_replays(row, row["hw"], row["mbs"], binding, ddp=True)
         _require(len(row["metrics"]) == row["warmup"] + row["iters"]
                  and all(_valid_metrics(step) for step in row["metrics"]), "DDP metrics")
         g65._check_replay(row["replay_parity"])
@@ -1032,6 +1529,11 @@ def _validate_ddp(ddp):
 
 def _validate(report):
     _require(all(report.get(k) == v for k, v in _header().items()), "stale release or loss backend")
+    binding = g65._check_student(report, require_s2=True)
+    _require(report.get("files_sha256", {}).get("student_ckpt") == binding["student_ckpt_sha256"],
+             "stale student_ckpt_sha256")
+    for section in ("pytest_cpu", "pytest_gpu1", "augmentation", "bench"):
+        g65._check_student(report[section], binding)
     for device in ("cpu", "gpu1"):
         section = "pytest_" + device
         tests = report[section]
@@ -1047,13 +1549,13 @@ def _validate(report):
             and all(v["rgb_mean_abs"] > 0 and v["label_pixels_changed"] > 0 and v["changed_clips"] > 0
                     and ("paste" not in k or v["distractor_pixels_added"] > 0)
                     for k, v in audit["ablations"].items()), "augmentation")
-    _validate_ddp(report["ddp"])
+    _validate_ddp(report["ddp"], binding)
     bench = report["bench"]
     _require(bench["gpu_index"] == 1 and "GB300" in bench["gpu"] and bench["loss_backend"] == _LOSS_BACKEND
              and (bench["baseline"], bench["candidate"], bench["reference"]) == ("sync_aug", "async_aug", "sync_noaug")
              and set(bench["cases"]) == {f"{size}:16_mbs{mbs}" for size, mbs in _CASES}, "benchmark configuration")
     for size, mbs in _CASES:
-        _validate_case(bench["cases"][f"{size}:16_mbs{mbs}"], size, mbs)
+        _validate_case(bench["cases"][f"{size}:16_mbs{mbs}"], size, mbs, binding)
     json.dumps(report, allow_nan=False)
 
 
@@ -1067,7 +1569,11 @@ def _save(section, result, hashes):
         old = json.loads(BENCH_JSON.read_text())
         if all(old.get(k) == v for k, v in report.items()):
             report.update(old)
-    report.update(result if section == "bench" else {section: result})
+    for key, value in (result if section == "bench" else {section: result}).items():
+        if key in ("augmentation", "pytest_cpu", "pytest_gpu1"):
+            value = dict(value, student_ckpt=report["student_ckpt"], student_ckpt_sha256=report["student_ckpt_sha256"])
+        g65._check_student(value, report)
+        report[key] = value
     if {"pytest_cpu", "pytest_gpu1", "bench", "ddp"} <= report.keys():
         _validate(report)
     with tempfile.NamedTemporaryFile(mode="w", dir=_WORK, delete=False) as tmp:
@@ -1098,7 +1604,27 @@ def main():
     parser.add_argument("--port", type=int, default=29671)
     parser.add_argument("--cpu", action="store_true")
     parser.add_argument("--hard-gt-only", action="store_true", help="train on Q4 alone and print separate results")
+    parser.add_argument("--student-ckpt", type=Path, default=g65._S2_STUDENT)
+    parser.add_argument("--use-fp8-staircase", action=argparse.BooleanOptionalAction, default=False)
+    for name in ("prompt-jitter-prob", "prompt-part-drop-prob", "aspect-crop-prob"):
+        parser.add_argument("--" + name, type=float)
+    parser.add_argument("--clean-occ-pan", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--load-siblings", action=argparse.BooleanOptionalAction, default=None)
+    parser.add_argument("--eager-open-mmaps", action=argparse.BooleanOptionalAction, default=False)
+    parser.add_argument("--lookahead", "--fadvise-lookahead", type=int, default=_LOOKAHEAD)
+    parser.add_argument("--worker-cpus", nargs="+", type=int, help="CPU IDs local to this rank")
     args = parser.parse_args()
+    config = {name: getattr(args, name) for name in (
+        "student_ckpt", "use_fp8_staircase", "prompt_jitter_prob", "prompt_part_drop_prob", "aspect_crop_prob",
+        "clean_occ_pan", "load_siblings", "eager_open_mmaps", "lookahead", "worker_cpus")
+        if getattr(args, name) is not None}
+    _check_probs(config)
+    if args.lookahead < 0:
+        parser.error("--lookahead must be nonnegative")
+    # Keep exploratory runs out of the pinned, default-policy release report.
+    custom = (args.student_ckpt != g65._S2_STUDENT or args.use_fp8_staircase or not args.clean_occ_pan
+              or args.eager_open_mmaps or args.lookahead != _LOOKAHEAD or args.load_siblings is not None or args.worker_cpus
+              or any(key.endswith("_prob") for key in config))
     if args.hard_gt_only and not (args.bench or args.ddp):
         parser.error("--hard-gt-only requires --bench or --ddp")
     if args.ddp and args.rank is None:
@@ -1108,22 +1634,23 @@ def main():
         print("validated", {k: v["summary"] for k, v in report["bench"]["cases"].items()})
         return
     _WORK.mkdir(exist_ok=True)
-    hashes = files_sha256()
+    hashes = files_sha256(student_ckpt=args.student_ckpt if not args.pytest else g65._S2_STUDENT)
     if args.pytest:
         _save("pytest_cpu" if args.cpu else "pytest_gpu1", _pytest(args.cpu), hashes)
         return
     with torch._dynamo.config.patch(recompile_limit=64, optimize_ddp=False):
         if args.ddp:
-            results = _ddp(args.rank, args.port, hashes, hard_gt_only=args.hard_gt_only)
+            results = _ddp(args.rank, args.port, hashes, hard_gt_only=args.hard_gt_only, **config)
             print("DDP", json.dumps(results["ranks"][args.rank], allow_nan=False), flush=True)
-            if args.rank == 0 and not args.hard_gt_only:
+            if args.rank == 0 and not args.hard_gt_only and not custom:
                 _save("ddp", results, hashes)
-        elif args.hard_gt_only:
-            print("hard_gt_only", json.dumps(benchmark(hard_gt_only=True), allow_nan=False), flush=True)
+        elif args.hard_gt_only or custom:
+            result = benchmark(hard_gt_only=args.hard_gt_only, **config)
+            print("hard_gt_only" if args.hard_gt_only else "bench", json.dumps(result, allow_nan=False), flush=True)
         else:
             audit = augmentation_audit(g65._gpu1()[0])
             print("augmentation", audit, flush=True)
-            _save("bench", dict(augmentation=audit, bench=benchmark()), hashes)
+            _save("bench", dict(augmentation=audit, bench=benchmark(**config)), hashes)
 
 
 if __name__ == "__main__":

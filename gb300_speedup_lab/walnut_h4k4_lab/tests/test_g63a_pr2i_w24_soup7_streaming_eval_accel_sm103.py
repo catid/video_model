@@ -228,12 +228,13 @@ def test_release_report_if_present(upstream):
     assert report["stale_sections"] == []
     assert report["commit"] == g._COMMIT and report["allow_live_repo"] is True
     hashes = g.files_sha256()
+    assert hashes["g71c"] == g._sha(g._MODULE.parent / "g71c_teacher_g1_objbank_ic2_sm103.py")
     if report["version"] == "v4":
         # Pin the entire pre-PR-2J-v7 report and check all unchanged inputs.
         assert hashlib.sha256(raw).hexdigest() == "8565f4f4901dd3c1464ac0994e54a47cd4ada5795687098759b3800f3462aa08"
         archived = report["files_sha256"]
-        assert archived.keys() == hashes.keys()
-        assert {k for k in hashes if archived[k] != hashes[k]} == {
+        assert archived.keys() == hashes.keys() - {"g71c"}
+        assert {k for k in archived if archived[k] != hashes[k]} == {
             "module", "tests", "eval_vos_streaming", "second_opt.vos.attention_3d", "second_opt.vos.data",
             "second_opt.vos.ema_clip", "second_opt.vos.self_kd", "second_opt.vos.train_vos",
             "second_opt.vos.vos_aug_triton",
@@ -619,7 +620,7 @@ def test_graph_cap_never_evicts_or_recaptures(soup):
         stats = lease.stats()
         assert stats["captures"] == 2 and stats["graph_hits"] == 3
         assert stats["graph_cap_hits"] == stats["eager_fallback_calls"] == 3
-        assert stats["g26_qkv"] == 32 and [k[0] for k in lease.state.graphs] == [1, 2]
+        assert stats["g26_qkv"] == 32 and [k[0].n for k in lease.state.graphs] == [1, 2]
 
 
 def test_measured_pool_budget_stops_new_captures_but_keeps_hits(soup):
@@ -827,7 +828,7 @@ def test_real_soup_gpu1(soup, request):
 def test_g63a_v5_1_defaults_and_validation(upstream):
     _, models = upstream
     assert g._VERSION == "v5"
-    assert g._REVISION == "v5.1"
+    assert g._REVISION == "v5.2"
     import inspect
     sig = inspect.signature(g.install_pr2i_w24_streaming_eval_accel)
     assert sig.parameters["max_graphs"].default == 4
@@ -1045,7 +1046,7 @@ def test_g63a_v5_1_overshoot_oom_and_pressure_recovery(upstream, monkeypatch):
     assert len(state5.graphs) == 0
 
     # Unattached mod.stem OOM after a cache hit must drop local `plan` before empty_cache() and _eager().
-    hit_key = (4, False, tuple((k, t.shape, t.stride(), t.dtype)
+    hit_key = (g._Call(4, False, False, None), False, tuple((k, t.shape, t.stride(), t.dtype)
                                for k, t in sorted(dict(rgb=x_in, prompt=p_in).items())))
     class _CachedPlan:
         calls = {}
@@ -1111,3 +1112,147 @@ def test_g63a_v5_1_views_capped_for_large_batch(upstream):
     with torch.inference_mode():
         state._encode(f3, p3, {})
     assert len(state.views) == 0
+
+
+def test_g71c_policy_and_bank_teardown(upstream):
+    from gb300_speedup_lab.walnut_h4k4_lab import g71c_teacher_g1_objbank_ic2_sm103 as ext
+    from second_opt.vos import object_bank_v1 as bank
+
+    _, models = upstream
+    model = tiny(models, "pos_bank")
+    original = bank.update_object_bank_post_chunk
+    with g.install_pr2i_w24_streaming_eval_accel(model, enable_triton_objbank=True) as lease:
+        assert bank.update_object_bank_post_chunk is ext.update_object_bank_post_chunk
+        assert lease.stats()["enable_triton_objbank"] and lease.stats()["enable_g1_streaming"]
+        with pytest.raises(ValueError, match="G71-C"):
+            g.install_pr2i_w24_streaming_eval_accel(model, enable_triton_objbank=True, enable_g1_streaming=False)
+    assert bank.update_object_bank_post_chunk is original
+    with pytest.raises(TypeError, match="bool"):
+        g.install_pr2i_w24_streaming_eval_accel(model, enable_triton_objbank=1)
+
+
+def test_g71c_carry_suppression_cache_key(upstream, monkeypatch):
+    """Simulate a graph that freezes the writer decision at capture time."""
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    from second_opt.vos import object_bank_v1 as bank
+    from second_opt.vos.graft_harness import suppress_carry_staging_guard
+
+    _, models = upstream
+    model = tiny(models, "pos_bank")
+    monkeypatch.setattr(g, "_cuda_eval", lambda frames: True)
+    monkeypatch.setattr(torch.cuda, "device", lambda device: nullcontext())
+
+    def capture(*args):
+        write = not bank.is_checkpoint_or_aux_replay_active()
+        return SimpleNamespace(calls={}, replay=lambda inputs: write)
+
+    frames = torch.empty(1, 4, 3, 768, 768, device="meta")
+    prompt = torch.empty(1, 1, 768, 768, device="meta")
+    with g.install_pr2i_w24_streaming_eval_accel(model, window=4, enable_triton_objbank=True) as lease:
+        monkeypatch.setattr(lease.state, "eligible", lambda: True)
+        monkeypatch.setattr(lease.state, "_signature", lambda device: ())
+        monkeypatch.setattr(lease.state, "_capture", capture)
+
+        def run():
+            return model(frames, prompt, update_objbank_state=True, cached_rgb_stem={})
+
+        with torch.inference_mode():
+            assert run()
+            with suppress_carry_staging_guard():
+                assert not run()
+                assert not run()
+            assert run()
+        assert lease.stats()["retained_graphs"] == lease.stats()["graph_hits"] == 2
+
+
+@pytest.mark.parametrize("suppress_first", [False, True])
+def test_g71c_soup_bank_graph(soup, monkeypatch, suppress_first):
+    """Exercise actual Soup7 with an initialized midpoint branch and changing carry."""
+    from second_opt.vos import object_bank_v1 as bank
+    from second_opt.vos.graft_harness import suppress_carry_staging_guard
+
+    _, model = soup
+    mode = "pos_provisional_drm"
+    branch = bank.build_mid_object_bank(model.config.d_model, mode=mode, objbank_v11_gates=True)
+    # nn.Module moves the plain None attribute into _modules on assignment.
+    # Restore both mappings between capture orders on the shared Soup7 model.
+    monkeypatch.delitem(vars(model.mid_corr_block), "objbank_mid")
+    monkeypatch.setitem(model.mid_corr_block._modules, "objbank_mid", branch.cuda().eval())
+    monkeypatch.setattr(model.mid_corr_block, "objbank_mode", mode)
+    monkeypatch.setattr(model.config, "objbank_mode", mode)
+    monkeypatch.setattr(model.config, "objbank_v11_gates", True)
+    with torch.inference_mode(), torch.autocast("cuda", dtype=torch.bfloat16):
+        frames = torch.rand(1, 4, 3, 768, 768, device="cuda")
+        pm = torch.zeros(1, 1, 768, 768, device="cuda")
+        pm[..., 100:300, 200:400] = 1.
+        cache = model.encode_rgb_stem_2d(frames, include_f2=False)
+        state = bank.make_empty_object_bank_state(1, mode=mode, device="cuda")
+        kw = dict(query_only_last_n=1, update_objbank_state=True, objbank_state=state,
+                  cached_rgb_stem=cache, return_occ_diag=True)
+        bare = model(frames, pm, **kw)
+        with g.install_pr2i_w24_streaming_eval_accel(model, window=4, enable_triton_objbank=True) as lease:
+            def suppressed_step():
+                with suppress_carry_staging_guard():
+                    out = model(frames, pm, **kw)
+                return out["objbank_next_state"].global_frame_step.item()
+
+            if suppress_first:
+                assert suppressed_step() == 0
+            first = model(frames, pm, **kw)
+            state.global_frame_step.fill_(50)
+            assert suppressed_step() == 50
+            second = model(frames, pm, **kw)
+            assert suppressed_step() == 50
+            stats = lease.stats()
+            assert stats["captures"] == stats["retained_graphs"] == 2
+            assert stats["graph_hits"] == 2 + suppress_first
+            assert stats["g1_streaming"] == 4 + suppress_first
+            assert first["objbank_next_state"].global_frame_step.item() == 1
+            assert second["objbank_next_state"].global_frame_step.item() == 51
+            for key in ("mask_logits", "occ_logits", "pred_iou", "base_occ_logit", "in_anchor_dust"):
+                torch.testing.assert_close(first[key], bare[key], rtol=0, atol=0)
+            for key, value in vars(bare["objbank_next_state"]).items():
+                current = getattr(first["objbank_next_state"], key)
+                if isinstance(value, torch.Tensor):
+                    torch.testing.assert_close(current, value, rtol=0, atol=0)
+                else:
+                    assert current == value
+
+
+def test_g71c_soup_g1_w24(soup):
+    """Paired wall measurements on the actual strict DAVIS streaming path."""
+    from gb300_speedup_lab.walnut_h4k4_lab import g71c_teacher_g1_objbank_ic2_sm103 as ext
+
+    ev, model = soup
+    with torch.inference_mode(), torch.autocast("cuda", dtype=torch.bfloat16):
+        frames = g._davis(1024)[0][:24].cuda().unsqueeze(0).float() / 127.5 - 1.
+        prompt = g._davis(1024)[1][0].cuda().unsqueeze(0)
+        cache = model.encode_rgb_stem_2d(frames, include_f2=False)
+        kw = dict(cached_rgb_stem=cache, query_only_last_n=1, return_occ_diag=True)
+        ref = model(frames, prompt, **kw)
+        with ext.install_g71c_g1_streaming(model):
+            out = model(frames, prompt, **kw)
+            assert "in_anchor_dust" in out and "base_occ_logit" in out
+            torch.testing.assert_close(out, ref, rtol=0, atol=0)
+            print("W24 G1 exact including diagnostics", sorted(out))
+    del cache, kw, frames, ref, out
+    times = {key: [] for key in ("bare", "off", "on")}
+    # Exercise the same ten previously unseen query frames in each arm.
+    for arm in ("bare", "off", "on", "on", "off", "bare"):
+        ad, run = g._window(ev, model, 24, 1024, 1, False, steps=11, attached=True, davis=True)
+        if arm == "bare":
+            outputs, row = g._measure(run, 3, 8)
+            if not times[arm]:
+                reference = outputs
+        else:
+            with g.install_pr2i_w24_streaming_eval_accel(ad, enable_g1_streaming=arm == "on") as lease:
+                outputs, row = g._measure(run, 3, 8)
+                assert lease.stats()["replays"] == 11
+                assert lease.stats().get("g1_streaming", 0) == (11 if arm == "on" else 0)
+        for expected, actual in zip(reference, outputs, strict=True):
+            g._parity(expected, actual)
+        times[arm].extend(row["step_ms"])
+    ms = {k: statistics.median(v) for k, v in times.items()}
+    print("W24 1024 DAVIS strict exact, median ms", ms,
+          "G1 speedup", ms["off"] / ms["on"], "total", ms["bare"] / ms["on"])

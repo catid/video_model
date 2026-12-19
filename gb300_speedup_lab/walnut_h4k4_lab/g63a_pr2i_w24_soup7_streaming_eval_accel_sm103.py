@@ -1,4 +1,4 @@
-"""Wave G63A-PR2I-W24-Soup7-Streaming-Eval-Accel-SM103 v5.
+"""Wave G63A-PR2I-W24-Soup7-Streaming-Eval-Accel-SM103 v5.2.
 
 Use with the PR-2J-v7 patched sources and the repository root on PYTHONPATH.
 
@@ -24,6 +24,7 @@ from __future__ import annotations
 from collections import defaultdict
 from contextlib import ExitStack, nullcontext, contextmanager
 from functools import wraps, cache
+from dataclasses import dataclass
 import argparse
 import gc
 import hashlib
@@ -43,7 +44,7 @@ import torch
 
 _WAVE = "G63A-PR2I-W24-Soup7-Streaming-Eval-Accel-SM103"
 _VERSION = "v5"
-_REVISION = "v5.1"
+_REVISION = "v5.2"
 _COMMIT = "b920b5e87d2b0d5c9c77d8aea907c2b636063322"
 _MODULE = Path(__file__).resolve()
 _ROOT = _MODULE.parents[3]
@@ -112,7 +113,8 @@ def verify_pr2i_hashes(pin=None, *, allow_live_repo=True):
 def files_sha256():
     hashes = verify_pr2i_hashes()
     tests = _MODULE.parent / "tests" / ("test_" + _MODULE.name)
-    hashes.update(module=_sha(_MODULE), tests=_sha(tests), soup7=_sha(SOUP7))
+    g71c = _MODULE.parent / "g71c_teacher_g1_objbank_ic2_sm103.py"
+    hashes.update(module=_sha(_MODULE), tests=_sha(tests), g71c=_sha(g71c), soup7=_sha(SOUP7))
     hashes.update({k: _sha(v) for k, v in _PROVIDERS.items()})
     hashes["davis_manifest"] = _sha(_MANIFEST)
     hashes.update({f"{_CLIP}/{path.name}": _sha(path) for path in _clip_paths()[1]})
@@ -819,10 +821,32 @@ def _engines(model, size, stages, pins, counts, *, eager_cache=None):
         yield
 
 
+@dataclass(frozen=True)
+class _Call:
+    n: int
+    diag: bool
+    update: bool
+    frontier: int | None
+    bank_meta: tuple = ()
+    carry_suppressed: bool = False
+
+    def kwargs(self, inputs):
+        kw = dict(query_only_last_n=self.n, return_occ_diag=self.diag)
+        if self.update:
+            kw.update(update_objbank_state=True, objbank_update_last_n=self.frontier)
+        if self.bank_meta:
+            from second_opt.vos.object_bank_v1 import ObjectBankState
+
+            fields = dict(self.bank_meta)
+            fields.update((k[5:], v) for k, v in inputs.items() if k.startswith("bank."))
+            kw["objbank_state"] = ObjectBankState(**fields)
+        return kw
+
+
 class _Replay:
     """One immutable model signature and one static view geometry per captured graph."""
 
-    def __init__(self, state, inputs, n, attached):
+    def __init__(self, state, inputs, call, attached):
         self.pins = []
         self.inputs = {k: t.clone() for k, t in inputs.items()}
         self.graph = torch.cuda.CUDAGraph()
@@ -834,7 +858,7 @@ class _Replay:
         with torch.cuda.stream(self.stream), torch.autocast("cuda", dtype=torch.bfloat16, cache_enabled=False), \
                 _engines(model, size, state.stages, self.pins, calls), ExitStack() as stack:
             if attached:
-                payload = {k: t for k, t in self.inputs.items() if k not in ("rgb", "prompt")}
+                payload = {k: t for k, t in self.inputs.items() if k not in ("rgb", "prompt") and not k.startswith("bank.")}
             else:
                 # Keep the direct PR-2I correlation path. Substituting an
                 # encoded triplet here changes the slot-zero convolution.
@@ -843,11 +867,13 @@ class _Replay:
                 stack.enter_context(patch.object(model.stem, "forward", stem))
                 payload = None
 
+            extra = call.kwargs(self.inputs)
+
             def forward():
                 from second_opt.vos.pre_mem_vis import vis_pre_model_output_hook
 
-                out = type(model).forward(model, self.inputs["rgb"], self.inputs["prompt"],
-                                          query_only_last_n=n, cached_rgb_stem=payload)
+                out = state.run_model(self.inputs["rgb"], self.inputs["prompt"], calls,
+                                      cached_rgb_stem=payload, **extra)
                 # Consume the model hook's transient field during capture.
                 # Replay must also return an owned pre_occ_logits on every call.
                 return vis_pre_model_output_hook(model, (), out)
@@ -877,6 +903,9 @@ class _Replay:
         self.graph.replay()
         # PR-2I returns owned tensors. Neither view fusion nor a later replay
         # may change an earlier caller's output.
+        if "objbank_aux" in self.outputs or "objbank_next_state" in self.outputs:
+            from second_opt.vos.graft_harness import clone_detached_tree
+            return clone_detached_tree(self.outputs)
         return {k: v.clone() for k, v in self.outputs.items()}
 
 
@@ -923,6 +952,9 @@ class _RGBWindows:
         self.peak_graph_bytes = 0
         self.max_captured_batch = 0
         self.graph_device = None
+        self.extensions = ExitStack()
+        self.g1 = None
+        self.enable_triton_objbank = False
         self.mode = mode
         self.stages = _MODES[mode].copy()
         self.max_graphs = max_graphs
@@ -1043,6 +1075,12 @@ class _RGBWindows:
             return False
         return True
 
+    def run_model(self, frames, prompt, counts, **kw):
+        if self.g1 is not None and self.g1._g1_available(self.model):
+            counts["g1_streaming"] += 1
+            return self.g1._g1_corrgdn2_forward(self.model, frames, prompt, **kw)
+        return type(self.model).forward(self.model, frames, prompt, **kw)
+
     def _eager(self, frames, prompt, kw):
         self.counters["eager_fallback_calls"] += 1
         size = frames.size(-1)
@@ -1069,7 +1107,7 @@ class _RGBWindows:
                 cache.clear()
                 cache["length"] = frames.size(1)
             with _engines(self.model, size, self.stages, [], self.counters, eager_cache=cache):
-                return type(self.model).forward(self.model, frames, prompt, **kw)
+                return self.run_model(frames, prompt, self.counters, **kw)
 
         oom = False
         try:
@@ -1083,7 +1121,7 @@ class _RGBWindows:
             self._evict_for_vram(counter_key="graph_oom_fallbacks", preserve_eager_sig=True)
             return _run_once()
 
-    def _capture(self, inputs, n, attached, signature):
+    def _capture(self, inputs, call, attached, signature):
         oom = False
         plan = None
         before = 0
@@ -1094,7 +1132,7 @@ class _RGBWindows:
                 self.graph_signature = signature
                 self.graph_pool = torch.cuda.graph_pool_handle()
             before = torch.cuda.memory_allocated(self.graph_device)
-            plan = _Replay(self, inputs, n, attached)
+            plan = _Replay(self, inputs, call, attached)
         except torch.cuda.OutOfMemoryError:
             self.capturing = False
             oom = True
@@ -1133,8 +1171,14 @@ class _RGBWindows:
                 torch.backends.cudnn.deterministic, torch.get_float32_matmul_precision())
 
     def patch_model(self):
+        from second_opt.vos import object_bank_v1 as bank
+
         model = self.model
         native = type(model).forward
+
+        allowed = {"query_only_last_n", "cached_rgb_stem", "return_aux", "return_occ_diag"}
+        if self.enable_triton_objbank:
+            allowed.update(("objbank_state", "update_objbank_state", "objbank_update_last_n"))
 
         @wraps(native)
         def forward(mod, frames_rgb, prompt_mask, **kw):
@@ -1142,13 +1186,14 @@ class _RGBWindows:
             n = kw.get("query_only_last_n", frames_rgb.size(1) if frames_rgb.ndim == 5 else None)
             if (torch.compiler.is_compiling() or not self.refs or mod is not model or mod.training
                     or not torch.is_inference_mode_enabled() or not _cuda_eval(frames_rgb)
-                    or not _stateless(mod) or frames_rgb.dtype != torch.float32 or frames_rgb.ndim != 5
+                    or (not self.enable_triton_objbank and not _stateless(mod))
+                    or frames_rgb.dtype != torch.float32 or frames_rgb.ndim != 5
                     or frames_rgb.size(0) < 1 or not 1 <= frames_rgb.size(1) <= 24 or frames_rgb.size(2) != 3
                     or frames_rgb.size(3) != frames_rgb.size(4) or frames_rgb.size(4) not in (768, 1024, 1152)
                     or prompt_mask.shape != (frames_rgb.size(0), 1, *frames_rgb.shape[-2:])
                     or prompt_mask.dtype != torch.float32 or prompt_mask.device != frames_rgb.device
                     or type(n) is not int or not 1 <= n <= frames_rgb.size(1)
-                    or kw.get("return_aux", False) or set(kw) - {"query_only_last_n", "cached_rgb_stem", "return_aux"}):
+                    or kw.get("return_aux", False) or set(kw) - allowed):
                 return native(mod, frames_rgb, prompt_mask, **kw)
             with self.lock, torch.cuda.device(frames_rgb.device):
                 if (not self.refs or not self.eligible()
@@ -1168,11 +1213,23 @@ class _RGBWindows:
                     self.eager_filters.clear()
                     self.eager_signature = None
                 inputs = dict(rgb=frames_rgb, prompt=prompt_mask)
+                incoming = kw.get("objbank_state")
+                meta = []
+                if incoming is not None:
+                    for name, value in vars(incoming).items():
+                        if isinstance(value, torch.Tensor):
+                            inputs["bank." + name] = value
+                        else:
+                            meta.append((name, value))
+                call = _Call(n, kw.get("return_occ_diag", False), kw.get("update_objbank_state", False),
+                             kw.get("objbank_update_last_n"), tuple(meta),
+                             # Replay cannot re-evaluate the writer's Python guard.
+                             carry_suppressed=bank.is_checkpoint_or_aux_replay_active())
                 cached = kw.get("cached_rgb_stem")
                 if cached is not None:
                     if set(cached) - {"f4_rgb", "x_rgb", "phi_in_n", "f2_rgb"}:
                         return native(mod, frames_rgb, prompt_mask, **kw)
-                    if "f2_rgb" not in cached:
+                    if "f2_rgb" not in cached and _stateless(mod):
                         # PR-2I drops this suffix feature between steps. Both
                         # forms must hit one plan. Forward the synthesized
                         # feature on overflow too, without mutating the caller.
@@ -1193,7 +1250,7 @@ class _RGBWindows:
                     inputs.update(cached)
                 # Decide before running an unattached stem. Eager dispatch
                 # must never allocate static inputs or encode a window twice.
-                key = (n, cached is not None, tuple((k, t.shape, t.stride(), t.dtype)
+                key = (call, cached is not None, tuple((k, t.shape, t.stride(), t.dtype)
                                                    for k, t in sorted(inputs.items())))
                 plan = self.graphs.get(key)
                 if plan is None and not self._can_capture(inputs):
@@ -1216,7 +1273,7 @@ class _RGBWindows:
                         return self._eager(frames_rgb, prompt_mask, kw)
                 was_hit = plan is not None
                 if plan is None:
-                    plan = self._capture(inputs, n, cached is not None, signature)
+                    plan = self._capture(inputs, call, cached is not None, signature)
                     if plan is None:
                         inputs.clear()
                         self.eager_signature = signature
@@ -1386,6 +1443,7 @@ class _RGBWindows:
                     if vars(module).get("forward") is wrapper:
                         del module.forward
             finally:
+                self.extensions.close()
                 self.slots.clear()
                 self.clear()
                 self._reset_graphs()
@@ -1401,7 +1459,9 @@ class _Lease:
         if self.closed:
             return self._final.copy()
         s = self.state
-        return dict(mode=s.mode, **s.counters, retained_graphs=len(s.graphs), encoded=s.encoded_frames,
+        return dict(mode=s.mode, revision=_REVISION, enable_g1_streaming=s.g1 is not None,
+                    enable_triton_objbank=s.enable_triton_objbank, **s.counters,
+                    retained_graphs=len(s.graphs), encoded=s.encoded_frames,
                     max_graphs=s.max_graphs, max_graph_batch=s.max_graph_batch,
                     allow_cuda_graphs=s.allow_cuda_graphs,
                     max_graph_vram_gib=s.max_graph_vram_gib,
@@ -1436,9 +1496,13 @@ class _Lease:
 def install_pr2i_w24_streaming_eval_accel(model=None, *, adapter=None, mode="bf16_exact", allow_live_repo=True,
                                          max_graphs: int = _GRAPH_CAP, max_graph_vram_gib: float | None = 48.0,
                                          max_graph_batch: int = 2, allow_cuda_graphs: bool | str = "auto",
-                                         window: int | None = None):
-    """Install on a stateless PR-2I model or adapter until the returned lease is closed.
+                                         window: int | None = None, enable_g1_streaming: bool = True,
+                                         enable_triton_objbank: bool = False):
+    """Install on a PR-2I model or adapter until the returned lease is closed.
 
+    G1 streaming is enabled by default. Persistent object banks
+    require enable_triton_objbank. Each replay copies the caller's bank
+    tensors into static inputs and returns independently owned carry.
     bf16_exact uses G26 and CUDA graphs. bf16_hyena adds the approximate
     G28c/G29 Hyena kernels at 1152/1024. fp8_fast also uses cuDNN FP8 SDPA.
     Auto skips prefixes shorter than window, which defaults to the adapter's
@@ -1462,6 +1526,8 @@ def install_pr2i_w24_streaming_eval_accel(model=None, *, adapter=None, mode="bf1
         raise ValueError("allow_cuda_graphs must be True, False or 'auto'")
     if window is not None and (type(window) is not int or not 1 <= window <= 24):
         raise ValueError("window must be an integer from 1 through 24")
+    if type(enable_g1_streaming) is not bool or type(enable_triton_objbank) is not bool:
+        raise TypeError("enable_g1_streaming and enable_triton_objbank must be bool")
     verify_pr2i_hashes(allow_live_repo=allow_live_repo)
     from second_opt.vos.models import CorrHyena4DV3, HighResBoundaryStem, ConvNeXtBlock2D
     from second_opt.vos.pre_mem_vis import PreMemVisHead
@@ -1472,12 +1538,19 @@ def install_pr2i_w24_streaming_eval_accel(model=None, *, adapter=None, mode="bf1
     model = target if isinstance(target, CorrHyena4DV3) else getattr(target, "model", None)
     if not isinstance(model, CorrHyena4DV3) or type(model.stem) is not HighResBoundaryStem:
         raise TypeError("expected a PR-2I CorrHyena4DV3 or its sliding-window adapter")
+    from gb300_speedup_lab.walnut_h4k4_lab import g71c_teacher_g1_objbank_ic2_sm103 as g71c
+
     if not _stateless(model) or getattr(target, "_objbank_persistent", False):
-        raise ValueError("G63A requires a stateless model with objbank_mode='none'")
+        if (not enable_triton_objbank or model.id_bank is not None
+                or g71c.bank.normalize_objbank_mode(model.config.objbank_mode) not in g71c.WRITER_MODES):
+            raise ValueError("G63A requires a stateless model or an enabled Triton object bank")
     stem = model.stem
     if "forward" in vars(stem):
         owner = getattr(stem.forward, "__self__", None)
         if isinstance(owner, _RGBWindows) and owner.model is model and owner.refs:
+            if (owner.enable_triton_objbank != enable_triton_objbank
+                    or (owner.g1 is not None) != enable_g1_streaming):
+                raise ValueError("conflicting G71-C options on model")
             if owner.mode != mode:
                 raise ValueError("conflicting accelerator mode on model")
             if ((owner.max_graphs, owner.max_graph_vram_gib, owner.max_graph_batch, owner.allow_cuda_graphs) !=
@@ -1494,6 +1567,13 @@ def install_pr2i_w24_streaming_eval_accel(model=None, *, adapter=None, mode="bf1
                         max_graph_batch=max_graph_batch,
                         allow_cuda_graphs=allow_cuda_graphs, window=window)
     try:
+        state.extensions.enter_context(g71c.install_g71c_ic2_causal_guard(model))
+        if enable_g1_streaming:
+            g71c._streaming_trunk()
+            state.g1 = g71c
+        if enable_triton_objbank:
+            state.extensions.enter_context(g71c.install_g71c_objbank_triton())
+            state.enable_triton_objbank = True
         state.patch(stem, state.forward)
         state.patch_model()
         head = getattr(model.mid_corr_block, "vis_pre_head", None)

@@ -45,10 +45,13 @@ def _batch():
 def test_release_pins(monkeypatch):
     assert g._SRC == g.g65._SRC == g.g65.g62._SRC
     assert g._verify() == g.g65.g61._source()
-    assert g._VERSION == g.g65._VERSION == "v4"
+    assert g._VERSION == g.g65._VERSION == "v5"
+    assert g._G65_SHA256 == g.g65._sha(g.g65._MODULE)
+    with patch.object(g, "_G65_SHA256", "0" * 64), pytest.raises(RuntimeError, match="G65 v5 source"):
+        g._verify()
     assert g._header()["stale_sections"] == []
     assert g._COMMIT == "b920b5e87d2b0d5c9c77d8aea907c2b636063322"
-    assert g._LOOKAHEAD == 8 and g.g65.g62.RGB_NORM == "minus1_1"
+    assert g._LOOKAHEAD == 2 and g.g65.g62.RGB_NORM == "minus1_1"
     for version in ("v4", "v5"):
         monkeypatch.setattr(g.g65.g63a, "_VERSION", version)
         g._verify()
@@ -56,7 +59,7 @@ def test_release_pins(monkeypatch):
     with pytest.raises(RuntimeError, match="incompatible"):
         g._verify()
     monkeypatch.setattr(g.g65, "_VERSION", "v2")
-    with pytest.raises(RuntimeError, match="v4"):
+    with pytest.raises(RuntimeError, match="v5"):
         g._verify()
 
 
@@ -65,15 +68,46 @@ def test_report_release_and_backend(manifest, monkeypatch):
     monkeypatch.setattr(g, "BENCH_JSON", path)
     header = g._header()
     assert header["source"] == str(g.g65.g61._source())
-    assert header["loss_backend"] == "g62.endpoint_kd_loss"
+    assert header["loss_backend"] == "g65._MaskKL"
+    assert header["student_ckpt_sha256"] == g.g65._S2_STUDENT_SHA256
     for change in (dict(version="v2"), dict(stale_sections=["bench"]), dict(source="/other/src"),
+                   dict(student_ckpt_sha256="0"*64),
                    dict(loss_backend="triton"), dict(rgb_norm="imagenet"), dict(aug_config={})):
         path.write_text(json.dumps({**header, **change}))
         with pytest.raises(RuntimeError, match="stale release"):
             g.validate_report()
 
 
-def test_paired_summary_and_sweep_validation():
+@pytest.mark.parametrize("ddp", [False, True])
+@pytest.mark.parametrize("override", [None, Path("override.pt")])
+def test_benchmark_passes_student_checkpoint_to_g65(ddp, override):
+    options = {} if override is None else dict(student_ckpt=override)
+    with patch.object(torch.cuda, "reset_peak_memory_stats"), patch.object(torch.cuda, "empty_cache"), \
+            patch.object(g.g65, "_make", side_effect=FileNotFoundError("checkpoint")) as make, \
+            pytest.raises(FileNotFoundError, match="checkpoint"):
+        if ddp:
+            g._smoke(ProbeTeacher(), None, 0, **options)
+        else:
+            g._sweep(ProbeTeacher(), None, 512, 12, "async_aug", 67, 3, **options)
+    assert make.call_args.kwargs["student_ckpt"] == (override or g.g65._S2_STUDENT)
+
+
+def _assert_requires_trained_student_and_zero_fallback(validate, row):
+    for change in (dict(student_ckpt=None), dict(student_ckpt_sha256=""), dict(student_ckpt_sha256="x"*64),
+                   dict(student_ckpt_sha256="0"*64), g.g65._student_binding(g._TESTS)):
+        with patch.dict(row, change), pytest.raises(RuntimeError, match="student_ckpt"):
+            validate()
+    with patch.dict(row["engines"], stair_fallback=1), pytest.raises(RuntimeError, match="staircase fallback"):
+        validate()
+    with patch.dict(row["engines"]), pytest.raises(RuntimeError, match="staircase fallback"):
+        del row["engines"]["stair_fallback"]
+        validate()
+
+
+def test_paired_summary_and_sweep_validation(tmp_path, monkeypatch):
+    path = tmp_path / "student.pt"
+    path.write_bytes(b"student")
+    binding = g.g65._student_binding(path)
     mbs, size = 12, 512
     orders = {}
     for key, arms in (("forward", g._ARMS), ("reverse", g._ARMS[::-1])):
@@ -89,16 +123,24 @@ def test_paired_summary_and_sweep_validation():
             seed = g._SEED + int(key == "reverse")
             order[arm] = dict(arm=arm, seed=seed, aug_seed=seed*1000003 + 17293, augment=bool(aug_ms),
                               loss_backend=g._LOSS_BACKEND, iters=3, samples=[sample.copy() for _ in range(3)],
-                              cold_io=cold, fadvise_lookahead=8 if async_io else 0, long_window_indexed_before_eviction=True,
+                              cold_io=cold, fadvise_lookahead=2 if async_io else 0, long_window_indexed_before_eviction=True,
                               aug_ms=aug_ms, ms_per_step=ms, median_ms=ms, clips_per_s=1000*mbs/ms, io_stall_ms=1.,
                               warmup=g.g65._SINGLE_WARMUP+1, graph_replays=3, teacher_chunks=3, teacher_replays=9,
                               replay_fraction=1., graph_breaks=0,
-                              engines=dict(train_captures=1, captures=1, train_replays=4, replays=18),
+                              **binding,
+                              engines=dict(stair_fallback=0, train_captures=1, captures=1, train_replays=4, replays=18),
                               peak_vram_gib=10., peak_reserved_gib=20., teardown=g._TEARDOWN.copy())
     case = dict(hw=size, mbs=mbs, frames=16, objects=2, orders=orders, summary=g._summary(orders, mbs),
                 fixture=dict(clips=240, bytes=2**31, removed=True))
     assert case["summary"]["speedup"] == 1.2
+    with pytest.raises(RuntimeError, match="unexpected S2"):
+        g._validate_case(case, size, mbs)
+    monkeypatch.setattr(g.g65, "_S2_STUDENT_SHA256", binding["student_ckpt_sha256"])
     g._validate_case(case, size, mbs)
+    with pytest.raises(RuntimeError, match="student_ckpt"):
+        g._validate_case(case, size, mbs, g.g65._student_binding(g._TESTS))
+    _assert_requires_trained_student_and_zero_fallback(
+        lambda: g._validate_case(case, size, mbs), orders["reverse"]["async_aug"])
     sync = orders["forward"]["sync_aug"]
     for obj, change in ((sync, dict(augment=False)), (sync, dict(aug_seed=0)),
                         (sync, dict(teacher_chunks=0, teacher_replays=0)),
@@ -112,7 +154,10 @@ def test_paired_summary_and_sweep_validation():
             g._validate_case(case, size, mbs)
 
 
-def test_ddp_reconciles_engines_rank_and_metrics():
+def test_ddp_reconciles_engines_rank_and_metrics(tmp_path, monkeypatch):
+    path = tmp_path / "student.pt"
+    path.write_bytes(b"student")
+    binding = g.g65._student_binding(path)
     probe = dict(future_frame_max_abs=0., future_frame_grad_max_abs=0., endpoint_grad_max_abs=1.)
     ranks = []
     for rank, (host, _) in enumerate(g.g65._HOSTS):
@@ -120,16 +165,23 @@ def test_ddp_reconciles_engines_rank_and_metrics():
             rank=rank, hostname=host, backend="nccl", world_size=2, gpu_index=1, gpu="GB300",
             hw=512, mbs=2, frames=16, static_graph=True, writer_static_graph=True,
             warmup=12, iters=4, graph_replays=4, teacher_chunks=1, teacher_replays=4, replay_fraction=1.,
-            engines=dict(train_captures=1, captures=1, train_replays=5, replays=17),
+            **binding,
+            engines=dict(stair_fallback=0, train_captures=1, captures=1, train_replays=5, replays=17),
             metrics=[dict.fromkeys(g.g65._FIELDS, 1.) for _ in range(16)],
             graph_breaks=0, reducer_warnings=0, nan_count=0, sync_max_abs=0., shared_view_max_abs=0.,
             teardown=g._TEARDOWN.copy(), loss_backend=g._LOSS_BACKEND, causality=dict(t7=probe, t15=probe),
             replay_parity=dict(loss_abs_delta=0., student_gradient_cosine=1., writer_aux_gradient_cosine=1.),
             export=dict(bitwise_max_abs=0., extra_tensors=0, future_frame_max_abs=0., build_vos_model_strict=True,
                         eval_vos_streaming_strict=True, bitwise_state_tensors=1, tensors=1, channels_last_bitwise=True)))
-    ddp = dict(backend="nccl", world_size=2, ranks=ranks, graph_breaks=0, sync_max_abs=0., reducer_warnings=0)
+    ddp = dict(**binding, backend="nccl", world_size=2, ranks=ranks, graph_breaks=0, sync_max_abs=0., reducer_warnings=0)
+    with pytest.raises(RuntimeError, match="unexpected S2"):
+        g._validate_ddp(ddp)
+    monkeypatch.setattr(g.g65, "_S2_STUDENT_SHA256", binding["student_ckpt_sha256"])
     g._validate_ddp(ddp)
+    with pytest.raises(RuntimeError, match="student_ckpt"):
+        g._validate_ddp(ddp, g.g65._student_binding(g._TESTS))
     row = ranks[1]
+    _assert_requires_trained_student_and_zero_fallback(lambda: g._validate_ddp(ddp), row)
     engines, metrics = row["engines"], row["metrics"]
     for obj, change in ((engines, dict(replays=0)), (engines, dict(replays=16)),
                         (engines, dict(train_replays=0)), (engines, dict(train_replays=4)),
@@ -284,7 +336,7 @@ def test_strided_rectangular_view_and_optional_distractor():
     batch.distractor_mask = batch.target_masks_k[:, :, 1:].byte().transpose(-1, -2).contiguous().transpose(-1, -2)
     view = g.stage3_view(batch)
     assert view.distractor_mask.is_contiguous() and view.distractor_mask.dtype == torch.bool
-    assert torch.equal(view.distractor_mask, batch.distractor_mask.bool())
+    assert batch.distractor_mask.any() and not view.distractor_mask.any()
     assert [t.stride() for t in empty if torch.is_tensor(t)] == [t.stride() for t in view if torch.is_tensor(t)]
     batch.distractor_mask = batch.target_masks_k
     with pytest.raises(ValueError, match="distractor_mask"):
@@ -303,13 +355,13 @@ def test_writer_receives_distractors_for_forward_and_update():
             out = view.forward(bridge)
             expected, _ = compute_objbank_writer_aux_loss(
                 {"mid": out.writer_aux}, mask_logits=out.mask_logits, target_masks=view.target_masks,
-                distractor_mask=batch.distractor_mask, **view.validity())
+                distractor_mask=view.distractor_mask, **view.validity())
             torch.testing.assert_close(out.writer_aux_loss, expected, rtol=0, atol=0)
             view.train_step(bridge, bridge.make_optimizer())
             assert writer.call_count == 2 and bridge._writer_loss is writer
             for call in writer.call_args_list:
                 mask = call.kwargs["distractor_mask"]
-                assert mask.any() and torch.equal(mask, batch.distractor_mask)
+                assert mask.any() and torch.equal(mask, view.distractor_mask)
             batch.distractor_mask = None
             g.stage3_view(batch).forward(bridge)
             assert not writer.call_args.kwargs["distractor_mask"].any()
@@ -351,7 +403,7 @@ def test_cold_memmap_and_prefetch_lifetime(manifest):
     with pytest.raises(LookupError), a:
         pf = a.prefetcher
         assert isinstance(pf, g.data.AsyncVOSBatchPrefetcher)
-        assert pf._use_posix_fadvise and pf._fadvise_lookahead == 8
+        assert pf._use_posix_fadvise and pf._fadvise_lookahead == 2
         assert pf.aug_kwargs["occ_aug_v2"] and pf.aug_kwargs["b1_paste_to_distractor"]
         first = next(a)
         assert first.target_masks.shape == (2, 16, 1, 64, 64)
@@ -565,7 +617,7 @@ def test_rectangular_sibling_distractors_from_memmap(bsz):
     with tempfile.TemporaryDirectory(dir=g._WORK) as root:
         path = g._fixture(Path(root), 64, 16, width=80)
         with g.build_g67_stage3_prefetch_aug_loader(
-                path, "cpu", batch_size=bsz, seed=173, long_window_prob=0.) as batches:
+                path, "cpu", batch_size=bsz, seed=173, load_siblings=True, long_window_prob=0.) as batches:
             ds = batches.prefetcher.loader.dataset
             assert ds.sibling_coverage_stats()["clips_with_siblings"] == len(ds)
             view = next(batches)
@@ -731,7 +783,7 @@ def test_independent_pr2i_augmentation_parity(manifest):
                                          **g._AUG) as reference:
         expected = [reference.next_batch() for _ in range(2)]
     with g.build_g67_stage3_prefetch_aug_loader(manifest, "cpu", batch_size=2, seed=78,
-                                                dtype=torch.float32, n_slots=3) as batches:
+                                                dtype=torch.float32, n_slots=3, load_siblings=True) as batches:
         for raw in expected:
             view = next(batches)
             assert torch.equal(view.frames, raw.frames)
@@ -739,7 +791,8 @@ def test_independent_pr2i_augmentation_parity(manifest):
             assert torch.equal(view.prompt, raw.prompt_mask.masked_fill(view.ignore_pixel_mask[:, 0], 0.))
             assert torch.equal(view.target_masks, (raw.target_masks > .5) & ~view.ignore_pixel_mask)
             if raw.distractor_mask is not None:
-                assert torch.equal(view.distractor_mask, raw.distractor_mask)
+                expected_dist = raw.distractor_mask & ~(view.ignore_pixel_mask | view.target_masks)
+                assert torch.equal(view.distractor_mask, expected_dist & view.label_valid_mask[..., None, None, None])
 
 
 @gpu
@@ -751,7 +804,7 @@ def test_rectangular_cuda_matches_independent_strided_triton_draw(bsz):
     with tempfile.TemporaryDirectory(dir=g._WORK) as root:
         path = g._fixture(Path(root), h, 16, width=w)
         with g.build_g67_stage3_prefetch_aug_loader(
-                path, device, batch_size=bsz, seed=seed, long_window_prob=0., gpu_queue_depth=1) as batches:
+                path, device, batch_size=bsz, seed=seed, load_siblings=True, long_window_prob=0., gpu_queue_depth=1) as batches:
             actual = batches.prefetcher.next_batch()
             scratch = batches.prefetcher._triton_aug_scratch
             assert scratch.stats_i.dtype == scratch.pix_cnt.dtype == torch.int64
@@ -784,7 +837,7 @@ def test_rectangular_cuda_matches_independent_strided_triton_draw(bsz):
             strided(slot.ignore_p), strided(slot.distractor_p), probs, has_ignore=True, has_distractor=True,
             b1_skip_mask=torch.zeros(bsz, device=device, dtype=torch.bool), scale_jitter_range=(.75, 1.35),
             temporal_stride_mode=None, rgb_norm="minus1_1",
-            ever_has_prompt_jitter=False, ever_has_prompt_part_drop=False, generator=rng,
+            ever_has_prompt_jitter=False, ever_has_prompt_part_drop=False, clean_occ_pan=True, generator=rng,
             scratch_bufs=g.aug._VOSAugScratch(device=device))
         expected = (frames, prompt, target, valid, present, ignore, distractor)
         assert actual.frames.shape == (bsz, 16, 3, h, w)
@@ -910,6 +963,9 @@ def test_soup7_graph_replay_with_changing_validity():
                         # Internal annotation gap at the first teacher endpoint.
                         raw.valid_frame_mask[:, 7] = False
                         raw.target_masks_k[:, 7] = float("nan")
+                    if i == 3:
+                        raw.unknown_void_frames = torch.zeros_like(raw.valid_frame_mask)
+                        raw.unknown_void_frames[0, 15] = True
                     view = g.stage3_view(raw)
                     if i == 2:
                         assert view.context_frame_mask[:, 7].all() and not view.label_valid_mask[:, 7].any()
@@ -927,6 +983,7 @@ def test_soup7_graph_replay_with_changing_validity():
                         assert torch.equal(fixed.distractor_mask, view.distractor_mask)
                         assert torch.equal(fixed.context_frame_mask, view.context_frame_mask)
                         assert torch.equal(fixed.label_valid_mask, view.label_valid_mask)
+                        assert torch.equal(fixed.unknown_void_frames, view.unknown_void_frames)
                 assert g._check_replays(b, before, 2)["graph_replays"] == 2
                 assert not view.valid_objects[:, 1].any()
                 assert not view.supervise_frame_mask[:, :-1].any()
@@ -946,7 +1003,7 @@ def test_export_rejects_modified_student_before_inference():
 
 
 def test_verify_every_teacher_chunk_and_training_replay():
-    counts = dict(train_captures=1, captures=1, train_replays=1, replays=9)
+    counts = dict(stair_fallback=0, train_captures=1, captures=1, train_replays=1, replays=9)
     plan = SimpleNamespace(inputs=(torch.empty(12, 16, 3, 512, 512, device="meta"),))
     bridge = SimpleNamespace(_training_plan=plan, accelerated=True,
                              stats=dict(counts, train_replays=4, replays=18))
@@ -957,3 +1014,269 @@ def test_verify_every_teacher_chunk_and_training_replay():
     bridge.stats["train_replays"] -= 1
     with pytest.raises(RuntimeError, match="static replay"):
         g._check_replays(bridge, counts, 3)
+
+
+def test_unknown_and_distractor_safety_on_both_paths():
+    batch = _batch()
+    batch.distractor_mask = torch.ones_like(batch.target_masks, dtype=torch.bool)
+    batch.ignore_pixel_mask = torch.zeros_like(batch.target_masks_k, dtype=torch.bool)
+    batch.ignore_pixel_mask[:, :, 1, :3] = True
+    batch.unknown_void_frames = torch.zeros(2, 16, dtype=torch.bool)
+    batch.unknown_void_frames[:, 7] = True
+    batch.valid_frame_mask[:, 6] = False
+    view = g.stage3_view(batch, unknown_void_frames=[[15], [15]])
+    assert view.unknown_void_frames[:, 7::8].all() and view.context_frame_mask.all()
+    assert not view.supervise_frame_mask[:, 7::8].any()
+    assert not view.distractor_mask[:, (6, 7, 15)].any()
+    assert not (view.distractor_mask & (view.target_masks | view.ignore_pixel_mask)).any()
+    assert view.distractor_mask.any() and batch.distractor_mask.all()
+    assert view.options()["unknown_void_frames"] is view.unknown_void_frames
+    with g.g65.install_g65_stage3_train_accel(ProbeTeacher(), tiny(), unlabeled_kd_gate=True) as bridge:
+        with patch.object(g.g65.g62, "endpoint_kd_loss", side_effect=AssertionError("unfused")), \
+                patch.object(g.g65._MaskKL, "apply", wraps=g.g65._MaskKL.apply) as fused:
+            out = view.forward(bridge)
+            assert out.kd_loss == 0
+            for grad in torch.autograd.grad(out.loss, (out.mask_logits, out.occ_logits)):
+                assert not grad[:, 7::8].any()
+            normal = g.stage3_view(_batch())
+            normal.forward(bridge)
+            normal.train_step(bridge, bridge.make_optimizer())
+            assert fused.call_count == 3
+            assert fused.call_args.args[3] is not None and fused.call_args.args[4] is not None
+
+
+def test_manifest_void_is_distinct_from_unlabeled_after_stacking(manifest):
+    meta = json.loads(manifest.read_text())
+    for i, row in enumerate(meta["shards"][0]["clips"]):
+        row["unknown_void_frames"] = [row["frame_indices"][7 if i % 2 == 0 else 15]]
+    manifest.write_text(json.dumps(meta))
+    with g.build_g67_stage3_prefetch_aug_loader(
+            manifest, "cpu", batch_size=1, target_batch_size=2, max_batch_size=2, shuffle=False,
+            long_window_prob=0., augment=False) as adapter:
+        batch = adapter.prefetcher.next_batch()
+        assert batch.dataset_ids.tolist() == [0, 0]
+        assert batch.unknown_void_frames.nonzero().tolist() == [[0, 7], [1, 15]]
+        batch.valid_frame_mask[:, 3] = False
+        view = g.stage3_view(batch)
+        assert not view.unknown_void_frames[:, 3].any()
+        assert not view.label_valid_mask[:, 3].any() and view.context_frame_mask.all()
+        assert not view.supervise_frame_mask[view.unknown_void_frames].any()
+
+
+def test_lazy_siblings_fd_defaults_and_zero_lookahead(manifest, monkeypatch):
+    monkeypatch.delenv("VOS_SHARD_MAX_OPEN_FDS", raising=False)
+    with patch.object(g.data.VOSShardHandle, "_ensure_open", side_effect=AssertionError("eager mmap")), \
+            g.build_g67_stage3_prefetch_aug_loader(
+                manifest, "cpu", batch_size=1, long_window_prob=0., _factory=g._TimedPrefetcher) as a:
+        assert os.environ["VOS_SHARD_MAX_OPEN_FDS"] == "4096"
+        assert not a.prefetcher.loader.dataset.load_siblings
+        assert a.prefetcher._fadvise_lookahead == 2
+        assert a.prefetcher.aug_kwargs["aug_clean_occ_pan"] is True
+    monkeypatch.setenv("VOS_SHARD_MAX_OPEN_FDS", "128")
+    with patch.object(g.data.DistributedVOSLoader, "peek_upcoming_indices", side_effect=AssertionError("peek")), \
+            patch.object(os, "posix_fadvise", side_effect=AssertionError("advice")), \
+            g.build_g67_stage3_prefetch_aug_loader(
+                manifest, "cpu", batch_size=1, long_window_prob=0., lookahead=0) as a:
+        assert os.environ["VOS_SHARD_MAX_OPEN_FDS"] == "128"
+        assert a.prefetcher._fadvise_lookahead == 0
+        next(a)
+    with pytest.raises(ValueError, match="lookahead"):
+        g.build_g67_stage3_prefetch_aug_loader(manifest, "cpu", batch_size=1, lookahead=-1)
+
+
+def test_willneed_watermark_and_actual_window_sources(manifest):
+    # Drive the synchronous worker explicitly to make the exact lookahead
+    # boundary observable, including stitched windows from multiple clips.
+    def collect(prob, depth):
+        ranges, reads = [], []
+        original = g.data.LongRecordingWindowSampler.read_entry_window_into
+
+        def observed(sampler, entry, positions, *args, **kwargs):
+            reads.append(tuple(dict.fromkeys(entry.frame_sources[int(t)][0] for t in positions)))
+            return original(sampler, entry, positions, *args, **kwargs)
+
+        def advise(fd, off, length, flag):
+            assert flag == os.POSIX_FADV_WILLNEED
+            ranges.append((os.fstat(fd).st_ino, off, length))
+
+        with patch.object(os, "posix_fadvise", advise), \
+                patch.object(g.data.LongRecordingWindowSampler, "read_entry_window_into", observed), \
+                g.build_g67_stage3_prefetch_aug_loader(
+                    manifest, "cpu", batch_size=1, shuffle=False, long_window_prob=prob,
+                    lookahead=depth, _factory=g._SyncPrefetcher, augment=False) as a:
+            views = [next(a) for _ in range(3)]
+        return ranges, reads, views
+
+    row = 16 * 64 * 64 * 3
+    ranges, _, _ = collect(0., 2)
+    assert len(set(ranges)) == len(ranges) == 10  # three draws and two pending, RGB + mask
+    assert {off // row for _, off, n in ranges if n == row} == set(range(5))
+    ref_ranges, sources, reference = collect(1., 0)
+    assert not ref_ranges
+    actual, draws, views = collect(1., 2)
+    assert sources == draws and any(len(src) > 1 for src in sources)
+    for a, b in zip(reference, views, strict=True):
+        _assert_same_views(a, b)
+    assert len(set(actual)) == len(actual)
+    with g.build_g67_stage3_prefetch_aug_loader(
+            manifest, "cpu", batch_size=1, shuffle=False, long_window_prob=1.,
+            lookahead=0, _factory=g._SyncPrefetcher, augment=False) as a:
+        sampler = a.prefetcher._lw_sampler
+        with patch.object(sampler, "read_entry_window_into", wraps=sampler.read_entry_window_into) as read:
+            for _ in range(5):
+                next(a)
+            expected = {entry.frame_sources[int(t)][0] for call in read.call_args_list
+                        for entry, positions in [call.args[:2]] for t in positions}
+    assert {off // row for _, off, n in actual if n == row} == expected
+
+
+def test_aug_controls_and_rank_affinity_before_slots(manifest):
+    original = os.sched_getaffinity(0)
+    cpus = {min(original)}
+    seen = []
+
+    def factory(loader, device, **options):
+        seen.append(os.sched_getaffinity(0))
+        assert options["worker_cpus"] == loader._worker_cpus == cpus
+        return g._GuardedPrefetcher(loader, device, **options)
+
+    with g.build_g67_stage3_prefetch_aug_loader(
+            manifest, "cpu", batch_size=1, rank=1, world_size=2, num_threads=2, _factory=factory,
+            worker_cpus={0: original, 1: cpus}, prompt_jitter_prob=.2, prompt_part_drop_prob=.3,
+            aspect_crop_prob=.4, clean_occ_pan=False, aug_kwargs={"prompt_jitter_prob": .8}) as a:
+        assert seen == [cpus] and os.sched_getaffinity(0) == original
+        assert os.sched_getaffinity(a.prefetcher._thread.native_id) == cpus
+        assert a.prefetcher.aug_kwargs["aug_clean_occ_pan"] is False
+        for factor in (1., 0., .5):
+            a.set_aug_scale(factor)
+            probs = a.get_aug_probs()
+            for key, p in (("prompt_jitter_prob", .2), ("prompt_part_drop_prob", .3), ("aspect_crop_prob", .4)):
+                assert probs[key] == pytest.approx(p * factor)
+        next(a)
+    assert os.sched_getaffinity(0) == original
+
+
+@pytest.mark.parametrize("mode", ["--bench", "--ddp"])
+def test_cli_passthrough(mode, monkeypatch):
+    monkeypatch.setattr(sys, "argv", ["g67", mode, "--rank", "0", "--use-fp8-staircase",
+                                      "--student-ckpt", "override.pt",
+                                      "--prompt-jitter-prob", ".4", "--prompt-part-drop-prob", ".2",
+                                      "--aspect-crop-prob", ".3", "--no-clean-occ-pan", "--no-load-siblings",
+                                      "--lookahead", "0", "--worker-cpus", "2", "3"])
+    with patch.object(g, "files_sha256", return_value={}), \
+            patch.object(g, "benchmark" if mode == "--bench" else "_ddp", return_value={"ranks": [{}]}) as run, \
+            patch.object(g, "_save", side_effect=AssertionError("overwrote release results")):
+        g.main()
+        assert run.call_args.kwargs == dict(hard_gt_only=False, use_fp8_staircase=True, student_ckpt=Path("override.pt"),
+            prompt_jitter_prob=.4, prompt_part_drop_prob=.2, aspect_crop_prob=.3,
+            clean_occ_pan=False, load_siblings=False, eager_open_mmaps=False, lookahead=0, worker_cpus=[2, 3])
+
+
+def test_vanished_and_unknown_veto_hard_and_unlabeled_kd():
+    batch = _batch()
+    batch.target_masks_k[:, 7::8] = 0
+    batch.target_vanished = torch.zeros_like(batch.valid_frame_mask)
+    batch.target_vanished[0, 7] = True
+    view = g.stage3_view(batch, target_vanished=[[], [15]], unknown_void_frames=[[15], [7]])
+    assert view.target_vanished.nonzero().tolist() == [[0, 7], [1, 15]]
+    assert view.unknown_void_frames.nonzero().tolist() == [[0, 15], [1, 7]]
+    assert view.context_frame_mask.all() and batch.valid_frame_mask.all()
+    assert not view.supervise_frame_mask[:, 7::8].any()
+    with g.g65.install_g65_stage3_train_accel(ProbeTeacher(), tiny(), unlabeled_kd_gate=True) as bridge:
+        out = view.forward(bridge)
+        assert out.kd_loss.item() == 0.
+        for term in (out.kd_loss, out.hard_loss):
+            for grad in torch.autograd.grad(term, (out.mask_logits, out.occ_logits), retain_graph=True):
+                assert not grad[:, 7::8].any()
+        with patch.object(bridge, "q4", wraps=bridge.q4) as q4:
+            view.train_step(bridge, bridge.make_optimizer())
+            assert not q4.call_args.kwargs["valid_frame_mask"][:, 7::8].any()
+
+
+def test_triton_source_erasure_vs_intentional_occlusion():
+    # CPU interpretation of the exact packed-mask kernel. The post-warp
+    # output is empty for every frame. Only base geometry distinguishes
+    # accidental loss from an intentional clean pan or overlay.
+    script = '''
+import torch
+from gb300_speedup_lab.walnut_h4k4_lab import g67_pr2i_g65_async_prefetch_triton_aug_sm103 as g
+masks = torch.full((1, 2, 16, 8, 1), 255, dtype=torch.uint8)
+stats = torch.ones(1, 2, 16, 7, dtype=torch.int64)
+source = torch.arange(16, dtype=torch.int32)
+base = torch.tensor([1., 0., 0., 0., 1., 0.]).repeat(16, 1)
+base[7, 2] = 5.  # crop
+masks[0, 1, 15] = 0
+masks[0, 1, 15, 0, 0] = 1
+valid = torch.ones(16, dtype=torch.bool)
+objects = torch.ones(2, dtype=torch.bool)
+present = torch.zeros(16, 2, dtype=torch.bool)
+lost = torch.empty(16, 2, 2, dtype=torch.bool)
+stats[0, 0, 7, 0] = 0  # genuinely absent
+g._base_visibility[(32, 2)](masks, stats, source, base, valid, objects, present, lost,
+                         8, 8, 1, 2, 2, 2, True, 2)
+assert lost.all(-1).nonzero().tolist() == [[7, 1], [15, 1]], lost
+'''
+    subprocess.run([sys.executable, "-B", "-c", script], check=True, timeout=60,
+                   env=dict(os.environ, CUDA_VISIBLE_DEVICES="", TRITON_INTERPRET="1"))
+
+
+@pytest.mark.parametrize("policy", ["shared", "reclaimed", "repeat", "shared_window", "shared_repeat", "epoch_wrap"])
+def test_two_batch_quota_lookahead_preserves_draws(manifest, policy):
+    def collect(depth):
+        ds = g.data.VOSMemmapDataset(manifest, load_siblings=False, **g._WINDOW)
+        pool = (g.data.SharedManifestDomainCapPool(ds, total_budget_clips=16, shuffle=True)
+                if policy.startswith("shared") else None)
+        loader = g.data.DistributedVOSLoader(
+            ds, 1, shuffle=False, seed=103 if policy == "shared_repeat" else 42, shared_quota_pool=pool,
+            long_window_quota_pool=pool if policy == "shared_window" else None,
+            long_window_domain_caps={"procedural": 2} if policy in ("repeat", "shared_repeat") else None,
+            long_window_prob=float(policy in ("repeat", "shared_window", "shared_repeat")))
+        if policy == "reclaimed":
+            loader._reclaimed_indices.extend([9, 7, 13])
+        if policy == "epoch_wrap":
+            for i in range(14):
+                assert loader.next_indices().tolist() == [i]
+        advice, reads = [], []
+        row = 16 * 64 * 64 * 3
+
+        def advise(fd, off, size, flag):
+            assert flag == os.POSIX_FADV_WILLNEED
+            if size == row:
+                advice.append(off // row)
+
+        clip = ds.read_clip_into
+        window = g.data.LongRecordingWindowSampler.read_entry_window_into
+
+        def on_clip(index, *args, **kwargs):
+            reads.append([index])
+            return clip(index, *args, **kwargs)
+
+        def on_window(sampler, entry, positions, *args, **kwargs):
+            reads.append(list(g._sources(entry, positions)))
+            return window(sampler, entry, positions, *args, **kwargs)
+
+        with patch.object(os, "posix_fadvise", advise), patch.object(ds, "read_clip_into", on_clip), \
+                patch.object(g.data.LongRecordingWindowSampler, "read_entry_window_into", on_window), \
+                g.build_g67_stage3_prefetch_aug_loader(
+                    loader, "cpu", augment=False, _factory=g._SyncPrefetcher, lookahead=depth) as adapter:
+            views = [next(adapter)]
+            initial = advice.copy()
+            views.extend(next(adapter) for _ in range(2))
+        return initial, reads, views
+
+    disabled, expected, reference = collect(0)
+    initial, reads, actual = collect(2)
+    assert disabled == [] and reads == expected
+    assert len(initial) == len(set(initial)) and set(initial) == {i for draw in expected for i in draw}
+    if policy == "reclaimed":
+        assert reads == [[9], [7], [13]]
+    if policy == "epoch_wrap":
+        assert reads == [[14], [15], [0]]
+        assert sorted(initial) == [0, 14, 15]
+    if policy == "repeat":
+        assert sum(map(len, reads)) == 5 and reads[-1] == [2]
+    if policy == "shared_repeat":
+        assert reads == [[9, 11], [1, 3], [10]]
+        assert sorted(initial) == [1, 3, 9, 10, 11]
+    for a, b in zip(reference, actual, strict=True):
+        _assert_same_views(a, b)

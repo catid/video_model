@@ -95,7 +95,8 @@ def test_parser_and_help(capsys):
     assert exc.value.code == 0
     help_text = capsys.readouterr().out
     for flag in ("--shard", "--g63b-mode", "--g63b-require-eligible", "--out-dir", "--certify-out-json",
-                 "--eval-resolution", "--which model"):
+                 "--eval-resolution", "--which model", "--g63b-kv-policy", "--g63b-mf-delayed-rel",
+                 "--g63b-qm-vis-gate", "--g63b-ic2-dyn-decay", "--g63b-zero-copy-kv"):
         assert flag in help_text
 
 
@@ -151,8 +152,10 @@ class Student(torch.nn.Module):
 class FakeStream:
     """A single mutable output and prompt, with a graph-like fixed address contract."""
 
-    def __init__(self, model, *, cuda_graph, dtype, k_mem, allow_live_repo):
+    def __init__(self, model, *, cuda_graph, dtype, k_mem, allow_live_repo, **controller):
         assert allow_live_repo is True and k_mem == 16 and dtype is torch.float32
+        self.controller = controller
+        self.gdn2_gluon_calls = self.gdn2_wave6_calls = 0
         self.model = model
         self.graph = cuda_graph
         self._graphs = []
@@ -161,6 +164,7 @@ class FakeStream:
         self.buffer = {}
         self.prompt = None
         self._engine = SimpleNamespace(
+            _materialize_prompt_kv=lambda: None,
             _snapshot_mutable_state=lambda: [], _anchor_ptr_sig=lambda: (self.prompt.data_ptr(),),
             _prompt_area_t=None, phi0_in=None, m0_2ch_in=None, phi0_mid=None, m0_2ch_mid=None,
             dec_state=SimpleNamespace(), kv_banks={0: SimpleNamespace(n_valid=0)})
@@ -197,6 +201,10 @@ class FakeStream:
                 self.buffer[k] = torch.empty_like(v)
             self.buffer[k].copy_(v)
         return self.buffer
+
+    @property
+    def fifo_step(self):
+        return torch.arange(self.step_idx - 14, self.step_idx)[None]
 
     def step(self, frame):
         bank = self._engine.kv_banks[0]
@@ -488,7 +496,7 @@ def test_atomic_stats_cleanup(tmp_path, monkeypatch):
         runner.main(["--g63b-stats-json", str(stats)])
     assert list(tmp_path.iterdir()) == [stats] and _hooks() == before
     runner.main(["--g63b-stats-json", str(stats)])
-    assert len(calls) == 2 and json.loads(stats.read_text())["version"] == "v2"
+    assert len(calls) == 2 and json.loads(stats.read_text())["version"] == "v3"
     assert list(tmp_path.iterdir()) == [stats]
 
 
@@ -632,7 +640,7 @@ def test_window_and_memory_eligibility(fake, davis, tmp_path, mode, window, poli
 
 
 def test_stream_build_fallback_merges_with_off(fake, davis, tmp_path, monkeypatch):
-    def reject(ad, graph):
+    def reject(ad, graph, controller):
         raise ValueError("unsupported stream")
 
     monkeypatch.setattr(runner, "_build_stream", reject)
@@ -654,6 +662,10 @@ def test_native_merge_rejects_mixed_engines(fake, davis, tmp_path, mode):
     stateful = run(1, mode)
     assert native.pop("streaming_engine") == "sliding_window"
     assert stateful.pop("streaming_engine") == "g63b_o1_stateful"
+    meta = stateful.pop("accelerator")
+    assert meta["name"] == "G63B" and meta["revision"] == meta["runner_revision"] == "v3"
+    assert meta["controller"]["kv_policy"] == "fifo"
+    assert meta["source_sha256"]["g68a"] == runner._sha(runner._MODULE)
     assert native == stateful
     with pytest.raises(ValueError, match="Config hash mismatch"):
         ev.main(["--merge-shards", str(tmp_path)])
@@ -691,6 +703,8 @@ def test_real_sharding_scoring_and_parity(fake, davis, tmp_path):
         cfg = summary["config"]
         assert cfg["cohort_verified"] and cfg["merged_from_shards"] == 2
         assert cfg.pop("streaming_engine") == ("sliding_window" if mode == "off" else "g63b_o1_stateful")
+        if mode != "off":
+            assert cfg.pop("accelerator") == report["accelerator"]
         del cfg["config_hash"]
         ds = summary["datasets"]["davis2017"]
         for view in ("merged", "independent", "hmm_v3b_independent", "hmm_v3b_merged"):
@@ -727,31 +741,34 @@ def test_certification_rejects_incompatible_memory(tmp_path, bad):
 def test_certification_cli(fake, davis, monkeypatch, tmp_path):
     from gb300_speedup_lab.walnut_h4k4_lab import run_g63b_certify_128m_ckpt as cert
 
+    monkeypatch.setattr(runner, "_CERT_ROOT", tmp_path)
     monkeypatch.setattr(cert, "_environment", lambda: (torch.device("cpu"), {"gpu": "simulated"}))
     monkeypatch.setattr(cert, "files_sha256", lambda *a: dict(module="m", tests="t", checkpoint="sha"))
-    monkeypatch.setattr(cert, "_stream_case", lambda *a: {"frames": 64, "replays": 64})
-    monkeypatch.setattr(runner._provider(), "_VERSION", "v2", raising=False)
+    monkeypatch.setattr(cert, "_stream_case", lambda *a, **kw: {"frames": 64, "replays": 64})
+    monkeypatch.setattr(runner._provider(), "_VERSION", "v3", raising=False)
     benchmark = runner._benchmark_arm
     scratch = set()
 
-    def checked_arm(ev, root, argv, folder, mode, checkpoint_sha):
+    def checked_arm(ev, root, argv, folder, mode, checkpoint_sha, controller):
         parent = folder.parent.resolve()
         assert parent.is_relative_to("/home") and parent.is_dir()
         scratch.add(parent)
-        return benchmark(ev, root, argv, folder, mode, checkpoint_sha)
+        return benchmark(ev, root, argv, folder, mode, checkpoint_sha, controller)
 
     monkeypatch.setattr(runner, "_benchmark_arm", checked_arm)
     davis[davis.index("--device") + 1] = "auto"
     davis[davis.index("--which") + 1] = "model"
     dest = tmp_path / "cert.json"
-    runner.main(["--certify-out-json", str(dest), "--", *davis])
+    runner.main(["--certify-out-json", str(dest), "--g63b-kv-policy", "spread", "--", *davis])
     assert len(scratch) == 1 and not scratch.pop().exists()
     result = json.loads(dest.read_text())
-    assert result["passed"] and result["stale_sections"] == [] and result["version"] == "v2"
+    assert result["passed"] and result["stale_sections"] == [] and result["version"] == "v3"
     assert result["which"] == "raw"
     assert result["files_sha256"]["tests"] == runner._sha(Path(__file__))
     assert result["parity_gate_1"]["identical_metrics"]
     assert result["parity_gate_2"]["frames"] == 6
+    assert result["parity_gate_2"]["controller"] == fake[1][0].controller
+    assert result["parity_gate_2"]["controller"]["kv_policy"] == "spread"
     assert result["parity_gate_2"]["max_abs"]["qm_coarse_logits"] == 0
     assert result["projection_8x_b300_325v"]["gpus"] == 8
     assert all(len(row["ranks"]) == 2 for row in result["davis_2_shard"].values())
@@ -821,3 +838,96 @@ def test_infer_video_512_mid_video_failure_cleans_corr_pool(monkeypatch):
     assert len(r._corr_frame_cache) == 0
     assert len(r._pair_corr_cache) == 0
     assert not any(t.name.startswith("vos-corr") for t in threading.enumerate())
+
+
+def test_controller_flags_frozen_model_and_retained_history(fake, pixels, monkeypatch):
+    model, streams = fake
+    model.weight = torch.nn.Parameter(torch.ones(1))
+    opts, rest = runner._parse_args([
+        "--g63b-kv-policy", "transformed_age_qual", "--g63b-qm-prompt-alpha", "0.0625",
+        "--g63b-qm-vis-gate", "--g63b-ic2-dyn-decay", "0.94", "--g63b-ic2-slot-aligned",
+        "--g63b-mf-delayed-rel", "--g63b-zero-copy-kv", "--g63b-pool-kv"])
+    assert not rest
+    policy = runner._controller(opts)
+    assert policy["quality_mode"] == "occ_fg_conf" and policy["min_commit_qual"] == .12
+    report = runner._report(ROOT, "eager", policy)
+    monkeypatch.setattr(FakeStream, "fifo_step", property(
+        lambda self: torch.tensor([[-1] * 13 + [1]])))
+    with runner._hooks(ev, "eager", True, report):
+        ev.load_streaming_model("student.pt")
+        result = ev.infer_video(_video(26, (4,)), _factory(model), img_size=16, io_workers=1)
+    assert not model.weight.requires_grad and streams[0].controller == policy
+    assert result.frame_meta[1][25].mem_indices == [5]
+    assert report["accelerator"]["controller"]["mf_num_mature"] == 4
+    assert report["accelerator"]["controller"]["asym_kv_mode"] == "pool_t_gt_0"
+
+
+def test_policy_is_bound_to_shard_hash(fake, davis, tmp_path):
+    for i, policy in enumerate(("spread", "transformed_age_qual")):
+        runner.main(["--g63b-kv-policy", policy, *davis, "--shard", f"{i}/2", "--out", str(tmp_path)])
+    with pytest.raises(ValueError, match="Config hash mismatch"):
+        ev.merge_shard_outputs(tmp_path)
+
+
+def test_causal_gate_rejects_full_controller_drift(pixels):
+    g = runner._provider()
+    with torch.random.fork_rng(devices=[]):
+        torch.random.default_generator.manual_seed(68)
+        student = g._student("cpu", 64).eval().requires_grad_(False)
+    video = _video(5, (0,))
+    fifo = runner._causal_gate(ev, student, video, "minus1_1")
+    assert fifo["passed"] and fifo["controller"]["kv_policy"] == "fifo"
+    with pytest.raises(RuntimeError, match="causal prefix parity failed.*transformed_age_qual"):
+        runner._causal_gate(ev, student, video, "minus1_1", g.FULL_CONTROLLER)
+
+
+@pytest.mark.parametrize("mode", ["eager", "cuda_graph"])
+@pytest.mark.parametrize("rank", [0, 1])
+@pytest.mark.parametrize("gluon,wave", [(0, 0), (6, 0), (8, 1)])
+def test_benchmark_rejects_one_bad_dispatch_rank(monkeypatch, tmp_path, mode, rank, gluon, wave):
+    def run(ev, argv, mode, required, stats):
+        bad = argv[argv.index("--shard") + 1] == f"{rank}/2"
+        stats.update(ckpt_sha256="sha", streams=1, resets=1, steps=3, dtype="torch.bfloat16",
+                     gdn2_gluon_calls=gluon if bad else 8, gdn2_wave6_calls=wave if bad else 0)
+
+    monkeypatch.setattr(runner, "_run", run)
+    with pytest.raises(RuntimeError, match=f"GDN2 dispatch failure in {mode} rank {rank}"):
+        runner._benchmark_arm(None, ROOT, [], tmp_path, mode, "sha")
+
+
+@pytest.mark.parametrize("pool", [False, True])
+def test_cold_eager_prompt_parking_preserves_both_tracks(pool):
+    g = runner._provider()
+    with torch.random.fork_rng(devices=[]):
+        torch.random.default_generator.manual_seed(71)
+        model = g._student("cpu", 64).eval()
+    # Exercise real pooling on this small grid despite the production size threshold.
+    for block in model.blocks:
+        if hasattr(block.mixer, "asym_kv_min_hw"):
+            block.mixer.asym_kv_min_hw = 2
+    frames, masks = g._video(64, 3, torch.float32, 2, torch.device("cpu"), 71)
+
+    def stream():
+        return g.build_pr2i_128m_o1_cudagraph_streamer(model, cuda_graph=False, pool_kv=pool)
+
+    with stream() as reference, stream() as shared:
+        expected, parked = [], []
+        for obj in range(2):
+            prompt = masks[:, obj:obj+1]
+            reference.reset(frames[obj], prompt)
+            expected.append([{k: v.clone() for k, v in reference.step(frame).items()} for frame in frames[2:]])
+            shared.reset(frames[obj], prompt)
+            if obj == 0:
+                assert all(b.t0_k is not None for b in shared._engine.kv_banks.values())
+            parked.append(runner._TrackState(shared))
+            for bank in shared._engine.kv_banks.values():
+                assert bank.t0_k is bank.t0_v is None
+                assert bank.L == (4 if pool else 16)
+                assert bank.buf_k is not None and bank.buf_v is not None and bank.n_valid == 0
+        for t, frame in enumerate(frames[2:]):
+            for obj, state in enumerate(parked):
+                state.restore(shared)
+                out = shared.step(frame)
+                for k in g._LOGITS:
+                    assert g._bitwise(out[k], expected[obj][t][k])
+                state.save(shared)

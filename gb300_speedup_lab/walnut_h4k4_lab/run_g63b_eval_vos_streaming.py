@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-r"""G68A v2. Run PR-2I b920b5e with one G63B v2 K=1 stream per shard geometry.
+r"""G68A v3. Run PR-2I b920b5e with one G63B v3 K=1 stream per shard geometry.
 
     python -B run_g63b_eval_vos_streaming.py --pr2i-root /path/to/second \
         --g63b-require-eligible --g63b-stats-json rank0.json -- \
@@ -11,7 +11,7 @@ r"""G68A v2. Run PR-2I b920b5e with one G63B v2 K=1 stream per shard geometry.
 
 PR-2I owns the checkpoint, split, prompts, fusion, metrics and output schemas.
 In both strict and chunk4 the model steps causally, with a pinned prompt and
-14 FIFO history slots. G63B requires --window 16 --mem-policy recent_fifo.
+up to 14 history slots. G63B requires --window 16 --mem-policy recent_fifo.
 Use off for vanilla, or eager for the same G63B transitions
 without capture. Unsupported models and sliding-window-only features fall
 back to PR-2I unless eligibility is required. Eager and cuda_graph shards
@@ -39,7 +39,7 @@ from unittest.mock import patch
 
 
 _WAVE = "G68A-Run-G63B-Eval-VOS-Streaming-Runner"
-_VERSION = "v2"
+_VERSION = "v3"
 _COMMIT = "b920b5e87d2b0d5c9c77d8aea907c2b636063322"
 _EVAL_SHA256 = "5770aa780eaa3d3cb1e9efdd30f77078660c4b641cfb8a926ad8e0192905903c"
 _MODULE = Path(__file__).resolve()
@@ -54,6 +54,13 @@ _BLOCK = 16
 def _parse_args(argv):
     parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
     parser.add_argument("--g63b-mode", choices=("cuda_graph", "eager", "off"), default="cuda_graph")
+    parser.add_argument("--g63b-kv-policy", choices=("fifo", "spread", "transformed_age_qual"), default="fifo")
+    parser.add_argument("--g63b-quality-mode", choices=("fg_conf", "occ_fg_conf"))
+    parser.add_argument("--g63b-min-commit-qual", type=float, default=0.12)
+    parser.add_argument("--g63b-qm-prompt-alpha", type=float, default=0.)
+    parser.add_argument("--g63b-ic2-dyn-decay", type=float, default=1.)
+    for flag in ("qm-vis-gate", "ic2-slot-aligned", "mf-delayed-rel", "pool-kv", "zero-copy-kv"):
+        parser.add_argument("--g63b-" + flag, action="store_true")
     parser.add_argument("--pr2i-root", type=Path)
     parser.add_argument("--g63b-stats-json", type=Path)
     parser.add_argument("--g63b-require-eligible", action="store_true")
@@ -61,7 +68,28 @@ def _parse_args(argv):
     args = list(sys.argv[1:] if argv is None else argv)
     if "--" in args:
         args.remove("--")
-    return parser.parse_known_args(args)
+    opts, rest = parser.parse_known_args(args)
+    for key in ("min_commit_qual", "qm_prompt_alpha", "ic2_dyn_decay"):
+        if not 0 <= getattr(opts, "g63b_" + key) <= 1:
+            parser.error("--g63b-" + key.replace("_", "-") + " must be in [0,1]")
+    if opts.g63b_quality_mode is None:
+        opts.g63b_quality_mode = "occ_fg_conf" if opts.g63b_kv_policy == "transformed_age_qual" else "fg_conf"
+    return opts, rest
+
+
+def _controller(opts):
+    return {key: getattr(opts, "g63b_" + key) for key in (
+        "kv_policy", "quality_mode", "min_commit_qual", "qm_prompt_alpha", "qm_vis_gate",
+        "ic2_dyn_decay", "ic2_slot_aligned", "mf_delayed_rel", "pool_kv", "zero_copy_kv")}
+
+
+def _provenance(policy):
+    sources = dict(g63b=_MODULE.with_name("g63b_pr2i_g62_128m_o1_cudagraph_fps_sm103.py"),
+                   g28=_MODULE.with_name("g28_128m_o1_stream_sm103.py"), g68a=_MODULE)
+    return dict(name="G63B", revision="v3", runner="G68A", runner_revision=_VERSION,
+                source_sha256={k: _sha(v) for k, v in sources.items()},
+                controller=dict(policy, k_mem=16, mf_num_mature=4 if policy["mf_delayed_rel"] else 0,
+                                asym_kv_mode="pool_t_gt_0" if policy["pool_kv"] else "match_causal_full"))
 
 
 def _discover_root(explicit):
@@ -118,7 +146,12 @@ def _evaluator(root):
                     action.help = action.help.replace("0.000%", "0.000%%")
             parser.epilog = ("--pr2i-root PATH, --g63b-mode {cuda_graph,eager,off} (default cuda_graph), "
                              "--g63b-stats-json PATH, --g63b-require-eligible, --certify-out-json PATH. "
-                             f"{_FIFO_REQUIRED}")
+                             f"{_FIFO_REQUIRED}. Controller options include "
+                             "--g63b-kv-policy {fifo,spread,transformed_age_qual}, "
+                             "--g63b-quality-mode {fg_conf,occ_fg_conf}, --g63b-min-commit-qual 0.12, "
+                             "--g63b-qm-prompt-alpha FLOAT, --g63b-qm-vis-gate, "
+                             "--g63b-ic2-dyn-decay FLOAT, --g63b-ic2-slot-aligned, "
+                             "--g63b-mf-delayed-rel, --g63b-pool-kv and --g63b-zero-copy-kv.")
             return parser
 
         with patch.object(ev, "build_arg_parser", build_parser):
@@ -130,16 +163,16 @@ def _evaluator(root):
 def _provider():
     from gb300_speedup_lab.walnut_h4k4_lab import g63b_pr2i_g62_128m_o1_cudagraph_fps_sm103 as g
 
-    if g._VERSION != "v2" or g._COMMIT != _COMMIT:
-        raise RuntimeError("Expected G63B v2 for PR-2I b920b5e")
+    if g._VERSION != "v3" or g._COMMIT != _COMMIT:
+        raise RuntimeError("Expected G63B v3 for PR-2I b920b5e")
     return g
 
 
-def _build_stream(ad, graph):
+def _build_stream(ad, graph, controller=None):
     # G63B also checks the live source tree, parameter count, layer pattern,
     # device, precision, hooks, MF-bank and IC2 before allocating graph state.
     return _provider().build_pr2i_128m_o1_cudagraph_streamer(
-        ad.model, k_mem=16, dtype=ad._amp_dtype, cuda_graph=graph, allow_live_repo=True)
+        ad.model, k_mem=16, dtype=ad._amp_dtype, cuda_graph=graph, allow_live_repo=True, **(controller or {}))
 
 
 class _TrackState:
@@ -147,6 +180,9 @@ class _TrackState:
 
     def __init__(self, stream):
         engine = stream._engine
+        # Cold eager reset leaves prompt KV staged until the first query.
+        # Allocate before recording either the snapshot or its pointer signature.
+        engine._materialize_prompt_kv()
         # G28's snapshot covers step-mutated state, including KV, MF-bank,
         # Hyena, GDN2, QM and dynamic IC2. Also save the reset-only anchors.
         self.pairs = engine._snapshot_mutable_state()
@@ -196,7 +232,7 @@ def _extract(out):
     iou = out.get("pred_iou")
     if iou is None and isinstance(out.get("mem_quality"), Mapping):
         iou = out["mem_quality"].get("pred_iou")
-    # G63B v2 returns a spatial auxiliary QM mask, never a scalar IoU
+    # G63B v3 returns a spatial auxiliary QM mask, never a scalar IoU
     # estimate. Preserve PR-2I's null pred_iou and fg_conf fallback.
     if masks.ndim != 5 or masks.shape[:3] != (1, 1, 1) or occ.numel() != 1:
         raise ValueError("Expected K=1 G63B mask and occupancy logits")
@@ -233,10 +269,13 @@ class _Stream:
         occ = rgb.new_empty(n)
         iou = rgb.new_empty(n)
         has_iou = None
+        history = torch.full((n, 14), -1, device=rgb.device, dtype=torch.int64)
         audit = self.graph and rgb.is_cuda
         if audit:
             before = torch.cuda.memory_stats(rgb.device)["allocation.all.allocated"]
         for i in range(n):
+            if self.stream.step_idx > 1:
+                history[i].copy_(self.stream.fifo_step[0])
             mask, logit, score, _ = _extract(self.stream.step(rgb[i:i+1]))
             if mask.shape != (h, w):
                 raise ValueError("Unexpected G63B mask geometry")
@@ -255,24 +294,32 @@ class _Stream:
                 raise RuntimeError(f"G63B replay made {delta} device allocations")
         if ad.cfg.occ_logit_offset:
             occ.add_(ad.cfg.occ_logit_offset)
+        if history.is_cuda:
+            # Queue IDs before the native blocking statistics transfer on the
+            # same stream so logging introduces no extra synchronization.
+            host = torch.empty_like(history, device="cpu", pin_memory=True)
+            host.copy_(history, non_blocking=True)
+            history = host
         stats = ev._compute_batched_frame_stats_device(
             masks[None], occ[None], iou[None] if has_iou else None)[0]
-        return masks, torch.from_numpy(stats[:, 0].astype("float32")), stats
+        return masks, torch.from_numpy(stats[:, 0].astype("float32")), stats, history.tolist()
 
     def close(self):
         self.graphs = None
         try:
             self.report["replays"] += self.stream.replays
+            self.report["gdn2_gluon_calls"] += self.stream.gdn2_gluon_calls
+            self.report["gdn2_wave6_calls"] += self.stream.gdn2_wave6_calls
         finally:
             self.stream.close()
 
 
 def _commit(ad, frames, indices, block):
-    first, (masks, occ, stats) = block
+    first, (masks, occ, stats, retained) = block
     infos = []
     for frame, t in zip(frames, indices, strict=True):
         j = t - first
-        history = list(range(max(ad._prompt_frame_idx + 1, t - 14), t))
+        history = [ad._prompt_frame_idx + s for s in retained[j] if s > 0]
         infos.extend(ad._commit_chunk_outputs(
             [frame], [t], history, len(history) + 2, masks[j:j+1], None, None,
             precomputed_stats_np=stats[j:j+1]))
@@ -340,9 +387,10 @@ def _infer_video(ev, video, factory, session, **kwargs):
         getattr(runner, "_pair_corr_cache", {}).clear()
 
 
-def _report(root, mode):
+def _report(root, mode, controller=None):
     return dict(wave=_WAVE, version=_VERSION, commit=_COMMIT, pr2i_root=str(root),
                 allow_live_repo=True, mode=mode, models_loaded=0, streams=0, captures=0,
+                controller=controller or _controller(_parse_args([])[0]), gdn2_gluon_calls=0, gdn2_wave6_calls=0,
                 graphs=0, resets=0, steps=0, replays=0, replay_allocations=0, videos=0,
                 eligible=False, success=False, fallback=None)
 
@@ -377,7 +425,9 @@ def _hooks(ev, mode, required, report):
                 # Reject before native main opens the per-frame file for writing.
                 fallback(_FIFO_REQUIRED)
             config["streaming_engine"] = "g63b_o1_stateful" if sessions else "sliding_window"
-            if not sessions:
+            if sessions:
+                config["accelerator"] = report["accelerator"]
+            else:
                 pending_config = config
         return native_hash(config)
 
@@ -393,6 +443,7 @@ def _hooks(ev, mode, required, report):
         report["models_loaded"] += 1
         report.update(ckpt_sha256=meta.get("ckpt_sha256"), which=meta.get("which"))
         if mode != "off":
+            loaded.requires_grad_(False)
             cfg = getattr(loaded, "config", None)
             if (getattr(cfg, "preset_name", None) != _provider()._PRESET
                     or not getattr(cfg, "causal_temporal", False)
@@ -417,13 +468,14 @@ def _hooks(ev, mode, required, report):
             fallback("TTA, occupancy diagnostics and memory replay require the sliding-window adapter")
         elif key not in sessions:
             try:
-                stream = _build_stream(ad, graph)
+                stream = _build_stream(ad, graph, report["controller"])
             except ValueError as exc:
                 fallback(str(exc))
             else:
                 session = _Stream(stream, graph, report)
                 stack.callback(session.close)
                 sessions[key] = session
+                report["accelerator"] = _provenance(report["controller"])
                 if pending_config is not None:
                     # Bind only a successfully built stream, before PR-2I writes the shard.
                     del pending_config["config_hash"]
@@ -549,8 +601,9 @@ def _write_json(path, report):
         temp.unlink(missing_ok=True)
 
 
-def _causal_gate(ev, model, video, norm):
-    """Compare every query to the vanilla strict adapter before FIFO eviction."""
+def _causal_gate(ev, model, video, norm, controller=None):
+    """Compare the selected controller with the vanilla strict adapter on the first window."""
+    controller = controller or _controller(_parse_args([])[0])
     torch = ev.torch
     obj = video.objects[0]
     p = obj.prompt_frame_idx
@@ -563,7 +616,7 @@ def _causal_gate(ev, model, video, norm):
     ad = ev.SlidingWindowStreamingAdapter(model, cfg, device="cpu")
     ad.reset(frames[0], ev.resize_mask_bool_to_square(obj.prompt_mask, 64), prompt_frame_idx=p)
     errors = []
-    with ev.eval_eager_guard(model), torch.no_grad(), _build_stream(ad, False) as stream:
+    with ev.eval_eager_guard(model), torch.no_grad(), _build_stream(ad, False, controller) as stream:
         rgb = _normalize(ad, frames)
         prompt = ad._prompt_mask_dev.unsqueeze(0)
         # Only the raw model exposes the spatial QM output. Use one causal
@@ -577,24 +630,30 @@ def _causal_gate(ev, model, video, norm):
                                        (qm - coarse[:, i:i+1]).abs().amax())))
     diff = torch.stack(errors).amax(0)
     if not torch.isfinite(diff).all() or diff.max() > 1e-5:
-        raise RuntimeError(f"Vanilla causal prefix parity failed: {diff.tolist()}")
-    return dict(passed=True, reference="PR-2I strict", device="cpu", dtype="float32",
+        raise RuntimeError(f"Vanilla causal prefix parity failed for {controller}: {diff.tolist()}")
+    return dict(passed=True, reference="PR-2I strict", controller=controller, device="cpu", dtype="float32",
                 video=video.recording_key, object_id=obj.object_id, frames=len(frames),
                 img_size=64, rgb_norm=norm, tolerance=1e-5,
                 max_abs=dict(mask_logits=float(diff[0]), occ_logits=float(diff[1]),
                              qm_coarse_logits=float(diff[2])))
 
 
-def _benchmark_arm(ev, root, argv, folder, mode, checkpoint_sha):
+def _benchmark_arm(ev, root, argv, folder, mode, checkpoint_sha, controller=None):
     ranks = []
     for rank in range(2):
-        stats = _report(root, mode)
+        stats = _report(root, mode, controller)
         _run(ev, [*argv, "--shard", f"{rank}/2", "--out", str(folder)],
              mode, mode != "off", stats)
         if stats["ckpt_sha256"] != checkpoint_sha:
             raise RuntimeError("Checkpoint changed during certification")
         if mode != "off" and (stats["streams"] != 1 or not stats["steps"]):
             raise RuntimeError("Need two nonempty DAVIS shards with one streamer per rank")
+        if mode != "off":
+            # HGAAHGAA runs two GDN2 layers per prompt or query. FP32 uses PyTorch.
+            expected = 0 if stats.get("dtype") == "torch.float32" else 2 * (stats["resets"] + stats["steps"])
+            if stats["gdn2_gluon_calls"] != expected or stats["gdn2_wave6_calls"] != 0:
+                raise RuntimeError(f"GDN2 dispatch failure in {mode} rank {rank}: expected {expected} Gluon, "
+                                   f"got {stats['gdn2_gluon_calls']} Gluon, {stats['gdn2_wave6_calls']} Wave6")
         ranks.append(stats)
     summary = ev.merge_shard_outputs(folder)
     cfg = summary["config"]
@@ -638,7 +697,7 @@ def _cert_args(ev, argv):
     return args
 
 
-def certify_runner(ev, root, argv):
+def certify_runner(ev, root, argv, controller=None):
     """Run fresh end-to-end gates, including native J/F and HMM scoring."""
     from gb300_speedup_lab.walnut_h4k4_lab import run_g63b_certify_128m_ckpt as cert
 
@@ -668,15 +727,17 @@ def certify_runner(ev, root, argv):
     files = hashes()
     with cert._cpu_threads():
         cpu, meta = ev.load_streaming_model(args.ckpt, which=args.which, device="cpu", hyena_backend="pytorch")
+        cpu.requires_grad_(False)
         norm = args.rgb_norm
         if norm == "auto":
             norm = "minus1_1" if meta["ckpt_rgb_norm"] == "minus1_1" else "imagenet"
         video, _ = tasks[0].build_inputs()
-        gate2 = _causal_gate(ev, cpu, video, norm if args.imagenet_norm else "none")
+        gate2 = _causal_gate(ev, cpu, video, norm if args.imagenet_norm else "none", controller)
         del cpu
         student, _ = ev.load_streaming_model(args.ckpt, which=args.which, device=device, hyena_backend="triton")
         # Reuse G66B's 64-query raw mask/occ/QM comparison and cross-video reset probe.
-        parity = cert._stream_case(g, student, args.img_size, getattr(ev.torch, args.dtype))
+        student.requires_grad_(False)
+        parity = cert._stream_case(g, student, args.img_size, getattr(ev.torch, args.dtype), controller=controller)
         del student
         common = [*argv, "--datasets", "davis2017", "--device", str(device),
                   "--mode", "strict", "--window", "16", "--mem-policy", "recent_fifo",
@@ -686,7 +747,7 @@ def certify_runner(ev, root, argv):
             raise ValueError("G68A certification scratch must be under /home")
         cache.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=cache, prefix="tmp_g68a_cert_") as scratch:
-            arms = {mode: _benchmark_arm(ev, root, common, Path(scratch) / mode, mode, files["checkpoint"])
+            arms = {mode: _benchmark_arm(ev, root, common, Path(scratch) / mode, mode, files["checkpoint"], controller)
                     for mode in ("off", "eager", "cuda_graph")}
     speedup, projection = _compare_arms(arms)
     if files != hashes():
@@ -694,6 +755,7 @@ def certify_runner(ev, root, argv):
     return dict(wave=_WAVE, version=_VERSION, stale_sections=[], files_sha256=files,
                 commit=_COMMIT, g63b_version=g._VERSION, allow_live_repo=True, pr2i_root=str(root),
                 environment=environment, which=args.which, passed=True,
+                accelerator=arms["cuda_graph"]["ranks"][0]["accelerator"],
                 parity_gate_1=dict(passed=True, cuda_graph_vs_eager=parity,
                                    identical_per_frame=True, identical_metrics=True),
                 parity_gate_2=gate2, davis_2_shard=arms, speedup_vs=speedup,
@@ -705,7 +767,7 @@ def main(argv=None):
     opts, forwarded = _parse_args(argv)
     root = _discover_root(opts.pr2i_root)
     stats, certificate = opts.g63b_stats_json, opts.certify_out_json
-    report = _report(root, opts.g63b_mode)
+    report = _report(root, opts.g63b_mode, _controller(opts))
     start = time.perf_counter()
     with patch.object(sys, "dont_write_bytecode", True), _evaluator(root) as ev:
         # Parse the complete native CLI and validate all destinations before
@@ -714,7 +776,7 @@ def main(argv=None):
         _validate_outputs(ev, root, args, opts)
         try:
             if certificate:
-                result = certify_runner(ev, root, forwarded)
+                result = certify_runner(ev, root, forwarded, report["controller"])
                 _write_json(certificate, result)
                 report.update(success=result["passed"], mode="certify", certificate=str(certificate))
                 return

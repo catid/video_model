@@ -1,4 +1,4 @@
-"""Certify an exported G62 SlimB+IC2 QM-K2 checkpoint with G63B v2.
+"""Certify an exported G62 SlimB+IC2 QM-K2 checkpoint with G63B v3.
 
 Run this file directly with --ckpt student.pt --out-json cert.json and
 --pr2i-root /path/to/walnut. Auto prefers EMA, then raw weights. Wrapped
@@ -25,11 +25,13 @@ import torch
 
 
 _WAVE = "G66B-Run-G63B-Certify-128M-Ckpt-Runner"
-_VERSION = "v4"
+_VERSION = "v5"
+_MIN_ITERS = 512
+_REPLAY_SCOPE = "g66b_saturated_replay"
 _FULL_WINDOW_ATOL = 5e-4
 _FULL_WINDOW_RTOL = 1e-4
 _G63B = "093578e32a61e36b69fd08a1290152e2763d9dd0"
-_G63B_SHA = "3645f59bff0257f3fe147d47809dca59a1c6f6d574d7cc596c40e0c5b5926f0e"
+_G63B_SHA = "1b13e1bd26607a2b9c57412d93a0bfde202b12c3bb2e213c9f4837a61e43aba1"
 _PR2I = "b920b5e87d2b0d5c9c77d8aea907c2b636063322"
 _MODULE = Path(__file__).resolve()
 _LAB = _MODULE.parent
@@ -66,8 +68,8 @@ def _release(src):
     try:
         from gb300_speedup_lab.walnut_h4k4_lab import g63b_pr2i_g62_128m_o1_cudagraph_fps_sm103 as g
 
-        if g._VERSION != "v2" or g._COMMIT != _PR2I or _sha(Path(g.__file__)) != _G63B_SHA:
-            raise RuntimeError("expected G63B v2 with the PR-2J-v7 source pins")
+        if g._VERSION != "v3" or g._COMMIT != _PR2I or _sha(Path(g.__file__)) != _G63B_SHA:
+            raise RuntimeError("expected G63B v3 with the PR-2J-v7 source pins")
         if g._verify(allow_live_repo=True) != src:
             raise RuntimeError(f"PR-2I import did not resolve to {src}")
         yield g
@@ -81,6 +83,7 @@ def files_sha256(g, src, ckpt):
     hashes = g.g62.verify_pr2i_stage3_hashes(_PR2I, allow_live_repo=True)
     paths = dict(module=_MODULE, tests=_TESTS, checkpoint=ckpt, g63b=Path(g.__file__),
                  g63b_tests=g._TESTS, g62=Path(g.g62.__file__), g28=Path(g._provider().__file__),
+                 run_g63b_eval=_LAB / "run_g63b_eval_vos_streaming.py",
                  eval_vos_streaming=g._eval_path(src))
     for name in ("looped_moe_128m", "alf_and_query_mask_dropin",
                  "phase7_128m_online_distill", "stateful_streaming_128m"):
@@ -257,7 +260,7 @@ def _infer_video(ev, model, meta):
     from PIL import Image
 
     device = next(model.parameters()).device
-    size = 64
+    size = 256 if device.type == "cuda" else 64
     cfg = ev.SlidingWindowConfig(window_size=16, img_size=size, rgb_norm=meta["ckpt_rgb_norm"],
                                  dtype="bfloat16" if device.type == "cuda" else "float32")
     with tempfile.TemporaryDirectory(prefix="g66b_rgb_") as scratch, ev.eval_eager_guard(model):
@@ -283,25 +286,17 @@ def _infer_video(ev, model, meta):
 
 
 def _ring_check(stream, count, probe):
-    """G63B's FIFO checks, with QM activity measured even for unopened gates."""
-    engine = stream._engine
-    if (int(engine.step_t) != count + 1 or len(engine.gdn2_states) != 2 or len(engine.kv_banks) != 4
-            or not all(torch.isfinite(t).all() and t.count_nonzero() for t in engine.gdn2_states.values())):
-        raise RuntimeError("missing or stale temporal state")
-    for bank in engine.kv_banks.values():
-        if bank.L0 != bank.L or bank.buf_k.size(2) != 16 * bank.L or bank.buf_k.shape != bank.buf_v.shape:
-            raise RuntimeError("wrong KV bank geometry")
-        if count >= 14:
-            history = torch.arange(count - 13, count + 1, device=stream.device)
-            if not torch.equal(bank.step, history.expand_as(bank.step)):
-                raise RuntimeError("wrong KV history after wraparound")
+    """Validate physical geometry and shared chronological history across all four banks."""
+    from gb300_speedup_lab.walnut_h4k4_lab.g63b_pr2i_g62_128m_o1_cudagraph_fps_sm103 import _check_history, _qm_state
 
+    _check_history(stream, count)
+    state = _qm_state(stream)
     # _qm_probe replays query 2 with only the carried query state suppressed.
     # This intervention is on stream state, never on the model's parameters.
     first, change, effect = probe
-    if engine.qm_state is None or first.shape != engine.qm_state.shape:
+    if state is None or first.shape != state.shape:
         raise RuntimeError("missing QM state")
-    last = (engine.qm_state.float() - first.float()).abs().amax((1, 2))
+    last = (state.float() - first.float()).abs().amax((1, 2))
     qm = stream._student.qm_refiner
     activity = torch.stack((change, last, effect["qm_coarse_logits"], effect["mask_logits"]))
     if not all(t.isfinite().all() for t in (activity, qm.delta_gates, qm.out_gate)):
@@ -330,7 +325,7 @@ def _window_metrics(errors, full, atol, rtol):
 
 @torch.no_grad()
 def _causal_window(g, student, objects, atol=_FULL_WINDOW_ATOL, rtol=_FULL_WINDOW_RTOL):
-    # Keep G63B v2's independent native reference, prefix sequence and all
+    # Keep G63B v3's independent native reference, prefix sequence and all
     # suffix interventions. Only the full-vs-stream comparison is approximate.
     size = 64
     frames, prompt, _ = g.g62.procedural_batch(1, size, objects, seed=g._SEED)
@@ -374,6 +369,63 @@ def _check_parity(row, dtype):
     return row
 
 
+def _replay_counts(events, iters):
+    """Exclude profiler setup/teardown fences. Require positive evidence of every launch."""
+    scopes = [e.time_range for e in events if e.name == _REPLAY_SCOPE]
+    if len(scopes) != 1:
+        raise RuntimeError("missing or ambiguous replay profiler scope")
+    scope = scopes[0]
+    replay = [e for e in events if scope.start <= e.time_range.start < scope.end]
+    launches = sum(e.name.startswith("cudaGraphLaunch") for e in replay)
+    if launches != iters:
+        raise RuntimeError(f"incomplete CUDA replay trace: {launches} launches for {iters} queries")
+    # cudaMemcpyAsync does not expose direction in its runtime event. Kineto
+    # reports the transfer separately, potentially after the CPU range ends.
+    # There is no legitimate D2H in this isolated pass, even asynchronously.
+    dtoh = sum("Memcpy DtoH" in e.name for e in events)
+
+    def sync_count(record, *apis):
+        # Kineto can omit driver API names but still emit the underlying
+        # synchronization. Count nested runtime/driver/sync records once.
+        ranges = sorted((e.time_range.start, getattr(e.time_range, "end", None) or e.time_range.start)
+                        for e in replay
+                        if e.name == record or e.name.startswith(apis))
+        count, end = 0, -math.inf
+        for start, stop in ranges:
+            if start >= end:
+                count += 1
+            end = max(end, stop)
+        return count
+
+    stream = sync_count("Stream Sync", "cudaStreamSynchronize", "cuStreamSynchronize")
+    device = sync_count("Context Sync", "cudaDeviceSynchronize", "cuCtxSynchronize")
+    event = sync_count("Event Sync", "cudaEventSynchronize", "cuEventSynchronize")
+    return dict(graph_launches=launches, stream_syncs=stream, device_syncs=device,
+                event_syncs=event, d2h_copies=dtoh, host_syncs=stream + device + event + dtoh)
+
+
+def _profile_replay(graph, frames, mask, warmup, iters):
+    """Replay the same saturated clip separately to keep CUPTI out of event timing."""
+    graph.reset(frames[0], mask)
+    for frame in frames[1:warmup+1]:
+        graph.step(frame)
+    if any(not b.valid.all() for b in graph._engine.kv_banks.values()):
+        raise RuntimeError("profiling requires 14 committed history frames per object")
+    activity = torch.profiler.ProfilerActivity
+    activities = [activity.CPU, {activity.CUDA: ["CUDA_RUNTIME", "CUDA_DRIVER", "GPU_MEMCPY"]}]
+    config = torch.profiler._ExperimentalConfig(enable_cuda_sync_events=True)
+    with torch.profiler.profile(activities=activities, experimental_config=config) as prof:
+        # Positive control outside the measured range for driver-only fences.
+        torch.cuda.current_stream().synchronize()
+        with torch.profiler.record_function(_REPLAY_SCOPE):
+            for frame in frames[warmup+1:]:
+                graph.step(frame)
+    events = prof.events()
+    if not any(e.name == "Stream Sync" for e in events):
+        raise RuntimeError("missing CUDA synchronization activity in replay profiler")
+    return _replay_counts(events, iters)
+
+
 def _paired(g, eager, graph, frames, mask, warmup, iters, target, state_bytes):
     measure = g.g62._bind(g._measure, _ring_check=_ring_check)
     arms = dict(eager=eager, g63b=graph)
@@ -387,11 +439,16 @@ def _paired(g, eager, graph, frames, mask, warmup, iters, target, state_bytes):
                 or any(metrics["allocator_deltas"].values()) or graph.state_breakdown() != state_bytes):
             raise RuntimeError(f"non-static replay in {direction}")
         g._gate(g._delta(graph._outputs, eager._outputs), 0., "paired final frame")
-        # A detected sync raises inside _measure. Only a completed, guarded
-        # loop can certify the absence of syncs.
-        metrics.update(cpu_gpu_syncs=int(not metrics["sync_debug"]),
+        profile = _profile_replay(graph, frames, mask, warmup, iters)
+        if profile["host_syncs"]:
+            raise RuntimeError(f"non-static replay in {direction}: {profile}")
+        metrics.update(profiler=profile, cpu_gpu_syncs=profile["host_syncs"],
                        replay_allocations=metrics["allocator_deltas"]["allocation.all.allocated"],
                        state_bytes=graph.state_breakdown(), passed=metrics["fps"] >= target)
+        print(f"{frames[0].shape[-1]} {direction} mean/median/p95 "
+              f"ms {metrics['ms_per_frame']:.4f}/{metrics['median_ms']:.4f}/{metrics['p95_ms']:.4f} "
+              f"FPS {metrics['fps']:.2f}/{metrics['median_fps']:.2f}/{metrics['p95_fps']:.2f} "
+              f"syncs={metrics['cpu_gpu_syncs']} allocs={metrics['replay_allocations']}", flush=True)
         pair.update(order=list(order), speedup=metrics["fps"] / pair["eager"]["fps"])
         pairs[direction] = pair
     ms = {arm: statistics.fmean(pair[arm]["ms_per_frame"] for pair in pairs.values()) for arm in arms}
@@ -400,15 +457,151 @@ def _paired(g, eager, graph, frames, mask, warmup, iters, target, state_bytes):
                 passed=all(pair["g63b"]["passed"] for pair in pairs.values()))
 
 
+def _long_parity(g, eager, graph, frames, mask):
+    """Check every logit, QM carry and bank timestamp at every step, with cumulative gates."""
+    eager.reset(frames[0], mask)
+    graph.reset(frames[0], mask)
+    start = graph.replays
+    errors, health, rows = [], [], {}
+    engines = (eager._engine, graph._engine)
+    if any(len(engine.kv_banks) != 4 for engine in engines):
+        raise RuntimeError("long-horizon parity requires four KV banks per arm")
+    banks = [bank for engine in engines for bank in engine.kv_banks.values()]
+    admitted = None
+    for i, frame in enumerate(frames[1:2049], 1):
+        a, b = eager.step(frame), graph.step(frame)
+        states = torch.stack([engine.qm_state.float() for engine in engines])
+        rms = states.square().mean(dim=(-2, -1)).sqrt().amax()
+        qm = (states[0] - states[1]).abs().amax()
+        steps = torch.stack([bank.step for bank in banks])
+        valid = torch.stack([bank.valid for bank in banks])
+        # A rejected prefix is legal. Once a bank admits history, even one
+        # empty tick must fail the cumulative gate, including between reports.
+        occupied = valid.any(-1)
+        admitted = occupied if admitted is None else admitted | occupied
+        dropped = (admitted & ~occupied).any()
+        mismatch = (steps != graph.fifo_step).any() | (valid != (steps > 0)).any() | (steps > i).any()
+        errors.append(torch.cat((g._delta(a, b), qm[None], mismatch[None].float())))
+
+        # Read the actual scores before replay overwrites them. FIFO defaults
+        # to fg_conf, so also evaluate the occupancy-aware score on its logits.
+        quality = [engine._last_q for engine in engines]
+        for engine, out in zip(engines, (a, b), strict=True):
+            if engine.cfg.quality_mode != "occ_fg_conf":
+                quality.append(g._provider().g28b2_frame_quality(
+                    out["mask_logits"], out["occ_logits"], mode="occ_fg_conf", prompt_area=engine._prompt_area_t))
+        finite_quality = torch.stack(quality).isfinite().all()
+        finite_logits = torch.stack([out[k].isfinite().all() for out in (a, b)
+                                     for k in ("mask_logits", "occ_logits")]).all()
+        health.append(torch.stack((rms, ~finite_quality, ~finite_logits, dropped)))
+        if i in (64, 512, 2048):
+            diff = torch.stack(errors).amax(0)
+            peak, bad_quality, bad_logits, lost_history = torch.stack(health).amax(0).tolist()
+            slots = 1 + int(valid.sum(-1).amin())
+            if not math.isfinite(peak) or peak > 10.:
+                raise RuntimeError(f"invalid qm_state RMS at {i}: {peak}")
+            if bad_quality or bad_logits:
+                raise RuntimeError(f"nonfinite quality or logits through {i}")
+            if lost_history or slots <= 1:
+                raise RuntimeError(f"empty dynamic KV history through {i}")
+            if not (diff == 0).all() or graph.replays - start != i:
+                raise RuntimeError(f"long-horizon parity failed at {i}: {diff.tolist()}")
+            rows[str(i)] = dict(replays=i, max_abs=dict(zip((*g._LOGITS, "qm_state", "slot_mismatch"),
+                                                           diff.tolist(), strict=True)),
+                                qm_state_rms_max=peak, quality_finite=True, logits_finite=True,
+                                kv_slots_stored=slots, fifo_step=graph.fifo_step.tolist())
+    if len(rows) != 3:
+        raise RuntimeError("long-horizon parity needs 2048 frames")
+    return rows
+
+
+def _arm_dispatch(name, stream):
+    counts = dict(gdn2_gluon_calls=stream.gdn2_gluon_calls, gdn2_wave6_calls=stream.gdn2_wave6_calls)
+    # Two GDN2 layers per logical frame, excluding capture and warmup inside reset.
+    if getattr(stream, "logical_frames", 0) <= 0:
+        raise RuntimeError(f"GDN2 dispatch missing logical frames in {name}")
+    expected = 2 * len(stream._engines) * stream.logical_frames if stream.dtype == torch.bfloat16 else 0
+    if stream.gdn2_gluon_calls != expected or stream.gdn2_wave6_calls != 0:
+        raise RuntimeError(f"GDN2 dispatch failure in {name}: expected {expected} Gluon, got {counts}")
+    return dict(logical_frames=stream.logical_frames, **counts)
+
+
+def _dispatch(eager, graph):
+    return dict(dispatch=dict(eager=_arm_dispatch("eager", eager), graph=_arm_dispatch("graph", graph)))
+
+
+def _isolation(g, pair, reference, shared, frames, mask, *, delay=5):
+    """Compare both objects with uninterrupted K=1 runs, including each prompt."""
+    from gb300_speedup_lab.walnut_h4k4_lab.run_g63b_eval_vos_streaming import _TrackState
+
+    def tick(stream, obj, t, start):
+        if t == start:
+            return stream.reset(frames[t], mask[:, obj:obj+1])
+        return stream.step(frames[t])
+
+    def track(obj, start):
+        saved = {}
+        for t in range(start, len(frames)):
+            out = tick(reference, obj, t, start)
+            saved[t] = {k: out[k].clone() for k in g._LOGITS}
+            saved[t]["qm_state"] = reference._engine.qm_state.clone()
+        return saved
+
+    errors = {}
+
+    def check(case, obj, t, actual, expected, lane=0):
+        for key, value in expected.items():
+            observed = (actual._engines[lane].qm_state if key == "qm_state"
+                        else actual._outputs[key][:, :, lane:lane+1])
+            if not value.isfinite().all() or not g._bitwise(observed, value):
+                raise RuntimeError(f"{case} isolation failed for object {obj} at {t}: {key}")
+            errors.setdefault(case, []).append((observed.float() - value.float()).abs().amax())
+
+    if mask.size(1) != 2 or not 0 < delay < len(frames) - 1:
+        raise ValueError("isolation requires two prompts and queries after the delayed prompt")
+    refs = [track(0, 0), track(1, 0)]
+    for t, frame in enumerate(frames):
+        if t == 0:
+            pair.reset(frame, mask)
+        else:
+            pair.step(frame)
+        for obj in (0, 1):
+            check("simultaneous", obj, t, pair, refs[obj][t], obj)
+
+    for case, offset in (("interleaved_aba", 0), ("staggered_prompt", delay)):
+        if offset:
+            refs[1] = track(1, offset)
+        parked = {}
+        for t in range(len(frames)):
+            for obj, start in enumerate((0, offset)):
+                if t < start:
+                    continue
+                if t > start:
+                    parked[obj].restore(shared)
+                tick(shared, obj, t, start)
+                check(case, obj, t, shared, refs[obj][t])
+                if t == start:
+                    parked[obj] = _TrackState(shared)
+                else:
+                    parked[obj].save(shared)
+    peaks = {f"{case}_max_abs": float(torch.stack(values).amax()) for case, values in errors.items()}
+    return dict(delayed_prompt_frame=delay, queries=len(frames) - 1, bitwise=True, **peaks)
+
+
 @torch.no_grad()
-def _stream_case(g, student, size, dtype, objects=1, *, warmup=0, iters=0, target=None):
+def _stream_case(g, student, size, dtype, objects=1, *, warmup=0, iters=0, target=None, controller=None):
     device = next(student.parameters()).device
     seed = g._SEED + size if target is not None else g._SEED
-    frames, mask = g._video(size, max(64, warmup + iters), dtype, objects, device, seed)
+    frames, mask = g._video(size, max(2048 if target is not None else 64, warmup + iters), dtype, objects, device, seed)
+
+    if target is not None:
+        # Start with two one-pixel translations before the independent noise
+        # sequence. This tests genuine admissions before the rejection stress.
+        frames = (frames[0], frames[0].roll(1, -1), frames[0].roll(2, -1), *frames[3:])
 
     def open_stream(graph):
         return closing(g.build_pr2i_128m_o1_cudagraph_streamer(
-            student, k_mem=16, dtype=dtype, cuda_graph=graph, allow_live_repo=True))
+            student, k_mem=16, dtype=dtype, cuda_graph=graph, allow_live_repo=True, **(controller or {})))
 
     with open_stream(False) as eager, open_stream(True) as graph:
         graph.reset(frames[0], mask)
@@ -418,11 +611,42 @@ def _stream_case(g, student, size, dtype, objects=1, *, warmup=0, iters=0, targe
         row = _check_parity(parity(eager, graph, frames, mask), dtype)
         if initial["total_bytes"] <= 0 or row["state_bytes"] != initial:
             raise RuntimeError("recurrent state size changed during parity/reset")
+        if objects == 2:
+            # Each shared stream must be cold when parking the first prompt.
+            for name, pair, captured in (("isolation", graph, True), ("eager_isolation", eager, False)):
+                with open_stream(captured) as reference, open_stream(captured) as shared:
+                    row[name] = _isolation(g, pair, reference, shared, frames, mask)
+                    row[name + "_dispatch"] = dict(reference=_arm_dispatch("reference", reference),
+                                                   shared=_arm_dispatch("shared", shared))
         if target is None:
-            return row
-        timed = _paired(g, eager, graph, frames[:1 + warmup + iters], mask, warmup, iters, target, initial)
+            return dict(row, **_dispatch(eager, graph))
+        horizons = _long_parity(g, eager, graph, frames, mask)
+        if controller and controller.get("pool_kv"):
+            if any(b.L0 != 4 * b.L for b in graph._engine.kv_banks.values()):
+                raise RuntimeError("pool_t_gt_0 did not pool the dynamic KV")
+        # The long-horizon sequence deliberately exercises rejected promotions.
+        # Use the same independent synthetic timing clip for both arms and policies.
+        # Only start the timer after 14 real admissions, never force a write.
+        timing_seed = 1234
+        timing_frames, timing_mask = g._video(size, warmup + iters, dtype, objects, device, timing_seed)
+        if controller and controller.get("kv_policy") == "transformed_age_qual":
+            graph.reset(timing_frames[0], timing_mask)
+            prefix = list(timing_frames[1:warmup+1])
+            for frame in prefix:
+                graph.step(frame)
+            for _ in range(8):
+                if all(bank.valid.all() for bank in graph._engine.kv_banks.values()):
+                    break
+                for frame in timing_frames[1:warmup+1]:
+                    graph.step(frame)
+                    prefix.append(frame)
+            timing_frames = (timing_frames[0], *prefix, *timing_frames[warmup+1:])
+            warmup = len(prefix)
+        timed = _paired(g, eager, graph, timing_frames, timing_mask, warmup, iters, target, initial)
         return dict(size=size, batch=1, objects=objects, k_mem=16, dtype=str(dtype), parity=row,
-                    state_bytes=initial, state_bytes_constant=True, seed=seed, **timed)
+                    state_bytes=initial, state_bytes_constant=True, seed=seed, timing_seed=timing_seed,
+                    controller=controller, initial_query_shifts_px=[1, 2], horizons=horizons,
+                    **_dispatch(eager, graph), **timed)
 
 
 def _environment():
@@ -447,6 +671,8 @@ def _cpu_threads():
 
 
 def certify(args):
+    if args.iters < _MIN_ITERS:
+        raise ValueError(f"certification requires at least {_MIN_ITERS} timed queries per arm")
     path = args.ckpt.expanduser().resolve(strict=True)
     src = _source(args.pr2i_root)
     with _release(src) as g, _cpu_threads():
@@ -488,23 +714,33 @@ def certify(args):
         if not all(row["passed"] for row in causal.values()):
             return dict(report, environment=env, causal_window=causal)
         del cpu
-        bench = {}
-        for size, target in ((512, args.min_fps_512), (1024, args.min_fps_1024)):
-            bench[str(size)] = _stream_case(g, student, size, torch.bfloat16, warmup=args.warmup,
-                                            iters=args.iters, target=target)
+        bench, full = {}, {}
+        # Hold QM stabilization fixed when comparing the KV policies. The
+        # ungated carry can grow unbounded beyond the native T=16 window.
+        fifo = dict(kv_policy="fifo", quality_mode="occ_fg_conf", qm_vis_gate=True,
+                    qm_prompt_alpha=g.FULL_CONTROLLER["qm_prompt_alpha"])
+        for results, controller in ((bench, fifo), (full, g.FULL_CONTROLLER)):
+            for size, target in ((512, args.min_fps_512), (1024, args.min_fps_1024)):
+                results[str(size)] = _stream_case(g, student, size, torch.bfloat16, warmup=args.warmup,
+                                                  iters=args.iters, target=target, controller=controller)
         fp32 = _stream_case(g, student, 512, torch.float32)
-        multi = _stream_case(g, student, 128, torch.bfloat16, objects=2)
+        multi = _stream_case(g, student, 1024, torch.bfloat16, objects=2)
+        audit = g.audit_sm103a()
+        names = {r["kernel"] for r in audit}
+        if not {"_g28b2_age_plan_kernel", "_g28b2_fa3d_kv_prep_stage_bhld_kernel"} <= names:
+            raise RuntimeError("missing controller PTX")
         _check_weights(g, student, ckpt.state)
         if files_sha256(g, src, path) != hashes:
             raise RuntimeError("source or checkpoint changed during certification")
         checkpoint["weights_unchanged"] = True
         qm_active = bench["512"]["parity"]["qm"]["graph"]["qm_active"]
-        fps_passed = all(row["passed"] for row in bench.values())
+        fps_passed = all(row["passed"] for row in (*bench.values(), *full.values()))
         return dict(report, environment=env,
                     causal_window=causal, fp32_parity=fp32, k2_parity=multi,
                     qm_active=qm_active,
                     qm_probe="512 BF16 K=1 graph, query 2 with and without query 1 carry",
-                    timing="CUDA events around step including input copy. Each arm resets after warmup.",
+                    timing="CUDA events including input copy, after verifying 14 occupied history slots.",
+                    full_controller=full, ptx_audit=audit,
                     warmup=args.warmup, iters=args.iters, bench=bench,
                     passed=fps_passed and (qm_active is True or not args.require_active_qm))
 
@@ -532,9 +768,9 @@ def main(argv=None):
     parser.add_argument("--which", choices=("auto", "ema", "raw"), default="auto", help="weight selection")
     parser.add_argument("--pr2i-root", type=Path, help="Walnut checkout or src directory")
     parser.add_argument("--warmup", type=int, default=32, help="untimed steps per arm")
-    parser.add_argument("--iters", type=int, default=128, help="timed queries per arm")
-    parser.add_argument("--min-fps-512", type=float, default=225., help="minimum graph FPS in each order at 512")
-    parser.add_argument("--min-fps-1024", type=float, default=85., help="minimum graph FPS in each order at 1024")
+    parser.add_argument("--iters", type=int, default=_MIN_ITERS, help="timed queries per arm")
+    parser.add_argument("--min-fps-512", type=float, default=250., help="minimum graph FPS in each order at 512")
+    parser.add_argument("--min-fps-1024", type=float, default=100., help="minimum graph FPS in each order at 1024")
     parser.add_argument("--full-window-atol", type=float, default=_FULL_WINDOW_ATOL,
                         help="absolute tolerance for FP32 full-window vs streaming logits")
     parser.add_argument("--full-window-rtol", type=float, default=_FULL_WINDOW_RTOL,
@@ -544,8 +780,8 @@ def main(argv=None):
                         help="require the QM-K2 carry to affect query 2")
     parser.add_argument("--fail-on-gate", action="store_true", help="exit 1 after writing a failed gate")
     args = parser.parse_args(argv)
-    if args.warmup < 0 or args.iters < 2:
-        parser.error("warmup must be nonnegative and the QM probe needs at least two iterations")
+    if args.warmup < 14:
+        parser.error("warmup must fill 14 slots")
     if not all(math.isfinite(v) and v >= 0 for v in (args.min_fps_512, args.min_fps_1024)):
         parser.error("minimum FPS must be finite and nonnegative")
     if not all(math.isfinite(v) and v >= 0 for v in (args.full_window_atol, args.full_window_rtol)):
