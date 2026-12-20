@@ -1,16 +1,31 @@
 """Release, objective, training and graph regression tests for G65."""
 from __future__ import annotations
 
+import array
+from collections import deque
+import copy
+from dataclasses import dataclass
+from decimal import Decimal
+from enum import Enum
+from fractions import Fraction
+import pickle
+from types import MappingProxyType
 from datetime import timedelta
 import gc
 import importlib.util
+import inspect
+import io
 import json
 import math
 import os
 from pathlib import Path
 import socket
+import subprocess
+import sys
+import weakref
 from unittest.mock import patch
 
+import numpy as np
 import pytest
 import torch
 import torch.distributed as dist
@@ -20,6 +35,7 @@ _GPU = os.environ.get("G65_TEST_DEVICE") != "cpu" and torch.cuda.is_available()
 with pytest.MonkeyPatch.context() as _imports:
     if importlib.util.find_spec("second_opt") is None:
         _imports.syspath_prepend(str(_SRC))
+    from second_opt.vos.loss_kernels_q4 import VOSMultiObjLossQ4
     from gb300_speedup_lab.walnut_h4k4_lab import g65_pr2i_g62_stage3_train_accel_sm103 as g
     from gb300_speedup_lab.walnut_h4k4_lab.tests.test_g62_pr2i_stage3_realsoup_repin_sm103 import (
         ProbeTeacher, tiny,
@@ -412,7 +428,10 @@ def test_real_train_and_teardown_gpu(mode):
     device, _ = g.g62._gb300()
     teacher = g.g62.load_pr2i_frozen_soup_teacher(g.SOUP7, device)
     before = [t.requires_grad for t in teacher.parameters()]
-    layout = [(t.data_ptr(), t.stride(), t._version) for t in teacher.parameters()]
+    def layout():
+        return [(t.data_ptr(), t.stride(), None if t.is_inference() else t._version) for t in teacher.parameters()]
+
+    original_layout = layout()
     result = g._smoke(teacher, mode, steps=2)
     assert result["steps"] == 2 and result["graph_breaks"] == 0 and result["unique_graphs"] > 0
     assert result["engines"]["replays"] == 2 and result["engines"]["stem_calls"] == 2
@@ -422,7 +441,7 @@ def test_real_train_and_teardown_gpu(mode):
         assert audit["endpoint_grad_max_abs"] > 0
     assert result["export"]["extra_tensors"] == result["export"]["bitwise_max_abs"] == 0
     assert before == [t.requires_grad for t in teacher.parameters()]
-    assert layout == [(t.data_ptr(), t.stride(), t._version) for t in teacher.parameters()]
+    assert layout() == original_layout
     assert result["compiled_regions"] == list(g._REGIONS)
 
 
@@ -478,7 +497,8 @@ def test_static_step_replay_reads_current_inputs_and_grads():
         update(larger)
         assert b._training_plan is None and b.stats["train_replays"] == 3
         update(a)
-        assert b._training_plan is None and b.stats["train_replays"] == 3
+        assert b._training_plan is not None and b.stats["train_replays"] == 4
+        assert b.stats["train_captures"] == 1 and b.stats["captures"] == 2
         # The same lease can also capture an update with no teacher graph.
         b.hard_gt_only = True
         for _ in range(g._SINGLE_WARMUP + 1):
@@ -541,6 +561,7 @@ def test_ddp_capture_requires_static_synchronized_nccl_and_one_dense_step():
 
     frames = torch.empty(4, 16, 3, 512, 512, device="meta")
     bridge = SimpleNamespace(student=Reducer(), writer_aux=Reducer(), cuda_graph=True,
+                             accelerated=True, _rollout_graph=False,
                              teacher=SimpleNamespace(config=SimpleNamespace(d_model=2048)),
                              _lease=SimpleNamespace(_teacher_single_object=True), _train_stream=object(), _group=None)
 
@@ -550,6 +571,10 @@ def test_ddp_capture_requires_static_synchronized_nccl_and_one_dense_step():
     with patch.object(g, "DDP", Reducer), patch.object(torch.cuda, "default_stream") as default, \
             patch.object(g.dist, "get_backend", return_value="nccl") as backend:
         assert eligible()
+        with patch.object(bridge, "accelerated", False):
+            assert not eligible()
+            with patch.object(bridge, "_rollout_graph", True):
+                assert eligible()
         assert not eligible(frames[..., :64, :64])
         assert not eligible(zero=False) and not eligible(step=False) and not eligible(scale=.5)
         for reducer in (bridge.student, bridge.writer_aux):
@@ -580,12 +605,14 @@ def test_pointwise_ddp_gradient_metadata_preserves_values_and_storage():
 
 
 def test_ddp_replay_starts_after_reducer_timing_window():
-    from types import SimpleNamespace
-
     class Wrapper:
         pass
 
-    bridge = SimpleNamespace(student=Wrapper(), _plan=object(), _training_plan=None, _warm=0, _rollout_graph=False)
+    bridge = object.__new__(g.Stage3TrainAccelBridge)
+    bridge.student = Wrapper()
+    bridge._current = g._GraphPlans(teacher=object())
+    bridge._rollout_graph = False
+    bridge._pool_live = False
     update = g.Stage3TrainAccelBridge._update_on_stream
     with patch.object(g, "DDP", Wrapper), patch.object(g, "_metrics", return_value="eager"), \
             patch.object(g, "_train_step", return_value=(None, None, None)) as eager, \
@@ -678,7 +705,7 @@ def test_sparse_rgb_and_invalid_objects_reach_student_and_teacher():
         calls = []
         handle = student.register_forward_pre_hook(lambda _, args: calls.append(args))
         try:
-            with patch.object(b, "q4", wraps=b.q4) as q4:
+            with patch.object(b.q4, "forward", wraps=b.q4.forward) as q4:
                 row = b.train_step(x, p, target_masks=y, optimizer=b.make_optimizer(), valid_objects=objects,
                                    context_frame_mask=torch.ones_like(labels), label_valid_mask=labels)
             assert 0 < row["grad_norm"] < 1e3 and not row["step_vetoed"]
@@ -705,7 +732,7 @@ def test_frame_supervision_without_valid_objects():
     expected = context & labels & original
     expected[:, 0] = False
     with g.install_g65_stage3_train_accel(ProbeTeacher(), tiny()) as b, \
-            patch.object(b, "q4", wraps=b.q4) as q4, patch.object(b, "_writer_loss", wraps=b._writer_loss) as writer:
+            patch.object(b.q4, "forward", wraps=b.q4.forward) as q4, patch.object(b, "_writer_loss", wraps=b._writer_loss) as writer:
         out = b(x, p, target_masks=y, context_frame_mask=context, label_valid_mask=labels,
                 supervise_frame_mask=original, valid_objects=objects)
         assert torch.equal(q4.call_args.kwargs["valid_frame_mask"], expected)
@@ -1232,6 +1259,31 @@ def _rollout_section(binding, frames, *, ddp=True, samples=g._MIN_ITERS):
     return dict(**binding, cases=cases)
 
 
+def test_rollout_metrics_require_exact_dict_without_reading_spoofed_class():
+    class Spoof:
+        @property
+        def __class__(self):
+            pytest.fail("read spoofed __class__")
+
+    class Metrics(dict):
+        pass
+
+    row = dict(dict.fromkeys(g._FIELDS, 1.), step_vetoed=0)
+    assert g._valid_rollout_metrics(row)
+    assert not g._valid_rollout_metrics(Metrics(row))
+    assert not g._valid_rollout_metrics(Spoof())
+
+    class Label(str):
+        def __hash__(self):
+            return hash("grad_norm")
+
+        def __eq__(self, other):
+            pytest.fail("compared a disguised metric key")
+
+    row[Label("wrong")] = row.pop("grad_norm")
+    assert not g._valid_rollout_metrics(row)
+
+
 def _check_rollout_timing(validate, section, frames, binding):
     validate(section, frames, binding)  # Both resolutions at their scaled limits.
     for size in (512, 1024):
@@ -1511,6 +1563,26 @@ def test_rollout_invalid_length(chunks):
         g.install_g65_stage3_train_accel(ProbeTeacher(), tiny(), rollout_chunks=chunks)
 
 
+def test_ddp_mutation_keeps_native_q4_denominators():
+    if dist.is_initialized():
+        pytest.skip("requires a private reducer")
+    dist.init_process_group("gloo", store=dist.HashStore(), rank=0, world_size=1)
+    try:
+        with g.install_g65_stage3_train_accel(ProbeTeacher(), g.DDP(tiny())) as b:
+            criterion = b.q4
+            assert criterion.sync_ddp_denoms
+            criterion.sync_ddp_denoms = False
+            x, p, y = g.g62.procedural_batch(1, 64, 1, seed=9)
+            # Native Q4 omits its packets for a one-rank group.
+            with patch.object(dist, "get_world_size", return_value=2), patch.object(dist, "all_reduce") as reduce:
+                b.train_step(x, p, target_masks=y, optimizer=b.make_optimizer())
+            assert criterion.sync_ddp_denoms
+            sizes = [call.args[0].numel() for call in reduce.call_args_list if call.args[0].dtype == torch.float32]
+            assert 2 in sizes and 3 in sizes
+    finally:
+        dist.destroy_process_group()
+
+
 def test_rollout_static_ddp_accumulation():
     if dist.is_initialized():
         pytest.skip("requires a private reducer")
@@ -1523,8 +1595,12 @@ def test_rollout_static_ddp_accumulation():
             assert bridge.q4.sync_ddp_denoms
             opt = bridge.make_optimizer(lr=0.)
             opts = dict(target_masks=y, optimizer=opt)
-            first = bridge.train_step(x, p, **opts, step_optimizer=False, loss_scale=.5)
-            second = bridge.train_step(x, p, **opts, zero_grad=False, loss_scale=.5)
+            with patch.object(bridge, "_shared_pool", return_value=object()) as pool, \
+                    patch.object(torch.cuda, "use_mem_pool") as use:
+                first = bridge.train_step(x, p, **opts, step_optimizer=False, loss_scale=.5)
+                second = bridge.train_step(x, p, **opts, zero_grad=False, loss_scale=.5)
+                pool.assert_not_called()
+                use.assert_not_called()
             assert not second["step_vetoed"] and torch.isfinite(second["grad_norm"])
             torch.testing.assert_close(first["grad_norm"]*2, second["grad_norm"])
             assert bridge.stats["rollout_chunks"] == 6
@@ -1588,6 +1664,12 @@ def test_rollout_s2_ablation_gradients_and_export():
         for param in (token, mixer.gate_up.weight, raw.mid_corr_block.mf_bank.mid_occ_head.weight):
             assert param.grad.isfinite().all() and param.grad.count_nonzero()
         assert token.count_nonzero()
+        assert set(bridge._installed_ablation_keys) == set(g._ABLATION_KEYS)
+        for name in ("qm_absent_null_sink", "gdn2_l5_soft_occ_freeze"):
+            with pytest.raises(AttributeError):
+                setattr(bridge, name, torch.tensor(False))
+            # Teardown must still follow installation if internal flags drift.
+            setattr(bridge, "_" + name, False)
     assert not mixer.use_occ_freeze and mixer.occ_freeze_scale is None
     assert "_cross_attn" not in raw.qm_refiner.__dict__
     exported = bridge.export_clean_student()
@@ -1939,14 +2021,17 @@ def test_rollout_nonfinite_midpoint_and_reset():
     for i in (4, 5):
         assert stream._tick(x[:, i:i+1], p)["mask_logits"].isfinite().all()
 
-def test_static_rollout_optimizer_no_host_reads():
-    class Count(torch.utils._python_dispatch.TorchDispatchMode):
-        reads = 0
-        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
-            if func == torch.ops.aten._local_scalar_dense.default:
-                self.reads += 1
-            return func(*args, **(kwargs or {}))
 
+class _ScalarReads(torch.utils._python_dispatch.TorchDispatchMode):
+    reads = 0
+
+    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+        if func == torch.ops.aten._local_scalar_dense.default:
+            self.reads += 1
+        return func(*args, **(kwargs or {}))
+
+
+def test_static_rollout_optimizer_no_host_reads():
     class EMA:
         def step_if(self, accepted):
             self.accepted = accepted
@@ -1964,13 +2049,13 @@ def test_static_rollout_optimizer_no_host_reads():
         plan.grads = [(p, torch.ones_like(p))]
         plan.graph, plan.counts = Replay(), {}
         plan.metrics, plan.norm = torch.ones(len(g._FIELDS)), torch.tensor(1.)
-        with Count() as trace:
+        with _ScalarReads() as trace:
             plan.step(b, opt, batch)
         assert trace.reads == 0 and ema.accepted
         snapshot = [p.clone(), *(v.clone() for v in opt.state[p].values())]
         plan.norm.fill_(10001.)
         plan.grads[0][1].fill_(float("nan"))
-        with Count() as trace:
+        with _ScalarReads() as trace:
             plan.step(b, opt, batch)
         assert trace.reads == 0 and not ema.accepted and b.step_vetoed
         for old, new in zip(snapshot, (p, *opt.state[p].values()), strict=True):
@@ -1997,3 +2082,2804 @@ def test_recurrence_rejects_only_faulted_object(kind):
     s._commit_recurrence(state, proposed, 2, False)
     for key in keys:
         assert (getattr(state, key)[0] == 2).all() and (getattr(state, key)[1] == 1).all()
+
+
+_CALIBRATION = dict(q4_occ_weight=1.5, q4_empty_max_logit_weight=.55, q4_joint_empty_weight=.25,
+                    q4_occ_pos_weight=.85, q4_empty_topk_pixels=1024)
+
+
+@pytest.mark.skipif(not _GPU, reason="GB300 required")
+@pytest.mark.parametrize("interleaved", [True, False], ids=["alternating", "sequential"])
+def test_dual_resolution_nccl_replay_and_recapture(interleaved):
+    device, _ = g._gpu1()
+    torch.manual_seed(65)
+    dist.init_process_group("nccl", store=dist.HashStore(), rank=0, world_size=1, device_id=device)
+    try:
+        teacher = g.g62.load_pr2i_frozen_soup_teacher(g.SOUP7, device)
+        with g.g65_ddp_stream(device):
+            raw = g.prepare_g65_student_for_ddp(g._student(device, 1024))
+            student = g.DDP(raw, device_ids=[device.index], static_graph=True)
+            original = student.logger
+            student._set_ddp_runtime_logging_sample_rate(1)
+            bridge = g.install_g65_stage3_train_accel(
+                teacher, student, ddp_runtime_logging_sample_rate=1, compile_student=False,
+                absent_mask_kl_weight=.4, **_CALIBRATION)
+        with bridge, torch.cuda.stream(bridge._train_stream), torch.autocast(
+                "cuda", dtype=torch.bfloat16, cache_enabled=True):
+            assert bridge._train_stream is not None and bridge.q4.sync_ddp_denoms
+            writer = bridge.writer_aux
+            assert student.logger.sample_rate == 1
+            writer._set_ddp_runtime_logging_sample_rate(1)
+            writer_logger = writer.logger._logger
+            lr = .01
+            params = list(bridge.trainable_parameters())
+            opt = torch.optim.SGD(params, lr=lr)
+            batches = [g.g62.procedural_batch(1, size, 2, device=device, seed=size, occlusions=True)
+                       for size in (1024, 512)]
+
+            def update(batch):
+                result = bridge.train_step(*batch[:2], target_masks=batch[2], optimizer=opt)
+                torch.cuda.synchronize(device)
+                assert not result["step_vetoed"] and result["grad_norm"] > 0, result
+                return result
+
+            # Replay must preserve the lazy tables for both resolutions,
+            # even when corrupted values happen to produce finite losses.
+            tables = raw.blocks[2].mixer._asym_rope_tables
+            steps = g._DDP_WARMUP + 1
+            order = [0, 1] * steps if interleaved else [0] * steps + [1] * steps
+            for i, index in enumerate(order):
+                update(batches[index])
+                if i == order.index(1):
+                    assert len(tables) >= 2
+                    initial = {key: tuple(x.clone() for x in pair) for key, pair in tables.items()}
+            assert bridge.stats["train_captures"] == 2
+            torch.testing.assert_close(tables, initial, rtol=0, atol=0)
+            assert len(bridge._training_plans) == 2
+            for i in range(12):
+                batch = batches[i % 2]
+                # Compare a replay to eager backward at exactly the same weights.
+                with torch.autocast("cuda", enabled=False):
+                    out, _, _ = g._train_step(bridge, opt, batch, step_optimizer=False)
+                    loss = out.loss.detach()
+                    del out
+                    norm = torch.nn.utils.clip_grad_norm_(params, 1.)
+                    active = [p for p in params if p.grad is not None]
+                    before = torch.cat([p.detach().flatten() for p in active])
+                    expected = torch.cat([p.grad.flatten() for p in active]).mul_(-lr)
+                result = update(batch)
+                torch.testing.assert_close(result["loss"], loss, rtol=1e-4, atol=1e-5)
+                torch.testing.assert_close(result["grad_norm"], norm, rtol=1e-3, atol=1e-5)
+                delta = torch.cat([p.detach().flatten() for p in active]) - before
+                assert delta.norm() > 0
+                assert (delta - expected).norm() < .02 * expected.norm()
+            assert bridge.stats["captures"] == bridge.stats["train_captures"] == 2
+            bridge.retire_ddp_graph()
+            assert not bridge._training_plans
+            for _ in range(g._DDP_WARMUP + 1):
+                update(batches[0])
+            assert bridge.stats["captures"] == bridge.stats["train_captures"] == 3
+            torch.testing.assert_close(tables, initial, rtol=0, atol=0)
+        assert student.logger is original and writer.logger is writer_logger
+        assert not bridge._training_plans
+        # The native logger synchronizes the previous iteration's timer events.
+        with torch.cuda.stream(bridge._train_stream):
+            x, prompt, _ = batches[1]
+            weight = raw.decoder.occ_head[-1].bias
+            for _ in range(2):
+                opt.zero_grad(set_to_none=True)
+                before = weight.detach().clone()
+                with torch.autocast("cuda", dtype=torch.bfloat16):
+                    out = student(x, prompt, return_aux=False)
+                    loss = out["occ_logits"].float().mean() + out["mask_logits"].float().mean()
+                    for key in ("pass1_mask_logits_s4", "unc_logits"):
+                        if out.get(key) is not None:
+                            loss = loss + out[key][:0].sum(dtype=torch.float32)
+                loss.backward()
+                student._check_reducer_finalized()
+                opt.step()
+                torch.cuda.synchronize(device)
+                assert loss.isfinite() and not torch.equal(weight, before)
+    finally:
+        dist.destroy_process_group()
+
+
+def test_dual_resolution_lru_and_reset():
+    assert g.SUPPORTS_MULTI_SHAPE_GRAPHS
+    with patch.object(torch.cuda, "synchronize") as sync, \
+            g.install_g65_stage3_train_accel(ProbeTeacher(), tiny()) as b:
+        assert b.max_graph_shapes == 2
+        captures = []
+        for index in range(2 * (g._SINGLE_WARMUP + 1) + 12):
+            size = (1024, 512)[index % 2]
+            b._select_graph(size)
+            if b._warm < g._SINGLE_WARMUP:
+                b._current.warm += 1
+            elif b._training_plan is None:
+                captures.append(size)
+                b._current.training = object()
+        assert captures == [1024, 512]
+        sync.assert_not_called()
+        small = b._training_plans[512]
+        b._select_graph(1024)
+        big = b._training_plan
+        b._select_graph(256)
+        assert tuple(b._training_plans) == (1024, 256)
+        assert small.training is None and small.warm == 0
+        assert b._training_plans[1024].training is big
+        sync.assert_called_once()
+        b.retire_ddp_graph()
+        assert not b._training_plans and b._training_key is None and b._warm == 0
+        b._select_graph(512)
+    assert not b._training_plans
+
+
+def test_lower_graph_capacity_retires_excess_in_lru_order(simulated_capture):
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), tiny(), max_graph_shapes=3) as b:
+        for key in (1, 2, 3):
+            b._select_graph(key)
+            b._current.training = object()
+        first, second, third = b._training_plans.values()
+        b._select_graph(1)
+        b.max_graph_shapes = torch.tensor(1)
+        assert tuple(b._training_plans) == (1,) and b._current is first
+        assert first.training is not None and second.training is third.training is None
+        for key in (4, 5):
+            previous = b._current
+            b._select_graph(key)
+            assert previous.training is None and tuple(b._training_plans) == (key,)
+            b._current.training = object()
+
+
+def test_student_warmup_pool_excludes_adamw_and_preserves_lazy_cache_keys():
+    from contextlib import contextmanager
+
+    pool = object()
+    events = []
+
+    @contextmanager
+    def use_pool(selected):
+        assert selected is pool
+        events.append("enter")
+        yield
+        events.append("exit")
+
+    def instrument(fn, event):
+        def call(*args, **kwargs):
+            events.append(event)
+            return fn(*args, **kwargs)
+        return call
+
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), tiny(), hard_gt_only=True) as b, \
+            patch.object(torch.cuda, "current_stream"), patch.object(b, "_shared_pool", return_value=pool), \
+            patch.object(torch.cuda, "use_mem_pool", use_pool):
+        opt = b.make_optimizer()
+        batches = [g._TrainBatch(*g.g62.procedural_batch(1, size, 1, seed=9)) for size in (64, 96)]
+        with patch.object(b, "_forward", instrument(b._forward, "forward")), \
+                patch.object(g, "_backward", instrument(g._backward, "backward")), \
+                patch.object(torch.nn.utils, "clip_grad_norm_", instrument(torch.nn.utils.clip_grad_norm_, "clip")), \
+                patch.object(opt, "step", instrument(opt.step, "step")):
+            for batch in batches:
+                b._select_graph(b._training_signature(batch))
+                b._update_on_stream(opt, batch, None)
+                assert events == ["enter", "forward", "backward", "clip", "exit", "step"]
+                events.clear()
+        for batch in batches:
+            assert b._training_plans[b._training_signature(batch)].warm == 1
+        b.zero_grad()
+        assert all(p.grad is None for p in b.trainable_parameters())
+
+
+def test_shared_pool_survives_lru_and_drains_on_full_retirement():
+    from unittest.mock import Mock
+
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), tiny()) as b, \
+            patch.object(torch.cuda, "MemPool") as pool, patch.object(torch.cuda, "empty_cache") as empty, \
+            patch.object(g.gc, "collect") as collect:
+        assert b._shared_pool() is None
+        b.cuda_graph = True
+        with patch.object(b.trainable, "parameters", side_effect=lambda: iter([Mock(is_cuda=True)])):
+            for size in (512, 1024, 256):
+                b._select_graph(size)
+                assert b._shared_pool() is pool.return_value
+            pool.assert_called_once_with()
+            collect.assert_not_called()
+            empty.assert_not_called()
+            b.retire_ddp_graph()
+            assert b._graph_pool is None
+            collect.assert_called_once_with()
+            empty.assert_called_once_with()
+
+
+@pytest.mark.parametrize("rate", [0, -1, 1., True])
+def test_invalid_ddp_runtime_logging_sample_rate(rate):
+    with pytest.raises(ValueError, match="ddp_runtime_logging_sample_rate"):
+        g.install_g65_stage3_train_accel(ProbeTeacher(), tiny(), ddp_runtime_logging_sample_rate=rate)
+
+
+def test_ddp_runtime_stats_suppression_is_local():
+    from unittest.mock import Mock
+    logger = Mock()
+    logger.set_runtime_stats_and_log.side_effect = RuntimeError("CUDA_ERROR_INVALID_VALUE")
+    wrapped = g._GraphDDPLogger(logger)
+    wrapped.set_runtime_stats_and_log()
+    logger.set_runtime_stats_and_log.assert_not_called()
+    assert wrapped._get_ddp_logging_data() is logger._get_ddp_logging_data.return_value
+
+
+@pytest.mark.parametrize("option,value", [
+    ("absent_mask_kl_weight", -1.), ("absent_mask_kl_weight", float("nan")),
+    ("q4_occ_weight", 1e39), ("absent_mask_kl_weight", 1e39),
+    ("q4_joint_empty_weight", float("inf")), ("q4_empty_topk_pixels", 0),
+    ("max_graph_shapes", False), ("max_graph_shapes", 0)])
+def test_invalid_calibration_or_capacity(option, value):
+    with pytest.raises(ValueError, match=option):
+        g.install_g65_stage3_train_accel(ProbeTeacher(), tiny(), **{option: value})
+
+
+def test_absent_mask_kl_gradcheck():
+    teacher = torch.tensor([-6., -.4, -5., -3.], dtype=torch.double).expand(1, 2, 1, 1, 4)
+    y = torch.zeros_like(teacher, dtype=torch.bool)
+    s = torch.randn_like(teacher, requires_grad=True)
+
+    def loss(x):
+        return g._MaskKL.apply(x, teacher, y, None, None, None, True)[0]
+
+    assert torch.autograd.gradcheck(loss, (s,), atol=1e-8, rtol=1e-6)
+
+
+def test_absent_mask_full_frame_scaling_veto_and_default():
+    device = g._gpu1()[0] if _GPU else torch.device("cpu")
+    s = torch.zeros(9, 16, 1, 1, 4, device=device, requires_grad=True)
+    o = torch.zeros(s.shape[:3], device=device, requires_grad=True)
+    y = torch.zeros_like(s, dtype=torch.bool)
+    tm = torch.full_like(s[:, 7::8], -6.)
+    tm[..., 0] = -.4  # one uncertain ROI pixel and three far background pixels
+    to = torch.full_like(o[:, 7::8], -4.)
+    unknown = torch.zeros(s.shape[:2], device=device, dtype=torch.bool)
+    vanished, labels = unknown.clone(), ~unknown
+    ignore = torch.zeros_like(y)
+    unknown[1], vanished[2], labels[3] = True, True, False
+    ignore[4, :, :, :, 2] = True
+    tm[5, ..., 2] = 4.
+    to[6] = 1.
+    tm[7, ..., 1] = float("nan")
+    y[8] = True
+    tm[8], to[8] = 6., 4.
+    kwargs = dict(unknown_void_frames=unknown, target_vanished=vanished, ignore_pixel_mask=ignore,
+                  label_valid_mask=labels, unlabeled_kd_gate=True)
+
+    def run(**settings):
+        kd = g._endpoint_kd(s, o, tm, to, y, **kwargs, **settings)
+        return kd, torch.autograd.grad(kd.loss, (s, o))
+
+    off, baseline = run()
+    zero, explicit = run(absent_mask_kl_weight=0.)
+    for left, right in zip((*off, *baseline), (*zero, *explicit), strict=True):
+        assert torch.equal(left, right)
+    assert not baseline[0][:-1].any() and baseline[0][-1].any()
+    on, (ds, do) = run(absent_mask_kl_weight=.375)
+    assert on.mask_gate[:, 0, 0].tolist() == [True] + [False] * 7 + [True]
+    assert not ds[1:8].any() and not do[1:3].any()
+    assert torch.equal(ds[-1], baseline[0][-1]) and torch.equal(do, baseline[1])
+    assert (ds[0, 7::8] > 0).all()
+    z = tm[0] / 2
+    bce = torch.nn.functional.binary_cross_entropy_with_logits
+    ref = .375 * 4 * (bce(s[0, 7::8] / 2, z.sigmoid(), reduction="none") -
+                      bce(z, z.sigmoid(), reduction="none")).mean((1, 2, 3))
+    torch.testing.assert_close(on.mask_kl, off.mask_kl + ref)
+    torch.testing.assert_close(ds, baseline[0] + torch.autograd.grad(ref.mean(), s)[0], atol=1e-8, rtol=1e-6)
+    if _GPU:
+        assert len(g.audit_sm103a()) >= 2
+
+
+def test_q4_calibration_defaults_and_overrides():
+    device = g._gpu1()[0] if _GPU else torch.device("cpu")
+    raw = g._student(device, 64) if _GPU else tiny()
+    teacher = g.g62.load_pr2i_frozen_soup_teacher(g.SOUP7, device) if _GPU else ProbeTeacher()
+    logits = torch.zeros((1, 16, 2, 64, 64), device=device, requires_grad=True)
+    occ = torch.zeros(logits.shape[:3], device=device, requires_grad=True)
+    truth = torch.zeros_like(logits)
+    truth[:, :8, :, :16] = 1
+    native = {}
+
+    def run(**options):
+        with g.install_g65_stage3_train_accel(teacher, raw, compile_student=False, **options) as bridge:
+            assert not bridge.q4.sync_ddp_denoms
+            assert bridge.absent_mask_kl_weight == options.get("absent_mask_kl_weight", 0.)
+            for name in _CALIBRATION:
+                actual = getattr(bridge.q4, name[3:])
+                native.setdefault(name, actual)
+                expected = native[name] if options.get(name) is None else options[name]
+                assert actual == pytest.approx(expected)
+            loss, _ = bridge.q4(logits, truth, occ_logits=occ, return_metrics=False)
+            return loss.detach(), *torch.autograd.grad(loss, (logits, occ))
+
+    with torch.no_grad():
+        logits[:, 8:] = torch.linspace(-2., 2., 4096, device=device).reshape(64, 64)
+    default = run()
+    for name, value in dict(_CALIBRATION, q4_empty_topk_pixels=512).items():
+        result = run(**{name: value})
+        assert not torch.equal(result[0], default[0]), name
+        assert any(not torch.equal(a, b) for a, b in zip(result[1:], default[1:], strict=True)), name
+    explicit = run(**g._CALIBRATION_DEFAULTS)
+    tuned = run(absent_mask_kl_weight=.4, **_CALIBRATION)
+    for a, b, c in zip(default, explicit, tuned, strict=True):
+        assert torch.equal(a, b) and c.isfinite().all() and not torch.equal(a, c)
+
+
+@pytest.mark.parametrize("static", [True, False])
+@pytest.mark.parametrize("chunks", [1, 3])
+def test_ddp_zero_occupancy_hard_transitions(static, chunks):
+    if dist.is_initialized():
+        pytest.skip("requires a private reducer")
+    dist.init_process_group("gloo", store=dist.HashStore(), rank=0, world_size=1)
+    try:
+        x, p, y = g.g62.procedural_batch(1, 64, 1, seed=39)
+        x, y = (t.repeat(1, chunks, 1, 1, 1) for t in (x, y))
+        student = g.DDP(tiny(), static_graph=static)
+        g._match_pointwise_grad_strides(student.module)
+        with g.install_g65_stage3_train_accel(ProbeTeacher(), student, rollout_chunks=chunks,
+                q4_occ_weight=0., q4_joint_empty_weight=0.) as bridge:
+            opt = bridge.make_optimizer(lr=1e-3)
+            head = student.module.decoder.occ_head
+            bias = head[-1].bias
+            for hard in (False, True, True, False):
+                before = bias.detach().clone()
+                row = bridge.train_step(x, p, target_masks=y, optimizer=opt, hard_gt_only=hard)
+                student._check_reducer_finalized()
+                assert not row["step_vetoed"] and torch.isfinite(row["grad_norm"])
+                if hard:
+                    assert all(weight.grad is None for weight in head.parameters())
+                    assert (bias - before).item() == 0.
+                    assert opt.state[bias]["step"] == 1
+                else:
+                    assert bias.grad is not None and not torch.equal(bias, before)
+                if not static:
+                    assert all(weight.grad is None for weight in student.module.decoder.aux_heads.parameters())
+            if not static and chunks == 1:
+                with student.no_sync():
+                    bridge.train_step(x, p, target_masks=y, optimizer=opt, step_optimizer=False)
+                assert bias.grad.abs().item() > 0
+                bridge.train_step(x, p, target_masks=y, optimizer=opt, zero_grad=False, hard_gt_only=True)
+                assert bias.grad.abs().item() > 0 and opt.state[bias]["step"] == 3
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.parametrize("chunks", [1, 3, 4])
+def test_partial_void_only_vetoes_affected_object_in_kd(chunks):
+    x, p, y = g.g62.procedural_batch(1, 64, 2, seed=23)
+    x, y = (t.repeat(1, chunks, 1, 1, 1) for t in (x, y))
+    y[:, 7::8] = False
+    ignore = torch.zeros_like(y)
+    ignore[:, 7::16, 0, 0, 0] = True
+    unknown = torch.zeros(x.shape[:2], dtype=torch.bool)
+    unknown[:, 15::16] = True
+    targets = [(torch.full_like(p, -6.), torch.full_like(p[..., 0, 0], -4.))] * 2
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), tiny(), rollout_chunks=chunks,
+                                         absent_mask_kl_weight=.4) as b, \
+            patch.object(b, "_targets", return_value=targets), \
+            patch.object(b, "_window_targets", return_value=targets):
+        out = b(x, p, target_masks=y, ignore_pixel_mask=ignore, unknown_void_frames=unknown)
+        assert out.endpoints.mask_gate.tolist() == [[[False, True], [False, False]] * chunks]
+        grad, = torch.autograd.grad(out.kd_loss, out.mask_logits)
+        assert not grad[:, 7::16, 0].any() and not grad[:, 15::16].any()
+        assert grad[:, 7::16, 1].flatten(2).any(-1).all()
+
+
+@pytest.mark.parametrize("chunks", [1, 3, 4])
+def test_default_off_void_compatibility_with_cfc58a58(chunks):
+    x, p, y = g.g62.procedural_batch(1, 64, 2, seed=23)
+    x, y = (t.repeat(1, chunks, 1, 1, 1) for t in (x, y))
+    y[:, 7::8] = False
+    targets = [(torch.full_like(p, -6.), torch.full_like(p[..., 0, 0], -4.))] * 2
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), tiny().eval(), rollout_chunks=chunks) as b, \
+            patch.object(b, "_targets", return_value=targets), patch.object(b, "_window_targets", return_value=targets):
+        def run(ignore, unknown=None):
+            out = b(x, p, target_masks=y, ignore_pixel_mask=ignore, unknown_void_frames=unknown)
+            grad, = torch.autograd.grad(out.kd_loss, out.occ_logits)
+            return out.kd_loss.detach(), grad
+
+        for asymmetric in (False, True):
+            ignore = torch.zeros_like(y)
+            ignore[:, 7::16, :1 if asymmetric else 2, 0, 0] = True
+            # cfc58a58 promoted implicit pixel voids to frame vetoes only
+            # for rollouts. The second endpoint stays supervised everywhere.
+            legacy_void = ignore.flatten(2).any(-1) if chunks > 1 else None
+            loss, grad = run(ignore)
+            old_loss, old_grad = run(ignore, legacy_void)
+            if chunks == 1 or not asymmetric:
+                assert torch.equal(loss, old_loss) and torch.equal(grad, old_grad)
+            if asymmetric:
+                assert not grad[:, 7::16, 0].any() and grad[:, 7::16, 1].ne(0).all()
+                if chunks > 1:
+                    assert not old_grad[:, 7::16].any()
+
+
+def test_training_signature_tracks_policy_modules_and_storage():
+    raw = tiny()
+    batch = g._TrainBatch(*g.g62.procedural_batch(1, 64, 1, seed=9))
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), raw) as b, patch.object(torch.cuda, "current_stream"):
+        def key():
+            return b._training_signature(batch)
+
+        def change(obj, name, value):
+            old = key()
+            setattr(obj, name, value)
+            assert key() != old
+
+        initial = key()
+        with torch.no_grad():
+            next(raw.parameters()).add_(1.)
+            raw.anchor_cv_in.logit_scale.add_(.01)
+        assert key() == initial
+        for name, value in _CALIBRATION.items():
+            change(b.q4, name[3:], 512 if name == "q4_empty_topk_pixels" else value)
+        change(b.q4, "_enable_joint_empty", False)
+        change(b.q4, "_buf_w8", b.q4._buf_w8.clone())
+        for _ in range(2):
+            param = torch.nn.Parameter(torch.ones(()))
+            change(b.q4, "extra_weight", param)
+            assert b.q4.extra_weight is param
+        change(b.q4, "mo_compete_margin", np.float64(12.))
+        for name, value in dict(teacher_window=24, teacher_mode="fp8_fast", absent_mask_kl_weight=.5).items():
+            change(b, name, value)
+        for name, value in dict(rollout_chunks=3, use_fp8_staircase=True).items():
+            old = key()
+            with pytest.raises(AttributeError, match=name):
+                setattr(b, name, value)
+            assert key() == old
+        ic = raw.decoder.iter_corr
+        change(b.teacher.anchor_tok, "training", True)
+        change(ic, "training", False)
+        change(ic, "_pass2_gate", torch.zeros_like(ic._pass2_gate))
+        block = raw.blocks[0]
+        assert block.drop_path == 0
+        change(block, "drop_path", .2)
+        change(block, "use_value_resid", not block.use_value_resid)
+        change(raw, "use_value_resid", not raw.use_value_resid)
+        b.writer_aux.register_buffer("test_buffer", torch.ones(2))
+        change(b.writer_aux, "test_buffer", b.writer_aux.test_buffer.clone())
+        change(ic, "_mem_corrupt_enabled", not ic._mem_corrupt_enabled)
+        change(ic, "_mem_corrupt_noise_std", ic._mem_corrupt_noise_std + .1)
+        old = key()
+        ic._mem_corrupt_prob_buf.fill_(.25)
+        assert key() != old
+        old = key()
+        b.writer_aux.test_buffer.fill_(2.)
+        assert key() == old
+        change(ic, "_mem_corrupt_prob_buf", ic._mem_corrupt_prob_buf.clone())
+        change(ic, "_g29_causal_ic2_owner_id", id(ic))
+        change(raw, "_g3_qm_return_iter1", True)
+        raw.qm_refiner = torch.nn.Identity()
+        change(raw.qm_refiner, "active_loop_k", 2)
+        change(raw.qm_refiner, "_g3_compile_mode", "reduce-overhead")
+        assert key() in {key()}
+
+
+def test_training_signature_tracks_fov_rope_rebuild_and_cache_storage():
+    from second_opt.vos.attention_3d import set_fov_norm_rope
+
+    raw = tiny()
+    mixer = raw.blocks[0].mixer
+    batch = g._TrainBatch(*g.g62.procedural_batch(1, 64, 1, seed=9))
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), raw) as b, patch.object(torch.cuda, "current_stream"):
+        def tables():
+            grid, device = (4, 3, 3), torch.device("cpu")
+            return mixer._get_rope(grid, device), mixer._get_asym_kv_rope(grid, device)
+
+        before = tables()
+        old = b._training_signature(batch)
+        assert set_fov_norm_rope(raw, True, (48, 48))
+        assert not mixer._rope_tables and not mixer._asym_rope_tables
+        after = tables()
+        assert all(a[0].data_ptr() != z[0].data_ptr() for a, z in zip(before, after, strict=True))
+        assert b._training_signature(batch) != old
+        for cache in (mixer._rope_tables, mixer._asym_rope_tables):
+            old = b._training_signature(batch)
+            key = next(iter(cache))
+            cache[key] = tuple(t.clone() for t in cache[key])
+            assert b._training_signature(batch) != old
+
+
+def test_manual_targets_preserve_hard_and_dual_resolution_plans():
+    from unittest.mock import Mock
+    teacher = ProbeTeacher()
+    teacher.config.d_model = 2048
+    teacher.encode_rgb_stem_2d = Mock()
+    output = ((torch.zeros(1), torch.zeros(1)),) * 2
+    with patch.object(torch.cuda, "synchronize"), patch.object(torch.cuda, "device"), \
+            g.install_g65_stage3_train_accel(teacher, tiny()) as b, \
+            patch.object(torch, "is_autocast_enabled", return_value=True), \
+            patch.object(torch, "get_autocast_dtype", return_value=torch.bfloat16), \
+            patch.object(g.g63a._RGBWindows, "_signature", return_value=("teacher",)), \
+            patch.object(g.g63a, "_engines"), patch.object(g, "_pair", return_value=output) as eager, \
+            patch.object(g, "_Plan", side_effect=lambda *a, pool: Mock(calls={}, replay=Mock(return_value=output))) as make:
+        b.accelerated = b.cuda_graph = True
+        b._window = object()
+
+        def targets(size):
+            frame = torch.zeros(1).expand(1, 16, 3, size, size)
+            b._targets(frame, frame[:, 0, :1], None)
+
+        targets(512)
+        targets(512)
+        assert b._manual.teacher.replay.call_count == 2 and make.call_count == 1
+        b._select_graph("hard")
+        assert b._manual.teacher is None
+        hard = b._current
+        hard.training = object()
+        targets(512)
+        eager.assert_called_once()
+        assert b._current is hard and hard.teacher is hard.signature is None
+        assert hard.training is not None and make.call_count == 1
+
+        # Exercise the actual replay -> commit -> EMA path twice. Manual
+        # calls from EMA must never install a teacher in this hard-only slot.
+        with patch.object(torch.cuda, "current_stream") as stream:
+            plan = hard.training = object.__new__(g._StaticTrainStep)
+            plan.stream, plan.plan, plan.graph = stream(), None, Mock()
+            plan.inputs = g._TrainBatch(None, None, None, hard_gt_only=True)
+            plan.targets, plan.stairs, plan.parameters, plan.grads = (), {}, [], []
+            plan.metrics, plan.norm = torch.ones(len(g._FIELDS)), torch.tensor(1.)
+            hard.warm = g._SINGLE_WARMUP
+            b.ema_callback = lambda: targets(512)
+            opt = b.make_optimizer()
+            for _ in range(2):
+                b._update_on_stream(opt, plan.inputs, None)
+                assert hard.teacher is hard.signature is None
+            assert plan.graph.replay.call_count == 2 and eager.call_count == 3
+            eager.reset_mock()
+        b.retire_ddp_graph()
+        for size in (1024, 512):
+            b._select_graph(size)
+            b._in_update = True
+            targets(size)
+            b._in_update = False
+            b._current.training = object()
+            b._current.warm = 11
+        big, small = b._training_plans.values()
+        snapshot = [(p.teacher, p.signature, p.training, p.warm) for p in (big, small)]
+        targets(1024)
+        assert big.teacher.replay.call_count == 2 and small.teacher.replay.call_count == 1
+        assert b._current is small and tuple(b._training_plans) == (1024, 512)
+        assert snapshot == [(p.teacher, p.signature, p.training, p.warm) for p in (big, small)]
+        assert make.call_count == 3 and eager.call_count == 0
+        b.retire_ddp_graph()
+        targets(512)
+        assert b._manual.teacher is not None
+    assert b._manual.teacher is None
+
+
+@pytest.mark.parametrize("initial", [1, 7])
+def test_capture_restores_reducer_rates_on_error(initial):
+    from unittest.mock import Mock, call
+    from contextlib import ExitStack
+
+    class Wrapper:
+        def __init__(self):
+            self.logger = Mock()
+            self.reducer = Mock()
+
+        def _set_ddp_runtime_logging_sample_rate(self, sample_rate):
+            self.reducer._set_ddp_runtime_logging_sample_rate(sample_rate)
+
+    student, writer = Wrapper(), Wrapper()
+    bridge = Mock(student=student, writer_aux=writer)
+    setter = student._set_ddp_runtime_logging_sample_rate
+    with ExitStack() as stack, patch.object(g, "DDP", Wrapper), patch.object(g, "_capture_graph"):
+        setter(initial)
+        g._GraphDDPLogger.install(stack, student, initial)
+        g._GraphDDPLogger.install(stack, writer)
+        with g._capture_training_graph(bridge, object()):
+            pass
+        student.reducer._set_ddp_runtime_logging_sample_rate.assert_called_with(initial)
+        student.reducer.reset_mock()
+        student._set_ddp_runtime_logging_sample_rate(sample_rate=7)
+        with pytest.raises(RuntimeError, match="capture"):
+            with g._capture_training_graph(bridge, object()):
+                for wrapper in (student, writer):
+                    wrapper.reducer._set_ddp_runtime_logging_sample_rate.assert_called_with(2147483647)
+                raise RuntimeError("capture")
+        assert student.reducer._set_ddp_runtime_logging_sample_rate.call_args_list == [
+            call(7), call(2147483647), call(7)]
+        writer.reducer._set_ddp_runtime_logging_sample_rate.assert_called_with(100)
+    assert setter == student._set_ddp_runtime_logging_sample_rate
+
+
+@pytest.mark.parametrize("hard,absent", [(True, 0.), (False, .25)])
+@pytest.mark.parametrize("chunks,sync", [(1, True), (1, False), (3, True), (4, True)])
+def test_ddp_vote_rejects_mismatched_objective_before_training(hard, absent, chunks, sync):
+    # The simulated peer also runs eager, with KD on and absent KL off.
+    x, p, y = g.g62.procedural_batch(1, 64, 1, seed=23)
+    x, y = (v.repeat(1, chunks, 1, 1, 1) for v in (x, y))
+
+    def peer(bounds, op, group):
+        assert op == dist.ReduceOp.MAX
+        bounds[1] = -(bounds[0] & ~3)
+
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), tiny(), rollout_chunks=chunks,
+                                         cuda_graph=False, absent_mask_kl_weight=absent) as b:
+        assert b._train_stream is None
+        b.student.require_backward_grad_sync = sync
+        with patch.object(g, "DDP", type(b.student)), patch.object(dist, "all_reduce", side_effect=peer) as reduce, \
+                patch.object(g, "_train_step") as train, patch.object(b, "_rollout_step") as rollout:
+            with pytest.raises(RuntimeError, match="retire DDP graphs"):
+                b.train_step(x, p, target_masks=y, optimizer=None, hard_gt_only=hard, step_optimizer=sync)
+            reduce.assert_called_once()
+            train.assert_not_called()
+            rollout.assert_not_called()
+            with pytest.raises(RuntimeError, match="objective layout"):
+                b(x, p, target_masks=y, hard_gt_only=hard)
+        if chunks == 1:
+            batch = g._TrainBatch(x, p, y, hard_gt_only=hard)
+            with patch.object(g, "DDP", type(b.student)), patch.object(dist, "all_reduce", side_effect=peer), \
+                    pytest.raises(RuntimeError, match="objective layout"):
+                g._train_step(b, None, batch, step_optimizer=False)
+
+
+@pytest.mark.parametrize("manual", [False, True])
+def test_noninterleaved_dual_resolution_keeps_captures_until_rope_rebuild(manual):
+    from second_opt.vos.attention_3d import set_fov_norm_rope
+
+    raw = tiny()
+    a, b = (g._TrainBatch(*g.g62.procedural_batch(1, size, 1, seed=9)) for size in (64, 96))
+    with patch.object(torch.cuda, "synchronize"), patch.object(torch.cuda, "current_stream"), \
+            patch.object(torch.cuda, "use_mem_pool"), patch.object(g, "_StaticTrainStep") as capture, \
+            g.install_g65_stage3_train_accel(ProbeTeacher(), raw, hard_gt_only=True, max_graph_shapes=2) as bridge, \
+            patch.object(bridge, "_shared_pool", return_value=object()):
+        opt = bridge.make_optimizer()
+        for batch in (a, b):
+            if manual and batch is b:
+                with torch.no_grad():
+                    bridge(b.frames, b.prompt, target_masks=b.target_masks)
+            for _ in range(g._SINGLE_WARMUP + 1):
+                bridge._select_graph(bridge._training_signature(batch))
+                bridge._update_on_stream(opt, batch, None)
+            assert bridge._training_plan is not None
+        key = bridge._training_signature(a)
+        assert tuple(bridge._training_plans) == (key, bridge._training_signature(b))
+        bridge._select_graph(key)
+        assert tuple(bridge._training_plans) == (bridge._training_signature(b), key)
+        assert bridge._training_plan is not None
+        bridge._update_on_stream(opt, a, None)
+        assert bridge.stats["train_captures"] == capture.call_count == 2
+        assert set_fov_norm_rope(raw, True, (48, 48))
+        bridge._refresh_warmup_keys()
+        assert bridge._training_signature(a) not in bridge._training_plans
+
+
+def test_rollout_warmup_keeps_teacher_windows_outside_student_pool():
+    from contextlib import contextmanager
+
+    events = []
+
+    @contextmanager
+    def use_pool(pool):
+        events.append("enter")
+        yield
+        events.append("exit")
+
+    x, p, y = g.g62.procedural_batch(1, 64, 1, seed=23)
+    batch = g._TrainBatch(x.repeat(1, 3, 1, 1, 1), p, y.repeat(1, 3, 1, 1, 1))
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), tiny(), rollout_chunks=3) as b, \
+            patch.object(b, "_shared_pool", return_value=object()), patch.object(torch.cuda, "use_mem_pool", use_pool):
+        window = b._window_targets
+
+        def targets(*args):
+            events.append("teacher")
+            return window(*args)
+
+        b._rollout_graph = True
+        with patch.object(b, "_window_targets", targets):
+            b._update_on_stream(b.make_optimizer(), batch, None)
+        assert events == ["teacher", "enter", "exit"] * 3
+
+
+@pytest.mark.parametrize("static", [True, False])
+@pytest.mark.parametrize("chunks", [1, 3])
+@pytest.mark.parametrize("brier", [True, False])
+def test_native_q4_ddp_occupancy_participation(static, chunks, brier):
+    if dist.is_initialized():
+        pytest.skip("requires a private reducer")
+    dist.init_process_group("gloo", store=dist.HashStore(), rank=0, world_size=1)
+    try:
+        x, p, y = g.g62.procedural_batch(1, 64, 1, seed=39)
+        x, y = (t.repeat(1, chunks, 1, 1, 1) for t in (x, y))
+        student = g.DDP(tiny(), static_graph=static)
+        g._match_pointwise_grad_strides(student.module)
+        with g.install_g65_stage3_train_accel(ProbeTeacher(), student, rollout_chunks=chunks,
+                                             q4_joint_empty_weight=0., q4_occ_weight=0. if brier else 1.) as b:
+            b.q4.mo_obj_weight = 1. if brier else 0.
+            if brier:
+                b.q4.set_flicker_occ_weight(1.)
+                assert not b._anchors_occupancy()
+                b.q4.set_flicker_occ_weight(0.)
+                assert b._anchors_occupancy()
+                b.q4.set_occ_brier_weight(1.)
+            assert b._anchors_occupancy() == (not brier)
+            bias = student.module.decoder.occ_head[-1].bias
+            opt = b.make_optimizer(lr=1e-3)
+            for hard in (False, True):
+                before = bias.detach().clone()
+                row = b.train_step(x, p, target_masks=y, optimizer=opt, hard_gt_only=hard)
+                student._check_reducer_finalized()
+                assert not row["step_vetoed"]
+                if hard and not brier:
+                    assert bias.grad is None and torch.equal(bias, before)
+                    assert opt.state[bias]["step"] == 1
+                else:
+                    assert bias.grad is not None and bias.grad.abs().item() > 0
+                    assert not torch.equal(bias, before) and opt.state[bias]["step"] == 1 + int(hard)
+    finally:
+        dist.destroy_process_group()
+
+
+def test_native_q4_ddp_votes_distinguish_denominator_packets():
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), tiny()) as b:
+        b.student.require_backward_grad_sync = True
+        b._sync_ddp_denoms = True
+
+        def vote(prompt=0., fixed_lovasz_seed=False, mo_ce_weight=1., mo_compete_weight=.25, mo_obj_weight=1.):
+            b.q4._enable_prompt_recon = bool(prompt)
+            b.q4._fixed_lovasz_seed = fixed_lovasz_seed
+            b.q4.mo_ce_weight = mo_ce_weight
+            b.q4.mo_compete_weight = mo_compete_weight
+            b.q4.mo_obj_weight = mo_obj_weight
+            with patch.object(dist, "all_reduce") as reduce:
+                b._vote_layout(torch.device("cpu"), False)
+            packet = reduce.call_args.args[0]
+            assert packet.dtype == torch.int32 and packet[0] == -packet[1]
+            return packet[0].item()
+
+        default = vote()
+        assert default != vote(fixed_lovasz_seed=True)
+        assert default == vote(mo_ce_weight=0.) == vote(mo_compete_weight=0.)
+        assert len({default, vote(mo_ce_weight=0., mo_compete_weight=0.),
+                    vote(mo_obj_weight=0.), vote(prompt=1.)}) == 4
+
+
+@pytest.mark.parametrize("regime,captures", [
+    ("dynamic", 0), ("annealed", 1), ("initially_zero", 1),
+    ("fixed", 1), ("no_objects", 1),
+])
+def test_dynamic_lovasz_seed_runs_eagerly_without_warmup(simulated_capture, regime, captures):
+    x, p, y = g.g62.procedural_batch(1, 64, 1, seed=9)
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), tiny()) as b, \
+            patch.object(b, "_can_capture", return_value=True), \
+            patch.object(b, "_student_pool", wraps=b._student_pool) as pool:
+        b._train_stream = torch.cuda.current_stream()
+        b.q4.set_lovasz_seed(1337, fixed=regime == "fixed")
+        b.q4.mo_obj_weight = 0. if regime == "no_objects" else 1.
+        b.q4.set_lovasz_weight(0. if regime == "initially_zero" else .35)
+        if regime == "initially_zero":
+            b.q4._enable_lovasz = False
+        if regime == "annealed":
+            b.q4.set_lovasz_weight(0.)
+            assert b.q4._enable_lovasz
+        assert b._lovasz_active() == (regime in ("dynamic", "fixed"))
+        assert b._q4_graph_eligible() == bool(captures)
+        opt = b.make_optimizer()
+        seed = b.q4._py_lov_seed
+        for step in range(1, 6):
+            row = b.train_step(x, p, target_masks=y, optimizer=opt, hard_gt_only=True)
+            assert not row["step_vetoed"]
+            if regime == "dynamic":
+                assert b.q4._py_lov_seed == seed + step
+                assert not b._training_plans and b._warm == b.stats["train_captures"] == 0
+        assert b.stats["train_captures"] == captures
+        assert b.stats["train_replays"] == captures * (5 - g._SINGLE_WARMUP)
+        if regime == "dynamic":
+            pool.assert_not_called()
+            b.q4.set_lovasz_seed(seed, fixed=True)
+            assert b._q4_graph_eligible()
+            b.q4.set_lovasz_seed(seed, fixed=False)
+            b.q4.set_lovasz_weight(0.)
+            assert b._q4_graph_eligible()
+
+
+@pytest.fixture
+def simulated_capture():
+    # Run the actual capture body and gradient publication on CPU.
+    with patch.object(torch.cuda, "synchronize"), patch.object(torch.cuda, "current_stream"), \
+            patch.object(torch.cuda, "use_mem_pool"), patch.object(torch.cuda, "CUDAGraph"), \
+            patch.object(g, "_capture_training_graph"), patch.object(g.Stage3TrainAccelBridge, "_shared_pool"):
+        yield
+
+
+def _hard_batch(chunks):
+    x, p, y = g.g62.procedural_batch(1, 64, 1, seed=9)
+    return g._TrainBatch(x.repeat(1, chunks, 1, 1, 1), p, y.repeat(1, chunks, 1, 1, 1), hard_gt_only=True)
+
+
+@pytest.mark.parametrize("chunks", [1, 4])
+def test_inference_eval_then_graph_training(simulated_capture, chunks):
+    batch = _hard_batch(chunks)
+    raw = tiny()
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), raw, rollout_chunks=chunks) as b, \
+            patch.object(b, "_can_capture", return_value=True):
+        b._rollout_graph = chunks > 1
+        b._train_stream = torch.cuda.current_stream()
+        opt = b.make_optimizer()
+        raw.eval()
+        with torch.inference_mode():
+            raw(batch.frames, batch.prompt)
+            assert raw._last_mid_tap.is_inference()
+            assert raw.mid_corr_block._last_mid_delta_x.is_inference()
+            b.q4._last_empty_top_z = torch.ones(2)
+            raw.extra_tensor = torch.ones(2)
+        raw.train()
+        assert g._norm_attr(raw.extra_tensor)[-1] is None
+        key = b._training_signature(batch)
+        row = b.train_step(*batch[:2], target_masks=batch.target_masks, optimizer=opt, hard_gt_only=True)
+        assert not row["step_vetoed"] and b._warm == 1
+        assert b._lookup_graph(key) is b._current
+        current = b._training_signature(batch)
+        raw._last_mid_tap = raw.mid_corr_block._last_mid_delta_x = b.q4._last_empty_top_z = None
+        assert b._training_signature(batch) == current
+
+
+@pytest.mark.parametrize("chunks", [1, 4])
+def test_per_call_hard_flag_switches_captured_objectives(simulated_capture, chunks):
+    batch = _hard_batch(chunks)
+    batch.target_masks[:, 7::8] = False
+    p = batch.prompt
+    targets = [(torch.full_like(p, -6.), torch.full_like(p[..., 0, 0], -4.))] * 2
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), tiny(), rollout_chunks=chunks,
+                                         absent_mask_kl_weight=.5) as b, \
+            patch.object(b, "_can_capture", return_value=True), patch.object(b, "_targets", return_value=targets), \
+            patch.object(b, "_window_targets", return_value=targets):
+        b._train_stream = torch.cuda.current_stream()
+        b._rollout_graph = chunks > 1
+        opt = torch.optim.SGD(b.trainable_parameters(), lr=0.)
+        flag = torch.tensor(True)
+        plans = {}
+        for hard in (True, False, True, False):
+            flag.fill_(hard)
+            view = batch._replace(hard_gt_only=flag)
+            assert view.hard_gt_only is hard
+            if hard not in plans:
+                b._select_graph(b._training_signature(view))
+                b._current.warm = g._SINGLE_WARMUP
+                if not hard and chunks == 1:
+                    b._current.teacher = targets
+            row = b.train_step(*batch[:2], target_masks=batch.target_masks, optimizer=opt, hard_gt_only=flag)
+            assert (row["mask_kd"].item() == 0) is hard
+            assert b._training_plan is plans.setdefault(hard, b._training_plan)
+        assert plans[True] is not plans[False]
+        assert b.stats["train_captures"] == 2 and b.stats["train_replays"] == 4
+        for invalid in (torch.ones(1), torch.empty((), device="meta")):
+            with _ScalarReads() as trace, pytest.raises(TypeError, match="hard_gt_only"):
+                b(*batch[:2], target_masks=batch.target_masks, hard_gt_only=invalid)
+            assert trace.reads == 0
+
+
+@pytest.mark.parametrize("chunks", [3, 4])
+def test_teacher_window_is_snapshot_at_assignment(simulated_capture, chunks):
+    batch = _hard_batch(chunks)._replace(hard_gt_only=False)
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), tiny(), rollout_chunks=chunks) as b:
+        w = torch.tensor(16)
+        b.teacher_window = w
+        b._select_graph(b._training_signature(batch))
+        w.fill_(24)
+        assert type(b.teacher_window) is int and b.teacher_window == 16
+        assert b._lookup_graph(b._training_signature(batch)) is b._current
+        b.teacher_window = w
+        assert b._lookup_graph(b._training_signature(batch)) is None
+
+
+@pytest.mark.parametrize("chunks", [1, 4])
+@pytest.mark.parametrize("container", [tuple, list])
+def test_conv_sequence_scalars_invalidate_capture(simulated_capture, chunks, container):
+    batch = _hard_batch(chunks)
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), tiny(), rollout_chunks=chunks) as b:
+        b._rollout_graph = chunks > 1
+        conv = b.student.stem.s2_in.conv
+        spacing = torch.tensor(1)
+        conv.padding = conv.dilation = (spacing, spacing) if container is tuple else [1, 1]
+        opt = torch.optim.SGD(b.trainable_parameters(), lr=0.)
+        b._select_graph(b._training_signature(batch))
+        old, _ = b._update_on_stream(opt, batch, None)
+        assert b._lookup_graph(b._training_signature(batch)) is b._current
+        if container is tuple:
+            spacing.fill_(2)
+        else:
+            conv.padding[:] = [2, 2]
+        key = b._training_signature(batch)
+        assert b._lookup_graph(key) is None
+        b._select_graph(key)
+        new, _ = b._update_on_stream(opt, batch, None)
+        assert new[0] != old[0]
+        conv.nested = ((spacing,),)
+        key = b._training_signature(batch)
+        conv.nested = ((torch.tensor(3),),)
+        assert b._training_signature(batch) != key
+        conv.nested = [(spacing,)]
+        assert b._training_signature(batch) != key
+        conv.nested.append({"loop": conv.nested})
+        assert b._training_signature(batch) == b._training_signature(batch)
+
+
+@pytest.mark.parametrize("chunks", [1, 4])
+def test_bridge_calibration_is_snapshot_at_assignment(simulated_capture, chunks):
+    batch = _hard_batch(chunks)._replace(hard_gt_only=False)
+    batch.target_masks[:, 7::8] = False
+    p = batch.prompt
+    targets = [(torch.full_like(p, -6.), torch.full_like(p[..., 0, 0], -4.))] * 2
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), tiny(), rollout_chunks=chunks) as b, \
+            patch.object(b, "_targets", return_value=targets), patch.object(b, "_window_targets", return_value=targets):
+        b._rollout_graph = chunks > 1
+        opt = torch.optim.SGD(b.trainable_parameters(), lr=0.)
+        weight = torch.tensor(0.)
+        b.absent_mask_kl_weight = weight
+        assert type(b.absent_mask_kl_weight) is float
+        for _ in range(g._SINGLE_WARMUP + 1):
+            b._select_graph(b._training_signature(batch))
+            b._current.teacher = targets
+            old, _ = b._update_on_stream(opt, batch, None)
+        assert b._training_plan is not None and old[1] == 0
+        weight.fill_(.5)
+        assert b.absent_mask_kl_weight == 0. and b._training_signature(batch) == b._training_key
+        b.absent_mask_kl_weight = .5
+        key = b._training_signature(batch)
+        assert b._lookup_graph(key) is None
+        b._select_graph(key)
+        b._current.teacher = targets
+        new, _ = b._update_on_stream(opt, batch, None)
+        assert new[1] > 0 and new[0] > old[0]
+
+
+def test_bridge_settings_validate_every_assignment():
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), tiny()) as b:
+        for value in (True, torch.tensor(False), -1., 1e39, float("nan"), float("inf")):
+            with pytest.raises(ValueError, match="absent_mask_kl_weight"):
+                b.absent_mask_kl_weight = value
+        for name in ("hard_gt_only", "unlabeled_kd_gate", "absent_mask_kl_weight"):
+            for value in (torch.ones(1), torch.empty((), device="meta")):
+                with pytest.raises(TypeError, match=name):
+                    setattr(b, name, value)
+            if name != "absent_mask_kl_weight":
+                flag = torch.tensor(True)
+                setattr(b, name, flag)
+                flag.fill_(False)
+                assert getattr(b, name) is True
+        assert b.absent_mask_kl_weight == 0.
+        b._window = type("Window", (), {"mode": b.teacher_mode})()
+        for name, value in dict(teacher_window=24, checkpoint_large_blocks=True,
+                                max_graph_shapes=3, teacher_mode="fp8_fast").items():
+            source = value if isinstance(value, str) else torch.tensor(value)
+            setattr(b, name, source)
+            if torch.is_tensor(source):
+                source.zero_()
+            assert type(getattr(b, name)) is type(value) and getattr(b, name) == value
+            for invalid in (torch.ones(1), torch.empty((), device="meta")):
+                with _ScalarReads() as trace, pytest.raises(TypeError, match=name):
+                    setattr(b, name, invalid)
+                assert trace.reads == 0 and getattr(b, name) == value
+        assert b._window.mode == "fp8_fast" and b._window.stages == g.g63a._MODES["fp8_fast"]
+        assert b._window.stages is not g.g63a._MODES["fp8_fast"]
+
+
+def test_lease_settings_are_validated_once_and_read_only():
+    settings = dict(rollout_chunks=1, use_fp8_staircase=False, ddp_runtime_logging_sample_rate=100,
+                    qm_absent_null_sink=False, gdn2_l5_soft_occ_freeze=False)
+    teacher, raw = ProbeTeacher(), tiny()
+    invalid = (torch.ones(1), torch.empty((), device="meta"))
+    for name in settings:
+        for value in invalid:
+            with _ScalarReads() as trace, pytest.raises(TypeError, match=name):
+                g.install_g65_stage3_train_accel(teacher, raw, **{name: value})
+            assert trace.reads == 0
+    sources = {name: torch.tensor(value) for name, value in settings.items()}
+    with g.install_g65_stage3_train_accel(teacher, raw, **sources) as b:
+        for name, value in settings.items():
+            sources[name].fill_(4 if name == "rollout_chunks" else 2)
+            for replacement in (*invalid, sources[name]):
+                with _ScalarReads() as trace, pytest.raises(AttributeError, match=name):
+                    setattr(b, name, replacement)
+                assert trace.reads == 0 and getattr(b, name) == value
+        assert b._prepare_chunk.keywords["rollout_chunks"] == 1
+        assert b._installed_ablation_keys == ()
+
+
+def test_bridge_q4_read_only_during_use_and_after_close():
+    class UnexpectedAccess:
+        @property
+        def __class__(self):
+            raise AssertionError("replacement was inspected")
+
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), tiny()) as b, \
+            g.install_g65_stage3_train_accel(ProbeTeacher(), tiny()) as other:
+        original = b.q4
+        assert type(original) is g._BridgeQ4 and type(original).__bases__ == (VOSMultiObjLossQ4,)
+        assert "_initializing_q4" not in vars(b)
+        assert other.q4 is not original
+        other.q4.sync_ddp_denoms = True
+        for candidate in (original, other.q4, UnexpectedAccess(), None):
+            with pytest.raises(AttributeError, match="q4 is read-only"):
+                b.q4 = candidate
+            assert b.q4 is original and not original.sync_ddp_denoms and other.q4.sync_ddp_denoms
+    with pytest.raises(AttributeError, match="q4 is read-only"):
+        b.q4 = None
+    assert b.q4 is original
+
+
+def test_q4_initialization_failure_removes_write_access():
+    bridge = object.__new__(g.Stage3TrainAccelBridge)
+    with patch.object(g, "_make_bridge_q4", side_effect=RuntimeError("factory failed")), \
+            pytest.raises(RuntimeError, match="factory failed"):
+        bridge.__init__(ProbeTeacher(), tiny())
+    assert "_initializing_q4" not in vars(bridge)
+    with pytest.raises(AttributeError, match="q4 is read-only"):
+        bridge.q4 = None
+
+
+def test_profile_hook_times_q4_without_replacing_it():
+    profile = g._Profile()
+    masks = torch.ones(1, 64, 2, 8, 8)
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), tiny()) as b, patch.object(profile, "split", return_value=None) as split:
+        original = b.q4
+        with profile.instrument(b):
+            assert b.q4 is original
+            b.q4(masks, masks, return_metrics=False)
+        b.q4(masks, masks, return_metrics=False)
+        split.assert_called_once_with("q4_loss")
+
+
+@pytest.mark.parametrize("kind", ["buffer", "parameter"])
+def test_shared_child_alias_selects_distinct_graph_and_ignores_cycles(simulated_capture, kind):
+    def child(value):
+        module = torch.nn.Module()
+        if kind == "buffer":
+            module.register_buffer("scale", torch.tensor(value))
+        else:
+            module.scale = torch.nn.Parameter(torch.tensor(value), requires_grad=False)
+        return module
+
+    base = torch.nn.Module()
+    base.first, base.second = child(1.), child(2.)
+    base.active = base.first
+    batch = g._TrainBatch(*g.g62.procedural_batch(1, 64, 2, seed=9), hard_gt_only=True)
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), tiny()) as b:
+        b.q4.extra = base
+        base.first.parent = base
+        members = dict(g._iter_named_members(base, "_" + kind + "s"))
+        assert list(members) == ["first.scale", "second.scale", "active.scale"]
+        assert members["active.scale"] is base.first.scale
+        first = b._training_signature(batch)
+        b._select_graph(first)
+        plan = b._current
+        base.active = base.second
+        second = b._training_signature(batch)
+        assert second != first and b._lookup_graph(second) is None
+        b._select_graph(second)
+        assert b._current is not plan and len(b._training_plans) == 2
+        base.active = base.first
+        assert b._lookup_graph(b._training_signature(batch)) is plan
+        base.active.scale.add_(1.)
+        assert b._training_signature(batch) != first
+        del base.first.parent
+
+
+def test_bridge_q4_pickle_in_fresh_process():
+    buf = io.BytesIO()
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), tiny()) as b:
+        b.q4.set_lovasz_seed(torch.tensor(37), fixed=torch.tensor(False))
+        b.q4.set_occ_pos_weight(weight=torch.tensor(7.))
+        torch.save(b.q4, buf)
+    code = """
+import io, sys, torch
+q4 = torch.load(io.BytesIO(sys.stdin.buffer.read()), weights_only=False)
+from gb300_speedup_lab.walnut_h4k4_lab import g65_pr2i_g62_stage3_train_accel_sm103 as g
+assert type(q4) is g._BridgeQ4
+assert q4._py_lov_seed == 37 and q4._fixed_lovasz_seed is False
+assert q4.occ_pos_weight == 7. and q4._buf_occ_pos_weight.item() == 7.
+q4.set_occ_pos_weight(torch.tensor(5.))
+assert q4.occ_pos_weight == 5.
+try:
+    q4.set_occ_pos_weight(torch.ones(1))
+except TypeError:
+    pass
+else:
+    raise AssertionError("unguarded setter")
+"""
+    env = dict(os.environ, PYTHONPATH=os.pathsep.join([str(_SRC), *sys.path]))
+    subprocess.run([sys.executable, "-B", "-c", code], env=env, input=buf.getvalue(), check=True)
+
+
+@pytest.fixture(params=["cpu", "meta", "fake_cuda"] + (["cuda"] if _GPU else []))
+def invalid_control(request):
+    device = request.param
+    if device == "fake_cuda":
+        from torch._subclasses.fake_tensor import FakeTensorMode
+        with FakeTensorMode():
+            return torch.empty((), device="cuda")
+    return torch.ones((1,) if device == "cpu" else (), device=device)
+
+
+def test_lovasz_flags_rejected_before_graph_eligibility_reads():
+    batch = _hard_batch(1)
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), tiny()) as b, patch.object(b, "_can_capture", return_value=True):
+        opt = b.make_optimizer()
+        for name, helper in (("_enable_lovasz", b._lovasz_enabled), ("_fixed_lovasz_seed", b._fixed_lovasz_seed)):
+            for fixed in (False, True):
+                flags = {"_fixed_lovasz_seed": torch.tensor(fixed), name: torch.tensor(1)}
+                with patch.dict(vars(b.q4), flags), _ScalarReads() as trace:
+                    with pytest.raises(TypeError, match=name):
+                        helper()
+                    with pytest.raises(TypeError, match=name):
+                        b._q4_graph_eligible()
+                    with pytest.raises(TypeError, match=name):
+                        b.train_step(*batch[:2], target_masks=batch.target_masks, optimizer=opt, hard_gt_only=True)
+                assert trace.reads == 0
+
+
+def test_all_native_q4_setters_validate_before_conversion(invalid_control):
+    from second_opt.vos.loss_kernels_q4 import _VOS_Q4_SCALAR_FIELDS
+
+    setters = {name for name in dir(VOSMultiObjLossQ4)
+               if name.startswith("set_") and not hasattr(torch.nn.Module, name)}
+    assert len(setters) == 23
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), tiny()) as b:
+        q4 = b.q4
+        before = dict(q4._py_scalars), q4._py_lov_seed
+        controls = {k for k, v in vars(q4).items() if id(type(v)) in g._EXACT_SCALAR_IDS}
+        with _ScalarReads() as trace:
+            for name in setters:
+                with pytest.raises(TypeError, match=name):
+                    getattr(q4, name)(invalid_control)
+                with patch.dict(q4._modules, {"_enable_occ": torch.nn.Identity()}), \
+                        pytest.raises(TypeError, match="_enable_occ"):
+                    getattr(q4, name)(torch.tensor(2))
+            for name in controls | set(_VOS_Q4_SCALAR_FIELDS) | {"_py_scalars", "future_control"}:
+                with pytest.raises(TypeError, match=name):
+                    setattr(q4, name, invalid_control)
+                with patch.dict(vars(q4), {name: invalid_control}), pytest.raises(TypeError, match=name):
+                    b._checked_q4()
+            with pytest.raises(TypeError, match="fixed"):
+                q4.set_lovasz_seed(torch.tensor(999), fixed=invalid_control)
+            with pytest.raises(TypeError, match="weight"):
+                q4.set_lovasz_weight(weight=invalid_control)
+        assert trace.reads == 0 and before == (q4._py_scalars, q4._py_lov_seed)
+
+
+@pytest.mark.parametrize("chunks", [1, 4])
+def test_native_q4_control_validation_before_forward(chunks):
+    batch = _hard_batch(chunks)
+    invalid = torch.empty((), device="meta")
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), tiny(), rollout_chunks=chunks) as b:
+        opt = b.make_optimizer()
+        names = ("sync_ddp_denoms", "_enable_lovasz", "_fixed_lovasz_seed", "_enable_prompt_recon",
+                 "lovasz_num_points", "empty_topk_pixels", "mo_obj_weight")
+        for name in names:
+            with _ScalarReads() as trace, pytest.raises(TypeError, match=name):
+                setattr(b.q4, name, invalid)
+            assert trace.reads == 0
+            with patch.dict(vars(b.q4), {name: invalid}), _ScalarReads() as trace:
+                with pytest.raises(TypeError, match=name):
+                    b._training_signature(batch)
+                with pytest.raises(TypeError, match=name):
+                    b.train_step(*batch[:2], target_masks=batch.target_masks, optimizer=opt, hard_gt_only=True)
+            assert trace.reads == 0
+
+
+def _inject_control(q4, fields, **values):
+    # Simulate corrupted storage independently of assignment/mutation guards.
+    if fields is q4._py_scalars:
+        fields = g._Q4_SCALARS[q4]
+    return patch.dict(fields, values)
+
+
+@pytest.mark.parametrize("storage", ["attrs", "_buffers", "_parameters", "_modules", "_py_scalars"])
+def test_q4_controls_and_overrides_checked_in_every_storage_map(storage):
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), tiny()) as b:
+        q4 = b.q4
+        fields = vars(q4) if storage == "attrs" else getattr(q4, storage)
+        child = torch.nn.Identity()
+        seed = torch.tensor(42)
+        set_seed = q4.set_lovasz_seed  # Keep the native method even when its name is shadowed.
+        for name, value in (("_enable_occ", child), ("training", 1), ("_fixed_lovasz_seed", torch.tensor(1)),
+                            ("mo_obj_weight", child), ("occ_weight", torch.tensor(1j)),
+                            ("_base_v1", child), ("loss_version", "v1"), ("_py_scalars", []),
+                            ("_device_scalar", child), ("set_late", child), ("set_lovasz_seed", child)):
+            with _ScalarReads() as trace:
+                with pytest.raises(TypeError, match=name):
+                    setattr(q4, name, value)
+                with _inject_control(q4, fields, **{name: value}):
+                    with pytest.raises(TypeError, match=name):
+                        b._checked_q4()
+                    with pytest.raises(TypeError, match=name):
+                        set_seed(seed)
+                    with pytest.raises(TypeError, match=name):
+                        q4.mo_ce_weight = seed
+            assert trace.reads == 0
+
+
+def test_q4_rejects_mutable_and_nonreal_controls_before_conversion():
+    class Margin(float, torch.nn.Module):
+        def __init__(self, value):
+            torch.nn.Module.__init__(self)
+
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), tiny()) as b:
+        q4 = b.q4
+        for value in (np.array(0.), np.ones(2), [], {}, object(), 1j, torch.tensor(1j), "1", None,
+                      np.timedelta64(1, "D"), np.datetime64("2026-01-01"), Margin(12.)):
+            with _ScalarReads() as trace:
+                for name in ("mo_compete_margin", "mo_obj_weight", "occ_weight"):
+                    with pytest.raises(TypeError, match=name):
+                        setattr(q4, name, value)
+                    with patch.dict(vars(q4), {name: value}), pytest.raises(TypeError, match=name):
+                        b._checked_q4()
+                with pytest.raises(TypeError, match="_py_scalars"):
+                    q4._py_scalars = dict(q4._py_scalars, occ_weight=value)
+                with pytest.raises(TypeError, match="set_occ_pos_weight"):
+                    q4.set_occ_pos_weight(value)
+            assert trace.reads == 0
+        assert "mo_compete_margin" not in q4._modules
+        with patch.dict(q4._modules, mo_compete_margin=Margin(12.)), pytest.raises(TypeError, match="mo_compete_margin"):
+            b._checked_q4()
+
+
+def test_q4_rejects_spoofed_types_without_accessing_class_or_mapping_methods():
+    from unittest.mock import MagicMock
+
+    class Spoof(torch.nn.Identity):
+        @property
+        def __class__(self):
+            torch.tensor(1).item()
+            return bool
+
+    class UnsafeDict(dict):
+        def items(self):
+            pytest.fail("untrusted mapping inspected")
+
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), tiny()) as b:
+        q4 = b.q4
+        spoof = Spoof()
+        mock = MagicMock(spec=bool)
+        with _ScalarReads() as trace:
+            assert g._norm_attr(spoof) is NotImplemented
+            for name in ("_enable_occ", "mo_obj_weight", "loss_version", "set_late", "_py_scalars"):
+                with pytest.raises(TypeError, match=name):
+                    setattr(q4, name, spoof)
+            for name in ("teacher_mode", "checkpoint_large_blocks", "veto_norm_max"):
+                with pytest.raises(TypeError, match=name):
+                    setattr(b, name, spoof)
+            for fields in (vars(q4), q4._buffers, q4._parameters, q4._modules, q4._py_scalars):
+                for value in (spoof, mock):
+                    with _inject_control(q4, fields, _enable_occ=value), pytest.raises(TypeError, match="_enable_occ"):
+                        b._occ_inactive()
+            for name in ("_buffers", "_parameters", "_modules", "_py_scalars"):
+                with patch.dict(vars(q4), {name: UnsafeDict()}), pytest.raises(TypeError):
+                    b._checked_q4()
+        assert trace.reads == 0
+
+
+def test_q4_registered_controls_rejected_before_seed_or_ddp_updates():
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), tiny()) as b:
+        q4 = b.q4
+        seed = q4._py_lov_seed, q4._buf_lov_seed.clone()
+        flag = torch.tensor(True)
+        with _ScalarReads() as trace:
+            for value in (torch.nn.Parameter(flag, requires_grad=False), torch.nn.Buffer(flag)):
+                for name in ("sync_ddp_denoms", "_fixed_lovasz_seed", "mo_obj_weight", "occ_weight"):
+                    with pytest.raises(TypeError, match=name):
+                        setattr(q4, name, value)
+                    with patch.dict(vars(q4), {name: value}), pytest.raises(TypeError, match=name):
+                        b._checked_q4()
+            for fields in (q4._buffers, q4._parameters, q4._modules):
+                with patch.dict(fields, _fixed_lovasz_seed=flag), pytest.raises(TypeError, match="_fixed_lovasz_seed"):
+                    q4.set_lovasz_seed(torch.tensor(123), fixed=False)
+                with patch.dict(fields, mo_compete_margin=torch.tensor(1.)), pytest.raises(TypeError, match="margin"):
+                    b._checked_q4()
+                with patch.object(b, "_sync_ddp_denoms", True), patch.dict(fields, sync_ddp_denoms=flag), \
+                        pytest.raises(TypeError, match="sync_ddp_denoms"):
+                    _ = b.q4
+        assert trace.reads == 0
+        assert q4._py_lov_seed == seed[0] and torch.equal(q4._buf_lov_seed, seed[1])
+
+
+def test_metaclass_equality_cannot_admit_controls_or_storage():
+    class SpoofType(type):
+        def __eq__(cls, other):
+            torch.tensor(1).item()
+            return True
+
+        def __getattribute__(cls, name):
+            if name == "__mro__":
+                pytest.fail("untrusted MRO lookup")
+            return super().__getattribute__(name)
+
+    class Spoof(float, torch.nn.Module, metaclass=SpoofType):
+        def __init__(self, value):
+            torch.nn.Module.__init__(self)
+
+        @property
+        def __class__(self):
+            torch.tensor(1).item()
+            return float
+
+    class SpoofMap(dict, metaclass=SpoofType):
+        def items(self):
+            pytest.fail("untrusted mapping inspected")
+
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), tiny()) as b:
+        q4 = b.q4
+        spoof = Spoof(1.)
+        with _ScalarReads() as trace:
+            assert g._norm_attr(spoof) is NotImplemented
+            for name in ("mo_compete_margin", "mo_prompt_ce_scale", "empty_topk_pixels", "_enable_occ"):
+                with pytest.raises(TypeError, match=name):
+                    setattr(q4, name, spoof)
+                assert name not in q4._modules
+            with pytest.raises(TypeError):
+                q4.set_occ_focal_gamma(spoof)
+            with patch.dict(vars(q4), _buffers=SpoofMap()), pytest.raises(TypeError):
+                b._checked_q4()
+        assert trace.reads == 0
+
+
+def test_q4_scalar_map_is_locked_and_native_updates_stay_coherent():
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), tiny(), q4_occ_weight=1., q4_joint_empty_weight=0.) as b:
+        q4 = b.q4
+        scalars = q4._py_scalars
+        packed = q4._buf_w8.clone()
+        for name, value in (("_py_scalars", dict(scalars, occ_weight=0.)), ("_buffers_ready", False),
+                            ("_py_distractor_topk_pixels", 7)):
+            with pytest.raises(TypeError, match=name):
+                setattr(q4, name, value)
+            with pytest.raises(TypeError, match=name):
+                delattr(q4, name)
+        assert type(scalars) is g._ReadOnlyScalars and "_owned_py_scalars" not in vars(q4)
+        with pytest.raises(TypeError):
+            scalars["occ_weight"] = 0.
+        with pytest.raises(TypeError):
+            del scalars["occ_weight"]
+        with pytest.raises(TypeError):
+            dict.update(scalars, occ_weight=0.)
+        with pytest.raises(TypeError):
+            dict.__setitem__(scalars, "occ_weight", 0.)
+        with pytest.raises(TypeError):
+            scalars._owner = weakref.ref(q4)
+        with pytest.raises(TypeError):
+            del scalars._owner
+        for replacement in (MappingProxyType(scalars.copy()), g._ReadOnlyScalars(q4)):
+            with patch.dict(vars(q4), _py_scalars=replacement), pytest.raises(TypeError, match="_py_scalars"):
+                b._checked_q4()
+        with pytest.raises(TypeError, match="deepcopy"):
+            copy.copy(q4)
+        assert q4._py_scalars is scalars and not b._occ_inactive()
+        assert torch.equal(packed, q4._buf_w8) and q4.occ_weight == q4._buf_occ_weight.item() == 1.
+
+        class CheckLocked(torch.utils._python_dispatch.TorchDispatchMode):
+            def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+                with pytest.raises(TypeError):
+                    dict.update(q4._py_scalars, occ_weight=42.)
+                return func(*args, **(kwargs or {}))
+
+        with CheckLocked():
+            q4.occ_weight = 0.
+        assert b._occ_inactive() and q4._buf_w8[7].item() == q4._buf_occ_weight.item() == 0.
+        q4.set_lovasz_weight(.5)
+        assert scalars["lovasz_weight"] == q4._buf_w8[1].item() == .5
+        assert scalars is q4._py_scalars
+
+
+def test_q4_reflected_operations_only_expose_disposable_dicts():
+    class Change:
+        def __eq__(self, other):
+            other.update(occ_weight=0.)
+            return False
+
+        __ne__ = __ror__ = __eq__
+
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), tiny(), q4_joint_empty_weight=0.) as b:
+        q4 = b.q4
+        scalars = q4._py_scalars
+        assert not hasattr(scalars, "_backing")
+        assert type(iter(scalars)) is type(iter(()))
+        assert (scalars == Change()) is False
+        assert (scalars != Change()) is False
+        assert (scalars | Change()) is False
+        for snapshot in (scalars.copy(), scalars | {}, {} | scalars):
+            snapshot["occ_weight"] = 0.
+        assert b._checked_q4() is q4 and not b._occ_inactive()
+        assert q4.occ_weight == scalars["occ_weight"] == q4._buf_w8[7].item() == 1.
+
+
+def test_q4_roundtrips_isolate_scalar_storage_flags_and_buffers():
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), tiny()) as b:
+        q4 = b.q4
+        assert not q4._enable_occ_brier
+        for clone in (copy.deepcopy(q4), pickle.loads(pickle.dumps(q4))):
+            assert clone._py_scalars is g._Q4_PROXIES[clone]
+            assert g._Q4_SCALARS[clone] is not g._Q4_SCALARS[q4]
+            clone.set_occ_brier_weight(.75)
+            clone.occ_weight = .5
+            assert clone._enable_occ_brier and clone.occ_brier_weight == clone._buf_occ_brier_weight.item() == .75
+            assert clone.occ_weight == clone._buf_w8[7].item() == .5
+            assert not q4._enable_occ_brier and q4.occ_weight == q4._buf_w8[7].item() == 1.
+
+
+def test_native_buffer_conversions_and_setters_preserve_dtypes():
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), tiny()) as b:
+        q4 = b.q4
+        before = dict(q4.named_buffers())
+        assert len(before) == 56
+        for convert in (q4.half, q4.bfloat16, q4.double, lambda: q4.to(dtype=torch.float16)):
+            with pytest.raises(TypeError, match="_buf_"):
+                convert()
+            assert all(q4._buffers[k] is v for k, v in before.items())
+        q4.to("cpu")
+        for name, buf in before.items():
+            dtype = {"_buf_lov_seed": torch.int64, "_buf_distractor_topk_pixels": torch.int32}.get(name, torch.float32)
+            assert buf.dtype is dtype
+            with patch.dict(q4._buffers, {name: buf.half()}), _ScalarReads() as trace:
+                with pytest.raises(TypeError, match=name):
+                    b._checked_q4()
+                with pytest.raises(TypeError, match=name):
+                    q4.set_lovasz_weight(torch.tensor(100000.))
+                assert trace.reads == 0
+        q4.set_lovasz_weight(100000.)
+        assert q4._buf_w8[1].item() == q4.lovasz_weight == 100000.
+
+
+def test_q4_rejects_float32_underflow_before_changing_occupancy():
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), tiny(), q4_joint_empty_weight=0.) as b:
+        q4 = b.q4
+        with pytest.raises(ValueError, match="occ_weight underflows to zero in float32"):
+            q4.occ_weight = 1e-60
+        with pytest.raises(ValueError, match="mo_compete_margin underflows"):
+            q4.mo_compete_margin = -1e-60
+        with pytest.raises(ValueError, match="set_lovasz_weight underflows"):
+            q4.set_lovasz_weight(torch.tensor(1e-60, dtype=torch.float64))
+        assert q4.occ_weight == q4._buf_w8[7].item() == 1. and not b._occ_inactive()
+        q4.occ_weight = float(np.finfo(np.float32).smallest_subnormal)
+        assert q4._buf_w8[7].item() == q4.occ_weight > 0.
+        q4.occ_weight = 0.
+        assert b._occ_inactive()
+
+
+def test_native_probability_domains_and_dynamic_seed_boundary():
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), tiny()) as b:
+        q4 = b.q4
+        for name in ("dice_eps", "scale_area_min", "scale_area_max", "scale_area_ref", "scale_area_beta",
+                     "ohem_top_frac", "ohem_max_frac", "ohem_min_pixels", "distractor_min_pixels"):
+            with pytest.raises(ValueError, match=name):
+                setattr(q4, name, 0)
+        for name in ("ohem_top_frac", "ohem_max_frac", "distractor_topk_blend", "tversky_alpha",
+                     "tversky_beta", "focal_alpha", "ohem_label_smoothing"):
+            with pytest.raises(ValueError, match=name):
+                setattr(q4, name, torch.tensor(4.))
+            with _inject_control(q4, q4._py_scalars, **{name: 1.01}), pytest.raises(ValueError, match=name):
+                b._checked_q4()
+        with pytest.raises(ValueError, match="ohem_label_smoothing"):
+            q4.ohem_label_smoothing = 1.
+        with pytest.raises(ValueError, match="ohem_label_smoothing"):
+            q4.ohem_label_smoothing = 1. - 1e-12
+        with pytest.raises(ValueError, match="dice_eps"):
+            q4.dice_eps = 1e-100
+        with pytest.raises(ValueError, match="set_ohem_top_frac"):
+            q4.set_ohem_top_frac(0.)
+        q4.ohem_label_smoothing = 0.
+        q4.ohem_min_pixels = 1
+        q4.ohem_max_frac = 1.
+        q4.set_ohem_top_frac(.0001)
+        for seed in (-2**62 - 1, 2**62, 2**63 - 1):
+            with pytest.raises(ValueError, match="set_lovasz_seed"):
+                q4.set_lovasz_seed(seed, fixed=False)
+        assert q4._fixed_lovasz_seed
+        q4.set_lovasz_seed(2**62 - 1, fixed=False)
+        batch = _hard_batch(1)
+        row = b.train_step(*batch[:2], target_masks=batch.target_masks, hard_gt_only=True, optimizer=b.make_optimizer())
+        assert not row["step_vetoed"] and q4._py_lov_seed == 0
+
+
+def test_native_setters_check_destination_before_any_write():
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), tiny()) as b:
+        q4 = b.q4
+        q4.set_lovasz_seed(1337, fixed=True)
+        q4.set_distractor_topk_pixels(2)
+        scalars = dict(q4._py_scalars)
+        buffers = {k: v.clone() for k, v in q4.named_buffers()}
+        setters = [name for name in dir(VOSMultiObjLossQ4) if g._native_setter(name)]
+        assert len(setters) == 23
+        for name in setters:
+            setter = getattr(q4, name)
+            key = next(iter(inspect.signature(setter).parameters))
+            options = {}
+            if name == "set_lovasz_seed":
+                bad = (2**63, -2**63 - 1, np.uint64(2**63 + 7))
+                tensor = torch.tensor(2**63, dtype=torch.uint64)
+                options = {"fixed": torch.tensor(False)}
+            elif name == "set_distractor_topk_pixels":
+                bad = (2**31, -2**31 - 1)
+                tensor = torch.tensor(2**31)
+            else:
+                bad = (math.nan, math.inf, 1e39, -1e39, int(torch.finfo(torch.float32).max) + 1, torch.tensor(True))
+                tensor = torch.tensor(1e39, dtype=torch.float64)
+            with _ScalarReads() as trace:
+                for value in bad:
+                    with pytest.raises(ValueError, match=name):
+                        setter(value, **options)
+                    with pytest.raises(ValueError, match=name):
+                        setter(**{key: value}, **options)
+            assert trace.reads == 0
+            with pytest.raises(ValueError, match=name):
+                setter(tensor, **options)
+            assert q4._py_scalars == scalars and q4._py_lov_seed == 1337 and q4._fixed_lovasz_seed
+            assert q4.distractor_topk_pixels == 2
+            assert all(torch.equal(v, buffers[k]) for k, v in q4.named_buffers())
+        q4.set_lovasz_seed(-2**62)
+        q4.set_distractor_topk_pixels(2**31 - 1)
+        q4.set_proto_margin_same(-torch.finfo(torch.float32).max)
+        q4.set_lovasz_weight(-1.)
+        assert q4._buf_lov_seed.item() == -2**62 and q4._buf_distractor_topk_pixels.item() == 2**31 - 1
+        assert q4.proto_margin_same == -torch.finfo(torch.float32).max and q4.lovasz_weight == 0.
+
+
+def test_live_q4_integer_and_float_domains_and_tensor_preflight():
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), tiny()) as b:
+        q4 = b.q4
+        integers = ("empty_topk_pixels", "lovasz_num_points", "boundary_radius", "ohem_min_pixels",
+                    "distractor_guard_radius", "flicker_guard_radius", "distractor_topk_pixels", "_py_lov_seed")
+        with _ScalarReads() as trace:
+            for name in integers:
+                for value in (True, np.bool_(False), 5., np.float32(8.), torch.tensor(False), torch.tensor(5.)):
+                    with pytest.raises(TypeError, match=name):
+                        setattr(q4, name, value)
+                with pytest.raises(ValueError, match=name):
+                    setattr(q4, name, 2**63 if name == "_py_lov_seed" else -1)
+            for name in ("empty_topk_pixels", "lovasz_num_points"):
+                with pytest.raises(ValueError, match=name):
+                    setattr(q4, name, 0)
+            for setter in (q4.set_distractor_topk_pixels, q4.set_lovasz_seed):
+                for value in (True, 3., torch.tensor(3.)):
+                    with pytest.raises(TypeError):
+                        setter(value)
+            for name in ("mo_compete_margin", "mo_prompt_ce_scale", "ohem_max_frac", "occ_focal_gamma"):
+                for value in (math.nan, math.inf, -1e39, np.bool_(False), torch.tensor(True)):
+                    with pytest.raises(ValueError, match=name):
+                        setattr(q4, name, value)
+                if name != "mo_compete_margin":
+                    with pytest.raises(ValueError, match=name):
+                        setattr(q4, name, -1.)
+        assert trace.reads == 0
+        for fields in (vars(q4), q4._py_scalars):
+            for name, value in (("empty_topk_pixels", 0), ("mo_compete_margin", math.nan),
+                                ("occ_focal_gamma", -1.), ("ohem_max_frac", math.inf)):
+                with _inject_control(q4, fields, **{name: torch.tensor(value)}), pytest.raises(ValueError, match=name):
+                    b._checked_q4()
+        q4.mo_compete_margin = -1.
+        q4.lovasz_num_points = np.int32(8)
+        q4.empty_topk_pixels = torch.tensor(5)
+        assert b._checked_q4().mo_compete_margin == -1.
+        assert type(q4.lovasz_num_points) is type(q4.empty_topk_pixels) is int
+
+
+def test_q4_live_weights_reject_invalid_values_before_mutation():
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), tiny(), q4_occ_weight=1.) as b:
+        q4 = b.q4
+        q4.set_lovasz_seed(42, fixed=False)
+        q4.set_lovasz_weight(.35)
+        scalars = q4._py_scalars
+        before = scalars.copy()
+        buffers = {k: v.clone() for k, v in q4._buffers.items() if k in ("_buf_occ_weight", "_buf_lovasz_weight", "_buf_w8")}
+        invalid = (math.nan, math.inf, np.float16(math.inf), 1e39, True, np.bool_(False), torch.tensor(True))
+        for value in (*invalid, -1., torch.tensor(-1.)):
+            for name in ("occ_weight", "lovasz_weight", "mo_obj_weight"):
+                with pytest.raises(ValueError, match=name):
+                    setattr(q4, name, value)
+                with patch.dict(vars(q4), {name: value}), pytest.raises(ValueError, match=name):
+                    b._q4_graph_eligible()
+            with pytest.raises(TypeError, match="_py_scalars"):
+                q4._py_scalars = dict(scalars, occ_weight=value)
+            with _inject_control(q4, scalars, occ_weight=value), pytest.raises(ValueError, match="occ_weight"):
+                b._occ_inactive()
+        for value in invalid:
+            with _ScalarReads() as trace:
+                with pytest.raises(ValueError, match="lovasz_weight"):
+                    q4.set_lovasz_weight(value)
+                with pytest.raises(ValueError, match="lovasz_weight"):
+                    q4.set_lovasz_weight(weight=value)
+                with pytest.raises(ValueError, match="occ_weight"):
+                    q4.occ_weight = value
+            assert trace.reads == 0
+        assert q4._py_scalars is scalars and scalars == before
+        assert all(torch.equal(q4._buffers[k], v) for k, v in buffers.items())
+        assert not b._q4_graph_eligible()
+
+
+def test_q4_tensor_weights_are_read_only_after_all_controls_pass_preflight():
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), tiny()) as b:
+        q4 = b.q4
+        mixed = dict(q4._py_scalars, occ_weight=torch.tensor(-1.), late=torch.ones(2))
+        with _ScalarReads() as trace:
+            with pytest.raises(TypeError, match="_py_scalars"):
+                q4._py_scalars = mixed
+            with _inject_control(q4, q4._py_scalars, **mixed), pytest.raises(TypeError, match="late"):
+                b._checked_q4()
+        assert trace.reads == 0
+
+
+def test_q4_helpers_validate_even_short_circuited_controls_without_reads():
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), tiny()) as b:
+        b.student.require_backward_grad_sync = True
+        q4 = b.q4
+        helpers = (b._lovasz_enabled, b._lovasz_active, b._fixed_lovasz_seed, b._q4_graph_eligible,
+                   b._occ_inactive, lambda: b._vote_layout(torch.device("cpu"), False))
+        bad = torch.ones(2)
+        flags = ("_enable_lovasz", "_fixed_lovasz_seed", "_enable_occ", "_enable_joint_empty",
+                 "_enable_occ_brier", "_enable_flicker_occ", "sync_ddp_denoms", "_enable_prompt_recon")
+        for name, value in [(key, torch.tensor(1)) for key in flags] + [("occ_weight", bad), ("lovasz_weight", bad)]:
+            for weight in (0., torch.tensor(1.)):
+                controls = {"mo_obj_weight": weight, "_enable_lovasz": torch.tensor(False), name: value}
+                with patch.dict(vars(q4), controls), _ScalarReads() as trace:
+                    for helper in helpers:
+                        with pytest.raises(TypeError, match=name):
+                            helper()
+                assert trace.reads == 0
+
+
+@pytest.mark.parametrize("chunks", [1, 4])
+@pytest.mark.parametrize("mixed", [False, True])
+def test_manual_occupancy_supervision_survives_annealing(chunks, mixed):
+    batch = _hard_batch(chunks)
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), tiny(), rollout_chunks=chunks,
+                                         q4_occ_weight=1., q4_joint_empty_weight=0.) as b:
+        b.q4.occ_weight = 0.
+        assert b.q4._enable_occ and b._occ_inactive()
+        opt = b.make_optimizer(lr=1e-3)
+        bias = b.student.decoder.occ_head[-1].bias
+        before = bias.detach().clone()
+        b.zero_grad()
+        for i in range(1 if mixed else 2):
+            out = b(*batch[:2], target_masks=batch.target_masks, hard_gt_only=True)
+            loss = out.loss
+            if i == 0:
+                loss = loss + torch.nn.functional.binary_cross_entropy_with_logits(
+                    out.occ_logits, torch.ones_like(out.occ_logits))
+            (loss / 2).backward()
+        assert bias.grad.item() < 0 and b._pending_manual
+        if mixed:
+            b.train_step(*batch[:2], target_masks=batch.target_masks, hard_gt_only=True,
+                         optimizer=opt, zero_grad=False, loss_scale=.5)
+        else:
+            b.finish_step(opt)
+        assert not b._pending_manual and bias.grad.item() < 0
+        assert not b.step_vetoed and opt.state[bias]["step"] == 1 and bias.item() > before.item()
+
+
+@pytest.mark.parametrize("chunks", [1, 4])
+def test_dense_inactive_occupancy_commit_has_no_scalar_reads(chunks):
+    batch = _hard_batch(chunks)
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), tiny(), rollout_chunks=chunks) as b:
+        b.q4.occ_weight = 0.
+        opt = b.make_optimizer(fused=True)
+        commit = b._commit
+
+        def checked(*args, **kwargs):
+            assert not b._pending_manual
+            with _ScalarReads() as trace:
+                commit(*args, **kwargs)
+            assert trace.reads == 0
+
+        with patch.object(b, "_commit", checked):
+            b.train_step(*batch[:2], target_masks=batch.target_masks, hard_gt_only=True, optimizer=opt)
+        assert all(p.grad is None for p in b.student.decoder.occ_head.parameters())
+
+
+@pytest.mark.parametrize("chunks", [1, 4])
+def test_hook_occupancy_gradients_survive_removal_before_commit(chunks):
+    batch = _hard_batch(chunks)
+
+    def add_occ(module, args, kwargs, output):
+        return output[0] + kwargs["occ_logits"].mean(), output[1]
+
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), tiny(), rollout_chunks=chunks,
+                                         q4_occ_weight=0., q4_joint_empty_weight=0.) as b:
+        assert b._occ_inactive()
+        bias = b.student.decoder.occ_head[-1].bias
+        opt = b.make_optimizer(lr=1e-3)
+        kwargs = dict(target_masks=batch.target_masks, optimizer=opt, hard_gt_only=True)
+        with b.q4.register_forward_hook(add_occ, with_kwargs=True):
+            assert not b._q4_graph_eligible()
+            b.train_step(*batch[:2], **kwargs, step_optimizer=False)
+        assert b._pending_hooks and bias.grad.abs().item() > 0
+        row = b.train_step(*batch[:2], **kwargs, zero_grad=False)
+        assert not row["step_vetoed"] and not b._pending_hooks
+        assert bias.grad.abs().item() > 0 and opt.state[bias]["step"] == 1
+
+
+@pytest.mark.parametrize("chunks", [1, 4])
+def test_annealed_occupancy_matches_static_ddp(chunks):
+    if dist.is_initialized():
+        pytest.skip("requires a private reducer")
+    batch = _hard_batch(chunks)
+
+    def run(ddp):
+        torch.manual_seed(65)
+        raw = tiny()
+        student = g.DDP(raw, static_graph=True) if ddp else raw
+        g._match_pointwise_grad_strides(raw)
+        with g.install_g65_stage3_train_accel(ProbeTeacher(), student, rollout_chunks=chunks,
+                                             q4_occ_weight=1., q4_joint_empty_weight=0.) as b:
+            opt = b.make_optimizer(lr=1e-3)
+            head = raw.decoder.occ_head
+            bias = head[-1].bias
+
+            def step(**kwargs):
+                row = b.train_step(*batch[:2], target_masks=batch.target_masks, optimizer=opt,
+                                   hard_gt_only=True, **kwargs)
+                assert not row["step_vetoed"]
+                if ddp:
+                    student._check_reducer_finalized()
+
+            step()
+            assert bias.grad.abs().item() > 0 and opt.state[bias]["step"] == 1
+            before = bias.detach().clone()
+            b.q4.occ_weight = 0.
+            assert b.q4._enable_occ and b._occ_inactive() and b._anchors_occupancy() == ddp
+            step()
+            assert all(p.grad is None for p in head.parameters())
+            result = bias.grad, opt.state[bias]["step"].item(), (bias - before).item()
+
+            # A later inactive microbatch must preserve earlier occupancy work.
+            b.q4.occ_weight = 1.
+            step(step_optimizer=False)
+            b.q4.occ_weight = 0.
+            step(zero_grad=False)
+            assert bias.grad.abs().item() > 0 and opt.state[bias]["step"] == 2
+            return result
+
+    standalone = run(False)
+    dist.init_process_group("gloo", store=dist.HashStore(), rank=0, world_size=1)
+    try:
+        assert run(True) == standalone == (None, 1, 0.)
+    finally:
+        dist.destroy_process_group()
+
+
+def test_ddp_wrapper_parameter_and_global_hooks_block_capture():
+    if dist.is_initialized():
+        pytest.skip("requires a private reducer")
+    dist.init_process_group("gloo", store=dist.HashStore(), rank=0, world_size=1)
+    try:
+        with g.install_g65_stage3_train_accel(ProbeTeacher(), g.DDP(tiny(), static_graph=True)) as b:
+            assert b._q4_graph_eligible()
+            for root in (b.student, b.writer_aux):
+                assert type(root) is g.DDP
+                for module in (root, root.module):
+                    for register in (module.register_forward_pre_hook, module.register_forward_hook,
+                                     module.register_full_backward_pre_hook, module.register_full_backward_hook):
+                        with register(lambda *_: None):
+                            assert not b._q4_graph_eligible()
+                        assert b._q4_graph_eligible()
+                parameter = next(p for p in root.parameters() if p.requires_grad)
+                for register in (parameter.register_hook, parameter.register_post_accumulate_grad_hook):
+                    with register(lambda *_: None):
+                        assert not b._q4_graph_eligible()
+                    assert b._q4_graph_eligible()
+            hooks = torch.nn.modules.module
+            for register in (hooks.register_module_forward_hook, hooks.register_module_forward_pre_hook,
+                             hooks.register_module_full_backward_hook, hooks.register_module_full_backward_pre_hook):
+                with register(lambda *_: None):
+                    assert not b._q4_graph_eligible()
+                assert b._q4_graph_eligible()
+    finally:
+        dist.destroy_process_group()
+
+
+def test_ddp_buffer_and_builtin_hooks_invalidate_plans(simulated_capture):
+    if dist.is_initialized():
+        pytest.skip("requires a private reducer")
+    dist.init_process_group("gloo", store=dist.HashStore(), rank=0, world_size=1)
+    try:
+        student = g.DDP(tiny(), static_graph=True)
+        with g.install_g65_stage3_train_accel(ProbeTeacher(), student) as b:
+            batch = _hard_batch(1)
+            before = b._training_signature(batch, for_capture=True)
+            assert before is not None and b._q4_graph_eligible()
+            for root in (student, b.writer_aux):
+                root._register_buffer_comm_hook(None, lambda *_: None)
+                assert not b._q4_graph_eligible()
+                assert b._training_signature(batch, for_capture=True) is None
+                assert b._training_signature(batch) != before
+                del root.buffer_hook
+                assert b._q4_graph_eligible() and b._training_signature(batch) == before
+            b.writer_aux._register_builtin_comm_hook(dist.BuiltinCommHookType.FP16_COMPRESS)
+            assert not b.writer_aux._comm_hooks and not b._q4_graph_eligible()
+            assert b._training_signature(batch, for_capture=True) is None
+            assert b._training_signature(batch) != before
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.parametrize("static", [True, False])
+def test_ddp_comm_hooks_block_capture_and_preserve_anchor_gradients(static):
+    if dist.is_initialized():
+        pytest.skip("requires a private reducer")
+
+    def add_gradient(targets, bucket):
+        for param, grad in zip(bucket.parameters(), bucket.gradients(), strict=True):
+            if any(param is target for target in targets):
+                grad.fill_(1.)
+        future = torch.futures.Future()
+        future.set_result(bucket.buffer())
+        return future
+
+    dist.init_process_group("gloo", store=dist.HashStore(), rank=0, world_size=1)
+    try:
+        student = g.DDP(tiny(), static_graph=static)
+        with g.install_g65_stage3_train_accel(ProbeTeacher(), student, q4_occ_weight=0.,
+                                             q4_joint_empty_weight=0.) as b:
+            assert b._q4_graph_eligible() and b._occ_inactive()
+            for root in (student, b.writer_aux):
+                with patch.object(root, "_comm_hook", add_gradient, create=True):
+                    assert not b._q4_graph_eligible()
+                with patch.object(root, "_comm_hooks", [(add_gradient, None)]):
+                    assert not b._q4_graph_eligible()
+            assert b._q4_graph_eligible()
+            head = student.module.decoder.occ_head
+            anchors = [(head, head[-1].bias)]
+            if not static:
+                anchors.append((b._anchored_aux, next(b._anchored_aux.parameters())))
+            student.register_comm_hook([p for _, p in anchors], add_gradient)
+            writer = next(b.writer_aux.parameters())
+            b.writer_aux.register_comm_hook((writer,), add_gradient)
+            assert not b._q4_graph_eligible()
+            batch = _hard_batch(1)
+            opt = b.make_optimizer()
+            row = b.train_step(*batch[:2], target_masks=batch.target_masks, optimizer=opt, hard_gt_only=True)
+            assert not row["step_vetoed"]
+            for module, target in [*anchors, (b.writer_aux, writer)]:
+                assert target.grad.abs().sum() > 0 and opt.state[target]["step"] == 1
+                assert all(p.grad is None for p in module.parameters() if p is not target)
+    finally:
+        dist.destroy_process_group()
+
+
+def test_manual_aux_loss_survives_dynamic_ddp_commit():
+    if dist.is_initialized():
+        pytest.skip("requires a private reducer")
+    dist.init_process_group("gloo", store=dist.HashStore(), rank=0, world_size=1)
+    try:
+        student = g.DDP(tiny(), static_graph=False)
+        with g.install_g65_stage3_train_accel(ProbeTeacher(), student) as b:
+            batch = _hard_batch(1)
+            opt = b.make_optimizer()
+            aux = next(b._anchored_aux.parameters())
+            out = b(*batch[:2], target_masks=batch.target_masks)
+            (out.loss + .001 * aux.sum()).backward()
+            b.finish_step(opt)
+            assert not b.step_vetoed and aux.grad.abs().sum() > 0 and opt.state[aux]["step"] == 1
+    finally:
+        dist.destroy_process_group()
+
+
+def test_preexisting_teacher_hooks_block_capture_until_removed():
+    teacher = ProbeTeacher()
+    forward = teacher.register_forward_hook(lambda *_: None)
+    backward = teacher.scale.register_hook(lambda grad: grad)
+    with g.install_g65_stage3_train_accel(teacher, tiny()) as b:
+        assert not b._q4_graph_eligible()
+        forward.remove()
+        assert not b._q4_graph_eligible()
+        backward.remove()
+        assert b._q4_graph_eligible()
+        with teacher.anchor_tok.register_forward_pre_hook(lambda *_: None):
+            assert not b._q4_graph_eligible()
+
+
+def test_mro_and_class_descriptors_never_run_in_control_or_policy_checks():
+    class Meta(type):
+        @property
+        def __mro__(cls):
+            pytest.fail("metaclass MRO descriptor ran")
+
+        @property
+        def __dict__(cls):
+            pytest.fail("metaclass dictionary descriptor ran")
+
+    class Policy(metaclass=Meta):
+        @property
+        def __class__(self):
+            pytest.fail("instance class descriptor ran")
+
+        def __float__(self):
+            pytest.fail("numeric conversion ran")
+
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), tiny()) as b:
+        value = Policy()
+        for field in b.q4._scalar_fields:
+            with pytest.raises(TypeError, match=field):
+                setattr(b.q4, field, value)
+        vars(b.student)["policy"] = value
+        b.student.policy_cache = {"nested": [value]}
+        assert b._module_signature() != b._module_signature()
+
+
+def test_policy_dataclass_types_immutable_scalars_and_mutable_containers():
+    @dataclass
+    class Required:
+        dim: int
+
+    @dataclass
+    class First:
+        mode: int = 1
+
+    @dataclass
+    class Second:
+        mode: int = 1
+
+    class Backend(Enum):
+        A = 1
+        B = 2
+
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), tiny()) as b:
+        block = b.student.blocks[0]
+        block.policy = [Required, First, Required(2), Backend.A, Decimal("1.2"), Fraction(2, 3), frozenset((1, 2))]
+        for i, value in enumerate((Second, Required(3), Backend.B, Decimal("1.3"), Fraction(3, 4), frozenset()), 1):
+            old = b._module_signature()
+            assert old == b._module_signature()
+            block.policy[i] = value
+            assert old != b._module_signature()
+        for seq in (bytearray(2), memoryview(bytearray(2)), array.array("f", [0., 1.]), deque([0, 1])):
+            block.table = seq
+            old = b._module_signature()
+            assert old == b._module_signature()
+            seq[0] = 9
+            assert old != b._module_signature()
+
+
+def test_stateful_numeric_subclasses_and_frozen_parameters_invalidate_plans(simulated_capture):
+    batch = _hard_batch(1)
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), tiny()) as b:
+        block = b.student.blocks[0]
+        for base in (float, int):
+            class Rate(base):
+                def __float__(self):
+                    return self.effective
+
+            block.drop_path = Rate(0)
+            block.drop_path.effective = 0.
+            key = b._training_signature(batch)
+            b._select_graph(key)
+            assert b._training_signature(batch, for_capture=True) is None
+            block.drop_path.effective = .65
+            assert b._lookup_graph(b._training_signature(batch)) is None
+        block.drop_path = torch.nn.Parameter(torch.tensor(0.), requires_grad=False)
+        old = b._training_signature(batch)
+        assert old == b._training_signature(batch)
+        block.drop_path.fill_(.65)
+        assert old != b._training_signature(batch)
+        block.schedule = torch.nn.Parameter(torch.zeros(2), requires_grad=False)
+        old = b._training_signature(batch)
+        block.schedule.add_(1.)
+        assert old != b._training_signature(batch)
+
+
+def test_unregistered_singleton_cpu_policy_tracks_unversioned_writes(simulated_capture):
+    batch = _hard_batch(1)
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), tiny()) as b:
+        block = b.student.blocks[0]
+        values = np.array([.1], dtype=np.float32)
+        block.drop_path = torch.from_numpy(values)
+        assert "drop_path" in vars(block)
+        old = b._training_signature(batch, for_capture=True)
+        values[0] = .65
+        updated = b._training_signature(batch, for_capture=True)
+        assert old is not None and updated != old
+        block.drop_path.add_(0.)
+        assert updated != b._training_signature(batch, for_capture=True)
+        with torch.inference_mode():
+            block.drop_path = torch.tensor([[.1]])
+            old = b._training_signature(batch, for_capture=True)
+            block.drop_path.fill_(.65)
+            assert old is not None and old != b._training_signature(batch, for_capture=True)
+
+
+def test_singleton_buffers_and_frozen_parameters_track_versions_and_cpu_values(simulated_capture):
+    batch = _hard_batch(1)
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), tiny()) as b:
+        block = b.student.blocks[0]
+        del block.drop_path
+        block.register_buffer("drop_path", torch.tensor([.1]))
+        block.rate = torch.nn.Parameter(torch.ones(1, 1), requires_grad=False)
+        b.q4.rate = torch.nn.Parameter(torch.ones(1), requires_grad=False)
+        for t in (block.drop_path, block.rate, b.q4.rate):
+            old = b._training_signature(batch)
+            t.add_(0.)  # version only
+            updated = b._training_signature(batch)
+            assert old != updated
+            t.data.fill_(.65)  # value only
+            assert updated != b._training_signature(batch)
+        with torch.inference_mode():
+            block.drop_path = torch.tensor([.1])
+            old = b._training_signature(batch)
+            block.drop_path.fill_(.65)
+            assert old != b._training_signature(batch)
+
+
+def test_complex_cpu_scalars_distinguish_both_components(simulated_capture):
+    batch = _hard_batch(1)
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), tiny()) as b:
+        b.student.phase = torch.tensor(1+2j)
+        b.student.register_buffer("phase_buf", torch.tensor(1+2j))
+        b.student.phase_param = torch.nn.Parameter(torch.tensor(1+2j), requires_grad=False)
+        for value in (b.student.phase, b.student.phase_buf, b.student.phase_param):
+            assert g._norm_attr(value) == ("cpu0", "torch.complex64", ("c", 1., 2.))
+            for new in (1+3j, 4+3j):
+                old = b._training_signature(batch)
+                value.data.fill_(new)
+                assert old != b._training_signature(batch)
+
+
+def test_registered_tensor_subclasses_block_capture_before_storage_reads(simulated_capture):
+    class Policy:
+        def data_ptr(self):
+            pytest.fail("read opaque storage")
+
+    class Tensor(Policy, torch.Tensor):
+        pass
+
+    class Parameter(Policy, torch.nn.Parameter):
+        pass
+
+    class Buffer(Policy, torch.nn.Buffer):
+        pass
+
+    batch = _hard_batch(1)
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), tiny()) as b:
+        for module in (b.student.blocks[0], b.writer_aux):
+            for cls in (Parameter, Tensor, Buffer):
+                value = torch.Tensor._make_subclass(cls, torch.ones(1), False)
+                if cls is Parameter:
+                    module.register_parameter("rate", value)
+                else:
+                    module.register_buffer("rate", value)
+                assert b._module_signature(for_capture=True) is None
+                assert b._training_signature(batch, for_capture=True) is None
+                assert b._training_signature(batch) != b._training_signature(batch)
+                del module.rate
+
+
+def test_subclass_policies_are_opaque_before_dataclass_or_container_inspection():
+    class Rate(np.float32):
+        def __float__(self):
+            return self.effective
+
+    class Threshold(float):
+        def __le__(self, other):
+            return self.effective <= other
+
+    @dataclass(init=False)
+    class Schedule(float):
+        pass
+
+    class Rates(dict):
+        def items(self):
+            pytest.fail("inspected a dict subclass")
+
+    class Plain(float):
+        pass
+
+    @dataclass
+    class Box:
+        base: float = .1
+
+        def __float__(self):
+            return self.effective
+
+    class Mode(Enum):
+        LOW = .1
+
+        def __float__(self):
+            return self.effective
+
+    class Descriptor:
+        @property
+        def __dataclass_fields__(self):
+            pytest.fail("bound dataclass metadata descriptor")
+
+    comparisons = [type("Compare", (), {op: lambda self, other: self.flag})()
+                   for op in ("__lt__", "__le__", "__gt__", "__ge__")]
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), tiny()) as b:
+        block = b.student.blocks[0]
+        assert b._module_signature(for_capture=True) is not None
+        for value in (Rate(.1), Threshold(.1), Schedule(.1), Plain(.1), Rates(),
+                      Box(), Mode.LOW, Descriptor(), *comparisons):
+            block.drop_path = value
+            assert b._module_signature(for_capture=True) is None
+            assert b._module_signature() != b._module_signature()
+
+
+def test_student_policy_snapshots_extended_scalars_and_mutable_arrays(simulated_capture):
+    batch = _hard_batch(1)
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), tiny()) as b:
+        block = b.student.blocks[0]
+        for make in (float, np.longdouble, np.array):
+            block.drop_path = make(0.)
+            block.schedule = ([make(0.)],)
+            key = b._training_signature(batch)
+            b._select_graph(key)
+            if make is np.array:
+                block.drop_path[...] = .65
+            else:
+                block.drop_path = make(.65)
+            assert b._lookup_graph(b._training_signature(batch)) is None
+            block.drop_path = make(0.)
+            assert b._training_signature(batch) == key
+            block.schedule[0][0] = make(.65)
+            assert b._lookup_graph(b._training_signature(batch)) is None
+
+
+@pytest.mark.parametrize("pre", [False, True])
+def test_forward_hooks_guard_graph_selection_except_profiling(simulated_capture, pre):
+    batch = _hard_batch(1)
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), tiny()) as b:
+        key = b._training_signature(batch)
+        b._select_graph(key)
+        with g._Profile().instrument(b):
+            assert b._q4_graph_eligible() and b._training_signature(batch) == key
+            for module in (b.q4, b.student.blocks[0], b.student.mid_corr_block.mid_q_norm):
+                register = module.register_forward_pre_hook if pre else module.register_forward_hook
+                with register(lambda *_: None):
+                    assert not b._q4_graph_eligible()
+                    assert b._lookup_graph(b._training_signature(batch)) is None
+                assert b._q4_graph_eligible() and b._training_signature(batch) == key
+
+
+@pytest.mark.parametrize("chunks", [1, 4])
+def test_numpy_student_policy_invalidates_capture(simulated_capture, chunks):
+    import numpy as np
+
+    batch = _hard_batch(chunks)
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), tiny(), rollout_chunks=chunks) as b:
+        b._rollout_graph = chunks > 1
+        block = b.student.blocks[0]
+        block.drop_path = np.float32(0.)
+        block.mixer.use_3d_rope = np.bool_(True)
+        opt = torch.optim.SGD(b.trainable_parameters(), lr=0.)
+        for _ in range(g._SINGLE_WARMUP + 1):
+            b._select_graph(b._training_signature(batch))
+            b._update_on_stream(opt, batch, None)
+        assert b._training_plan is not None
+        assert b._training_signature(batch) == b._training_key
+        block.drop_path = np.float32(.5)
+        assert b._lookup_graph(b._training_signature(batch)) is None
+        block.drop_path = 0.
+        assert b._training_signature(batch) == b._training_key
+        block.mixer.use_3d_rope = np.bool_(False)
+        assert b._lookup_graph(b._training_signature(batch)) is None
+
+
+@pytest.mark.parametrize("parameter", [False, True])
+def test_optional_loss_schedule_retains_identity(parameter):
+    scale = torch.tensor(1.)
+    if parameter:
+        scale = torch.nn.Parameter(scale, requires_grad=False)
+    batch = g._TrainBatch(*g.g62.procedural_batch(1, 64, 2, seed=9), hard_gt_only=True)
+    masks = torch.ones(1, 64, 2, 8, 8)
+
+    def native():
+        logits = torch.zeros(1, 64, 2, requires_grad=True)
+        loss, _ = criterion(masks, masks, occ_logits=logits, return_metrics=False)
+        loss = loss * criterion.scale
+        return loss.item(), torch.autograd.grad(loss, logits)[0].sum().item()
+
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), tiny()) as b, patch.object(torch.cuda, "current_stream"):
+        criterion = b.q4
+        with _ScalarReads() as trace:
+            criterion.scale = scale
+        assert trace.reads == 0 and criterion.scale is scale
+        if parameter:
+            assert criterion._parameters["scale"] is scale
+        key = b._training_signature(batch)
+        low = native()
+        assert low[0] > 0 and low[1] != 0
+        scale.fill_(2.)
+        assert b._training_signature(batch) != key
+        high = native()
+        assert high == pytest.approx(tuple(2 * v for v in low))
+    assert type(criterion) is g._BridgeQ4 and criterion.scale is scale
+    assert native() == pytest.approx(high)
+    scale.fill_(1.)
+    assert native() == pytest.approx(low)
+
+
+def test_custom_registered_vectors_and_transient_tensors():
+    batch = _hard_batch(1)
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), tiny()) as b, patch.object(torch.cuda, "current_stream"):
+        multi = b.q4
+        multi.register_buffer("class_weights", torch.ones(2))
+        multi._last_custom = torch.ones(2)
+        multi._buf_custom = torch.ones(2)
+        multi.offsets = torch.nn.Parameter(torch.zeros(2), requires_grad=False)
+        key = b._training_signature(batch)
+        multi.class_weights = multi.class_weights.clone()
+        assert b._training_signature(batch) != key
+        assert multi._buffers["class_weights"] is multi.class_weights
+        assert multi._parameters["offsets"] is multi.offsets
+        row = b.train_step(*batch[:2], target_masks=batch.target_masks, optimizer=b.make_optimizer(),
+                           hard_gt_only=True)
+        assert not row["step_vetoed"]
+
+
+def test_unregistered_tensor_signature_uses_value_or_metadata():
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), tiny()) as b, patch.object(torch.cuda, "current_stream"):
+        batch = _hard_batch(1)
+        for obj in (b.q4, b.student.blocks[0]):
+            obj.schedule = torch.tensor(.5)
+            key = b._training_signature(batch)
+            obj.schedule = obj.schedule.clone()
+            assert b._training_signature(batch) == key
+            obj.schedule.fill_(1.)
+            assert b._training_signature(batch) != key
+            if obj is b.q4:
+                with _ScalarReads() as trace:
+                    for invalid in (torch.ones(2), torch.empty((), device="meta")):
+                        with pytest.raises(TypeError, match="schedule"):
+                            obj.schedule = invalid
+                assert trace.reads == 0
+            # Non-scalar Q4 storage belongs to the kernel buffer namespace.
+            obj._buf_schedule = torch.ones(2)
+            key = b._training_signature(batch)
+            obj._buf_schedule.add_(1.)
+            assert b._training_signature(batch) != key
+            obj._buf_schedule = torch.empty((), device="meta")
+            assert b._training_signature(batch) != key
+
+
+@pytest.mark.parametrize("chunks", [1, 4])
+def test_lovasz_reactivation_matches_eager_seeds(simulated_capture, chunks):
+    from second_opt.vos import loss_kernels_q4 as native
+
+    batch = _hard_batch(chunks)
+
+    def run(capture):
+        with g.install_g65_stage3_train_accel(ProbeTeacher(), tiny(), rollout_chunks=chunks) as b, \
+                patch.object(b, "_can_capture", return_value=capture):
+            b._rollout_graph = chunks > 1
+            b._train_stream = torch.cuda.current_stream()
+            b.q4.set_lovasz_seed(1337, fixed=False)
+            b.q4.set_lovasz_weight(.35)
+            b.q4.set_lovasz_weight(0.)
+            opt = torch.optim.SGD(b.trainable_parameters(), lr=0.)
+
+            def step():
+                row = b.train_step(*batch[:2], target_masks=batch.target_masks, optimizer=opt, hard_gt_only=True)
+                assert not row["step_vetoed"]
+                return b.q4._py_lov_seed
+
+            seeds = [step() for _ in range(5)]
+            replays = (5 - g._SINGLE_WARMUP) if capture else 0
+            assert b.stats["train_replays"] == replays
+            b.q4.set_lovasz_weight(.35)
+            with patch.object(native, "_exec_pixel_core_fwd", wraps=native._exec_pixel_core_fwd) as core:
+                seeds.append(step())
+            assert b.stats["train_replays"] == replays
+            return seeds, [call.kwargs["lov_seed_i"] for call in core.call_args_list]
+
+    eager = run(False)
+    assert eager == ([1337 + i * chunks for i in range(1, 7)],
+                     list(range(1338 + 5 * chunks, 1338 + 6 * chunks)))
+    assert run(True) == eager
+
+
+@pytest.mark.parametrize("chunks", [1, 4])
+def test_interior_dlpack_grad_survives_retirement(simulated_capture, chunks):
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), tiny(), rollout_chunks=chunks) as b:
+        batch = _hard_batch(chunks)
+        b._rollout_graph = chunks > 1
+        b._select_graph(b._training_signature(batch))
+        b._current.warm = g._SINGLE_WARMUP
+        b._update_on_stream(b.make_optimizer(), batch, None)
+        target = b.student.gamma_in
+        source = next(p.grad for p in b.trainable_parameters() if p.grad is not None
+                      and p.grad.is_contiguous() and p.grad.numel() >= target.numel() + 7)
+        alias = torch.from_dlpack(source.flatten()[7:7 + target.numel()].view_as(target))
+        assert alias.data_ptr() == source.data_ptr() + 7 * source.element_size()
+        b.zero_grad()
+        target.grad = alias
+        assert b._has_live_pooled_grads() and b._owns_grad_storage(target)
+        b.retire_ddp_graph()
+        assert target.grad.data_ptr() != alias.data_ptr() and torch.equal(target.grad, alias)
+
+
+@pytest.mark.parametrize("retire", ["close", "retire_ddp_graph"])
+@pytest.mark.parametrize("static", [False, True])
+@pytest.mark.parametrize("chunks", [1, 3])
+def test_retirement_relocates_only_published_pool_grads(simulated_capture, retire, static, chunks):
+    batch = _hard_batch(chunks)
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), tiny(), rollout_chunks=chunks) as b:
+        b._rollout_graph = chunks > 1
+        b._select_graph(b._training_signature(batch))
+        b._current.warm = g._SINGLE_WARMUP if static else 0
+        b._update_on_stream(b.make_optimizer(), batch, None)
+        assert (b._training_plan is not None) == static
+        grads = [(p, weakref.ref(p.grad), p.grad.untyped_storage().data_ptr(), p.grad.clone())
+                 for p in b.trainable.parameters() if p.grad is not None]
+        assert len(grads) > 2
+        first = grads[0][0]
+        replacement = first.grad = first.grad.clone()
+        for p, ref, ptr, _ in grads[1::2]:
+            p.grad = p.grad.detach()
+            assert p.grad is not ref() and p.grad.untyped_storage().data_ptr() == ptr
+        assert b._has_live_pooled_grads()
+        getattr(b, retire)()
+        gc.collect()
+        assert not b._pooled_grad_storages and first.grad is replacement
+        for p, ref, ptr, expected in grads:
+            assert ref() is None and p.grad.untyped_storage().data_ptr() != ptr
+            assert torch.equal(p.grad, expected)
+
+
+@pytest.mark.parametrize("retire", ["close", "retire_ddp_graph"])
+@pytest.mark.parametrize("chunks", [1, 4])
+def test_retirement_in_inference_mode_keeps_grads_mutable(simulated_capture, retire, chunks):
+    batch = _hard_batch(chunks)
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), tiny(), rollout_chunks=chunks) as b:
+        b._rollout_graph = chunks > 1
+        b._select_graph(b._training_signature(batch))
+        b._current.warm = g._SINGLE_WARMUP
+        opt = b.make_optimizer()
+        b._update_on_stream(opt, batch, None)
+        params = [p for p in b.trainable.parameters() if p.grad is not None]
+        assert params and b._has_live_pooled_grads()
+        with torch.inference_mode():
+            getattr(b, retire)()
+        assert all(not p.grad.is_inference() for p in params)
+        opt.zero_grad(set_to_none=False)
+        assert torch.nn.utils.clip_grad_norm_(params, 1.) == 0.
+
+
+@pytest.mark.parametrize("failure", ["backward", "clip"])
+@pytest.mark.parametrize("static", [False, True])
+@pytest.mark.parametrize("chunks,retire", [(1, "retire_ddp_graph"), (4, "close")])
+def test_interrupted_pooled_update_retires_grads(simulated_capture, failure, static, chunks, retire):
+    def abort(*args):
+        raise RuntimeError("injected " + failure)
+
+    batch = _hard_batch(chunks)
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), tiny(), rollout_chunks=chunks) as b:
+        b._rollout_graph = chunks > 1
+        b._select_graph(b._training_signature(batch))
+        b._current.warm = g._SINGLE_WARMUP if static else 0
+        hook = (next(b.trainable_parameters()).register_post_accumulate_grad_hook(abort)
+                if failure == "backward" else patch.object(torch.nn.utils, "clip_grad_norm_", abort))
+        with hook, pytest.raises(RuntimeError, match="injected " + failure):
+            b._update_on_stream(b.make_optimizer(), batch, None)
+        assert b._pending_metrics is None and not b._pool_live
+        published = [(p, p.grad.untyped_storage().data_ptr()) for p in b.trainable.parameters() if p.grad is not None]
+        assert published and set(b._pooled_grad_storages) == {
+            (ptr, ptr + p.grad.untyped_storage().nbytes()) for p, ptr in published}
+        getattr(b, retire)()
+        assert not b._pooled_grad_storages
+        assert all(p.grad.untyped_storage().data_ptr() != ptr for p, ptr in published)
+
+
+def _exercise_warmup_caches(b, pool, device, monkeypatch):
+    from second_opt.vos import corr_kernels, hyena_nd as hyena, loss_kernels_q4 as q4
+    from second_opt.vos.sm103_speedups import gluon_nvfp4_hyena_sm103 as gluon
+    from second_opt.vos import attention_3d, metrics, nvfp4_mlp, nvfp4_qkv
+    from gb300_speedup_lab.walnut_h4k4_lab import g29_128m_fp8_staircase_and_fast_teacher_v2_sm103 as g29
+
+    tables = []
+    for module, names in (
+        (g29, ("_DFT_MATS_CACHE",)), (corr_kernels, ("_COORD_CACHE",)),
+        (hyena, ("_DFT_CACHE", "_SPATIAL_2D_DFT_CACHE", "_CONV1D_T_DIAG_CACHE",
+                 "_W10_DFT1D_TABLE_CACHE", "_W10_PHASE_TABLE_CACHE")),
+        (gluon, ("_GLUON_HYENA_DFT_CACHE", "_GLUON_EMPTY_SENTINELS")),
+        (nvfp4_mlp, ("_RHT16_MAT_CACHE", "_RHT64_BF16_CACHE", "_GPU_SR_SEED_BUFS")),
+        (nvfp4_qkv, ("_EMPTY_SENTINELS",)),
+        (attention_3d, ("_CUDNN_CONST_SCALARS_CACHE", "_CUDNN_DEV_SCRATCH_CACHE")),
+        (metrics, ("_DISK_KERNEL_TORCH_CACHE",)), (q4, ("_DUMMY_CACHE", "_ONES_CACHE")),
+    ):
+        for name in names:
+            monkeypatch.setattr(module, name, {})
+            tables.append(getattr(module, name))
+    b.teacher.anchor_tok._grid_cache = {}
+    tables.extend((b.teacher.anchor_tok._grid_cache, b.q4._zero_distractor_cache))
+    old = torch.ones(1, device=device)
+    monkeypatch.setattr(q4, "_SCRATCH_CACHE", g.OrderedDict(old=old))
+    monkeypatch.setattr(gluon, "_GLUON_Q64_DESC_CACHE", {"old": (old, None)})
+    b._current.warm = 1  # Lazy tables may first appear on later warmups.
+    with b._student_pool(pool):
+        g29.get_dft_mats(device, 64)
+        corr_kernels._get_norm_coords_2d(8, 8, device)
+        hyena._get_temporal_dft_tables(8, 8, 16, 0, 16, 16, 0, 0, device)
+        hyena._get_spatial_2d_dft_tables(8, 8, 16, 16, 0, 0, 8, 8, device)
+        hyena._get_conv1d_t_diag_proj(8, True, device)
+        hyena._w10_get_1d_dft_tables(8, 8, 16, 0, device)
+        hyena._w10_get_cufft_bwd_phase(16, 16, 0, 0, device)
+        for table in tables[7:]:
+            table["new"] = torch.arange(8, device=device)
+        q4._get_scratch("pc_tile_stats", (1024,), torch.float32, device, 0)
+        gluon._GLUON_Q64_DESC_CACHE["new"] = (old.clone(), object())
+        assert all(tables) and len(q4._SCRATCH_CACHE) == 2
+        originals = [x for x in torch.utils._pytree.tree_leaves(tables) if torch.is_tensor(x)]
+    assert list(q4._SCRATCH_CACHE) == ["old"] and q4._SCRATCH_CACHE["old"] is old
+    assert list(gluon._GLUON_Q64_DESC_CACHE) == ["old"] and gluon._GLUON_Q64_DESC_CACHE["old"][0] is old
+    moved = [x for x in torch.utils._pytree.tree_leaves(tables) if torch.is_tensor(x)]
+    assert {x.data_ptr() for x in originals}.isdisjoint(x.data_ptr() for x in moved)
+    for x, y in zip(originals, moved, strict=True):
+        assert torch.equal(x, y)
+    if device.type == "cuda":
+        segments = pool.snapshot(include_traces=False)
+
+        def pooled(t):
+            return any(s["address"] <= t.data_ptr() < s["address"] + s["total_size"] for s in segments)
+
+        assert all(map(pooled, originals)) and not any(map(pooled, moved))
+    return moved
+
+
+def test_late_warmup_evacuates_persistent_caches_and_discards_scratch(monkeypatch):
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), tiny(), rollout_chunks=3) as b, \
+            patch.object(torch.cuda, "use_mem_pool"):
+        _exercise_warmup_caches(b, object(), torch.device("cpu"), monkeypatch)
+
+
+@pytest.mark.skipif(not _GPU, reason="GB300 required")
+@pytest.mark.parametrize("retire", ["_drop_graph", "close"])
+def test_gpu1_pool_cache_integrity_and_release(monkeypatch, retire):
+    device, _ = g._gpu1()
+    size = 32 * 1024**2
+    with torch.cuda.stream(torch.cuda.Stream(device=device)), g.install_g65_stage3_train_accel(
+            ProbeTeacher().to(device), tiny().to(device), rollout_chunks=3) as b:
+        b.cuda_graph = True
+        b._select_graph("first")
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, pool=b._shared_pool().id, stream=torch.cuda.current_stream()):
+            scratch = torch.ones(size, device=device, dtype=torch.uint8)
+            live = scratch.clone()
+            del scratch
+        b._current.training = (graph, live)
+        b._select_graph("second")
+        tables = _exercise_warmup_caches(b, b._shared_pool(), device, monkeypatch)
+        expected = [x.clone() for x in tables]
+        graph.replay()
+        assert all(torch.equal(x, y) for x, y in zip(tables, expected, strict=True))
+        assert live.amin().item() == 1
+        del graph, live
+        torch.cuda.synchronize()
+        allocated, reserved = torch.cuda.memory_allocated(), torch.cuda.memory_reserved()
+        getattr(b, retire)()
+        torch.cuda.synchronize()
+        assert b._graph_pool is None
+        assert allocated - torch.cuda.memory_allocated() >= size
+        assert reserved - torch.cuda.memory_reserved() >= size
+
+
+@pytest.mark.parametrize("rollout", [False, True])
+@pytest.mark.parametrize("warm", [0, 1, g._SINGLE_WARMUP])
+@pytest.mark.parametrize("swap", [None, "trainable", "bridge", "dlpack", "dlpack_bridge"])
+def test_live_student_commit_isolates_reentrant_teacher(rollout, warm, swap):
+    from unittest.mock import Mock
+
+    teacher = ProbeTeacher()
+    teacher.config.d_model = 2048
+    teacher.encode_rgb_stem_2d = Mock()
+    frame = torch.zeros(1).expand(1, 16, 3, 512, 512)
+    output = ((torch.zeros(1), torch.zeros(1)),) * 2
+    resident = Mock(calls={}, replay=Mock(return_value=output))
+    with patch.object(torch.cuda, "synchronize"), patch.object(torch.cuda, "device"), \
+            g.install_g65_stage3_train_accel(teacher, tiny(), rollout_chunks=4 if rollout else 1) as b, \
+            patch.object(torch.cuda, "current_stream") as stream, \
+            patch.object(torch, "is_autocast_enabled", return_value=True), \
+            patch.object(torch, "get_autocast_dtype", return_value=torch.bfloat16), \
+            patch.object(g.g63a._RGBWindows, "_signature", return_value=("teacher",)), \
+            patch.object(g.g63a, "_engines"), patch.object(g, "_pair", return_value=output) as eager, \
+            patch.object(g, "_Plan", return_value=resident):
+        b.accelerated = b.cuda_graph = True
+        b._window = object()
+
+        def diagnostic(*args):
+            b._targets(frame, frame[:, 0, :1], None)
+
+        def overwrite(inputs):
+            shared.fill_(9.)
+            return output
+
+        first, second = b.student.gamma_in, b.student.patch_embed.prompt_frame_emb
+
+        def check_post_step():
+            if swap:
+                left, right = first.grad.detach(), second.grad.detach()
+                if swap.startswith("dlpack"):
+                    left, right = torch.from_dlpack(left), torch.from_dlpack(right)
+                    assert left.untyped_storage() is not first.grad.untyped_storage()
+                if swap != "dlpack":
+                    if swap.endswith("bridge"):
+                        b.zero_grad()
+                    else:
+                        b.trainable.zero_grad(set_to_none=True)
+                    assert not b._has_live_pooled_grads()
+                first.grad, second.grad = right, left
+                assert b._owns_grad_storage(first) and b._owns_grad_storage(second)
+            else:
+                for p in b.trainable.parameters():
+                    if p.grad is not None:
+                        p.grad = p.grad.detach()
+            independent = next(p for p in b.trainable.parameters() if p is not first and p is not second)
+            replacement = independent.grad = torch.ones_like(independent)
+            assert not b._owns_grad_storage(independent)
+            published = [(p, p.grad.clone()) for p in b.trainable.parameters()
+                         if p.grad is not None and p is not independent]
+            assert published and not b._pool_live and b._has_live_pooled_grads()
+            # Keep the published storages alive so CPU clones cannot reuse their addresses.
+            pooled = [p.grad.untyped_storage() for p, _ in published]
+            addresses = {storage.data_ptr() for storage in pooled}
+            diagnostic()
+            assert eager.call_count == 3 and resident.replay.call_count == 1
+            assert all(torch.equal(p.grad, expected) for p, expected in published)
+            b.retire_ddp_graph()
+            assert independent.grad is replacement
+            assert all(torch.equal(p.grad, expected) and p.grad.untyped_storage().data_ptr() not in addresses
+                       for p, expected in published)
+
+        x, p, y = g.g62.procedural_batch(1, 64, 1, seed=9)
+        chunks = b.rollout_chunks
+        batch = g._TrainBatch(x.repeat(1, chunks, 1, 1, 1), p, y.repeat(1, chunks, 1, 1, 1))
+        b._select_graph(b._training_signature(batch))
+        b._in_update = True
+        diagnostic()
+        b._in_update = False
+        batch = batch._replace(hard_gt_only=True)
+        b._select_graph(b._training_signature(batch))
+        b._current.warm = warm
+        b._rollout_graph = rollout
+        if warm < g._SINGLE_WARMUP:
+            opt = torch.optim.SGD(b.trainable_parameters(), lr=.01)
+            opt.register_step_pre_hook(diagnostic)
+            b.ema_callback = diagnostic
+            materialize = g._metrics
+
+            def checked_metrics(out, norm):
+                assert b._pool_live
+                return materialize(out, norm)
+
+            with patch.object(b, "_shared_pool", return_value=object()), patch.object(torch.cuda, "use_mem_pool"), \
+                    patch.object(g, "_metrics", checked_metrics):
+                metrics, _ = b._update_on_stream(opt, batch, None)
+            assert b._warm == warm + 1 and torch.isfinite(metrics).all()
+            assert eager.call_count == 2 and resident.replay.call_count == 1
+            shared = first.grad if swap else next(p.grad for p in b.trainable.parameters() if p.grad is not None)
+            resident.replay.side_effect = overwrite
+            check_post_step()
+            return
+        plan = object.__new__(g._StaticRollout if rollout else g._StaticTrainStep)
+        b._current.training = plan
+        plan.inputs = g._TrainBatch(None, None, None, hard_gt_only=True)
+        plan.graph, plan.norm = Mock(), torch.tensor(1.)
+        parameter = first if swap else next(b.trainable_parameters())
+        parameter.detach().zero_()
+        shared = torch.ones(len(g._FIELDS) + parameter.numel())
+        plan.metrics = shared[:len(g._FIELDS)]
+        grad = shared[len(g._FIELDS):].view_as(parameter)
+        grads = [(parameter, grad)]
+        if swap:
+            grads.append((second, torch.full_like(second, 2.)))
+        if rollout:
+            plan.counts, plan.grads = {}, grads
+        else:
+            plan.stream, plan.plan, plan.targets, plan.stairs = stream(), None, (), {}
+            plan.parameters, plan.grads = zip(*grads, strict=True)
+
+        resident.replay.side_effect = overwrite
+        opt = torch.optim.SGD([parameter], lr=.01)
+        opt.register_step_pre_hook(diagnostic)
+        b.ema_callback = diagnostic
+        metrics, _ = b._update_on_stream(opt, plan.inputs, None)
+        assert eager.call_count == 2 and resident.replay.call_count == 1
+        assert torch.equal(parameter, torch.full_like(parameter, -.01))
+        check_post_step()
+        assert (shared == 1.).all()
+        assert torch.equal(metrics, torch.ones_like(metrics))
+
+
+@pytest.mark.parametrize("chunks", [3, 4])
+def test_shared_ignore_mixed_visibility_matches_t16_kd(chunks):
+    x, p, y = g.g62.procedural_batch(1, 64, 2, seed=23)
+    y[:, 7::8, 0] = False
+    y[:, 7::8, 1] = True
+    ignore = torch.zeros_like(y[:, :, :1])
+    ignore[:, 7::8, :, 0, 0] = True
+    tm = torch.full_like(p, 6.)
+    to = torch.full_like(p[..., 0, 0], 4.)
+    tm[:, 0], to[:, 0] = -6., -4.
+    targets = [(tm, to)] * 2
+    raw = tiny().eval()
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), raw) as b, patch.object(b, "_targets", return_value=targets):
+        ref = b(x, p, target_masks=y, ignore_pixel_mask=ignore)
+        grads = torch.autograd.grad(ref.kd_loss, (ref.mask_logits, ref.occ_logits))
+        for grad in grads:
+            assert not grad[:, :, 0].any() and grad[:, :, 1].any()
+
+    # Hold logits fixed so the comparison isolates the objective from
+    # changes to recurrent state after the first 16 frames.
+    rollout = g._Rollout.__call__
+
+    def fixed_logits(*args, **kwargs):
+        out = rollout(*args, **kwargs)
+        for name in ("mask_logits", "occ_logits"):
+            out[name] = getattr(ref, name).detach().requires_grad_()
+        return out
+
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), raw, rollout_chunks=chunks) as b, \
+            patch.object(b, "_window_targets", return_value=targets), patch.object(g._Rollout, "__call__", fixed_logits):
+        x, y, ignore = (v.repeat(1, chunks, 1, 1, 1) for v in (x, y, ignore))
+        out = b(x, p, target_masks=y, ignore_pixel_mask=ignore)
+        torch.testing.assert_close(out.kd_loss, ref.kd_loss)
+        for name in ("mask_gate", "occ_gate"):
+            assert torch.equal(getattr(out.endpoints, name), getattr(ref.endpoints, name).repeat(1, chunks, 1))
+        actual = torch.autograd.grad(out.kd_loss, (out.mask_logits, out.occ_logits))
+        for grad, expected in zip(actual, grads, strict=True):
+            for part in grad.chunk(chunks, 1):
+                torch.testing.assert_close(part, expected / chunks)
+        legacy = b(x, p, target_masks=y, ignore_pixel_mask=ignore, unknown_void_frames=ignore.flatten(2).any(-1))
+        assert legacy.kd_loss == 0 and out.kd_loss > 0
+
+
+def test_builtin_weakref_and_bound_method_attributes_stay_capture_eligible():
+    class SubRef(weakref.ref):
+        def __le__(self, other):
+            return False
+
+    raw = tiny()
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), raw) as b:
+        blk = b.student.blocks[0]
+        blk._owner_ref = weakref.ref(blk)
+        blk._bound_fwd = blk.forward
+        blk._builtin_fn = len
+        assert b._module_signature(for_capture=True) is not None
+        blk._owner_ref = SubRef(blk)
+        assert b._module_signature(for_capture=True) is None
+
+
+def test_train_step_accumulated_regularizer_preserves_anchor_grads():
+    dist.init_process_group("gloo", store=dist.HashStore(), rank=0, world_size=1)
+    try:
+        torch.manual_seed(0)
+        raw = tiny()
+        ddp = g.DDP(raw, static_graph=False, find_unused_parameters=False)
+        x, p, y = g.g62.procedural_batch(1, 64, 2, seed=13)
+        x4, y4 = x.repeat(1, 4, 1, 1, 1), y.repeat(1, 4, 1, 1, 1)
+        with g.install_g65_stage3_train_accel(
+                ProbeTeacher(), ddp, rollout_chunks=4, q4_occ_weight=0.0) as b:
+            opt = torch.optim.AdamW(b.trainable_parameters(), lr=1e-3, weight_decay=0.0, fused=False)
+            occ_p = next(raw.decoder.occ_head.parameters())
+            w_p = next(b.writer_aux.parameters())
+            aux_p = next(raw.decoder.aux_heads.parameters())
+            before = [q.detach().clone() for q in (occ_p, w_p, aux_p)]
+            with ddp.no_sync():
+                b.train_step(x4, p, target_masks=y4, optimizer=opt, hard_gt_only=True,
+                             loss_scale=0.5, step_optimizer=False)
+            sum(0.01 * q.square().sum() for q in (occ_p, w_p, aux_p)).backward()
+            res = b.train_step(x4, p, target_masks=y4, optimizer=opt, hard_gt_only=True,
+                               loss_scale=0.5, zero_grad=False)
+            assert not res["step_vetoed"]
+            for q, prev in zip((occ_p, w_p, aux_p), before, strict=True):
+                assert q.grad is not None and bool(q.grad.any())
+                assert (q.detach() - prev).abs().max().item() > 1e-4
+                assert q in opt.state
+    finally:
+        dist.destroy_process_group()
+
+
+def test_dynamic_rollout_ddp_clears_zero_diagnostic_anchors_and_preserves_real_grads():
+    dist.init_process_group("gloo", store=dist.HashStore(), rank=0, world_size=1)
+    try:
+        torch.manual_seed(0)
+        raw = tiny()
+        ddp = g.DDP(raw, static_graph=False, find_unused_parameters=False)
+        x, p, y = g.g62.procedural_batch(1, 64, 2, seed=17)
+        x4, y4 = x.repeat(1, 4, 1, 1, 1), y.repeat(1, 4, 1, 1, 1)
+        with g.install_g65_stage3_train_accel(ProbeTeacher(), ddp, rollout_chunks=4) as b:
+            opt = torch.optim.AdamW(b.trainable_parameters(), lr=1e-3, fused=False)
+            diag = [q for n, q in raw.named_parameters()
+                    if n.startswith(("decoder.iter_corr.unc_head.", "decoder.iter_corr.pass1_mask_head."))]
+            assert diag
+            before = [q.detach().clone() for q in diag]
+            res = b.train_step(x4, p, target_masks=y4, optimizer=opt)
+            assert not res["step_vetoed"]
+            for q, prev in zip(diag, before, strict=True):
+                assert q.grad is None
+                assert torch.equal(q.detach(), prev)
+                assert q not in opt.state
+            # Seed momentum via manual loss, then ensure subsequent unsupervised step drifts 0.0.
+            out = b(x4, p, target_masks=y4)
+            (out.loss + 0.01 * diag[0].square().sum()).backward()
+            b.finish_step(opt)
+            assert diag[0] in opt.state and diag[0].grad is not None and bool(diag[0].grad.any())
+            after_manual = diag[0].detach().clone()
+            b.train_step(x4, p, target_masks=y4, optimizer=opt)
+            assert diag[0].grad is None
+            assert torch.equal(diag[0].detach(), after_manual)
+    finally:
+        dist.destroy_process_group()
+
+
+def test_dynamic_rollout_ddp_zero_reads_and_active_mid_occ_zero_grad():
+    from torch.utils._python_dispatch import TorchDispatchMode
+    from second_opt.vos import models
+
+    class ScalarReadCounter(TorchDispatchMode):
+        def __init__(self):
+            self.reads = 0
+
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            if func is torch.ops.aten._local_scalar_dense.default:
+                self.reads += 1
+            return func(*args, **(kwargs or {}))
+
+    def build_soft_freeze_student():
+        torch.manual_seed(0)
+        return models.build_vos_model(
+            g.g63b._PRESET, d_model=128, d_ff=256, kernel_groups=16, img_size=64, t_len=16,
+            causal_temporal=True, spatial_temporal_mode="2d_plus_1d_causal", num_registers=0,
+            delta_num_anchors=0, mfbank_causal_best=True, ic2_causal_proto=True,
+            hyena_backend="pytorch", grad_checkpoint=False).train()
+
+    dist.init_process_group("gloo", store=dist.HashStore(), rank=0, world_size=1)
+    try:
+        x, p, y = g.g62.procedural_batch(1, 64, 1, seed=19)
+        x3, y3 = x.repeat(1, 3, 1, 1, 1), y.repeat(1, 3, 1, 1, 1)
+        # Part A: isolated dynamic rollout DDP _commit() performs 0 host scalar reads.
+        for hard_only in (False, True):
+            raw = build_soft_freeze_student()
+            ddp = g.DDP(raw, static_graph=False, find_unused_parameters=False)
+            with g.install_g65_stage3_train_accel(ProbeTeacher(), ddp, rollout_chunks=3) as b:
+                opt = b.make_optimizer(lr=1e-3, fused=True)
+                orig_commit = b._commit
+                counter = ScalarReadCounter()
+
+                def counted_commit(*args, **kwargs):
+                    with counter:
+                        return orig_commit(*args, **kwargs)
+
+                with patch.object(b, "_commit", counted_commit):
+                    res = b.train_step(x3, p, target_masks=y3, optimizer=opt, hard_gt_only=hard_only)
+                assert not res["step_vetoed"]
+                assert counter.reads == 0
+
+        # Part B: across both gdn2_l5_soft_occ_freeze in (False, True), mid_occ_head
+        # keeps consistent zero-tensor gradients and matches standalone / static DDP / dynamic DDP identically.
+        nosup = torch.zeros((1, 48), dtype=torch.bool)
+        for freeze in (False, True):
+            results = {}
+            for mode in ("standalone", "static", "dynamic"):
+                raw = build_soft_freeze_student()
+                stu = raw if mode == "standalone" else g.DDP(
+                    raw, static_graph=(mode == "static"), find_unused_parameters=False)
+                with g.install_g65_stage3_train_accel(
+                        ProbeTeacher(), stu, rollout_chunks=3, gdn2_l5_soft_occ_freeze=freeze,
+                        q4_occ_weight=0.0) as b:
+                    opt = b.make_optimizer(lr=1e-3, weight_decay=0.01, fused=True)
+                    mid_p = raw.mid_corr_block.mf_bank.mid_occ_head.weight
+                    r1 = b.train_step(x3, p, target_masks=y3, optimizer=opt, hard_gt_only=True)
+                    assert not r1["step_vetoed"] and mid_p in opt.state
+                    if not freeze:
+                        # Seed momentum via manual loss to verify zero-grad step preserves momentum identically.
+                        out = b(x3, p, target_masks=y3, hard_gt_only=True)
+                        (out.loss + 0.01 * mid_p.square().sum()).backward()
+                        b.finish_step(opt)
+                    w_prev = mid_p.detach().clone()
+                    r2 = b.train_step(x3, p, target_masks=y3, optimizer=opt, hard_gt_only=True,
+                                      supervise_frame_mask=nosup)
+                    assert not r2["step_vetoed"]
+                    assert mid_p.grad is not None and not bool(mid_p.grad.any())
+                    assert int(opt.state[mid_p]["step"].item()) == (2 if freeze else 3)
+                    assert (mid_p.detach() - w_prev).abs().max().item() > 0.0
+                    results[mode] = (
+                        mid_p.detach().clone(),
+                        opt.state[mid_p]["exp_avg"].detach().clone(),
+                        opt.state[mid_p]["exp_avg_sq"].detach().clone(),
+                    )
+            for mode in ("static", "dynamic"):
+                for actual, ref in zip(results[mode], results["standalone"], strict=True):
+                    torch.testing.assert_close(actual, ref, atol=0.0, rtol=0.0)
+    finally:
+        dist.destroy_process_group()

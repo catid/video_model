@@ -67,7 +67,7 @@ _SRC = _ROOT / "cache/walnut_pr2k_src/src"
 BENCH_JSON = _ROOT / "walnut_h4k4_runs/g67_pr2i_g65_async_prefetch_triton_aug_gb300_bench.json"
 _WAVE = "G67-PR2I-G65-AsyncPrefetch-TritonAug-SM103"
 _VERSION = "v6"
-_G65_SHA256 = "fc635be78c6849be87f5abb4e84268fd13d7b06809b7d79f4fb87d796579d0b7"
+_G65_SHA256 = "3e5dc123c2d766ef84f35e443b8d6bfb5d5e247073a6f7fb194bfe0c87acd19b"
 _COMMIT = "b920b5e87d2b0d5c9c77d8aea907c2b636063322"
 _SEED = 6701
 _CASES = ((512, 12), (1024, 4))
@@ -1314,18 +1314,26 @@ def _rollout_causality(bridge, manifest, loader_options):
 
 
 def _bridge_options(loader_options):
+    # Calibration belongs to the bridge, never to the prefetcher.
     options = {name: loader_options.pop(name, default) for name, default in g65._ROLLOUT_DEFAULTS.items()
                if name != "rollout_chunks"}
+    for name in g65._CALIBRATION_DEFAULTS:
+        if name in loader_options:
+            options[name] = loader_options.pop(name)
     return dict(options, rollout_chunks=loader_options.get("rollout_chunks", 1))
+
+
+def _ddp_counts(options):
+    rollout = options.get("rollout_chunks", 1) > 1
+    return g65._DDP_WARMUP + 1, g65._MIN_ITERS if rollout else 4
 
 
 def _smoke(teacher, manifest, rank, *, size=512, student_ckpt=g65._S2_STUDENT, hard_gt_only=False,
            use_fp8_staircase: bool = False, **loader_options):
     rollout = loader_options.get("rollout_chunks", 1) > 1
     mbs = 2 if size == 512 else 1
-    iters = g65._MIN_ITERS if rollout else 4
+    warmup, iters = _ddp_counts(loader_options)
     times = []
-    warmup = g65._DDP_WARMUP + 1
     device = next(teacher.parameters()).device
     steps = []
     before = g65._breaks()
@@ -1419,8 +1427,8 @@ def _ddp(rank, port, hashes, *, hard_gt_only=False, **config):
     dist.init_process_group("nccl", rank=rank, world_size=2, device_id=device,
                             init_method=f"tcp://{g65._HOSTS[0][1]}:{port}", timeout=timedelta(minutes=20))
     try:
-        if any(h != hashes for h in g65._gather(hashes)):
-            raise RuntimeError("DDP workers have different sources")
+        warmup, iters = _ddp_counts(config)
+        g65._verify_ddp_config(hashes, hard_gt_only, config, warmup=warmup, iters=iters)
         teacher = g65.g62.load_pr2i_frozen_soup_teacher(g65.SOUP7, device)
         # Redirect native stderr to a scratch fd for the measured lifetime
         # including reducer construction, teardown and clean export.
@@ -1718,8 +1726,10 @@ def _require(value, message):
 
 
 def _valid_metrics(values):
-    return (isinstance(values, dict) and set(values) == set(g65._FIELDS)
-            and all(type(v) in (int, float) and math.isfinite(v) for v in values.values())
+    return (id(type(values)) in g65._DICT_IDS
+            and all(type(k) is str for k in dict.__iter__(values))
+            and set(values) == set(g65._FIELDS)
+            and all(id(type(v)) in g65._JSON_NUMBER_IDS and math.isfinite(v) for v in values.values())
             and values["grad_norm"] > 0)
 
 

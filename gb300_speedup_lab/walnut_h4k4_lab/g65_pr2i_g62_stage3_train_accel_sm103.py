@@ -9,7 +9,10 @@ on one non-default stream. The bridge retains that stream for train_step.
         bridge = install_g65_stage3_train_accel(teacher, model)
 
 Use static_graph=False for accumulation. Keep the lease through backward
-and the optimizer step.
+and the optimizer step. For a prewrapped student, pass its current DDP
+runtime logging sample rate as ddp_runtime_logging_sample_rate (default
+100). PyTorch exposes no getter. The bridge tracks subsequent calls to
+the wrapper setter and restores the latest rate after capture.
 
     with build_g65_stage3_train_accel_bridge(checkpoint=path, device="cuda") as b:
         opt = b.make_optimizer(lr=1e-4)
@@ -24,9 +27,10 @@ For a dense update, replace zero_grad through finish_step with
     metrics = b.train_step(frames, prompt, target_masks=masks, optimizer=opt)
 
 Static NCCL DDP records the student, writer and reductions together after
-side-stream warmup. Use the same update schedule on all ranks. A change
-of input shape restarts warmup. Before an asymmetric shape change,
-call retire_ddp_graph on all ranks. Accumulation runs eagerly. The default
+side-stream warmup. Use the same update schedule on all ranks. Each cached
+shape warms up once. Q4 with positive Lovász weight and a changing seed runs eagerly.
+Before an asymmetric shape change, call
+retire_ddp_graph on all ranks. Accumulation runs eagerly. The default
 checkpoint_large_blocks="auto" applies at 1024 pixels and four clips or
 larger. True and False override the automatic policy.
 
@@ -34,7 +38,10 @@ Use context_frame_mask for decoded slots and label_valid_mask for annotations.
 An internal missing annotation preserves all finite RGB. unlabeled_kd_gate
 enables high-confidence teacher targets there. Explicit unknown_void_frames
 and target_vanished veto both hard and teacher supervision. hard_gt_only selects Q4
-alone. For asynchronous fused AdamW, an optional EMA object implements
+alone. absent_mask_kl_weight adds a separately normalized full-frame T=2
+KL on labeled empty masks with a clean negative teacher. The default 0
+keeps visible-only mask KD. None leaves each q4_* setting at its G59 value.
+For asynchronous fused AdamW, an optional EMA object implements
 step_if(accepted) with a device boolean. Legacy zero-argument callbacks
 and non-fused optimizers use synchronous eager acceptance.
 train_step reports step_vetoed and cumulative vetoed_steps. finish_step
@@ -45,6 +52,12 @@ train_step backpropagates the mean loss one chunk at a time. The manual
 forward retains every chunk graph for logit inspection. Both truncate
 recurrence at 16 frames and start each draw with an empty stream. Use
 teacher_window=16 (default) or 24 for prompt-pinned sliding endpoints.
+With absent_mask_kl_weight == 0.0, the objective is bit-exact with
+cfc58a58 except at T=48/64 endpoints where implicit partial-void status
+differs across active objects. An object with ignored pixels and no visible
+foreground vetoes its own KD only. This includes a shared ignore_pixel_mask
+when one object is empty and a sibling is visible. The sibling retains
+endpoint KD in _chunk_loss, matching G59 at T=16.
 Fixed-shape, single-device Soup7 rollouts can capture the complete
 truncated forward and backward after warmup. S2 keeps singleton numerical
 transitions per object, with independent CUDA streams during graph replay. For DDP, pass qm_absent_null_sink=True to both
@@ -54,8 +67,9 @@ The single-chunk student uses G28-A2 BF16 physical staircase attention by defaul
 use_fp8_staircase=True enables G29 FP8 and device-side repair counters.
 Call bridge.staircase_stats() at a logging boundary to read these counters.
 
-The frozen teacher must stay immutable during a lease. The graph owns only
-one shape at a time. No video features survive as inputs to the next call.
+The frozen teacher must stay immutable during a lease. The LRU retains up to
+max_graph_shapes (default two) teacher/student graph pairs. No video
+features survive as inputs to the next call.
 
 The release CLI uses --ddp --rank 0 on gemini1 and --ddp --rank 1 on
 gemini2, each with only GPU 1 visible. --bench runs the single-GPU arm.
@@ -66,10 +80,16 @@ the first graph replay. Certification requires at least 100 timed steps per exec
 from __future__ import annotations
 
 import argparse
+import array
 import copy
-from collections import defaultdict
+from collections import OrderedDict, defaultdict, deque
+from collections.abc import Mapping
 from contextlib import ExitStack, contextmanager, nullcontext
-from functools import partial
+from dataclasses import Field, _FIELD, dataclass
+from decimal import Decimal
+from enum import Enum
+from fractions import Fraction
+from functools import partial, wraps
 from typing import NamedTuple
 import gc
 import importlib.util
@@ -82,7 +102,10 @@ import socket
 import statistics
 import sys
 import tempfile
+import threading
 import time
+import types
+import weakref
 from unittest.mock import patch
 
 import numpy as np
@@ -113,8 +136,8 @@ _MAX_GRAD_NORM = 1e4
 _STEP_LIMIT_MS = {(512, 12): 1200., (1024, 4): 2600.}
 _MIN_COSINE = .999
 _DDP_TARGET = 1.25
-# DDP samples CUDA timing events for its first ten iterations. Run one
-# more eager step to consume those events before entering stream capture.
+SUPPORTS_MULTI_SHAPE_GRAPHS = True
+# Preserve the original reducer warmup schedule for every new signature.
 _DDP_WARMUP = 11
 _SINGLE_WARMUP = 2
 _HOSTS = (("gemini1", "192.168.200.1"), ("gemini2", "192.168.200.2"))
@@ -255,15 +278,15 @@ def _cpu_bands(s, t, y, ignore, missing):
     return valid, gt, roi, keep & ~roi
 
 
-def _cpu_totals(s, t, y, ignore, weights, missing):
+def _cpu_totals(s, t, y, ignore, weights, missing, dtype=torch.float32):
     valid, gt, roi, bg = _cpu_bands(s, t, y, ignore, missing)
     p = torch.where(valid & t.isfinite(), t.float().sigmoid(), 0.)
-    z = t.float() * .5
+    z = t.to(dtype) * .5
     bce = torch.nn.functional.binary_cross_entropy_with_logits
-    kl = bce(s.float() * .5, z.sigmoid(), reduction="none") - bce(z, z.sigmoid(), reduction="none")
+    kl = bce(s.to(dtype) * .5, z.sigmoid(), reduction="none") - bce(z, z.sigmoid(), reduction="none")
 
     def total(x):
-        return x.sum((-2, -1), dtype=torch.float32)
+        return x.sum((-2, -1), dtype=dtype)
 
     return torch.stack((total(torch.where(roi, kl, 0.)) * (4 * weights),
                         total(torch.where(bg, kl, 0.)) * (4 * weights), total(roi), total(bg),
@@ -277,7 +300,7 @@ class _MaskKL(torch.autograd.Function):
     """Weighted T=2 KL per endpoint. Only two inverse band counts per row survive forward."""
 
     @staticmethod
-    def forward(ctx, s, t, y, ignore=None, sample_weights=None, missing=None):
+    def forward(ctx, s, t, y, ignore=None, sample_weights=None, missing=None, full_empty=False):
         if y.shape != s.shape or t.shape != s.shape or s.ndim != 5:
             raise ValueError("expected aligned [B,2,K,H,W] mask tensors")
         s, t, y = s.contiguous(), t.contiguous(), y.contiguous()
@@ -295,6 +318,7 @@ class _MaskKL(torch.autograd.Function):
             missing = s.new_zeros(shape, dtype=torch.bool)
         else:
             missing = missing.expand(shape).contiguous()
+        dtype = torch.float64 if full_empty and not s.is_cuda and s.dtype == torch.float64 else torch.float32
         if s.is_cuda:
             grid = (triton.cdiv(n, 256), s.numel() // n)
             # Preserve the FP64 soft-IoU sums across both reduction levels.
@@ -303,15 +327,20 @@ class _MaskKL(torch.autograd.Function):
             ctx.grid, ctx.n = grid, n
             totals = partial.sum(1).view(*shape, 10)
         else:
-            totals = _cpu_totals(s, t, y, ignore, weights, missing)
+            totals = _cpu_totals(s, t, y, ignore, weights, missing, dtype)
         counts = totals[..., 2:]
-        bands = counts[..., :2].float()
+        bands = counts[..., :2].to(dtype)
         # With one nonempty band it gets full weight. Empty rows have no gradient.
         active = (bands > 0).float()
         inv = active / bands.clamp_min(1) / active.sum(-1, keepdim=True).clamp_min(1)
+        if full_empty:
+            # On clean negatives ROI and background partition the whole frame.
+            # Reuse both tile sums with the same divisor, including in backward.
+            empty = (counts[..., 4] == 0) & ~missing
+            inv = torch.where(empty.unsqueeze(-1), 1. / n, inv)
         ctx.save_for_backward(s, t, y, ignore, missing, inv * weights.unsqueeze(-1))
         ctx.mark_non_differentiable(counts)
-        return (totals[..., :2].float() * inv).sum(-1), counts
+        return (totals[..., :2].to(dtype) * inv).sum(-1), counts
 
     @staticmethod
     def backward(ctx, dkl, unused):
@@ -324,15 +353,16 @@ class _MaskKL(torch.autograd.Function):
         else:
             _, _, roi, bg = _cpu_bands(s, t, y, ignore, missing)
             w = torch.where(roi, grad[..., 0, None, None], torch.where(bg, grad[..., 1, None, None], 0.))
-            delta = ((s.float() * .5).sigmoid() - (t.float() * .5).sigmoid()) * (2 * w)
+            delta = ((s.to(w.dtype) * .5).sigmoid() - (t.to(w.dtype) * .5).sigmoid()) * (2 * w)
             ds = torch.where(w != 0, delta, 0.).to(s.dtype)
-        return (ds, None, None, None, None, None)[:len(ctx.needs_input_grad)]
+        return (ds,) + (None,) * (len(ctx.needs_input_grad) - 1)
 
 
 def _endpoint_kd(mask, occ, tm, to, truth, *, group=None, valid_objects=None,
                  valid_frame_mask=None, supervise_frame_mask=None, ignore_pixel_mask=None,
                  unknown_void_frames=None, target_vanished=None, sample_weights=None, context_frame_mask=None,
-                 label_valid_mask=None, unlabeled_kd_gate=False, hard_gt_only=False):
+                 label_valid_mask=None, unlabeled_kd_gate=False, hard_gt_only=False,
+                 absent_mask_kl_weight: float = 0.0):
     """Pool labeled and opt-in missing-label rows once, independently by head and endpoint."""
     if hard_gt_only:
         empty = torch.zeros_like(to, dtype=torch.bool)
@@ -363,7 +393,8 @@ def _endpoint_kd(mask, occ, tm, to, truth, *, group=None, valid_objects=None,
             sw = sample_weights.detach().float().reshape(mask.size(0), 1, -1)
             sw = torch.where(sw.isfinite() & (sw > 0), sw, 0.)
         ignore = None if ignore_pixel_mask is None else ignore_pixel_mask[:, 7::8]
-        kl, counts = _MaskKL.apply(mask[:, 7::8], tm.detach(), truth[:, 7::8], ignore, sw, missing)
+        use_absent = absent_mask_kl_weight > 0
+        kl, counts = _MaskKL.apply(mask[:, 7::8], tm.detach(), truth[:, 7::8], ignore, sw, missing, use_absent)
         nr, nb, inter, union, gt, pred, valid, bad = counts.unbind(-1)
         iou = inter.double() / union.double().clamp_min(1e-6)
         ramp = ((iou - .35) / .35).clamp(0., 1.).float()
@@ -381,6 +412,10 @@ def _endpoint_kd(mask, occ, tm, to, truth, *, group=None, valid_objects=None,
         absent = eligible & (gt == 0) & full & (prob <= OCC_ABS_MAX) & (
             pred < g62.ABS_FG_AREA_MAX * valid)
         mg = visible & (ramp > 0) & (nr + nb > 0)
+        if use_absent:
+            # Occupancy tolerates small islands. For negative pixel targets
+            # require no teacher foreground and exclude missing-label rows.
+            clean_empty = absent & (pred == 0) & (nr + nb == valid)
         if unlabeled_kd_gate and label_valid_mask is not None:
             # A real ignore anywhere in a sparse frame vetoes pseudo-labels for all objects.
             extra = ok & missing & full.all(-1, keepdim=True)
@@ -398,12 +433,22 @@ def _endpoint_kd(mask, occ, tm, to, truth, *, group=None, valid_objects=None,
         wo = og.float() * sw
         sums = torch.stack((torch.where(mg, kl * wm, 0.), bce * wo)).sum((1, 3))
         den = torch.stack((wm * sw, wo)).sum((1, 3))
+        if use_absent:
+            # Normalize independently so the coefficient also scales batches
+            # containing only absent examples. Share the same DDP collective.
+            sums = torch.cat((sums, torch.where(clean_empty, kl, 0.).sum((0, 2))[None]))
+            den = torch.cat((den, (clean_empty * sw).sum((0, 2))[None]))
+            mg = mg | clean_empty
         if group is not None:
+            heads = len(sums)
             packed = torch.cat((sums.detach(), den))
             dist.all_reduce(packed, group=group)
-            sums = packed[:2] + (sums - sums.detach()) * dist.get_world_size(group)
-            den = packed[2:]
-        return g59.EndpointKD(*(sums / torch.where(den > 0, den, 1.)).unbind(), iou.float(), mg, og)
+            sums = packed[:heads] + (sums - sums.detach()) * dist.get_world_size(group)
+            den = packed[heads:]
+        mask_kl, occ_bce, *empty_kl = (sums / torch.where(den > 0, den, 1.)).unbind()
+        if use_absent:
+            mask_kl = mask_kl + absent_mask_kl_weight * empty_kl[0]
+        return g59.EndpointKD(mask_kl, occ_bce, iou.float(), mg, og)
 
 
 def _valid_kernel_set(names):
@@ -425,7 +470,7 @@ def audit_sm103a():
     return rows
 
 
-class _TrainBatch(NamedTuple):
+class _TrainBatchFields(NamedTuple):
     """Tensor inputs are refreshed on every replay. Flags are part of the graph key."""
     frames: torch.Tensor
     prompt: torch.Tensor
@@ -438,9 +483,31 @@ class _TrainBatch(NamedTuple):
     distractor_mask: torch.Tensor | None = None
     context_frame_mask: torch.Tensor | None = None
     label_valid_mask: torch.Tensor | None = None
-    hard_gt_only: bool = False
+    hard_gt_only: bool | None = False
     unknown_void_frames: torch.Tensor | None = None
     target_vanished: torch.Tensor | None = None
+
+
+class _TrainBatch(_TrainBatchFields):
+    __slots__ = ()
+
+    def __new__(cls, frames, prompt, target_masks, valid_objects=None, valid_frame_mask=None,
+                supervise_frame_mask=None, ignore_pixel_mask=None, sample_weights=None, distractor_mask=None,
+                context_frame_mask=None, label_valid_mask=None, hard_gt_only=False, unknown_void_frames=None,
+                target_vanished=None):
+        hard_gt_only = None if hard_gt_only is None else _cfg_bool(hard_gt_only, "hard_gt_only")
+        return super().__new__(cls, frames, prompt, target_masks, valid_objects, valid_frame_mask,
+                               supervise_frame_mask, ignore_pixel_mask, sample_weights, distractor_mask,
+                               context_frame_mask, label_valid_mask, hard_gt_only, unknown_void_frames,
+                               target_vanished)
+
+    @classmethod
+    def _make(cls, iterable):
+        # namedtuple._replace otherwise bypasses __new__, including on Stage3View.
+        values = tuple(iterable)
+        if len(values) != len(cls._fields):
+            raise TypeError(f"expected {len(cls._fields)} arguments, got {len(values)}")
+        return cls(*values)
 
     def chunk(self, index):
         if not 0 <= index < self.frames.size(1) // 16:
@@ -458,7 +525,7 @@ class _TrainBatch(NamedTuple):
         return dict(zip(self._fields[3:], self[3:], strict=True))
 
     def hard_only(self, bridge):
-        return bridge.hard_gt_only or self.hard_gt_only
+        return bridge.hard_gt_only or self.hard_gt_only is True
 
     def prepare(self, bridge):
         return bridge._prepare_chunk(self.frames, self.prompt, self.valid_frame_mask, self.valid_objects,
@@ -552,7 +619,7 @@ def _soft_freeze(raw, stack=None):
     if block.kind != "G" or raw.mid_corr_block.mf_bank is None:
         raise ValueError("soft freeze requires GDN2 block 5 and midpoint occupancy")
     if mixer.use_occ_freeze and mixer.occ_freeze_scale is not None and mixer.occ_freeze_bias is not None:
-        return
+        return ()
     for module, key, value in ((block, "_gdn2_accepts_occ_freeze", True),
                                (mixer, "use_occ_freeze", True),
                                (mixer, "occ_freeze_scale", mixer.d_skip.new_tensor(1.)),
@@ -568,6 +635,7 @@ def _soft_freeze(raw, stack=None):
             setattr(module, key, value)
         else:
             stack.enter_context(patch.object(module, key, value))
+    return _ABLATION_KEYS[1:]
 
 
 def _finite_update(ok, new, old):
@@ -1205,7 +1273,7 @@ class _Call:
         self.bridge = bridge
         self._lease, self._group = bridge._lease, bridge._group
         self.student, self.writer_aux = bridge.student, bridge.writer_aux
-        self.q4, self._writer_loss = bridge.q4, bridge._writer_loss
+        self.q4, self._writer_loss = bridge._checked_q4(), bridge._writer_loss
 
     def _prepare_chunk(self, frames, prompt, valid_frame_mask, valid_objects):
         # G59 has already checked and cleaned the prompt. RGB and objects
@@ -1220,8 +1288,8 @@ class _Call:
             return prompt.new_zeros(prompt.shape), prompt.new_zeros(prompt.shape[:2])
         return self.targets[frames.shape[1] // 8 - 1]
 
-    def _objective(self, frames, prompt, *, target_masks, **options):
-        batch = _TrainBatch(frames, prompt, target_masks, **options)
+    def _objective(self, batch):
+        target_masks = batch.target_masks
         x, p, objects, context = batch.prepare(self.bridge)
         labels = batch.label_valid_mask if batch.label_valid_mask is not None else batch.valid_frame_mask
         supervise = _supervision(context, labels, objects, batch.supervise_frame_mask)
@@ -1239,6 +1307,7 @@ class _Call:
             self.targets = ()
         kd = partial(_endpoint_kd, context_frame_mask=context, label_valid_mask=labels,
                      target_vanished=batch.target_vanished,
+                     absent_mask_kl_weight=self.bridge.absent_mask_kl_weight,
                      unlabeled_kd_gate=self.bridge.unlabeled_kd_gate, hard_gt_only=hard_only)
         if batch.distractor_mask is not None:
             self._writer_loss = partial(self._writer_loss, distractor_mask=batch.distractor_mask)
@@ -1251,9 +1320,14 @@ class _Call:
             # Keep zero-gradient writer edges for both static and dynamic DDP.
             zero = result.writer_aux_loss.reshape(-1)[:0].sum()
             result = result._replace(loss=result.hard_loss + zero, writer_aux_loss=zero)
+        if self.bridge._anchors_occupancy():
+            # Q4 may omit occupancy entirely. Keep its reducer hooks even without KD.
+            result = result._replace(loss=result.loss + result.occ_logits.reshape(-1)[:0].sum(dtype=torch.float32))
         return result
 
-    def __call__(self, frames, prompt, **kwargs):
+    def __call__(self, frames, prompt=None, **kwargs):
+        batch = frames if isinstance(frames, _TrainBatch) else _TrainBatch(frames, prompt, **kwargs)
+        frames = batch.frames
         # Decide from the original clip batch, before expansion over objects
         # or teacher chunking. This scope includes static step recording.
         with self._lease._lock, self.bridge._count_stairs(), ExitStack() as stack:
@@ -1262,7 +1336,7 @@ class _Call:
                 _checkpoint_large_blocks(stack, _raw(self.student),
                                          force=self.bridge.checkpoint_large_blocks is True)
                 self.bridge.stats["checkpoint_calls"] += 1
-            return self._objective(frames, prompt, **kwargs)
+            return self._objective(batch)
 
 
 def _expand(x, k):
@@ -1271,7 +1345,7 @@ def _expand(x, k):
 
 def _teacher_cap(size, batch_size):
     # Two 1024 clips amortize the prefix launches at MBS 2. At MBS 4
-    # the second clip's private graph pool crowds out student activations.
+    # the second clip raises the peak size of the shared graph pool.
     if size == 512:
         return 4
     return 1 if batch_size >= 4 else 2
@@ -1318,7 +1392,7 @@ def _capture_graph(graph, **kwargs):
 class _Plan:
     """One ordered CUDA graph for the shared encoder and both prefix DAGs."""
 
-    def __init__(self, model, inputs, mode):
+    def __init__(self, model, inputs, mode, *, pool):
         # Keep packed spatial weights alive for this graph only. The source
         # teacher retains its exact parameter storage and version signature.
         self.packed = model = g63b._pack_convolutions(model)
@@ -1327,15 +1401,23 @@ class _Plan:
         self.pins = []
         counts = defaultdict(int)
         size = inputs[0].shape[-1]
-        stream = torch.cuda.Stream(device=inputs[0].device)
-        stream.wait_stream(torch.cuda.current_stream())
+        # Cached allocator blocks belong to a stream. Use the training
+        # stream for both graphs so their temporary storage can be reused.
+        caller = torch.cuda.current_stream()
+        stream = caller
+        if caller == torch.cuda.default_stream(inputs[0].device):
+            stream = torch.cuda.Stream(device=inputs[0].device)
+            stream.wait_stream(caller)
         with torch.cuda.stream(stream), torch.autocast("cuda", dtype=torch.bfloat16, cache_enabled=False), \
                 g63a._engines(model, size, g63a._MODES[mode], self.pins, counts):
+            # Warmup creates persistent filters and position tables. Earlier
+            # graphs can still write any free block in the shared pool.
             _pair(model, *self.inputs)
             counts.clear()
-            with _capture_graph(self.graph, stream=stream):
+            with _capture_graph(self.graph, stream=stream, pool=pool.id):
                 self.outputs = _pair(model, *self.inputs)
-        torch.cuda.current_stream().wait_stream(stream)
+        if stream != caller:
+            caller.wait_stream(stream)
         self.calls = dict(counts)
         if counts["g26_qkv"] != 8 or (mode == "fp8_fast" and (
                 counts["fp8_sdpa"] != 8 or (size == 1024 and counts["g29_fft"] != 8))):
@@ -1552,59 +1634,752 @@ def _install_student(stack, raw, allow_live_repo, *, use_fp8_staircase: bool = F
     return master
 
 
+class _GraphDDPLogger:
+    """Skip event synchronization on this wrapper only. Keep the reducer's native logger alive."""
+
+    def __init__(self, logger):
+        self._logger = logger
+
+    @classmethod
+    def install(cls, stack, wrapper, sample_rate=100):
+        proxy = cls(wrapper.logger)
+        # DDP exposes a setter but no getter. Track successful lease-local changes.
+        proxy.sample_rate = sample_rate
+        setter = wrapper._set_ddp_runtime_logging_sample_rate
+
+        def set_rate(sample_rate):
+            setter(sample_rate)
+            proxy.sample_rate = sample_rate
+
+        stack.enter_context(patch.object(wrapper, "logger", proxy))
+        stack.enter_context(patch.object(wrapper, "_set_ddp_runtime_logging_sample_rate", set_rate))
+
+    def set_runtime_stats_and_log(self):
+        # Keep eager warmups and shape switches free of timing synchronizations.
+        pass
+
+    def __getattr__(self, name):
+        return getattr(self._logger, name)
+
+
+@contextmanager
+def _capture_training_graph(bridge, graph, **kwargs):
+    # After DDP's ten mandatory timing iterations, keep the native reducer
+    # from recording graph-owned events that its logger could read after close.
+    with ExitStack() as restore:
+        for wrapper in (bridge.student, bridge.writer_aux):
+            if isinstance(wrapper, DDP):
+                setter = wrapper.reducer._set_ddp_runtime_logging_sample_rate
+                setter(2147483647)
+                restore.callback(setter, wrapper.logger.sample_rate)
+        with _capture_graph(graph, **kwargs):
+            yield
+
+
+@dataclass
+class _GraphPlans:
+    # The student depends on the teacher plan. Retire them together.
+    teacher: _Plan | None = None
+    signature: tuple | None = None
+    training: _StaticTrainStep | _StaticRollout | None = None
+    warm: int = 0
+
+
+_POOL_CACHES = {
+    "gb300_speedup_lab.walnut_h4k4_lab.g29_128m_fp8_staircase_and_fast_teacher_v2_sm103": ("_DFT_MATS_CACHE",),
+    "second_opt.vos.corr_kernels": ("_COORD_CACHE",),
+    "second_opt.vos.hyena_nd": ("_DFT_CACHE", "_SPATIAL_2D_DFT_CACHE", "_CONV1D_T_DIAG_CACHE",
+                                "_W10_DFT1D_TABLE_CACHE", "_W10_PHASE_TABLE_CACHE"),
+    "second_opt.vos.sm103_speedups.gluon_nvfp4_hyena_sm103": (
+        "_GLUON_HYENA_DFT_CACHE", "_GLUON_EMPTY_SENTINELS", "_GLUON_Q64_DESC_CACHE"),
+    "second_opt.vos.nvfp4_mlp": ("_RHT16_MAT_CACHE", "_RHT64_BF16_CACHE", "_GPU_SR_SEED_BUFS"),
+    "second_opt.vos.nvfp4_qkv": ("_EMPTY_SENTINELS",),
+    "second_opt.vos.attention_3d": ("_CUDNN_CONST_SCALARS_CACHE", "_CUDNN_DEV_SCRATCH_CACHE"),
+    "second_opt.vos.metrics": ("_DISK_KERNEL_TORCH_CACHE",),
+    "second_opt.vos.loss_kernels_q4": ("_DUMMY_CACHE", "_ONES_CACHE", "_SCRATCH_CACHE"),
+}
+
+
+# Instance checks can consult a control's __class__. Admit only concrete
+# scalar types, excluding numeric subclasses and NumPy dates and durations.
+_EXACT_BOOL_IDS = frozenset(map(id, (bool, np.bool_)))
+_EXACT_INT_IDS = frozenset(map(id, (int, np.int8, np.int16, np.int32, np.int64, np.longlong,
+                                    np.uint8, np.uint16, np.uint32, np.uint64, np.ulonglong)))
+_EXACT_FLOAT_IDS = frozenset(map(id, (float, np.float16, np.float32, np.float64)))
+_EXACT_REAL_IDS = _EXACT_INT_IDS | _EXACT_FLOAT_IDS
+_EXACT_SCALAR_IDS = _EXACT_REAL_IDS | _EXACT_BOOL_IDS | frozenset(map(id, (str, type(None))))
+_EXACT_NP_IDS = frozenset(map(id, (
+    np.bool_, np.int8, np.int16, np.int32, np.int64, np.longlong,
+    np.uint8, np.uint16, np.uint32, np.uint64, np.ulonglong,
+    np.float16, np.float32, np.float64, np.longdouble, np.complex64, np.complex128, np.clongdouble,
+    np.str_, np.bytes_, np.void, np.datetime64, np.timedelta64,
+)))
+_CONTAINER_IDS = frozenset(map(id, (dict, list, tuple, set, frozenset, deque)))
+_POLICY_BASE_IDS = _CONTAINER_IDS | frozenset(map(id, (
+    bool, int, float, complex, str, bytes, bytearray, memoryview, array.array,
+    Decimal, Fraction, np.generic, np.ndarray, torch.Tensor,
+)))
+_EXACT_POLICY_IDS = _POLICY_BASE_IDS | _EXACT_NP_IDS
+_STATE_HOOKS = frozenset(("_state_dict_hooks", "_state_dict_pre_hooks",
+                          "_load_state_dict_pre_hooks", "_load_state_dict_post_hooks"))
+_NUMERIC_OPS = ("__float__", "__int__", "__index__", "__bool__", "__complex__",
+                "__lt__", "__le__", "__gt__", "__ge__")
+# CPython populates wrapper_descriptor rich-compare slots on these exact non-orderable C types.
+_SAFE_IDENTITY_IDS = frozenset(map(id, (
+    weakref.ReferenceType, types.MethodType, types.BuiltinFunctionType,
+)))
+_TENSOR_ID = id(torch.Tensor)
+_REG_TENSOR_IDS = frozenset(map(id, (torch.nn.Parameter, torch.nn.Buffer)))
+_EXACT_TENSOR_IDS = _REG_TENSOR_IDS | {_TENSOR_ID}
+_DICT_IDS = frozenset(map(id, (dict, OrderedDict)))
+_JSON_NUMBER_IDS = frozenset(map(id, (int, float)))
+
+
+_TYPE_MRO = type.__dict__["__mro__"].__get__
+_TYPE_DICT = type.__dict__["__dict__"].__get__
+
+
+def _mro_ids(v):
+    return tuple(map(id, _TYPE_MRO(type(v))))
+
+
+def _static_dataclass_fields(bases):
+    # Read the first declaration in MRO order without binding descriptors.
+    for base in bases:
+        namespace = _TYPE_DICT(base)
+        if "__dataclass_fields__" in namespace:
+            fields = namespace["__dataclass_fields__"]
+            if type(fields) is not dict or not all(
+                    type(k) is str and type(f) is Field and type(f.name) is str and f.name == k
+                    for k, f in fields.items()):
+                return NotImplemented
+            # Like dataclasses.fields(), exclude ClassVar and InitVar.
+            return tuple(f.name for f in fields.values() if f._field_type is _FIELD)
+    return None
+
+
+def _is_tensor(v):
+    return _TENSOR_ID in _mro_ids(v)
+
+
+def _is_registered_tensor(v):
+    # PyTorch can return a plain Tensor tagged as a Buffer or Parameter.
+    return (not _REG_TENSOR_IDS.isdisjoint(_mro_ids(v)) or
+            (type(v) is torch.Tensor and
+             (vars(v).get("_is_buffer") is True or vars(v).get("_is_param") is True)))
+
+
+def _norm_scalar(v):
+    if id(type(v)) in _EXACT_BOOL_IDS:
+        return "b", bool(v)
+    if id(type(v)) in _EXACT_INT_IDS:
+        return "i", int(v)
+    if id(type(v)) in _EXACT_FLOAT_IDS:
+        return "f", float(v)
+    if type(v) is complex:
+        return "c", float(v.real), float(v.imag)
+    if type(v) is str or v is None:
+        return v
+    return NotImplemented
+
+
+def _norm_attr(v):
+    # Registered tensors live in _parameters and _buffers and have separate
+    # storage keys. Only read a configuration tensor's value on the CPU.
+    if id(type(v)) in _EXACT_TENSOR_IDS:
+        if v.numel() == 1 and v.device.type == "cpu":
+            if v.ndim == 0:
+                return "cpu0", str(v.dtype), _norm_scalar(v.item())
+            version = None if v.is_inference() else v._version
+            return "cpu1", str(v.dtype), v.shape, v.stride(), version, _norm_scalar(v.item())
+        version = None if v.is_inference() else v._version
+        return v.device, v.dtype, v.shape, v.stride(), v.data_ptr(), version
+    return _norm_scalar(v)
+
+
+def _cfg_scalar(v, name, *, read=True):
+    if id(type(v)) in _EXACT_TENSOR_IDS:
+        if _is_registered_tensor(v):
+            raise TypeError(f"{name} cannot be a parameter or buffer")
+        if v.device.type != "cpu" or v.ndim != 0 or v.is_complex():
+            raise TypeError(f"{name} must be a Python or CPU scalar, got {v.device} tensor")
+        return v.item() if read else v
+    if id(type(v)) not in _EXACT_SCALAR_IDS:
+        raise TypeError(f"{name} must be a Python or CPU scalar")
+    return v
+
+
+def _cfg_float(obj, name, default):
+    return float(_cfg_scalar(getattr(obj, name, default), name))
+
+
+def _cfg_bool(v, name, *, read=True):
+    v = _cfg_scalar(v, name, read=False)
+    if id(type(v)) in _EXACT_TENSOR_IDS:
+        if v.dtype != torch.bool:
+            raise TypeError(f"{name} must be bool")
+        return v.item() if read else v
+    if id(type(v)) not in _EXACT_BOOL_IDS:
+        raise TypeError(f"{name} must be bool")
+    return bool(v)
+
+
+_FLOAT32_MAX = torch.finfo(torch.float32).max
+_INT32_MAX = 2**31 - 1
+_LOV_SEED_RANGE = (-2**62, 2**62 - 1)
+_INT_DTYPES = (torch.int8, torch.int16, torch.int32, torch.int64,
+               torch.uint8, torch.uint16, torch.uint32, torch.uint64)
+_Q4_INT_BOUNDS = {
+    "_py_lov_seed": _LOV_SEED_RANGE,
+    "empty_topk_pixels": (1, _INT32_MAX),
+    "lovasz_num_points": (1, _INT32_MAX),
+    "ohem_min_pixels": (1, _INT32_MAX),
+    "boundary_radius": (0, _INT32_MAX),
+    "distractor_guard_radius": (0, _INT32_MAX),
+    "flicker_guard_radius": (0, _INT32_MAX),
+    "distractor_topk_pixels": (0, _INT32_MAX),
+    "_py_distractor_topk_pixels": (0, _INT32_MAX),
+}
+_Q4_MARGINS = frozenset(("empty_max_logit_margin", "distractor_margin", "proto_margin_same",
+                         "proto_margin_anc", "mo_compete_margin"))
+
+
+_Q4_POSITIVE = frozenset(("dice_eps", "scale_area_beta", "scale_area_ref", "scale_area_min", "scale_area_max"))
+_Q4_UNIT_INTERVAL = frozenset(("focal_alpha", "tversky_alpha", "tversky_beta", "distractor_topk_blend"))
+
+
+def _q4_int(v, name, bounds, *, read):
+    v = _cfg_scalar(v, name, read=False)
+    if id(type(v)) in _EXACT_TENSOR_IDS:
+        if v.dtype not in _INT_DTYPES:
+            raise TypeError(f"{name} must be an integer")
+        if not read:
+            return v
+        v = v.item()
+    if id(type(v)) not in _EXACT_INT_IDS:
+        raise TypeError(f"{name} must be an integer")
+    value = int(v)
+    if not bounds[0] <= value <= bounds[1]:
+        raise ValueError(f"{name} outside integer range {bounds}")
+    return value
+
+
+def _q4_float(v, name, *, read, signed):
+    v = _cfg_scalar(v, name, read=False)
+    if id(type(v)) in _EXACT_TENSOR_IDS:
+        if v.dtype == torch.bool:
+            raise ValueError(f"{name} cannot be bool")
+        if not v.is_floating_point() and v.dtype not in _INT_DTYPES:
+            raise TypeError(f"{name} must be a real scalar")
+        if not read:
+            return v
+        v = v.item()
+    if id(type(v)) in _EXACT_BOOL_IDS:
+        raise ValueError(f"{name} cannot be bool")
+    if id(type(v)) not in _EXACT_REAL_IDS:
+        raise TypeError(f"{name} must be a real scalar")
+    # Keep integer comparisons exact even one unit beyond the float32 limit.
+    value = int(v) if id(type(v)) in _EXACT_INT_IDS else float(v)
+    if not (-_FLOAT32_MAX if signed else 0.) <= value <= _FLOAT32_MAX:
+        raise ValueError(f"{name} must be {'finite' if signed else 'nonnegative and finite'} in float32")
+    if value != 0 and float(np.float32(float(value))) == 0.:
+        raise ValueError(f"{name} underflows to zero in float32")
+    if (name in _Q4_UNIT_INTERVAL or name == "set_distractor_topk_blend") and not 0. <= value <= 1.:
+        raise ValueError(f"{name} must be in [0, 1]")
+    if name in ("ohem_top_frac", "ohem_max_frac", "set_ohem_top_frac") and not (0. < value <= 1. and np.float32(value) > 0.):
+        raise ValueError(f"{name} must be in (0, 1]")
+    if name == "ohem_label_smoothing" and not (0. <= value < 1. and np.float32(value) < 1.):
+        raise ValueError(f"{name} must be in [0, 1)")
+    if name in _Q4_POSITIVE and np.float32(value) <= 0.:
+        raise ValueError(f"{name} must be positive")
+    if name == "distractor_min_pixels" and value < 1.:
+        raise ValueError(f"{name} must be at least 1")
+    return float(value)
+
+
+def _loss_weight(v, name, *, read=True):
+    return _q4_float(v, name, read=read, signed=False)
+
+
+_Q4_FLAGS = frozenset((
+    "sync_ddp_denoms", "_fixed_lovasz_seed", "fixed_lovasz_seed", "lovasz_error_ordered", "aux_native_res",
+    "mo_corr_aux_proto", "_compile_core", "_q4_native", "_buffers_ready", "training",
+))
+_Q4_CONTROLS = frozenset(_Q4_INT_BOUNDS).union((
+    "ohem_max_frac", "mo_ce_weight", "mo_obj_weight", "mo_compete_weight", "mo_compete_margin",
+    "mo_iou_weight", "mo_occ_weight", "mo_prompt_ce_scale", "mo_occ_focal_gamma", "mo_occ_brier_weight",
+))
+_Q4_INTERNAL = frozenset(("_py_scalars", "_buffers_ready", "_py_distractor_topk_pixels"))
+_HOOK_DICTS = ("_forward_pre_hooks", "_forward_hooks", "_backward_pre_hooks", "_backward_hooks")
+_HOOK_META = ("_forward_pre_hooks_with_kwargs", "_forward_hooks_with_kwargs", "_forward_hooks_always_called")
+_HOOK_ATTRS = _HOOK_DICTS + _HOOK_META
+
+
+_Q4_SCALARS = weakref.WeakKeyDictionary()
+_Q4_PROXIES = weakref.WeakKeyDictionary()
+
+
+def _read_q4_scalars(mapping):
+    owner = mapping._owner()
+    if owner is None:
+        raise ReferenceError("Q4 owner no longer exists")
+    return _Q4_SCALARS[owner]
+
+
+class _ReadOnlyScalars(Mapping):
+    """Live Q4 values. Reflected operations may only see disposable copies."""
+
+    __slots__ = ("_owner",)
+
+    def __new__(cls, owner):
+        self = super().__new__(cls)
+        object.__setattr__(self, "_owner", weakref.ref(owner))
+        return self
+
+    def __setattr__(self, name, value):
+        raise TypeError("_py_scalars is read-only")
+
+    def __delattr__(self, name):
+        raise TypeError("_py_scalars is read-only")
+
+    def __getitem__(self, key):
+        return _read_q4_scalars(self)[key]
+
+    def __iter__(self):
+        return iter(tuple(_read_q4_scalars(self)))
+
+    def __len__(self):
+        return len(_read_q4_scalars(self))
+
+    def copy(self):
+        return dict(_read_q4_scalars(self))
+
+    def __eq__(self, other):
+        return self.copy() == other
+
+    def __ne__(self, other):
+        return self.copy() != other
+
+    def __or__(self, other):
+        return self.copy() | other
+
+    def __ror__(self, other):
+        return other | self.copy()
+
+    def __repr__(self):
+        return repr(self.copy())
+
+
+def _publish_scalars(q4, values):
+    _Q4_SCALARS[q4] = dict(values)
+    proxy = _Q4_PROXIES[q4] = _ReadOnlyScalars(q4)
+    object.__setattr__(q4, "_py_scalars", proxy)
+
+
+class _ScalarWriter:
+    """Give the native update method write access without ever unlocking Q4."""
+
+    def __init__(self, q4):
+        object.__setattr__(self, "_q4", q4)
+        object.__setattr__(self, "_py_scalars", _Q4_SCALARS[q4])
+
+    def __getattr__(self, name):
+        return getattr(self._q4, name)
+
+    def __setattr__(self, name, value):
+        setattr(self._q4, name, value)
+
+
+def _check_native_buffer(name, value, dtype):
+    if id(type(value)) not in _EXACT_TENSOR_IDS or value.dtype is not dtype:
+        raise TypeError(f"{name} must be a {dtype} buffer")
+
+
+def _native_setter(name):
+    return name.startswith("set_") and not hasattr(torch.nn.Module, name)
+
+
+def _q4_control(obj, name, value, *, read, in_storage=False, scalar_entry=False):
+    if type(name) is not str:
+        raise TypeError("Q4 control name must be a string")
+    if name in type(obj)._native_dtypes:
+        _check_native_buffer(name, value, type(obj)._native_dtypes[name])
+        return value
+    if name.startswith(("_buf_", "_last_")):
+        return value
+    if name in ("_device_scalar", "_update_scalar") or _native_setter(name):
+        raise TypeError(f"cannot override {name} on a bridge criterion")
+    flag = name in _Q4_FLAGS or name.startswith(("_enable_", "_en_"))
+    scalar = scalar_entry or name in type(obj)._scalar_fields or name in obj._py_scalars
+    if in_storage and (flag or scalar or name in ("_base_v1", "loss_version", "_py_scalars")):
+        raise TypeError(f"{name} cannot be registered on a bridge criterion")
+    if name == "_base_v1":
+        if value is not None:
+            raise TypeError("_base_v1 must be None")
+    elif name == "loss_version":
+        if type(value) is not str or value != "v2":
+            raise TypeError("loss_version must be 'v2'")
+    elif name == "_py_scalars":
+        if scalar_entry or value is not _Q4_PROXIES[obj]:
+            raise TypeError("_py_scalars must be the owned read-only mapping")
+    elif flag:
+        return _cfg_bool(value, name, read=read)
+    elif scalar:
+        if value is None and name == "ohem_max_frac":
+            return value
+        if name in _Q4_INT_BOUNDS:
+            return _q4_int(value, name, _Q4_INT_BOUNDS[name], read=read)
+        return _q4_float(value, name, read=read, signed=name in _Q4_MARGINS)
+    elif not in_storage and _is_tensor(value):
+        # Optional schedules retain identity. Registered tensors can also be vectors.
+        _cfg_scalar(value, name, read=False)
+    return value
+
+
+def _validate_native_flags(obj):
+    # Preflight every storage location before a setter can branch or read its
+    # arguments. Registration dictionaries can contain shadowed names.
+    attrs = vars(obj)
+    if id(type(attrs)) not in _DICT_IDS:
+        raise TypeError("Q4 attributes must be a dict or OrderedDict")
+    scalars = attrs.get("_py_scalars")
+    if type(scalars) is not _ReadOnlyScalars or scalars is not _Q4_PROXIES.get(obj):
+        raise TypeError("_py_scalars must be locked")
+    if attrs.get("_buffers_ready") is not True:
+        raise TypeError("_buffers_ready must be True")
+    for hook_attr in _HOOK_ATTRS:
+        if id(type(attrs.get(hook_attr))) not in _DICT_IDS:
+            raise TypeError(f"{hook_attr} must be a dict or OrderedDict")
+    storage = obj._buffers, obj._parameters, obj._modules
+    if id(type(obj._buffers)) not in _DICT_IDS or not type(obj)._native_dtypes.keys() <= obj._buffers.keys():
+        raise TypeError("Q4 storage must contain all native buffers")
+    for fields in (attrs, *storage, scalars):
+        if fields is not scalars and id(type(fields)) not in _DICT_IDS:
+            raise TypeError("Q4 storage must be a dict or OrderedDict")
+        # Compare by identity so dictionary equality never compares tensors.
+        in_storage = any(fields is registered for registered in storage)
+        for name, value in fields.items():
+            _q4_control(obj, name, value, read=False, in_storage=in_storage, scalar_entry=fields is scalars)
+
+
+def _validate_q4(q4):
+    _validate_native_flags(q4)
+    if "loss_version" not in vars(q4):
+        raise TypeError("loss_version must be 'v2'")
+    # Only after all maps pass preflight may we read CPU scalar values.
+    for fields in (vars(q4), q4._py_scalars):
+        for name, value in fields.items():
+            if name in type(q4)._scalar_fields and id(type(value)) in _EXACT_TENSOR_IDS:
+                _q4_control(q4, name, value, read=True)
+
+
+def _checked_setter(method):
+    name = method.__name__
+
+    def argument(v, *, read):
+        if name == "set_lovasz_seed":
+            return _q4_int(v, name, _LOV_SEED_RANGE, read=read)
+        if name == "set_distractor_topk_pixels":
+            return _q4_int(v, name, _Q4_INT_BOUNDS["distractor_topk_pixels"], read=read)
+        # Validate the input before native clamping, including the negative bound.
+        return _q4_float(v, name, read=read, signed=True)
+
+    def checked_args(args, kwargs, *, read):
+        return (tuple(argument(v, read=read) for v in args),
+                {k: argument(v, read=read) if k != "fixed" else
+                 None if v is None else _cfg_bool(v, k, read=read) for k, v in kwargs.items()})
+
+    @wraps(method)
+    def checked(self, *args, **kwargs):
+        checked_args(args, kwargs, read=False)
+        _validate_native_flags(self)
+        args, kwargs = checked_args(args, kwargs, read=True)
+        return method(self, *args, **kwargs)
+    return checked
+
+
+_Q4_CLASS_LOCK = threading.RLock()
+
+
+def __getattr__(name):
+    if name != "_BridgeQ4":
+        raise AttributeError(name)
+    # Publish a stable module global so pickle can resolve it before any
+    # bridge has been constructed, without importing PR-2K at module load.
+    with _Q4_CLASS_LOCK:
+        if name not in globals():
+            _verify()
+            from second_opt.vos.loss_kernels_q4 import VOSMultiObjLossQ4, _VOS_Q4_SCALAR_FIELDS
+
+            class _BridgeQ4(VOSMultiObjLossQ4):
+                __slots__ = ()
+                _scalar_fields = _Q4_CONTROLS.union(_VOS_Q4_SCALAR_FIELDS)
+                _native_dtypes = {f"_buf_{field}": torch.float32 for field in (
+                    *_VOS_Q4_SCALAR_FIELDS, "w8", "call_w8", "s4_w2", "call_s4_w2", "zero",
+                    "call_corr_aux_weight", "call_pointrend_weight", "call_proto_loss_weight",
+                    "call_flicker_loss_weight", "call_flicker_occ_weight", "call_occ_brier_weight")}
+                _native_dtypes.update(_buf_lov_seed=torch.int64, _buf_distractor_topk_pixels=torch.int32)
+
+                def __init__(self, *args, **kwargs):
+                    # The native constructor populates a plain dict before
+                    # registering all packed buffers. Lock it before publication.
+                    object.__setattr__(self, "_initializing_scalars", True)
+                    try:
+                        super().__init__(*args, **kwargs)
+                        _publish_scalars(self, self._py_scalars)
+                    finally:
+                        object.__delattr__(self, "_initializing_scalars")
+                    _validate_q4(self)
+
+                @wraps(VOSMultiObjLossQ4.forward)
+                def forward(self, *args, **kwargs):
+                    # Native Q4 increments before using a dynamic seed. Restart
+                    # at zero on crossing the upper bound, including eager calls.
+                    if (type(self._py_lov_seed) is int and self._py_lov_seed == _LOV_SEED_RANGE[1]
+                            and not _fixed_lovasz_seed(self)
+                            and _lovasz_enabled(self)):
+                        self.set_lovasz_seed(-1)
+                    return super().forward(*args, **kwargs)
+
+                def __copy__(self):
+                    raise TypeError("Q4 requires deepcopy to keep flags and buffers independent")
+
+                def __getstate__(self):
+                    _validate_q4(self)
+                    state = super().__getstate__()
+                    state["_py_scalars"] = self._py_scalars.copy()
+                    return state
+
+                def __setstate__(self, state):
+                    super().__setstate__(state)
+                    _publish_scalars(self, self._py_scalars)
+                    _validate_q4(self)
+
+                def _apply(self, fn, recurse=True):
+                    # Preflight every native conversion before replacing any buffer.
+                    _validate_native_flags(self)
+                    converted = {}
+                    for name, dtype in type(self)._native_dtypes.items():
+                        buf = self._buffers[name]
+                        result = fn(buf)
+                        _check_native_buffer(name, result, dtype)
+                        converted[id(buf)] = result
+                    return super()._apply(lambda t: converted[id(t)] if id(t) in converted else fn(t), recurse)
+
+                def __setattr__(self, key, value):
+                    if type(key) is not str:
+                        raise TypeError("Q4 control name must be a string")
+                    if key in _Q4_INTERNAL or key == "_initializing_scalars":
+                        raise TypeError(f"{key} is read-only")
+                    if "_initializing_scalars" not in vars(self):
+                        _validate_native_flags(self)
+                    registered = (key in self._buffers or key in self._parameters or key in self._modules
+                                  or _is_registered_tensor(value))
+                    value = _q4_control(self, key, value, read=not registered, in_storage=registered)
+                    super().__setattr__(key, value)
+
+                def __delattr__(self, key):
+                    if (key in _Q4_INTERNAL or key in type(self)._native_dtypes or key in ("_base_v1", "loss_version")
+                            or key in _Q4_FLAGS or key.startswith(("_enable_", "_en_"))
+                            or key in type(self)._scalar_fields):
+                        raise TypeError(f"{key} is read-only")
+                    super().__delattr__(key)
+
+                def _update_scalar(self, name, value):
+                    if type(name) is not str or name not in _VOS_Q4_SCALAR_FIELDS:
+                        raise TypeError("unknown native scalar")
+                    _validate_native_flags(self)
+                    value = _q4_control(self, name, value, read=True)
+                    VOSMultiObjLossQ4._update_scalar(_ScalarWriter(self), name, value)
+
+            _BridgeQ4.__qualname__ = name
+            for attr in dir(VOSMultiObjLossQ4):
+                if _native_setter(attr):
+                    setattr(_BridgeQ4, attr, _checked_setter(getattr(VOSMultiObjLossQ4, attr)))
+            globals()[name] = _BridgeQ4
+        return globals()[name]
+
+
+def _iter_named_members(root, attr):
+    # A shared module contributes every registration path to the graph key.
+    active: set[int] = set()
+
+    def visit(module, prefix):
+        mid = id(module)
+        if mid in active:
+            return
+        active.add(mid)
+        try:
+            for name, value in getattr(module, attr).items():
+                if value is not None:
+                    yield prefix + name, value
+            for name, child in module._modules.items():
+                if child is not None:
+                    yield from visit(child, prefix + name + ".")
+        finally:
+            active.remove(mid)
+
+    yield from visit(root, "")
+
+
+def _make_bridge_q4(device, options):
+    cls = sys.modules[__name__]._BridgeQ4
+    from second_opt.vos.metrics import VOSLoss
+
+    return cls(VOSLoss(loss_version="v2", prompt_recon_weight=0., **options),
+               mo_prompt_ce_scale=0., device=device, fixed_lovasz_seed=True)
+
+
+def _lovasz_enabled(q4):
+    return (_cfg_bool(getattr(q4, "_enable_lovasz", False), "_enable_lovasz")
+            and _cfg_float(q4, "mo_obj_weight", 1.) > 0.)
+
+
+def _lovasz_active(q4):
+    return _lovasz_enabled(q4) and _cfg_float(q4, "lovasz_weight", 0.) > 0.
+
+
+def _fixed_lovasz_seed(q4):
+    return _cfg_bool(getattr(q4, "_fixed_lovasz_seed", True), "_fixed_lovasz_seed")
+
+
+def _positive_int(value, name):
+    value = _cfg_scalar(value, name)
+    if type(value) is not int or value < 1:
+        raise ValueError(f"{name} must be a positive integer")
+    return value
+
+
+def _config_property(name, validate):
+    def get(self):
+        return getattr(self, "_" + name)
+
+    def set_value(self, value):
+        setattr(self, "_" + name, validate(value, name))
+
+    return property(get, set_value)
+
+
+@dataclass
+class _ProfileHook:
+    timer: _Profile
+    event: str
+
+    def __call__(self, *_):
+        self.timer.split(self.event)
+
+
+def _hook_snapshot(roots):
+    mod_hooks, meta_hooks, param_hooks = set(), set(), set()
+    for root in roots:
+        for module in root.modules():
+            mid = id(module)
+            for name in _HOOK_DICTS:
+                for key, hook in getattr(module, name).items():
+                    mod_hooks.add((mid, name, key, id(hook)))
+            for name in _HOOK_META:
+                for key in getattr(module, name):
+                    meta_hooks.add((mid, name, key))
+            for param in module.parameters(recurse=False):
+                pid = id(param)
+                for attr in ("_backward_hooks", "_post_accumulate_grad_hooks"):
+                    hooks = getattr(param, attr)
+                    if hooks:
+                        for key, hook in hooks.items():
+                            param_hooks.add((pid, attr, key, id(hook)))
+    return mod_hooks, meta_hooks, param_hooks
+
+
+def _global_hook_key():
+    mod = torch.nn.modules.module
+    return tuple(
+        tuple((key, id(hook)) for key, hook in getattr(mod, name).items() if type(hook) is not _ProfileHook)
+        for name in ("_global_forward_pre_hooks", "_global_forward_hooks",
+                     "_global_backward_pre_hooks", "_global_backward_hooks")
+    )
+
+
+def _ddp_comm_hook_state(root):
+    if id(DDP) not in _mro_ids(root):
+        return None
+    attrs = vars(root)
+    hooks = attrs.get("_comm_hooks")
+    hook = attrs.get("_comm_hook")
+    buffer_hook = attrs.get("buffer_hook")
+    # Built-in reducer hooks are recorded only by the native DDP logger.
+    logger = attrs.get("logger")
+    name = (logger._get_ddp_logging_data().strs_map.get("comm_hook")
+            if logger is not None and hasattr(logger, "_get_ddp_logging_data") else None)
+    if hooks or hook is not None or buffer_hook is not None or name:
+        return tuple(map(id, hooks or ())), id(hook), id(buffer_hook), name
+    return None
+
+
+def _forward_hook_key(module):
+    # Keep registration order, hook flags, and distinguish replacement under the same handle.
+    return (
+        *(tuple((key, id(hook)) for key, hook in getattr(module, name).items() if type(hook) is not _ProfileHook)
+          for name in _HOOK_DICTS),
+        *(tuple(sorted(getattr(module, name))) for name in _HOOK_META),
+    )
+
+
 class Stage3TrainAccelBridge(g62.CausalEndpointStage3Bridge):
     """Opt-in G62 objective with independent prefix graphs and a reversible student stack."""
 
     def __init__(self, teacher, student, *, teacher_mode="bf16_exact", cuda_graph=True,
-                 compile_student=True, checkpoint_large_blocks="auto", allow_live_repo=True,
+                 ddp_runtime_logging_sample_rate: int = 100,
+                 max_graph_shapes: int = 2, compile_student=True, checkpoint_large_blocks="auto", allow_live_repo=True,
                  use_fp8_staircase: bool = False, unlabeled_kd_gate: bool = False,
+                 absent_mask_kl_weight: float = 0.0, q4_occ_weight: float | None = None,
+                 q4_empty_max_logit_weight: float | None = None, q4_joint_empty_weight: float | None = None,
+                 q4_occ_pos_weight: float | None = None, q4_empty_topk_pixels: int | None = None,
                  hard_gt_only: bool = False, veto_norm_max: float = _MAX_GRAD_NORM,
                  ema_callback=None, rollout_chunks: int = 1, teacher_window: int = 16,
                  gdn2_l5_soft_occ_freeze: bool | None = None, qm_absent_null_sink: bool | None = None):
+        rollout_chunks = _cfg_scalar(rollout_chunks, "rollout_chunks")
         _rollout_length(rollout_chunks)
-        if teacher_window not in (16, 24) or type(teacher_window) is not int:
-            raise ValueError("teacher_window must be 16 or 24")
+        self._rollout_chunks = rollout_chunks
+        self._max_graph_shapes = _positive_int(max_graph_shapes, "max_graph_shapes")
+        self._ddp_runtime_logging_sample_rate = _positive_int(
+            ddp_runtime_logging_sample_rate, "ddp_runtime_logging_sample_rate")
+        q4_weights = dict(occ_weight=q4_occ_weight, empty_max_logit_weight=q4_empty_max_logit_weight,
+                          joint_empty_weight=q4_joint_empty_weight, occ_pos_weight=q4_occ_pos_weight)
+        q4_options = {k: _loss_weight(v, f"q4_{k}") for k, v in q4_weights.items() if v is not None}
+        if q4_empty_topk_pixels is not None:
+            q4_options["empty_topk_pixels"] = _q4_int(
+                q4_empty_topk_pixels, "q4_empty_topk_pixels", _Q4_INT_BOUNDS["empty_topk_pixels"], read=True)
+        self.absent_mask_kl_weight = absent_mask_kl_weight
+        self.teacher_window = teacher_window
         restored = getattr(_raw(student), "_g65_ablations", {})
         def resolve(name, option):
             if option is None:
-                return restored.get(name, False)
-            if type(option) is not bool:
-                raise TypeError("ablation flags must be bool")
+                return _cfg_bool(restored.get(name, False), name)
+            option = _cfg_bool(option, name)
             if name in restored and option != restored[name]:
                 raise ValueError(f"{name} conflicts with restored ablations")
             return option
         gdn2_l5_soft_occ_freeze = resolve("gdn2_l5_soft_occ_freeze", gdn2_l5_soft_occ_freeze)
         qm_absent_null_sink = resolve("qm_absent_null_sink", qm_absent_null_sink)
-        self.rollout_chunks = rollout_chunks
-        self.teacher_window = teacher_window
-        self.gdn2_l5_soft_occ_freeze = gdn2_l5_soft_occ_freeze
-        self.qm_absent_null_sink = qm_absent_null_sink
-        if type(use_fp8_staircase) is not bool:
-            raise TypeError("use_fp8_staircase must be bool")
-        self.use_fp8_staircase = use_fp8_staircase
-        if type(unlabeled_kd_gate) is not bool or type(hard_gt_only) is not bool:
-            raise TypeError("unlabeled_kd_gate and hard_gt_only must be bool")
-        if not math.isfinite(veto_norm_max) or veto_norm_max <= 0:
-            raise ValueError("veto_norm_max must be positive and finite")
+        self._gdn2_l5_soft_occ_freeze = gdn2_l5_soft_occ_freeze
+        self._qm_absent_null_sink = qm_absent_null_sink
+        self._use_fp8_staircase = use_fp8_staircase = _cfg_bool(use_fp8_staircase, "use_fp8_staircase")
         self.unlabeled_kd_gate = unlabeled_kd_gate
         self.hard_gt_only = hard_gt_only
-        self.veto_norm_max = float(veto_norm_max)
+        self.veto_norm_max = veto_norm_max
         self.ema_callback = ema_callback
         self._reset_pending()
         self.step_vetoed = False
-        if teacher_mode not in _MODES:
-            raise ValueError(f"teacher_mode must be one of {_MODES}")
+        self.teacher_mode = teacher_mode
         if type(cuda_graph) is not bool or type(compile_student) is not bool:
             raise TypeError("cuda_graph and compile_student must be bool")
-        if type(checkpoint_large_blocks) is not bool and checkpoint_large_blocks != "auto":
-            raise ValueError("checkpoint_large_blocks must be 'auto', True or False")
         self.checkpoint_large_blocks = checkpoint_large_blocks
         _verify(allow_live_repo)
         raw, teacher = _raw(student), _raw(teacher)
         device = next(raw.parameters()).device
         if next(teacher.parameters()).device != device:
             raise ValueError("student and teacher must share a device")
-        self.teacher_mode = teacher_mode
+        self._device = device
         self.accelerated = (_sm103(device) and rollout_chunks == 1
                             and not (qm_absent_null_sink or gdn2_l5_soft_occ_freeze))
         self._rollout_graph = (cuda_graph and compile_student and rollout_chunks > 1
@@ -1622,26 +2397,50 @@ class Stage3TrainAccelBridge(g62.CausalEndpointStage3Bridge):
             self.stats.update(dict.fromkeys(_REPAIR_STATS, 0))
         self._g29_stats = None
         self.compiled_regions = ()
-        self._plan = self._signature = self._stack = self.master = None
-        self._training_plan = self._training_key = None
+        self._stack = self.master = self._training_key = None
+        self._training_plans: OrderedDict[tuple, _GraphPlans] = OrderedDict()
+        self._current = _GraphPlans()
+        self._manual = _GraphPlans()
+        self._graph_pool = None
+        self._pooled_grad_storages: dict[tuple[int, int], weakref.ref] = {}
+        self._pool_live = False
+        self._in_update = False
         self._train_stream = None
         self._object_streams = ()
         ddp = isinstance(student, DDP)
+        self._sync_ddp_denoms = ddp
+        self._anchored_aux = None
         if (self.cuda_graph and ddp and student.static_graph
                 and torch.cuda.current_stream(device) != torch.cuda.default_stream(device)
                 and dist.get_backend(student.process_group) == "nccl"):
             self._train_stream = torch.cuda.current_stream(device)
-        self._warm = 0
         with ExitStack() as stack:
             # G59 accepts only static DDP and G54 unconditionally builds a
             # static writer reducer. Acquire the bare lease for accumulation
             # and give the writer its own matching reducer exactly once.
             dynamic = ddp and not student.static_graph
-            _init_bridge(self, teacher, raw if dynamic else student, fast=False, allow_live_repo=allow_live_repo)
+            before_mod, before_meta, before_param = _hook_snapshot((raw, teacher))
+            self._initializing_q4 = True
+            try:
+                _init_bridge(self, teacher, raw if dynamic else student, fast=False, allow_live_repo=allow_live_repo)
+                stack.callback(super().close)
+                # G54's tap belongs to the shared lease owner. Identify its
+                # exact registration, never a new hook with the same function.
+                norm = raw.mid_corr_block.mid_q_norm
+                self._writer_tap = next(
+                    (id(norm), key, id(hook)) for key, hook in norm._forward_hooks.items()
+                    if type(hook) is types.MethodType and hook.__func__ is self._lease._tap.__func__
+                    and type(hook.__self__) is type(self._lease) and hook.__self__._box is self._lease._box)
+                q4_options.setdefault("occ_weight", 1.)
+                self._q4 = _make_bridge_q4(device, q4_options)
+                self._q4.sync_ddp_denoms = self._sync_ddp_denoms
+            finally:
+                del self._initializing_q4
             # G59 installs G39's function as an instance attribute.
             self._prepare_chunk = partial(_prepare_chunk, rollout_chunks=rollout_chunks)
-            stack.callback(super().close)
-            self.q4.sync_ddp_denoms = bool(ddp)
+            if self._train_stream is not None:
+                _GraphDDPLogger.install(stack, self.student, self.ddp_runtime_logging_sample_rate)
+                _GraphDDPLogger.install(stack, self.writer_aux)
             self._closed_ablation = {}
             if dynamic:
                 self._group = student.process_group
@@ -1650,13 +2449,15 @@ class Stage3TrainAccelBridge(g62.CausalEndpointStage3Bridge):
                 self.student = student
                 self.writer_aux = DDP(self.writer_aux, process_group=self._group, static_graph=False)
                 if not student.find_unused_parameters and getattr(raw.decoder, "aux_heads", None) is not None:
+                    self._anchored_aux = raw.decoder.aux_heads
                     stack.enter_context(raw.register_forward_hook(_anchor_unused_aux))
             if rollout_chunks > 1 and _sm103(device) and raw.config.d_model == 1024:
                 stack.enter_context(_channels_last(raw, ddp))
             if ddp and rollout_chunks > 1:
                 _rollout_grad_layout(stack, raw)
+            installed = []
             if gdn2_l5_soft_occ_freeze:
-                _soft_freeze(raw, stack)
+                installed.extend(_soft_freeze(raw, stack))
             if qm_absent_null_sink:
                 if ddp and not hasattr(raw.qm_refiner, "absent_null_sink"):
                     raise ValueError("enable qm_absent_null_sink in prepare_g65_student_for_ddp before wrapping")
@@ -1665,8 +2466,10 @@ class Stage3TrainAccelBridge(g62.CausalEndpointStage3Bridge):
                     if getattr(raw, "_g65_prepared_sink", False):
                         stack.callback(delattr, raw, "_g65_prepared_sink")
                 _install_sink(raw, stack)
+                installed.append(_ABLATION_KEYS[0])
+            self._installed_ablation_keys = tuple(installed)
             if self.accelerated:
-                self._window = g63a._RGBWindows(teacher, teacher_mode)
+                self._window = g63a._RGBWindows(teacher, self.teacher_mode)
                 self.master = _install_student(stack, raw, allow_live_repo,
                                                use_fp8_staircase=use_fp8_staircase,
                                                repair_counts=self._repair_counts)
@@ -1686,7 +2489,193 @@ class Stage3TrainAccelBridge(g62.CausalEndpointStage3Bridge):
                             # Avoid DDPOptimizer re-partitioning individual regions.
                             compiled = torch._dynamo.config.patch(optimize_ddp=False)(compiled)
                         stack.enter_context(patch.object(mod, "forward", compiled))
+            from second_opt.vos.pre_mem_vis import vis_pre_model_output_hook
+
+            after_mod, after_meta, after_param = _hook_snapshot((raw, teacher))
+            vis_hooks = {
+                (id(root), "_forward_hooks", key, id(hook))
+                for root in (raw, teacher)
+                for key, hook in root._forward_hooks.items()
+                if hook is vis_pre_model_output_hook
+            }
+            self._trusted_mod_hooks = frozenset(after_mod - before_mod) | vis_hooks | {
+                (self._writer_tap[0], "_forward_hooks", self._writer_tap[1], self._writer_tap[2])
+            }
+            self._trusted_meta_hooks = frozenset(after_meta - before_meta)
+            self._trusted_param_hooks = frozenset(after_param - before_param)
             self._stack = stack.pop_all()
+
+    absent_mask_kl_weight = _config_property("absent_mask_kl_weight", _loss_weight)
+    hard_gt_only = _config_property("hard_gt_only", _cfg_bool)
+    unlabeled_kd_gate = _config_property("unlabeled_kd_gate", _cfg_bool)
+    cuda_graph = _config_property("cuda_graph", _cfg_bool)
+
+    @property
+    def use_fp8_staircase(self):
+        return self._use_fp8_staircase
+
+    @property
+    def gdn2_l5_soft_occ_freeze(self):
+        return self._gdn2_l5_soft_occ_freeze
+
+    @property
+    def qm_absent_null_sink(self):
+        return self._qm_absent_null_sink
+
+    @property
+    def ddp_runtime_logging_sample_rate(self):
+        return self._ddp_runtime_logging_sample_rate
+
+    @property
+    def max_graph_shapes(self):
+        return self._max_graph_shapes
+
+    @max_graph_shapes.setter
+    def max_graph_shapes(self, value):
+        value = _positive_int(value, "max_graph_shapes")
+        while len(self._training_plans) > value:
+            self._evict_oldest_plan()
+        self._max_graph_shapes = value
+
+    @property
+    def veto_norm_max(self):
+        return self._veto_norm_max
+
+    @veto_norm_max.setter
+    def veto_norm_max(self, value):
+        value = _cfg_scalar(value, "veto_norm_max")
+        if id(type(value)) not in _EXACT_REAL_IDS or not math.isfinite(value) or value <= 0:
+            raise ValueError("veto_norm_max must be positive and finite")
+        self._veto_norm_max = float(value)
+
+    @property
+    def teacher_window(self):
+        return self._teacher_window
+
+    @teacher_window.setter
+    def teacher_window(self, value):
+        value = _cfg_scalar(value, "teacher_window")
+        if type(value) is not int or value not in (16, 24):
+            raise ValueError("teacher_window must be 16 or 24")
+        self._teacher_window = value
+
+    @property
+    def rollout_chunks(self):
+        return self._rollout_chunks
+
+    @property
+    def teacher_mode(self):
+        return self._teacher_mode
+
+    @teacher_mode.setter
+    def teacher_mode(self, value):
+        value = _cfg_scalar(value, "teacher_mode")
+        if type(value) is not str or value not in _MODES:
+            raise ValueError(f"teacher_mode must be one of {_MODES}")
+        self._teacher_mode = str(value)
+        if "_window" in vars(self) and hasattr(self._window, "mode"):
+            self._window.mode = self._teacher_mode
+            self._window.stages = g63a._MODES[self._teacher_mode].copy()
+
+    @property
+    def checkpoint_large_blocks(self):
+        return self._checkpoint_large_blocks
+
+    @checkpoint_large_blocks.setter
+    def checkpoint_large_blocks(self, value):
+        value = _cfg_scalar(value, "checkpoint_large_blocks")
+        if type(value) is str and value == "auto":
+            self._checkpoint_large_blocks = "auto"
+        elif id(type(value)) in _EXACT_BOOL_IDS:
+            self._checkpoint_large_blocks = bool(value)
+        else:
+            raise ValueError("checkpoint_large_blocks must be 'auto', True or False")
+
+    @property
+    def q4(self):
+        # DDP requires global denominators even after in-place schedule edits.
+        if self._sync_ddp_denoms and self._q4.sync_ddp_denoms is not True:
+            _validate_native_flags(self._q4)
+            self._q4.sync_ddp_denoms = True
+        return self._q4
+
+    @q4.setter
+    def q4(self, criterion):
+        if not vars(self).get("_initializing_q4"):
+            raise AttributeError("q4 is read-only")
+        self._q4 = criterion
+
+    def _checked_q4(self):
+        # Validate even short-circuited weights before native Python branches
+        # or signature construction can consume a device scalar.
+        q4 = self.q4
+        _validate_q4(q4)
+        return q4
+
+    def _lovasz_enabled(self):
+        q4 = self._checked_q4()
+        return _lovasz_enabled(q4)
+
+    def _lovasz_active(self):
+        q4 = self._checked_q4()
+        return _lovasz_active(q4)
+
+    def _fixed_lovasz_seed(self):
+        q4 = self._checked_q4()
+        return _fixed_lovasz_seed(q4)
+
+    def _has_user_hooks(self):
+        if any(_global_hook_key()):
+            return True
+        for root in (self.student, self.writer_aux):
+            if _ddp_comm_hook_state(root) is not None:
+                return True
+        for root in (self._q4, self.student, self.writer_aux, self.teacher):
+            for module in root.modules():
+                mid = id(module)
+                for name in _HOOK_META:
+                    for key in getattr(module, name):
+                        if (mid, name, key) not in self._trusted_meta_hooks:
+                            return True
+                for name in _HOOK_DICTS:
+                    for key, hook in getattr(module, name).items():
+                        if type(hook) is _ProfileHook:
+                            continue
+                        if (mid, name, key, id(hook)) not in self._trusted_mod_hooks:
+                            return True
+                for param in module.parameters(recurse=False):
+                    pid = id(param)
+                    for attr in ("_backward_hooks", "_post_accumulate_grad_hooks"):
+                        hooks = getattr(param, attr)
+                        if hooks:
+                            for key, hook in hooks.items():
+                                if type(hook) is _ProfileHook:
+                                    continue
+                                if (pid, attr, key, id(hook)) not in self._trusted_param_hooks:
+                                    return True
+        return False
+
+    def _q4_graph_eligible(self):
+        q4 = self._checked_q4()
+        return not self._has_user_hooks() and (_fixed_lovasz_seed(q4) or not _lovasz_active(q4))
+
+    @contextmanager
+    def _preserve_lovasz_seed(self):
+        q4 = self._checked_q4()
+        seed_before = getattr(q4, "_py_lov_seed", None)
+        try:
+            yield
+        finally:
+            if seed_before is not None:
+                q4._py_lov_seed = seed_before
+
+    def _advance_lovasz_seed(self):
+        # Native Q4 advances once per chunk even after annealing to zero.
+        if not self._fixed_lovasz_seed() and self._lovasz_enabled():
+            seed = self.q4._py_lov_seed + self.rollout_chunks
+            if seed > _LOV_SEED_RANGE[1]:
+                seed -= _LOV_SEED_RANGE[1] + 1
+            self.q4._py_lov_seed = seed
 
     @property
     def active(self):
@@ -1715,18 +2704,116 @@ class Stage3TrainAccelBridge(g62.CausalEndpointStage3Bridge):
         finally:
             self._record_stairs(before)
 
-    def _drop_graph(self):
-        if self._training_plan is None and self._plan is None and not self._warm:
-            return
-        if self._training_plan is not None or self._plan is not None:
+    @property
+    def _training_plan(self):
+        return self._current.training
+
+    @property
+    def _plan(self):
+        return self._current.teacher
+
+    @property
+    def _warm(self):
+        return self._current.warm
+
+    def _retire_plans(self, plans):
+        if any(pair.training is not None or pair.teacher is not None for pair in plans):
             torch.cuda.synchronize(next(self.trainable.parameters()).device)
-        self._training_plan = self._training_key = None
-        self._warm = 0
-        if self._plan is not None:
-            self._plan = self._signature = None
+        drain = False
+        for pair in plans:
+            drain |= pair.teacher is not None
+            pair.training = pair.teacher = pair.signature = None
+            pair.warm = 0
+        if drain:
             g29 = g63a._providers().g29
             with g29._LOCK:
                 g29._drain_dead_eval_kf_locked()
+
+    def _shared_pool(self):
+        if not self.cuda_graph or not next(self.trainable.parameters()).is_cuda:
+            return None
+        if self._graph_pool is None:
+            self._graph_pool = torch.cuda.MemPool()
+        return self._graph_pool
+
+    @contextmanager
+    def _publish_pooled_grads(self):
+        # Backward can publish only a subset before a hook or clipping fails.
+        # Snapshot before optimizer hooks can install independent replacements.
+        try:
+            with self._live_replay():
+                yield
+        finally:
+            # Detached aliases can outlive zero_grad() and later publications.
+            self._prune_grad_storages()
+            for p in self.trainable.parameters():
+                if p.grad is not None:
+                    storage = p.grad.untyped_storage()
+                    start = storage.data_ptr()
+                    self._pooled_grad_storages[start, start + storage.nbytes()] = weakref.ref(storage)
+
+    def _prune_grad_storages(self):
+        refs = self._pooled_grad_storages
+        for ptr in [ptr for ptr, ref in refs.items() if ref() is None]:
+            del refs[ptr]
+
+    def _owns_grad_storage(self, p):
+        # A DLPack slice may rewrap only an interior range of a pooled storage.
+        self._prune_grad_storages()
+        if p.grad is None:
+            return False
+        storage = p.grad.untyped_storage()
+        p_ptr = p.grad.data_ptr()
+        g_start = storage.data_ptr()
+        g_end = g_start + storage.nbytes()
+        return any(start <= p_ptr < end or start <= g_start < end
+                   or (g_end > g_start and start < g_end and g_start < end)
+                   for start, end in self._pooled_grad_storages)
+
+    def _has_live_pooled_grads(self):
+        self._prune_grad_storages()
+        return bool(self._pooled_grad_storages) and any(self._owns_grad_storage(p) for p in self.trainable.parameters())
+
+    def _drop_graph(self):
+        self._retire_plans((*self._training_plans.values(), self._manual))
+        self._training_plans.clear()
+        self._current = _GraphPlans()
+        self._training_key = None
+        if self._pooled_grad_storages:
+            with torch.inference_mode(False), torch.no_grad():
+                for p in self.trainable.parameters():
+                    if self._owns_grad_storage(p):
+                        p.grad = p.grad.detach().clone()
+            self._pooled_grad_storages.clear()
+        if self._graph_pool is not None:
+            self._graph_pool = None
+            gc.collect()
+            torch.cuda.empty_cache()
+
+    def _lookup_graph(self, key):
+        # Manual forwards may have extended the tables since the last warmup.
+        if isinstance(key, tuple) and key not in self._training_plans and self._training_plans:
+            self._refresh_warmup_keys(key[-1])
+        return self._training_plans.get(key)
+
+    def _evict_oldest_plan(self):
+        oldest = next(iter(self._training_plans))
+        self._retire_plans((self._training_plans[oldest],))
+        del self._training_plans[oldest]
+
+    def _select_graph(self, key):
+        if key == self._training_key:
+            return
+        if self._lookup_graph(key) is not None:
+            self._training_plans.move_to_end(key)
+        else:
+            if self._manual.teacher is not None:
+                self._retire_plans((self._manual,))
+            while len(self._training_plans) >= self.max_graph_shapes:
+                self._evict_oldest_plan()
+            self._training_plans[key] = _GraphPlans()
+        self._current = self._training_plans[key]
+        self._training_key = key
 
     def close(self):
         with self._lease._lock:
@@ -1735,13 +2822,17 @@ class Stage3TrainAccelBridge(g62.CausalEndpointStage3Bridge):
                 try:
                     self._drop_graph()
                     # Preserve only the leased tensors for post-close export.
-                    if self.qm_absent_null_sink or self.gdn2_l5_soft_occ_freeze:
+                    if self._installed_ablation_keys:
                         state = _raw(self.student).state_dict()
-                        self._closed_ablation = {k: state[k].clone() for k in _ABLATION_KEYS if k in state}
+                        self._closed_ablation = {k: state[k].clone() for k in self._installed_ablation_keys
+                                                 if k in state}
                 finally:
                     stack.close()
 
     restore = uninstall = close
+
+    def _teacher_modes(self):
+        return self.teacher_mode, tuple((id(m), m.training) for m in self.teacher.modules())
 
     @torch.no_grad()
     def _targets(self, frames, prompt, objects):
@@ -1758,10 +2849,15 @@ class Stage3TrainAccelBridge(g62.CausalEndpointStage3Bridge):
         eligible = (self.accelerated and size in (512, 1024) and frames.size(-2) == size
                  and torch.is_autocast_enabled("cuda") and torch.get_autocast_dtype("cuda") == torch.bfloat16
                  and model.config.d_model == 2048)
-        # Bound the persistent private graph pool independently of student
-        # batch size. Each RGB frame is encoded once across prompts and both
-        # prefixes. Split only independent clips, never tokens or timesteps.
-        graph = eligible and self.cuda_graph
+        # Bound teacher scratch space independently of student batch size.
+        # Encode each RGB frame once across prompts and both prefixes.
+        # Split only independent clips, never tokens or timesteps.
+        # Optimizer hooks and EMA may request diagnostics during replay.
+        # A resident teacher can overwrite live student gradients in this pool.
+        # Only the initial training target acquisition precedes student allocations.
+        graph = (eligible and self.cuda_graph
+                 and (self._in_update or not (self._pool_live or self._has_live_pooled_grads()))
+                 and self._q4_graph_eligible())
         cap = _teacher_cap(size, frames.size(0))
         if graph and frames.size(0) > cap:
             chunk = math.gcd(cap, frames.size(0))
@@ -1769,21 +2865,35 @@ class Stage3TrainAccelBridge(g62.CausalEndpointStage3Bridge):
                                    None if objects is None else objects[i:i+chunk])
                      for i in range(0, frames.size(0), chunk)]
             return tuple(tuple(torch.cat([part[i][j] for part in parts]) for j in (0, 1)) for i in (0, 1))
+        plan = None
         if graph:
             with torch.cuda.device(frames.device), torch.inference_mode():
                 signature = (tuple((x.shape, x.dtype, x.device) if x is not None else None for x in inputs),
                              g63a._RGBWindows._signature(self._window, frames.device))
                 if signature[1] is None:
                     raise RuntimeError("Soup7 graph requires versioned tensors on one device")
-                if signature != self._signature:
-                    self._drop_graph()
-                    self._plan = _Plan(model, inputs, self.teacher_mode)
-                    self._signature = signature
-                    self.stats["captures"] += 1
-                outputs = self._plan.replay(inputs)
-                self.stats["replays"] += 1
-                for key, count in self._plan.calls.items():
-                    self.stats[key] += count
+                signature += self._teacher_modes()
+                if self._in_update:
+                    pair = self._current
+                else:
+                    # Diagnostics may borrow a matching teacher, but must never
+                    # replace either graph in a resident training pair.
+                    pair = next((p for p in (*self._training_plans.values(), self._manual)
+                                 if p.teacher is not None and p.signature == signature),
+                                None if self._training_plans else self._manual)
+                if pair is not None:
+                    if signature != pair.signature:
+                        if pair.teacher is not None:
+                            self._retire_plans((pair,))
+                        pair.teacher = _Plan(model, inputs, self.teacher_mode, pool=self._shared_pool())
+                        pair.signature = signature
+                        self.stats["captures"] += 1
+                    plan = pair.teacher
+                    outputs = plan.replay(inputs)
+        if plan is not None:
+            self.stats["replays"] += 1
+            for key, count in plan.calls.items():
+                self.stats[key] += count
         elif eligible:
             counts = defaultdict(int)
             with torch.cuda.device(frames.device), torch.inference_mode(), g63a._engines(
@@ -1817,6 +2927,19 @@ class Stage3TrainAccelBridge(g62.CausalEndpointStage3Bridge):
             self.stats["prefix_calls"] += 1
         return rows
 
+    def _anchors_occupancy(self):
+        return self._group is not None and self._occ_inactive()
+
+    def _occ_inactive(self):
+        q4 = self._checked_q4()
+        if _cfg_float(q4, "mo_obj_weight", 1.) <= 0:
+            return True
+        # Every chunk has >2 frames. Scheduled Q4 kernels stay enabled
+        # after annealing to zero, so check their effective weights too.
+        return not any(_cfg_bool(getattr(q4, "_enable_" + term, False), "_enable_" + term)
+                       and _cfg_float(q4, term + "_weight", 0.) > 0
+                       for term in ("occ", "joint_empty", "occ_brier", "flicker_occ"))
+
     def _chunk_loss(self, batch, mask, occ, features, targets, anchor, *, q4_only=False):
         b, k, h, w = batch.prompt.shape
         labels = batch.label_valid_mask
@@ -1828,17 +2951,21 @@ class Stage3TrainAccelBridge(g62.CausalEndpointStage3Bridge):
             truth = truth.masked_fill(~labels.bool()[..., None, None, None], 0)
         ok = g59._valid_pixels(truth, batch.ignore_pixel_mask)
         truth = truth.masked_fill(~ok, 0.)
-        unknown = (~(truth > .5).any((-2, -1)) & ~ok.all((-2, -1)) & objects[:, None]).any(2)
+        # Only Q4 and the writer share implicit pixel voids across objects.
+        # KD applies the explicit frame vetoes and its own per-object pixel test.
+        eff_unknown = (~(truth > .5).any((-2, -1)) & ~ok.all((-2, -1)) & objects[:, None]).any(2)
+        queries = context.clone()
         for flags in (batch.unknown_void_frames, batch.target_vanished):
             if flags is not None:
-                unknown |= flags.bool()
-        sup = context & ~unknown
+                queries &= ~flags.bool()
+        if batch.unknown_void_frames is not None:
+            eff_unknown |= batch.unknown_void_frames.bool()
         if labels is not None:
-            sup &= labels.bool()
+            queries &= labels.bool()
         if batch.supervise_frame_mask is not None:
-            sup &= batch.supervise_frame_mask.bool()
+            queries &= batch.supervise_frame_mask.bool()
         if anchor is None:
-            sup[:, 0] = False
+            queries[:, 0] = False
         common = dict(valid_objects=objects, sample_weights=batch.sample_weights)
         # Q4 and the writer both reserve row zero for a prompt. Prepend
         # the actual prompt on continuation chunks so frame 16/32/48 is
@@ -1851,11 +2978,13 @@ class Stage3TrainAccelBridge(g62.CausalEndpointStage3Bridge):
 
         ignore = prepend(~ok)
         shared = (ignore & objects[:, None, :, None, None]).any(2, keepdim=True)
-        hard_frames = prepend(sup) & ~shared.flatten(2).all(-1)
+        hard_frames = prepend(queries & ~eff_unknown) & ~shared.flatten(2).all(-1)
         y = prepend(truth.float(), batch.prompt[:, None].float())
         pred = prepend(mask)
         hard, _ = self.q4(pred, y, occ_logits=prepend(occ), valid_frame_mask=hard_frames,
                           ignore_pixel_mask=shared, return_metrics=False, **common)
+        if self._anchors_occupancy():
+            hard = hard + occ.reshape(-1)[:0].sum(dtype=torch.float32)
         if q4_only:
             return hard
         if targets:
@@ -1863,24 +2992,25 @@ class Stage3TrainAccelBridge(g62.CausalEndpointStage3Bridge):
         else:
             tm, to = mask.new_zeros((b, 2, k, h, w)), occ.new_zeros((b, 2, k))
         endpoints = _endpoint_kd(mask, occ, tm, to, truth, group=self._group, context_frame_mask=context,
-            label_valid_mask=labels, supervise_frame_mask=sup, ignore_pixel_mask=~ok,
-            unknown_void_frames=unknown, target_vanished=batch.target_vanished,
-            unlabeled_kd_gate=self.unlabeled_kd_gate,
+            label_valid_mask=labels, supervise_frame_mask=queries, ignore_pixel_mask=~ok,
+            unknown_void_frames=batch.unknown_void_frames, target_vanished=batch.target_vanished,
+            unlabeled_kd_gate=self.unlabeled_kd_gate, absent_mask_kl_weight=self.absent_mask_kl_weight,
             hard_gt_only=batch.hard_only(self), **common)
         mid = self.writer_aux(prepend(features, anchor), batch.prompt.reshape(b*k, 1, h, w))
         if batch.hard_only(self):
             aux = mid["admit_logit"][:0].sum()
         else:
             aux, _ = self._writer_loss({"mid": mid}, mask_logits=pred, target_masks=y,
-                unknown_void_frames=prepend(unknown), valid_frame_mask=prepend(context, context[:, :1]),
-                supervise_frame_mask=prepend(sup), ignore_pixel_mask=ignore,
+                unknown_void_frames=prepend(eff_unknown), valid_frame_mask=prepend(context, context[:, :1]),
+                supervise_frame_mask=prepend(queries), ignore_pixel_mask=ignore,
                 distractor_mask=prepend(batch.distractor_mask), sync_ddp_denoms=self._group is not None, **common)
         kd = endpoints.loss
         return g59.Stage3Result(hard + g59.WRITER_WEIGHT * aux + kd, mask, occ, hard, aux, kd, endpoints, tm, to, mid)
 
-    def _rollout(self, batch, backward_scale=None):
+    def _rollout(self, batch, backward_scale=None, *, pool=None):
         if not self.active or self.teacher.training:
             raise RuntimeError("rollout requires an active bridge and frozen teacher")
+        self._checked_q4()
         frames, prompt, objects, context = batch.prepare(self)
         if batch.target_masks.shape != (*frames.shape[:2], *prompt.shape[1:]):
             raise ValueError("expected target_masks [B,T,K,H,W]")
@@ -1896,7 +3026,13 @@ class Stage3TrainAccelBridge(g62.CausalEndpointStage3Bridge):
             # Dynamic reducers without unused-parameter discovery also need
             # edges to the diagnostic heads detached by the IC2 controller.
             dynamic = not self.student.static_graph and not self.student.find_unused_parameters
-            stream.ddp_anchors = tuple(p for name, p in raw.named_parameters()
+            diag_anchors = tuple(
+                p for name, p in raw.named_parameters()
+                if dynamic and name.startswith(("decoder.iter_corr.unc_head.", "decoder.iter_corr.pass1_mask_head.")))
+            if diag_anchors and torch.is_grad_enabled() and self.student.training:
+                self._pending_diag_anchors = diag_anchors
+            stream.ddp_anchors = tuple(
+                p for name, p in raw.named_parameters()
                 if name.startswith(("stem.prompt_s4.", "patch_embed.prompt_")) or
                 (dynamic and name.startswith(("decoder.iter_corr.unc_head.", "decoder.iter_corr.pass1_mask_head.",
                                               "mid_corr_block.mf_bank.mid_occ_head."))))
@@ -1914,20 +3050,22 @@ class Stage3TrainAccelBridge(g62.CausalEndpointStage3Bridge):
             for i in range(self.rollout_chunks):
                 chunk = batch.chunk(i)
                 targets = () if batch.hard_only(self) else self._window_targets(frames, prompt, objects, i*16)
-                out = self.student(chunk.frames, prompt, valid_objects=objects, return_aux=False)
-                if backward_scale is None:
-                    parts.append((chunk, out, targets, anchor))
-                else:
-                    result = self._chunk_loss(chunk, out["mask_logits"], out["occ_logits"],
-                                              out["features"], targets, anchor)
-                    metrics.append(_loss_metrics(result))
-                    with torch.autocast(frames.device.type, enabled=False):
-                        _backward(self, result, backward_scale / self.rollout_chunks)
-                    del result
-                if i == 0:
-                    anchor = out["features"][:, :1].detach().clone()
-                self.stats["rollout_chunks"] += 1
-                del out
+                # Teacher windows may lazily initialize persistent evaluation tables.
+                with self._student_pool(pool):
+                    out = self.student(chunk.frames, prompt, valid_objects=objects, return_aux=False)
+                    if backward_scale is None:
+                        parts.append((chunk, out, targets, anchor))
+                    else:
+                        result = self._chunk_loss(chunk, out["mask_logits"], out["occ_logits"],
+                                                  out["features"], targets, anchor)
+                        metrics.append(_loss_metrics(result))
+                        with torch.autocast(frames.device.type, enabled=False):
+                            _backward(self, result, backward_scale / self.rollout_chunks)
+                        del result
+                    if i == 0:
+                        anchor = out["features"][:, :1].detach().clone()
+                    self.stats["rollout_chunks"] += 1
+                    del out
             if backward_scale is not None:
                 return torch.stack(metrics).mean(0)
             # Manual forward exposes the complete logits in the loss graph
@@ -1949,39 +3087,54 @@ class Stage3TrainAccelBridge(g62.CausalEndpointStage3Bridge):
         return g59.Stage3Result(mean("loss"), mask, occ, mean("hard_loss"), mean("writer_aux_loss"),
             mean("kd_loss"), endpoints, *(torch.cat([getattr(o, key) for o in outputs], 1) for key in _LOGITS), mid)
 
-    def _rollout_step(self, batch, optimizer, zero_grad, step_optimizer, loss_scale):
+    def _rollout_step(self, batch, optimizer, zero_grad, step_optimizer, loss_scale, *, warmup=False):
         if zero_grad:
             self.zero_grad()
-        with torch.autocast("cuda", dtype=torch.bfloat16, enabled=batch.frames.is_cuda):
-            metrics = self._rollout(batch, loss_scale)
+        else:
+            self._pending_accum = True
+        if not step_optimizer:
+            self._pending_accum = True
+        self._pending_hooks |= self._has_user_hooks()
+        pool = self._shared_pool() if warmup else None
+        with self._publish_pooled_grads() if warmup else nullcontext():
+            with torch.autocast("cuda", dtype=torch.bfloat16, enabled=batch.frames.is_cuda, cache_enabled=False):
+                metrics = self._rollout(batch, loss_scale, pool=pool)
+            norm = torch.nn.utils.clip_grad_norm_(self.trainable.parameters(), 1.) if step_optimizer else _grad_norm(self)
+        if warmup and self._training_key is not None:
+            self._refresh_warmup_keys()
         if self._pending_metrics is not None:
             self._record_veto(self._pending_metrics)
         self._pending_metrics = metrics
-        self._pending_hard_only &= batch.hard_only(self)
+        self._track_heads(batch.hard_only(self))
         if step_optimizer:
-            norm = self.finish_step(optimizer)
+            self._commit(optimizer, metrics, norm, hard_only=self._pending_hard_only)
         else:
-            norm = _grad_norm(self)
             self._record_veto(metrics, norm)
         return torch.cat((metrics, norm.detach().float().reshape(1)))
 
-    def _forward(self, frames, prompt, *, target_masks, **kwargs):
+    def _forward(self, frames, prompt, *, target_masks, targets=None, manual=False, **kwargs):
+        batch = _TrainBatch(frames, prompt, target_masks, **kwargs)
+        if torch.is_grad_enabled() and self.student.training:
+            self._pending_hooks |= self._has_user_hooks()
+        if manual and isinstance(self.student, DDP):
+            self._vote_layout(frames.device, batch.hard_only(self))
         if self.rollout_chunks == 1:
-            out = _Call(self)(frames, prompt, target_masks=target_masks, **kwargs)
+            out = _Call(self, targets)(batch)
         else:
-            out = self._rollout(_TrainBatch(frames, prompt, target_masks, **kwargs))
+            out = self._rollout(batch)
         if torch.is_grad_enabled() and self.student.training:
             # A manual caller may issue several forwards before backward.
             # Fold in the previous metrics before replacing the snapshot.
             if self._pending_metrics is not None:
                 self._record_veto(self._pending_metrics)
             self._pending_metrics = _loss_metrics(out)
-            self._pending_hard_only &= self.hard_gt_only or kwargs.get("hard_gt_only", False)
+            self._pending_manual |= manual
+            self._track_heads(batch.hard_only(self))
         return out
 
     def forward(self, frames, prompt, *, target_masks, context_frame_mask=None, label_valid_mask=None, **kwargs):
         out = self._forward(frames, prompt, target_masks=target_masks, context_frame_mask=context_frame_mask,
-                            label_valid_mask=label_valid_mask, **kwargs)
+                            label_valid_mask=label_valid_mask, manual=True, **kwargs)
         if torch.is_grad_enabled() and self.student.training and out.loss.requires_grad:
             # Manual backward has no step_optimizer flag. Observe the accumulated
             # gradients before another backward can cancel a catastrophic norm.
@@ -2028,18 +3181,11 @@ class Stage3TrainAccelBridge(g62.CausalEndpointStage3Bridge):
                 raise RuntimeError("train_step requires an active training bridge")
             if self.teacher.training:
                 raise RuntimeError("train_step requires a frozen Soup7 teacher")
-            graph = self._can_capture(frames, zero_grad, step_optimizer, loss_scale)
-            key = self._training_signature(batch) if graph else None
-            if ddp and self._train_stream is not None and self.student.require_backward_grad_sync:
-                # Graph transitions are host metadata. Ranks must agree on
-                # the transition before launching captured NCCL operations.
-                # Validate the contract on device without reading a CUDA vote.
-                status = 0 if not graph else 1 + int(key == self._training_key)
-                vote = torch.full((), status, dtype=torch.int32, device=frames.device)
-                dist.all_reduce(vote, op=dist.ReduceOp.SUM, group=self._group)
-                torch._assert_async(vote == status * dist.get_world_size(self._group),
-                                    "retire DDP graphs on all ranks before asymmetric changes")
-            if graph:
+            graph = self._can_capture(frames, zero_grad, step_optimizer, loss_scale) and self._q4_graph_eligible()
+            key = self._training_signature(batch, for_capture=True) if graph else None
+            if ddp:
+                self._vote_layout(frames.device, batch.hard_only(self), key)
+            if key is not None:
                 metrics, _ = self._update(optimizer, batch, key=key)
             else:
                 unsynced = ddp and not self.student.require_backward_grad_sync
@@ -2052,7 +3198,8 @@ class Stage3TrainAccelBridge(g62.CausalEndpointStage3Bridge):
                         metrics = self._rollout_step(batch, optimizer, zero_grad, step_optimizer, loss_scale)
                     else:
                         out, norm, _ = _train_step(self, optimizer, batch, zero_grad=zero_grad,
-                                                   step_optimizer=step_optimizer, loss_scale=loss_scale)
+                                                   step_optimizer=step_optimizer, loss_scale=loss_scale,
+                                                   layout_checked=True)
                         metrics = _metrics(out, norm)
             def status_tensor(value):
                 if not torch.is_tensor(value):
@@ -2064,8 +3211,38 @@ class Stage3TrainAccelBridge(g62.CausalEndpointStage3Bridge):
                         vetoed_steps=status_tensor(self.stats["vetoed_steps"]),
                         step_vetoed=status_tensor(step_optimizer and self.step_vetoed))
 
+    def _vote_layout(self, device, hard_only, key=None):
+        # Even no_sync microbatches run objective collectives. Check the
+        # packet layout and graph transition before any of those launches.
+        pair = self._lookup_graph(key)
+        status = int(key is not None)
+        if pair is not None:
+            status = 2 + 2 * (pair.warm + int(pair.training is not None)) + int(key == self._training_key)
+        status = status * 5 + self.rollout_chunks
+        # G59 and _chunk_loss pass occ_logits but no pred_iou, pred_occ
+        # or auxiliary masks. CE/competition share one packet. Native v2
+        # adds the object packet and optionally prompt reconstruction.
+        q4 = self._checked_q4()
+        objects = _cfg_float(q4, "mo_obj_weight", 1.) > 0
+        native = objects and q4.loss_version == "v2"
+        for flag in (self._q4_graph_eligible(), self.student.require_backward_grad_sync,
+                     _cfg_bool(getattr(q4, "sync_ddp_denoms", False), "sync_ddp_denoms"),
+                     _cfg_float(q4, "mo_ce_weight", 0.) > 0 or _cfg_float(q4, "mo_compete_weight", 0.) > 0,
+                     objects, native,
+                     native and _cfg_bool(getattr(q4, "_enable_prompt_recon", False), "_enable_prompt_recon"),
+                     self._anchors_occupancy(), hard_only, self.absent_mask_kl_weight > 0):
+            status = (status << 1) | int(flag)
+        # A sum can equal one rank's expectation even with divergent peers.
+        # Reduce both extrema in one packet without reading a CUDA scalar.
+        local = torch.full((), status, dtype=torch.int32, device=device)
+        bounds = torch.stack((local, -local))
+        dist.all_reduce(bounds, op=dist.ReduceOp.MAX, group=self._group)
+        torch._assert_async(bounds[0] == -bounds[1],
+                            "DDP objective layout mismatch or stale graph, retire DDP graphs on all ranks")
+
     def _can_capture(self, frames, zero_grad, step_optimizer, loss_scale):
-        if not (self.cuda_graph and zero_grad and step_optimizer and loss_scale == 1.
+        if not (self.cuda_graph and (self.accelerated or self._rollout_graph)
+                and zero_grad and step_optimizer and loss_scale == 1.
                 and frames.ndim == 5 and frames.shape[-1] in (512, 1024)
                 and frames.shape[-1] == frames.shape[-2] and self._lease._teacher_single_object
                 and getattr(self.teacher.config, "d_model", None) == 2048):
@@ -2084,20 +3261,300 @@ class Stage3TrainAccelBridge(g62.CausalEndpointStage3Bridge):
         with self._lease._lock:
             self._drop_graph()
 
-    def _training_signature(self, batch):
-        return (tuple((x.device, x.dtype, x.shape, x.stride()) if torch.is_tensor(x) else x for x in batch),
-                self.hard_gt_only, self.unlabeled_kd_gate,
+    @staticmethod
+    def _storage(t):
+        # Optimizer writes and in-place device schedules are visible to replay.
+        return id(t), t.data_ptr(), t.device, t.dtype, t.shape, t.stride(), t.requires_grad
+
+    def _module_signature(self, *, for_capture=False):
+        seen = set()
+        opaque = False
+
+        def opaque_key():
+            # Diagnostics still get distinct keys. Training skips warmup and
+            # plan eviction entirely when Python conversion cannot be modeled.
+            nonlocal opaque
+            opaque = True
+            return object()
+
+        def policy(value, cls):
+            # Student policies accept more representations than Q4 controls.
+            # Snapshot mutable arrays and preserve extended precision without
+            # storing NumPy objects whose equality may return an array.
+            normalized = _norm_attr(value)
+            if normalized is not NotImplemented:
+                return normalized
+            if cls is np.ndarray or id(cls) in _EXACT_NP_IDS:
+                if value.dtype.hasobject:
+                    return opaque_key()  # Object pointers cannot identify the contents.
+                return "numpy", id(cls), value.dtype, value.shape, value.tobytes()
+            if cls is Decimal:
+                return "decimal", value.as_tuple()
+            if cls is Fraction:
+                return "fraction", value.numerator, value.denominator
+            if cls is bytearray:
+                return "bytearray", bytes(value)
+            if cls is array.array:
+                return "array", value.typecode, value.tobytes()
+            if cls is memoryview:
+                try:
+                    return "view", value.format, value.shape, value.strides, value.readonly, value.tobytes()
+                except ValueError:
+                    return "released", id(value)
+            if cls is torch.dtype or cls is torch.device or cls is bytes:
+                return value
+            return NotImplemented
+
+        def config(value, *, cache=False):
+            cls = type(value)
+            mro = _mro_ids(value)
+            # A subclass can override comparisons or conversions, even when
+            # decorated as a dataclass. Check before inspecting any fields.
+            if id(cls) not in _EXACT_POLICY_IDS and not _POLICY_BASE_IDS.isdisjoint(mro):
+                return opaque_key()
+            if cache and cls is torch.Tensor:
+                return self._storage(value)
+            normalized = policy(value, cls)
+            if normalized is not NotImplemented:
+                return normalized
+            bases = _TYPE_MRO(cls)
+            if (id(cls) not in _CONTAINER_IDS and id(cls) not in _SAFE_IDENTITY_IDS and any(
+                    base is not object and any(op in _TYPE_DICT(base) for op in _NUMERIC_OPS)
+                    for base in bases)):
+                return opaque_key()
+            fields = None if id(type) in mro else _static_dataclass_fields(bases)
+            if fields is NotImplemented:
+                return opaque_key()
+            if fields is not None or id(Enum) in mro or id(cls) in _CONTAINER_IDS:
+                if id(value) in seen:
+                    return "cycle", id(value)
+                seen.add(id(value))
+                try:
+                    if id(Enum) in mro:
+                        return "enum", id(cls), value.name, config(value.value, cache=cache)
+                    if id(dict) in mro:
+                        return tuple((config(k, cache=cache), config(v, cache=cache)) for k, v in value.items())
+                    if id(set) in mro or id(frozenset) in mro:
+                        return id(cls), frozenset(config(v, cache=cache) for v in value)
+                    if fields is not None:
+                        return id(cls), tuple(
+                            (name, config(getattr(value, name), cache=cache)) for name in fields)
+                    limit = value.maxlen if id(deque) in mro else None
+                    return id(cls), limit, tuple(config(v, cache=cache) for v in value)
+                finally:
+                    seen.remove(id(value))
+            return id(value)
+
+        # Parameters, buffers and children have dedicated storage/module keys.
+        # Keep caches separate so warmup can recognize pure table extensions.
+        def opaque_registration(module):
+            return any(t is not None and id(type(t)) not in _EXACT_TENSOR_IDS
+                       for registry in (module._parameters, module._buffers) for t in registry.values())
+
+        def module_key(module):
+            if opaque_registration(module):
+                return id(module), (opaque_key(),), ()
+            attrs = [("forward_hooks", _forward_hook_key(module))]
+            for name, param in module._parameters.items():
+                # Optimizer writes to trainable weights are visible to replay.
+                # Frozen schedules can instead be consumed by Python at capture.
+                if param is None:
+                    continue
+                if not param.requires_grad:
+                    version = None if param.is_inference() else param._version
+                    attrs.append((name, version, _norm_attr(param)))
+                elif param.ndim == 0 and param.device.type == "cpu" and param.is_complex():
+                    attrs.append((name, _norm_attr(param)))
+            caches = []
+            for name, value in vars(module).items():
+                if name.startswith("_last_") or name in ("_parameters", "_modules", "_buffers"):
+                    continue
+                if name in _HOOK_ATTRS:
+                    continue
+                if name == "_nvfp4_qkv_ring_rotated_this_step" and value is False:
+                    continue
+                # PyTorch stores its state-dict hook registries in OrderedDicts.
+                if name in _STATE_HOOKS and type(value) is OrderedDict:
+                    value = dict(value)
+                if ("rope" in name or "cache" in name) and type(value) is dict:
+                    caches.append((name, config(value, cache=True)))
+                else:
+                    attrs.append((name, config(value)))
+            return id(module), tuple(attrs), tuple(caches)
+
+        signature = tuple(map(module_key, self.trainable.modules()))
+        # The raw writer is trainable, but its DDP wrapper and Q4 can have extra registrations.
+        if not opaque and any(opaque_registration(module)
+                              for root in (self.writer_aux, self._q4) for module in root.modules()):
+            signature += ((id(self.writer_aux), (opaque_key(),), ()),)
+        return None if for_capture and opaque else signature
+
+    def _training_signature(self, batch, *, for_capture=False):
+        comm_hooks = tuple(_ddp_comm_hook_state(root) for root in (self.student, self.writer_aux))
+        if for_capture and any(comm_hooks):
+            return None
+        storage = self._storage
+        q4 = self._checked_q4()
+        lovasz = _lovasz_active(q4)
+        modules = self._module_signature(for_capture=for_capture)
+        if modules is None:
+            return None
+
+        def scalars():
+            for k, v in vars(q4).items():
+                if k.startswith("_last_"):
+                    continue
+                # Q4 can still advance the seed after annealing the weight to zero.
+                if k == "_py_lov_seed" and not lovasz:
+                    continue
+                normalized = _norm_attr(v)
+                if normalized is not NotImplemented:
+                    yield k, normalized
+
+        def singleton_key(t, layout):
+            if t.numel() != 1:
+                return layout
+            version = None if t.is_inference() else t._version
+            if t.device.type == "cpu":
+                return (*layout, version, _norm_attr(t.reshape(())))
+            return (*layout, version)
+
+        def buffer_key(t):
+            if id(type(t)) not in _EXACT_TENSOR_IDS:
+                return object()
+            return singleton_key(t, (t.device, t.dtype, t.shape, t.stride(), t.data_ptr()))
+
+        def buffers(members):
+            return tuple((name, buffer_key(t)) for name, t in members)
+
+        def parameter_key(t, *, criterion=False):
+            if id(type(t)) not in _EXACT_TENSOR_IDS:
+                return object()
+            key = storage(t)
+            if not t.requires_grad:
+                return singleton_key(t, key)
+            if criterion and t.ndim == 0 and t.device.type == "cpu":
+                return (*key, _norm_attr(t))
+            return key
+
+        # Native Q4 keeps scalar properties in _py_scalars and chooses kernel
+        # branches from Python flags. Neither is represented in state_dict().
+        criterion = (id(q4), _forward_hook_key(q4), _global_hook_key(), tuple(scalars()),
+                     tuple((k, _norm_attr(v)) for k, v in q4._py_scalars.items()),
+                     buffers(_iter_named_members(q4, "_buffers")),
+                     tuple((n, parameter_key(t, criterion=True)) for n, t in _iter_named_members(q4, "_parameters")))
+        raw = _raw(self.student)
+        qm = getattr(raw, "qm_refiner", None)
+        refiner = None if qm is None else id(qm._compiled_call_impl)
+
+        return (tuple((x.device, x.dtype, x.shape, x.stride()) if _is_tensor(x) else x for x in batch),
+                self.hard_gt_only, self.unlabeled_kd_gate, self.absent_mask_kl_weight,
+                self.teacher_window, self._teacher_modes(), self.rollout_chunks, self.use_fp8_staircase,
+                self.gdn2_l5_soft_occ_freeze, self.qm_absent_null_sink,
                 torch.cuda.current_stream().cuda_stream, self.checkpoint_large_blocks,
-                tuple((id(p), p.data_ptr(), p.requires_grad) for p in self.trainable.parameters()))
+                criterion, refiner, comm_hooks,
+                buffers(self.trainable.named_buffers(remove_duplicate=False)),
+                buffers(self.writer_aux.named_buffers(remove_duplicate=False)),
+                tuple((name, parameter_key(p))
+                      for name, p in self.trainable.named_parameters(remove_duplicate=False)),
+                modules)
+
+    def _warmup_caches(self):
+        for root in (self.trainable, self.teacher):
+            for module in root.modules():
+                for name, cache in vars(module).items():
+                    if ("rope" in name or "cache" in name) and id(dict) in _mro_ids(cache):
+                        yield cache, False
+        yield self.q4._zero_distractor_cache, False
+        for path, names in _POOL_CACHES.items():
+            module = sys.modules.get(path)
+            if module is not None:
+                for name in names:
+                    cache = getattr(module, name, None)
+                    if isinstance(cache, dict):
+                        yield cache, name in ("_SCRATCH_CACHE", "_GLUON_Q64_DESC_CACHE")
+
+    @contextmanager
+    def _student_pool(self, pool):
+        if pool is None:
+            yield
+            return
+
+        # A caller may have moved the native criterion again after installation.
+        if self.q4._buf_aux_weight.device != self._device:
+            self.q4.to(self._device)
+        # Older replays can write to every scratch address. Rescan on exit
+        # for lazy imports and LRU entries replaced under an existing key.
+        previous = {id(cache): cache.copy() for cache, _ in self._warmup_caches()}
+        try:
+            with torch.cuda.use_mem_pool(pool):
+                yield
+        finally:
+            for cache, discard in self._warmup_caches():
+                old = previous.get(id(cache), {})
+                for key, value in tuple(cache.items()):
+                    if key in old and old[key] is value:
+                        continue
+                    if discard:
+                        # Scratch is ephemeral and descriptors embed raw pointers.
+                        del cache[key]
+                    else:
+                        cache[key] = torch.utils._pytree.tree_map_only(torch.Tensor, torch.clone, value)
+
+    @staticmethod
+    def _is_pure_cache_extension(previous, current):
+        if len(previous) != len(current):
+            return False
+        for (mid, attrs, caches), (new_mid, new_attrs, new_caches) in zip(previous, current, strict=True):
+            if mid != new_mid or attrs != new_attrs:
+                return False
+            tables = dict(new_caches)
+            for name, items in caches:
+                if name not in tables or not dict(items).items() <= dict(tables[name]).items():
+                    return False
+        return True
+
+    def _refresh_warmup_keys(self, current=None):
+        # A later resolution can add tables even after earlier captures.
+        # Preserve the LRU order and never bless a changed or removed table.
+        if current is None:
+            current = self._module_signature()
+            if current == self._training_key[-1]:
+                return
+        plans = OrderedDict()
+        for key, pair in self._training_plans.items():
+            if self._is_pure_cache_extension(key[-1], current):
+                updated = (*key[:-1], current)
+                if updated not in self._training_plans and updated not in plans:
+                    key = updated
+                    if pair is self._current:
+                        self._training_key = key
+            plans[key] = pair
+        self._training_plans.clear()
+        self._training_plans.update(plans)
+
+    @contextmanager
+    def _live_replay(self):
+        previous = self._pool_live
+        self._pool_live = True
+        completed = False
+        try:
+            yield
+            completed = True
+        finally:
+            # An interrupted pooled update may never reach _commit's reset.
+            if not completed:
+                self._reset_pending()
+            self._pool_live = previous
 
     def _update(self, opt, batch, reference=None, *, key=None):
         if not isinstance(batch, _TrainBatch):
             batch = _TrainBatch(*batch)
         if key is None:
             key = self._training_signature(batch)
-        if key != self._training_key:
-            self._drop_graph()
-            self._training_key = key
+            if isinstance(self.student, DDP):
+                self._vote_layout(batch.frames.device, batch.hard_only(self), key)
+        self._select_graph(key)
         # Keep the teacher signature stable across warmup and replay. Both
         # reducers and the NCCL communicator warm up on the capture stream.
         if self._train_stream is None:
@@ -2114,25 +3571,40 @@ class Stage3TrainAccelBridge(g62.CausalEndpointStage3Bridge):
         finally:
             caller.wait_stream(self._train_stream)
 
+    def _training_targets(self, batch):
+        # Acquire the teacher before routing student allocations to the pool.
+        # Only this call can attach a teacher to the selected training pair.
+        if batch.hard_only(self):
+            return ()
+        with torch.autocast("cuda", dtype=torch.bfloat16, cache_enabled=False):
+            x, p, objects, _ = batch.prepare(self)
+            self._in_update = True
+            try:
+                return self._targets(x, p, objects)
+            finally:
+                self._in_update = False
+
     def _update_on_stream(self, opt, batch, reference):
         warmup = _DDP_WARMUP if isinstance(self.student, DDP) else _SINGLE_WARMUP
+        if self._warm < warmup:
+            with self._live_replay():
+                if self._rollout_graph:
+                    metrics = self._rollout_step(batch, opt, True, True, 1., warmup=True)
+                    parity = None
+                else:
+                    out, norm, parity = _train_step(self, opt, batch, reference=reference, warmup=True)
+                    if self._plan is None and not batch.hard_only(self):
+                        raise ValueError("train_step requires a supported Soup7 shape")
+                    metrics = _metrics(out, norm)
+                self._current.warm += 1
+                return metrics, parity
         if self._rollout_graph:
-            if self._warm < warmup:
-                metrics = self._rollout_step(batch, opt, True, True, 1.)
-                self._warm += 1
-                return metrics, None
             self.zero_grad()
             if self._training_plan is None:
-                self._training_plan = _StaticRollout(self, batch)
+                self._current.training = _StaticRollout(self, batch)
                 self.stats["train_captures"] += 1
             return self._training_plan.step(self, opt, batch), None
-        if self._warm < warmup:
-            out, norm, parity = _train_step(self, opt, batch, reference=reference)
-            if self._plan is None and not batch.hard_only(self):
-                raise ValueError("train_step requires a supported Soup7 shape")
-            self._warm += 1
-            return _metrics(out, norm), parity
-        self._training_plan, values = _static_update(self, opt, batch, self._training_plan)
+        self._current.training, values = _static_update(self, opt, batch)
         return values, None
 
     def trainable_parameters(self):
@@ -2154,9 +3626,21 @@ class Stage3TrainAccelBridge(g62.CausalEndpointStage3Bridge):
         return torch.optim.AdamW(self.trainable_parameters(), lr=lr, **kwargs)
 
     def _reset_pending(self):
+        self._pending_manual = False
+        self._pending_accum = False
+        self._pending_hooks = False
+        self._pending_diag_anchors = ()
         self._pending_metrics = None
         self._pending_veto = None
         self._pending_hard_only = True
+        self._pending_occ_inactive = True
+
+    def _track_heads(self, hard_only):
+        # A KD microbatch or a nonzero Q4 occupancy term makes the entire
+        # accumulated gradient real, even if later microbatches only anchor.
+        self._pending_hooks |= self._has_user_hooks()
+        self._pending_hard_only &= hard_only
+        self._pending_occ_inactive &= hard_only and self._occ_inactive()
 
     def zero_grad(self):
         """Discard the entire pending update, including any writer gradients."""
@@ -2173,20 +3657,43 @@ class Stage3TrainAccelBridge(g62.CausalEndpointStage3Bridge):
         self._record_stairs(before)
         self._record_veto(metrics, _grad_norm(self))
 
-    def _commit(self, optimizer, metrics, norm, *, hard_only=False):
+    def _commit(self, optimizer, metrics, norm, *, hard_only=False, manual=False):
         """Run after eager backward or replay, never inside a captured graph."""
         self._record_veto(metrics, norm)
         bad_flag = self._pending_veto.to(torch.int32)
         if self._group is not None:
             dist.all_reduce(bad_flag, op=dist.ReduceOp.MAX, group=self._group)
+        # Static replay has a single objective and no pending eager forwards.
+        occ_inactive = (self._pending_occ_inactive if self._pending_metrics is not None
+                        else hard_only and self._occ_inactive())
+        diag_anchors = self._pending_diag_anchors
+        check_gradients = (manual or self._pending_manual or self._pending_accum
+                           or self._pending_hooks or self._has_user_hooks())
         self._reset_pending()
+
+        def clear_anchor(params):
+            if not check_gradients:
+                for p in params:
+                    p.grad = None
+                return
+            # Hooks, accumulation and manual losses can add real gradients to reducer anchors.
+            for p in params:
+                if p.grad is not None and not bool(p.grad.any()):
+                    p.grad = None
+
+        if hard_only:
+            clear_anchor(self.writer_aux.parameters())
+        if occ_inactive:
+            clear_anchor(_raw(self.student).decoder.occ_head.parameters())
+        if self._anchored_aux is not None:
+            clear_anchor(self._anchored_aux.parameters())
+        if diag_anchors:
+            clear_anchor(diag_anchors)
         gated_ema = getattr(self.ema_callback, "step_if", None)
         if (isinstance(optimizer, torch.optim.AdamW) and all(group["fused"] for group in optimizer.param_groups)
                 and (self.ema_callback is None or gated_ema is not None)):
             # Fused AdamW's AMP contract skips decay, moments and parameter
             # writes and rolls back each step counter when found_inf == 1.
-            if hard_only:
-                self.writer_aux.zero_grad(set_to_none=True)
             if hasattr(optimizer, "found_inf"):
                 raise RuntimeError("optimizer already has an active AMP scaler")
             optimizer.found_inf = bad_flag.float()
@@ -2212,9 +3719,6 @@ class Stage3TrainAccelBridge(g62.CausalEndpointStage3Bridge):
             self.trainable.zero_grad(set_to_none=True)
             self.stats["vetoed_steps"] += 1
             return
-        if hard_only:
-            # A zero gradient alone would still apply AdamW decay and momentum.
-            self.writer_aux.zero_grad(set_to_none=True)
         optimizer.step()
         if self.ema_callback is not None:
             self.ema_callback()
@@ -2225,7 +3729,7 @@ class Stage3TrainAccelBridge(g62.CausalEndpointStage3Bridge):
             g63a._providers().g29.finalize_g29_qm_grads(_raw(self.student))
         norm = torch.nn.utils.clip_grad_norm_(self.trainable.parameters(), max_norm)
         self._commit(optimizer, norm if self._pending_metrics is None else self._pending_metrics, norm,
-                     hard_only=self._pending_metrics is not None and self._pending_hard_only)
+                     hard_only=self._pending_metrics is not None and self._pending_hard_only, manual=True)
         return norm
 
     def export_clean_student(self, *, bare=None):
@@ -2313,10 +3817,19 @@ def _student(device, size):
 def install_g65_stage3_train_accel(teacher, student, *, teacher_mode="bf16_exact",
                                   use_fp8_staircase: bool = False, rollout_chunks: int = 1,
                                   gdn2_l5_soft_occ_freeze: bool | None = None, qm_absent_null_sink: bool | None = None,
+                                  max_graph_shapes: int = 2, ddp_runtime_logging_sample_rate: int = 100,
+                                  absent_mask_kl_weight: float = 0.0, q4_occ_weight: float | None = None,
+                                  q4_empty_max_logit_weight: float | None = None, q4_joint_empty_weight: float | None = None,
+                                  q4_occ_pos_weight: float | None = None, q4_empty_topk_pixels: int | None = None,
                                   **options):
     return Stage3TrainAccelBridge(teacher, student, teacher_mode=teacher_mode, rollout_chunks=rollout_chunks,
                                   gdn2_l5_soft_occ_freeze=gdn2_l5_soft_occ_freeze,
                                   qm_absent_null_sink=qm_absent_null_sink,
+                                  ddp_runtime_logging_sample_rate=ddp_runtime_logging_sample_rate,
+                                  max_graph_shapes=max_graph_shapes, absent_mask_kl_weight=absent_mask_kl_weight,
+                                  q4_occ_weight=q4_occ_weight, q4_empty_max_logit_weight=q4_empty_max_logit_weight,
+                                  q4_joint_empty_weight=q4_joint_empty_weight, q4_occ_pos_weight=q4_occ_pos_weight,
+                                  q4_empty_topk_pixels=q4_empty_topk_pixels,
                                   use_fp8_staircase=use_fp8_staircase, **options)
 
 
@@ -2325,6 +3838,7 @@ def build_g65_stage3_train_accel_bridge(teacher=None, student=None, *, checkpoin
                                        allow_live_repo=True, rollout_chunks: int = 1,
                                        gdn2_l5_soft_occ_freeze: bool | None = None, qm_absent_null_sink: bool | None = None,
                                        **options):
+    rollout_chunks = _cfg_scalar(rollout_chunks, "rollout_chunks")
     _rollout_length(rollout_chunks)
     if (teacher is None) == (checkpoint is None):
         raise ValueError("provide exactly one teacher or checkpoint")
@@ -2359,22 +3873,18 @@ class _Profile:
 
     @contextmanager
     def instrument(self, bridge):
-        prefix, q4 = bridge._prefix, bridge.q4
+        prefix = bridge._prefix
 
         def timed_prefix(x, *args):
             self.split(f"teacher_t{x.shape[1]}_fwd")
             return prefix(x, *args)
 
-        def timed_q4(*args, **kwargs):
-            self.split("q4_loss")
-            return q4(*args, **kwargs)
-
         with ExitStack() as stack:
             stack.enter_context(patch.object(bridge, "_prefix", timed_prefix))
-            stack.enter_context(patch.object(bridge, "q4", timed_q4))
-            stack.enter_context(bridge.student.register_forward_pre_hook(lambda *_: self.split("student_fwd")))
-            stack.enter_context(bridge.student.register_forward_hook(lambda *_: self.split("loss_setup")))
-            stack.enter_context(bridge.writer_aux.register_forward_pre_hook(lambda *_: self.split("g54_writer_aux")))
+            stack.enter_context(bridge.q4.register_forward_pre_hook(_ProfileHook(self, "q4_loss")))
+            stack.enter_context(bridge.student.register_forward_pre_hook(_ProfileHook(self, "student_fwd")))
+            stack.enter_context(bridge.student.register_forward_hook(_ProfileHook(self, "loss_setup")))
+            stack.enter_context(bridge.writer_aux.register_forward_pre_hook(_ProfileHook(self, "g54_writer_aux")))
             writer_loss = bridge._writer_loss
 
             def timed_writer(*args, **kwargs):
@@ -2575,35 +4085,51 @@ _benchmark_objective = g62._bind(g62.CausalEndpointStage3Bridge.__call__, endpoi
 
 
 def _train_step(bridge, opt, batch, profile=None, reference=None, *, zero_grad=True,
-                step_optimizer=True, loss_scale=1.):
+                step_optimizer=True, loss_scale=1., warmup=False, layout_checked=False):
     frames, prompt, truth = batch[:3]
     options = batch.options() if isinstance(batch, _TrainBatch) else {}
     if profile:
         profile.split("prepare")
     g65 = isinstance(bridge, Stage3TrainAccelBridge)
+    if g65 and not warmup and not layout_checked and isinstance(bridge.student, DDP):
+        # Direct eager reference calls (including G67 Stage3View) bypass train_step.
+        bridge._vote_layout(frames.device, bridge.hard_gt_only or options.get("hard_gt_only") is True)
     if zero_grad:
         if g65:
             bridge.zero_grad()
         else:
             opt.zero_grad(set_to_none=True)
+    elif g65:
+        bridge._pending_accum = True
+    if g65 and not step_optimizer:
+        bridge._pending_accum = True
     # Keep the benchmark's G62 model stack, but compare gradients under
     # the same v5 objective. The legacy full-frame KL has different gradients.
     forward = bridge._forward if g65 else partial(_benchmark_objective, bridge)
-    with torch.autocast("cuda", dtype=torch.bfloat16, enabled=frames.is_cuda):
-        out = forward(frames, prompt, target_masks=truth, **options)
-    if profile:
-        profile.split("student_bwd")
-    _backward(bridge, out, loss_scale)
-    if reference is not None or not step_optimizer:
-        norm = _grad_norm(bridge)
-        if g65 and not step_optimizer:
-            bridge._record_veto(bridge._pending_metrics, norm)
-        if reference is not None:
-            parity = _step1(bridge, out, norm, reference)
-    if profile:
-        profile.split("optimizer")
+    pool = bridge._shared_pool() if warmup else None
+    if warmup:
+        options["targets"] = bridge._training_targets(batch)
+    with (bridge._publish_pooled_grads() if warmup else nullcontext(),
+          bridge._student_pool(pool) if warmup else nullcontext()):
+        with torch.autocast("cuda", dtype=torch.bfloat16, enabled=frames.is_cuda, cache_enabled=False):
+            out = forward(frames, prompt, target_masks=truth, **options)
+        if profile:
+            profile.split("student_bwd")
+        _backward(bridge, out, loss_scale)
+        if reference is not None or not step_optimizer:
+            norm = _grad_norm(bridge)
+            if g65 and not step_optimizer:
+                bridge._record_veto(bridge._pending_metrics, norm)
+            if reference is not None:
+                parity = _step1(bridge, out, norm, reference)
+        if profile:
+            profile.split("optimizer")
+        if step_optimizer:
+            norm = torch.nn.utils.clip_grad_norm_(bridge.trainable.parameters(), 1.)
+    if warmup and bridge._training_key is not None:
+        bridge._refresh_warmup_keys()
+    # AdamW lazily creates persistent optimizer state on its first step.
     if step_optimizer:
-        norm = torch.nn.utils.clip_grad_norm_(bridge.trainable.parameters(), 1.)
         if g65:
             bridge._commit(opt, bridge._pending_metrics, norm, hard_only=bridge._pending_hard_only)
         else:
@@ -3019,9 +4545,10 @@ def _rollout_metrics(row):
 
 
 def _valid_rollout_metrics(row, max_grad_norm=_MAX_GRAD_NORM):
-    return (isinstance(row, dict) and set(row) == {*_FIELDS, "step_vetoed"} and row["step_vetoed"] == 0
-            and all(type(v) in (int, float) and math.isfinite(v) for v in row.values())
-            and 0 < row["grad_norm"] <= max_grad_norm)
+    return (type(row) is dict and all(type(k) is str for k in row)
+            and set(row) == {*_FIELDS, "step_vetoed"}
+            and all(id(type(v)) in _JSON_NUMBER_IDS and math.isfinite(v) for v in row.values())
+            and row["step_vetoed"] == 0 and 0 < row["grad_norm"] <= max_grad_norm)
 
 
 def _validate_rollout_rows(section, frames, binding):
@@ -3046,7 +4573,7 @@ def _validate_rollout_row(row, frames, size, mbs, binding, *, ddp, min_samples, 
             or row.get("options") != {"rollout_chunks": frames//16} or row.get("hard_gt_only") is not False
             or type(warmup) is not int or warmup <= (_DDP_WARMUP if ddp else _SINGLE_WARMUP)
             or not isinstance(times, list) or len(times) < min_samples or row.get("iters") != len(times)
-            or not all(type(ms) in (int, float) and 0 < ms < math.inf for ms in times)
+            or not all(id(type(ms)) in _JSON_NUMBER_IDS and 0 < ms < math.inf for ms in times)
             or row.get("ms_per_step") != statistics.median(times)
             or row["ms_per_step"] > _rollout_limit_ms(size, frames)
             or not 0 < row.get("peak_vram_gib", 0) <= 210
@@ -3133,6 +4660,15 @@ def _rollout_benchmark(teacher, warmup, iters, student_ckpt, hard_gt_only, distr
     return cases
 
 
+def _verify_ddp_config(hashes, hard_gt_only, options, *, warmup, iters):
+    calibration = {name: options.get(name, default) for name, default in _CALIBRATION_DEFAULTS.items()}
+    rollout = {name: options.get(name, default) for name, default in _ROLLOUT_DEFAULTS.items()}
+    execution = dict(warmup=warmup, iters=iters, use_fp8_staircase=options.get("use_fp8_staircase", False))
+    local = (hashes, hard_gt_only, calibration, rollout, execution)
+    if any(peer != local for peer in _gather(local)):
+        raise RuntimeError("DDP sources or objective settings differ")
+
+
 def _ddp(rank, port, warmup, iters, *, hard_gt_only=False, student_ckpt=_S2_STUDENT, **options):
     """Run one guarded NCCL worker on each member of the GB300 pair."""
     from datetime import timedelta
@@ -3147,8 +4683,7 @@ def _ddp(rank, port, warmup, iters, *, hard_gt_only=False, student_ckpt=_S2_STUD
     dist.init_process_group("nccl", rank=rank, world_size=2, device_id=device,
                             init_method=f"tcp://{_HOSTS[0][1]}:{port}", timeout=timedelta(minutes=20))
     try:
-        if any(h != hashes for h in _gather(hashes)):
-            raise RuntimeError("DDP sources differ")
+        _verify_ddp_config(hashes, hard_gt_only, options, warmup=warmup, iters=iters)
         teacher = g62.load_pr2i_frozen_soup_teacher(SOUP7, device)
         if options:
             cases = _rollout_benchmark(teacher, warmup, iters, student_ckpt, hard_gt_only, True, options)
@@ -3416,12 +4951,14 @@ class _StaticRollout:
     """
 
     def __init__(self, bridge, batch):
-        self.inputs = _TrainBatch(*(x.clone() if torch.is_tensor(x) else x for x in batch))
+        self.inputs = _TrainBatch(*(x.clone() if _is_tensor(x) else x for x in batch))
         self.graph = torch.cuda.CUDAGraph()
         parameters = list(bridge.trainable.parameters())
         before = dict(bridge.stats)
-        with _capture_graph(self.graph, stream=torch.cuda.current_stream()), _CaptureDispatch():
-            with torch.autocast("cuda", dtype=torch.bfloat16):
+        with (bridge._preserve_lovasz_seed(), bridge._publish_pooled_grads(),
+              _capture_training_graph(bridge, self.graph, stream=torch.cuda.current_stream(),
+                                      pool=bridge._shared_pool().id), _CaptureDispatch()):
+            with torch.autocast("cuda", dtype=torch.bfloat16, cache_enabled=False):
                 metrics = bridge._rollout(self.inputs, 1.)
             self.norm = torch.nn.utils.clip_grad_norm_(parameters, 1.)
             self.metrics = torch.cat((metrics, self.norm.float().reshape(1)))
@@ -3435,14 +4972,18 @@ class _StaticRollout:
         for dst, src in zip(self.inputs, batch, strict=True):
             if torch.is_tensor(dst):
                 dst.copy_(src)
-        self.graph.replay()
-        for p, grad in self.grads:
-            p.grad = grad
-        for key, value in self.counts.items():
-            bridge.stats[key] += value
-        bridge.stats["train_replays"] += 1
-        bridge._commit(optimizer, self.metrics, self.norm, hard_only=batch.hard_only(bridge))
-        return self.metrics.clone()
+        with bridge._live_replay():
+            self.graph.replay()
+            bridge._advance_lovasz_seed()
+            with bridge._publish_pooled_grads():
+                for p, grad in self.grads:
+                    p.grad = grad
+            for key, value in self.counts.items():
+                bridge.stats[key] += value
+            bridge.stats["train_replays"] += 1
+            metrics = self.metrics.clone()
+            bridge._commit(optimizer, metrics, self.norm, hard_only=batch.hard_only(bridge))
+        return metrics
 
 
 class _StaticTrainStep:
@@ -3455,17 +4996,17 @@ class _StaticTrainStep:
 
     def __init__(self, bridge, batch, targets):
         self.graph = torch.cuda.CUDAGraph()
-        self.inputs = _TrainBatch(*(x.clone() if torch.is_tensor(x) else x for x in batch))
+        self.inputs = _TrainBatch(*(x.clone() if _is_tensor(x) else x for x in batch))
         self.targets = tuple(tuple(t.clone() for t in pair) for pair in targets)
         self.stream = torch.cuda.current_stream()
         self.plan = bridge._plan
         self.parameters = list(bridge.trainable.parameters())
-        pool = self.plan.graph.pool() if self.plan is not None else None
+        pool = bridge._shared_pool().id
         before = {k: bridge.stats[k] for k in _STAIR_STATS}
-        with g61._kv_scope(), _capture_graph(self.graph, stream=self.stream, pool=pool):
-            with torch.autocast("cuda", dtype=torch.bfloat16):
-                out = _Call(bridge, self.targets)(*self.inputs[:2], target_masks=self.inputs[2],
-                                                  **self.inputs.options())
+        with (bridge._preserve_lovasz_seed(), bridge._publish_pooled_grads(), g61._kv_scope(),
+              _capture_training_graph(bridge, self.graph, stream=self.stream, pool=pool)):
+            with torch.autocast("cuda", dtype=torch.bfloat16, cache_enabled=False):
+                out = _Call(bridge, self.targets)(self.inputs)
             with _CaptureDispatch():
                 _backward(bridge, out)
             self.norm = torch.nn.utils.clip_grad_norm_(self.parameters, 1.)
@@ -3485,24 +5026,24 @@ class _StaticTrainStep:
         for fixed, new in zip(self.targets, targets, strict=True):
             for dst, src in zip(fixed, new, strict=True):
                 dst.copy_(src)
-        self.graph.replay()
-        for k, value in self.stairs.items():
-            bridge.stats[k] += value
-        for p, grad in zip(self.parameters, self.grads, strict=True):
-            p.grad = grad
-        bridge._commit(opt, self.metrics, self.norm, hard_only=batch.hard_only(bridge))
-        bridge.stats["train_replays"] += 1
-        return self.metrics.clone()
+        with bridge._live_replay():
+            self.graph.replay()
+            bridge._advance_lovasz_seed()
+            for k, value in self.stairs.items():
+                bridge.stats[k] += value
+            with bridge._publish_pooled_grads():
+                for p, grad in zip(self.parameters, self.grads, strict=True):
+                    p.grad = grad
+            metrics = self.metrics.clone()
+            bridge._commit(opt, metrics, self.norm, hard_only=batch.hard_only(bridge))
+            bridge.stats["train_replays"] += 1
+        return metrics
 
 
-def _static_update(bridge, opt, batch, plan):
+def _static_update(bridge, opt, batch):
     bridge.zero_grad()
-    with torch.autocast("cuda", dtype=torch.bfloat16):
-        if batch.hard_only(bridge):
-            targets = ()
-        else:
-            x, p, objects, _ = batch.prepare(bridge)
-            targets = bridge._targets(x, p, objects)
+    targets = bridge._training_targets(batch)
+    plan = bridge._training_plan
     if plan is None:
         plan = _StaticTrainStep(bridge, batch, targets)
         bridge.stats["train_captures"] += 1
@@ -3559,7 +5100,7 @@ def _check_benchmark_row(row, binding=None, *, require_s2=True):
 
 def _check_pressure_and_startup(row):
     startup, scans = row.get("startup_s"), row.get("pgscand_delta")
-    if type(startup) not in (int, float) or not 0 <= startup < 15.:
+    if id(type(startup)) not in _JSON_NUMBER_IDS or not 0 <= startup < 15.:
         raise RuntimeError("startup_s must be below 15 seconds")
     if type(scans) is not int or scans != 0:
         raise RuntimeError("pgscand_delta must be zero")
@@ -3744,11 +5285,19 @@ def validate_report():
     return _validate(json.loads(BENCH_JSON.read_text()))
 
 
+_CALIBRATION_DEFAULTS = dict(absent_mask_kl_weight=0., q4_occ_weight=None, q4_empty_max_logit_weight=None,
+                             q4_joint_empty_weight=None, q4_occ_pos_weight=None, q4_empty_topk_pixels=None)
 _ROLLOUT_DEFAULTS = dict(rollout_chunks=1, teacher_window=16,
                          gdn2_l5_soft_occ_freeze=None, qm_absent_null_sink=None)
 
 
 def _rollout_arguments(parser):
+    for name, default in _CALIBRATION_DEFAULTS.items():
+        flag = name.replace("_", "-")
+        flags = ["--g65-" + flag]
+        if name.startswith("q4_"):
+            flags.append("--" + flag)
+        parser.add_argument(*flags, dest=name, type=int if name == "q4_empty_topk_pixels" else float, default=default)
     parser.add_argument("--rollout-chunks", type=int, choices=(1, 3, 4), default=1)
     parser.add_argument("--teacher-window", type=int, choices=(16, 24), default=16)
     parser.add_argument("--gdn2-l5-soft-occ-freeze", action=argparse.BooleanOptionalAction, default=None)
@@ -3757,6 +5306,7 @@ def _rollout_arguments(parser):
 
 def _rollout_options(parser, args):
     options = {k: getattr(args, k) for k, v in _ROLLOUT_DEFAULTS.items() if getattr(args, k) != v}
+    options.update({k: getattr(args, k) for k, v in _CALIBRATION_DEFAULTS.items() if getattr(args, k) != v})
     if options and not (args.bench or args.ddp):
         parser.error("rollout options require --bench or --ddp")
     return options

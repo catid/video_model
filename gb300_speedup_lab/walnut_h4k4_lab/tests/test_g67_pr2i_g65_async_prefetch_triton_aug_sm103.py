@@ -42,11 +42,29 @@ def _batch():
                            target_masks_k=y.float(), valid_objects=torch.ones(2, 2, dtype=torch.bool))
 
 
+@pytest.mark.parametrize("chunks", [1, 4])
+def test_stage3_view_snapshots_per_call_hard_flag(chunks):
+    batch = _batch()
+    for name in ("frames", "target_masks", "target_masks_k", "valid_frame_mask", "present_mask"):
+        value = getattr(batch, name)
+        setattr(batch, name, torch.cat([value] * chunks, dim=1))
+    flag = torch.tensor(True)
+    for hard in (True, False, True):
+        view = g.stage3_view(batch, rollout_chunks=chunks, hard_gt_only=flag)
+        flag.logical_not_()
+        assert view.hard_gt_only is hard and view.options()["hard_gt_only"] is hard
+        assert all(chunk.hard_gt_only is hard for chunk in view.chunks())
+    with pytest.raises(TypeError, match="hard_gt_only"):
+        g.stage3_view(batch, rollout_chunks=chunks, hard_gt_only=torch.empty((), device="meta"))
+
+
 def test_release_pins(monkeypatch):
     assert g._SRC == g.g65._SRC == g.g65.g62._SRC
     assert g._verify() == g.g65.g61._source()
     assert g._VERSION == g.g65._VERSION == "v6"
     assert g._G65_SHA256 == g.g65._sha(g.g65._MODULE)
+    for module in (g.g65, g):
+        assert module._MODULE.stat().st_mtime_ns < module._TESTS.stat().st_mtime_ns
     with patch.object(g, "_G65_SHA256", "0" * 64), pytest.raises(RuntimeError, match="G65 v6 source"):
         g._verify()
     assert g._header()["stale_sections"] == []
@@ -152,6 +170,45 @@ def test_paired_summary_and_sweep_validation(tmp_path, monkeypatch):
                         (case["summary"], dict(speedup=8/10))):
         with patch.dict(obj, change), pytest.raises(RuntimeError):
             g._validate_case(case, size, mbs)
+
+
+def test_metric_types_use_identity():
+    class Equal(type):
+        def __eq__(cls, other):
+            pytest.fail("compared metric type by equality")
+
+        @property
+        def __mro__(cls):
+            pytest.fail("consulted metric MRO descriptor")
+
+    class Metric(float, metaclass=Equal):
+        @property
+        def __class__(self):
+            pytest.fail("consulted metric class descriptor")
+
+    assert not g._valid_metrics(Metric(1.))
+
+    metrics = dict.fromkeys(g.g65._FIELDS, 1.)
+    assert g._valid_metrics(metrics)
+    metrics["loss"] = Metric(1.)
+    assert not g._valid_metrics(metrics)
+
+    class Label(str):
+        def __hash__(self):
+            if fail_hash:
+                pytest.fail("hashed a disguised metric key")
+            return hash("grad_norm")
+
+        def __eq__(self, other):
+            pytest.fail("compared a disguised metric key")
+
+    fail_hash = False
+    metrics = dict.fromkeys(g.g65._FIELDS, 1.)
+    metrics[Label("wrong")] = metrics.pop("grad_norm")
+    ordered = g.g65.OrderedDict(metrics)
+    fail_hash = True
+    assert not g._valid_metrics(metrics)
+    assert not g._valid_metrics(ordered)
 
 
 def test_ddp_reconciles_engines_rank_and_metrics(tmp_path, monkeypatch):
@@ -1188,9 +1245,14 @@ def test_vanished_and_unknown_veto_hard_and_unlabeled_kd():
         for term in (out.kd_loss, out.hard_loss):
             for grad in torch.autograd.grad(term, (out.mask_logits, out.occ_logits), retain_graph=True):
                 assert not grad[:, 7::8].any()
-        with patch.object(bridge, "q4", wraps=bridge.q4) as q4:
+        masks = []
+
+        def record_mask(module, args, kwargs):
+            masks.append(kwargs["valid_frame_mask"])
+
+        with bridge.q4.register_forward_pre_hook(record_mask, with_kwargs=True):
             view.train_step(bridge, bridge.make_optimizer())
-            assert not q4.call_args.kwargs["valid_frame_mask"][:, 7::8].any()
+        assert masks and all(not mask[:, 7::8].any() for mask in masks)
 
 
 def test_triton_source_erasure_vs_intentional_occlusion():
@@ -1644,3 +1706,85 @@ def test_long_void_staging_nonblocking():
             rows.append(reads._resolve(idx))
     stream.synchronize()
     assert trace.copies and torch.stack(rows).tolist() == [[i, i - (1 << 63)] for i in range(10)]
+
+
+@pytest.mark.parametrize("module", [g.g65, g])
+@pytest.mark.parametrize("command", ["--bench", "--ddp"])
+def test_calibration_cli_and_loader_separation(module, command):
+    expected = dict(absent_mask_kl_weight=.35, q4_occ_weight=1.5, q4_empty_max_logit_weight=.55,
+                    q4_joint_empty_weight=.25, q4_occ_pos_weight=.85, q4_empty_topk_pixels=512)
+    args = ["bench", command, "--rank", "0"]
+    for name, value in expected.items():
+        args.extend(["--g65-" + name.replace("_", "-"), str(value)])
+    with patch.object(sys, "argv", args), patch.object(module, "files_sha256", return_value={}), \
+            patch.object(module, "benchmark" if command == "--bench" else "_ddp",
+                         return_value={"ranks": [{}]}) as run:
+        module.main()
+    assert expected.items() <= run.call_args.kwargs.items()
+    if module is g:
+        options = dict(run.call_args.kwargs, rollout_chunks=1)
+        assert expected.items() <= g._bridge_options(options).items()
+        assert not expected.keys() & options.keys()
+        assert options["rollout_chunks"] == 1
+
+
+def test_calibrated_stage3_view_excludes_void_and_vanished():
+    batch = _batch()
+    batch.target_masks_k[:, 7::8] = 0
+    unknown = torch.zeros(2, 16, dtype=torch.bool)
+    vanished = unknown.clone()
+    unknown[0, 7] = vanished[1, 15] = True
+    view = g.stage3_view(batch, unknown_void_frames=unknown, target_vanished=vanished)
+    teacher = ProbeTeacher()
+    with g.g65.install_g65_stage3_train_accel(
+            teacher, tiny(), absent_mask_kl_weight=.5, unlabeled_kd_gate=True) as bridge:
+        weight = torch.tensor(.5)
+        bridge.absent_mask_kl_weight = weight
+        weight.zero_()
+        targets = [(torch.full_like(view.prompt, -6.), torch.full_like(view.prompt[..., 0, 0], -4.))] * 2
+        with patch.object(bridge, "_targets", return_value=targets):
+            out = view.forward(bridge)
+        expected = ~(unknown | vanished)[:, 7::8, None]
+        assert torch.equal(out.endpoints.mask_gate, expected.expand(-1, -1, 2))
+        grad, = torch.autograd.grad(out.endpoints.mask_kl.sum(), out.mask_logits)
+        assert not grad[unknown | vanished].any()
+        assert grad[0, 15].any() and grad[1, 7].any()
+
+
+@pytest.mark.parametrize("module,setting", [
+    (module, name) for module in (g.g65, g)
+    for name in ("absent_mask_kl_weight", "q4_empty_topk_pixels", "warmup", "iters")
+] + [(g, "use_fp8_staircase")])
+def test_ddp_rejects_config_drift_before_teacher_load(module, setting):
+    hashes = {"student_ckpt": "same"}
+    options = dict(absent_mask_kl_weight=.25, q4_empty_topk_pixels=512)
+
+    expected = {**g.g65._CALIBRATION_DEFAULTS, **options}
+    if module is g:
+        options.update(use_fp8_staircase=True, rollout_chunks=4 if setting == "iters" else 1)
+
+    def gather(local):
+        sources, hard, calibration, rollout, execution = local
+        assert sources == hashes and hard
+        assert calibration == expected
+        iters = 100 if module is g.g65 else (g.g65._MIN_ITERS if setting == "iters" else 4)
+        assert execution == dict(warmup=g.g65._DDP_WARMUP + 1, iters=iters, use_fp8_staircase=module is g)
+        peer_calibration, peer_execution = dict(calibration), dict(execution)
+        if setting in calibration:
+            peer_calibration[setting] = g.g65._CALIBRATION_DEFAULTS[setting]
+        elif setting == "use_fp8_staircase":
+            peer_execution[setting] = False
+        else:
+            peer_execution[setting] += 1
+        return [local, (sources, hard, peer_calibration, rollout, peer_execution)]
+
+    with patch.object(g.g65, "_gpu1", return_value=(torch.device("cpu"), "GB300")), \
+            patch.object(module.socket, "gethostname", return_value=g.g65._HOSTS[0][0]), \
+            patch.object(module.socket, "socket"), patch.object(module, "files_sha256", return_value=hashes), \
+            patch.object(module.dist, "init_process_group"), patch.object(module.dist, "destroy_process_group"), \
+            patch.object(g.g65, "_gather", side_effect=gather), \
+            patch.object(g.g65.g62, "load_pr2i_frozen_soup_teacher") as load:
+        with pytest.raises(RuntimeError, match="objective settings differ"):
+            args = (3, 100) if module is g.g65 else (hashes,)
+            module._ddp(0, 29500, *args, hard_gt_only=True, **options)
+        load.assert_not_called()
