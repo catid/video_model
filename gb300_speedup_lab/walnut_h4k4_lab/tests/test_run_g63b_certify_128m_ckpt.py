@@ -99,7 +99,7 @@ def checkpoint_cli(tmp_path, monkeypatch):
         code = runner.main(["--ckpt", str(path), "--out-json", str(out), "--which", which, "--fail-on-gate"])
         assert code == (0 if passed else 1)
         report = json.loads(out.read_text())
-        assert report["version"] == "v5" and report["passed"] is passed
+        assert report["version"] == "v6" and report["passed"] is passed
         assert ("bench" in report) is passed
         return report["checkpoint"]
 
@@ -227,7 +227,7 @@ def test_evaluator_rejects_non_native_alias_without_repackaging(tmp_path):
 @pytest.mark.parametrize("passed,flag,code", [(True, True, 0), (False, False, 0), (False, True, 1)])
 def test_cli_fps_exit_after_writing(monkeypatch, tmp_path, passed, flag, code):
     path = tmp_path / "cert.json"
-    report = {"version": "v5", "passed": passed, "stale_sections": []}
+    report = {"version": "v6", "passed": passed, "stale_sections": []}
 
     def certify(args):
         assert (args.warmup, args.iters, args.which) == (32, 512, "auto")
@@ -461,6 +461,135 @@ def test_paired_requires_both_directions_and_static_replay(fault, monkeypatch):
             assert pair["g63b"]["sync_debug"] is True and pair["g63b"]["cpu_gpu_syncs"] == 0
 
 
+@pytest.mark.parametrize("gap", [4, 20])
+def test_parity_clip_keeps_seeded_noise_between_motion_bursts(gap):
+    from gb300_speedup_lab.walnut_h4k4_lab import g63b_pr2i_g62_128m_o1_cudagraph_fps_sm103 as g
+
+    original, _ = g._video(16, 2048, torch.float32, 1, "cpu", g._SEED + 16)
+    frames = runner._parity_clip(original, gap)
+    assert len(frames) == 2049 and frames[0] is original[0]
+    assert torch.equal(frames[1], frames[0].roll(1, -1))
+    assert torch.equal(frames[2], frames[0].roll(2, -1))
+    # Independent queries retain their original positions and pixel values.
+    poses = [frames[0].roll(dx, -1) for dx in range(-2, 3)]
+    returns, last = [], 0
+    for i, frame in enumerate(frames[1:], 1):
+        if torch.equal(frame, original[i]):
+            continue
+        assert any(torch.equal(frame, pose) for pose in poses)
+        if i > last + 1:
+            assert i - last > gap
+            returns.append(i)
+        last = i
+    assert len(returns) > 14 and returns[-1] > 2000
+
+
+def test_absent_student_warmup_and_protected_replacements(monkeypatch):
+    """Score actual pixels and run G28's CPU admission and eviction code on both arms."""
+    from gb300_speedup_lab.walnut_h4k4_lab import g63b_pr2i_g62_128m_o1_cudagraph_fps_sm103 as g
+
+    provider = g._provider()
+    controller = dict(g.FULL_CONTROLLER, protect_recent=2)
+    state = dict(total_bytes=128)
+    size, requested, iters = 16, 14, 512
+
+    class Stream:
+        def __init__(self, student, *, k_mem, dtype, cuda_graph, allow_live_repo, **policy):
+            assert policy == controller and policy["min_commit_qual"] == .12
+            cfg = provider.G28B2StreamConfig(k_mem=k_mem, **{
+                k: v for k, v in policy.items() if k != "pool_kv"})
+            banks = {i: provider._G28B2KVBankBHLD(cap_dyn=k_mem - 2) for i in range(4)}
+            for bank in banks.values():
+                prompt = torch.zeros(1, 1, 4, 1, dtype=dtype)
+                bank.stage_t0(prompt, prompt)
+                bank.ensure_allocated(1, 1, 1, 1, torch.device("cpu"), dtype)
+            self._engine = SimpleNamespace(cfg=cfg, kv_banks=banks, qm_state=torch.zeros(1, 1, 1))
+            self.fifo_step = banks[0].step
+            self.replays = 0
+
+        def reset(self, frame, mask):
+            # Admit only one early pose (dx=+2, first seen at tick 2 <= min_gap)
+            # to verify the warmup budget still saturates all 14 slots strictly after min_gap.
+            self.motion_poses = [frame.roll(dx, -1) for dx in range(-2, 3)]
+            self.admit_poses = [frame.roll(2, -1)]
+            self.tick, self.commits, self.noise = 0, [], []
+            for bank in self._engine.kv_banks.values():
+                bank.reset_inplace()
+
+        def step(self, frame):
+            self.tick += 1
+            self.replays += 1
+            in_motion = any(torch.equal(frame, pose) for pose in self.motion_poses)
+            visible = any(torch.equal(frame, pose) for pose in self.admit_poses)
+            engine = self._engine
+            cfg = engine.cfg
+            engine._last_q = torch.tensor([.75 if visible else .01])
+            # Also require a strict gap, even after the prompt.
+            last = self.commits[-1] if self.commits else 0
+            plan = engine.kv_banks[0].plan_commit(
+                engine._last_q, torch.tensor([self.tick]), policy=cfg.kv_policy,
+                min_gap=cfg.mem_min_gap, num_key=cfg.num_key, min_commit_qual=cfg.min_commit_qual,
+                zero_copy=cfg.zero_copy_kv, protect_recent=cfg.protect_recent,
+                admissible=torch.tensor([self.tick - last > cfg.mem_min_gap]))
+            for bank in engine.kv_banks.values():
+                bank.pending = True
+                bank.apply_commit_inplace(plan)
+            if self.fifo_step[0, -1] == self.tick:
+                assert visible and self.tick - last > cfg.mem_min_gap
+                self.commits.append(self.tick)
+            if not in_motion:
+                self.noise.append(self.tick)
+                assert not plan["accept"].item()
+            elif not visible:
+                assert not plan["accept"].item()
+            return dict.fromkeys(g._LOGITS, engine._last_q)
+
+        def state_breakdown(self):
+            return state
+
+        def close(self):
+            pass
+
+    def paired(g, eager, graph, frames, mask, warmup, count, target, initial):
+        # _long_parity has just run. Check rejections both before and after saturation.
+        assert eager.commits == graph.commits and len(graph.commits) > 14
+        assert eager.noise == graph.noise and len(graph.noise) > 1024
+        assert graph.noise[0] < graph.commits[13] < graph.noise[-1] < 2049
+        assert graph.commits[-1] > 1024
+        replacements = len(graph.commits) - 14
+
+        original, prompt = g._video(size, requested + iters, torch.float32, 1, "cpu", 1234)
+        assert torch.equal(mask, prompt) and torch.equal(frames[0], original[0])
+        assert count == iters and len(frames) == 1 + warmup + iters
+        assert torch.equal(torch.stack(frames[warmup+1:]), torch.stack(original[requested+1:]))
+        for stream in (eager, graph):
+            stream.reset(frames[0], mask)
+            for frame in frames[1:warmup+1]:
+                stream.step(frame)
+            assert len(stream.commits) >= 14 and not stream.noise
+            assert not torch.equal(frames[1], frames[0])
+            assert all(bank.valid.all() for bank in stream._engine.kv_banks.values())
+            history = stream.fifo_step.clone()
+            for frame in frames[warmup+1:]:
+                stream.step(frame)
+                assert torch.equal(stream.fifo_step, history)
+            assert len(stream.noise) == iters
+        assert eager.commits == graph.commits
+        return dict(warmup=warmup, iters=count, expected_replacements=replacements)
+
+    parity = dict(state_bytes=state, frames=64, replays=64, graph_count=15, persistent_reset=True,
+                  cross_video_max_abs=0., max_abs={"mask_logits": 0.}, qm_state_max_abs=0.)
+    monkeypatch.setattr(g, "build_pr2i_128m_o1_cudagraph_streamer", Stream)
+    monkeypatch.setattr(g, "_parity", SimpleNamespace(__wrapped__=lambda *_: parity))
+    monkeypatch.setattr(runner, "_paired", paired)
+    monkeypatch.setattr(runner, "_dispatch", lambda *_: {})
+    row = runner._stream_case(g, _tiny_student(), size, torch.float32, warmup=requested,
+                              iters=iters, target=100., controller=controller)
+    assert row["controller"] == controller and row["initial_query_shifts_px"] == [1, 2]
+    assert row["horizons"]["2048"]["kv_slots_stored"] == 15
+    assert row["horizons"]["2048"]["protected_replacements"] == row["expected_replacements"]
+
+
 def test_active_carry_uses_state_only_and_replays_borrowed_outputs(monkeypatch):
     """Exercise G63B's actual parity/reset and carry probe on small CPU stand-ins."""
     student = torch.nn.Module()
@@ -624,7 +753,7 @@ def test_pinned_cpu_student_strict_load_smoke_and_frozen_qm_fails(tmp_path, monk
     assert report["provenance"] == runner._controller_provenance(g, 2)
     assert all(row["passed"] for row in report["bench"].values())
     assert report["require_active_qm"] and not report["qm_active"]
-    assert not report["passed"] and report["version"] == "v5" and report["stale_sections"] == []
+    assert not report["passed"] and report["version"] == "v6" and report["stale_sections"] == []
     assert report["files_sha256"] == hashes and report["allow_live_repo"]
     cert = report["checkpoint"]
     assert cert["checkpoint_sha256"] == cert["eval_ckpt_sha256"] == hashes["checkpoint"] == runner._sha(path)
@@ -653,7 +782,7 @@ def test_bf16_dispatch_must_be_gluon(gluon, wave):
 
 def test_trained_controller_policy_and_source_pin():
     with runner._release(runner._source(None)) as g:
-        assert g._VERSION == "v3" and runner._VERSION == "v5"
+        assert g._VERSION == "v3" and runner._VERSION == "v6"
         assert g.FULL_CONTROLLER == dict(protect_recent=0, kv_policy="transformed_age_qual", quality_mode="occ_fg_conf",
                                          min_commit_qual=.12, qm_prompt_alpha=.0625, qm_vis_gate=True,
                                          ic2_dyn_decay=.94, ic2_slot_aligned=True, mf_delayed_rel=True,

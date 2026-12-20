@@ -13,6 +13,7 @@ from contextlib import closing, contextmanager, ExitStack
 from dataclasses import dataclass
 import hashlib
 import importlib.util
+from itertools import cycle, islice
 import json
 import math
 import os
@@ -25,7 +26,8 @@ import torch
 
 
 _WAVE = "G66B-Run-G63B-Certify-128M-Ckpt-Runner"
-_VERSION = "v5"
+_VERSION = "v6"
+_SHIFTS_PX = (1, 2, 1, 0, -1, -2, -1, 0)
 _MIN_ITERS = 512
 _REPLAY_SCOPE = "g66b_saturated_replay"
 _FULL_WINDOW_ATOL = 5e-4
@@ -613,22 +615,39 @@ def _isolation(g, pair, reference, shared, frames, mask, *, delay=5):
     return dict(delayed_prompt_frame=delay, queries=len(frames) - 1, bitwise=True, **peaks)
 
 
+def _motion_cycle(frame0):
+    """Move one pixel per tick, reusing only four translated frames even at 1024²."""
+    views = {dx: frame0.roll(dx, -1) for dx in set(_SHIFTS_PX) if dx}
+    views[0] = frame0
+    return tuple(views[dx] for dx in _SHIFTS_PX)
+
+
+def _parity_clip(frames, min_gap):
+    # Start with the original two QM probe shifts. Between motion bursts
+    # leave at least a full native window of independent noise and ensure
+    # the next appearance is strictly beyond the controller's minimum gap.
+    motion = _motion_cycle(frames[0])
+    period = len(motion) + max(16, min_gap)
+    clip = list(frames)
+    for start in range(1, len(clip), period):
+        clip[start:start+len(motion)] = motion[:len(clip)-start]
+    return tuple(clip)
+
+
 @torch.no_grad()
 def _stream_case(g, student, size, dtype, objects=1, *, warmup=0, iters=0, target=None, controller=None):
     device = next(student.parameters()).device
     seed = g._SEED + size if target is not None else g._SEED
     frames, mask = g._video(size, max(2048 if target is not None else 64, warmup + iters), dtype, objects, device, seed)
 
-    if target is not None:
-        # Start with two one-pixel translations before the independent noise
-        # sequence. This tests genuine admissions before the rejection stress.
-        frames = (frames[0], frames[0].roll(1, -1), frames[0].roll(2, -1), *frames[3:])
-
     def open_stream(graph):
         return closing(g.build_pr2i_128m_o1_cudagraph_streamer(
             student, k_mem=16, dtype=dtype, cuda_graph=graph, allow_live_repo=True, **(controller or {})))
 
     with open_stream(False) as eager, open_stream(True) as graph:
+        if target is not None:
+            min_gap = graph._engine.cfg.mem_min_gap
+            frames = _parity_clip(frames, min_gap)
         graph.reset(frames[0], mask)
         graph.step(frames[1])
         initial = graph.state_breakdown()
@@ -650,28 +669,24 @@ def _stream_case(g, student, size, dtype, objects=1, *, warmup=0, iters=0, targe
         if controller and controller.get("pool_kv"):
             if any(b.L0 != 4 * b.L for b in graph._engine.kv_banks.values()):
                 raise RuntimeError("pool_t_gt_0 did not pool the dynamic KV")
-        # The long-horizon sequence deliberately exercises rejected promotions.
-        # Use the same independent synthetic timing clip for both arms and policies.
-        # Only start the timer after 14 real admissions, never force a write.
+        # Generate the measured suffix before extending warmup so both policies
+        # and both arms see exactly the same seeded independent queries.
         timing_seed = 1234
         timing_frames, timing_mask = g._video(size, warmup + iters, dtype, objects, device, timing_seed)
         if controller and controller.get("kv_policy") == "transformed_age_qual":
-            graph.reset(timing_frames[0], timing_mask)
-            prefix = list(timing_frames[1:warmup+1])
-            for frame in prefix:
-                graph.step(frame)
-            for _ in range(8):
-                if all(bank.valid.all() for bank in graph._engine.kv_banks.values()):
-                    break
-                for frame in timing_frames[1:warmup+1]:
-                    graph.step(frame)
-                    prefix.append(frame)
-            timing_frames = (timing_frames[0], *prefix, *timing_frames[warmup+1:])
-            warmup = len(prefix)
+            # Budget a full motion cycle per slot so even a single reliable
+            # pose recurs beyond the gap. Each arm and profiling still verify
+            # all 14 real admissions after reset, outside the measured loop.
+            queries = timing_frames[warmup+1:]
+            motion = _motion_cycle(timing_frames[0])
+            cycles_per_slot = 1 + min_gap // len(motion)
+            warmup = max(warmup, min_gap + 14 * cycles_per_slot * len(motion))
+            prefix = islice(cycle(motion), warmup)
+            timing_frames = (timing_frames[0], *prefix, *queries)
         timed = _paired(g, eager, graph, timing_frames, timing_mask, warmup, iters, target, initial)
         return dict(size=size, batch=1, objects=objects, k_mem=16, dtype=str(dtype), parity=row,
                     state_bytes=initial, state_bytes_constant=True, seed=seed, timing_seed=timing_seed,
-                    controller=controller, initial_query_shifts_px=[1, 2], horizons=horizons,
+                    controller=controller, initial_query_shifts_px=list(_SHIFTS_PX[:2]), horizons=horizons,
                     **_dispatch(eager, graph), **timed)
 
 
@@ -806,7 +821,9 @@ def certify(args):
                     causal_window=causal, fp32_parity=fp32, k2_parity=multi,
                     qm_active=qm_active,
                     qm_probe="512 BF16 K=1 graph, query 2 with and without query 1 carry",
-                    timing="CUDA events including input copy, after verifying 14 occupied history slots.",
+                    timing="CUDA events including input copy, after verifying 14 occupied history slots. "
+                           "Full controller uses translations of frame 0 during warmup. Each row reports "
+                           "actual warmup steps. Both policies time the same independent queries.",
                     full_controller=full, ptx_audit=audit,
                     warmup=args.warmup, iters=args.iters, bench=bench,
                     passed=fps_passed and (qm_active is True or not args.require_active_qm))
