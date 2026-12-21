@@ -26,7 +26,7 @@ import torch
 
 
 _WAVE = "G66B-Run-G63B-Certify-128M-Ckpt-Runner"
-_VERSION = "v6"
+_VERSION = "v6.1"
 _SHIFTS_PX = (1, 2, 1, 0, -1, -2, -1, 0)
 _MIN_ITERS = 512
 _REPLAY_SCOPE = "g66b_saturated_replay"
@@ -615,6 +615,28 @@ def _isolation(g, pair, reference, shared, frames, mask, *, delay=5):
     return dict(delayed_prompt_frame=delay, queries=len(frames) - 1, bitwise=True, **peaks)
 
 
+def _normalize_minus1_1(frame, rgb_norm):
+    if rgb_norm == "minus1_1":
+        return frame
+    if rgb_norm not in ("imagenet", "none"):
+        raise ValueError(f"unsupported rgb_norm: {rgb_norm!r}")
+    u01 = ((frame.float() + 1.0) * 0.5).clamp(0.0, 1.0)
+    if rgb_norm == "none":
+        return u01
+    mean = u01.new_tensor((0.485, 0.456, 0.406)).view(1, 3, 1, 1)
+    std = u01.new_tensor((0.229, 0.224, 0.225)).view(1, 3, 1, 1)
+    return (u01 - mean) / std
+
+
+def _visible_prompt(g, size, dtype, objects, device, seed, rgb_norm="minus1_1"):
+    """Give visibility-gated students a foreground matching the prompt mask."""
+    frames, mask, _ = g.g62.procedural_batch(1, size, objects, seed=seed, device=device)
+    frame = _normalize_minus1_1(frames[:, 0], rgb_norm)
+    # A contiguous FP32 view would otherwise retain all 16 procedural frames.
+    frame = frame.to(dtype=dtype, copy=rgb_norm == "minus1_1").contiguous()
+    return frame, mask.to(dtype=torch.float32).contiguous()
+
+
 def _motion_cycle(frame0):
     """Move one pixel per tick, reusing only four translated frames even at 1024²."""
     views = {dx: frame0.roll(dx, -1) for dx in set(_SHIFTS_PX) if dx}
@@ -635,19 +657,22 @@ def _parity_clip(frames, min_gap):
 
 
 @torch.no_grad()
-def _stream_case(g, student, size, dtype, objects=1, *, warmup=0, iters=0, target=None, controller=None):
+def _stream_case(g, student, size, dtype, objects=1, *, warmup=0, iters=0, target=None, controller=None,
+                 rgb_norm="minus1_1"):
     device = next(student.parameters()).device
     seed = g._SEED + size if target is not None else g._SEED
     frames, mask = g._video(size, max(2048 if target is not None else 64, warmup + iters), dtype, objects, device, seed)
+    use_visible = target is not None or bool(controller and controller.get("qm_vis_gate"))
 
     def open_stream(graph):
         return closing(g.build_pr2i_128m_o1_cudagraph_streamer(
             student, k_mem=16, dtype=dtype, cuda_graph=graph, allow_live_repo=True, **(controller or {})))
 
     with open_stream(False) as eager, open_stream(True) as graph:
-        if target is not None:
+        if use_visible:
+            prompt, mask = _visible_prompt(g, size, dtype, objects, device, seed, rgb_norm)
             min_gap = graph._engine.cfg.mem_min_gap
-            frames = _parity_clip(frames, min_gap)
+            frames = _parity_clip((prompt, *frames[1:]), min_gap)
         graph.reset(frames[0], mask)
         graph.step(frames[1])
         initial = graph.state_breakdown()
@@ -672,7 +697,9 @@ def _stream_case(g, student, size, dtype, objects=1, *, warmup=0, iters=0, targe
         # Generate the measured suffix before extending warmup so both policies
         # and both arms see exactly the same seeded independent queries.
         timing_seed = 1234
-        timing_frames, timing_mask = g._video(size, warmup + iters, dtype, objects, device, timing_seed)
+        timing_frames, _ = g._video(size, warmup + iters, dtype, objects, device, timing_seed)
+        timing_prompt, timing_mask = _visible_prompt(g, size, dtype, objects, device, timing_seed, rgb_norm)
+        timing_frames = (timing_prompt, *timing_frames[1:])
         if controller and controller.get("kv_policy") == "transformed_age_qual":
             # Budget a full motion cycle per slot so even a single reliable
             # pose recurs beyond the gap. Each arm and profiling still verify
@@ -804,7 +831,8 @@ def certify(args):
         for results, controller in ((bench, fifo), (full, provenance["controller"])):
             for size, target in ((512, args.min_fps_512), (1024, args.min_fps_1024)):
                 results[str(size)] = _stream_case(g, student, size, torch.bfloat16, warmup=args.warmup,
-                                                  iters=args.iters, target=target, controller=controller)
+                                                  iters=args.iters, target=target, controller=controller,
+                                                  rgb_norm=meta["ckpt_rgb_norm"])
         fp32 = _stream_case(g, student, 512, torch.float32)
         multi = _stream_case(g, student, 1024, torch.bfloat16, objects=2)
         audit = _audit_controllers(g, device)
@@ -815,15 +843,17 @@ def certify(args):
         if files_sha256(g, src, path) != hashes:
             raise RuntimeError("source or checkpoint changed during certification")
         checkpoint["weights_unchanged"] = True
-        qm_active = bench["512"]["parity"]["qm"]["graph"]["qm_active"]
+        qm_active = bool(bench["512"]["parity"]["qm"]["graph"]["qm_active"]
+                         and full["512"]["parity"]["qm"]["graph"]["qm_active"])
         fps_passed = all(row["passed"] for row in (*bench.values(), *full.values()))
         return dict(report, environment=env,
                     causal_window=causal, fp32_parity=fp32, k2_parity=multi,
                     qm_active=qm_active,
-                    qm_probe="512 BF16 K=1 graph, query 2 with and without query 1 carry",
-                    timing="CUDA events including input copy, after verifying 14 occupied history slots. "
-                           "Full controller uses translations of frame 0 during warmup. Each row reports "
-                           "actual warmup steps. Both policies time the same independent queries.",
+                    qm_probe="Both 512 BF16 K=1 graphs compare query 2 logits with and without query 1 "
+                             "carry on translations of a visible prompt.",
+                    timing="After a visible prompt, warmup (translated poses for the full controller) and "
+                           "verification of 14 occupied slots, CUDA events time the same independent "
+                           "queries including input copies for both policies.",
                     full_controller=full, ptx_audit=audit,
                     warmup=args.warmup, iters=args.iters, bench=bench,
                     passed=fps_passed and (qm_active is True or not args.require_active_qm))

@@ -99,7 +99,7 @@ def checkpoint_cli(tmp_path, monkeypatch):
         code = runner.main(["--ckpt", str(path), "--out-json", str(out), "--which", which, "--fail-on-gate"])
         assert code == (0 if passed else 1)
         report = json.loads(out.read_text())
-        assert report["version"] == "v6" and report["passed"] is passed
+        assert report["version"] == "v6.1" and report["passed"] is passed
         assert ("bench" in report) is passed
         return report["checkpoint"]
 
@@ -132,6 +132,35 @@ def test_clean_dual_checkpoint_passes(checkpoint_cli, monkeypatch, request_kind,
     assert (cert["which"], cert["state_key"]) == (kind, chosen)
     assert cert["extra_tensors"] == 0 and cert["extra_tensor_paths"] == []
     assert cert["missing_tensor_paths"] == []
+
+
+@pytest.mark.parametrize("fifo,full", [(True, True), (False, True), (True, False)])
+def test_certify_requires_active_qm_in_both_512_graphs(tmp_path, monkeypatch, fifo, full):
+    path = tmp_path / "student.pt"
+    student = _tiny_student()
+    torch.save(dict(model_state_dict=student.state_dict()), path)
+    meta = dict(ckpt_sha256=runner._sha(path), ckpt_rgb_norm="imagenet", tf32_mode="fp32_strict")
+    monkeypatch.setattr(runner, "_build_student", lambda *_: student)
+    monkeypatch.setattr(runner, "_environment", lambda: (torch.device("cpu"), {}))
+    monkeypatch.setattr(runner, "_evaluator", lambda _: nullcontext())
+    monkeypatch.setattr(runner, "_load_eval", lambda *_: (student, meta, True))
+    monkeypatch.setattr(runner, "_infer_video", lambda *_: {})
+    monkeypatch.setattr(runner, "_causal_window", lambda *_: {"passed": True})
+
+    def stream_case(g, model, size, dtype, *, controller=None, **kwargs):
+        if controller is None:
+            return {}
+        assert kwargs["rgb_norm"] == "imagenet" and controller["qm_vis_gate"]
+        active = size == 512 and {"fifo": fifo, "transformed_age_qual": full}[controller["kv_policy"]]
+        return dict(passed=True, parity={"qm": {"graph": {"qm_active": active}}})
+
+    monkeypatch.setattr(runner, "_stream_case", stream_case)
+    args = runner._parser().parse_args(["--ckpt", str(path), "--out-json", "unused", "--require-active-qm"])
+    report = runner.certify(args)
+    assert report["bench"]["512"]["parity"]["qm"]["graph"]["qm_active"] is fifo
+    assert report["full_controller"]["512"]["parity"]["qm"]["graph"]["qm_active"] is full
+    assert report["qm_active"] is (fifo and full)
+    assert report["passed"] is (fifo and full)
 
 
 @pytest.mark.parametrize("case,paths", [
@@ -227,7 +256,7 @@ def test_evaluator_rejects_non_native_alias_without_repackaging(tmp_path):
 @pytest.mark.parametrize("passed,flag,code", [(True, True, 0), (False, False, 0), (False, True, 1)])
 def test_cli_fps_exit_after_writing(monkeypatch, tmp_path, passed, flag, code):
     path = tmp_path / "cert.json"
-    report = {"version": "v6", "passed": passed, "stale_sections": []}
+    report = {"version": "v6.1", "passed": passed, "stale_sections": []}
 
     def certify(args):
         assert (args.warmup, args.iters, args.which) == (32, 512, "auto")
@@ -461,6 +490,41 @@ def test_paired_requires_both_directions_and_static_replay(fault, monkeypatch):
             assert pair["g63b"]["sync_debug"] is True and pair["g63b"]["cpu_gpu_syncs"] == 0
 
 
+def test_normalize_minus1_1():
+    frame = torch.tensor([-2., 0., 2.], dtype=torch.bfloat16).view(1, 1, 1, 3).expand(1, 3, 1, 3)
+    assert runner._normalize_minus1_1(frame, "minus1_1") is frame
+    unit = torch.tensor([0., .5, 1.]).expand_as(frame)
+    torch.testing.assert_close(runner._normalize_minus1_1(frame, "none"), unit)
+    mean = torch.tensor([.485, .456, .406])[:, None, None]
+    std = torch.tensor([.229, .224, .225])[:, None, None]
+    torch.testing.assert_close(runner._normalize_minus1_1(frame, "imagenet"), (unit - mean) / std)
+    with pytest.raises(ValueError, match="unsupported rgb_norm: 'unknown'"):
+        runner._normalize_minus1_1(frame, "unknown")
+
+
+@pytest.mark.parametrize("objects", [1, 2])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_visible_prompt(objects, dtype):
+    from gb300_speedup_lab.walnut_h4k4_lab import g63b_pr2i_g62_128m_o1_cudagraph_fps_sm103 as g
+
+    args = (g, 32, dtype, objects, "cpu", 1234)
+    frame, mask = runner._visible_prompt(*args)
+    assert frame.shape == (1, 3, 32, 32) and frame.dtype == dtype and frame.is_contiguous()
+    assert mask.shape == (1, objects, 32, 32) and mask.dtype == torch.float32 and mask.is_contiguous()
+    assert frame.untyped_storage().nbytes() == frame.nbytes
+    repeat, repeat_mask = runner._visible_prompt(*args)
+    assert torch.equal(frame, repeat) and torch.equal(mask, repeat_mask)
+    rgb = frame[0].float()
+    background = rgb[:, ~mask[0].bool().any(0)].mean(1)
+    for obj in mask[0].bool():
+        assert obj.any()
+        assert (rgb[:, obj].mean(1) - background).max() > .5
+    raw, expected_mask, _ = g.g62.procedural_batch(1, 32, objects, seed=1234, device="cpu")
+    assert torch.equal(frame, raw[:, 0].to(dtype)) and torch.equal(mask, expected_mask)
+    unit, unit_mask = runner._visible_prompt(*args, rgb_norm="none")
+    assert torch.equal(mask, unit_mask) and torch.equal(unit, ((raw[:, 0] + 1) * .5).to(dtype))
+
+
 @pytest.mark.parametrize("gap", [4, 20])
 def test_parity_clip_keeps_seeded_noise_between_motion_bursts(gap):
     from gb300_speedup_lab.walnut_h4k4_lab import g63b_pr2i_g62_128m_o1_cudagraph_fps_sm103 as g
@@ -482,6 +546,55 @@ def test_parity_clip_keeps_seeded_noise_between_motion_bursts(gap):
             returns.append(i)
         last = i
     assert len(returns) > 14 and returns[-1] > 2000
+
+
+@pytest.mark.parametrize("controller,target", [
+    (None, None), ({"qm_vis_gate": True}, None), ({"kv_policy": "fifo"}, 100.),
+])
+def test_stream_case_prompt_and_seeded_queries(monkeypatch, controller, target):
+    from gb300_speedup_lab.walnut_h4k4_lab import g63b_pr2i_g62_128m_o1_cudagraph_fps_sm103 as g
+
+    size, dtype, gap = 16, torch.float32, 20
+    state = dict(total_bytes=4)
+    seen = {}
+
+    def stream(*args, **kwargs):
+        return SimpleNamespace(_engine=SimpleNamespace(cfg=SimpleNamespace(mem_min_gap=gap)),
+                               reset=lambda *_: None, step=lambda *_: None, close=lambda: None,
+                               state_breakdown=lambda: state)
+
+    def parity(eager, graph, frames, mask):
+        seen["parity"] = frames, mask
+        return dict(state_bytes=state, frames=64, replays=64, graph_count=15, persistent_reset=True,
+                    cross_video_max_abs=0., max_abs={"mask_logits": 0.}, qm_state_max_abs=0.)
+
+    def paired(g, eager, graph, frames, mask, warmup, iters, target, initial):
+        seen["timing"] = frames, mask
+        assert (warmup, iters) == (14, 32)
+        return {}
+
+    monkeypatch.setattr(g, "build_pr2i_128m_o1_cudagraph_streamer", stream)
+    monkeypatch.setattr(g, "_parity", SimpleNamespace(__wrapped__=parity))
+    monkeypatch.setattr(runner, "_long_parity", lambda *a, **kw: {})
+    monkeypatch.setattr(runner, "_paired", paired)
+    monkeypatch.setattr(runner, "_dispatch", lambda *_: {})
+    options = {} if target is None else dict(warmup=14, iters=32, rgb_norm="imagenet")
+    runner._stream_case(g, _tiny_student(), size, dtype, controller=controller, target=target, **options)
+
+    seed = g._SEED if target is None else g._SEED + size
+    expected, prompt_mask = g._video(size, 64 if target is None else 2048, dtype, 1, "cpu", seed)
+    if controller is not None:
+        norm = options.get("rgb_norm", "minus1_1")
+        prompt, prompt_mask = runner._visible_prompt(g, size, dtype, 1, "cpu", seed, norm)
+        expected = runner._parity_clip((prompt, *expected[1:]), gap)
+    frames, mask = seen["parity"]
+    assert torch.equal(mask, prompt_mask) and torch.equal(torch.stack(frames), torch.stack(expected))
+    if target is not None:
+        frames, mask = seen["timing"]
+        prompt, prompt_mask = runner._visible_prompt(g, size, dtype, 1, "cpu", 1234, "imagenet")
+        original, _ = g._video(size, 14 + 32, dtype, 1, "cpu", 1234)
+        assert torch.equal(frames[0], prompt) and torch.equal(mask, prompt_mask)
+        assert torch.equal(torch.stack(frames[1:]), torch.stack(original[1:]))
 
 
 def test_absent_student_warmup_and_protected_replacements(monkeypatch):
@@ -558,8 +671,9 @@ def test_absent_student_warmup_and_protected_replacements(monkeypatch):
         assert graph.commits[-1] > 1024
         replacements = len(graph.commits) - 14
 
-        original, prompt = g._video(size, requested + iters, torch.float32, 1, "cpu", 1234)
-        assert torch.equal(mask, prompt) and torch.equal(frames[0], original[0])
+        original, _ = g._video(size, requested + iters, torch.float32, 1, "cpu", 1234)
+        prompt, prompt_mask = runner._visible_prompt(g, size, torch.float32, 1, "cpu", 1234)
+        assert torch.equal(mask, prompt_mask) and torch.equal(frames[0], prompt)
         assert count == iters and len(frames) == 1 + warmup + iters
         assert torch.equal(torch.stack(frames[warmup+1:]), torch.stack(original[requested+1:]))
         for stream in (eager, graph):
@@ -590,12 +704,12 @@ def test_absent_student_warmup_and_protected_replacements(monkeypatch):
     assert row["horizons"]["2048"]["protected_replacements"] == row["expected_replacements"]
 
 
-def test_active_carry_uses_state_only_and_replays_borrowed_outputs(monkeypatch):
-    """Exercise G63B's actual parity/reset and carry probe on small CPU stand-ins."""
+@pytest.fixture
+def qm_stream(monkeypatch):
+    """Run G63B's actual parity/reset and carry probe on small CPU stand-ins."""
     student = torch.nn.Module()
     student.qm_refiner = torch.nn.ParameterDict({"out_gate": torch.ones(1), "delta_gates": torch.ones(2)})
     student.eval().requires_grad_(False)
-    snapshot = {k: v.clone() for k, v in student.state_dict().items()}
     closed = []
 
     class Stream:
@@ -603,12 +717,14 @@ def test_active_carry_uses_state_only_and_replays_borrowed_outputs(monkeypatch):
 
         def __init__(self, model, *, dtype, cuda_graph, **kwargs):
             self._student, self.dtype, self.replays = model, dtype, 0
+            self.vis_gate = kwargs.get("qm_vis_gate", False)
             self.gdn2_gluon_calls, self.gdn2_wave6_calls = 2, 0
             self._graphs = [object() for _ in range(15)] if cuda_graph else []
             state = torch.zeros(1, 1, 1)
             buf = torch.zeros(1, 1, 16)
             bank = SimpleNamespace(L=1, L0=1, buf_k=buf, buf_v=buf, step=torch.arange(51, 65))
-            self._engine = SimpleNamespace(cfg=SimpleNamespace(kv_policy="fifo", asym_kv_mode="match_causal_full"),
+            cfg = SimpleNamespace(kv_policy="fifo", asym_kv_mode="match_causal_full", mem_min_gap=4)
+            self._engine = SimpleNamespace(cfg=cfg,
                                            qm_state=state, _anchor_ptr_sig=state.data_ptr,
                                            gdn2_states=dict.fromkeys(range(2), torch.ones(1)),
                                            kv_banks=dict.fromkeys(range(4), bank))
@@ -624,6 +740,7 @@ def test_active_carry_uses_state_only_and_replays_borrowed_outputs(monkeypatch):
             return dict(occ_logits=state, mask_logits=state[..., None, None], qm_coarse_logits=state[..., None, None])
 
         def reset(self, frame, mask):
+            self.foreground = mask[0, 0].bool()
             self._engine.step_t = 1
             self._engine.qm_state.fill_(frame.flatten()[0])
             return self.output()
@@ -631,6 +748,12 @@ def test_active_carry_uses_state_only_and_replays_borrowed_outputs(monkeypatch):
         def step(self, frame):
             self.replays += int(bool(self._graphs))
             self._engine.step_t += 1
+            if self.vis_gate:
+                # A small shift retains foreground contrast, unlike rolled white noise.
+                rgb = frame[0].float()
+                contrast = rgb[:, self.foreground].mean(1) - rgb[:, ~self.foreground].mean(1)
+                if contrast.max() < .5:
+                    return self.output()
             self._engine.qm_state.add_(self._student.qm_refiner.delta_gates[0])
             return self.output()
 
@@ -642,14 +765,44 @@ def test_active_carry_uses_state_only_and_replays_borrowed_outputs(monkeypatch):
 
     with runner._release(runner._source(None)) as g:
         monkeypatch.setattr(g, "build_pr2i_128m_o1_cudagraph_streamer", Stream)
-        row = runner._stream_case(g, student, 16, torch.bfloat16)
-        assert row["qm"]["graph"]["qm_active"] and row["qm"]["eager"]["qm_active"]
-        assert row["cross_video_max_abs"] == 0 and row["replays"] == 64
-        assert closed == [True, False]
-        runner._check_weights(g, student, snapshot)
-        bad = dict(snapshot, **{"qm_refiner.out_gate": torch.zeros(1)})
-        with pytest.raises(RuntimeError, match="weight changed"):
-            runner._check_weights(g, student, bad)
+        yield g, student, closed
+
+
+def test_active_carry_uses_state_only_and_replays_borrowed_outputs(qm_stream):
+    g, student, closed = qm_stream
+    snapshot = {k: v.clone() for k, v in student.state_dict().items()}
+    row = runner._stream_case(g, student, 16, torch.bfloat16)
+    assert row["qm"]["graph"]["qm_active"] and row["qm"]["eager"]["qm_active"]
+    assert row["cross_video_max_abs"] == 0 and row["replays"] == 64
+    assert closed == [True, False]
+    runner._check_weights(g, student, snapshot)
+    bad = dict(snapshot, **{"qm_refiner.out_gate": torch.zeros(1)})
+    with pytest.raises(RuntimeError, match="weight changed"):
+        runner._check_weights(g, student, bad)
+
+
+def test_absent_calibrated_qm_requires_visible_prompt_and_live_gates(qm_stream, monkeypatch):
+    g, student, _ = qm_stream
+
+    def probe():
+        row = runner._stream_case(g, student, 32, torch.bfloat16, controller={"qm_vis_gate": True})
+        assert row["qm"]["graph"] == row["qm"]["eager"]
+        return row["qm"]["graph"]
+
+    def noise_prompt(g, size, dtype, objects, device, seed, rgb_norm):
+        frames, mask = g._video(size, 64, dtype, objects, device, seed)
+        return frames[0], mask
+
+    with monkeypatch.context() as patch:
+        patch.setattr(runner, "_visible_prompt", noise_prompt)
+        noise = probe()
+    assert not noise["qm_active"] and noise["delta_gates_nonzero"] == 2
+    assert noise["suppressed_logits_max_abs"] == {"qm_coarse_logits": [0.], "mask_logits": [0.]}
+    visible = probe()
+    assert visible["qm_active"] and all(v[0] > 0 for v in visible["suppressed_logits_max_abs"].values())
+    student.qm_refiner.delta_gates.zero_()
+    frozen = probe()
+    assert not frozen["qm_active"] and frozen["delta_gates_nonzero"] == 0
 
 
 def test_bare_requires_preset_and_cannot_supply_ema(tmp_path):
@@ -753,7 +906,7 @@ def test_pinned_cpu_student_strict_load_smoke_and_frozen_qm_fails(tmp_path, monk
     assert report["provenance"] == runner._controller_provenance(g, 2)
     assert all(row["passed"] for row in report["bench"].values())
     assert report["require_active_qm"] and not report["qm_active"]
-    assert not report["passed"] and report["version"] == "v6" and report["stale_sections"] == []
+    assert not report["passed"] and report["version"] == "v6.1" and report["stale_sections"] == []
     assert report["files_sha256"] == hashes and report["allow_live_repo"]
     cert = report["checkpoint"]
     assert cert["checkpoint_sha256"] == cert["eval_ckpt_sha256"] == hashes["checkpoint"] == runner._sha(path)
@@ -782,7 +935,7 @@ def test_bf16_dispatch_must_be_gluon(gluon, wave):
 
 def test_trained_controller_policy_and_source_pin():
     with runner._release(runner._source(None)) as g:
-        assert g._VERSION == "v3" and runner._VERSION == "v6"
+        assert g._VERSION == "v3" and runner._VERSION == "v6.1"
         assert g.FULL_CONTROLLER == dict(protect_recent=0, kv_policy="transformed_age_qual", quality_mode="occ_fg_conf",
                                          min_commit_qual=.12, qm_prompt_alpha=.0625, qm_vis_gate=True,
                                          ic2_dyn_decay=.94, ic2_slot_aligned=True, mf_delayed_rel=True,
