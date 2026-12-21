@@ -29,7 +29,9 @@ def cpu_only(monkeypatch, request):
     monkeypatch.setattr(torch.cuda, "device_count", lambda: 0)
     monkeypatch.setattr(torch.cuda, "_lazy_init", lambda: pytest.fail("CUDA initialization in CPU test"))
     monkeypatch.setattr(runner, "_audit_controllers", lambda g, device: [
-        dict(kernel="_g28b2_age_plan_kernel"), dict(kernel="_g28b2_fa3d_kv_prep_stage_bhld_kernel")])
+        dict(kernel="_g28b2_age_plan_kernel"), dict(kernel="_g28b2_fa3d_kv_prep_stage_bhld_kernel"),
+        dict(kernel="_g28b2_gdn2_occ_freeze_kernel"), dict(kernel="_g28b2_gdn2_occ_commit_kernel"),
+        dict(kernel="_g28b2_qm_absent_sink_blend_kernel")])
 
 
 def test_source_prefers_explicit_then_importable_then_patched_mirror(tmp_path, monkeypatch):
@@ -99,7 +101,7 @@ def checkpoint_cli(tmp_path, monkeypatch):
         code = runner.main(["--ckpt", str(path), "--out-json", str(out), "--which", which, "--fail-on-gate"])
         assert code == (0 if passed else 1)
         report = json.loads(out.read_text())
-        assert report["version"] == "v6.1" and report["passed"] is passed
+        assert report["version"] == "v6.2" and report["passed"] is passed
         assert ("bench" in report) is passed
         return report["checkpoint"]
 
@@ -256,7 +258,7 @@ def test_evaluator_rejects_non_native_alias_without_repackaging(tmp_path):
 @pytest.mark.parametrize("passed,flag,code", [(True, True, 0), (False, False, 0), (False, True, 1)])
 def test_cli_fps_exit_after_writing(monkeypatch, tmp_path, passed, flag, code):
     path = tmp_path / "cert.json"
-    report = {"version": "v6.1", "passed": passed, "stale_sections": []}
+    report = {"version": "v6.2", "passed": passed, "stale_sections": []}
 
     def certify(args):
         assert (args.warmup, args.iters, args.which) == (32, 512, "auto")
@@ -906,7 +908,7 @@ def test_pinned_cpu_student_strict_load_smoke_and_frozen_qm_fails(tmp_path, monk
     assert report["provenance"] == runner._controller_provenance(g, 2)
     assert all(row["passed"] for row in report["bench"].values())
     assert report["require_active_qm"] and not report["qm_active"]
-    assert not report["passed"] and report["version"] == "v6.1" and report["stale_sections"] == []
+    assert not report["passed"] and report["version"] == "v6.2" and report["stale_sections"] == []
     assert report["files_sha256"] == hashes and report["allow_live_repo"]
     cert = report["checkpoint"]
     assert cert["checkpoint_sha256"] == cert["eval_ckpt_sha256"] == hashes["checkpoint"] == runner._sha(path)
@@ -935,7 +937,7 @@ def test_bf16_dispatch_must_be_gluon(gluon, wave):
 
 def test_trained_controller_policy_and_source_pin():
     with runner._release(runner._source(None)) as g:
-        assert g._VERSION == "v3" and runner._VERSION == "v6.1"
+        assert g._VERSION == "v3" and runner._VERSION == "v6.2"
         assert g.FULL_CONTROLLER == dict(protect_recent=0, kv_policy="transformed_age_qual", quality_mode="occ_fg_conf",
                                          min_commit_qual=.12, qm_prompt_alpha=.0625, qm_vis_gate=True,
                                          ic2_dyn_decay=.94, ic2_slot_aligned=True, mf_delayed_rel=True,
@@ -1206,3 +1208,242 @@ def test_real_s2_protected_controller_saturation_reset(dustbin_device):
                     assert (g._delta(ref, replay.step(frame)) == 0).all()
                 assert torch.equal(history, replay.fifo_step)
             assert replay.replays == (128 if cuda else 0)
+
+
+@pytest.mark.parametrize("direct_g65", [False, True])
+@torch.no_grad()
+def test_g74_near_saturated_causal_window(direct_g65):
+    with runner._release(runner._source(None)) as g, runner._cpu_threads(), torch.random.fork_rng(devices=[]):
+        torch.random.default_generator.manual_seed(74)
+        if direct_g65:
+            from gb300_speedup_lab.walnut_h4k4_lab import g65_pr2i_g62_stage3_train_accel_sm103 as g65
+
+            student = g65._student(torch.device("cpu"), 64).eval()
+            g65._install_sink(student)
+            g65._soft_freeze(student)
+            assert student.qm_refiner._cross_attn.__func__ is g65._sink_attention
+        else:
+            student = g._student("cpu", 64).eval()
+            g._restore_ablations(student, dict(qm_absent_null_sink=True, gdn2_l5_soft_occ_freeze=True))
+        student.requires_grad_(False)
+        qm = student.qm_refiner
+        qm.absent_null_sink.fill_(32.)
+        qm.ca_q.weight.zero_()
+        qm.ca_q.weight[:, 0] = 32.
+        qm.delta_gates.fill_(.1)
+        qm.out_gate.fill_(.1)
+        qm.mask_bias.fill_(16.)
+        row = runner._causal_window(g, student, 1, atol=1e-5, rtol=0.)
+        assert row["passed"], row["max_abs"]
+        assert row["future_frame_max_abs"] == 0. and row["suffix_cuts"] == 15
+
+
+@torch.no_grad()
+def test_g74_certify_combined_ablations(tmp_path, monkeypatch):
+    path = tmp_path / "ablations.pt"
+    flags = dict(qm_absent_null_sink=True, gdn2_l5_soft_occ_freeze=True)
+    with runner._release(runner._source(None)) as g, runner._cpu_threads(), torch.random.fork_rng(devices=[]):
+        torch.random.default_generator.manual_seed(74)
+        student = g._student("cpu", 64).eval()
+        g._restore_ablations(student, flags)
+        student.qm_refiner.absent_null_sink.normal_(std=0.25)
+        student.qm_refiner.delta_gates.fill_(0.1)
+        student.qm_refiner.out_gate.fill_(0.1)
+        student.blocks[5].mixer.occ_freeze_scale.fill_(1.75)
+        student.blocks[5].mixer.occ_freeze_bias.fill_(-0.5)
+        torch.save(dict(model_preset=g._PRESET, model_config=student.config.to_dict(),
+                        g3_qm_cfg=student.qm_refiner.cfg.to_dict(), rgb_norm=g.g62.RGB_NORM,
+                        ema_state_dict=student.state_dict()), path)
+        del student
+
+    def stream_case(g, student, *args, **kwargs):
+        assert g._model_ablations(student) == flags
+        assert student.qm_refiner.absent_null_sink.count_nonzero()
+        return dict(passed=True, parity={"qm": {"graph": {"qm_active": True}}})
+
+    monkeypatch.setattr(runner, "_environment", lambda: (torch.device("cpu"), {}))
+    monkeypatch.setattr(runner, "_stream_case", stream_case)
+    args = runner._parser().parse_args(["--ckpt", str(path), "--out-json", str(tmp_path / "cert.json")])
+    report = runner.certify(args)
+    cert = report["checkpoint"]
+    assert report["passed"] and cert["ablations"] == flags
+    assert cert["build_vos_model_strict"] and cert["eval_vos_streaming_strict"]
+    assert cert["eval_original_file"] and cert["which"] == "ema" and cert["weights_unchanged"]
+    assert cert["tensors"] == 326 and cert["extra_tensors"] == 0 and not cert["missing_tensor_paths"]
+    for objects in ("1", "2"):
+        row = report["causal_window"][objects]
+        assert row["passed"] and row["suffix_cuts"] == 15 and row["future_frame_max_abs"] == 0.
+        assert row["atol"] == 5e-4 and row["rtol"] == 1e-4 and row["qm"]["qm_active"]
+
+
+def test_g74_partial_freeze_fails_before_gpu(tmp_path, monkeypatch):
+    path = tmp_path / "partial.pt"
+    with runner._release(runner._source(None)) as g, runner._cpu_threads():
+        student = g._student("cpu", 64).eval()
+        state = student.state_dict()
+        state["blocks.5.mixer.occ_freeze_scale"] = torch.ones(())
+        torch.save(dict(model_preset=g._PRESET, model_config=student.config.to_dict(),
+                        model_state_dict=state), path)
+        del student, state
+    monkeypatch.setattr(runner, "_environment", lambda: pytest.fail("partial checkpoint reached GPU setup"))
+    args = runner._parser().parse_args(["--ckpt", str(path), "--out-json", str(tmp_path / "cert.json")])
+    report = runner.certify(args)
+    cert = report["checkpoint"]
+    assert not report["passed"] and not any(cert["ablations"].values())
+    assert cert["extra_tensors"] == 1 and cert["missing_tensor_paths"] == []
+    assert cert["extra_tensor_paths"] == ["model_state_dict.blocks.5.mixer.occ_freeze_scale"]
+
+
+@torch.no_grad()
+def test_g74_bare_ablations_strict_load(tmp_path):
+    path = tmp_path / "bare.pt"
+    src = runner._source(None)
+    flags = dict(qm_absent_null_sink=True, gdn2_l5_soft_occ_freeze=True)
+    with runner._release(src) as g, runner._cpu_threads():
+        model = g._student("cpu", 512).eval()
+        g._restore_ablations(model, flags)
+        model.qm_refiner.absent_null_sink.fill_(0.125)
+        torch.save(model.state_dict(), path)
+        del model
+        ckpt = runner._Checkpoint.load(path, runner._sha(path), "auto")
+        student = runner._build_student(g, ckpt, g._PRESET)
+        student.load_state_dict(ckpt.state, strict=True)
+        with runner._evaluator(g._eval_path(src)) as ev:
+            loaded, meta, native = runner._load_eval(ev, ckpt, student, torch.device("cpu"))
+        assert not native and meta["g65_ablations"] == flags
+        runner._check_weights(g, loaded, ckpt.state)
+
+
+def test_g74_stray_metadata_tensor(checkpoint_cli):
+    state = _tiny_student().state_dict()
+    state._metadata[""]["writer_aux"] = torch.ones(1)
+    report = checkpoint_cli(dict(model_state_dict=state))
+    assert report["extra_tensor_paths"] == ["model_state_dict._metadata..writer_aux"]
+
+
+def test_g74_integer_source_is_not_a_float_weight():
+    with runner._release(runner._source(None)) as g:
+        model = _tiny_student()
+        state = {"weight": torch.ones(1, 1, dtype=torch.long)}
+        model.load_state_dict(state, strict=True)
+        with pytest.raises(RuntimeError, match="weight changed"):
+            runner._check_weights(g, model, state)
+
+
+@pytest.mark.parametrize("index,bad", [
+    (0, torch.ones(256, dtype=torch.long)), (0, torch.zeros(1, 256)), (0, torch.full((256,), torch.nan)),
+    (1, torch.tensor(1e50, dtype=torch.float64)),
+    (1, torch.tensor(1)), (1, torch.ones(1, 1, 1)), (1, torch.tensor(torch.inf)), (2, torch.tensor(-torch.inf)),
+])
+def test_g74_malformed_raw_sibling_before_gpu(index, bad, tmp_path, monkeypatch):
+    path = tmp_path / "dual.pt"
+    with runner._release(runner._source(None)) as g:
+        names = g._ABLATION_KEYS
+    valid = dict(zip(names, (torch.zeros(256), torch.ones(()), torch.zeros(1)), strict=True))
+    torch.save(dict(ema_state_dict=valid, model_state_dict={**valid, names[index]: bad}), path)
+    # Keep the key audit real, without constructing a 128M model for each malformed sibling.
+    student = SimpleNamespace(config=SimpleNamespace(preset_name="preset"), state_dict=lambda: valid)
+    monkeypatch.setattr(runner, "_build_student", lambda *_: student)
+    monkeypatch.setattr(runner, "_environment", lambda: pytest.fail("malformed sibling reached GPU setup"))
+    args = runner._parser().parse_args(["--ckpt", str(path), "--out-json", str(tmp_path / "report.json")])
+    with pytest.raises(ValueError, match=names[index]):
+        runner.certify(args)
+
+
+@pytest.mark.parametrize("which,other", [("raw", "ema_state_dict"), ("ema", "model_state_dict")])
+@pytest.mark.parametrize("name", ["qm_refiner.delta_gates", "qm_refiner.ca_q.weight"])
+def test_g74_certify_ordinary_sibling_schema(which, other, name, tmp_path, monkeypatch):
+    path = tmp_path / "dual.pt"
+    valid = {"qm_refiner.delta_gates": torch.ones(2, 256), "qm_refiner.ca_q.weight": torch.ones(256, 256)}
+    student = SimpleNamespace(config=SimpleNamespace(preset_name="preset"), state_dict=lambda: valid)
+    monkeypatch.setattr(runner, "_build_student", lambda *_: student)
+    monkeypatch.setattr(runner, "_environment", lambda: pytest.fail("malformed sibling reached GPU setup"))
+    args = runner._parser().parse_args(["--ckpt", str(path), "--which", which, "--out-json", "unused"])
+    tensor = valid[name]
+    for bad in (torch.tensor(1), tensor.long(), tensor.flatten(), torch.full_like(tensor, torch.nan),
+                torch.full_like(tensor, 1e50, dtype=torch.float64)):
+        payload = dict(ema_state_dict=valid, model_state_dict=valid)
+        payload[other] = {**valid, name: bad}
+        torch.save(payload, path)
+        with pytest.raises(ValueError, match=f"{other}.{name}"):
+            runner.certify(args)
+
+
+@pytest.mark.parametrize("both", [False, True])
+def test_g74_certify_rejects_destination_overflow(tmp_path, monkeypatch, both):
+    path = tmp_path / "overflow.pt"
+    with runner._release(runner._source(None)) as g, runner._cpu_threads():
+        student = g._student("cpu", 64)
+        if both:
+            g._restore_ablations(student, dict(qm_absent_null_sink=True, gdn2_l5_soft_occ_freeze=True))
+        state = student.state_dict()
+        name = "qm_refiner.delta_gates"
+        state[name] = torch.full_like(state[name], 1e50, dtype=torch.float64)
+        torch.save(dict(model_preset=g._PRESET, model_config=student.config.to_dict(),
+                        g3_qm_cfg=student.qm_refiner.cfg.to_dict(), model_state_dict=state), path)
+    monkeypatch.setattr(runner, "_environment", lambda: pytest.fail("overflow reached GPU setup"))
+    args = runner._parser().parse_args(["--ckpt", str(path), "--out-json", "unused"])
+    with pytest.raises(ValueError, match="nonfinite checkpoint weight at model_state_dict.qm_refiner.delta_gates"):
+        runner.certify(args)
+
+
+def test_g74_bitwise_weight_audit_rejects_fp32_overflow():
+    with runner._release(runner._source(None)) as g:
+        scale = g._ABLATION_KEYS[1]
+        model = SimpleNamespace(state_dict=lambda: {scale: torch.tensor([1e50], dtype=torch.float64)})
+        with pytest.raises(RuntimeError, match="nonfinite.*occ_freeze_scale"):
+            runner._check_weights(g, model, model.state_dict())
+
+
+def test_g74_tensor_mapping_key_in_metadata(checkpoint_cli):
+    state = _tiny_student().state_dict()
+    state._metadata[""]["nested"] = [{("hidden", torch.ones(1)): 0}]
+    report = checkpoint_cli(dict(model_state_dict=state))
+    assert report["extra_tensor_paths"] == ["model_state_dict._metadata..nested.0.<key>.0.1"]
+
+
+@pytest.mark.parametrize("key", ["ema_state_dict", "model_state_dict", "state_dict", "student_state_dict", "model"])
+def test_g74_non_mapping_sibling(key):
+    selected = "ema_state_dict" if key != "ema_state_dict" else "model_state_dict"
+    payload = {selected: {"weight": torch.ones(1)}, key: None}
+    assert runner._select_state(payload, "auto")[1] == selected
+    payload[key] = []
+    with pytest.raises(ValueError, match=key):
+        runner._select_state(payload, "auto")
+
+
+def test_g74_stale_commit_cannot_satisfy_certification(tmp_path, monkeypatch):
+    with runner._release(runner._source(None)) as g:
+        provider = g._provider()
+        model = _tiny_student()
+        model.blocks = torch.nn.ModuleList(torch.nn.Module() for _ in range(6))
+        block = model.blocks[5]
+        block.mixer = torch.nn.Module()
+        block._gdn2_accepts_occ_freeze = block.mixer.use_occ_freeze = True
+        block.mixer.register_buffer("occ_freeze_scale", torch.ones(()))
+        block.mixer.register_buffer("occ_freeze_bias", torch.zeros(1))
+        path = tmp_path / "freeze.pt"
+        torch.save(dict(model_state_dict=model.state_dict()), path)
+        meta = dict(ckpt_sha256=runner._sha(path), ckpt_rgb_norm="imagenet", tf32_mode="fp32_strict")
+        commit = "_g28b2_gdn2_occ_commit_kernel"
+        monkeypatch.setattr(provider, "_RUNTIME_COMPILED_KERNELS", {0: (commit, object())})
+
+    def stream_case(g, *args, **kwargs):
+        assert 0 not in provider.get_runtime_compiled_manifest()
+        for name in ("_g28b2_age_plan_kernel", "_g28b2_fa3d_kv_prep_stage_bhld_kernel",
+                     "_g28b2_gdn2_occ_freeze_kernel"):
+            provider._record_runtime_kernel(name, object())
+        return dict(passed=True)
+
+    monkeypatch.setattr(runner, "_build_student", lambda *_: model)
+    monkeypatch.setattr(runner, "_environment", lambda: (torch.device("cpu"), {}))
+    monkeypatch.setattr(runner, "_evaluator", lambda _: nullcontext())
+    monkeypatch.setattr(runner, "_load_eval", lambda *_: (model, meta, True))
+    monkeypatch.setattr(runner, "_infer_video", lambda *_: {})
+    monkeypatch.setattr(runner, "_causal_window", lambda *_: {"passed": True})
+    monkeypatch.setattr(runner, "_stream_case", stream_case)
+    monkeypatch.setattr(runner, "_audit_controllers", lambda *_: [
+        dict(kernel=name) for name, _ in provider.get_runtime_compiled_manifest().values()])
+    args = runner._parser().parse_args(["--ckpt", str(path), "--out-json", "unused"])
+    with pytest.raises(RuntimeError, match=commit):
+        runner.certify(args)

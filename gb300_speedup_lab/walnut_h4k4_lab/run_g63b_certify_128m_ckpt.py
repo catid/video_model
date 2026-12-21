@@ -26,14 +26,14 @@ import torch
 
 
 _WAVE = "G66B-Run-G63B-Certify-128M-Ckpt-Runner"
-_VERSION = "v6.1"
+_VERSION = "v6.2"
 _SHIFTS_PX = (1, 2, 1, 0, -1, -2, -1, 0)
 _MIN_ITERS = 512
 _REPLAY_SCOPE = "g66b_saturated_replay"
 _FULL_WINDOW_ATOL = 5e-4
 _FULL_WINDOW_RTOL = 1e-4
 _G63B = "093578e32a61e36b69fd08a1290152e2763d9dd0"
-_G63B_SHA = "ea7b3c133e92a017cc598522086ef6eb6b7a7487ff8e118b121bc5ae28f3c02b"
+_G63B_SHA = "fb8234a634c3d113e4ec47799b959a635566446cd69be5a1c8398c664b2a0432"
 _PR2I = "b920b5e87d2b0d5c9c77d8aea907c2b636063322"
 _MODULE = Path(__file__).resolve()
 _LAB = _MODULE.parent
@@ -112,11 +112,24 @@ def _evaluator(path):
         cv2.ocl.setUseOpenCL(opencl)
 
 
+def _state_siblings(payload):
+    """Audit all recognized containers, even ones the native evaluator cannot select."""
+    siblings = {}
+    for key in (*_STATE_KEYS, "student_state_dict", "model"):
+        state = payload.get(key)
+        if state is not None:
+            if not isinstance(state, Mapping):
+                raise ValueError(f"expected a mapping for {key}")
+            siblings[key] = state
+    return siblings
+
+
 def _select_state(ckpt, which):
     """Select one state without stripping training heads or retrying a bad EMA."""
     if not isinstance(ckpt, Mapping):
         raise ValueError("expected a checkpoint mapping")
-    if (which in ("auto", "raw") and ckpt and _STATE_KEYS.keys().isdisjoint(ckpt)
+    siblings = _state_siblings(ckpt)
+    if (which in ("auto", "raw") and ckpt and not siblings
             and all(isinstance(k, str) and torch.is_tensor(v) for k, v in ckpt.items())):
         return "raw", None, ckpt
     for key, kind in _STATE_KEYS.items():
@@ -138,8 +151,12 @@ def _tensor_paths(value, path=(), ancestors=frozenset()):
         if id(value) in ancestors:
             raise ValueError("cyclic checkpoint container")
         ancestors = ancestors | {id(value)}
+        if isinstance(value, Mapping):
+            yield from _tensor_paths(getattr(value, "_metadata", None), (*path, "_metadata"), ancestors)
         items = value.items() if isinstance(value, Mapping) else enumerate(value)
-        for key, child in items:
+        for index, (key, child) in enumerate(items):
+            if isinstance(value, Mapping) and not isinstance(key, str):
+                yield from _tensor_paths(key, (*path, "<key>", index), ancestors)
             yield from _tensor_paths(child, (*path, key), ancestors)
 
 
@@ -163,8 +180,7 @@ class _Checkpoint:
         """Map allowed tensor path prefixes to their state dicts, including siblings."""
         if self.key is None:
             return {(): self.state}
-        return {(key,): state for key in _STATE_KEYS
-                if isinstance(state := self.payload.get(key), Mapping)}
+        return {(key,): state for key, state in _state_siblings(self.payload).items()}
 
     def extra_tensor_paths(self, expected):
         states = self._state_mappings()
@@ -224,20 +240,28 @@ def _build_student(g, ckpt, preset):
     if model.qm_refiner.active_loop_k != 2 or not model.config.causal_temporal:
         raise ValueError("expected a causal QM-K2 student")
     g._restore_dustbin(model, policy)
+    g._restore_ablations(model, g._checkpoint_ablations(ckpt.state), ckpt.state)
     return model.eval().requires_grad_(False)
 
 
-def _check_weights(g, model, state, policy=None):
+def _check_weights(g, model, state, policy=None, ablations=None):
     """Catch loader casts that lose information and any subsequent in-place updates."""
     g._check_dustbin(model, policy if policy is not None else g._checkpoint_dustbin({}, state))
+    if hasattr(model, "blocks") or ablations is not None:
+        g._check_ablations(model, ablations if ablations is not None else g._checkpoint_ablations(state))
     actual = model.state_dict()
     if actual.keys() != state.keys():
         raise RuntimeError("model and checkpoint keys differ")
     for name, original in state.items():
         value = actual[name].cpu()
-        if not torch.isfinite(value).all() or not torch.isfinite(original).all():
+        if (name not in g._ABLATION_KEYS and value.is_floating_point() and original.dtype != value.dtype
+                and (not original.isfinite().all() or not original.to(dtype=value.dtype).isfinite().all())):
+            raise ValueError(f"nonfinite checkpoint weight at {name}")
+        if (not torch.isfinite(value).all() or not torch.isfinite(original).all()
+                or (name in g._ABLATION_KEYS and
+                    (not value.float().isfinite().all() or not original.float().isfinite().all()))):
             raise RuntimeError(f"nonfinite checkpoint weight at {name}")
-        if not g._bitwise(value, original.to(value.dtype)) or not g._bitwise(value.to(original.dtype), original):
+        if original.dtype != value.dtype or not g._bitwise(value, original):
             raise RuntimeError(f"checkpoint weight changed at {name}")
 
 
@@ -255,8 +279,12 @@ def _load_eval(ev, ckpt, student, device):
             path = Path(scratch) / "student.pt"
             torch.save(payload, path)
             sha = _sha(path)
-        model, meta = ev.load_streaming_model(
-            path, which=ckpt.which, device=device, hyena_backend="triton" if device.type == "cuda" else "pytorch")
+        options = dict(which=ckpt.which, device=device, hyena_backend="triton" if device.type == "cuda" else "pytorch")
+        if hasattr(ev, "load_checkpoint_state_dict"):
+            model, meta = g._load_native(ev, ev.load_streaming_model, path, **options)
+            g._check_ablations(model, g._checkpoint_ablations(ckpt.state))
+        else:
+            model, meta = ev.load_streaming_model(path, **options)
         if (meta["which"] != ckpt.which or meta["ckpt_sha256"] != sha
                 or meta["model_preset"] != student.config.preset_name):
             raise RuntimeError("evaluator loaded a different checkpoint, preset or weight selection")
@@ -787,12 +815,13 @@ def certify(args):
         ckpt = _Checkpoint.load(path, hashes["checkpoint"], args.which)
         cpu = _build_student(g, ckpt, args.preset)
         policy = g._checkpoint_dustbin(ckpt.payload, ckpt.state) or g._module_dustbin(cpu.config)
-        expected = set(cpu.state_dict())
+        ablations = g._checkpoint_ablations(ckpt.state)
+        expected = cpu.state_dict()
         extras = ckpt.extra_tensor_paths(expected)
         missing = ckpt.missing_tensor_paths(expected)
         checkpoint = dict(path=str(path), checkpoint_sha256=ckpt.sha256, which=ckpt.which,
                           requested_which=args.which, state_key=ckpt.key, preset=cpu.config.preset_name,
-                          dustbin=policy,
+                          dustbin=policy, ablations=ablations,
                           tensors=len(ckpt.state), extra_tensors=len(extras), extra_tensor_paths=extras,
                           missing_tensor_paths=missing)
         report = dict(wave=_WAVE, version=_VERSION, stale_sections=[], files_sha256=hashes,
@@ -804,14 +833,14 @@ def certify(args):
         # selected state itself. Never strip unexpected tensors to make it fit.
         if extras or missing:
             return report
-        if not all(isinstance(k, str) and torch.is_tensor(v) for k, v in ckpt.state.items()):
-            raise ValueError(f"{ckpt.key} must map names to tensors")
+        for prefix, state in ckpt._state_mappings().items():
+            g._validate_state_schema(state, expected, ".".join(prefix) or "state_dict")
         cpu.load_state_dict(ckpt.state, strict=True)
+        _check_weights(g, cpu, ckpt.state, policy, ablations)
         device, env = _environment()
-        _check_weights(g, cpu, ckpt.state, policy)
         with _evaluator(g._eval_path(src)) as ev:
             student, meta, native = _load_eval(ev, ckpt, cpu, device)
-            _check_weights(g, student, ckpt.state, policy)
+            _check_weights(g, student, ckpt.state, policy, ablations)
             smoke = _infer_video(ev, student, meta)
         checkpoint.update(parameters=sum(p.numel() for p in student.parameters()),
                           build_vos_model_strict=True, eval_vos_streaming_strict=True,
@@ -819,7 +848,7 @@ def certify(args):
                           rgb_norm=meta["ckpt_rgb_norm"], tf32_mode=meta["tf32_mode"], infer_video=smoke)
         causal = {str(k): _causal_window(g, cpu, k, args.full_window_atol, args.full_window_rtol)
                   for k in (1, 2)}
-        _check_weights(g, cpu, ckpt.state, policy)
+        _check_weights(g, cpu, ckpt.state, policy, ablations)
         if not all(row["passed"] for row in causal.values()):
             return dict(report, environment=env, causal_window=causal)
         del cpu
@@ -828,6 +857,7 @@ def certify(args):
         # ungated carry can grow unbounded beyond the native T=16 window.
         fifo = dict(kv_policy="fifo", protect_recent=0, quality_mode="occ_fg_conf", qm_vis_gate=True,
                     qm_prompt_alpha=g.FULL_CONTROLLER["qm_prompt_alpha"])
+        g._provider().reset_runtime_compiled_manifest()
         for results, controller in ((bench, fifo), (full, provenance["controller"])):
             for size, target in ((512, args.min_fps_512), (1024, args.min_fps_1024)):
                 results[str(size)] = _stream_case(g, student, size, torch.bfloat16, warmup=args.warmup,
@@ -839,7 +869,13 @@ def certify(args):
         names = {r["kernel"] for r in audit}
         if not {"_g28b2_age_plan_kernel", "_g28b2_fa3d_kv_prep_stage_bhld_kernel"} <= names:
             raise RuntimeError("missing controller PTX")
-        _check_weights(g, student, ckpt.state, policy)
+        if ablations["gdn2_l5_soft_occ_freeze"]:
+            missing = {"_g28b2_gdn2_occ_freeze_kernel", "_g28b2_gdn2_occ_commit_kernel"} - names
+            if missing:
+                raise RuntimeError(f"missing occupancy freeze PTX for {sorted(missing)}")
+        if ablations["qm_absent_null_sink"] and "_g28b2_qm_absent_sink_blend_kernel" not in names:
+            raise RuntimeError("missing QM sink blend PTX")
+        _check_weights(g, student, ckpt.state, policy, ablations)
         if files_sha256(g, src, path) != hashes:
             raise RuntimeError("source or checkpoint changed during certification")
         checkpoint["weights_unchanged"] = True

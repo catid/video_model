@@ -583,3 +583,470 @@ def test_dustbin_declarations_and_modules_must_match():
         g._checkpoint_dustbin({"dustbin_policy": base}, state)
     with pytest.raises(ValueError, match="model_config"):
         g._checkpoint_dustbin({"model_config": dict(base, dustbin_ref_tokens=256)}, state)
+
+
+@pytest.mark.parametrize("sink,freeze", [(False, False), (True, False), (False, True), (True, True)])
+def test_g74_ablation_contract(sink, freeze):
+    from gb300_speedup_lab.walnut_h4k4_lab.tests.test_g28_128m_o1_stream_sm103 import _build_mini_slimb_128m_qm
+
+    assert g._ABLATION_KEYS == ("qm_refiner.absent_null_sink", "blocks.5.mixer.occ_freeze_scale",
+                                "blocks.5.mixer.occ_freeze_bias")
+    model = _build_mini_slimb_128m_qm(d_model=64)
+    expected = dict(qm_absent_null_sink=sink, gdn2_l5_soft_occ_freeze=freeze)
+    assert g._model_ablations(model) == g._checkpoint_ablations({}) == dict.fromkeys(expected, False)
+    g._restore_ablations(model, expected)
+    assert g._model_ablations(model) == g._checkpoint_ablations(model.state_dict()) == expected
+    g._check_ablations(model, expected)
+    with pytest.raises(RuntimeError, match="ablations"):
+        g._check_ablations(model, dict(expected, qm_absent_null_sink=not sink))
+    if sink:
+        qm = model.qm_refiner
+        assert qm._cross_attn.__func__ is g._sink_attention
+        assert isinstance(qm.absent_null_sink, torch.nn.Parameter)
+        assert qm.absent_null_sink.shape == (qm.d_q,) and not qm.absent_null_sink.count_nonzero()
+    if freeze:
+        block = model.blocks[5]
+        mixer = block.mixer
+        assert block._gdn2_qkv_accepts_occ_freeze
+        assert mixer._buffers["occ_freeze_scale"].item() == 1.
+        assert mixer._buffers["occ_freeze_bias"].item() == 0.
+        mixer.occ_freeze_scale = torch.nn.Parameter(torch.tensor(2.))
+        scale, bias = mixer.occ_freeze_scale, mixer.occ_freeze_bias
+        g._restore_ablations(model, expected)
+        assert mixer.occ_freeze_scale is scale and mixer.occ_freeze_bias is bias
+        model.mid_corr_block.mf_bank = None
+        with pytest.raises(ValueError, match="midpoint"):
+            g._restore_ablations(model, expected)
+
+
+@torch.no_grad()
+def test_g74_strict_native_roundtrip(tmp_path, monkeypatch):
+    from second_opt.vos import models
+
+    model = g._student("cpu", 64).eval()
+    flags = dict(qm_absent_null_sink=True, gdn2_l5_soft_occ_freeze=True)
+    g._restore_ablations(model, flags)
+    model.qm_refiner.absent_null_sink.normal_()
+    model.qm_refiner.delta_gates.fill_(0.1)
+    model.qm_refiner.out_gate.fill_(0.1)
+    model.blocks[5].mixer.occ_freeze_scale.fill_(1.5)
+    model.blocks[5].mixer.occ_freeze_bias.fill_(-0.625)
+    state = model.state_dict()
+    payload = dict(model_preset=g._PRESET, model_config=model.config.to_dict(),
+                   g3_qm_cfg=model.qm_refiner.cfg.to_dict(), model_state_dict=state)
+    path = tmp_path / "student.pt"
+    torch.save(payload, path)
+    build = models.build_vos_model
+    loaded, meta = g._load_eval(path, torch.device("cpu"))
+    assert models.build_vos_model is build and not loaded._load_state_dict_pre_hooks
+    assert loaded._g65_ablations == meta["g65_ablations"] == g._model_ablations(loaded) == flags
+    actual = loaded.state_dict()
+    assert actual.keys() == state.keys()
+    assert all(g._bitwise(actual[k], v) for k, v in state.items())
+    frames, prompt, _ = g.g62.procedural_batch(1, 64, 1, seed=g._SEED)
+    full = model(frames, prompt, return_aux=False)
+    out = loaded(frames, prompt, return_aux=False)
+    assert all(g._bitwise(out[k], v) for k, v in full.items() if torch.is_tensor(v))
+    cert = g._certify_export(model, loaded, frames, prompt)
+    assert cert["bitwise_max_abs"] == cert["extra_tensors"] == cert["future_frame_max_abs"] == 0
+    with g.PR2ICUDAGraph128MStreamer(loaded, cuda_graph=False) as stream:
+        stream.reset(frames[:, 0], prompt)
+        block = loaded.blocks[5]
+        for owner, name in ((loaded.qm_refiner, "absent_null_sink"), (block.mixer, "occ_freeze_scale"),
+                            (block.mixer, "occ_freeze_bias"), (block.mixer, "use_occ_freeze"),
+                            (block, "_gdn2_accepts_occ_freeze"), (block, "_gdn2_qkv_accepts_occ_freeze")):
+            original = getattr(owner, name)
+            if isinstance(original, bool):
+                replacement = not original
+            elif isinstance(original, torch.nn.Parameter):
+                replacement = torch.nn.Parameter(original.clone(), requires_grad=False)
+            else:
+                replacement = original.clone()
+            setattr(owner, name, replacement)
+            with pytest.raises(RuntimeError, match="student changed"):
+                stream.step(frames[:, 1])
+            setattr(owner, name, original)
+        mid = loaded.mid_corr_block
+        for owner, name, replacement in ((loaded, "mid_requery_idx", loaded.mid_requery_idx + 1),
+                                         (loaded, "mid_requery_idx", float(loaded.mid_requery_idx)),
+                                         (loaded, "mid_corr_block", torch.nn.Identity()),
+                                         (mid, "mf_bank", torch.nn.Identity()),
+                                         (block, "_gdn2_qkv_accepts_occ_freeze", 1)):
+            original = getattr(owner, name)
+            setattr(owner, name, replacement)
+            with pytest.raises(RuntimeError, match="student changed"):
+                stream._check(frames[:, 1])
+            setattr(owner, name, original)
+        with monkeypatch.context() as patch:
+            patch.setattr(torch, "equal", lambda *_: pytest.fail("host sync on replay"))
+            stream._check(frames[:, 1])
+        pointers = stream._pointers_now()
+        stream._engine._drop_cudagraph_locked()
+        assert stream._pointers_now() != pointers
+        with pytest.raises(RuntimeError, match="student changed"):
+            stream.step(frames[:, 1])
+
+    with g.PR2ICUDAGraph128MStreamer(loaded, cuda_graph=False) as stream:
+        stream.reset(frames[:, 0], prompt)
+        stream._engine._invalidate_weight_caches()
+        with pytest.raises(RuntimeError, match="student changed"):
+            stream.step(frames[:, 1])
+
+    with g.PR2ICUDAGraph128MStreamer(loaded, cuda_graph=False) as stream:
+        stream.reset(frames[:, 0], prompt)
+        del loaded.qm_refiner._cross_attn
+        with pytest.raises(RuntimeError, match="student changed"):
+            stream.step(frames[:, 1])
+
+    bias = state.pop(g._ABLATION_KEYS[2])
+    assert g._checkpoint_ablations(state) == dict(flags, gdn2_l5_soft_occ_freeze=False)
+    assert not g._checkpoint_ablations({g._ABLATION_KEYS[2]: torch.zeros(())})["gdn2_l5_soft_occ_freeze"]
+    torch.save(payload, path)
+    constructed = []
+
+    def record(*args, **kwargs):
+        constructed.append(build(*args, **kwargs))
+        return constructed[-1]
+
+    monkeypatch.setattr(models, "build_vos_model", record)
+    with pytest.raises(ValueError, match="occ_freeze_scale"):
+        g._load_eval(path, torch.device("cpu"))
+    assert models.build_vos_model is record and not constructed
+    # The pre-hook now rejects missing ordinary keys even for a sole raw state.
+    state[g._ABLATION_KEYS[2]] = bias
+    del state["qm_refiner.delta_gates"]
+    torch.save(payload, path)
+    with pytest.raises(ValueError, match="model_state_dict keys differ from model state"):
+        g._load_eval(path, torch.device("cpu"))
+    assert models.build_vos_model is record and not constructed[0]._load_state_dict_pre_hooks
+
+
+@pytest.mark.skipif(not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 3),
+                    reason="requires GB300")
+@torch.no_grad()
+def test_g74_bf16_gluon_graph_replay(exported):
+    model = g._student("cuda", 64).eval()
+    model.load_state_dict(exported[0].state_dict(), strict=True)
+    g._restore_ablations(model, dict(qm_absent_null_sink=True, gdn2_l5_soft_occ_freeze=True))
+    rng = torch.Generator(device="cuda").manual_seed(74)
+    model.qm_refiner.absent_null_sink.normal_(std=0.25, generator=rng)
+    frames, prompt = g._video(512, 64, torch.bfloat16, 1, torch.device("cuda"), 74)
+    with (g.PR2ICUDAGraph128MStreamer(model, cuda_graph=False) as eager,
+          g.PR2ICUDAGraph128MStreamer(model) as graph):
+        result = g._parity(eager, graph, frames, prompt)
+        _assert_parity(result, 1)
+        metrics = g._measure(graph, frames, prompt, 32, 32)
+        assert metrics["replays"] == 32 and not any(metrics["allocator_deltas"].values())
+        for stream in (eager, graph):
+            assert stream.gdn2_gluon_calls == 2 * stream.logical_frames
+            assert stream.gdn2_wave6_calls == 0
+
+
+@pytest.mark.parametrize("amp", [False, True])
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 3), reason="requires GB300"))])
+@torch.no_grad()
+def test_g74_sink_matches_g65_with_one_projection(amp, device, monkeypatch):
+    from gb300_speedup_lab.walnut_h4k4_lab import g65_pr2i_g62_stage3_train_accel_sm103 as g65
+    from gb300_speedup_lab.walnut_h4k4_lab.tests.test_g28_128m_o1_stream_sm103 import _build_mini_slimb_128m_qm
+
+    model = _build_mini_slimb_128m_qm(d_model=64, device=device)
+    g65._install_sink(model)
+    assert g._model_ablations(model)["qm_absent_null_sink"]
+    qm = model.qm_refiner
+    qm.absent_null_sink.normal_()
+    inputs = (torch.randn(2, qm.num_queries, qm.d_q), torch.randn(2, 19, qm.d_q),
+              torch.randn(2, 19, qm.d_q), torch.randn(2, 1, 19) * 12.)
+    inputs = tuple(t.to(device) for t in inputs)
+    calls, blends = [], []
+    provider = g._provider()
+    blend = provider.g28b2_qm_absent_sink_blend
+
+    def record(*args):
+        blends.append(args[-1].dtype)
+        return blend(*args)
+
+    monkeypatch.setattr(provider, "g28b2_qm_absent_sink_blend", record)
+    with torch.autocast(device, dtype=torch.bfloat16, enabled=amp):
+        expected = g65._sink_attention(qm, *inputs)
+        with qm.ca_q.register_forward_hook(lambda *_: calls.append(1)):
+            actual = g._sink_attention(qm, *inputs)
+        assert calls == [1]
+        assert blends == [actual.dtype]
+        if device == "cpu":
+            assert g._bitwise(actual, expected)
+            spatial = type(qm)._cross_attn(qm, *inputs)
+            reference = provider._qm_absent_sink_blend_torch(
+                qm.ca_q(inputs[0]), qm.absent_null_sink, inputs[-1].sigmoid(), spatial)
+            assert g._bitwise(actual, reference)
+        torch.testing.assert_close(actual, expected, atol=.016 if amp else 2e-6, rtol=0)
+        with torch.enable_grad():
+            grad_out = g._sink_attention(qm, *inputs)
+            assert blends == [actual.dtype, grad_out.dtype]
+            torch.testing.assert_close(grad_out, g65._sink_attention(qm, *inputs), atol=.016 if amp else 2e-6, rtol=0)
+
+
+@pytest.mark.parametrize("direct_g65", [False, True])
+@torch.no_grad()
+def test_g74_streamer_sink_projections(direct_g65):
+    from gb300_speedup_lab.walnut_h4k4_lab import g65_pr2i_g62_stage3_train_accel_sm103 as g65
+
+    model = g._student("cpu", 64).eval()
+    if direct_g65:
+        g65._install_sink(model)
+    else:
+        g._restore_ablations(model, dict(qm_absent_null_sink=True, gdn2_l5_soft_occ_freeze=False))
+    frames, prompt, _ = g.g62.procedural_batch(1, 64, 1, seed=74)
+    calls = []
+    with g.PR2ICUDAGraph128MStreamer(model, cuda_graph=False) as stream, model.qm_refiner.ca_q.register_forward_hook(
+            lambda *_: calls.append(1)):
+        stream.reset(frames[:, 0], prompt)
+        assert len(calls) == 2
+        calls.clear()
+        stream.step(frames[:, 1])
+        assert len(calls) == 2
+
+
+def test_g74_sink_orphans_and_inactive_parameters():
+    from types import MethodType
+
+    model = g._student("cpu", 64).eval()
+    model.blocks[5].mixer.occ_freeze_scale = torch.nn.Parameter(torch.ones(()))
+    with pytest.raises(ValueError, match="clean"):
+        g.PR2ICUDAGraph128MStreamer(model)
+    qm = model.qm_refiner
+    qm._cross_attn = MethodType(g._sink_attention, qm)
+    with pytest.raises(RuntimeError, match="ablations"):
+        g._model_ablations(model)
+    qm.absent_null_sink = torch.nn.Parameter(torch.zeros(qm.d_q))
+    def _sink_attention(self, *args):
+        return type(self)._cross_attn(self, *args)
+
+    _sink_attention.__module__ = g._sink_attention.__module__
+    for bad in (None, MethodType(_sink_attention, qm), MethodType(type(qm)._cross_attn, qm),
+                MethodType(g._sink_attention, model)):
+        qm._cross_attn = bad
+        with pytest.raises(RuntimeError, match="ablations"):
+            g._model_ablations(model)
+
+
+def test_g74_versioned_ablations_and_flags():
+    from gb300_speedup_lab.walnut_h4k4_lab.tests.test_g28_128m_o1_stream_sm103 import _build_mini_slimb_128m_qm
+
+    model = _build_mini_slimb_128m_qm(d_model=64)
+    g._restore_ablations(model, dict(qm_absent_null_sink=True, gdn2_l5_soft_occ_freeze=True))
+    block = model.blocks[5]
+    for bad in ("False", 1, None):
+        block._gdn2_qkv_accepts_occ_freeze = bad
+        with pytest.raises(RuntimeError, match="occupancy flags"):
+            g._model_ablations(model)
+    block._gdn2_qkv_accepts_occ_freeze = False
+    assert g._model_ablations(model)["gdn2_l5_soft_occ_freeze"]
+    with torch.inference_mode():
+        block.mixer.occ_freeze_scale = torch.ones(())
+    with pytest.raises(ValueError, match="inference_mode"):
+        g._model_ablations(model)
+
+
+def test_g74_concurrent_native_loads(monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    import threading
+    from second_opt.vos import models, model_soup
+
+    class QM(torch.nn.Module):
+        _cross_attn = None
+
+    def build():
+        model = torch.nn.Module()
+        qm = model.qm_refiner = QM()
+        qm.d_q = 256
+        qm.base_queries = torch.zeros(1, 256)
+        return model
+
+    monkeypatch.setattr(models, "build_vos_model", build)
+    entered, proceed = threading.Event(), threading.Event()
+
+    def load(payload, pause):
+        from second_opt.vos.models import build_vos_model
+        state = load_checkpoint_state_dict(payload, which="raw")  # injected by _load_native
+        if pause:
+            entered.set()
+            assert proceed.wait(10)
+        model = build_vos_model()
+        model.load_state_dict(state, strict=True)
+        return model, {}
+
+    def run(i):
+        state = {g._ABLATION_KEYS[0]: torch.full((256,), float(i))}
+        return g._load_native(model_soup, load, dict(model_state_dict=state), i == 0)[0]
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        first = pool.submit(run, 0)
+        assert entered.wait(10)
+        try:
+            others = [pool.submit(run, i) for i in range(1, 4)]
+            assert not models.build_vos_model()._load_state_dict_pre_hooks
+        finally:
+            proceed.set()
+        for i, future in enumerate([first, *others]):
+            model = future.result(timeout=15)
+            assert not model._load_state_dict_pre_hooks
+            assert (model.qm_refiner.absent_null_sink == i).all()
+    assert models.build_vos_model is build
+
+
+@pytest.mark.parametrize("which,other", [("raw", "ema_state_dict"), ("ema", "model_state_dict"),
+                                         ("raw", None), ("ema", None)])
+def test_g74_native_ordinary_sibling_schema(monkeypatch, which, other):
+    from second_opt.vos import models, model_soup
+
+    def build():
+        model = torch.nn.Module()
+        model.qm_refiner = torch.nn.Module()
+        model.qm_refiner.delta_gates = torch.nn.Parameter(torch.zeros(2, 256))
+        model.qm_refiner.ca_q = torch.nn.Linear(256, 256, bias=False)
+        return model
+
+    def load(payload):
+        from second_opt.vos.models import build_vos_model
+        state = load_checkpoint_state_dict(payload, which=which)  # injected by _load_native
+        model = build_vos_model()
+        model.load_state_dict(state, strict=True)
+        return model, {}
+
+    monkeypatch.setattr(models, "build_vos_model", build)
+    valid = build().state_dict()
+    for name, tensor in valid.items():
+        with torch.inference_mode():
+            inference = tensor.clone()
+        for bad in (torch.tensor(1), tensor.long(), tensor.flatten(), torch.full_like(tensor, torch.nan),
+                    torch.full_like(tensor, 1e50, dtype=torch.float64), torch._efficientzerotensor(tensor.shape), inference):
+            selected = model_soup.STATE_DICT_KEYS[which]
+            payload = {selected: valid}
+            payload[other or selected] = {**valid, name: bad}
+            with pytest.raises(ValueError, match=f"{other or selected}.{name}"):
+                g._load_native(model_soup, load, payload)
+
+
+@pytest.mark.parametrize("both", [False, True])
+def test_g74_native_rejects_destination_overflow(tmp_path, both):
+    model = g._student("cpu", 64)
+    if both:
+        g._restore_ablations(model, dict(qm_absent_null_sink=True, gdn2_l5_soft_occ_freeze=True))
+    state = model.state_dict()
+    name = "qm_refiner.delta_gates"
+    state[name] = torch.full_like(state[name], 1e50, dtype=torch.float64)
+    path = tmp_path / "overflow.pt"
+    torch.save(dict(model_preset=g._PRESET, model_config=model.config.to_dict(),
+                    g3_qm_cfg=model.qm_refiner.cfg.to_dict(), model_state_dict=state), path)
+    with pytest.raises(ValueError, match="nonfinite checkpoint weight at model_state_dict.qm_refiner.delta_gates"):
+        g._load_eval(path, torch.device("cpu"))
+
+
+def test_g74_native_rejects_invalid_sources_before_build():
+    from second_opt.vos import model_soup
+
+    def load(payload):
+        load_checkpoint_state_dict(payload, which="raw")  # injected by _load_native
+        pytest.fail("malformed state reached construction")
+
+    sink, scale, bias = g._ABLATION_KEYS
+    for key, bad in ((scale, torch.tensor(1)), (bias, torch.tensor(torch.nan)),
+                     (sink, torch.full((256,), torch.inf)), (scale, torch.ones(1, 1, 1)),
+                     (sink, torch.zeros(255)), (bias, 1.)):
+        state = {sink: torch.ones(256), scale: torch.ones(()), bias: torch.zeros(1), key: bad}
+        with pytest.raises(ValueError, match=key):
+            g._load_native(model_soup, load, dict(model_state_dict=state))
+    valid = {sink: torch.ones(256), scale: torch.ones(()), bias: torch.zeros(1)}
+    with pytest.raises(ValueError, match="writer_aux"):
+        g._load_native(model_soup, load, dict(model_state_dict=valid, writer_aux=torch.ones(1)))
+    for name in ("ema_state_dict", "state_dict", "student_state_dict", "model"):
+        for bad in (42, {}, {scale: torch.ones(())}, {sink: torch.ones(256)},
+                    {**valid, sink: torch.ones(256, dtype=torch.long)}, {**valid, sink: torch.zeros(255)},
+                    {**valid, bias: torch.tensor(torch.nan)}, {**valid, scale: torch.tensor(1e50, dtype=torch.float64)}):
+            with pytest.raises(ValueError):
+                g._load_native(model_soup, load, {"model_state_dict": valid, name: bad})
+    from collections import OrderedDict
+    sibling = OrderedDict(valid)
+    for metadata in ({"": {"nested": {torch.ones(()): "hidden"}}}, torch.ones(())):
+        sibling._metadata = metadata
+        with pytest.raises(ValueError, match="unexpected checkpoint tensor.*_metadata"):
+            g._load_native(model_soup, load, dict(model_state_dict=valid, ema_state_dict=sibling))
+
+
+@torch.no_grad()
+def test_g74_g65_active_export_and_post_close_native(tmp_path):
+    from gb300_speedup_lab.walnut_h4k4_lab import g65_pr2i_g62_stage3_train_accel_sm103 as g65
+    from gb300_speedup_lab.walnut_h4k4_lab.tests.test_g62_pr2i_stage3_realsoup_repin_sm103 import ProbeTeacher
+
+    torch.random.default_generator.manual_seed(74)
+    raw = g65._student(torch.device("cpu"), 64)
+    raw.qm_refiner.out_gate.fill_(.1)
+    raw.qm_refiner.delta_gates.fill_(.1)
+    raw.qm_refiner.ca_q.weight.normal_(std=.25)
+    frames, prompt, _ = g.g62.procedural_batch(1, 64, 1, seed=74)
+    flags = dict(qm_absent_null_sink=True, gdn2_l5_soft_occ_freeze=True)
+    with g65.install_g65_stage3_train_accel(ProbeTeacher(), raw, rollout_chunks=3, **flags) as bridge:
+        raw.qm_refiner.absent_null_sink.normal_(std=.25)
+        raw.blocks[5].mixer.occ_freeze_bias.fill_(-.625)
+        active = bridge.export_clean_student()
+        assert g._model_ablations(raw) == g._model_ablations(active) == flags
+        cert = g._certify_export(raw.eval(), active, frames, prompt)
+        assert cert["bitwise_max_abs"] == 0.
+        active.blocks[5].mixer.occ_freeze_bias.zero_()
+        with pytest.raises(RuntimeError, match="changed ablation weight"):
+            g._certify_export(raw, active, frames, prompt)
+        del active
+        # Copy the active weights through G65's own restoration hook without
+        # retaining training hooks or sharing the bridge's temporary tensors.
+        active_ref = g65._student(torch.device("cpu"), 64).eval()
+        active_ref.load_state_dict(raw.state_dict(), strict=True)
+        assert g._model_ablations(active_ref) == flags
+        assert active_ref.qm_refiner.absent_null_sink.data_ptr() != raw.qm_refiner.absent_null_sink.data_ptr()
+    assert not any(g._model_ablations(raw).values())
+    clean = bridge.export_clean_student()
+    with pytest.raises(RuntimeError, match="raw and clean ablations differ"):
+        g._certify_export(raw, clean, frames, prompt)
+    cert = g._certify_export(active_ref, clean, frames, prompt)
+    assert cert["bitwise_max_abs"] == cert["future_frame_max_abs"] == 0.
+    del active_ref
+    path = tmp_path / "post_close.pt"
+    torch.save(dict(model_config=clean.config.to_dict(), model_preset=g._PRESET,
+                    g3_qm_cfg=clean.qm_refiner.cfg.to_dict(), model_state_dict=clean.state_dict()), path)
+    loaded, meta = g._load_eval(path, torch.device("cpu"))
+    assert loaded._g65_ablations == meta["g65_ablations"] == g._model_ablations(loaded) == flags
+    for key in g._ABLATION_KEYS:
+        assert g._bitwise(loaded.state_dict()[key], clean.state_dict()[key])
+
+
+@pytest.mark.skipif(not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 3),
+                    reason="requires GB300")
+@torch.no_grad()
+def test_g74_gpu_graph_against_native_pr2k_g65(exported):
+    from gb300_speedup_lab.walnut_h4k4_lab import g65_pr2i_g62_stage3_train_accel_sm103 as g65
+    from gb300_speedup_lab.walnut_h4k4_lab import run_g63b_certify_128m_ckpt as runner
+
+    device = torch.device("cuda")
+    native = g65._student(device, 64).eval()
+    native.load_state_dict(exported[0].state_dict(), strict=True)
+    g65._install_sink(native)
+    g65._soft_freeze(native)
+    native.qm_refiner.absent_null_sink.normal_(std=.25, generator=torch.Generator(device=device).manual_seed(74))
+    native.blocks[5].mixer.occ_freeze_bias.fill_(-.625)
+    frames, prompt, _ = g.g62.procedural_batch(1, 64, 1, seed=74)
+    frames, prompt = frames.to(device), prompt.to(device)
+    full = native(frames, prompt, return_aux=False)
+    model = g._student(device, 64).eval()
+    g._restore_ablations(model, g._checkpoint_ablations(native.state_dict()))
+    model.load_state_dict(native.state_dict(), strict=True)
+    assert native.qm_refiner._cross_attn.__func__ is g65._sink_attention
+    assert model.qm_refiner._cross_attn.__func__ is g._sink_attention
+    expected = {k: full[k].transpose(0, 2) for k in g._LOGITS}
+    errors = []
+    with g.PR2ICUDAGraph128MStreamer(model, dtype=torch.float32, cuda_graph=True) as stream:
+        for i, frame in enumerate(frames.unbind(1)):
+            out = stream.reset(frame, prompt) if i == 0 else stream.step(frame)
+            errors.append(g._delta(out, {k: v[:, i:i+1] for k, v in expected.items()}))
+        assert stream.graph_active and stream.replays == 15
+    row = runner._window_metrics(torch.stack(errors), expected, runner._FULL_WINDOW_ATOL, runner._FULL_WINDOW_RTOL)
+    assert row["passed"], row

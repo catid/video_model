@@ -51,6 +51,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 import contextlib
+import copy
 import dataclasses
 from dataclasses import dataclass, field
 import hashlib
@@ -222,6 +223,11 @@ def _bump_stat(key: str, delta: int = 1) -> None:
     G28B2_STATS[key] = G28B2_STATS.get(key, 0) + delta
 
 
+def _record_runtime_kernel(kname: str, ck: Any) -> None:
+    if ck is not None and not (torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()):
+        _RUNTIME_COMPILED_KERNELS[id(ck)] = (kname, ck)
+
+
 def _launch_g28b2(kernel_fn: Any, kname: str, grid: tuple[int, ...], *args: Any, **kwargs: Any) -> Any:
     gx = int(grid[0])
     gy = int(grid[1]) if len(grid) > 1 else 1
@@ -231,8 +237,7 @@ def _launch_g28b2(kernel_fn: Any, kname: str, grid: tuple[int, ...], *args: Any,
     if gx > ((1 << 31) - 1) or gy > 65535 or gz > 65535:
         raise ValueError(f"{kname}: invalid CUDA grid {grid}")
     ck = kernel_fn[grid](*args, **kwargs)
-    if ck is not None and not (torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()):
-        _RUNTIME_COMPILED_KERNELS[id(ck)] = (kname, ck)
+    _record_runtime_kernel(kname, ck)
     return ck
 
 
@@ -576,7 +581,8 @@ _TRACKED_POLICY_ATTRS: frozenset[str] = frozenset({
     # Underscore-prefixed execution flags directly consumed by streaming engine paths (`[P1-A1]`):
     "_channels_last_input", "_default_grid_thw", "_default_rope_ref_hw", "_enable_crossblock_l2",
     "_eval_filter_cache_enabled", "_fa_accepts_salience", "_fov_norm_rope", "_g3_qm_installed",
-    "_g3_qm_return_iter1", "_gdn2_accepts_occ_freeze", "_gdn2_accepts_vis", "_mem_corrupt_enabled",
+    "_g3_qm_return_iter1", "_gdn2_accepts_occ_freeze", "_gdn2_qkv_accepts_occ_freeze",
+    "_gdn2_accepts_vis", "_mem_corrupt_enabled",
     "_mem_corrupt_fp_blob_prob", "_mem_corrupt_noise_std", "_pass2_gate", "_pure_bf16_interp",
     "_rope_ref_hw", "_use_flat_reg_concat",
 })
@@ -608,9 +614,11 @@ def _tensors_bitwise_equal(a: torch.Tensor, b: torch.Tensor) -> bool:
         return False
     if a.numel() == 0:
         return True
-    ac = _materialize_clean_contig(a.detach()).reshape(-1)
-    bc = _materialize_clean_contig(b.detach()).reshape(-1)
-    return bool(torch.equal(ac.view(torch.uint8), bc.view(torch.uint8)))
+    def byte_view(t):
+        dense = t.detach().resolve_conj().resolve_neg().clone(memory_format=torch.contiguous_format)
+        return dense.reshape(-1).view(torch.uint8)
+
+    return torch.equal(byte_view(a), byte_view(b))
 
 
 def _inf_tensors_changed_and_refresh(
@@ -686,6 +694,78 @@ def _modules_have_inference_tensors(mods: Sequence[nn.Module | None]) -> bool:
 _SIMPLE_POLICY_TYPES = frozenset({bool, int, str, type(None)})
 
 
+def _attention_key(qm):
+    attention = vars(qm).get("_cross_attn") if qm is not None else None
+    return None if attention is None else (
+        id(attention), getattr(attention, "__func__", None), id(getattr(attention, "__self__", None))
+    )
+
+
+_APPROVED_QM_SINK_FNS: set[Any] = set()
+
+
+def register_approved_qm_sink_attn(fn):
+    _APPROVED_QM_SINK_FNS.add(fn)
+
+
+def _is_approved_qm_sink_fn(fn):
+    if not isinstance(fn, types.FunctionType):
+        return False
+    if fn in _APPROVED_QM_SINK_FNS:
+        return True
+    # G65 imports G63B. Resolve the canonical training function only on demand.
+    module = "gb300_speedup_lab.walnut_h4k4_lab.g65_pr2i_g62_stage3_train_accel_sm103"
+    g65 = sys.modules.get(module)
+    if g65 is None and fn.__name__ == "_sink_attention" and fn.__module__ == module:
+        g65 = importlib.import_module(module)
+    return fn is getattr(g65, "_sink_attention", None)
+
+
+def _valid_sink_attention(qm):
+    attn = vars(qm).get("_cross_attn")
+    return (isinstance(attn, types.MethodType) and attn.__self__ is qm
+            and attn.__func__ is not getattr(type(qm), "_cross_attn", None)
+            and _is_approved_qm_sink_fn(attn.__func__))
+
+
+def _g28b2_qm_sink_cross_attn(qm, queries, keys, values, coarse):
+    """Share projected queries and foreground probabilities across both reads."""
+    B, Q, C = queries.shape
+    N, H, Dh = keys.shape[1], qm.num_heads, qm.head_dim
+    q_proj = qm.ca_q(queries)
+    q_h = q_proj.view(B, Q, H, Dh).transpose(1, 2)
+    k_h = keys.view(B, N, H, Dh).transpose(1, 2)
+    v_h = values.view(B, N, H, Dh).transpose(1, 2)
+    with torch.autocast(queries.device.type, enabled=False):
+        p_fg = torch.sigmoid(coarse.float())
+        bias_fg = torch.log(p_fg.clamp_min(1e-3)).expand(B, qm.n_fg, N)
+        bias_bg = torch.log((1. - p_fg).clamp_min(1e-3)).expand(B, qm.n_bg, N)
+        s_fg, s_bg = qm.mask_attn_bias_scale[0].float(), qm.mask_attn_bias_scale[1].float()
+        bias = torch.cat([s_fg * bias_fg, s_bg * bias_bg], dim=1).unsqueeze(1)
+    y = torch.nn.functional.scaled_dot_product_attention(q_h, k_h, v_h, attn_mask=bias.to(q_h.dtype))
+    spatial = qm.ca_o(y.transpose(1, 2).reshape(B, Q, C))
+    return g28b2_qm_absent_sink_blend(q_proj, qm.absent_null_sink, p_fg, spatial)
+
+
+def _inference_qm(qm):
+    if not _valid_sink_attention(qm):
+        return qm
+    # Share parameters, children and hooks, but keep the training binding intact.
+    # Bind to the original refiner so this temporary view has no reference cycle.
+    view = copy.copy(qm)
+    view._cross_attn = types.MethodType(_g28b2_qm_sink_cross_attn, qm)
+    return view
+
+
+def _validate_ablation_tensor(t, name):
+    if t.is_inference():
+        raise ValueError("ablation tensor created under torch.inference_mode() cannot be version-tracked safely; "
+                         "load weights outside inference_mode")
+    if (t._is_zerotensor() or t.is_neg() or t.is_conj()
+            or not t.isfinite().all() or not t.float().isfinite().all()):
+        raise ValueError(f"{name} must be materialized and finite in both source dtype and FP32")
+
+
 def _compute_modules_signature(mods: Sequence[nn.Module | None]) -> tuple[Any, ...]:
     """Fast (`~1.3 ms` on 331-module 129M model) full `(data_ptr, _version, dtype, shape, stride, device, views, is_inference, allowlisted_policies)` signature."""
     out: list[Any] = []
@@ -715,6 +795,8 @@ def _compute_modules_signature(mods: Sequence[nn.Module | None]) -> tuple[Any, .
                         ok, nv = _normalize_scalar_for_sig(v, allow_list=(k == "tap_indices"))
                         if ok:
                             pol_add((k, nv))
+            if "_cross_attn" in sub_vars:
+                pol_add(("_cross_attn", _attention_key(sub)))
             if len(pol_items) > 1:
                 pol_items.sort(key=lambda item: item[0])
             cls = type(sub)
@@ -736,15 +818,18 @@ def _compute_modules_signature(mods: Sequence[nn.Module | None]) -> tuple[Any, .
                 if isinstance(rt2, torch.Tensor):
                     pol_add(("_default_rope_sin", _tensor_meta_sig(rt2)))
             append(tuple(pol_items))
-            for p in sub._parameters.values():
+            for name, p in sub._parameters.items():
                 if p is None:
-                    append(None)
+                    append(("p", name, None))
                 else:
                     is_z = p._is_zerotensor()
                     is_inf = p.is_inference()
+                    version = -1 if is_inf else int(p._version)
+                    if name in ("occ_freeze_scale", "occ_freeze_bias", "absent_null_sink"):
+                        version = (id(p), version)
                     append((
-                        0 if is_z else int(p.data_ptr()),
-                        -1 if is_inf else int(p._version),
+                        "p", name, 0 if is_z else int(p.data_ptr()),
+                        version,
                         p.dtype,
                         p.shape,
                         p.stride(),
@@ -754,15 +839,18 @@ def _compute_modules_signature(mods: Sequence[nn.Module | None]) -> tuple[Any, .
                         is_z,
                         is_inf,
                     ))
-            for b in sub._buffers.values():
+            for name, b in sub._buffers.items():
                 if b is None:
-                    append(None)
+                    append(("b", name, None))
                 else:
                     is_z = b._is_zerotensor()
                     is_inf = b.is_inference()
+                    version = -1 if is_inf else int(b._version)
+                    if name in ("occ_freeze_scale", "occ_freeze_bias", "absent_null_sink"):
+                        version = (id(b), version)
                     append((
-                        0 if is_z else int(b.data_ptr()),
-                        -1 if is_inf else int(b._version),
+                        "b", name, 0 if is_z else int(b.data_ptr()),
+                        version,
                         b.dtype,
                         b.shape,
                         b.stride(),
@@ -837,6 +925,153 @@ def _finite_rows(x: torch.Tensor) -> torch.Tensor:
     return x.detach().abs().amax(tuple(range(1, x.ndim))) < float("inf")
 
 
+def g28b2_qm_absent_sink_blend(q_proj, token, p_fg, spatial):
+    """Blend the sink into a fresh spatial projection, in place on the CUDA fast path."""
+    if q_proj.ndim != 3 or spatial.shape != q_proj.shape:
+        raise ValueError("q_proj and spatial must have matching [B, Q, D] shapes")
+    B, Q, D = q_proj.shape
+    if token.shape != (D,) or p_fg.ndim != 3 or p_fg.shape[:2] != (B, 1):
+        raise ValueError("expected token [D] and p_fg [B, 1, N]")
+    N = p_fg.shape[-1]
+    if min(B, Q, D, N) <= 0:
+        raise ValueError("sink blend dimensions must be positive")
+    if not (q_proj.device == token.device == p_fg.device == spatial.device):
+        raise ValueError("sink blend inputs must share a device")
+    inputs = (q_proj, token, p_fg, spatial)
+    if not all(t.is_floating_point() for t in inputs):
+        raise ValueError("sink blend inputs must be floating tensors")
+    if (_HAS_TRITON and spatial.is_cuda and not torch.is_grad_enabled()
+            and not torch.compiler.is_compiling() and D <= 1024 and B < 2**31
+            and all(t.dtype in (torch.bfloat16, torch.float16, torch.float32) for t in inputs)):
+        with torch.cuda.device(spatial.device):
+            q, tok, fg, sp_out = (_materialize_clean(t).contiguous() for t in inputs)
+            # A fresh projection can be consumed directly. Protect shared inputs
+            # even if a read operand was separately materialized above.
+            if sp_out is spatial and (spatial.is_inference() or 0 in spatial.stride()
+                                      or any(torch._C._is_alias_of(spatial, t) for t in inputs[:3])):
+                sp_out = spatial.clone(memory_format=torch.contiguous_format)
+            _launch_g28b2(
+                _g28b2_qm_absent_sink_blend_kernel, "_g28b2_qm_absent_sink_blend_kernel", (B,),
+                q, tok, fg, sp_out, N, Q=Q, D=D, BLOCK_D=triton.next_power_of_2(D), BLOCK_N=256,
+                SQRT_D=math.sqrt(D), num_warps=4, enable_fp_fusion=False,
+            )
+        return sp_out
+    return _qm_absent_sink_blend_torch(q_proj, token, p_fg, spatial)
+
+
+def _qm_absent_sink_blend_torch(q_proj, token, p_fg, spatial):
+    # Match native G65's reduction order for bitwise export checks.
+    absent = 1.0 - p_fg.float().mean(-1, keepdim=True)
+    return _qm_sink_blend_from_absence(q_proj, token, absent, spatial)
+
+
+class _KeepValueAddGrad(torch.autograd.Function):
+    """Return `val` bitwise (preserving -0.0) while routing upstream gradients to both `val` and `bridge`."""
+
+    @staticmethod
+    def forward(ctx, val, bridge):
+        return val.clone()
+
+    @staticmethod
+    def backward(ctx, grad_out):
+        return grad_out, grad_out
+
+
+def _qm_sink_blend_from_absence(q_proj, token, absent, spatial):
+    score = (q_proj.float() * token.float()).sum(-1, keepdim=True) / math.sqrt(q_proj.shape[-1])
+    has_abs = absent > 0
+    pos_inf = torch.isposinf(score)
+    finite_pos = has_abs & (score >= 0) & (~pos_inf)
+    # Mask +inf / inactive scores before multiplying so backward never evaluates 0 * inf.
+    safe_pos = torch.where(finite_pos, score, 0.)
+    safe_abs = torch.where(finite_pos, absent, 0.)
+    odds = safe_pos * safe_abs
+    sat = (has_abs & pos_inf) | torch.isposinf(odds)
+    safe_odds = torch.where(sat, 0., odds)
+    mass_f32 = torch.where(sat, 1., safe_odds / (1. + safe_odds))
+    mass = mass_f32.to(spatial.dtype)
+    tok_cast = token.to(spatial.dtype)
+    active = has_abs & (mass > 0)
+    safe_tok = torch.where(active, tok_cast, spatial)
+    safe_mass = torch.where(active, mass, 0.)
+    blended = spatial + safe_mass * (safe_tok - spatial)
+    out = torch.where(active, blended, spatial)
+    if torch.is_grad_enabled():
+        # Preserve zero-score right derivative and FP16/BF16 mass-underflow gradients via
+        # overflow-safe FP32 intermediates without altering `out` (including -0.0).
+        grad_only = finite_pos & (~active)
+        diff_f32 = (token.float() - spatial.float()).detach()
+        diff_ok = grad_only & diff_f32.isfinite()
+        bridge = (torch.where(diff_ok, mass_f32, 0.) * torch.where(diff_ok, diff_f32, 0.)).to(spatial.dtype)
+        out = _KeepValueAddGrad.apply(out, bridge)
+    return out
+
+
+def _gdn2_occ_freeze_(a, sb, w, occ, scale, bias):
+    """Consume the freshly produced FP32 gates in place, returning row validity."""
+    gates = (a, sb, w)
+    inputs = (*gates, occ, scale, bias)
+    if not all(torch.is_tensor(t) and t.is_floating_point() and t.device == a.device for t in inputs):
+        raise ValueError("occupancy gates and coefficients must be floating tensors on one device")
+    if a.ndim != 4 or a.shape[1] != 1 or a.shape != sb.shape or a.shape != w.shape:
+        raise ValueError("occupancy gates must have matching [B, 1, H, D] shapes")
+    B, _, H, D = a.shape
+    if min(B, H, D) <= 0 or occ.numel() != B or any(t.shape not in ((), (1,)) for t in (scale, bias)):
+        raise ValueError("expected positive gate dimensions, one logit per row and scalar scale/bias")
+    if torch.is_grad_enabled() and any(t.requires_grad for t in inputs):
+        raise RuntimeError("in-place _gdn2_occ_freeze_ requires torch.no_grad()")
+    ol = occ.reshape(B, 1)
+    if (a.is_cuda and _HAS_TRITON and not torch.is_grad_enabled() and not torch.compiler.is_compiling()
+            and B < 2**31 and H <= 65535 and D <= 1024
+            and all(t.dtype == torch.float32 and t.is_contiguous()
+                    and not (t._is_zerotensor() or t.is_neg() or t.is_conj() or t.is_inference())
+                    for t in gates)):
+        ol = _materialize_clean(ol)
+        ok = torch.empty(B, dtype=torch.bool, device=a.device)
+        with torch.cuda.device(a.device):
+            _launch_g28b2(
+                _g28b2_gdn2_occ_freeze_kernel, "_g28b2_gdn2_occ_freeze_kernel", (B, H),
+                ol, _materialize_clean(scale), _materialize_clean(bias),
+                a, sb, w, ok, OCC_STRIDE=ol.stride(0), H=H, D=D,
+                BLOCK_D=triton.next_power_of_2(D), num_warps=4, enable_fp_fusion=False,
+            )
+        return ok
+    ol, sc, bi = ol.float(), scale.float().reshape(1), bias.float().reshape(1)
+    ok = _finite_rows(ol) & _finite_rows(sc) & _finite_rows(bi)
+    g = torch.where(ok[:, None], torch.sigmoid(sc * ol + bi), 0.).view(B, 1, 1, 1)
+    a.copy_(1. - g * (1. - a))
+    sb.mul_(torch.sqrt(g.clamp_min(1e-12)))
+    w.mul_(g)
+    return ok
+
+
+def _commit_gdn2_state(S_buf, S_next, occ_ok):
+    if torch.is_grad_enabled() and any(t is not None and t.requires_grad for t in (S_buf, S_next, occ_ok)):
+        raise RuntimeError("in-place _commit_gdn2_state requires torch.no_grad()")
+    B = S_buf.shape[0]
+    if S_next.shape != S_buf.shape or S_next.device != S_buf.device:
+        raise ValueError("GDN2 states must have matching shapes and devices")
+    if occ_ok is not None and (occ_ok.ndim != 1 or occ_ok.shape != (B,)
+                               or occ_ok.dtype != torch.bool or occ_ok.device != S_buf.device):
+        raise ValueError("expected one device-local occupancy validity flag per row")
+    row = S_buf.numel() // B if B else 0
+    if (occ_ok is not None and S_next.is_cuda and _HAS_TRITON
+            and not torch.is_grad_enabled() and not torch.compiler.is_compiling()
+            and 0 < B < 2**31 and 0 < row <= 65535 * 256
+            and all(t.is_contiguous() and not (t._is_zerotensor() or t.is_neg() or t.is_conj())
+                    for t in (S_next, S_buf, occ_ok))):
+        with torch.cuda.device(S_buf.device):
+            _launch_g28b2(
+                _g28b2_gdn2_occ_commit_kernel, "_g28b2_gdn2_occ_commit_kernel", (B, triton.cdiv(row, 256)),
+                S_next, S_buf, occ_ok, ROW=row, BLOCK=256, num_warps=4,
+            )
+        return
+    valid = S_next.abs() < float("inf")
+    if occ_ok is not None:
+        valid = occ_ok.reshape(B, 1, 1, 1) & valid
+    torch.where(valid, S_next, S_buf, out=S_buf)
+
+
 def g28b2_frame_quality(
     mask_logits: torch.Tensor,           # [B, 1, 1, H, W]
     occ_logits: torch.Tensor | None,     # [B, 1, 1]
@@ -895,6 +1130,86 @@ def g28b2_frame_quality(
 # =============================================================================
 
 if _HAS_TRITON:
+
+    @triton.jit
+    def _g28b2_qm_absent_sink_blend_kernel(
+        q_ptr, tok_ptr, pfg_ptr, sp_ptr, N,
+        Q: tl.constexpr, D: tl.constexpr, BLOCK_D: tl.constexpr, BLOCK_N: tl.constexpr,
+        SQRT_D: tl.constexpr,
+    ):
+        b = tl.program_id(0).to(tl.int64)
+        # Sum deficits directly so small late deficits survive near saturation.
+        absent_sum = tl.zeros((), dtype=tl.float32)
+        for n0 in range(0, tl.cast(N, tl.int64), BLOCK_N):
+            offs = tl.cast(n0, tl.int64) + tl.arange(0, BLOCK_N).to(tl.int64)
+            n_mask = offs < N
+            p = tl.load(pfg_ptr + b * N + offs, mask=n_mask, other=1.0).to(tl.float32)
+            absent_sum += tl.sum(tl.where(n_mask, 1.0 - p, 0.0), axis=0)
+        deficit = tl.div_rn(absent_sum, tl.cast(N, tl.float32))
+        mean_fg = tl.sub(1.0, deficit)
+        absent = tl.sub(1.0, mean_fg)
+        d = tl.arange(0, BLOCK_D).to(tl.int64)
+        mask = d < D
+        tok_f = tl.load(tok_ptr + d, mask=mask, other=0.0).to(tl.float32)
+        has_abs = absent > 0.0
+        for q in range(Q):
+            row_off = (b * Q + tl.cast(q, tl.int64)) * D + d
+            qp_f = tl.load(q_ptr + row_off, mask=mask, other=0.0).to(tl.float32)
+            score = tl.div_rn(tl.sum(qp_f * tok_f, axis=0), tl.full((), SQRT_D, tl.float32))
+            pos = tl.where(score >= 0.0, score, 0.0)
+            safe_pos = tl.where(has_abs, pos, 0.0)
+            odds = safe_pos * absent
+            is_inf = odds == float("inf")
+            safe_odds = tl.where(is_inf, 0.0, odds)
+            mass_f = tl.where(is_inf, 1.0, tl.div_rn(safe_odds, 1.0 + safe_odds))
+            sp = tl.load(sp_ptr + row_off, mask=mask, other=0.0)
+            mass = mass_f.to(sp.dtype)
+            use_sink = has_abs & (mass > 0)
+            tok_cast = tok_f.to(sp.dtype)
+            safe_tok = tl.where(use_sink, tok_cast, sp)
+            safe_mass = tl.where(use_sink, mass, tl.zeros_like(mass))
+            out = tl.where(use_sink, sp + safe_mass * (safe_tok - sp), sp)
+            tl.store(sp_ptr + row_off, out, mask=mask)
+
+    @triton.jit
+    def _g28b2_gdn2_occ_freeze_kernel(
+        occ_ptr, scale_ptr, bias_ptr, a_ptr, sb_ptr, w_ptr, ok_ptr,
+        OCC_STRIDE: tl.constexpr, H: tl.constexpr, D: tl.constexpr, BLOCK_D: tl.constexpr,
+    ):
+        b = tl.program_id(0).to(tl.int64)
+        h = tl.program_id(1).to(tl.int64)
+        ol = tl.load(occ_ptr + b * OCC_STRIDE).to(tl.float32)
+        sc = tl.load(scale_ptr).to(tl.float32)
+        bi = tl.load(bias_ptr).to(tl.float32)
+        ol_ok = (ol == ol) & (tl.abs(ol) < float("inf"))
+        sc_ok = (sc == sc) & (tl.abs(sc) < float("inf"))
+        bi_ok = (bi == bi) & (tl.abs(bi) < float("inf"))
+        ok = ol_ok & sc_ok & bi_ok
+        tl.store(ok_ptr + b, ok, mask=h == 0)
+        # Triton 3.9 sigmoid evaluates exp(-z). Match FP32 saturation
+        # beyond log(FLT_MAX) without overflowing the exponential.
+        z = sc * ol + bi
+        g_vis = tl.where(ok & (z >= -88.72283), tl.sigmoid(tl.maximum(z, -88.72283)), 0.0)
+        d = tl.arange(0, BLOCK_D).to(tl.int64)
+        offset = (b * H + h) * D + d
+        a = tl.load(a_ptr + offset, d < D, 0.)
+        sb = tl.load(sb_ptr + offset, d < D, 0.)
+        w = tl.load(w_ptr + offset, d < D, 0.)
+        tl.store(a_ptr + offset, 1.0 - g_vis * (1.0 - a), d < D)
+        tl.store(sb_ptr + offset, tl.sqrt(tl.maximum(g_vis, 1e-12)) * sb, d < D)
+        tl.store(w_ptr + offset, g_vis * w, d < D)
+
+    @triton.jit
+    def _g28b2_gdn2_occ_commit_kernel(next_ptr, state_ptr, ok_ptr, ROW: tl.constexpr, BLOCK: tl.constexpr):
+        # Fuse both predicates into the existing post-scan commit. Invalid rows
+        # issue no writes, even for the small update from the PR-2K sqrt floor.
+        b = tl.program_id(0).to(tl.int64)
+        if tl.load(ok_ptr + b):
+            pid = tl.program_id(1).to(tl.int64)
+            i = pid * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
+            offset = b * ROW + i
+            value = tl.load(next_ptr + offset, i < ROW, 0.)
+            tl.store(state_ptr + offset, value, (i < ROW) & (tl.abs(value) < float("inf")))
 
     @triton.jit(do_not_specialize=["M", "C"])
     def _g28b2_rmsnorm_fwd_kernel(
@@ -2802,7 +3117,7 @@ class _StatelessQMCarryStep(nn.Module):
 
     def __init__(self, qm: nn.Module, loop_k: int) -> None:
         super().__init__()
-        self.qm = qm
+        self.qm = _inference_qm(qm)
         self.loop_k = int(loop_k)
         self.training = False  # non-recursive: never mutates caller child `.training` flags!
 
@@ -2925,6 +3240,7 @@ class G28B2SlimB128MStreamEngine:
         self._validate_model_once()
 
         # Weakref dirty-epoch hook + GC finalizer so hooks never leak on `model` if engine is discarded without `close()`!
+        self._cache_gen: int = 0
         self._dirty_epoch: int = 0
         self._synced_epoch: int = -1
         self._session_dirty_epoch: int = 0
@@ -3048,6 +3364,7 @@ class G28B2SlimB128MStreamEngine:
         self._recorded_stream_ids.clear()
 
     def _drop_cudagraph_locked(self, *, suppress_fence_errors: bool = False) -> None:
+        self._cache_gen += 1
         if self._cg is not None or self._cg_frame_in is not None or self._cg_out is not None:
             self._fence_before_storage_release(suppress_errors=suppress_fence_errors)
         self._cg = None
@@ -3057,6 +3374,7 @@ class G28B2SlimB128MStreamEngine:
 
     def _invalidate_weight_caches(self, *, suppress_fence_errors: bool = False) -> None:
         """Drop captured CUDAGraph & derived weight caches AFTER fencing `_last_done_event` (`0` UAF, preserves recurrent state!)."""
+        self._cache_gen += 1
         self._fence_before_storage_release(suppress_errors=suppress_fence_errors)
         self._cg = None
         self._cg_key = None
@@ -3129,10 +3447,30 @@ class G28B2SlimB128MStreamEngine:
                 self.model = None  # type: ignore[assignment]
                 self._closed = True
 
+    @staticmethod
+    def _registered_float(module: nn.Module, name: str) -> torch.Tensor | None:
+        value = getattr(module, name, None)
+        if (isinstance(value, torch.Tensor) and value.is_floating_point()
+                and (module._parameters.get(name) is value or module._buffers.get(name) is value)):
+            return value
+        return None
+
     def _validate_model_once(self) -> None:
         m = self.model
         if m.training:
             raise ValueError("G28B2SlimB128MStreamEngine requires model.eval() (got model.training=True)")
+        qm = getattr(m, "qm_refiner", None)
+        model_device = next(m.parameters()).device
+        if type(getattr(m, "mid_requery_idx", None)) is not int:
+            raise UnsupportedStreamingConfigError("mid_requery_idx must be an integer")
+        if qm is not None and (hasattr(qm, "absent_null_sink") or "_cross_attn" in vars(qm)):
+            token = self._registered_float(qm, "absent_null_sink")
+            if (token is None or token.shape != (qm.d_q,) or token.layout != torch.strided
+                    or token.device != model_device or not _valid_sink_attention(qm)):
+                raise UnsupportedStreamingConfigError(
+                    "QM absent_null_sink requires a registered floating [d_q] tensor and a _cross_attn override"
+                )
+            _validate_ablation_tensor(token, "absent_null_sink")
         cfg_m = getattr(m, "config", None)
         if cfg_m is not None and not bool(getattr(cfg_m, "causal_temporal", True)):
             raise UnsupportedStreamingConfigError(
@@ -3210,7 +3548,10 @@ class G28B2SlimB128MStreamEngine:
             raise UnsupportedStreamingConfigError(
                 "CorrHyena4DV3 with attnres_mode != 'none' is not supported by G28B2SlimB128MStreamEngine"
             )
-        for attr_un in ("trunk_fb", "obj_ptr_cross", "ptr_to_trunk", "disc_mf", "disc_to_trunk", "recycle_conv", "recycle_to_trunk"):
+        if bool(getattr(cfg_m, "use_mem_quality_head", False)):
+            raise UnsupportedStreamingConfigError("use_mem_quality_head requires calibrated midpoint occupancy")
+        for attr_un in ("mem_quality", "objbank_mid", "obj_dist_q8",
+                        "trunk_fb", "obj_ptr_cross", "ptr_to_trunk", "disc_mf", "disc_to_trunk", "recycle_conv", "recycle_to_trunk"):
             if getattr(m, attr_un, None) is not None or (mid is not None and getattr(mid, attr_un, None) is not None):
                 raise UnsupportedStreamingConfigError(
                     f"CorrHyena4DV3 with {attr_un} is not supported by G28B2SlimB128MStreamEngine"
@@ -3303,10 +3644,24 @@ class G28B2SlimB128MStreamEngine:
                     raise UnsupportedStreamingConfigError(
                         f"GDN2 block[{b_idx}] use_m3=True is not supported by G28B2SlimB128MStreamEngine"
                     )
-                if bool(getattr(mx, "use_occ_freeze", False)):
-                    raise UnsupportedStreamingConfigError(
-                        f"GDN2 block[{b_idx}] use_occ_freeze=True is not supported by G28B2SlimB128MStreamEngine"
-                    )
+                freeze = getattr(mx, "use_occ_freeze", False)
+                accepts = getattr(orig, "_gdn2_accepts_occ_freeze", False)
+                qkv = getattr(orig, "_gdn2_qkv_accepts_occ_freeze", False)
+                if type(freeze) is not bool or type(accepts) is not bool or type(qkv) is not bool:
+                    raise UnsupportedStreamingConfigError("GDN2 occupancy flags must be bool")
+                if freeze:
+                    if not accepts or mf is None or not 0 <= m.mid_requery_idx < b_idx:
+                        raise UnsupportedStreamingConfigError(
+                            f"GDN2 block[{b_idx}] use_occ_freeze requires midpoint occupancy before this block"
+                        )
+                    for name in ("occ_freeze_scale", "occ_freeze_bias"):
+                        value = self._registered_float(mx, name)
+                        if (value is None or value.shape not in ((), (1,)) or value.layout != torch.strided
+                                or value.device != model_device):
+                            raise UnsupportedStreamingConfigError(
+                                f"GDN2 block[{b_idx}] requires a registered one-element floating {name}"
+                            )
+                        _validate_ablation_tensor(value, name)
             elif kind == "A":
                 mx = orig.mixer
                 if int(getattr(mx, "asym_kv_topk_k", 0) or 0) > 0:
@@ -3884,7 +4239,8 @@ class G28B2SlimB128MStreamEngine:
             else int(getattr(qm, "active_loop_k", 2))
         ) if qm is not None else 0
         has_hooks = _model_has_any_hooks(m)
-        ckey = (dev, dt, bool(self.cfg.compile_regions), bool(has_hooks), id(qm), loop_k, len(m.tap_indices))
+        ckey = (dev, dt, bool(self.cfg.compile_regions), bool(has_hooks), id(qm), loop_k, len(m.tap_indices),
+                hasattr(qm, "absent_null_sink"), _attention_key(qm))
         if self._compiled_key == ckey:
             return
 
@@ -4148,7 +4504,10 @@ class G28B2SlimB128MStreamEngine:
         x_mid = x_in + mix_out
         return x_mid + self._run_block_mlp(blk, x_mid.view(B, Hp * Wp, C), dt).view(B, 1, Hp, Wp, C)
 
-    def _gdn2_step(self, idx: int, blk: Any, x_in: torch.Tensor, is_step0: bool, dt: torch.dtype) -> torch.Tensor:
+    def _gdn2_step(
+        self, idx: int, blk: Any, x_in: torch.Tensor, is_step0: bool, dt: torch.dtype,
+        *, occ_logit: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         mixer = blk.mixer
         B, _one, Hp, Wp, C = (int(s) for s in x_in.shape)
         N = Hp * Wp
@@ -4208,7 +4567,8 @@ class G28B2SlimB128MStreamEngine:
             self.gdn2_states[idx] = S_buf
 
         # Gluon requires BF16. Keep the independent FP32 reference in PyTorch.
-        if x_in.is_cuda and dt == torch.bfloat16 and (not mixer.use_m3) and (D == 128):
+        fused = x_in.is_cuda and dt == torch.bfloat16 and (not mixer.use_m3) and (D == 128)
+        if fused:
             if pin_here:
                 vis_in = torch.ones((B, 1), device=x_in.device, dtype=torch.float32)
                 vis_is_logit = False
@@ -4216,6 +4576,27 @@ class G28B2SlimB128MStreamEngine:
                 vis_in = self._lin(x_pool.reshape(B, C), mixer.vis_proj, dt).reshape(B, 1)
                 vis_is_logit = True
             a_t, sb_t, w_t = _GDN2GateVisFn.apply(raw_g, vis_in, H, D, pin_here, vis_is_logit)
+        else:
+            rg_f = raw_g.view(B, 1, H, 3, D).float()
+            a_t = torch.sigmoid(rg_f[:, :, :, 0, :])
+            sb_base = torch.sqrt(2.0 * torch.sigmoid(rg_f[:, :, :, 1, :]))
+            w_base = torch.sigmoid(rg_f[:, :, :, 2, :])
+            vis_f = (
+                torch.ones((B, 1), device=x_in.device, dtype=torch.float32)
+                if pin_here
+                else torch.sigmoid(self._lin(x_pool.reshape(B, C), mixer.vis_proj, dt).reshape(B, 1).float())
+            )
+            vis_4d = vis_f.view(B, 1, 1, 1)
+            sb_t = vis_4d * sb_base
+            w_t = vis_4d * w_base
+
+        # Both gate producers return contiguous FP32 [B, 1, H, D]. Keep t=0
+        # untouched, including the rounding of the native retention gate.
+        occ_ok = None
+        if getattr(mixer, "use_occ_freeze", False) and occ_logit is not None and not is_step0:
+            occ_ok = _gdn2_occ_freeze_(a_t, sb_t, w_t, occ_logit, mixer.occ_freeze_scale, mixer.occ_freeze_bias)
+
+        if fused:
             sal_all = self._lin(h_2d, mixer.salience_proj, dt).view(B, N, H)
             sqrt_pi = _GDN2SalSqrtPiFn.apply(sal_all, 0, 1, N)
             if mixer.use_2d_rope:
@@ -4247,21 +4628,9 @@ class G28B2SlimB128MStreamEngine:
                 )
             if is_step0:
                 _require_finite_prompt("GDN2 state", S_next)
-            torch.where(S_next.abs() < float("inf"), S_next, S_buf, out=S_buf)
+            _commit_gdn2_state(S_buf, S_next, occ_ok)
             o_flat = out_4d.reshape(B * N, mixer.d_attn)
         else:
-            rg_f = raw_g.view(B, 1, H, 3, D).float()
-            a_t = torch.sigmoid(rg_f[:, :, :, 0, :])
-            sb_base = torch.sqrt(2.0 * torch.sigmoid(rg_f[:, :, :, 1, :]))
-            w_base = torch.sigmoid(rg_f[:, :, :, 2, :])
-            vis_f = (
-                torch.ones((B, 1), device=x_in.device, dtype=torch.float32)
-                if pin_here
-                else torch.sigmoid(self._lin(x_pool.reshape(B, C), mixer.vis_proj, dt).reshape(B, 1).float())
-            )
-            vis_4d = vis_f.view(B, 1, 1, 1)
-            sb_t = vis_4d * sb_base
-            w_t = vis_4d * w_base
             sal_logits = self._lin(h_2d, mixer.salience_proj, dt).view(B, 1, N, H).float()
             sqrt_pi = torch.sqrt(torch.softmax(sal_logits, dim=2).clamp_min(1e-12))
             q_sp = F.normalize(F.silu(q_all.float()), p=2.0, dim=-1, eps=1e-6).to(dtype=dt)
@@ -4282,7 +4651,7 @@ class G28B2SlimB128MStreamEngine:
             S_all, S_next = gdn2_state_scan_pytorch(G_t, U_scan, a_t, sb_t, w_t, init_state=eff_init)
             if is_step0:
                 _require_finite_prompt("GDN2 state", S_next)
-            torch.where(S_next.abs() < float("inf"), S_next, S_buf, out=S_buf)
+            _commit_gdn2_state(S_buf, S_next, occ_ok)
             o_mem = torch.matmul(q_f, S_all.to(dtype=dt))
             o_flat = (
                 mixer._head_rms_norm(o_mem.float() + d_sk_c.float().view(1, 1, H, 1, 1) * v_f.float())
@@ -5344,6 +5713,7 @@ class G28B2SlimB128MStreamEngine:
             "occ_stats": cv["occ_stats"],
             "dist_margin": fg_bg_margin,
             "mf_finite": mf_out["finite"] if mid.mf_bank is not None else None,
+            "mid_occ_logit": mf_out["conf_logits"] if mid.mf_bank is not None else None,
         }
 
     def _iter_corr_2pass_step(
@@ -5801,6 +6171,7 @@ class G28B2SlimB128MStreamEngine:
         u_flow_s16 = cv_in["u_flow"]
         occ_stats_in = cv_in["occ_stats"]
         occ_stats_mid: torch.Tensor | None = None
+        mid_occ_logit: torch.Tensor | None = None
         mf_finite = None
         v0_t: torch.Tensor | None = None
         taps: list[torch.Tensor] = []
@@ -5815,7 +6186,10 @@ class G28B2SlimB128MStreamEngine:
             if kind == "H":
                 x_cur = self._hyena_step(b_idx, orig, x_cur, dt)
             elif kind == "G":
-                x_cur = self._gdn2_step(b_idx, orig, x_cur, is_step0=is_step0, dt=dt)
+                x_cur = self._gdn2_step(
+                    b_idx, orig, x_cur, is_step0=is_step0, dt=dt,
+                    occ_logit=mid_occ_logit if bool(getattr(orig, "_gdn2_accepts_occ_freeze", False)) else None,
+                )
             elif kind == "A":
                 use_v0 = bool(orig.use_value_resid and v0_t is not None)
                 x_cur, v_cap = self._fa3d_step(
@@ -5831,6 +6205,7 @@ class G28B2SlimB128MStreamEngine:
                 x_cur = x_cur + mid_out["delta_x"]
                 u_flow_s16 = mid_out["u_flow"]
                 occ_stats_mid = mid_out["occ_stats"]
+                mid_occ_logit = mid_out["mid_occ_logit"]
                 mf_finite = mid_out["mf_finite"]
 
             if b_idx in tap_set:
@@ -5842,7 +6217,7 @@ class G28B2SlimB128MStreamEngine:
             loop_k = int(self.cfg.qm_loop_k) if self.cfg.qm_loop_k is not None else int(getattr(qm, "active_loop_k", 2))
             if is_step0:
                 assert prompt_mask is not None
-                qm_res = qm(taps[-1], prompt_mask, online_state=None, loop_k=loop_k)
+                qm_res = _inference_qm(qm)(taps[-1], prompt_mask, online_state=None, loop_k=loop_k)
                 taps[-1] = qm_res[0].to(dtype=dt)
                 qm_coarse = qm_res[1]
                 q_init = qm_res[2].detach()
@@ -5865,7 +6240,7 @@ class G28B2SlimB128MStreamEngine:
                 assert self.qm_state is not None
                 if _has_module_hooks(qm):
                     z_pm = torch.zeros((B, 1, H, W), device=frame_5d.device, dtype=torch.float32)
-                    qm_res = qm(taps[-1], z_pm, online_state=self.qm_state, loop_k=loop_k)
+                    qm_res = _inference_qm(qm)(taps[-1], z_pm, online_state=self.qm_state, loop_k=loop_k)
                     ref_top, qm_coarse, q_next = qm_res[0], qm_res[1], qm_res[2]
                 else:
                     self._ensure_compiled_helpers(frame_5d.device, dt)
@@ -8695,6 +9070,7 @@ __all__ = [
     "g28b2_hyena_t1_post_fft",
     "g28b2_hyena_t1_pre_fft",
     "g28b2_mf_bank_stream_t1",
+    "g28b2_qm_absent_sink_blend",
     "g28b2_relu2",
     "g28b2_rmsnorm",
     "get_g28b2_stats",

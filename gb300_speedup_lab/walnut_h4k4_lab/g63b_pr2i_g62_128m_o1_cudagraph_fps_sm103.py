@@ -22,6 +22,7 @@ from copy import copy
 import gc
 import hashlib
 import importlib.util
+from itertools import count
 import json
 import math
 import os
@@ -31,7 +32,10 @@ import statistics
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+from types import MethodType
+from unittest.mock import patch
 
 import torch
 
@@ -48,6 +52,10 @@ BENCH_JSON = _ROOT / "walnut_h4k4_runs/g63b_pr2i_g62_128m_o1_cudagraph_fps_gb300
 _PRESET = "corrgdn2_2h2g4a_asym_mfbank_fast2tap_v2_slimb_hprefp8_ic2_2048_l8"
 _SEED = 6362
 _LOGITS = ("mask_logits", "occ_logits", "qm_coarse_logits")
+_ABLATION_KEYS = ("qm_refiner.absent_null_sink", "blocks.5.mixer.occ_freeze_scale", "blocks.5.mixer.occ_freeze_bias")
+_FACTORY_LOCK = threading.Lock()
+_EVAL_LOCK = threading.Lock()
+_EVAL_SEQ = count()
 _TARGETS = {512: (250, 4.), 1024: (100, 10.)}
 FULL_CONTROLLER = dict(protect_recent=0, kv_policy="transformed_age_qual", quality_mode="occ_fg_conf",
                        min_commit_qual=0.12, qm_prompt_alpha=0.0625, qm_vis_gate=True,
@@ -193,21 +201,222 @@ def _restore_dustbin(model, policy):
     _check_dustbin(model, policy)
 
 
+def _sink_attention(qm, queries, keys, values, coarse):
+    return _provider()._g28b2_qm_sink_cross_attn(qm, queries, keys, values, coarse)
+
+
+def _register_sink_attention():
+    _provider().register_approved_qm_sink_attn(_sink_attention)
+
+
+_register_sink_attention()
+
+
+def _validate_ablation_state(state, d_q=256):
+    sink, scale, bias = _ABLATION_KEYS
+    if (scale in state) != (bias in state):
+        raise ValueError(f"{scale} and {bias} must be supplied together")
+    for name in _ABLATION_KEYS:
+        if name not in state:
+            continue
+        t = state[name]
+        shapes = ((d_q,),) if name == sink else ((), (1,))
+        if (not torch.is_tensor(t) or t.layout != torch.strided or not t.is_floating_point()
+                or t.shape not in shapes):
+            raise ValueError(f"{name} must be a finite floating tensor with shape in {shapes}")
+        _provider()._validate_ablation_tensor(t, name)
+
+
+def _validate_state_schema(state, expected, label):
+    """Check source weights before strict loading can cast or reshape them."""
+    if state.keys() != expected.keys():
+        raise ValueError(f"{label} keys differ from model state")
+    sink = _ABLATION_KEYS[0]
+    _validate_ablation_state(state, expected[sink].numel() if sink in expected else 256)
+    for name, template in expected.items():
+        if name in _ABLATION_KEYS:
+            continue
+        t = state[name]
+        if (not torch.is_tensor(t) or t.layout != torch.strided or t.is_meta
+                or t._is_zerotensor() or t.is_inference()):
+            raise ValueError(f"{label}.{name} must be a materialized non-inference tensor")
+        if t.shape != template.shape or t.is_floating_point() != template.is_floating_point():
+            raise ValueError(f"{label}.{name} expected shape {tuple(template.shape)} and dtype family "
+                             f"of {template.dtype}, got {tuple(t.shape)} and {t.dtype}")
+        if template.is_floating_point() and (
+                not t.isfinite().all() or not t.to(dtype=template.dtype).isfinite().all()):
+            raise ValueError(f"nonfinite checkpoint weight at {label}.{name}")
+
+
+def _check_ablation_weights(state, model, label):
+    actual = model.state_dict()
+    for name in _ABLATION_KEYS:
+        if name in state and (name not in actual or not _bitwise(state[name], actual[name].to(state[name].device))):
+            raise RuntimeError(f"{label} changed ablation weight {name}")
+
+
+def _checkpoint_ablations(state):
+    # Leave a lone scale or bias unexpected for strict load and the tensor audit.
+    sink, has_scale, has_bias = (key in state for key in _ABLATION_KEYS)
+    return dict(qm_absent_null_sink=sink, gdn2_l5_soft_occ_freeze=has_scale and has_bias)
+
+
+def _ablation_parts(model):
+    blocks = getattr(model, "blocks", ())
+    block = blocks[5] if len(blocks) > 5 else None
+    return getattr(model, "qm_refiner", None), block, getattr(block, "mixer", None)
+
+
+def _model_ablations(model):
+    qm, block, mixer = _ablation_parts(model)
+    sink = hasattr(qm, "absent_null_sink")
+    if sink or (qm is not None and "_cross_attn" in vars(qm)):
+        _register_sink_attention()
+        if not sink or not _provider()._valid_sink_attention(qm):
+            raise RuntimeError("invalid ablations: expected bound absent_null_sink attention")
+    freeze = getattr(mixer, "use_occ_freeze", False)
+    accepts = getattr(block, "_gdn2_accepts_occ_freeze", False)
+    qkv = getattr(block, "_gdn2_qkv_accepts_occ_freeze", False)
+    if type(freeze) is not bool or type(accepts) is not bool or type(qkv) is not bool or accepts != freeze:
+        raise RuntimeError("invalid ablations: inconsistent occupancy flags")
+    flags = dict(qm_absent_null_sink=sink, gdn2_l5_soft_occ_freeze=freeze)
+    if sink or freeze:
+        state = model.state_dict()
+        _validate_ablation_state(state, qm.d_q if sink else 256)
+        if _checkpoint_ablations(state) != flags:
+            raise RuntimeError("invalid ablations: missing or inactive registrations")
+    return flags
+
+
+def _ablation_snapshot(model):
+    qm, block, mixer = _ablation_parts(model)
+    flags = (getattr(mixer, "use_occ_freeze", None), getattr(block, "_gdn2_accepts_occ_freeze", None),
+             getattr(block, "_gdn2_qkv_accepts_occ_freeze", None))
+    mid = getattr(model, "mid_corr_block", None)
+    idx = getattr(model, "mid_requery_idx", None)
+    # Reject tensor-valued policies before tuple equality could synchronize CUDA.
+    if type(idx) is not int or any(f is not None and type(f) is not bool for f in flags):
+        raise RuntimeError("student changed, rebuild streamer")
+    midpoint = (idx, type(idx), id(mid), id(getattr(mid, "mf_bank", None)))
+    tensors = []
+    for name, owner in zip(_ABLATION_KEYS, (qm, mixer, mixer), strict=True):
+        attr = name.rsplit(".", 1)[1]
+        t = getattr(owner, attr, None)
+        if t is not None:
+            if not torch.is_tensor(t) or t.layout != torch.strided or t.is_inference():
+                raise RuntimeError("student changed, rebuild streamer")
+            tensors.append((name, id(t), t.data_ptr(), t._version, t.shape, t.dtype))
+    return (tuple(tensors), tuple((type(f), f) for f in flags), midpoint, _provider()._attention_key(qm))
+
+
+def _restore_ablations(model, ablations, state=None):
+    if state is not None and any(ablations.values()):
+        _validate_ablation_state(state, model.qm_refiner.d_q if ablations["qm_absent_null_sink"] else 256)
+    if ablations["qm_absent_null_sink"]:
+        qm = model.qm_refiner
+        if not hasattr(qm, "absent_null_sink"):
+            token = qm.base_queries.new_zeros(qm.d_q)
+            if state is not None:
+                token = token.to(state[_ABLATION_KEYS[0]].dtype)
+            qm.register_parameter("absent_null_sink", torch.nn.Parameter(token))
+        _register_sink_attention()
+        qm._cross_attn = MethodType(_sink_attention, qm)
+    if ablations["gdn2_l5_soft_occ_freeze"]:
+        if (len(model.blocks) <= 5 or model.blocks[5].kind != "G"
+                or getattr(getattr(model, "mid_corr_block", None), "mf_bank", None) is None):
+            raise ValueError("soft freeze requires GDN2 block 5 and midpoint occupancy")
+        block = model.blocks[5]
+        block._gdn2_accepts_occ_freeze = True
+        block._gdn2_qkv_accepts_occ_freeze = True
+        mixer = block.mixer
+        mixer.use_occ_freeze = True
+        for name, default in (("occ_freeze_scale", 1.), ("occ_freeze_bias", 0.)):
+            if getattr(mixer, name, None) is None:
+                # Disabled PR-2K mixers reserve these names as None parameters.
+                if hasattr(mixer, name):
+                    delattr(mixer, name)
+                value = mixer.d_skip.new_tensor(default)
+                if state is not None:
+                    src = state[f"blocks.5.mixer.{name}"]
+                    value = value.to(src.dtype).reshape(src.shape)
+                mixer.register_buffer(name, value)
+    if any(ablations.values()):
+        model._g65_ablations = dict(qm_absent_null_sink=bool(ablations["qm_absent_null_sink"]),
+                                   gdn2_l5_soft_occ_freeze=bool(ablations["gdn2_l5_soft_occ_freeze"]))
+
+
+def _check_ablations(model, ablations):
+    actual = _model_ablations(model)
+    if actual != ablations:
+        raise RuntimeError(f"model ablations {actual} differ from checkpoint {ablations}")
+
+
 def _load_native(ev, load, *args, **kwargs):
     """Keep PR-2K's strict loader and capture its actual raw/EMA selection."""
+    from second_opt.vos import models
+    from gb300_speedup_lab.walnut_h4k4_lab.run_g63b_certify_128m_ckpt import _state_siblings, _tensor_paths
+
     policy = None
+    ablations = _checkpoint_ablations({})
+    source = {}
+    siblings = {}
+    owner = threading.current_thread()
+    handles = []
 
     def select(payload, which):
-        nonlocal policy
+        nonlocal policy, ablations, siblings
+        siblings = _state_siblings(payload)
+        for key, sibling in siblings.items():
+            if not sibling:
+                raise ValueError(f"expected nonempty {key}")
+            _validate_ablation_state(sibling)
+            if not all(isinstance(k, str) and torch.is_tensor(v) for k, v in sibling.items()):
+                raise ValueError(f"{key} must map names to tensors")
+        for path in _tensor_paths(payload):
+            if len(path) != 2 or path[0] not in siblings or path[1] not in siblings[path[0]]:
+                raise ValueError(f"unexpected checkpoint tensor at {path}")
+        state = siblings[ev.STATE_DICT_KEYS[which]]
+        for key, sibling in siblings.items():
+            if sibling.keys() != state.keys():
+                raise ValueError(f"{key} keys differ from selected checkpoint state")
         tensors = ev.load_checkpoint_state_dict(payload, which=which)
-        policy = _checkpoint_dustbin(payload, payload[ev.STATE_DICT_KEYS[which]])
+        source.update((k, state[k]) for k in _ABLATION_KEYS if k in state)
+        policy = _checkpoint_dustbin(payload, state)
+        ablations = _checkpoint_ablations(state)
         return tensors
 
+    def restore(model, state, *unused):
+        # The evaluator mounts QM after construction and before strict loading.
+        _restore_ablations(model, _checkpoint_ablations(state), state)
+        expected = model.state_dict()
+        for key, sibling in siblings.items():
+            _validate_state_schema(sibling, expected, key)
+
+    def build_with_hook(*args, **kwargs):
+        model = build(*args, **kwargs)
+        if threading.current_thread() is owner and models.build_vos_model is build_with_hook:
+            handles.append(model.register_load_state_dict_pre_hook(restore))
+        return model
+
     native = g62._bind(load, load_checkpoint_state_dict=select)
-    model, meta = native(*args, **kwargs)
+    # The evaluator imports the factory inside load_streaming_model. Read the
+    # original under the same lock that protects patching and restoration.
+    with _FACTORY_LOCK:
+        build = models.build_vos_model
+        try:
+            with patch.object(models, "build_vos_model", build_with_hook):
+                model, meta = native(*args, **kwargs)
+        finally:
+            for handle in handles:
+                handle.remove()
+    if source:
+        _check_ablation_weights(source, model, "native loader")
     _restore_dustbin(model, policy)
+    _check_ablations(model, ablations)
     if policy is not None:
         meta["g65_dustbin"] = policy
+    if any(ablations.values()):
+        meta["g65_ablations"] = ablations
     return model, meta
 
 
@@ -233,39 +442,50 @@ def _load_eval(path, device):
     """Execute the checked-out evaluator with its strict raw checkpoint loader."""
     import cv2
 
-    threads = cv2.getNumThreads()
-    opencl = cv2.ocl.useOpenCL()
-    spec = importlib.util.spec_from_file_location("_g63b_pr2i_eval", _eval_path(_verify()))
+    name = f"_g63b_pr2i_eval_{threading.get_ident()}_{next(_EVAL_SEQ)}"
+    spec = importlib.util.spec_from_file_location(name, _eval_path(_verify()))
     module = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = module
-    try:
-        spec.loader.exec_module(module)
-        return _load_native(module, module.load_streaming_model, path, which="raw", device=device,
-                            hyena_backend="triton" if device.type == "cuda" else "pytorch")
-    finally:
-        del sys.modules[spec.name]
-        cv2.setNumThreads(threads)
-        cv2.ocl.setUseOpenCL(opencl)
+    # Importing the evaluator changes process-wide OpenCV settings.
+    with _EVAL_LOCK:
+        threads = cv2.getNumThreads()
+        opencl = cv2.ocl.useOpenCL()
+        sys.modules[name] = module
+        try:
+            spec.loader.exec_module(module)
+            return _load_native(module, module.load_streaming_model, path, which="raw", device=device,
+                                hyena_backend="triton" if device.type == "cuda" else "pytorch")
+        finally:
+            sys.modules.pop(name, None)
+            cv2.setNumThreads(threads)
+            cv2.ocl.setUseOpenCL(opencl)
 
 
 def _bitwise(a, b):
-    return (a.shape == b.shape and a.dtype == b.dtype
-            and torch.equal(a.contiguous().reshape(-1).view(torch.uint8),
-                            b.contiguous().reshape(-1).view(torch.uint8)))
+    return _provider()._tensors_bitwise_equal(a, b)
 
 
 def _certify_export(raw, clean, frames, prompt):
     device = frames.device
-    state = clean.state_dict()
-    if (raw.state_dict().keys() != state.keys() or any("writer_aux" in key for key in state)
+    raw_abl, clean_abl = _model_ablations(raw), _model_ablations(clean)
+    if raw_abl != clean_abl:
+        raise RuntimeError("raw and clean ablations differ")
+    raw_state, state = raw.state_dict(), clean.state_dict()
+    _check_ablation_weights(raw_state, clean, "clean")
+    if (raw_state.keys() != state.keys() or any("writer_aux" in key for key in state)
             or clean.mid_corr_block.mid_q_norm._forward_hooks):
         raise RuntimeError("unclean G54 student export")
     strict = _student(device, clean.config.img_size, **_module_dustbin(clean.config)).eval()
     policy = _checkpoint_dustbin({"model_config": clean.config.to_dict()}, state) or _module_dustbin(clean.config)
+    ablations = _checkpoint_ablations(state)
+    if clean_abl != ablations:
+        raise RuntimeError("export ablations differ from checkpoint")
     _check_dustbin(raw, policy)
     _check_dustbin(clean, policy)
     _restore_dustbin(strict, policy)
+    _restore_ablations(strict, ablations, state)
     strict.load_state_dict(state, strict=True)
+    _check_ablations(strict, ablations)
+    _check_ablation_weights(raw_state, strict, "strict")
     _check_dustbin(strict, policy)
     _WORK.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=_WORK) as scratch:
@@ -275,16 +495,34 @@ def _certify_export(raw, clean, frames, prompt):
                         rgb_norm=g62.RGB_NORM, router_rev=g62.ROUTER_REV), path)
         loaded, meta = _load_eval(path, device)
     _check_dustbin(loaded, policy)
+    _check_ablations(loaded, ablations)
+    _check_ablation_weights(raw_state, loaded, "eval")
     with torch.no_grad(), torch.autocast(device.type, dtype=torch.bfloat16, enabled=device.type == "cuda"):
         ref = raw.eval()(frames, prompt, return_aux=False)
         fields = [k for k, v in ref.items() if torch.is_tensor(v)]
         if not set(_LOGITS).issubset(fields) or not all(torch.isfinite(ref[k]).all() for k in fields):
             raise RuntimeError("invalid reference logits")
-        for label, model in (("export", clean), ("strict", strict), ("eval", loaded)):
+
+        def check_bitwise(label, model, reference):
             out = model(frames, prompt, return_aux=False)
             for k in fields:
-                if not _bitwise(ref[k], out[k]):
+                if not _bitwise(reference[k], out[k]):
                     raise RuntimeError(f"{label} changed {k}")
+
+        check_bitwise("export", clean, ref)
+        strict_ref = ref
+        if (ablations["qm_absent_null_sink"] and frames.is_cuda
+                and clean.qm_refiner._cross_attn.__func__ is not _sink_attention):
+            # Native G65 and fused inference round the foreground reduction differently.
+            with patch.dict(clean._modules, qm_refiner=_provider()._inference_qm(clean.qm_refiner)):
+                strict_ref = clean(frames, prompt, return_aux=False)
+            for k in fields:
+                atol = 5e-3 if ref[k].dtype == torch.bfloat16 else 1e-4
+                if not torch.isfinite(strict_ref[k]).all() or not torch.allclose(
+                        strict_ref[k].float(), ref[k].float(), atol=atol, rtol=1e-3):
+                    raise RuntimeError(f"inference sink changed {k}")
+        check_bitwise("strict", strict, strict_ref)
+        check_bitwise("eval", loaded, strict_ref)
         # Also probe causality on the exact device and geometry used for
         # certification. The FP32 window check separately tests every cut.
         changed = frames.clone()
@@ -396,10 +634,18 @@ class PR2ICUDAGraph128MStreamer:
         cfg = student.config
         if k_mem != 16 or cfg.t_len != 16:
             raise ValueError("G62 requires k_mem=16 and T=16")
+        # Optional G65 tensors can be parameters or buffers. Pin the base model independently.
+        self._ablations = _model_ablations(student)
+        optional = set()
+        if self._ablations["qm_absent_null_sink"]:
+            optional.add(_ABLATION_KEYS[0])
+        if self._ablations["gdn2_l5_soft_occ_freeze"]:
+            optional.update(_ABLATION_KEYS[1:])
+        base_params = sum(p.numel() for name, p in student.named_parameters() if name not in optional)
         if (cfg.preset_name != _PRESET or tuple(cfg.layer_pattern) != tuple("HGAAHGAA")
                 or not cfg.mfbank_causal_best or not cfg.ic2_causal_proto
                 or not hasattr(student, "qm_refiner") or hasattr(student, "writer_aux")
-                or sum(p.numel() for p in student.parameters()) != 128840476):
+                or base_params != 128840476):
             raise ValueError("expected a clean G62 SlimB+IC2 QM-K2 student")
         if any(m.training for m in student.modules()) or g28._model_has_any_hooks(student):
             raise ValueError("close training hooks and use student.eval() before streaming")
@@ -427,6 +673,8 @@ class PR2ICUDAGraph128MStreamer:
         self._dustbin_owners = tuple((obj, obj.scale_norm_dustbin, obj.dustbin_ref_tokens)
                                      for obj in (cfg, *student.modules())
                                      if hasattr(obj, "scale_norm_dustbin"))
+        self._cross_attn = vars(student.qm_refiner).get("_cross_attn")
+        self._ablation_sig = _ablation_snapshot(student)
         self._student = student.requires_grad_(False)
         model = _pack_convolutions(student) if self.dtype == torch.bfloat16 else student
         self._engine = g28.G28B2SlimB128MStreamEngine(model, g28.G28B2StreamConfig(
@@ -442,6 +690,7 @@ class PR2ICUDAGraph128MStreamer:
         self._weights = (*student.parameters(), *student.buffers())
         self._versions = tuple(g28._safe_version(p) for p in self._weights)
         self._engines = (self._engine,)
+        self._cache_keys = self._cache_keys_now()
         self._graphs = []
         self._owner = self._input = self._outputs = self._pointers = None
         self._shape = None
@@ -454,8 +703,19 @@ class PR2ICUDAGraph128MStreamer:
         return (sum(e.gdn2_gluon_calls for e in self._engines),
                 sum(e.gdn2_wave6_calls for e in self._engines))
 
+    def _cache_keys_now(self):
+        # The signature tuple is immutable and reused by identity between resets.
+        return tuple((e._cache_gen, e._last_model_sig) for e in self._engines)
+
     def _pointers_now(self):
-        return tuple(e._anchor_ptr_sig() for e in self._engines)
+        # Scan addresses only at capture/reset boundaries. G28 advances the
+        # generation before replacing packed storage between these checks.
+        def packed(e):
+            return tuple(t.data_ptr() for cache in (e._lin_w_cache, e._gdn2_w_qkv, e._fa3d_w_kv)
+                         for entry in cache.values() for t in entry[1:] if t is not None)
+
+        return (self._cache_keys_now(), _ablation_snapshot(self._student),
+                tuple((e._anchor_ptr_sig(), packed(e)) for e in self._engines))
 
     def _dispatch_delta(self, before):
         gluon, wave6 = self._counts()
@@ -484,7 +744,10 @@ class PR2ICUDAGraph128MStreamer:
     def _check(self, frame):
         if self._engine is None:
             raise RuntimeError("streamer closed")
-        if self._student.training or self._engine._dirty_epoch:
+        if (self._student.training or any(e._dirty_epoch for e in self._engines)
+                or self._cache_keys_now() != self._cache_keys
+                or vars(self._student.qm_refiner).get("_cross_attn") is not self._cross_attn
+                or _ablation_snapshot(self._student) != self._ablation_sig):
             raise RuntimeError("student changed, rebuild streamer")
         for engine in self._engines:
             recent = engine.cfg.protect_recent
@@ -603,7 +866,8 @@ class PR2ICUDAGraph128MStreamer:
                     # in place so neither warmup nor capture consumes a frame.
                     out = self._seed(mask)
                 if self._graphs and self._pointers_now() != self._pointers:
-                    raise RuntimeError("reset moved graph inputs")
+                    raise RuntimeError("reset moved graph inputs or invalidated packed weights")
+                self._cache_keys = self._cache_keys_now()
                 for key in _LOGITS:
                     self._outputs[key].copy_(out[key])
             except BaseException:
@@ -646,7 +910,8 @@ class PR2ICUDAGraph128MStreamer:
             for engine in self._engines:
                 engine.close()
             self._engines = ()
-            self._student = None
+            self._student = self._cross_attn = None
+            self._cache_keys = ()
             self._weights = ()
             self._dustbin_owners = ()
             self._engine = self._owner = self._input = self._outputs = self._pointers = None
