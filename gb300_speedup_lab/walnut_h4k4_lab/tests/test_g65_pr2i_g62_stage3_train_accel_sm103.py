@@ -611,6 +611,7 @@ def test_ddp_replay_starts_after_reducer_timing_window():
     bridge = object.__new__(g.Stage3TrainAccelBridge)
     bridge.student = Wrapper()
     bridge._current = g._GraphPlans(teacher=object())
+    bridge._rollout_chunks = 1
     bridge._rollout_graph = False
     bridge._pool_live = False
     update = g.Stage3TrainAccelBridge._update_on_stream
@@ -1242,14 +1243,15 @@ def _synthetic_section(world, path, limits):
 
 
 def _rollout_section(binding, frames, *, ddp=True, samples=g._MIN_ITERS):
-    warmup = (g._DDP_WARMUP if ddp else g._SINGLE_WARMUP) + 1
+    warmup = (g._ddp_warmup_steps(frames//16) if ddp else g._SINGLE_WARMUP) + 1
     cases = {}
     for size, mbs in ((512, 2), (1024, 1)):
         ms = (4500. if size == 512 else 6500.) * (frames / 48.)
         ranks = []
         for rank, (host, _) in enumerate(g._HOSTS):
-            engines = dict(stair_fallback=0, vetoed_steps=0, train_replays=0 if ddp else samples+1,
-                           rollout_chunks=(warmup+samples)*(frames//16))
+            engines = dict(stair_fallback=0, vetoed_steps=0, train_replays=samples+1,
+                           train_captures=1, stem_calls=(warmup+samples)*(frames//8-1),
+                           prefix_calls=(warmup+samples)*(frames//8), rollout_chunks=(warmup+samples)*(frames//16))
             ranks.append(dict(**binding, hw=size, frames=frames, mbs=mbs, objects=2, warmup=warmup,
                 iters=samples, step_ms=[ms]*samples, ms_per_step=ms, peak_vram_gib=210., engines=engines,
                 options={"rollout_chunks": frames//16}, hard_gt_only=False, backend="nccl", world_size=2,
@@ -1310,6 +1312,12 @@ def test_rollout_rank_evidence(frames):
     for case in section["cases"].values():
         ranks = case["ranks"]
         row = ranks[1]
+        for name in ("train_captures", "stem_calls", "prefix_calls"):
+            with patch.dict(row["engines"]), pytest.raises(RuntimeError, match="rollout"):
+                del row["engines"][name]
+                validate(section, frames, binding)
+            with patch.dict(row["engines"], {name: 2}), pytest.raises(RuntimeError, match="rollout"):
+                validate(section, frames, binding)
         for target, change in ((case, dict(ranks=ranks[:1])), (row, dict(rank=0)),
                                (row, dict(peak_vram_gib=210.01)), (row["engines"], dict(train_replays=1)),
                                (row["metrics"][0], dict(step_vetoed=1)), (row["metrics"][-1], dict(grad_norm=2.))):
@@ -2523,7 +2531,8 @@ def test_training_signature_tracks_policy_modules_and_storage():
             change(b.q4, "extra_weight", param)
             assert b.q4.extra_weight is param
         change(b.q4, "mo_compete_margin", np.float64(12.))
-        for name, value in dict(teacher_window=24, teacher_mode="fp8_fast", absent_mask_kl_weight=.5).items():
+        for name, value in dict(teacher_window=24, teacher_mode="fp8_fast", absent_mask_kl_weight=.5,
+                                distractor_compete_weight=.15).items():
             change(b, name, value)
         for name, value in dict(rollout_chunks=3, use_fp8_staircase=True).items():
             old = key()
@@ -2591,8 +2600,6 @@ def test_manual_targets_preserve_hard_and_dual_resolution_plans():
     output = ((torch.zeros(1), torch.zeros(1)),) * 2
     with patch.object(torch.cuda, "synchronize"), patch.object(torch.cuda, "device"), \
             g.install_g65_stage3_train_accel(teacher, tiny()) as b, \
-            patch.object(torch, "is_autocast_enabled", return_value=True), \
-            patch.object(torch, "get_autocast_dtype", return_value=torch.bfloat16), \
             patch.object(g.g63a._RGBWindows, "_signature", return_value=("teacher",)), \
             patch.object(g.g63a, "_engines"), patch.object(g, "_pair", return_value=output) as eager, \
             patch.object(g, "_Plan", side_effect=lambda *a, pool: Mock(calls={}, replay=Mock(return_value=output))) as make:
@@ -2601,7 +2608,11 @@ def test_manual_targets_preserve_hard_and_dual_resolution_plans():
 
         def targets(size):
             frame = torch.zeros(1).expand(1, 16, 3, size, size)
-            b._targets(frame, frame[:, 0, :1], None)
+            # Restrict CUDA emulation to the teacher. Real student autocast
+            # contexts restore the state they read from these accessors.
+            with patch.object(torch, "is_autocast_enabled", return_value=True), \
+                    patch.object(torch, "get_autocast_dtype", return_value=torch.bfloat16):
+                b._targets(frame, frame[:, 0, :1], None)
 
         targets(512)
         targets(512)
@@ -2750,7 +2761,7 @@ def test_noninterleaved_dual_resolution_keeps_captures_until_rope_rebuild(manual
         assert bridge._training_signature(a) not in bridge._training_plans
 
 
-def test_rollout_warmup_keeps_teacher_windows_outside_student_pool():
+def test_rollout_warmup_shares_student_pool_with_teacher_windows():
     from contextlib import contextmanager
 
     events = []
@@ -2774,7 +2785,7 @@ def test_rollout_warmup_keeps_teacher_windows_outside_student_pool():
         b._rollout_graph = True
         with patch.object(b, "_window_targets", targets):
             b._update_on_stream(b.make_optimizer(), batch, None)
-        assert events == ["teacher", "enter", "exit"] * 3
+        assert events == ["enter", "teacher", "teacher", "teacher", "exit"]
 
 
 @pytest.mark.parametrize("static", [True, False])
@@ -2834,6 +2845,9 @@ def test_native_q4_ddp_votes_distinguish_denominator_packets():
             return packet[0].item()
 
         default = vote()
+        b.distractor_compete_weight = .15
+        assert default != vote()
+        b.distractor_compete_weight = 0.
         assert default != vote(fixed_lovasz_seed=True)
         assert default == vote(mo_ce_weight=0.) == vote(mo_compete_weight=0.)
         assert len({default, vote(mo_ce_weight=0., mo_compete_weight=0.),
@@ -4568,8 +4582,6 @@ def test_live_student_commit_isolates_reentrant_teacher(rollout, warm, swap):
     with patch.object(torch.cuda, "synchronize"), patch.object(torch.cuda, "device"), \
             g.install_g65_stage3_train_accel(teacher, tiny(), rollout_chunks=4 if rollout else 1) as b, \
             patch.object(torch.cuda, "current_stream") as stream, \
-            patch.object(torch, "is_autocast_enabled", return_value=True), \
-            patch.object(torch, "get_autocast_dtype", return_value=torch.bfloat16), \
             patch.object(g.g63a._RGBWindows, "_signature", return_value=("teacher",)), \
             patch.object(g.g63a, "_engines"), patch.object(g, "_pair", return_value=output) as eager, \
             patch.object(g, "_Plan", return_value=resident):
@@ -4577,7 +4589,11 @@ def test_live_student_commit_isolates_reentrant_teacher(rollout, warm, swap):
         b._window = object()
 
         def diagnostic(*args):
-            b._targets(frame, frame[:, 0, :1], None)
+            # Restrict CUDA emulation to the teacher. Real student autocast
+            # contexts restore the state they read from these accessors.
+            with patch.object(torch, "is_autocast_enabled", return_value=True), \
+                    patch.object(torch, "get_autocast_dtype", return_value=torch.bfloat16):
+                b._targets(frame, frame[:, 0, :1], None)
 
         def overwrite(inputs):
             shared.fill_(9.)
@@ -4883,3 +4899,809 @@ def test_dynamic_rollout_ddp_zero_reads_and_active_mid_occ_zero_grad():
                     torch.testing.assert_close(actual, ref, atol=0.0, rtol=0.0)
     finally:
         dist.destroy_process_group()
+
+
+def test_distractor_weight_validation():
+    class Float(float):
+        pass
+
+    with pytest.raises(ValueError, match="distractor_compete_weight"):
+        g.install_g65_stage3_train_accel(ProbeTeacher(), tiny(), distractor_compete_weight=-1.)
+    with g.build_g65_stage3_train_accel_bridge(ProbeTeacher(), tiny(), distractor_compete_weight=.25) as b:
+        for value in (-1., float("nan"), float("inf"), 1e-60, True, torch.tensor(False)):
+            with pytest.raises(ValueError, match="distractor_compete_weight"):
+                b.distractor_compete_weight = value
+        for value in (Float(.1), torch.nn.Parameter(torch.ones(())), torch.nn.Buffer(torch.ones(())),
+                      torch.empty((), device="meta")):
+            with pytest.raises(TypeError, match="distractor_compete_weight"):
+                b.distractor_compete_weight = value
+        assert b.distractor_compete_weight == .25
+
+
+@pytest.mark.parametrize("k,hard", [(1, False), (1, True), (2, False), (2, True)])
+def test_distractor_single_chunk_matches_walnut(k, hard):
+    from second_opt.vos import ws2_losses
+
+    x, p, y = g.g62.procedural_batch(2, 64, k, seed=43)
+    objects = torch.ones(2, k, dtype=torch.bool)
+    objects[1, -1] = False
+    sw = torch.tensor([.75, 1.25])
+    ignore = torch.zeros_like(y)
+    ignore[:, 1:, -1, :8, :8] = True
+    unknown = torch.zeros(2, 16, dtype=torch.bool)
+    vanished = unknown.clone()
+    unknown[:, 3] = vanished[:, 4] = True
+    y[:, 8] = False
+    ignore[:, 8] = False
+    d = torch.ones(2, 16, k, 32, 32)
+    d[..., :2, 8:] = float("inf")
+    d[..., -1, :] = float("nan")
+    d[:, :, 0, 8:10] = .5
+    clean = (torch.isfinite(d) & (d > .5)).repeat_interleave(2, -1).repeat_interleave(2, -2)
+    active = objects[:, None, :, None, None]
+    clean &= ~(((y | ignore) & active).any(2, keepdim=True))
+    options = dict(target_masks=y, valid_objects=objects, sample_weights=sw, ignore_pixel_mask=ignore,
+                   unknown_void_frames=unknown, target_vanished=vanished, hard_gt_only=hard)
+    loss = ws2_losses.compute_distractor_compete_loss
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), tiny().eval()) as b:
+        with patch.object(ws2_losses, "compute_distractor_compete_loss") as skipped:
+            full = d.nan_to_num(posinf=0).repeat_interleave(2, -1).repeat_interleave(2, -2)
+            baseline = b(x, p, distractor_mask=full, **options)
+            b.distractor_compete_weight = 0.
+            zero = b(x, p, distractor_mask=full, **options)
+            skipped.assert_not_called()
+            for left, right in zip(baseline[:6], zero[:6], strict=True):
+                assert torch.equal(left, right)
+        b.distractor_compete_weight = .15
+        with patch.object(ws2_losses, "compute_distractor_compete_loss", wraps=loss) as call:
+            result = b(x, p, distractor_mask=d.squeeze(2) if k == 1 else d, **options)
+        call.assert_called_once()
+
+        def flat(v):
+            return torch.cat([v[i:i+1, :, j:j+1] for i in range(2) for j in range(k)])
+
+        assert torch.equal(call.call_args.args[2], flat(clean))
+        void = (unknown | vanished).repeat_interleave(k, 0)
+        assert torch.equal(call.call_args.kwargs["unknown_void_frames"], void)
+        dc = loss(flat(result.mask_logits), flat(y), flat(clean), ignore_pixel_mask=flat(ignore),
+                  sample_weights=(sw[:, None]*objects).flatten(), unknown_void_frames=void,
+                  sync_ddp_denoms=False)
+        assert dc > 0
+        assert torch.equal(result.hard_loss, baseline.hard_loss + .15*dc)
+        assert torch.equal(result.loss, baseline.loss + .15*dc)
+        torch.testing.assert_close(result.loss, result.hard_loss + g.g59.WRITER_WEIGHT*result.writer_aux_loss
+                                   + result.kd_loss)
+        if hard:
+            assert result.writer_aux_loss == result.kd_loss == 0
+        grad, = torch.autograd.grad(dc, result.mask_logits)
+        assert grad.any() and not grad[unknown | vanished].any() and not grad[1, :, -1].any()
+        with pytest.raises(ValueError, match="distractor_mask"):
+            b(x, p, distractor_mask=d.repeat(1, 1, 3, 1, 1), **options)
+
+
+@pytest.mark.parametrize("present", [False, True])
+def test_distractor_ddp_denominator_and_no_scalar_reads(present):
+    z = torch.rand(2, 16, 2, 8, 8, requires_grad=True)
+    y = torch.zeros_like(z, dtype=torch.bool)
+    d = torch.ones_like(y[:, :, :1]) if present else None
+    objects = torch.tensor([[True, False], [True, True]])
+    frames = torch.ones(2, 16, dtype=torch.bool)
+    group = object()
+    with patch.object(dist, "is_initialized", return_value=True), patch.object(dist, "get_world_size", return_value=2), \
+            patch.object(dist, "all_reduce") as reduce, _ScalarReads() as trace:
+        dc = g._distractor_compete(z, y, d, frames, frames, y, objects, None, None, None, group)
+        dc.backward()
+    assert trace.reads == 0
+    reduce.assert_called_once()
+    assert reduce.call_args.kwargs["group"] is group and reduce.call_args.args[0] == 45
+    assert z.grad is not None and bool(z.grad.any()) == present and bool(dc > 0) == present
+
+
+@pytest.mark.parametrize("chunks", [3, 4])
+def test_distractor_continuations_and_train_step(chunks, deterministic_rollout):
+    from second_opt.vos import ws2_losses
+
+    x, p, y = g.g62.procedural_batch(1, 64, 1, seed=23)
+    x, y = (v.repeat(1, chunks, 1, 1, 1) for v in (x, y))
+    d = torch.zeros_like(y)
+    d[:, ::16] = True
+    unknown = torch.zeros(x.shape[:2], dtype=torch.bool)
+    vanished = unknown.clone()
+    unknown[:, 5::16] = vanished[:, 6::16] = True
+    options = dict(target_masks=y, distractor_mask=d, unknown_void_frames=unknown, target_vanished=vanished,
+                   hard_gt_only=chunks == 4)
+    loss = ws2_losses.compute_distractor_compete_loss
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), tiny(), rollout_chunks=chunks) as b:
+        with patch.object(ws2_losses, "compute_distractor_compete_loss") as skipped, torch.no_grad():
+            baseline = b(x, p, **options)
+            skipped.assert_not_called()
+        b.distractor_compete_weight = .25
+        with patch.object(ws2_losses, "compute_distractor_compete_loss", wraps=loss) as calls:
+            out = b(x, p, **options)
+        assert [c.args[0].size(1) for c in calls.call_args_list] == [16] + [17]*(chunks-1)
+        # A prompt-free reference covers the entire continuation, including its first row.
+        terms = []
+        for i in range(chunks):
+            sl = slice(16*i, 16*(i+1))
+            terms.append(loss(out.mask_logits[:, sl], y[:, sl], (d & ~y)[:, sl], slice_prop=i == 0,
+                              unknown_void_frames=(unknown | vanished)[:, sl], sync_ddp_denoms=False))
+        assert terms[0] == 0 and all(term > 0 for term in terms[1:])
+        dc = torch.stack(terms).mean()
+        torch.testing.assert_close(out.hard_loss, baseline.hard_loss + .25*dc)
+        grad, = torch.autograd.grad(dc, out.mask_logits, retain_graph=True)
+        assert torch.equal(grad.flatten(2).any(-1).nonzero()[:, 1], torch.arange(16, 16*chunks, 16))
+        out.mask_logits.retain_grad()
+        out.loss.backward()
+        grads = g._gradients(b)
+        chunk_grads = []
+        backward = g._backward
+
+        def capture(bridge, result, scale):
+            result.mask_logits.register_hook(chunk_grads.append)
+            backward(bridge, result, scale)
+
+        with patch.object(g, "_backward", capture):
+            row = b.train_step(x, p, optimizer=b.make_optimizer(lr=0.), step_optimizer=False, **options)
+        torch.testing.assert_close(row["loss"], out.loss)
+        assert torch.equal(torch.cat(chunk_grads, 1), out.mask_logits.grad)
+        # Shared parameters accumulate in different orders in the single
+        # manual backward and the chronological chunk backwards.
+        live = g._gradients(b)
+        assert live.keys() == grads.keys()
+        expected = torch.cat([v.flatten() for v in grads.values()]).double()
+        actual = torch.cat([live[name].flatten() for name in grads]).double()
+        torch.testing.assert_close(actual.norm(), expected.norm(), rtol=1e-3, atol=1e-5)
+        assert torch.nn.functional.cosine_similarity(actual, expected, dim=0) > .999999
+
+
+@pytest.mark.parametrize("chunks,steps", [(3, 4), (4, 3)])
+def test_ddp_rollout_reducer_warmup(chunks, steps):
+    assert g._ddp_warmup_steps(chunks) == steps
+    assert (steps-1)*chunks < g._DDP_WARMUP <= steps*chunks
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), tiny(), rollout_chunks=chunks) as b:
+        b._rollout_graph = True
+        with patch.object(g, "DDP", type(b.student)), patch.object(b, "_rollout_step") as eager, \
+                patch.object(b, "zero_grad"), patch.object(g.gc, "collect") as collect, \
+                patch.object(torch.cuda, "empty_cache") as clear, patch.object(g, "_StaticRollout") as capture:
+            for _ in range(steps):
+                b._update_on_stream(None, (), None)
+            assert eager.call_count == steps
+            capture.assert_not_called()
+            b._update_on_stream(None, (), None)
+            b._update_on_stream(None, (), None)
+            collect.assert_called_once()
+            clear.assert_called_once()
+            capture.assert_called_once()
+            assert capture.return_value.step.call_count == 2
+            b._current.training = None
+
+
+def test_rollout_ddp_graph_stream_and_loggers():
+    if dist.is_initialized():
+        pytest.skip("requires a private reducer")
+    dist.init_process_group("gloo", store=dist.HashStore(), rank=0, world_size=1)
+    try:
+        default, side = object(), object()
+        teacher = ProbeTeacher()
+        teacher.config.d_model = 2048
+        for static, backend, stream, enabled in (
+            (True, "nccl", side, True), (True, "nccl", default, False),
+            (False, "nccl", side, False), (True, "gloo", side, False),
+        ):
+            student = g.DDP(tiny(), static_graph=static)
+            object.__setattr__(student.module.config, "d_model", 1024)
+            with patch.object(g, "_sm103", return_value=True), patch.object(g, "dist", wraps=dist) as backend_api, \
+                    patch.object(torch.cuda, "current_stream", return_value=stream), \
+                    patch.object(torch.cuda, "default_stream", return_value=default):
+                backend_api.get_backend.return_value = backend
+                with g.install_g65_stage3_train_accel(teacher, student, rollout_chunks=3) as b:
+                    assert b._rollout_graph is b.cuda_graph is enabled
+                    assert b._train_stream is (side if enabled else None)
+                    for wrapper in (b.student, b.writer_aux):
+                        assert isinstance(wrapper.logger, g._GraphDDPLogger) is enabled
+                assert not isinstance(student.logger, g._GraphDDPLogger)
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.parametrize("size,count,streams", [(512, 1, 0), (512, 4, 4), (512, 8, 0), (1024, 2, 0)])
+def test_rollout_object_stream_sizing(size, count, streams):
+    x = torch.zeros(1).expand(count, 48, 3, 1, size)
+    p = torch.ones(1).expand(count, 1, 1, size)
+    batch = g._TrainBatch(x, p, p[:, None].expand(count, 48, 1, 1, size))
+    raw = tiny()
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), raw, rollout_chunks=3) as b, \
+            patch.object(raw, "qm_refiner", create=True), patch.object(torch.cuda, "Stream") as make, \
+            patch.object(b, "_window_targets", side_effect=StopIteration):
+        b._rollout_graph = True
+        with pytest.raises(StopIteration):
+            b._rollout(batch)
+        assert not b._warm_rollout_grids and not make.called
+        b._warm_rollout_grids.add((x.shape[-2:], x.dtype, x.device, None, None, ()))
+        with pytest.raises(StopIteration):
+            b._rollout(batch)
+        assert make.call_count == len(b._object_streams) == streams
+
+
+@pytest.mark.parametrize("chunks", [3, 4])
+@pytest.mark.parametrize("window", [16, 24])
+@torch.no_grad()
+def test_rollout_cached_rgb_windows_and_override(chunks, window):
+    class Teacher(ProbeTeacher):
+        def encode_rgb_stem_2d(self, frames):
+            return dict(f2_rgb=frames[:, :, :1], f4_rgb=frames[:, :, 1:2], x_rgb=frames[:, :, 2:])
+
+        def forward(self, x, prompt, *, query_only_last_n, cached_rgb_stem=None):
+            assert query_only_last_n == 1
+            rgb = cached_rgb_stem
+            if rgb is None:
+                rgb = self.encode_rgb_stem_2d(x)
+            else:
+                assert torch.equal(rgb["f2_rgb"], x[:, -1:, :1])
+                assert torch.equal(rgb["f4_rgb"], x[:, :, 1:2])
+                assert torch.equal(rgb["x_rgb"], x[:, :, 2:])
+            mask = rgb["f2_rgb"][:, -1:] + rgb["f4_rgb"].mean(1, keepdim=True) + prompt[:, None]
+            return dict(mask_logits=mask, occ_logits=mask.amax((-2, -1)))
+
+    teacher = Teacher()
+    _, p, y = g.g62.procedural_batch(1, 64, 2, seed=7)
+    x = torch.randn(1, chunks*16, 3, 64, 64)
+    y = y.repeat(1, chunks, 1, 1, 1)
+    with g.install_g65_stage3_train_accel(teacher, tiny(), rollout_chunks=chunks, teacher_window=window) as b:
+        objects = torch.ones(1, 2, dtype=torch.bool)
+        reference = [row for i in range(chunks) for row in b._window_targets(x, p, objects, i*16)]
+        with patch.object(b, "_cached_rollout_targets", side_effect=AssertionError), \
+                patch.object(teacher, "encode_rgb_stem_2d", wraps=teacher.encode_rgb_stem_2d) as stem:
+            exact = b(x, p, target_masks=y)
+            assert [c.args[0].size(1) for c in stem.call_args_list] == [16] + [window]*((chunks-1)*2)
+            for key, values in zip(g._LOGITS, zip(*reference, strict=True), strict=True):
+                assert torch.equal(getattr(exact, key), torch.stack(values, 1))
+    with g.install_g65_stage3_train_accel(teacher, tiny(), rollout_chunks=chunks, teacher_window=window,
+                                         teacher_mode="fp8_fast") as b, \
+            patch.object(b, "_rollout_fp8", return_value=True), patch.object(g.g63a, "_engines"):
+        with patch.object(teacher, "encode_rgb_stem_2d", wraps=teacher.encode_rgb_stem_2d) as stem:
+            out = b(x, p, target_masks=y)
+            assert len(stem.call_args_list) == chunks
+            assert torch.equal(torch.cat([c.args[0] for c in stem.call_args_list], 1), x)
+            for key, values in zip(g._LOGITS, zip(*reference, strict=True), strict=True):
+                assert torch.equal(getattr(out, key), torch.stack(values, 1))
+            with patch.object(b, "_window_targets", side_effect=lambda x, p, o, i: reference[i//8:i//8+2]) as hook:
+                b(x, p, target_masks=y)
+                assert hook.call_count == chunks
+            b(x, p, target_masks=y, hard_gt_only=True)
+            assert stem.call_count == chunks
+
+
+def test_rollout_fp8_engines_cover_cached_stem_and_windows():
+    from contextlib import contextmanager
+    teacher = ProbeTeacher()
+    teacher.config.d_model = 2048
+    pins = []
+    events = []
+
+    @contextmanager
+    def engines(model, size, mode, pinned, counts):
+        assert model is teacher and size == 512 and mode == g.g63a._MODES["fp8_fast"]
+        assert pinned is pins
+        events.append("enter")
+        yield
+        events.append("exit")
+
+    x = torch.zeros(1).expand(1, 48, 3, 512, 512)
+    with g.install_g65_stage3_train_accel(teacher, tiny(), rollout_chunks=3, teacher_mode="fp8_fast") as b, \
+            patch.object(g, "_sm103", return_value=True), patch.object(torch, "is_autocast_enabled", return_value=True), \
+            patch.object(torch, "get_autocast_dtype", return_value=torch.bfloat16), \
+            patch.object(g.g63a, "_engines", engines), patch.object(teacher, "encode_rgb_stem_2d", create=True,
+                side_effect=lambda chunk: events.append("stem") or {"f2_rgb": chunk[..., :1, :1]}), \
+            patch.object(b, "_window_targets", side_effect=lambda *args, **kw: events.append("window")):
+        b._cached_rollout_targets(x, None, None, pins)
+    assert events == ["enter"] + ["stem"]*3 + ["window"]*3 + ["exit"]
+
+
+def test_walnut_numeric_masks_and_void_loss_and_gradients():
+    from second_opt.vos.ws2_losses import compute_distractor_compete_loss
+
+    truth = torch.zeros(1, 16, 1, 8, 8, dtype=torch.bool)
+    objects = torch.ones(1, 1, dtype=torch.bool)
+    frames = torch.ones(1, 16, dtype=torch.bool)
+    for dtype, value, positive in ((torch.int64, -1, False), (torch.int16, 1, True),
+                                   (torch.float32, math.nan, False), (torch.float32, math.inf, False),
+                                   (torch.float32, .5, False), (torch.float32, 1., True),
+                                   (torch.float64, .50000001, False), (torch.float64, 1e100, False)):
+        d = torch.full_like(truth, value, dtype=dtype)
+        clean = g._distractor_mask(d, truth)
+        assert torch.equal(clean, torch.full_like(truth, positive))
+        z = torch.zeros_like(truth, dtype=torch.float32, requires_grad=True)
+        loss = g._distractor_compete(z, truth, clean, frames, frames, truth, objects, None, None, None, None)
+        ref = compute_distractor_compete_loss(z, truth, d, slice_prop=True, sync_ddp_denoms=False)
+        assert torch.equal(loss, ref) and bool(loss) == positive
+        assert bool(torch.autograd.grad(loss, z)[0].any()) == positive
+
+    for dtype, value, veto in ((torch.float32, .25, False), (torch.float32, .50, False),
+                               (torch.float32, .75, True), (torch.float32, math.nan, True),
+                               (torch.float32, math.inf, True), (torch.float64, .50000001, False),
+                               (torch.float64, -1e100, True)):
+        flags = torch.full((1, 16), value, dtype=dtype)
+        z = torch.zeros_like(truth, dtype=torch.float32, requires_grad=True)
+        ref = compute_distractor_compete_loss(z, truth, ~truth, unknown_void_frames=flags,
+                                              slice_prop=True, sync_ddp_denoms=False)
+        for pair in ((flags, None), (None, flags)):
+            loss = g._distractor_compete(z, truth, ~truth, frames, frames, truth, objects, None, *pair, None)
+            assert torch.equal(loss, ref) and bool(loss) != veto
+            assert bool(torch.autograd.grad(loss, z)[0].any()) != veto
+    for dtype in (torch.uint8, torch.int16, torch.int64):
+        with pytest.raises(ValueError, match="dtype"):
+            g._walnut_flags(torch.zeros((1, 16), dtype=dtype), void=True)
+    for void in (True, False):
+        with pytest.raises(ValueError, match="dtype"):
+            g._walnut_flags(truth.to(torch.complex64), void=void)
+
+
+@pytest.mark.parametrize("chunks", [1, 3, 4])
+def test_rollout_normalizes_flags_before_supervision(chunks):
+    x, p, y = g.g62.procedural_batch(1, 64, 1, seed=23)
+    x, y = (v.repeat(1, chunks, 1, 1, 1) for v in (x, y))
+    unknown = torch.tensor([[.25, .5, .75, math.nan]]).repeat(1, 4*chunks)
+    vanished = torch.tensor([[.50000001, .75, -1e100, 0.]], dtype=torch.float64).repeat(1, 4*chunks)
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), tiny().eval(), rollout_chunks=chunks,
+                                         distractor_compete_weight=.15) as b, torch.no_grad():
+        def forward(a, v):
+            return b(x, p, target_masks=y, distractor_mask=~y, unknown_void_frames=a, target_vanished=v)
+        actual = forward(unknown, vanished)
+        u_bool = torch.tensor([[False, False, True, True]]).repeat(1, 4*chunks)
+        v_bool = torch.tensor([[False, True, True, False]]).repeat(1, 4*chunks)
+        expected = forward(u_bool, v_bool)
+        for left, right in zip(actual[:6], expected[:6], strict=True):
+            assert torch.equal(left, right)
+        with pytest.raises(ValueError, match="dtype"):
+            forward(unknown, torch.zeros((1, 16*chunks), dtype=torch.int16))
+
+
+def test_benchmark_distractors_exercise_asymmetric_nonzero_loss():
+    from second_opt.vos.ws2_losses import compute_distractor_compete_loss
+
+    _, _, truth = g.g62.procedural_batch(1, 64, 2, seed=43)
+    for chunks in (1, 3, 4):
+        y = truth.repeat(1, chunks, 1, 1, 1)
+        a, b = (g._benchmark_distractors(y, rank) for rank in (0, 1))
+        assert a.sum() > b.sum() > 0 and not ((a | b) & y).any()
+        assert torch.equal(g._benchmark_distractors(y, 1), b)
+        for d in (a, b):
+            z = torch.zeros_like(d, dtype=torch.float32, requires_grad=True)
+            loss = compute_distractor_compete_loss(z, y[:, :, :1], d, slice_prop=True, sync_ddp_denoms=False)
+            assert loss > 0 and torch.autograd.grad(loss, z)[0].any()
+
+
+@torch.no_grad()
+def test_static_rollout_pins_real_hyena_lru_and_rope_until_retirement():
+    from second_opt.vos.hyena_nd import HyenaND3D
+
+    teacher = ProbeTeacher()
+    teacher.hyena = HyenaND3D(32, l_cache=(24, 8, 8), film_mode="none", backend="pytorch",
+                             spatial_temporal_mode="2d_plus_1d_bidir")
+    teacher.attn = tiny().blocks[0].mixer
+    filters = teacher.hyena._eval_filter_cache
+    batch = g._TrainBatch(*g.g62.procedural_batch(1, 64, 1, seed=23))
+
+    def populate(hw):
+        for n in (8, 16, 24):
+            teacher.hyena(torch.randn(1, n, hw, hw, 32))
+
+    with g.install_g65_stage3_train_accel(teacher, tiny(), rollout_chunks=3, teacher_window=24) as b, \
+            patch.object(torch.cuda, "current_stream"), patch.object(torch.cuda, "synchronize"):
+        b._rollout_graph = True
+        populate(3)
+        assert len(filters) == 3
+        device = torch.device("cpu")
+        teacher.attn._get_rope((8, 3, 3), device)
+        teacher.attn._get_asym_kv_rope((8, 3, 3), device)
+        ropes = (teacher.attn._rope_tables, teacher.attn._asym_rope_tables)
+        refs = [weakref.ref(x) for x in torch.utils._pytree.tree_leaves((filters, ropes)) if torch.is_tensor(x)]
+        assert len(refs) == 10
+        first = next(iter(filters))
+        key = b._training_signature(batch)
+        b._select_graph(key)
+        with patch.object(torch.cuda, "CUDAGraph"), patch.object(g, "_capture_training_graph"), \
+                patch.object(b, "_shared_pool"), patch.object(torch, "autocast"), \
+                patch.object(b, "_rollout", return_value=torch.zeros(5)):
+            b._current.training = g._StaticRollout(b, batch)
+        assert all(any(r() is x for x in b._training_plan.pins) for r in refs)
+        populate(4)
+        extended = b._training_signature(batch)
+        assert b._lookup_graph(extended) is b._current and len(filters) == 6
+        populate(5)
+        evicted = b._training_signature(batch)
+        assert len(filters) == 8 and first not in filters and evicted != extended
+        assert b._lookup_graph(evicted) is None
+        for cache in ropes:
+            k = next(iter(cache))
+            cache[k] = tuple(x.clone() for x in cache[k])
+        replaced = b._training_signature(batch)
+        assert replaced != evicted
+        ropes[0][next(iter(ropes[0]))][0].add_(1.)
+        assert b._training_signature(batch) != replaced
+        gc.collect()
+        assert all(r() is not None for r in refs)
+        assert b._stale_rollouts(b._training_signature(batch))
+        b._drop_graph()
+        assert not b._training_plans and b._training_plan is None
+        assert all(r() is None for r in refs[:2] + refs[-4:])
+
+
+def test_rollout_peer_cache_eviction_retires_local_plan():
+    batch = g._TrainBatch(*g.g62.procedural_batch(1, 64, 1, seed=23))
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), tiny(), rollout_chunks=3) as b, \
+            patch.object(torch.cuda, "current_stream"), patch.object(torch.cuda, "synchronize"):
+        b._rollout_graph = True
+        key = b._training_signature(batch)
+        b._select_graph(key)
+        b._current.training = object()
+        b.student.require_backward_grad_sync = True
+        def peer(packet, **kwargs):
+            packet[1] = packet[4]  # Peer already lost its replay key.
+            packet[2] = 1
+
+        with patch.object(dist, "all_reduce", side_effect=peer) as vote:
+            b._vote_layout(batch.frames.device, False, key)
+            vote.assert_called_once()
+        assert b._training_plan is None and not b._training_plans
+
+
+@torch.no_grad()
+def test_rollout_cold_owner_before_object_streams_and_after_reset():
+    x, p, y = g.g62.procedural_batch(1, 64, 2, seed=23)
+    batch = g._TrainBatch(x.repeat(1, 3, 1, 1, 1), p, y.repeat(1, 3, 1, 1, 1), hard_gt_only=True)
+    raw = tiny()
+    raw._spatial_rope_cache = {}
+    raw.rope_mixer = torch.nn.Identity()
+    raw.rope_mixer.use_2d_rope = False
+    seen = []
+
+    def student(stream, frames, prompt, **kwargs):
+        seen.append(len(stream.object_streams))
+        if not raw._spatial_rope_cache:
+            assert not stream.object_streams
+            raw._spatial_rope_cache["grid"] = torch.ones(1)
+        if raw.rope_mixer.use_2d_rope and "rope_2d" not in raw._spatial_rope_cache:
+            assert not stream.object_streams
+            raw._spatial_rope_cache["rope_2d"] = torch.ones(2)
+        return dict(mask_logits=y, occ_logits=y[..., 0, 0], features=y[:, :, :1])
+
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), raw, rollout_chunks=3) as b, \
+            patch.object(raw, "qm_refiner", create=True), patch.object(torch.cuda, "Stream"), \
+            patch.object(torch.cuda, "use_mem_pool") as use_pool, patch.object(g._Rollout, "__call__", student), \
+            patch.object(b, "_chunk_loss"), patch.object(g, "_loss_metrics", return_value=torch.zeros(5)), \
+            patch.object(g, "_backward"):
+        b._rollout_graph = True
+        b._rollout(batch, 1., pool=object())
+        assert not use_pool.called
+        b._rollout(batch, 1., pool=object())
+        assert use_pool.call_count == 1
+        b._rollout(batch, 1., pins=[])
+        raw.rope_mixer.use_2d_rope = True
+        b._rollout(batch, 1., pool=object())
+        assert use_pool.call_count == 1
+        b._rollout(batch, 1., pins=[])
+        raw._spatial_rope_cache.clear()
+        b._rollout(batch, 1.)
+        b._rollout(batch, 1., pins=[])
+        assert seen == [0]*3 + [2]*3 + [2]*3 + [0]*3 + [2]*3 + [0]*3 + [2]*3
+    assert not b._warm_rollout_grids
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_rollout_teacher_diagnostics_restored_on_exit(fail):
+    teacher = ProbeTeacher()
+    teacher.mid_corr_block = torch.nn.Identity()
+    old = teacher._last_mid_tap = torch.ones(1)
+    old_mid = teacher.mid_corr_block._last_mid_tap = torch.ones(4)
+    teacher.mid_corr_block._last_mid_delta_x = None
+    refs = []
+    forward = teacher.forward
+
+    def diagnostic(*args, **kwargs):
+        teacher._last_mid_delta_x = teacher.mid_corr_block._last_mid_delta_x = torch.ones(2)
+        teacher._last_mid_tap = torch.ones(3)
+        teacher.mid_corr_block._last_mid_tap = torch.ones(5)
+        refs.extend(map(weakref.ref, (teacher._last_mid_tap, teacher._last_mid_delta_x,
+                                      teacher.mid_corr_block._last_mid_tap)))
+        if fail:
+            raise RuntimeError("interrupted window")
+        return forward(*args, **kwargs)
+
+    x, p, _ = g.g62.procedural_batch(1, 64, 1, seed=23)
+    with g.install_g65_stage3_train_accel(teacher, tiny(), rollout_chunks=3) as b, \
+            patch.object(teacher, "forward", diagnostic):
+        with pytest.raises(RuntimeError, match="interrupted window") if fail else g.nullcontext():
+            b._window_targets(x.repeat(1, 3, 1, 1, 1), p, None, 16)
+        gc.collect()
+        assert refs and all(r() is None for r in refs)
+        assert teacher._last_mid_tap is old and not hasattr(teacher, "_last_mid_delta_x")
+        assert teacher.mid_corr_block._last_mid_tap is old_mid
+        assert teacher.mid_corr_block._last_mid_delta_x is None
+    assert teacher._last_mid_tap is old and teacher.mid_corr_block._last_mid_tap is old_mid and all(r() is None for r in refs)
+
+
+class _RolloutTeacher(ProbeTeacher):
+    def __init__(self):
+        super().__init__()
+        self.config.d_model = 2048
+
+    def encode_rgb_stem_2d(self, x):
+        return {"f2_rgb": x[:, :, :1, :1, :1]}
+
+    def forward(self, x, prompt, *, query_only_last_n, cached_rgb_stem=None):
+        mask = x[:, -1:, :1] + prompt[:, None]
+        return dict(mask_logits=mask, occ_logits=mask.amax((-2, -1)))
+
+
+@torch.no_grad()
+def test_rollout_manual_fp16_autocast_uses_native_windows():
+    dtype = torch.get_autocast_dtype
+    x48 = torch.randn(1, 48, 3, 512, 512)
+    p = torch.zeros(1, 1, 512, 512)
+    p[:, :, 32:96, 32:96] = 1.
+    y48 = p[:, None].bool().expand(1, 48, 1, 512, 512)
+    with g.install_g65_stage3_train_accel(_RolloutTeacher(), tiny(), cuda_graph=False, compile_student=False,
+                                         rollout_chunks=3, teacher_mode="fp8_fast") as bridge, \
+            patch.object(g, "_sm103", return_value=True), \
+            patch.object(torch, "is_autocast_enabled", side_effect=lambda dev="cuda": dev == "cuda"), \
+            patch.object(torch, "get_autocast_dtype", side_effect=lambda dev: torch.float16 if dev == "cuda" else dtype(dev)), \
+            patch.object(g.g63a, "_engines", side_effect=RuntimeError("unexpected Soup7 SDPA signature")), \
+            patch.object(bridge, "_cached_rollout_targets", side_effect=AssertionError):
+        bridge(x48, p, target_masks=y48)
+        assert bridge.stats["stem_calls"] == 5 and bridge.stats["prefix_calls"] == 6
+
+
+def test_rollout_sdpa_constants_outside_pool_across_plans(monkeypatch):
+    from contextlib import contextmanager
+    probe = g.g63a._providers().cudnn_fp8_sdpa_probe
+    monkeypatch.setattr(probe, "_CONST_SCALARS_CACHE", {})
+    original = probe._get_const_scalars
+    calls, inside = [], []
+
+    def scalars(device):
+        assert not inside
+        t = original(device)
+        calls.append(t.data_ptr())
+        return t
+
+    @contextmanager
+    def pool(token):
+        inside.append(token)
+        try:
+            yield
+        finally:
+            inside.pop()
+
+    x, p, y = g.g62.procedural_batch(1, 64, 1, seed=23)
+    batch = g._TrainBatch(x.repeat(1, 3, 1, 1, 1), p, y.repeat(1, 3, 1, 1, 1))
+
+    def cached(*args):
+        assert inside and probe._CONST_SCALARS_CACHE[-1].data_ptr() == calls[-1]
+        raise StopIteration
+
+    with g.install_g65_stage3_train_accel(_RolloutTeacher(), tiny(), rollout_chunks=3,
+                                         teacher_mode="fp8_fast") as b, \
+            patch.object(probe, "_get_const_scalars", scalars), patch.object(torch.cuda, "use_mem_pool", pool), \
+            patch.object(b, "_rollout_fp8", return_value=True), patch.object(b, "_cached_rollout_targets", cached):
+        for plan in (512, 1024, 512, 1024):
+            b._select_graph(plan)
+            with pytest.raises(StopIteration):
+                b._rollout(batch, pool=object())
+            assert not inside
+            scales = probe._CONST_SCALARS_CACHE[-1]
+            assert scales.data_ptr() == calls[0]
+            assert torch.equal(scales, torch.tensor([1/448, 448., 1.]))
+        assert len(b._training_plans) == 2 and len(calls) == 4
+        dft = []
+        g29 = g.g63a._providers().g29
+        def prewarm_dft(device, n_fft):
+            assert not inside and n_fft == 128
+            dft.append((device, n_fft))
+            return {}
+        x1024 = torch.zeros(1).expand(1, 48, 3, 1024, 1024)
+        p1024 = torch.ones(1).expand(1, 1, 1024, 1024)
+        b1024 = g._TrainBatch(x1024, p1024, p1024[:, None].expand(1, 48, 1, 1024, 1024))
+        with patch.object(g29, "get_dft_mats", prewarm_dft):
+            with pytest.raises(StopIteration):
+                b._rollout(b1024, pool=object())
+        assert dft == [(x1024.device, 128)]
+
+
+def test_rollout_eager_fp8_no_g29_spectra_and_interrupted_capture_drains():
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+
+    g29 = g.g63a._providers().g29
+    with g29._LOCK:
+        g29._drain_dead_eval_kf_locked()
+    base_side = len(g29._EVAL_KF_TC_SIDE)
+    stages = []
+
+    @contextmanager
+    def engines(model, size, mode, pins, stats):
+        assert size == 1024
+        stages.append(mode)
+        if "fft" in mode:
+            for length in (8, 16, 24):
+                g29._register_eval_kf_side(torch.zeros(length), torch.ones(2), torch.ones(1), 128)
+            raise RuntimeError("interrupted capture")
+        yield
+
+    x48 = torch.zeros(1).expand(1, 48, 3, 1024, 1024)
+    p = torch.ones(1, 1, 1024, 1024)
+    obj = torch.ones(1, 1, dtype=torch.bool)
+    for capture in (False, True):
+        with g.install_g65_stage3_train_accel(_RolloutTeacher(), tiny(), cuda_graph=False, compile_student=False,
+                rollout_chunks=3, teacher_window=24, teacher_mode="fp8_fast") as b, \
+                patch.object(g, "_sm103", return_value=True), \
+                patch.object(torch, "is_autocast_enabled", side_effect=lambda dev="cuda": dev == "cuda"), \
+                patch.object(torch, "get_autocast_dtype", return_value=torch.bfloat16), \
+                patch.object(g.g63a, "_engines", engines):
+            b._cached_rollout_targets(x48, p, obj, pins=None)
+            assert stages[-1] == g.g63a._MODES["fp8_fast"] - {"fft"}
+            assert b.stats["g29_fft"] == 0 and not g29._DEAD_EVAL_KF_IDS
+            if capture:
+                with pytest.raises(RuntimeError, match="interrupted capture"):
+                    b._cached_rollout_targets(x48, p, obj, pins=[])
+                assert b._used_g29_rollout and g29._DEAD_EVAL_KF_IDS
+        gc.collect()
+        leaked_in_EVAL_KF_TC_SIDE = len(g29._EVAL_KF_TC_SIDE) - base_side
+        dead_ids = len(g29._DEAD_EVAL_KF_IDS)
+        assert leaked_in_EVAL_KF_TC_SIDE == dead_ids == 0
+
+    # Simulate _StaticRollout failure propagating outside the bridge context
+    # while traceback frames still hold constructor locals and filter dicts.
+    @contextmanager
+    def retain_filters(model, size, mode, pins, stats):
+        if "fft" in mode:
+            filters = {}
+            for length in (8, 16, 24):
+                kf_t = torch.zeros(length)
+                filters[length] = kf_t
+                g29._register_eval_kf_side(kf_t, torch.ones(2), torch.ones(1), 128)
+            pins.append(filters)
+        yield
+
+    @contextmanager
+    def fake_capture(*args, **kwargs):
+        yield
+
+    batch = g._TrainBatch(x48, p, p[:, None].expand(1, 48, 1, 1024, 1024))
+    try:
+        with g.install_g65_stage3_train_accel(_RolloutTeacher(), tiny(), cuda_graph=False, compile_student=False,
+                rollout_chunks=3, teacher_window=24, teacher_mode="fp8_fast") as b, \
+                patch.object(g, "_sm103", return_value=True), \
+                patch.object(torch, "is_autocast_enabled", side_effect=lambda dev="cuda": dev == "cuda"), \
+                patch.object(torch, "get_autocast_dtype", return_value=torch.bfloat16), \
+                patch.object(g.g63a, "_engines", retain_filters), \
+                patch.object(g, "_capture_training_graph", fake_capture), \
+                patch.object(g, "_CaptureDispatch", g.nullcontext), \
+                patch.object(torch.cuda, "CUDAGraph", return_value=object()), \
+                patch.object(torch.cuda, "current_stream", return_value=object()), \
+                patch.object(torch, "autocast", lambda *a, **k: g.nullcontext()), \
+                patch.object(b, "_shared_pool", return_value=SimpleNamespace(id=1)), \
+                patch.object(g._Rollout, "__call__", side_effect=RuntimeError("injected student capture fail")):
+            g._StaticRollout(b, batch)
+        raise AssertionError("expected capture exception")
+    except RuntimeError as exc:
+        assert "injected student capture fail" in str(exc)
+        assert len(g29._EVAL_KF_TC_SIDE) - base_side == 0
+        assert len(g29._DEAD_EVAL_KF_IDS) == 0
+    gc.collect()
+    assert len(g29._EVAL_KF_TC_SIDE) - base_side == 0
+    assert len(g29._DEAD_EVAL_KF_IDS) == 0
+
+    # Unrelated live G29 registration must survive capture-owned teardown.
+    unrelated = torch.zeros(4)
+    g29._register_eval_kf_side(unrelated, torch.ones(2), torch.ones(1), 128)
+    try:
+        # Failure A: exception inside teacher FFT op while traceback frame holds bundle/kf_t.
+        @contextmanager
+        def fail_inside_fft(model, size, mode, pins, stats):
+            if "fft" in mode:
+                filters = {}
+                for length in (8, 16, 24):
+                    kf_t = torch.zeros(length)
+                    filters[length] = (kf_t, torch.ones(1), 128, 1, 1)
+                    g29._register_eval_kf_side(kf_t, torch.ones(2), torch.ones(1), 128)
+                pins.append(filters)
+                bundle = filters[8]
+                try:
+                    yield
+                    raise RuntimeError(f"fft op failed with {bundle[0].numel()}")
+                finally:
+                    pass
+            else:
+                yield
+
+        try:
+            with g.install_g65_stage3_train_accel(_RolloutTeacher(), tiny(), cuda_graph=False, compile_student=False,
+                    rollout_chunks=3, teacher_window=24, teacher_mode="fp8_fast") as b, \
+                    patch.object(g, "_sm103", return_value=True), \
+                    patch.object(torch, "is_autocast_enabled", side_effect=lambda dev="cuda": dev == "cuda"), \
+                    patch.object(torch, "get_autocast_dtype", return_value=torch.bfloat16), \
+                    patch.object(g.g63a, "_engines", fail_inside_fft), \
+                    patch.object(g, "_capture_training_graph", fake_capture), \
+                    patch.object(g, "_CaptureDispatch", g.nullcontext), \
+                    patch.object(torch.cuda, "CUDAGraph", return_value=object()), \
+                    patch.object(torch.cuda, "current_stream", return_value=object()), \
+                    patch.object(torch, "autocast", lambda *a, **k: g.nullcontext()), \
+                    patch.object(b, "_shared_pool", return_value=SimpleNamespace(id=1)):
+                g._StaticRollout(b, batch)
+            raise AssertionError("expected fft capture exception")
+        except RuntimeError as exc:
+            assert "fft op failed" in str(exc)
+            assert len(g29._EVAL_KF_TC_SIDE) - base_side == 1
+            assert len(g29._DEAD_EVAL_KF_IDS) == 0
+        gc.collect()
+        assert len(g29._EVAL_KF_TC_SIDE) - base_side == 1 and len(g29._DEAD_EVAL_KF_IDS) == 0
+
+        # Failure B: EMA callback exception after replay while _StaticRollout.step retains self.
+        class _BadEMA:
+            def __call__(self, *args, **kwargs):
+                raise RuntimeError("ema boom after replay")
+
+        fake_out = dict(mask_logits=torch.zeros(1, 16, 1, 1, 1),
+                        occ_logits=torch.zeros(1, 16, 1),
+                        features=torch.zeros(1, 16, 1, 1, 1))
+        try:
+            with patch.object(torch.cuda, "synchronize"), \
+                    g.install_g65_stage3_train_accel(_RolloutTeacher(), tiny(), cuda_graph=False, compile_student=False,
+                    rollout_chunks=3, teacher_window=24, teacher_mode="fp8_fast", ema_callback=_BadEMA()) as b, \
+                    patch.object(g, "_sm103", return_value=True), \
+                    patch.object(torch, "is_autocast_enabled", side_effect=lambda dev="cuda": dev == "cuda"), \
+                    patch.object(torch, "get_autocast_dtype", return_value=torch.bfloat16), \
+                    patch.object(g.g63a, "_engines", retain_filters), \
+                    patch.object(g, "_capture_training_graph", fake_capture), \
+                    patch.object(g, "_CaptureDispatch", g.nullcontext), \
+                    patch.object(torch.cuda, "CUDAGraph", return_value=SimpleNamespace(replay=lambda: None)), \
+                    patch.object(torch.cuda, "current_stream", return_value=object()), \
+                    patch.object(torch, "autocast", lambda *a, **k: g.nullcontext()), \
+                    patch.object(b, "_shared_pool", return_value=SimpleNamespace(id=1)), \
+                    patch.object(g._Rollout, "__call__", return_value=fake_out), \
+                    patch.object(b, "_chunk_loss"), \
+                    patch.object(g, "_loss_metrics", return_value=torch.zeros(5)), \
+                    patch.object(g, "_backward"):
+                plan = g._StaticRollout(b, batch)
+                b._select_graph("ema-fail-plan")
+                b._current.training = plan
+                opt = torch.optim.SGD(b.trainable_parameters(), lr=1e-4)
+                plan.step(b, opt, batch)
+            raise AssertionError("expected ema callback exception")
+        except RuntimeError as exc:
+            assert "ema boom" in str(exc)
+            assert len(g29._EVAL_KF_TC_SIDE) - base_side == 1
+            assert len(g29._DEAD_EVAL_KF_IDS) == 0
+        gc.collect()
+        assert len(g29._EVAL_KF_TC_SIDE) - base_side == 1 and len(g29._DEAD_EVAL_KF_IDS) == 0
+        assert id(unrelated) in g29._EVAL_KF_TC_SIDE
+    finally:
+        del unrelated
+        gc.collect()
+        with g29._LOCK:
+            g29._drain_dead_eval_kf_locked()
+    assert len(g29._EVAL_KF_TC_SIDE) - base_side == 0 and len(g29._DEAD_EVAL_KF_IDS) == 0
+
+
+@pytest.mark.parametrize("chunks", [1, 3, 4])
+def test_direct_g65_inactive_object_padding_preserves_writer_and_total_loss(chunks):
+    x, p, y = g.g62.procedural_batch(1, 64, 2, seed=41)
+    x, y = (v.repeat(1, chunks, 1, 1, 1) for v in (x, y))
+    p = p.clone()
+    p[:, 1].zero_()
+    objects = torch.tensor([[True, False]])
+    distractor = torch.zeros((1, 16*chunks, 1, 64, 64), dtype=torch.bool)
+    distractor[:, :, :, :, :32] = True
+    y0 = y[:, :, :1].float()
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), tiny().eval(), rollout_chunks=chunks,
+                                         distractor_compete_weight=.15) as b, torch.no_grad():
+        ref = b(x, p, target_masks=torch.cat((y0, torch.zeros_like(y0)), 2),
+                valid_objects=objects, distractor_mask=distractor)
+        for bad_val in (-1., 1., math.nan):
+            out = b(x, p, target_masks=torch.cat((y0, torch.full_like(y0, bad_val)), 2),
+                    valid_objects=objects, distractor_mask=distractor)
+            assert torch.equal(out.writer_aux_loss, ref.writer_aux_loss)
+            assert torch.equal(out.hard_loss, ref.hard_loss)
+            assert torch.equal(out.loss, ref.loss)

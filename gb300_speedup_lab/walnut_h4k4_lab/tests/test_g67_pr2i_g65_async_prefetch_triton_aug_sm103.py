@@ -2,6 +2,7 @@
 import gc
 import importlib.util
 import json
+import math
 import os
 from pathlib import Path
 import shutil
@@ -1652,7 +1653,8 @@ def test_rollout_two_resolution_rank_gate(frames):
                           for i in range(7, frames, 8)}
                 row.update(static_graph=True, writer_static_graph=True, graph_breaks=0, reducer_warnings=0,
                     nan_count=0, sync_max_abs=0., teardown=g._TEARDOWN, loss_backend=g._LOSS_BACKEND,
-                    teacher_chunks=frames//16, graph_replays=0, teacher_replays=0, replay_fraction=0.,
+                    shared_view_max_abs=0., teacher_chunks=frames//16, graph_replays=samples, teacher_replays=samples*(frames//16),
+                    replay_fraction=1.,
                     causality=causal, export=dict(bitwise_max_abs=0., extra_tensors=0, future_frame_max_abs=0.,
                     build_vos_model_strict=True, eval_vos_streaming_strict=True, bitwise_state_tensors=1,
                     tensors=1, channels_last_bitwise=True))
@@ -1669,6 +1671,20 @@ def test_rollout_two_resolution_rank_gate(frames):
         with patch.dict(ranks[0]["metrics"][0], grad_norm=10001.), \
                 patch.dict(ranks[1]["metrics"][0], grad_norm=10001.), pytest.raises(RuntimeError, match="rollout"):
             g._validate_rollout(section, frames, binding)
+        row = ranks[1]
+        for field in ("train_captures", "stem_calls", "prefix_calls", "shared_view_max_abs"):
+            source = row if field == "shared_view_max_abs" else row["engines"]
+            for missing in (True, False):
+                with patch.dict(source), pytest.raises(RuntimeError, match="rollout"):
+                    if missing:
+                        del source[field]
+                    else:
+                        source[field] += 1
+                    g._validate_replays(row, row["hw"], row["mbs"], binding, ddp=True, frames=frames)
+        with patch.dict(row, shared_view_max_abs=False), pytest.raises(RuntimeError, match="rollout"):
+            g._validate_replays(row, row["hw"], row["mbs"], binding, ddp=True, frames=frames)
+        with patch.dict(row, shared_view_max_abs=False), pytest.raises(RuntimeError, match="DDP"):
+            g._validate_ddp(case, binding, frames=frames, size=row["hw"])
         with patch.dict(ranks[1]["causality"]["15"]["max_abs"], q4_loss=1.), pytest.raises(RuntimeError):
             g._validate_rollout(section, frames, binding)
 
@@ -1711,7 +1727,8 @@ def test_long_void_staging_nonblocking():
 @pytest.mark.parametrize("module", [g.g65, g])
 @pytest.mark.parametrize("command", ["--bench", "--ddp"])
 def test_calibration_cli_and_loader_separation(module, command):
-    expected = dict(absent_mask_kl_weight=.35, q4_occ_weight=1.5, q4_empty_max_logit_weight=.55,
+    expected = dict(absent_mask_kl_weight=.35, distractor_compete_weight=.15,
+                    q4_occ_weight=1.5, q4_empty_max_logit_weight=.55,
                     q4_joint_empty_weight=.25, q4_occ_pos_weight=.85, q4_empty_topk_pixels=512)
     args = ["bench", command, "--rank", "0"]
     for name, value in expected.items():
@@ -1753,11 +1770,11 @@ def test_calibrated_stage3_view_excludes_void_and_vanished():
 
 @pytest.mark.parametrize("module,setting", [
     (module, name) for module in (g.g65, g)
-    for name in ("absent_mask_kl_weight", "q4_empty_topk_pixels", "warmup", "iters")
+    for name in ("absent_mask_kl_weight", "distractor_compete_weight", "q4_empty_topk_pixels", "warmup", "iters")
 ] + [(g, "use_fp8_staircase")])
 def test_ddp_rejects_config_drift_before_teacher_load(module, setting):
     hashes = {"student_ckpt": "same"}
-    options = dict(absent_mask_kl_weight=.25, q4_empty_topk_pixels=512)
+    options = dict(absent_mask_kl_weight=.25, distractor_compete_weight=.15, q4_empty_topk_pixels=512)
 
     expected = {**g.g65._CALIBRATION_DEFAULTS, **options}
     if module is g:
@@ -1768,7 +1785,8 @@ def test_ddp_rejects_config_drift_before_teacher_load(module, setting):
         assert sources == hashes and hard
         assert calibration == expected
         iters = 100 if module is g.g65 else (g.g65._MIN_ITERS if setting == "iters" else 4)
-        assert execution == dict(warmup=g.g65._DDP_WARMUP + 1, iters=iters, use_fp8_staircase=module is g)
+        warmup = 4 if rollout["rollout_chunks"] == 4 else 12
+        assert execution == dict(warmup=warmup, iters=iters, use_fp8_staircase=module is g)
         peer_calibration, peer_execution = dict(calibration), dict(execution)
         if setting in calibration:
             peer_calibration[setting] = g.g65._CALIBRATION_DEFAULTS[setting]
@@ -1788,3 +1806,90 @@ def test_ddp_rejects_config_drift_before_teacher_load(module, setting):
             args = (3, 100) if module is g.g65 else (hashes,)
             module._ddp(0, 29500, *args, hard_gt_only=True, **options)
         load.assert_not_called()
+
+
+@pytest.mark.parametrize("chunks,warmup", [(3, 5), (4, 4)])
+def test_ddp_rollout_replay_uses_shared_inputs(chunks, warmup):
+    assert g._ddp_counts(dict(rollout_chunks=chunks)) == (warmup, g.g65._MIN_ITERS)
+    x, p, y = g.g65.g62.procedural_batch(1, 64, 1)
+    x, y = (v.repeat(1, chunks, 1, 1, 1) for v in (x, y))
+    view = g.Stage3View(x, p, y, distractor_mask=~y)
+    fixed = view._replace(distractor_mask=view.distractor_mask.clone())
+    bridge = SimpleNamespace(rollout_chunks=chunks, hard_gt_only=False, _training_plan=SimpleNamespace(inputs=fixed))
+    assert g._shared_view_delta(bridge, view) == 0.
+    fixed.distractor_mask[:, 16].logical_not_()
+    with pytest.raises(RuntimeError, match="stale"):
+        g._shared_view_delta(bridge, view)
+
+
+def test_stage3_view_walnut_numeric_flags_and_distractors():
+    batch = _batch()
+    batch.distractor_mask = torch.ones_like(batch.target_masks, dtype=torch.float32)
+    expected = g.stage3_view(batch).distractor_mask
+    assert expected.any()
+    for value in (math.nan, math.inf, -1., .5, 1.):
+        batch.distractor_mask.fill_(value)
+        assert torch.equal(g.stage3_view(batch).distractor_mask, expected & (value == 1.))
+    for value in (.50000001, 1e100):
+        batch.distractor_mask = torch.full_like(batch.target_masks, value, dtype=torch.float64)
+        assert not g.stage3_view(batch).distractor_mask.any()
+    for dtype, value in ((torch.int64, -1), (torch.int16, 1)):
+        batch.distractor_mask = torch.full_like(batch.target_masks, value, dtype=dtype)
+        assert torch.equal(g.stage3_view(batch).distractor_mask, expected & (value > 0))
+    unknown = torch.tensor([[.25, .50, .75, math.nan, math.inf, -math.inf, -1., 0.]]).repeat(2, 2)
+    vanished = torch.tensor([[.50000001, .75, -1e100, 0.]], dtype=torch.float64).repeat(2, 4)
+    view = g.stage3_view(batch, unknown_void_frames=unknown, target_vanished=vanished)
+    assert torch.equal(view.unknown_void_frames, ~unknown.float().isfinite() | (unknown.float() > .5))
+    assert torch.equal(view.target_vanished, ~vanished.float().isfinite() | (vanished.float() > .5))
+    assert not view.distractor_mask[view.unknown_void_frames | view.target_vanished].any()
+    for bad in (torch.zeros((2, 16), dtype=torch.int16), unknown.to(torch.complex64)):
+        with pytest.raises(ValueError, match="dtype"):
+            g.stage3_view(batch, unknown_void_frames=bad)
+        with pytest.raises(ValueError, match="dtype"):
+            g.stage3_view(batch, target_vanished=bad)
+    batch.distractor_mask = batch.distractor_mask.to(torch.complex64)
+    with pytest.raises(ValueError, match="dtype"):
+        g.stage3_view(batch)
+
+
+@pytest.mark.parametrize("chunks", [1, 3, 4])
+def test_stage3_view_inactive_object_padding_preserves_active_distractors(chunks):
+    batch = _batch()
+    for name in ("frames", "target_masks", "target_masks_k", "valid_frame_mask", "present_mask"):
+        setattr(batch, name, torch.cat([getattr(batch, name)] * chunks, dim=1))
+    y0 = batch.target_masks_k[:, :, :1].clone()
+    batch.valid_objects = torch.tensor([[True, False], [True, False]])
+    batch.prompt_masks_k[:, 1].zero_()
+    band = torch.zeros((2, 16*chunks, 1, *y0.shape[-2:]), dtype=torch.bool)
+    band[:, :, :, :, :32] = True
+    with g.g65.install_g65_stage3_train_accel(ProbeTeacher(), tiny().eval(), rollout_chunks=chunks,
+                                              distractor_compete_weight=.15) as bridge, torch.no_grad():
+        batch.target_masks_k = torch.cat((y0, torch.zeros_like(y0)), 2)
+        batch.distractor_mask = band.clone()
+        ref_view = g.stage3_view(batch, rollout_chunks=chunks)
+        ref_out = ref_view.forward(bridge)
+        expected = ((ref_view.context_frame_mask & ref_view.label_valid_mask)[..., None, None, None]
+                    & band & ~(y0 > .5))
+        assert ref_view.distractor_mask.any() and torch.equal(ref_view.distractor_mask, expected)
+        assert not ref_view.target_masks[:, :, 1].any()
+        for bad_val in (-1., 1., math.nan):
+            batch.target_masks_k = torch.cat((y0, torch.full_like(y0, bad_val)), 2)
+            batch.distractor_mask = band.clone()
+            view = g.stage3_view(batch, rollout_chunks=chunks)
+            assert torch.equal(view.distractor_mask, expected)
+            assert not view.target_masks[:, :, 1].any()
+            out = view.forward(bridge)
+            assert torch.equal(out.writer_aux_loss, ref_out.writer_aux_loss)
+            assert torch.equal(out.hard_loss, ref_out.hard_loss)
+            assert torch.equal(out.loss, ref_out.loss)
+
+
+def test_rollout_replay_builder_checks_measured_teacher_deltas():
+    before = dict(train_captures=1, train_replays=1, stem_calls=15, prefix_calls=18, rollout_chunks=9)
+    stats = dict(train_captures=1, train_replays=3, stem_calls=25, prefix_calls=30, rollout_chunks=15,
+                 stair_fallback=0)
+    bridge = SimpleNamespace(stats=stats, rollout_chunks=3, hard_gt_only=False, _rollout_graph=True)
+    assert g._check_replays(bridge, before, 2)["teacher_replays"] == 6
+    for key in ("train_captures", "stem_calls", "prefix_calls"):
+        with patch.dict(before, {key: before[key]-1}), pytest.raises(RuntimeError, match="teacher calls"):
+            g._check_replays(bridge, before, 2)

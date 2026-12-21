@@ -67,7 +67,7 @@ _SRC = _ROOT / "cache/walnut_pr2k_src/src"
 BENCH_JSON = _ROOT / "walnut_h4k4_runs/g67_pr2i_g65_async_prefetch_triton_aug_gb300_bench.json"
 _WAVE = "G67-PR2I-G65-AsyncPrefetch-TritonAug-SM103"
 _VERSION = "v6"
-_G65_SHA256 = "3e5dc123c2d766ef84f35e443b8d6bfb5d5e247073a6f7fb194bfe0c87acd19b"
+_G65_SHA256 = "78e4f5d6fd6b6974e0f0173195c0730ea712dbbef4d5d34ec69f80add78e9afb"
 _COMMIT = "b920b5e87d2b0d5c9c77d8aea907c2b636063322"
 _SEED = 6701
 _CASES = ((512, 12), (1024, 4))
@@ -744,11 +744,12 @@ def stage3_view(batch: data.VOSBatch, *, hard_gt_only: bool = False, unknown_voi
         merged = torch.zeros((b, t), dtype=torch.bool, device=x.device)
         for flags in (getattr(batch, name, None), explicit):
             if flags is not None:
-                flags = unknown_void_to_flags(flags, b, t, x.device)
+                if not torch.is_tensor(flags):
+                    flags = unknown_void_to_flags(flags, b, t, x.device)
                 if flags.shape != (b, t):
                     raise ValueError(f"expected {name} [B,T]")
                 flags = flags.to(device=x.device)
-                merged |= (~flags.isfinite() | (flags > .5)) if flags.is_floating_point() else flags
+                merged |= g65._walnut_flags(flags, void=True)
         return merged
 
     unknown = merged_flags("unknown_void_frames", unknown_void_frames)
@@ -767,6 +768,8 @@ def stage3_view(batch: data.VOSBatch, *, hard_gt_only: bool = False, unknown_voi
         x, p.float(), valid_objects=batch.valid_objects, context_frame_mask=decoded,
         label_valid_mask=labels, ignore_pixel_mask=ignore, rollout_chunks=rollout_chunks)
     supervise = g65._supervision(context, labels, objects, batch.supervise_frame_mask)
+    active = objects[:, None, :, None, None]
+    truth = truth & active
     distractor = batch.distractor_mask
     shape = (b, t, 1, h, w)
     if distractor is None:
@@ -775,13 +778,14 @@ def stage3_view(batch: data.VOSBatch, *, hard_gt_only: bool = False, unknown_voi
         raise ValueError("expected distractor_mask [B,T,1,H,W] on the frames device")
     else:
         # Distractors have a single shared channel, so exclude the union
-        # across K and never edit the producer's tensor in place.
+        # across active objects and never edit the producer's tensor in place.
         valid = (context & labels & objects.any(-1, keepdim=True))[..., None, None, None]
-        distractor = distractor.bool() & valid & ~(ignore | truth).any(2, keepdim=True)
+        excluded = ((ignore | truth) & active).any(2, keepdim=True)
+        distractor = g65._walnut_flags(distractor, void=False) & valid & ~excluded
     context = context.contiguous()
     return Stage3View(x.contiguous(), p.contiguous(), truth.contiguous(), objects.contiguous(),
                       context, supervise.contiguous(), ignore.contiguous(),
-                      batch.sample_weights.float().reshape(b).contiguous(), distractor.bool().contiguous(),
+                      batch.sample_weights.float().reshape(b).contiguous(), distractor.contiguous(),
                       context_frame_mask=context, label_valid_mask=labels.contiguous(), hard_gt_only=hard_gt_only,
                       unknown_void_frames=unknown.contiguous(), target_vanished=vanished.contiguous())
 
@@ -1168,12 +1172,17 @@ def _check_replays(bridge, before, count):
         if stats["rollout_chunks"] - before.get("rollout_chunks", 0) != count * chunks:
             raise RuntimeError("missing rollout steps")
         replays = stats.get("train_replays", 0) - before.get("train_replays", 0)
-        if getattr(bridge, "_rollout_graph", False) and replays != count:
-            raise RuntimeError("missing rollout graph replays")
+        teacher_steps = 0 if bridge.hard_gt_only else count
+        prefixes = stats.get("prefix_calls", 0) - before.get("prefix_calls", 0)
+        stems = stats.get("stem_calls", 0) - before.get("stem_calls", 0)
+        if getattr(bridge, "_rollout_graph", False):
+            if (replays != count or before.get("train_captures") != 1 or stats.get("train_captures") != 1
+                    or prefixes != 2*chunks*teacher_steps or stems != (2*chunks-1)*teacher_steps):
+                raise RuntimeError("missing rollout graph replays or teacher calls")
         g65._check_staircase(stats)
         return dict(graph_replays=replays, replay_fraction=replays/count,
                     teacher_chunks=0 if bridge.hard_gt_only else chunks,
-                    teacher_replays=0 if bridge.hard_gt_only else chunks*replays, engines=stats)
+                    teacher_replays=prefixes//2 if replays else 0, engines=stats)
     if getattr(bridge, "qm_absent_null_sink", False) or getattr(bridge, "gdn2_l5_soft_occ_freeze", False):
         return dict(graph_replays=0, replay_fraction=0., teacher_chunks=int(not bridge.hard_gt_only),
                     teacher_replays=0, engines=stats)
@@ -1195,12 +1204,13 @@ def _check_replays(bridge, before, count):
 
 
 def _shared_view_delta(bridge, view):
-    """Inspect the actual teacher and student graph inputs after a one-chunk replay."""
+    """Inspect graph inputs, including the separate teacher plan for T=16."""
     fixed = bridge._training_plan.inputs
     if not all(torch.equal(x, y) if torch.is_tensor(x) else x == y
                for x, y in zip(view, fixed, strict=True)):
         raise RuntimeError("stale student or supervision graph inputs")
-    if fixed.hard_only(bridge):
+    # Rollouts derive every teacher window directly from the same graph inputs.
+    if fixed.hard_only(bridge) or bridge.rollout_chunks > 1:
         return 0.
     x, p, obj, _ = fixed.prepare(bridge)
     pair = zip((x, p, obj), bridge._plan.inputs, strict=True)
@@ -1324,8 +1334,8 @@ def _bridge_options(loader_options):
 
 
 def _ddp_counts(options):
-    rollout = options.get("rollout_chunks", 1) > 1
-    return g65._DDP_WARMUP + 1, g65._MIN_ITERS if rollout else 4
+    chunks = options.get("rollout_chunks", 1)
+    return g65._ddp_warmup_steps(chunks) + 1, g65._MIN_ITERS if chunks > 1 else 4
 
 
 def _smoke(teacher, manifest, rank, *, size=512, student_ckpt=g65._S2_STUDENT, hard_gt_only=False,
@@ -1733,17 +1743,23 @@ def _valid_metrics(values):
             and values["grad_norm"] > 0)
 
 
+def _is_zero_number(value):
+    return id(type(value)) in g65._JSON_NUMBER_IDS and value == 0.
+
+
 def _validate_replays(row, size, mbs, binding, *, ddp=False, frames=16):
     g65._check_benchmark_row(row, binding)
     engines = row["engines"]
     warmup, iters = row["warmup"], row["iters"]
-    eager = g65._DDP_WARMUP if ddp else g65._SINGLE_WARMUP
+    eager = g65._ddp_warmup_steps(frames // 16) if ddp else g65._SINGLE_WARMUP
     if frames > 16:
         chunks = frames // 16
-        replays = 0 if ddp else iters
         _require(warmup == eager + 1 and iters > 0 and row["teacher_chunks"] == chunks
-                 and row["graph_replays"] == replays and row["teacher_replays"] == chunks * replays
-                 and row["replay_fraction"] == replays / iters and engines.get("vetoed_steps") == 0
+                 and row["graph_replays"] == iters and row["teacher_replays"] == chunks * iters
+                 and g65._valid_rollout_counts(engines, chunks, warmup + iters)
+                 and (not ddp or _is_zero_number(row.get("shared_view_max_abs")))
+                 and engines.get("train_replays") == warmup + iters - eager
+                 and row["replay_fraction"] == 1 and engines.get("vetoed_steps") == 0
                  and engines["rollout_chunks"] == chunks * (warmup + iters)
                  and 0 < row["peak_vram_gib"] <= 210, "invalid rollout counts or memory")
         return
@@ -1817,7 +1833,7 @@ def _validate_ddp(ddp, binding=None, *, frames=16, size=512):
                 and (row["hw"], row["mbs"], row["frames"]) == (size, 2 if size == 512 else 1, frames)
                 and row["iters"] == ddp["ranks"][0]["iters"] >= 2
                 and row["graph_breaks"] == row["reducer_warnings"] == row["nan_count"] == row["sync_max_abs"] == 0
-                and (frames > 16 or row["shared_view_max_abs"] == 0) and row["teardown"] == _TEARDOWN
+                and _is_zero_number(row.get("shared_view_max_abs")) and row["teardown"] == _TEARDOWN
                 and row["loss_backend"] == _LOSS_BACKEND, "static DDP replay")
         _validate_replays(row, row["hw"], row["mbs"], binding, ddp=True, frames=frames)
         valid = _valid_metrics if frames == 16 else g65._valid_rollout_metrics
@@ -1929,7 +1945,8 @@ def main():
     parser.add_argument("--rank", type=int, choices=(0, 1))
     parser.add_argument("--port", type=int, default=29671)
     parser.add_argument("--cpu", action="store_true")
-    parser.add_argument("--hard-gt-only", action="store_true", help="train on Q4 alone and print separate results")
+    parser.add_argument("--hard-gt-only", action="store_true",
+                        help="train on Q4 plus optional distractor_compete_weight supervision and print separate results")
     g65._rollout_arguments(parser)
     parser.add_argument("--student-ckpt", type=Path, default=g65._S2_STUDENT)
     parser.add_argument("--use-fp8-staircase", action=argparse.BooleanOptionalAction, default=False)
