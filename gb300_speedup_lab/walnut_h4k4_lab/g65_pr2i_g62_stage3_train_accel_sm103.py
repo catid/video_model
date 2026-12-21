@@ -42,7 +42,7 @@ and optional distractor_compete_weight supervision (default zero).
 absent_mask_kl_weight adds a separately normalized full-frame T=2
 KL on labeled empty masks with a clean negative teacher. The default 0
 keeps visible-only mask KD. None leaves each q4_* setting at its G59 value.
-For asynchronous fused AdamW, an optional EMA object implements
+For fused AdamW and optimizers supporting device found_inf, an optional EMA object implements
 step_if(accepted) with a device boolean. Legacy zero-argument callbacks
 and non-fused optimizers use synchronous eager acceptance.
 train_step reports step_vetoed and cumulative vetoed_steps. finish_step
@@ -98,6 +98,7 @@ from fractions import Fraction
 from functools import partial, wraps
 from typing import NamedTuple
 import gc
+import inspect
 import importlib.util
 import json
 import math
@@ -620,21 +621,74 @@ def _install_sink(raw, stack=None):
         stack.enter_context(patch.object(qm, "_cross_attn", attention))
 
 
-def _soft_freeze(raw, stack=None):
+def _anchor_prepared_sink(qm, args, out):
+    # DDP still owns this parameter after native attention has been restored.
+    if (torch.is_grad_enabled() and qm.absent_null_sink.requires_grad
+            and qm._cross_attn.__func__ is type(qm)._cross_attn):
+        anchor = 0. * qm.absent_null_sink.sum()
+        return (out[0] + anchor.to(out[0].dtype), *out[1:])
+
+
+def _retain_prepared_sink(qm):
+    qm._g65_sink_anchor = qm.register_forward_hook(_anchor_prepared_sink)
+
+
+def _mid_occ_reduce_forward(self, x, prompt_mask, *args, valid_objects=None, **kwargs):
+    # Match the PR-2K mem_quality reduction for multi-object GDN2 L5.
+    out = type(self).forward(self, x, prompt_mask, *args, valid_objects=valid_objects, **kwargs)
+    occ = out.get("occ_logit_mid")
+    if occ is not None and prompt_mask.ndim == 4 and prompt_mask.shape[1] > 1:
+        b, t = x.shape[0], x.shape[1]
+        k = int(prompt_mask.shape[1])
+        if occ.ndim >= 1 and occ.shape[0] == b * k:
+            occ_k = occ.float().view(b, k, t)
+            if valid_objects is not None:
+                v_f = valid_objects.to(device=occ_k.device, dtype=torch.float32).unsqueeze(-1)
+                reduced = (occ_k * v_f).sum(dim=1) / v_f.sum(dim=1).clamp_min(1.0)
+            else:
+                reduced = occ_k.mean(dim=1)
+            out = dict(out)
+            out["occ_logit_mid"] = reduced
+    return out
+
+
+_mid_occ_reduce_forward._g65_mid_occ_reduced = True
+
+
+def _soft_freeze(raw, stack=None, *, tensors=None):
     # Use the model's native mid-occupancy path and its exact delta-rule
     # gate transform. Scale=1, bias=0 gives sigmoid(occ), with t0 pinned.
     if len(raw.blocks) <= 5:
         raise ValueError("soft freeze requires GDN2 block 5")
     block = raw.blocks[5]
     mixer = block.mixer
-    if block.kind != "G" or raw.mid_corr_block.mf_bank is None:
+    mid = raw.mid_corr_block
+    if block.kind != "G" or mid.mf_bank is None:
         raise ValueError("soft freeze requires GDN2 block 5 and midpoint occupancy")
+    # A restored mixer may still have stale dispatch flags on its block.
+    flags = ["_gdn2_accepts_occ_freeze"]
+    if "occ_logit" in inspect.signature(mixer._forward_from_qkv).parameters:
+        flags.append("_gdn2_qkv_accepts_occ_freeze")
+    for flag in flags:
+        if getattr(block, flag, False) is not True:
+            if stack is None:
+                setattr(block, flag, True)
+            else:
+                stack.enter_context(patch.object(block, flag, True, create=True))
+    if getattr(mid, "mem_quality", None) is None and not getattr(mid.forward, "_g65_mid_occ_reduced", False):
+        wrapped = types.MethodType(_mid_occ_reduce_forward, mid)
+        if stack is None:
+            mid.forward = wrapped
+        else:
+            stack.enter_context(patch.object(mid, "forward", wrapped))
     if mixer.use_occ_freeze and mixer.occ_freeze_scale is not None and mixer.occ_freeze_bias is not None:
         return ()
-    for module, key, value in ((block, "_gdn2_accepts_occ_freeze", True),
-                               (mixer, "use_occ_freeze", True),
+    for module, key, value in ((mixer, "use_occ_freeze", True),
                                (mixer, "occ_freeze_scale", mixer.d_skip.new_tensor(1.)),
                                (mixer, "occ_freeze_bias", mixer.d_skip.new_tensor(0.))):
+        if tensors is not None and key != "use_occ_freeze":
+            src = tensors[f"blocks.5.mixer.{key}"]
+            value = value.to(src.dtype).reshape(src.shape)
         # The disabled native mixer registers None parameters in these slots.
         if key in module._parameters:
             if stack is not None:
@@ -1708,6 +1762,14 @@ def _install_student(stack, raw, allow_live_repo, *, use_fp8_staircase: bool = F
             and not any(getattr(m, "_g1_save_qkv_spatial_installed", False) for m in raw.modules())):
         stack.callback(qm._g1.unpatch_walnut_h4k4_g1_fusions, raw)
         qm.apply_g1_fusions_preserving_g3_order(raw)
+    # G29 may compile this instance in place. Undo that after its hooks
+    # detach and before a temporary sink parameter leaves the module.
+    refiner = getattr(raw, "qm_refiner", None)
+    if refiner is not None and refiner._compiled_call_impl is None:
+        stack.enter_context(patch.object(refiner, "_compiled_call_impl", None))
+        # The native forward also checks this mode before allowing live grads.
+        stack.enter_context(patch.object(refiner, "_g3_compile_mode",
+                                         getattr(refiner, "_g3_compile_mode", ""), create=True))
     stack.enter_context(g29.install_g29_student(raw, use_fp8_staircase=use_fp8_staircase,
                                                  enable_strict_causal_guard=True))
     if use_fp8_staircase and repair_counts is not None:
@@ -2490,13 +2552,17 @@ class Stage3TrainAccelBridge(g62.CausalEndpointStage3Bridge):
         if next(teacher.parameters()).device != device:
             raise ValueError("student and teacher must share a device")
         self._device = device
-        self.accelerated = (_sm103(device) and rollout_chunks == 1
-                            and not (qm_absent_null_sink or gdn2_l5_soft_occ_freeze))
+        self.accelerated = _sm103(device) and rollout_chunks == 1
         self._rollout_graph = (cuda_graph and compile_student and rollout_chunks > 1
                                and _sm103(device)
                                and getattr(teacher.config, "d_model", None) == 2048
                                and raw.config.d_model == 1024)
         ddp = isinstance(student, DDP)
+        registered_sink = hasattr(getattr(raw, "qm_refiner", None), "absent_null_sink")
+        if qm_absent_null_sink and ddp and not registered_sink:
+            raise ValueError("enable qm_absent_null_sink in prepare_g65_student_for_ddp before wrapping")
+        if not qm_absent_null_sink and registered_sink:
+            raise ValueError("student has registered absent_null_sink; pass qm_absent_null_sink=True")
         self._train_stream = None
         if ddp and cuda_graph and (self.accelerated or self._rollout_graph):
             if (student.static_graph and dist.get_backend(student.process_group) == "nccl"
@@ -2569,15 +2635,24 @@ class Stage3TrainAccelBridge(g62.CausalEndpointStage3Bridge):
                 stack.enter_context(_channels_last(raw, ddp))
             if ddp and rollout_chunks > 1:
                 _rollout_grad_layout(stack, raw)
+            # The student's load hook may set ablation metadata during this lease.
+            if hasattr(raw, "_g65_ablations"):
+                stack.callback(setattr, raw, "_g65_ablations", raw._g65_ablations)
+            else:
+                stack.callback(vars(raw).pop, "_g65_ablations", None)
             installed = []
             if gdn2_l5_soft_occ_freeze:
                 installed.extend(_soft_freeze(raw, stack))
             if qm_absent_null_sink:
-                if ddp and not hasattr(raw.qm_refiner, "absent_null_sink"):
-                    raise ValueError("enable qm_absent_null_sink in prepare_g65_student_for_ddp before wrapping")
-                if not hasattr(raw.qm_refiner, "absent_null_sink") or getattr(raw, "_g65_prepared_sink", False):
+                prepared = getattr(raw, "_g65_prepared_sink", False)
+                anchor = vars(raw.qm_refiner).pop("_g65_sink_anchor", None)
+                if anchor is not None:
+                    anchor.remove()
+                if ddp and prepared:
+                    stack.callback(_retain_prepared_sink, raw.qm_refiner)
+                elif not hasattr(raw.qm_refiner, "absent_null_sink") or prepared:
                     stack.callback(delattr, raw.qm_refiner, "absent_null_sink")
-                    if getattr(raw, "_g65_prepared_sink", False):
+                    if prepared:
                         stack.callback(delattr, raw, "_g65_prepared_sink")
                 _install_sink(raw, stack)
                 installed.append(_ABLATION_KEYS[0])
@@ -3918,6 +3993,9 @@ class Stage3TrainAccelBridge(g62.CausalEndpointStage3Bridge):
     def load_state_dict_with_aux(self, state_dict, *, strict=True):
         """Copy both sets of weights in place, preserving optimizer and DDP references."""
         with self._lease._lock:
+            sink, scale, bias = ("student." + key in state_dict for key in _ABLATION_KEYS)
+            if scale != bias or (sink, scale) != (self.qm_absent_null_sink, self.gdn2_l5_soft_occ_freeze):
+                raise ValueError("checkpoint ablation topology does not match active bridge")
             self._drop_graph()
             return self.trainable.load_state_dict(state_dict, strict=strict)
 
@@ -3959,6 +4037,13 @@ class Stage3TrainAccelBridge(g62.CausalEndpointStage3Bridge):
 
     def _commit(self, optimizer, metrics, norm, *, hard_only=False, manual=False):
         """Run after eager backward or replay, never inside a captured graph."""
+        if hasattr(optimizer, "found_inf"):
+            raise RuntimeError("optimizer already has an active AMP scaler")
+        gated_ema = getattr(self.ema_callback, "step_if", None)
+        if gated_ema is not None and not callable(gated_ema):
+            raise TypeError("ema_callback must be callable or implement step_if")
+        if self.ema_callback is not None and gated_ema is None and not callable(self.ema_callback):
+            raise TypeError("ema_callback must be callable or implement step_if")
         self._record_veto(metrics, norm)
         bad_flag = self._pending_veto.to(torch.int32)
         if self._group is not None:
@@ -3989,13 +4074,11 @@ class Stage3TrainAccelBridge(g62.CausalEndpointStage3Bridge):
             clear_anchor(self._anchored_aux.parameters())
         if diag_anchors:
             clear_anchor(diag_anchors)
-        gated_ema = getattr(self.ema_callback, "step_if", None)
-        if (isinstance(optimizer, torch.optim.AdamW) and all(group["fused"] for group in optimizer.param_groups)
-                and (self.ema_callback is None or gated_ema is not None)):
-            # Fused AdamW's AMP contract skips decay, moments and parameter
-            # writes and rolls back each step counter when found_inf == 1.
-            if hasattr(optimizer, "found_inf"):
-                raise RuntimeError("optimizer already has an active AMP scaler")
+        supports_device_found_inf = (
+            (isinstance(optimizer, torch.optim.AdamW) and all(group["fused"] for group in optimizer.param_groups))
+            or bool(getattr(optimizer, "_supports_device_found_inf", False))
+        )
+        if supports_device_found_inf and (self.ema_callback is None or gated_ema is not None):
             optimizer.found_inf = bad_flag.float()
             try:
                 optimizer.step()
@@ -4018,10 +4101,12 @@ class Stage3TrainAccelBridge(g62.CausalEndpointStage3Bridge):
             # The optimizer may own only the student. Keep graph-owned buffers intact.
             self.trainable.zero_grad(set_to_none=True)
             self.stats["vetoed_steps"] += 1
-            return
-        optimizer.step()
-        if self.ema_callback is not None:
-            self.ema_callback()
+        else:
+            optimizer.step()
+            if callable(self.ema_callback):
+                self.ema_callback()
+        if gated_ema is not None and not callable(self.ema_callback):
+            gated_ema(torch.tensor(not self.step_vetoed, device=self._device, dtype=torch.bool))
 
     def finish_step(self, optimizer, max_norm=1.):
         """Return the pre-clip norm. Inspect step_vetoed before external EMA updates."""
@@ -4087,14 +4172,27 @@ def _restore_ablation(raw, state, prefix, metadata=None, *args):
         _apply_dustbin(raw, metadata["g65_dustbin"])
     # Persistent keys also carry the enable bits through weights-only
     # checkpoints. Default-OFF checkpoints keep the native tensor schema.
-    sink = prefix + _ABLATION_KEYS[0] in state
-    freeze = all(prefix + key in state for key in _ABLATION_KEYS[1:])
+    tensors = {k: state[prefix + k] for k in _ABLATION_KEYS if prefix + k in state}
+    if not tensors:
+        return
+    sink = _ABLATION_KEYS[0] in tensors
+    g63b._validate_ablation_state(tensors, raw.qm_refiner.d_q if sink else 256)
+    # Never replace an existing parameter behind the reducer or optimizer.
+    for key, source in tensors.items():
+        path, attr = key.rsplit(".", 1)
+        current = getattr(raw.get_submodule(path), attr, None)
+        if current is not None and (current.shape != source.shape or current.dtype != source.dtype):
+            raise ValueError(f"checkpoint shape or dtype differs from registered {key}")
     if sink and "_cross_attn" not in vars(raw.qm_refiner):
+        qm = raw.qm_refiner
+        if not hasattr(qm, "absent_null_sink"):
+            token = torch.zeros_like(tensors[_ABLATION_KEYS[0]], device=qm.base_queries.device)
+            qm.register_parameter("absent_null_sink", torch.nn.Parameter(token))
         _install_sink(raw)
-    if freeze and not raw.blocks[5].mixer.use_occ_freeze:
-        _soft_freeze(raw)
-    if sink or freeze:
-        raw._g65_ablations = dict(qm_absent_null_sink=sink, gdn2_l5_soft_occ_freeze=freeze)
+    freeze = _ABLATION_KEYS[1] in tensors
+    if freeze:
+        _soft_freeze(raw, tensors=tensors)
+    raw._g65_ablations = dict(qm_absent_null_sink=sink, gdn2_l5_soft_occ_freeze=freeze)
 
 
 def _student(device, size):
@@ -4332,9 +4430,7 @@ def _make(teacher, size, mode, distributed, *, student_ckpt=None, **options):
                 student = DDP(raw, device_ids=[device.index], bucket_cap_mb=25, static_graph=True)
                 _match_pointwise_grad_strides(raw)
         return g62.build_pr2i_realsoup_stage3_bridge(teacher, student, size=size, fast=True)
-    eager = (options.get("rollout_chunks", 1) == 1 and
-             (options.get("gdn2_l5_soft_occ_freeze") or options.get("qm_absent_null_sink")))
-    with g65_ddp_stream(device) if distributed and device.type == "cuda" and not eager else nullcontext():
+    with g65_ddp_stream(device) if distributed and device.type == "cuda" else nullcontext():
         student = None
         if distributed or student_ckpt is not None:
             student = _load_student(_student(device, size), student_ckpt)
@@ -4707,6 +4803,38 @@ def _check_replay(result):
         raise RuntimeError(f"DDP replay mismatch {result}")
 
 
+def _check_occ_dispatch(model):
+    _, block, mixer = g63b._ablation_parts(model)
+    freeze = getattr(mixer, "use_occ_freeze", False)
+    if (freeze and "occ_logit" in inspect.signature(mixer._forward_from_qkv).parameters
+            and getattr(block, "_gdn2_qkv_accepts_occ_freeze", False) is not True):
+        raise RuntimeError("invalid ablations: inactive occupancy QKV dispatch")
+    return freeze
+
+
+@torch.no_grad()
+def _certify_student_export(reference, clean, frames, prompt, work):
+    # Only the soft-freeze midpoint needs a single-object streaming probe.
+    # Always compare the full native outputs, including multi-object logits.
+    _check_occ_dispatch(reference)
+    freeze = _check_occ_dispatch(clean)
+    certify = g62._bind(g63b._certify_export, _WORK=work)
+    multi = prompt.ndim == 4 and prompt.size(1) > 1
+    report = certify(reference, clean, frames, prompt[:, :1] if multi and freeze else prompt)
+    with torch.autocast(frames.device.type, dtype=torch.bfloat16, enabled=frames.is_cuda):
+        expected = reference(frames, prompt, return_aux=False)
+        actual = clean(frames, prompt, return_aux=False)
+    if expected.keys() != actual.keys():
+        raise RuntimeError("native export changed output keys")
+    for key, value in expected.items():
+        if torch.is_tensor(value) != torch.is_tensor(actual[key]):
+            raise RuntimeError(f"native export changed type of {key}")
+        if torch.is_tensor(value) and (not value.isfinite().all() or not actual[key].isfinite().all()
+                                       or not g63b._bitwise(value, actual[key])):
+            raise RuntimeError(f"native export changed {key}")
+    return report
+
+
 def _smoke(teacher, mode, *, steps=None, size=512, distributed=False, static_graph=True, student_ckpt=None):
     if steps is None:
         steps = _DDP_WARMUP + 3 if distributed and static_graph else 4
@@ -4798,8 +4926,7 @@ def _smoke(teacher, mode, *, steps=None, size=512, distributed=False, static_gra
             raise RuntimeError("incomplete regional capture")
     if not distributed:
         clean = bridge.export_clean_student()
-        certify = g62._bind(g63b._certify_export, _WORK=_WORK)
-        result["export"] = certify(raw, clean, batch.frames, batch.prompt)
+        result["export"] = _certify_student_export(raw, clean, batch.frames, batch.prompt, _WORK)
     return result
 
 

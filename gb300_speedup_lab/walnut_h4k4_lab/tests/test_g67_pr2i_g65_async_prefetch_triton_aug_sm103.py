@@ -1,4 +1,5 @@
 """Integration, graph and input safety tests for G67."""
+from contextlib import ExitStack
 import gc
 import importlib.util
 import json
@@ -136,7 +137,7 @@ def test_paired_summary_and_sweep_validation(tmp_path, monkeypatch):
             aug_ms = 0. if arm == "sync_noaug" else 2.
             async_io = arm == "async_aug"
             sample = dict(aug_ms=aug_ms, step_ms=ms, fetch_host_ms=2., io_stall_ms=1., preprocess_ms=2.,
-                          long_window_clips=3, metrics=dict.fromkeys(g.g65._FIELDS, 1.))
+                          long_window_clips=3, metrics=dict(dict.fromkeys(g.g65._FIELDS, 1.), step_vetoed=0))
             cold = dict(advice="POSIX_FADV_DONTNEED", read_bytes=8192, rgb_pages=4, resident_rgb_pages=0,
                         advisory_fd_lookups=int(async_io))
             seed = g._SEED + int(key == "reverse")
@@ -147,7 +148,7 @@ def test_paired_summary_and_sweep_validation(tmp_path, monkeypatch):
                               warmup=g.g65._SINGLE_WARMUP+1, graph_replays=3, teacher_chunks=3, teacher_replays=9,
                               replay_fraction=1., graph_breaks=0,
                               **binding,
-                              engines=dict(stair_fallback=0, train_captures=1, captures=1, train_replays=4, replays=18),
+                              engines=dict(stair_fallback=0, vetoed_steps=0, train_captures=1, captures=1, train_replays=4, replays=18),
                               peak_vram_gib=10., peak_reserved_gib=20., teardown=g._TEARDOWN.copy())
     case = dict(hw=size, mbs=mbs, frames=16, objects=2, orders=orders, summary=g._summary(orders, mbs),
                 fixture=dict(clips=240, bytes=2**31, removed=True))
@@ -189,7 +190,7 @@ def test_metric_types_use_identity():
 
     assert not g._valid_metrics(Metric(1.))
 
-    metrics = dict.fromkeys(g.g65._FIELDS, 1.)
+    metrics = dict(dict.fromkeys(g.g65._FIELDS, 1.), step_vetoed=0)
     assert g._valid_metrics(metrics)
     metrics["loss"] = Metric(1.)
     assert not g._valid_metrics(metrics)
@@ -204,7 +205,7 @@ def test_metric_types_use_identity():
             pytest.fail("compared a disguised metric key")
 
     fail_hash = False
-    metrics = dict.fromkeys(g.g65._FIELDS, 1.)
+    metrics = dict(dict.fromkeys(g.g65._FIELDS, 1.), step_vetoed=0)
     metrics[Label("wrong")] = metrics.pop("grad_norm")
     ordered = g.g65.OrderedDict(metrics)
     fail_hash = True
@@ -224,8 +225,8 @@ def test_ddp_reconciles_engines_rank_and_metrics(tmp_path, monkeypatch):
             hw=512, mbs=2, frames=16, static_graph=True, writer_static_graph=True,
             warmup=12, iters=4, graph_replays=4, teacher_chunks=1, teacher_replays=4, replay_fraction=1.,
             **binding,
-            engines=dict(stair_fallback=0, train_captures=1, captures=1, train_replays=5, replays=17),
-            metrics=[dict.fromkeys(g.g65._FIELDS, 1.) for _ in range(16)],
+            engines=dict(stair_fallback=0, vetoed_steps=0, train_captures=1, captures=1, train_replays=5, replays=17),
+            metrics=[dict(dict.fromkeys(g.g65._FIELDS, 1.), step_vetoed=0) for _ in range(16)],
             graph_breaks=0, reducer_warnings=0, nan_count=0, sync_max_abs=0., shared_view_max_abs=0.,
             teardown=g._TEARDOWN.copy(), loss_backend=g._LOSS_BACKEND, causality=dict(t7=probe, t15=probe),
             replay_parity=dict(loss_abs_delta=0., student_gradient_cosine=1., writer_aux_gradient_cosine=1.),
@@ -242,11 +243,12 @@ def test_ddp_reconciles_engines_rank_and_metrics(tmp_path, monkeypatch):
     _assert_requires_trained_student_and_zero_fallback(lambda: g._validate_ddp(ddp), row)
     engines, metrics = row["engines"], row["metrics"]
     for obj, change in ((engines, dict(replays=0)), (engines, dict(replays=16)),
-                        (engines, dict(train_replays=0)), (engines, dict(train_replays=4)),
+                        (engines, dict(vetoed_steps=1)), (engines, dict(train_replays=0)), (engines, dict(train_replays=4)),
                         (engines, dict(captures=0)), (row, dict(teacher_chunks=0, teacher_replays=0)),
                         (row, dict(backend="gloo")), (row, dict(world_size=1)),
                         (row, dict(metrics=[])), (row, dict(metrics=metrics[:-1])),
                         (row, dict(metrics=[{}] + metrics[1:])), (metrics[-1], dict(grad_norm=0.)),
+                        (metrics[-1], dict(grad_norm=10001.)), (metrics[-1], dict(step_vetoed=1)),
                         (metrics[0], dict(loss=float("inf")))):
         with patch.dict(obj, change), pytest.raises(RuntimeError):
             g._validate_ddp(ddp)
@@ -1050,6 +1052,121 @@ def test_soup7_graph_replay_with_changing_validity():
                            for row in g.g65._causal(b, view).values())
 
 
+@pytest.mark.parametrize("objects", [1, 2])
+@pytest.mark.parametrize("sink", [False, True])
+def test_active_ablation_export_strict_and_native_reload(tmp_path, objects, sink):
+    device = torch.device("cpu")
+    raw = g.g65._student(device, 64)
+    flags = dict(qm_absent_null_sink=sink, gdn2_l5_soft_occ_freeze=True)
+    view = g.g65.g62.procedural_batch(1, 64, objects, seed=74)
+    if objects > 1 and sink:
+        g.g65.prepare_g65_student_for_ddp(raw)
+    with patch.object(g, "_WORK", tmp_path), g.g65.install_g65_stage3_train_accel(
+            ProbeTeacher(), raw, **flags) as bridge:
+        with torch.no_grad():
+            if sink:
+                raw.qm_refiner.absent_null_sink.normal_(std=.25)
+            raw.blocks[5].mixer.occ_freeze_bias.fill_(-.625)
+        clean = bridge.export_clean_student()
+        report = g._certify_ddp_export(raw, clean, view)
+        assert report["build_vos_model_strict"] and report["eval_vos_streaming_strict"]
+        assert report["bitwise_max_abs"] == report["future_frame_max_abs"] == 0.
+        assert flags.items() <= report.items()
+        assert report["channels_last_bitwise"]
+        with patch.object(raw.blocks[5], "_gdn2_accepts_occ_freeze", False), pytest.raises(
+                RuntimeError, match="ablations"):
+            g._certify_ddp_export(raw, clean, view)
+        if sink:
+            with patch.object(raw.qm_refiner, "_cross_attn", clean.qm_refiner._cross_attn), pytest.raises(
+                    RuntimeError, match="ablations"):
+                g._certify_ddp_export(raw, clean, view)
+    with pytest.raises(RuntimeError, match="changed student weights"):
+        g._certify_ddp_export(raw, clean, view)
+
+
+def test_detect_student_acceleration_without_regional_compile():
+    from gb300_speedup_lab.walnut_h4k4_lab import g29_128m_fp8_staircase_and_fast_teacher_v2_sm103 as g29
+
+    raw = torch.nn.Sequential(torch.nn.Linear(4, 4))
+    other = torch.nn.Identity()
+    lease = dict(model=raw, g61={})
+    for context in (patch.dict(g29._STUDENT_INSTALL_STACK, {id(raw): [object()]}),
+                    patch.object(g.g65.g61.g57.g55, "_TRAINING", lease),
+                    patch.object(raw[0], "_compiled_call_impl", raw[0].forward),
+                    patch.object(raw[0], "_g1_save_qkv_spatial_installed", True, create=True)):
+        with context:
+            assert g._live_student_acceleration(raw)
+            assert not g._live_student_acceleration(other)
+        assert not g._live_student_acceleration(raw)
+
+
+def test_open_accelerated_export_preserves_training(tmp_path):
+    from second_opt.vos.sm103_speedups import query_mask_k2_sm103 as qm
+
+    raw = g.g65._student(torch.device("cpu"), 64)
+    g.g65.prepare_g65_student_for_ddp(raw, qm_absent_null_sink=True)
+    view = g.g65.g62.procedural_batch(1, 64, 2, seed=74)
+    with patch.object(g, "_WORK", tmp_path), g.g65.install_g65_stage3_train_accel(
+            ProbeTeacher(), raw, qm_absent_null_sink=True, gdn2_l5_soft_occ_freeze=True) as bridge, ExitStack() as stack:
+        stack.callback(qm._g1.unpatch_walnut_h4k4_g1_fusions, raw)
+        qm.apply_g1_fusions_preserving_g3_order(raw)
+        for name in g.g65._DDP_REGIONS:
+            if name != "writer_aux":
+                region = getattr(raw, name)
+                compiled = torch.compile(region.forward, backend="eager", fullgraph=True, dynamic=False)
+                stack.enter_context(patch.object(region, "forward", compiled))
+        clean = bridge.export_clean_student()
+        # Force observable rounding drift even on a CPU backend that executes eager ops.
+        def drift(module, inputs, output):
+            return dict(output, mask_logits=output["mask_logits"] + .001)
+
+        stack.enter_context(raw.register_forward_hook(drift))
+        raw.train()
+        report = g._certify_ddp_export(raw, clean, view)
+        assert report["channels_last_bitwise"] and raw.training
+        assert report["cross_layout_bf16_max_abs"]["mask_logits"] > 0
+
+
+@pytest.mark.parametrize("accelerated", [False, True])
+@pytest.mark.parametrize("objects,field", [(1, "unc_logits"), (2, "agg_logits")])
+def test_channels_last_export_rejects_missing_native_logits(tmp_path, accelerated, objects, field):
+    device = torch.device("cpu")
+    raw = g.g65.prepare_g65_student_for_ddp(g.g65._student(device, 64), qm_absent_null_sink=True)
+    view = g.g65.g62.procedural_batch(1, 64, objects, seed=74)
+
+    def omit_native_logits(module, inputs, output):
+        if not module.stem._channels_last_input and inputs[1].size(1) == objects:
+            output.pop(field)
+
+    with patch.object(g, "_WORK", tmp_path), g.g65.install_g65_stage3_train_accel(
+            ProbeTeacher(), raw, qm_absent_null_sink=True, gdn2_l5_soft_occ_freeze=False) as bridge:
+        clean = bridge.export_clean_student()
+        reference = g.g65._student(device, 64)
+        with patch.object(g.g65, "_student", return_value=reference), \
+                patch.object(raw, "_g1_save_qkv_spatial_installed", accelerated, create=True), \
+                reference.register_forward_hook(omit_native_logits):
+            assert g._live_student_acceleration(raw) == accelerated
+            with pytest.raises(RuntimeError, match="native export changed output keys"):
+                g._certify_ddp_export(raw, clean, view)
+
+
+def test_channels_last_export_rejects_changed_agg_logits(tmp_path):
+    raw = g.g65.prepare_g65_student_for_ddp(g.g65._student(torch.device("cpu"), 64))
+    view = g.g65.g62.procedural_batch(1, 64, 2, seed=74)
+
+    def tamper(module, inputs, output):
+        assert module.stem._channels_last_input
+        return dict(output, agg_logits=output["agg_logits"] + 1.)
+
+    with patch.object(g, "_WORK", tmp_path), g.g65.install_g65_stage3_train_accel(
+            ProbeTeacher(), raw, gdn2_l5_soft_occ_freeze=True) as bridge:
+        clean = bridge.export_clean_student()
+        raw.train()
+        with raw.register_forward_hook(tamper), pytest.raises(RuntimeError, match="changed agg_logits"):
+            g._certify_ddp_export(raw, clean, view)
+        assert raw.training
+
+
 def test_export_rejects_modified_student_before_inference():
     student = torch.nn.Linear(4, 4)
     clean = torch.nn.Linear(4, 4)
@@ -1060,10 +1177,23 @@ def test_export_rejects_modified_student_before_inference():
         g._certify_ddp_export(student, clean, None)
 
 
-def test_verify_every_teacher_chunk_and_training_replay():
-    counts = dict(stair_fallback=0, train_captures=1, captures=1, train_replays=1, replays=9)
+@pytest.mark.parametrize("chunks, expected", [(1, g._CASES[0]), (3, (512, 2))])
+def test_ablation_benchmark_batch_sizes(tmp_path, chunks, expected):
+    with patch.object(g, "_WORK", tmp_path), patch.object(g.g65, "_gpu1", return_value=("cpu", "probe")), \
+            patch.object(g.g65.g62, "load_pr2i_frozen_soup_teacher"), patch.object(g.g65, "_student_binding"), \
+            patch.object(g, "_fixture", side_effect=RuntimeError("fixture reached")) as fixture, \
+            pytest.raises(RuntimeError, match="fixture reached"):
+        g.benchmark(rollout_chunks=chunks, qm_absent_null_sink=True, gdn2_l5_soft_occ_freeze=True)
+    size, mbs = expected
+    assert fixture.call_args.args[1:] == (size, 20 * mbs)
+
+
+@pytest.mark.parametrize("sink, freeze", [(False, False), (True, False), (False, True), (True, True)])
+def test_verify_every_teacher_chunk_and_training_replay(sink, freeze):
+    counts = dict(stair_fallback=0, vetoed_steps=0, train_captures=1, captures=1, train_replays=1, replays=9)
     plan = SimpleNamespace(inputs=(torch.empty(12, 16, 3, 512, 512, device="meta"),))
-    bridge = SimpleNamespace(_training_plan=plan, accelerated=True,
+    bridge = SimpleNamespace(_training_plan=plan, accelerated=True, hard_gt_only=False,
+                             qm_absent_null_sink=sink, gdn2_l5_soft_occ_freeze=freeze,
                              stats=dict(counts, train_replays=4, replays=18))
     assert g._check_replays(bridge, counts, 3)["teacher_chunks"] == 3
     bridge.stats["replays"] -= 1
@@ -1689,13 +1819,20 @@ def test_rollout_two_resolution_rank_gate(frames):
             g._validate_rollout(section, frames, binding)
 
 
-def test_rollout_veto_rejected():
-    with g.g65.install_g65_stage3_train_accel(ProbeTeacher(), tiny(), rollout_chunks=3) as bridge:
+@pytest.mark.parametrize("chunks", [1, 3])
+def test_rollout_veto_rejected(chunks):
+    with g.g65.install_g65_stage3_train_accel(ProbeTeacher(), tiny(), rollout_chunks=chunks) as bridge:
         row = dict.fromkeys(g.g65._FIELDS, torch.tensor(1.))
         row.update(grad_norm=torch.tensor(10001.), step_vetoed=torch.tensor(True))
         with pytest.raises(RuntimeError, match="vetoed"):
             g._step_metrics(bridge, row)
-        bridge.stats.update(rollout_chunks=3, vetoed_steps=1)
+        row.update(step_vetoed=False, vetoed_steps=0)
+        with pytest.raises(RuntimeError, match="norm"):
+            g._step_metrics(bridge, row)
+        row.update(grad_norm=torch.tensor(1.), vetoed_steps=1)
+        with pytest.raises(RuntimeError, match="vetoed"):
+            g._step_metrics(bridge, row)
+        bridge.stats.update(rollout_chunks=chunks, vetoed_steps=1)
         with pytest.raises(RuntimeError, match="vetoed"):
             g._check_replays(bridge, {}, 1)
 

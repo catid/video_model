@@ -9,9 +9,8 @@ Key design choices:
 - **Quintic Newton-Schulz (`ns_steps=5`) in `bf16`** with FP32 Frobenius norm
   pre-normalization (eliminating bf16 overflow/underflow and guaranteeing exact
   0.0 output / zero NaNs even on identically-zero gradients).
-- **Shape-Bucketed Batched `bmm`**: Groups 2D matrices sharing `(out, in)` shapes
-  into `[N_bucket, out, in]` batches so ~140 linear layers execute in ~15 tensor-core
-  kernel launches (`< 2 ms/step` overhead on Blackwell GPUs, `< 0.5%` of VOS step time).
+- **Batched Newton-Schulz**: Groups transposed pairs in wide orientation and
+  coalesces selected CUDA shapes by zero-padding before batched matrix products.
 - **Moonlight RMS-Matched Update Scaling (`0.2 * sqrt(max(out, in))`)**: Matches
   the ~0.2 elementwise RMS of AdamW updates across arbitrary matrix aspect ratios
   so `muon_lr` transfers cleanly from AdamW learning rates.
@@ -22,6 +21,7 @@ Key design choices:
 
 from __future__ import annotations
 
+import itertools
 import math
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
@@ -314,11 +314,14 @@ def _apply_step0_ns_precond_(
     if not math.isfinite(sf) or sf <= 0.0:
         raise ValueError(f"safety_factor must be finite and > 0, got {safety_factor}")
 
+    # Keep epsilon representable in both preconditioners.
+    fp32 = torch.finfo(torch.float32)
+    gram = A.float() if fp32.tiny <= eps <= fp32.max else A.double()
     if ns_precond == "aol":
         # Turbo-Muon AOL (Boissin et al., arXiv:2512.04632): D_ii = (sum_j |A_ij|)^{-1/2} / sf.
         # Reuses Step-0 Gram matrix A = X @ X^T (0 extra GEMMs). By Schur's test on symmetric PSD A,
         # ||(D / sf) A (D / sf)||_2 <= 1 / sf^2 < 1 even under BF16 rounding.
-        row_sum = A.float().abs().sum(dim=-1)
+        row_sum = gram.abs().sum(dim=-1)
         d_f = torch.where(
             row_sum > 0.0,
             row_sum.clamp_min(eps).rsqrt().mul_(1.0 / sf),
@@ -331,7 +334,7 @@ def _apply_step0_ns_precond_(
 
     if ns_precond == "specnorm":
         # Isotropic spectral upper bound: ||X||_2 = ||A||_2^{1/2} <= ||A||_F^{1/2}.
-        a_norm = A.float().square().sum(dim=(-2, -1), keepdim=True).sqrt()
+        a_norm = gram.square().sum(dim=(-2, -1), keepdim=True).sqrt()
         inv_s = torch.where(
             a_norm > 0.0,
             (a_norm.sqrt() * sf + eps).reciprocal(),
@@ -405,25 +408,40 @@ def zeropower_via_newtonschulz5(
 
     Optional zero-extra-GEMM Step-0 preconditioning (`ns_precond='aol'` for Turbo-AOL or
     `'specnorm'`) reuses the Step-0 Gram matrix `A = X @ X^T` to accelerate rectangular
-    orthogonalization convergence; `ns_precond='none'` is bit-for-bit legacy Muon.
+    orthogonalization convergence.
     """
     if G.ndim not in (2, 3):
         raise ValueError(f"zeropower_via_newtonschulz5 expects 2D or 3D tensor, got shape {tuple(G.shape)}")
     if steps < 1:
         raise ValueError(f"ns_steps must be >= 1, got {steps}")
     precond = normalize_ns_precond(ns_precond)
+    with torch.autocast(device_type=G.device.type, enabled=False):
+        X = _normalize_muon(G, eps)
+        return _newton_schulz(X, steps, precond, safety_factor, eps)
 
-    # Normalize in FP32 first so huge/tiny/zero grads never produce NaN/Inf in bf16
-    g_fp32 = G.float()
-    norm = g_fp32.norm(dim=(-2, -1), keepdim=True)
-    X = (g_fp32 / norm.clamp_min(eps)).to(dtype=torch.bfloat16)
 
+def _normalize_muon(G, eps):
+    # With scale=max(peak, eps), max(||G/scale||, 1) * scale is
+    # max(||G||, eps). This keeps both the norm and the epsilon damping
+    # bounded, even when G cannot be represented in FP32.
+    if not math.isfinite(eps) or eps <= 0.0:
+        raise ValueError("eps must be positive and finite")
+    fp32 = torch.finfo(torch.float32)
+    g = G.double() if G.dtype == torch.float64 or not fp32.tiny <= eps <= fp32.max else G.float()
+    scale = g.abs().amax(dim=(-2, -1), keepdim=True).clamp_min_(eps)
+    scaled = (g / scale).float()
+    norm = scaled.norm(dim=(-2, -1), keepdim=True)
+    return (scaled / norm.clamp_min(1.)).bfloat16()
+
+
+def _newton_schulz(X, steps, precond, safety_factor, eps):
     transposed = X.size(-2) > X.size(-1)
     if transposed:
         X = X.mT.contiguous()
 
+    mm, addmm = (torch.bmm, torch.baddbmm) if X.ndim == 3 else (torch.mm, torch.addmm)
     for step_idx in range(int(steps)):
-        A = X @ X.mT
+        A = mm(X, X.mT)
         if step_idx == 0 and precond != "none":
             _apply_step0_ns_precond_(
                 X,
@@ -432,8 +450,8 @@ def zeropower_via_newtonschulz5(
                 safety_factor=safety_factor,
                 eps=eps,
             )
-        B = _NS_B * A + _NS_C * (A @ A)
-        X = _NS_A * X + B @ X
+        B = addmm(A, A, A, beta=_NS_B, alpha=_NS_C)
+        X = addmm(X, B, X, beta=_NS_A, alpha=1.0)
 
     if transposed:
         X = X.mT
@@ -656,6 +674,158 @@ def build_muon_param_groups(
     return param_groups
 
 
+_MAX_PADDED_BF16_ELEMENTS = 64 * 1024 * 1024 // 2
+
+
+def _pack_muon_buckets(buckets, shapes):
+    """Greedily pack whole buckets, splitting even uniform batches at 64 MiB."""
+    batch = []
+    rows = cols = actual = 0
+    for r, c in shapes:
+        items = buckets[r, c]
+        limit = max(1, _MAX_PADDED_BF16_ELEMENTS // (r * c))
+        for start in range(0, len(items), limit):
+            group = items[start:start + limit]
+            size = len(group) * r * c
+            padded = (len(batch) + len(group)) * max(rows, r) * max(cols, c)
+            if batch and padded > min(_MAX_PADDED_BF16_ELEMENTS, 4 * (actual + size)):
+                yield batch
+                batch = []
+                rows = cols = actual = 0
+            batch.extend(group)
+            rows, cols = max(rows, r), max(cols, c)
+            actual += size
+    if batch:
+        yield batch
+
+
+def _muon_batches(buckets, *, coalesce):
+    """Yield canonical shape groups in a fixed order, independent of rank."""
+    shapes = sorted(buckets)
+    if not coalesce:
+        for shape in shapes:
+            yield buckets[shape]
+        return
+    small = None
+    square = (1024, 1024)
+    groups = {}
+    for shape in shapes:
+        r, c = shape
+        target = shape
+        if r <= 256 and c <= 1024:
+            if small is None:
+                small = shape
+            target = small
+        elif (square in buckets and len(buckets[shape]) == 1
+              and c <= 1024 and r * c >= 1024 * 1024 // 3):
+            target = square
+        groups.setdefault(target, []).append(shape)
+    for target in sorted(groups):
+        if target in (small, square):
+            yield from _pack_muon_buckets(buckets, groups[target])
+        else:
+            yield buckets[target]
+
+
+def _orthogonalize_muon_batch(items, steps, eps, precond, skip):
+    if steps < 1:
+        raise ValueError(f"ns_steps must be >= 1, got {steps}")
+    matrices = [u for _, u in items]
+    if all(u.shape == matrices[0].shape and u.is_contiguous() for u in matrices):
+        stacked = torch.stack(matrices)
+        if skip is not None:
+            stacked.masked_fill_(skip, 0.)
+        return zeropower_via_newtonschulz5(stacked, steps=steps, eps=eps, ns_precond=precond)
+    # Normalize before zero extension so the reduction geometry is unchanged.
+    rows = max(u.size(0) for u in matrices)
+    cols = max(u.size(1) for u in matrices)
+    with torch.autocast(device_type=matrices[0].device.type, enabled=False):
+        padded = matrices[0].new_zeros((len(items), rows, cols), dtype=torch.bfloat16)
+        offset = 0
+        for (r, c, contiguous), group in itertools.groupby(
+                matrices, key=lambda u: (u.size(0), u.size(1), u.is_contiguous())):
+            chunk = list(group)
+            if contiguous:
+                normed = _normalize_muon(torch.stack(chunk), eps)
+                padded[offset:offset + len(chunk), :r, :c].copy_(normed)
+            else:
+                # Stacking a transpose changes the norm reduction order.
+                for i, u in enumerate(chunk):
+                    padded[offset + i, :r, :c].copy_(_normalize_muon(u, eps))
+            offset += len(chunk)
+        if skip is not None:
+            padded.masked_fill_(skip, 0.)
+        return _newton_schulz(padded, steps, precond, 1.01, eps)
+
+
+def _uses_device_predicate(device):
+    return device.type == "cuda"
+
+
+def _validate_group(group):
+    muon = group.get("use_muon", False)
+    eps = float(group.get("eps", 1e-7 if muon else 1e-8))
+    if not math.isfinite(eps) or eps <= 0.0:
+        raise ValueError("eps must be positive and finite")
+    for name in ("lr", "weight_decay"):
+        value = float(group[name])
+        if not math.isfinite(value) or value < 0:
+            raise ValueError(f"{name} must be finite and nonnegative")
+    if muon:
+        if not 0 <= float(group.get("momentum", .95)) < 1:
+            raise ValueError("momentum must be in [0, 1)")
+        rms_scale = float(group.get("rms_scale", .2))
+        if not math.isfinite(rms_scale) or rms_scale < 0:
+            raise ValueError("rms_scale must be finite and nonnegative")
+        # Keep the FP64 lookahead finite even for maximum FP32 gradients.
+        if not 0.0 <= float(group.get("nesterov_alpha", 1.0)) <= 1e150:
+            raise ValueError("nesterov_alpha must be in [0, 1e150]")
+        for name, default, minimum in (("ns_steps", 5, 1), ("mup_d_ref", 768, 0)):
+            value = float(group.get(name, default))
+            if not value.is_integer() or value < minimum:
+                raise ValueError(f"{name} must be an integer >= {minimum}")
+        normalize_ns_precond(group.get("ns_precond", "none"))
+        normalize_muon_scale_mode(group.get("scale_mode", "spectral"))
+    else:
+        betas = group.get("betas", (.9, .999))
+        if len(betas) != 2 or not all(0 <= float(beta) < 1 for beta in betas):
+            raise ValueError("betas must contain two values in [0, 1)")
+
+
+def _validate_parameters(group):
+    muon = group.get("use_muon", False)
+    for p in group["params"]:
+        grad = p.grad
+        if p.layout != torch.strided or (grad is not None and grad.layout != torch.strided):
+            raise RuntimeError("MuonWithAuxAdamW does not support sparse parameters or sparse gradients")
+        if not p.is_floating_point():
+            raise ValueError("MuonWithAuxAdamW requires real floating-point parameters")
+        if grad is not None and grad.shape != p.shape:
+            raise ValueError("gradient shape does not match parameter")
+        if muon:
+            if not p.numel() or not (p.ndim == 2 or (p.ndim == 4 and p.shape[2:] == (1, 1))):
+                raise ValueError(f"Muon parameter must be 2D or 1x1 4D Conv2d, got shape {tuple(p.shape)}")
+            if grad is not None and grad.dtype == torch.float64:
+                if (grad.isfinite() & (grad.abs() > torch.finfo(torch.float32).max)).any():
+                    raise ValueError("FP64 gradient magnitude exceeds FP32 momentum_buffer range")
+
+
+def _check_adamw_step(step, *, loading=False):
+    if (not torch.is_tensor(step) or step.numel() != 1 or step.is_complex()
+            or step.is_sparse or step.layout != torch.strided):
+        raise ValueError("AdamW step must be a finite scalar tensor")
+    # Check checkpoints before Optimizer installs any state. During training
+    # canonical counters are validated together in _prepare_adamw_group.
+    if loading or step.dtype != torch.float32:
+        message = "AdamW step must be finite, nonnegative and exactly representable in FP32"
+        if step.is_cuda and not loading:
+            torch._assert_async((step.float().to(step.dtype) == step).all(), message)
+        else:
+            value = step.item()
+            if not math.isfinite(value) or value < 0 or step.float().item() != value:
+                raise ValueError(message)
+
+
 class MuonWithAuxAdamW(Optimizer):
     """Unified GPU Muon + Fused Aux AdamW optimizer.
 
@@ -665,6 +835,14 @@ class MuonWithAuxAdamW(Optimizer):
         and decoupled weight decay.
       - `use_muon=False`: PyTorch fused multi-tensor AdamW (automatically falling back to
         multi-tensor foreach AdamW on CPU).
+
+    Muon stores momentum in FP32. Finite FP64 Muon gradients outside the
+    FP32 range are rejected before any optimizer state or weights change.
+
+    With asynchronous CUDA found_inf, the first step lazily allocates zero
+    momentum_buffer, exp_avg, exp_avg_sq and step for parameters with gradients.
+    As in fused AdamW AMP, a first-step veto keeps these exact zeros (step=0)
+    and leaves the weights bitwise unchanged. Synchronous vetoes skip allocation.
     """
 
     def __init__(
@@ -686,15 +864,8 @@ class MuonWithAuxAdamW(Optimizer):
         fused_adamw: bool = True,
         adamw_cautious: bool = False,
     ) -> None:
-        eff_nesterov_alpha = float(nesterov_alpha)
-        if not math.isfinite(eff_nesterov_alpha) or eff_nesterov_alpha < 0.0:
-            raise ValueError(
-                f"nesterov_alpha must be finite and >= 0.0, got {nesterov_alpha}"
-            )
-        eff_precond = normalize_ns_precond(ns_precond)
-        eff_scale_mode = normalize_muon_scale_mode(scale_mode)
-        if int(mup_d_ref) < 0:
-            raise ValueError(f"mup_d_ref must be >= 0, got {mup_d_ref}")
+        if not math.isfinite(eps) or eps <= 0.0:
+            raise ValueError("eps must be positive and finite")
         defaults: Dict[str, Any] = dict(
             lr=float(lr),
             base_lr=float(lr),
@@ -703,29 +874,26 @@ class MuonWithAuxAdamW(Optimizer):
             is_projector=False,
             momentum=float(momentum),
             nesterov=bool(nesterov),
-            nesterov_alpha=eff_nesterov_alpha,
-            ns_steps=int(ns_steps),
-            ns_precond=eff_precond,
+            nesterov_alpha=float(nesterov_alpha),
+            ns_steps=ns_steps,
+            ns_precond=normalize_ns_precond(ns_precond),
             rms_scale=float(rms_scale),
-            scale_mode=eff_scale_mode,
-            mup_d_ref=int(mup_d_ref),
-            betas=(float(betas[0]), float(betas[1])),
+            scale_mode=normalize_muon_scale_mode(scale_mode),
+            mup_d_ref=mup_d_ref,
+            betas=tuple(map(float, betas)),
             eps=float(eps),
             cautious=bool(adamw_cautious),
         )
+        _validate_group(defaults)
         super().__init__(params, defaults)
         for group in self.param_groups:
+            _validate_group(group)
             if group.get("use_muon", False):
-                ga = float(group.get("nesterov_alpha", 1.0))
-                if not math.isfinite(ga) or ga < 0.0:
-                    raise ValueError(f"nesterov_alpha must be finite and >= 0.0, got {ga}")
-                group["nesterov_alpha"] = ga
-                group["ns_precond"] = normalize_ns_precond(group.get("ns_precond", "none"))
-                group["scale_mode"] = normalize_muon_scale_mode(group.get("scale_mode", "spectral"))
-                if int(group.get("mup_d_ref", 768)) < 0:
-                    raise ValueError(f"mup_d_ref must be >= 0, got {group.get('mup_d_ref')}")
+                group["nesterov_alpha"] = float(group["nesterov_alpha"])
+                group["ns_precond"] = normalize_ns_precond(group["ns_precond"])
+                group["scale_mode"] = normalize_muon_scale_mode(group["scale_mode"])
             else:
-                group["cautious"] = bool(group.get("cautious", adamw_cautious))
+                group["cautious"] = bool(group["cautious"])
         self.fused_adamw = bool(fused_adamw)
 
     def param_count_summary(self) -> Dict[str, int]:
@@ -750,7 +918,72 @@ class MuonWithAuxAdamW(Optimizer):
             "adamw_tensors": adamw_tensors,
         }
 
-    def _step_muon_group(self, group: Dict[str, Any]) -> None:
+    def load_state_dict(self, state_dict: Dict[str, Any]) -> None:
+        # Capture after user pre-hooks and before Optimizer casts floating
+        # state to the parameter dtype. User post-hooks see the final FP32 copy.
+        saved_state = {}
+
+        def snapshot(opt, checkpoint):
+            if len(opt.param_groups) != len(checkpoint["param_groups"]):
+                raise ValueError("loaded state dict has a different number of parameter groups")
+            groups = []
+            for group, saved in zip(opt.param_groups, checkpoint["param_groups"]):
+                if len(group["params"]) != len(saved["params"]):
+                    raise ValueError("loaded state dict contains a parameter group of a different size")
+                # Native AdamW checkpoints lack a tag. Inherit the destination
+                # group's role before filling in optimizer defaults.
+                use_muon = bool(saved.get("use_muon", group.get("use_muon", False)))
+                merged = {**opt.defaults, **saved, "use_muon": use_muon}
+                if not use_muon and "cautious" not in saved:
+                    merged["cautious"] = bool(group.get("cautious", opt.defaults.get("cautious", False)))
+                _validate_group(merged)
+                groups.append(merged)
+                moments = ("momentum_buffer",) if use_muon else ("exp_avg", "exp_avg_sq")
+                for p, key in zip(group["params"], saved["params"]):
+                    state = checkpoint["state"].get(key)
+                    if not state:
+                        continue
+                    if not use_muon:
+                        _check_adamw_step(state.get("step"), loading=True)
+                    for name in moments:
+                        t = state.get(name)
+                        if (not torch.is_tensor(t) or not t.is_floating_point()
+                                or t.is_sparse or t.layout != torch.strided or t.shape != p.shape):
+                            raise ValueError(f"{name} must be a dense floating-point tensor of shape {tuple(p.shape)}")
+                    saved_state[p] = state
+            return {**checkpoint, "param_groups": groups}
+
+        def restore(opt):
+            for group in opt.param_groups:
+                for p in group["params"]:
+                    saved = saved_state.get(p)
+                    if saved is None:
+                        continue
+                    state = opt.state[p]
+                    if group.get("use_muon", False):
+                        buf = saved["momentum_buffer"]
+                        state["momentum_buffer"] = buf.detach().to(
+                            device=p.device, dtype=torch.float32, copy=True, memory_format=torch.contiguous_format)
+                    else:
+                        step_dev = opt._adamw_step_device(group, p.device)
+                        state["step"] = saved["step"].detach().reshape(()).to(
+                            device=step_dev, dtype=torch.float32, copy=True)
+                        for name in ("exp_avg", "exp_avg_sq"):
+                            state[name] = saved[name].detach().to(device=p.device, dtype=p.dtype, copy=True)
+
+        with self.register_load_state_dict_pre_hook(snapshot), \
+                self.register_load_state_dict_post_hook(restore, prepend=True):
+            super().load_state_dict(state_dict)
+
+    @property
+    def _supports_device_found_inf(self) -> bool:
+        return self.fused_adamw and all(
+            (g.get("use_muon", False) or not g.get("cautious", False))
+            and all(p.is_cuda for p in g["params"])
+            for g in self.param_groups
+        )
+
+    def _step_muon_group(self, group: Dict[str, Any], found_inf=None) -> None:
         lr = float(group["lr"])
         wd = float(group["weight_decay"])
         momentum = float(group.get("momentum", 0.95))
@@ -763,148 +996,184 @@ class MuonWithAuxAdamW(Optimizer):
         mup_d_ref = int(group.get("mup_d_ref", 768))
         eps = float(group.get("eps", 1e-7))
 
-        # Collect active parameters grouped by device for fused _foreach_ momentum updates
-        active_by_dev: Dict[torch.device, List[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]]] = {}
-        for p in group["params"]:
-            g = p.grad
-            if g is None:
-                continue
-            if g.is_sparse:
-                raise RuntimeError("MuonWithAuxAdamW does not support sparse gradients")
-
-            state = self.state[p]
-            if "momentum_buffer" not in state:
-                state["momentum_buffer"] = torch.zeros_like(p, dtype=torch.float32)
-            buf: torch.Tensor = state["momentum_buffer"]
-            if buf.device != p.device:
-                buf = buf.to(device=p.device)
-                state["momentum_buffer"] = buf
-
-            g_fp32 = g.detach() if g.dtype == torch.float32 else g.detach().float()
-            active_by_dev.setdefault(p.device, []).append((p, g_fp32, buf))
-
-        # Bucket by (device, out_dim, in_dim) for batched Newton-Schulz bmm
-        buckets: Dict[Tuple[torch.device, int, int], List[Tuple[torch.Tensor, torch.Tensor]]] = {}
-        for dev, entries in active_by_dev.items():
-            p_all = [e[0] for e in entries]
-            g_all = [e[1] for e in entries]
-            b_all = [e[2] for e in entries]
-
-            # Fused multi-tensor momentum update (1-2 kernel launches instead of 3*N!):
-            # b_new = beta * b_old + (1 - beta) * g = (1 - beta) * m_unnorm.
-            # Zero-buffer MARS-alpha lookahead:
-            #   u = alpha * (1 - beta) * g + beta * b_new = (1 - beta) * (alpha * g + beta * m_unnorm)
-            # Scale-invariant under Newton-Schulz; alpha=1.0 hits the bit-exact legacy lerp path.
-            torch._foreach_lerp_(b_all, g_all, 1.0 - momentum)
-            if (not nesterov) or nesterov_alpha == 0.0:
-                u_all = b_all
-            elif nesterov_alpha == 1.0:
-                u_all = torch._foreach_lerp(g_all, b_all, momentum)
-            else:
-                u_all = torch._foreach_mul(g_all, nesterov_alpha * (1.0 - momentum))
-                torch._foreach_add_(u_all, b_all, alpha=momentum)
-
-            # Apply decoupled weight decay in one fused pass per uniform dtype
-            if wd != 0.0 and lr != 0.0:
-                if all(p.dtype == p_all[0].dtype for p in p_all):
-                    torch._foreach_mul_(p_all, 1.0 - lr * wd)
-                else:
-                    for p in p_all:
-                        p.mul_(1.0 - lr * wd)
-
-            for p, u_fp32 in zip(p_all, u_all):
-                if p.ndim == 2:
-                    out_dim, in_dim = int(p.shape[0]), int(p.shape[1])
-                    u_2d = u_fp32
-                elif p.ndim == 4 and p.shape[2] == 1 and p.shape[3] == 1:
-                    out_dim, in_dim = int(p.shape[0]), int(p.shape[1])
-                    u_2d = u_fp32.reshape(out_dim, in_dim)
-                else:
-                    raise ValueError(
-                        f"Muon parameter must be 2D or 1x1 4D Conv2d, got shape {tuple(p.shape)}"
-                    )
-                buckets.setdefault((dev, out_dim, in_dim), []).append((p, u_2d))
-
-        for (_dev, out_dim, in_dim), items in buckets.items():
-            p_list = [p for p, _ in items]
-            if len(items) == 1:
-                orth_stack = zeropower_via_newtonschulz5(
-                    items[0][1],
-                    steps=ns_steps,
-                    eps=eps,
-                    ns_precond=ns_precond,
-                ).unsqueeze(0)
-            else:
-                stacked = torch.stack([u for _, u in items], dim=0)
-                orth_stack = zeropower_via_newtonschulz5(
-                    stacked,
-                    steps=ns_steps,
-                    eps=eps,
-                    ns_precond=ns_precond,
-                )
-
-            eff_scale = compute_muon_update_scale(
-                out_dim=out_dim,
-                in_dim=in_dim,
-                rms_scale=rms_scale,
-                scale_mode=scale_mode,
-                mup_d_ref=mup_d_ref,
-            )
-            step_alpha = -lr * eff_scale
-
-            # Cast stacked tensor once (1 kernel) instead of N individual casts, then unbind + fused add!
-            if all(p.dtype == p_list[0].dtype for p in p_list):
-                orth_cast = orth_stack.to(dtype=p_list[0].dtype)
-                u_list = [
-                    u_i if p.ndim == 2 else u_i.reshape_as(p)
-                    for p, u_i in zip(p_list, orth_cast.unbind(0))
-                ]
-                torch._foreach_add_(p_list, u_list, alpha=step_alpha)
-            else:
-                for i, p in enumerate(p_list):
-                    p.add_(orth_stack[i].to(dtype=p.dtype).reshape_as(p), alpha=step_alpha)
-
-    def _step_adamw_group(self, group: Dict[str, Any]) -> None:
-        lr = float(group["lr"])
-        wd = float(group["weight_decay"])
-        beta1, beta2 = group.get("betas", (0.9, 0.999))
-        eps = float(group.get("eps", 1e-8))
-        cautious = bool(group.get("cautious", False))
-
-        # Partition by (device, dtype) so fused AdamW always sees uniform CUDA device/dtype tensors
-        subgroups: Dict[Tuple[torch.device, torch.dtype], List[torch.Tensor]] = {}
+        active_by_dev: Dict[torch.device, List[torch.Tensor]] = {}
         for p in group["params"]:
             if p.grad is None:
                 continue
-            if p.grad.is_sparse:
-                raise RuntimeError("MuonWithAuxAdamW does not support sparse gradients")
-            subgroups.setdefault((p.device, p.dtype), []).append(p)
+            active_by_dev.setdefault(p.device, []).append(p)
 
-        for (dev, _dtype), p_list in subgroups.items():
-            use_fused = (not cautious) and bool(self.fused_adamw) and (dev.type == "cuda")
+        for dev, p_all in active_by_dev.items():
+            skip = None
+            if found_inf is not None:
+                if _uses_device_predicate(dev):
+                    skip = found_inf.to(device=dev, dtype=torch.bool, non_blocking=True).reshape(())
+                elif bool((found_inf != 0).any().item()):
+                    continue
+
+            g_all = [p.grad.detach().float() for p in p_all]
+            b_all = []
+            for p in p_all:
+                state = self.state[p]
+                buf = state.get("momentum_buffer")
+                if buf is None:
+                    state["momentum_buffer"] = buf = torch.zeros_like(p, dtype=torch.float32)
+                elif buf.device != dev or buf.dtype != torch.float32:
+                    state["momentum_buffer"] = buf = buf.to(device=dev, dtype=torch.float32, non_blocking=True)
+                b_all.append(buf)
+
+            # Preserve bit-exact lerp_ semantics for all representable gradients
+            # while falling back elementwise to weighted sum when (g - b) overflows FP32.
+            b_lerp = torch._foreach_lerp(b_all, g_all, 1.0 - momentum)
+            b_safe = torch._foreach_mul(b_all, momentum)
+            torch._foreach_add_(b_safe, g_all, alpha=1.0 - momentum)
+            if skip is None:
+                for b, bl, bs in zip(b_all, b_lerp, b_safe):
+                    torch.where(bl.isfinite(), bl, bs, out=b)
+            else:
+                for b, bl, bs in zip(b_all, b_lerp, b_safe):
+                    bn = torch.where(bl.isfinite(), bl, bs)
+                    torch.where(skip, b, bn, out=b)
+            del b_lerp, b_safe
+            if lr == 0.0:
+                continue
+            if (not nesterov) or nesterov_alpha == 0.0:
+                u_all = b_all
+            else:
+                w_g, w_b = nesterov_alpha * (1.0 - momentum), momentum
+                w_sum = w_g + w_b
+                if w_sum > 1.0:
+                    # Read before FP32 narrowing and avoid modifying an already-FP64 gradient.
+                    u_all = [p.grad.detach().to(dtype=torch.float64, copy=True).mul_(w_g).add_(b.double(), alpha=w_b)
+                             for p, b in zip(p_all, b_all)]
+                else:
+                    u_all = torch._foreach_mul(g_all, w_g)
+                    torch._foreach_add_(u_all, b_all, alpha=w_b)
+
+            # With a device predicate, defer decay until candidate construction.
+            decay = wd != 0.0
+            if skip is None and decay:
+                torch._foreach_mul_(p_all, 1.0 - lr * wd)
+
+            buckets = {}
+            for p, u in zip(p_all, u_all):
+                out_dim, in_dim = p.shape[:2]
+                u_2d = u.reshape(out_dim, in_dim)
+                wide = u_2d.mT if out_dim > in_dim else u_2d
+                buckets.setdefault(tuple(wide.shape), []).append((p, wide))
+
+            coalesce = dev.type == "cuda" and ns_precond == "none"
+            for items in _muon_batches(buckets, coalesce=coalesce):
+                orth = _orthogonalize_muon_batch(items, ns_steps, eps, ns_precond, skip)
+                dtype = items[0][0].dtype
+                if all(p.dtype == dtype for p, _ in items):
+                    orth = orth.to(dtype=dtype)
+
+                # Scaling uses the original fan-out and fan-in, even for
+                # transposed pairs and singleton matrices in a padded batch.
+                updates = {}
+                for (p, wide), u in zip(items, orth.unbind()):
+                    out_dim, in_dim = p.shape[:2]
+                    u = u[:wide.size(0), :wide.size(1)]
+                    if out_dim > in_dim:
+                        u = u.mT
+                    alpha = -lr * compute_muon_update_scale(
+                        out_dim, in_dim, rms_scale=rms_scale, scale_mode=scale_mode, mup_d_ref=mup_d_ref)
+                    params, deltas = updates.setdefault((p.dtype, alpha), ([], []))
+                    params.append(p)
+                    deltas.append(u.to(dtype=p.dtype).reshape_as(p))
+
+                for (_, alpha), (params, deltas) in updates.items():
+                    if skip is None:
+                        torch._foreach_add_(params, deltas, alpha=alpha)
+                    else:
+                        # Selecting the original bits preserves signed zeros even
+                        # when rejected gradients contain NaNs or infinities.
+                        candidates = (torch._foreach_mul(params, 1.0 - lr * wd) if decay
+                                      else [p.clone() for p in params])
+                        torch._foreach_add_(candidates, deltas, alpha=alpha)
+                        for p, candidate in zip(params, candidates):
+                            torch.where(skip, p, candidate, out=p)
+                        del candidates
+
+    def _adamw_step_device(self, group, device):
+        fused = self.fused_adamw and not group.get("cautious", False)
+        if (fused or group["lr"] == 0.) and _uses_device_predicate(device):
+            return device
+        return torch.device("cpu")
+
+    def _prepare_adamw_group(self, group):
+        # Validate even directly replaced counters before committing any group.
+        # The stacked snapshot also supplies the exact pre-veto counter bits.
+        subgroups = {}
+        for p in group["params"]:
+            if p.grad is not None:
+                subgroups.setdefault((p.device, p.dtype), []).append(p)
+        for (dev, _), params in subgroups.items():
+            step_dev = self._adamw_step_device(group, dev)
+            steps = []
+            for p in params:
+                state = self.state.get(p)
+                if state:
+                    step = state["step"]
+                    _check_adamw_step(step)
+                    if step.ndim:
+                        step = step.reshape(())
+                    steps.append(step.to(device=step_dev, dtype=torch.float32, non_blocking=step_dev.type == "cuda"))
+                else:
+                    steps.append(torch.zeros((), dtype=torch.float32, device=step_dev))
+            original = torch.stack(steps)
+            valid = (original.isfinite() & (original >= 0)).all()
+            if step_dev.type == "cuda":
+                torch._assert_async(valid, "AdamW step must be finite and nonnegative")
+            elif not valid:
+                raise ValueError("AdamW step must be finite and nonnegative")
+            yield dev, params, steps, original
+
+    def _step_adamw_group(self, group: Dict[str, Any], prepared, found_inf=None) -> None:
+        lr = float(group["lr"])
+        wd = float(group["weight_decay"])
+        beta1, beta2 = map(float, group.get("betas", (0.9, 0.999)))
+        eps = float(group.get("eps", 1e-8))
+        cautious = bool(group.get("cautious", False))
+
+        for dev, p_list, state_steps, orig_steps_vec in prepared:
+            use_fused = self.fused_adamw and not cautious and _uses_device_predicate(dev)
+            skip = None
+            if found_inf is not None:
+                if use_fused or (lr == 0. and _uses_device_predicate(dev)):
+                    skip = found_inf.to(device=dev, non_blocking=True).reshape(())
+                elif found_inf.item():
+                    continue
             grads: List[torch.Tensor] = []
             exp_avgs: List[torch.Tensor] = []
             exp_avg_sqs: List[torch.Tensor] = []
             max_exp_avg_sqs: List[torch.Tensor] = []
-            state_steps: List[torch.Tensor] = []
-
-            for p in p_list:
+            for p, step in zip(p_list, state_steps):
                 grads.append(p.grad)
                 state = self.state[p]
-                if len(state) == 0:
-                    step_dev = dev if use_fused else torch.device("cpu")
-                    state["step"] = torch.zeros((), dtype=torch.float32, device=step_dev)
+                if not state:
                     state["exp_avg"] = torch.zeros_like(p, memory_format=torch.preserve_format)
                     state["exp_avg_sq"] = torch.zeros_like(p, memory_format=torch.preserve_format)
-                else:
-                    # Handle checkpoint resume (map_location="cpu" leaves step on CPU)
-                    if use_fused and state["step"].device != dev:
-                        state["step"] = state["step"].to(device=dev)
-                    elif (not use_fused) and state["step"].device.type != "cpu":
-                        state["step"] = state["step"].cpu()
+                state["step"] = step
                 exp_avgs.append(state["exp_avg"])
                 exp_avg_sqs.append(state["exp_avg_sq"])
-                state_steps.append(state["step"])
+
+            if lr == 0.0:
+                # No parameter operations, even for NaNs or signed zero.
+                if skip is None:
+                    torch._foreach_add_(state_steps, 1.)
+                    torch._foreach_lerp_(exp_avgs, grads, 1. - beta1)
+                    torch._foreach_mul_(exp_avg_sqs, beta2)
+                    torch._foreach_addcmul_(exp_avg_sqs, grads, grads, value=1. - beta2)
+                else:
+                    steps = torch.where(skip, orig_steps_vec, orig_steps_vec + 1.)
+                    torch._foreach_copy_(state_steps, steps.unbind())
+                    means = torch._foreach_lerp(exp_avgs, grads, 1. - beta1)
+                    squares = torch._foreach_mul(exp_avg_sqs, beta2)
+                    torch._foreach_addcmul_(squares, grads, grads, value=1. - beta2)
+                    for dest, candidate in zip(exp_avgs + exp_avg_sqs, means + squares):
+                        torch.where(skip, dest, candidate, out=dest)
+                continue
 
             if cautious:
                 _step_cautious_adamw_tensors(
@@ -932,7 +1201,7 @@ class MuonWithAuxAdamW(Optimizer):
                     differentiable=False,
                     fused=use_fused,
                     grad_scale=None,
-                    found_inf=None,
+                    found_inf=skip.float() if skip is not None else None,
                     has_complex=False,
                     amsgrad=False,
                     beta1=float(beta1),
@@ -942,6 +1211,11 @@ class MuonWithAuxAdamW(Optimizer):
                     eps=eps,
                     maximize=False,
                 )
+                if skip is not None:
+                    # Fused AdamW's increment/subtract is lossy at 2**24.
+                    cur_steps_vec = torch.stack(state_steps)
+                    restored = torch.where(skip, orig_steps_vec, cur_steps_vec)
+                    torch._foreach_copy_(state_steps, restored.unbind())
 
     @torch.no_grad()
     def step(self, closure: Optional[Callable[[], Any]] = None) -> Any:
@@ -950,11 +1224,27 @@ class MuonWithAuxAdamW(Optimizer):
             with torch.enable_grad():
                 loss = closure()
 
+        found_inf = getattr(self, "found_inf", None)
+        if found_inf is not None:
+            if not isinstance(found_inf, torch.Tensor):
+                raise TypeError("found_inf must be a tensor")
+            if found_inf.numel() != 1:
+                raise ValueError("found_inf must contain exactly one element")
+            # AMP can accumulate multiple failures. Native fused AdamW expects 0 or 1.
+            found_inf = found_inf != 0
+
+        # Schedulers and checkpoint loads can change groups after construction.
+        prepared = []
         for group in self.param_groups:
-            if group.get("use_muon", False):
-                self._step_muon_group(group)
+            _validate_group(group)
+            _validate_parameters(group)
+            prepared.append(None if group.get("use_muon", False) else list(self._prepare_adamw_group(group)))
+
+        for group, subgroups in zip(self.param_groups, prepared):
+            if subgroups is None:
+                self._step_muon_group(group, found_inf=found_inf)
             else:
-                self._step_adamw_group(group)
+                self._step_adamw_group(group, subgroups, found_inf=found_inf)
 
         return loss
 

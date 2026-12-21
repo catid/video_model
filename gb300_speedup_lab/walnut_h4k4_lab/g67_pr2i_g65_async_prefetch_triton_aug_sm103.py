@@ -67,7 +67,7 @@ _SRC = _ROOT / "cache/walnut_pr2k_src/src"
 BENCH_JSON = _ROOT / "walnut_h4k4_runs/g67_pr2i_g65_async_prefetch_triton_aug_gb300_bench.json"
 _WAVE = "G67-PR2I-G65-AsyncPrefetch-TritonAug-SM103"
 _VERSION = "v6"
-_G65_SHA256 = "78e4f5d6fd6b6974e0f0173195c0730ea712dbbef4d5d34ec69f80add78e9afb"
+_G65_SHA256 = "79085606fe124f82ce42aae856bb18ae3f3ce81d5b7df5d8df933edaaebd3642"
 _COMMIT = "b920b5e87d2b0d5c9c77d8aea907c2b636063322"
 _SEED = 6701
 _CASES = ((512, 12), (1024, 4))
@@ -1156,19 +1156,22 @@ class _SyncPrefetcher(_TimedPrefetcher):
 
 
 def _step_metrics(bridge, row):
-    if bridge.rollout_chunks > 1:
-        return g65._rollout_metrics(row)
-    return g65._values(g65._training_values(row))
+    if row["step_vetoed"] or row["vetoed_steps"] or bridge.step_vetoed:
+        raise RuntimeError("training update vetoed")
+    metrics = dict(g65._values(g65._training_values(row)), step_vetoed=0)
+    if metrics["grad_norm"] > g65._MAX_GRAD_NORM:
+        raise RuntimeError("training gradient norm exceeds certification limit")
+    return metrics
 
 
 def _check_replays(bridge, before, count):
     stats = {key: int(value) for key, value in bridge.stats.items()}
     if hasattr(bridge, "staircase_stats"):
         stats.update(bridge.staircase_stats())
+    if stats.get("vetoed_steps", 0) or getattr(bridge, "step_vetoed", False):
+        raise RuntimeError("training update vetoed")
     if getattr(bridge, "rollout_chunks", 1) > 1:
         chunks = bridge.rollout_chunks
-        if stats.get("vetoed_steps", 0):
-            raise RuntimeError("rollout update vetoed")
         if stats["rollout_chunks"] - before.get("rollout_chunks", 0) != count * chunks:
             raise RuntimeError("missing rollout steps")
         replays = stats.get("train_replays", 0) - before.get("train_replays", 0)
@@ -1183,9 +1186,6 @@ def _check_replays(bridge, before, count):
         return dict(graph_replays=replays, replay_fraction=replays/count,
                     teacher_chunks=0 if bridge.hard_gt_only else chunks,
                     teacher_replays=prefixes//2 if replays else 0, engines=stats)
-    if getattr(bridge, "qm_absent_null_sink", False) or getattr(bridge, "gdn2_l5_soft_occ_freeze", False):
-        return dict(graph_replays=0, replay_fraction=0., teacher_chunks=int(not bridge.hard_gt_only),
-                    teacher_replays=0, engines=stats)
     replays = stats["train_replays"] - before["train_replays"]
     hard_only = getattr(bridge, "hard_gt_only", False)
     teacher_replays = stats.get("replays", 0) - before.get("replays", 0)
@@ -1220,9 +1220,34 @@ def _shared_view_delta(bridge, view):
     return delta
 
 
+def _live_student_acceleration(raw):
+    from gb300_speedup_lab.walnut_h4k4_lab import g29_128m_fp8_staircase_and_fast_teacher_v2_sm103 as g29
+
+    # G29 keeps a per-student stack. G61 shares its model lease with G57/G55.
+    with g29._LOCK:
+        if g29._STUDENT_INSTALL_STACK.get(id(raw)):
+            return True
+    lease = g65.g61.g57.g55._TRAINING
+    if lease is not None and "g61" in lease and lease["model"] is raw:
+        return True
+    if any(hasattr(getattr(raw, name).forward, "_torchdynamo_orig_callable")
+           for name in g65._DDP_REGIONS if name != "writer_aux" and hasattr(raw, name)):
+        return True
+    return any(getattr(m, "_g1_save_qkv_spatial_installed", False)
+               or getattr(m, "_compiled_call_impl", None) is not None for m in raw.modules())
+
+
 @torch.no_grad()
 def _certify_ddp_export(raw, clean, view):
-    """Compare both execution layouts without modifying DDP's parameter strides."""
+    """Certify a native reload without modifying DDP's parameter strides."""
+    was_training = raw.training
+    try:
+        return _certify_eval_export(raw, clean, view)
+    finally:
+        raw.train(was_training)
+
+
+def _certify_eval_export(raw, clean, view):
     provider = g65.g63b
     trained, exported = raw.state_dict(), clean.state_dict()
     if trained.keys() != exported.keys() or not all(
@@ -1231,24 +1256,51 @@ def _certify_ddp_export(raw, clean, view):
     # G65 converts convolutions before reducer construction. Strict reload
     # uses the native evaluator layout, which may select different BF16
     # convolution algorithms. Check the two layouts independently.
-    reference = provider._student(view.frames.device, raw.config.img_size).eval()
+    ablations = provider._model_ablations(clean)
+    if provider._model_ablations(raw) != ablations:
+        raise RuntimeError("live student and export ablations differ")
+    active = any(ablations.values())
+    g65._check_occ_dispatch(raw)
+    factory = g65._student if active else provider._student
+    reference = factory(view.frames.device, raw.config.img_size).eval()
     reference.load_state_dict(trained, strict=True)
-    certify = g65.g62._bind(provider._certify_export, _WORK=_WORK)
-    report = certify(reference, clean, view.frames, view.prompt)
-    with torch.autocast("cuda", dtype=torch.bfloat16):
-        args = view.frames, view.prompt
+    live_channels_last = raw.stem._channels_last_input
+    live_accel = _live_student_acceleration(raw)
+    # Fused or compiled execution can round differently. Certify the trained
+    # weights on eager models in each layout and still check the live outputs.
+    native_ref = reference if (live_channels_last or live_accel) else raw
+    # Compare every full-prompt native tensor before converting the reference layout.
+    args = view.frames, view.prompt
+    report = g65._certify_student_export(native_ref, clean, *args, _WORK)
+    with torch.autocast(view.frames.device.type, dtype=torch.bfloat16, enabled=view.frames.is_cuda):
         source = raw.eval()(*args, return_aux=False)
         native = clean(*args, return_aux=False)
-        reference.load_state_dict(exported, strict=True)
-        g65.prepare_g65_student_for_ddp(reference)
-        matched = reference(*args, return_aux=False)
-        for key in report["fields"]:
-            if not provider._bitwise(source[key], matched[key]):
+        reload_channels_last = not live_channels_last or live_accel
+        if reload_channels_last:
+            g65.prepare_g65_student_for_ddp(reference)
+        with g65._channels_last(clean, ddp=False):
+            matched = clean(*args, return_aux=False)
+            channels_last = reference(*args, return_aux=False) if reload_channels_last else source
+
+        # The single-object evaluator field list excludes multi-object logits.
+        fields = {key for key, value in native.items() if torch.is_tensor(value)}
+        for output in (native, matched, channels_last, source):
+            if (output.keys() != native.keys()
+                    or {key for key, value in output.items() if torch.is_tensor(value)} != fields):
+                raise RuntimeError("full-prompt export changed output keys")
+            for key in fields:
+                if not output[key].isfinite().all():
+                    raise RuntimeError(f"non-finite export field {key}")
+        live_reference = matched if live_channels_last else native
+        for key in fields:
+            if not provider._bitwise(channels_last[key], matched[key]):
                 raise RuntimeError(f"channels-last reload changed {key}")
+            if not live_accel and not provider._bitwise(source[key], live_reference[key]):
+                raise RuntimeError(f"live export changed {key}")
         drift = {k: (source[k].float() - native[k].float()).abs().amax().item()
                  for k in ("mask_logits", "occ_logits")}
     return dict(**report, bitwise_state_tensors=len(trained), channels_last_bitwise=True,
-                cross_layout_bf16_max_abs=drift)
+                cross_layout_bf16_max_abs=drift, **ablations)
 
 
 class _ChangeFutureAnnotation(_GuardedPrefetcher):
@@ -1409,18 +1461,9 @@ def _smoke(teacher, manifest, rank, *, size=512, student_ckpt=g65._S2_STUDENT, h
                       nan_count=sum(math.isnan(v) for row in steps for v in row.values()),
                       peak_vram_gib=torch.cuda.max_memory_allocated()/2**30, **g65._check_graphs(before))
         if bridge.qm_absent_null_sink or bridge.gdn2_l5_soft_occ_freeze:
+            # The lease owns temporary ablation tensors until close().
             clean = bridge.export_clean_student()
-            # The external evaluator accepts the native schema only.
-            # Strictly reload the active policy while the lease is live.
-            restored = g65._student(device, size).eval()
-            restored.load_state_dict(clean.state_dict(), strict=True)
-            part = view.chunk(0)
-            with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
-                ref = clean(part.frames, part.prompt, return_aux=False)
-                got = restored(part.frames, part.prompt, return_aux=False)
-            if not all(torch.equal(ref[k], got[k]) for k in ("mask_logits", "occ_logits")):
-                raise RuntimeError("ablation export changed logits")
-            result["export"] = dict(bitwise_max_abs=0., **clean._g65_ablations)
+            result["export"] = _certify_ddp_export(g65._raw(bridge.student), clean, view.chunk(0))
     if "export" not in result:
         clean = bridge.export_clean_student()
         result["export"] = _certify_ddp_export(g65._raw(bridge.student), clean, view.chunk(0))
@@ -1587,7 +1630,7 @@ def benchmark(iters=6, *, student_ckpt=g65._S2_STUDENT, hard_gt_only=False,
     cases = {}
     chunks = loader_options.get("rollout_chunks", 1)
     t = g65._rollout_length(chunks)
-    eager = chunks > 1 or loader_options.get("qm_absent_null_sink") or loader_options.get("gdn2_l5_soft_occ_freeze")
+    eager = chunks > 1
     for size, mbs in (((512, 2), (1024, 1)) if eager else _CASES):
         key = f"{size}:{t}_mbs{mbs}"
         clips = 20 * mbs
@@ -1738,9 +1781,9 @@ def _require(value, message):
 def _valid_metrics(values):
     return (id(type(values)) in g65._DICT_IDS
             and all(type(k) is str for k in dict.__iter__(values))
-            and set(values) == set(g65._FIELDS)
+            and set(values) == {*g65._FIELDS, "step_vetoed"}
             and all(id(type(v)) in g65._JSON_NUMBER_IDS and math.isfinite(v) for v in values.values())
-            and values["grad_norm"] > 0)
+            and values["step_vetoed"] == 0 and 0 < values["grad_norm"] <= g65._MAX_GRAD_NORM)
 
 
 def _is_zero_number(value):
@@ -1770,6 +1813,7 @@ def _validate_replays(row, size, mbs, binding, *, ddp=False, frames=16):
     _require(warmup == eager + 1 and row["teacher_chunks"] == chunks >= 1
              and row["graph_replays"] == iters > 0 and row["teacher_replays"] == chunks * iters
              and row["replay_fraction"] == engines["train_captures"] == engines["captures"] == 1
+             and _is_zero_number(engines.get("vetoed_steps"))
              and engines["train_replays"] == warmup + iters - eager
              and engines["replays"] == chunks * teacher_steps, "inconsistent graph replay counts")
 

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import array
 from collections import deque
+from contextlib import ExitStack, contextmanager
 import copy
 from dataclasses import dataclass
 from decimal import Decimal
@@ -198,6 +199,18 @@ def test_ddp_preparation_is_exclusive_to_g65(mode):
             prepare.assert_called_once_with(raw)
             g65.assert_called_once_with(teacher, ddp.return_value, size=512, teacher_mode=mode)
             assert bridge is g65.return_value
+            # Simulate a CUDA device without initializing a CUDA runtime.
+            from types import SimpleNamespace
+            device = torch.device("cuda", 0)
+            with patch.object(teacher, "parameters", side_effect=lambda: iter([SimpleNamespace(device=device)])), \
+                    patch.object(g, "g65_ddp_stream") as stream:
+                for chunks in (1, 3, 4):
+                    g._make(teacher, 512, mode, distributed=True, rollout_chunks=chunks,
+                            qm_absent_null_sink=True, gdn2_l5_soft_occ_freeze=True)
+                    stream.assert_called_once_with(device)
+                    stream.return_value.__enter__.assert_called_once()
+                    stream.return_value.__exit__.assert_called_once()
+                    stream.reset_mock()
 
 
 @pytest.mark.parametrize("size,mbs,expected", [(512, 4, False), (512, 8, False), (512, 12, False),
@@ -956,7 +969,6 @@ def test_nccl_veto_rank_one_only(injected):
 
 
 def test_staircase_defaults_and_scoped_repair_hook():
-    from contextlib import ExitStack
     from unittest.mock import MagicMock
     from gb300_speedup_lab.walnut_h4k4_lab import (
         g29_128m_fp8_staircase_and_fast_teacher_v2_sm103 as g29,
@@ -980,10 +992,25 @@ def test_staircase_defaults_and_scoped_repair_hook():
             patch.object(g29, "install_g29_student") as install, \
             patch.object(g29, "_g29_stair_repair_flags_kernel", MagicMock(), create=True), \
             patch.object(g29, "_g29_stair_repair_kernel", kernel, create=True):
+        raw.qm_refiner = torch.nn.Identity()
+        compiled = object()
+
+        @contextmanager
+        def compile_refiner(student, **kwargs):
+            if student.qm_refiner._compiled_call_impl is None:
+                student.qm_refiner._compiled_call_impl = compiled
+                student.qm_refiner._g3_compile_mode = "reduce-overhead"
+            yield
+
+        install.side_effect = compile_refiner
         with ExitStack() as stack:
             g._install_student(stack, raw, True)
+            assert raw.qm_refiner._compiled_call_impl is compiled
             install.assert_called_once_with(raw, use_fp8_staircase=False, enable_strict_causal_guard=True)
             assert g29._g29_stair_repair_kernel is kernel
+        assert raw.qm_refiner._compiled_call_impl is None
+        assert not hasattr(raw.qm_refiner, "_g3_compile_mode")
+        raw.qm_refiner._compiled_call_impl = compiled
         with ExitStack() as stack:
             g._install_student(stack, raw, True, use_fp8_staircase=True, repair_counts=counters)
             assert install.call_args.kwargs["use_fp8_staircase"]
@@ -1000,6 +1027,7 @@ def test_staircase_defaults_and_scoped_repair_hook():
                         flags, *([None] * 13), 14, 12, 2, 4, 6, 3, .1, KV=kv)
             assert counters.tolist() == [4, 2, 2, 6 * 6 + 4 * 9 + 2 * 4 * 12]
         assert g29._g29_stair_repair_kernel is kernel
+        assert raw.qm_refiner._compiled_call_impl is compiled
 
 
 def test_band_balance_ramp_agreement_and_fractional_denominator():
@@ -1647,13 +1675,43 @@ def test_rollout_s2_ablation_gradients_and_export():
     mixer = raw.blocks[5].mixer
     with torch.no_grad():
         original = raw(x, p, return_aux=False)
-    with g.install_g65_stage3_train_accel(teacher, raw, qm_absent_null_sink=True) as bridge:
+    with ExitStack() as stack:
+        stack.callback(delattr, raw.qm_refiner, "absent_null_sink")
+        g._install_sink(raw, stack)
         with torch.no_grad():
             initial = raw(x, p, return_aux=False)
         for key in ("mask_logits", "occ_logits"):
             assert torch.equal(initial[key], original[key])
         token = raw.qm_refiner.absent_null_sink
         assert token.count_nonzero() == 0
+    block = raw.blocks[5]
+    old_flags = block._gdn2_accepts_occ_freeze, block._gdn2_qkv_accepts_occ_freeze
+    # The accelerated RGB window expects the teacher to expose its stem.
+    teacher.stem = torch.nn.Identity()
+    with g.install_g65_stage3_train_accel(teacher, raw, qm_absent_null_sink=True,
+                                          gdn2_l5_soft_occ_freeze=True) as bridge:
+        assert bridge.accelerated is g._sm103(device)
+        assert block._gdn2_accepts_occ_freeze and block._gdn2_qkv_accepts_occ_freeze
+        assert set(bridge._installed_ablation_keys) == set(g._ABLATION_KEYS)
+        if not _GPU:
+            batch = g._TrainBatch(x, p, y)
+            with patch.object(torch.cuda, "current_stream"):
+                key = bridge._training_signature(batch)
+                with patch.object(block, "_gdn2_qkv_accepts_occ_freeze", False):
+                    assert key != bridge._training_signature(batch)
+                for name in g._ABLATION_KEYS:
+                    owner, attr = name.rsplit(".", 1)
+                    module = raw.get_submodule(owner)
+                    value = getattr(module, attr)
+                    replacement = value.detach().clone()
+                    if isinstance(value, torch.nn.Parameter):
+                        replacement = torch.nn.Parameter(replacement)
+                    setattr(module, attr, replacement)
+                    assert key != bridge._training_signature(batch)
+                    setattr(module, attr, value)
+    assert old_flags == (block._gdn2_accepts_occ_freeze, block._gdn2_qkv_accepts_occ_freeze)
+    assert raw.qm_refiner._compiled_call_impl is None
+    assert not hasattr(raw.qm_refiner, "absent_null_sink") and not mixer.use_occ_freeze
     with g.install_g65_stage3_train_accel(teacher, raw, qm_absent_null_sink=True,
                                           gdn2_l5_soft_occ_freeze=True, rollout_chunks=3) as bridge:
         token = raw.qm_refiner.absent_null_sink
@@ -1683,6 +1741,17 @@ def test_rollout_s2_ablation_gradients_and_export():
     exported = bridge.export_clean_student()
     assert torch.equal(exported.qm_refiner.absent_null_sink, token)
     assert exported.blocks[5].mixer.use_occ_freeze and not hasattr(exported, "writer_aux")
+    restored = exported.blocks[5]
+    assert restored._gdn2_qkv_accepts_occ_freeze
+    restored._gdn2_accepts_occ_freeze = restored._gdn2_qkv_accepts_occ_freeze = False
+    scale = restored.mixer.occ_freeze_scale
+    with ExitStack() as stack:
+        assert g._soft_freeze(exported, stack) == ()
+        assert restored._gdn2_accepts_occ_freeze and restored._gdn2_qkv_accepts_occ_freeze
+        assert restored.mixer.occ_freeze_scale is scale
+    assert not restored._gdn2_accepts_occ_freeze and not restored._gdn2_qkv_accepts_occ_freeze
+    g._restore_ablation(exported, exported.state_dict(), "")
+    assert restored._gdn2_accepts_occ_freeze and restored._gdn2_qkv_accepts_occ_freeze
 
 
 @pytest.mark.skipif(not _GPU, reason="GB300 required")
@@ -5705,3 +5774,953 @@ def test_direct_g65_inactive_object_padding_preserves_writer_and_total_loss(chun
             assert torch.equal(out.writer_aux_loss, ref.writer_aux_loss)
             assert torch.equal(out.hard_loss, ref.hard_loss)
             assert torch.equal(out.loss, ref.loss)
+
+
+@pytest.fixture(scope="module")
+def muon():
+    with pytest.MonkeyPatch.context() as imports:
+        imports.syspath_prepend(str(Path(__file__).resolve().parents[3] / "hyena_attn_128m"))
+        from src.optim import muon
+    return muon
+
+
+@pytest.fixture(params=["cpu", pytest.param("cuda", marks=pytest.mark.skipif(not _GPU, reason="CUDA required"))])
+def muon_device(request):
+    return torch.device(request.param)
+
+
+@contextmanager
+def _no_cuda_sync(device):
+    if device.type == "cpu":
+        yield
+        return
+    previous = torch.cuda.get_sync_debug_mode()
+    try:
+        torch.cuda.set_sync_debug_mode("error")
+        yield
+    finally:
+        torch.cuda.set_sync_debug_mode(previous)
+
+
+@pytest.mark.parametrize("precond", ["none", "aol", "specnorm"])
+@pytest.mark.parametrize("shape", [(64, 16), (3, 16, 64)])
+def test_muon_polar_factor(muon, muon_device, precond, shape):
+    x = torch.randn(shape)
+    left, _, right = torch.linalg.svd(x.double(), full_matrices=False)
+    ref = left @ right
+    x = x.to(muon_device)
+    actual = muon.zeropower_via_newtonschulz5(x, ns_precond=precond)
+    assert actual.dtype == torch.bfloat16 and actual.shape == x.shape
+    assert (actual.cpu().double() - ref).norm() / ref.norm() < .25
+    zero = muon.zeropower_via_newtonschulz5(torch.zeros_like(x), ns_precond=precond)
+    assert zero.count_nonzero() == 0
+
+
+def _optimizer_bits(opt):
+    # Compare bytes so signed zeros and subnormals are observable.
+    def bits(t):
+        return t.detach().reshape(-1).contiguous().view(torch.uint8).clone()
+
+    return {(i, name): bits(t)
+            for i, p in enumerate(p for group in opt.param_groups for p in group["params"])
+            for name, t in (("weight", p), *opt.state.get(p, {}).items())}
+
+
+def _assert_optimizer_bits(opt, expected):
+    actual = _optimizer_bits(opt)
+    assert actual.keys() == expected.keys()
+    for key in expected:
+        # A CPU-mapped AdamW counter migrates on the first resumed step.
+        assert torch.equal(actual[key].to(expected[key].device), expected[key]), key
+
+
+@pytest.mark.parametrize("mode", ["spectral", "mup"])
+def test_muon_canonical_updates(muon, muon_device, mode):
+    params = [torch.nn.Parameter(torch.zeros(shape, device=muon_device))
+              for shape in [(64, 16), (16, 64), (32, 8)]]
+    conv = torch.zeros(64, 16, 1, 1, device=muon_device).to(memory_format=torch.channels_last)
+    params.append(torch.nn.Parameter(conv))
+    opt = muon.MuonWithAuxAdamW(params, lr=.125, scale_mode=mode, momentum=0., nesterov=False)
+    # Unit entries give exactly representable norm reductions with and without padding.
+    base = torch.randint(0, 2, (16, 64)).float().mul_(2).sub_(1).to(muon_device)
+    for p, grad in zip(params, (base.mT, base, base[:8, :32].mT, base.mT), strict=True):
+        p.grad = grad.reshape_as(p).contiguous()
+    ns = muon.zeropower_via_newtonschulz5
+    with patch.object(muon, "_newton_schulz", wraps=muon._newton_schulz) as calls:
+        opt.step()
+    shapes = [tuple(c.args[0].shape) for c in calls.call_args_list]
+    assert shapes == ([(4, 16, 64)] if muon_device.type == "cuda" else [(1, 8, 32), (3, 16, 64)])
+    for p in params:
+        o, i = p.shape[:2]
+        scale = .2 * math.sqrt(max(o, i))
+        if mode == "mup":
+            scale *= 2 * min(1., math.sqrt(o / i))
+        grad = p.grad.reshape(o, i)
+        ref = ns(grad).float().reshape_as(p)
+        expected = torch.zeros_like(p).add_(ref, alpha=-.125 * scale)
+        torch.testing.assert_close(p, expected, atol=.01, rtol=.02)
+    assert torch.equal(params[0].mT, params[1] * (2 if mode == "mup" else 1))
+    assert params[-1].stride() == conv.stride()
+
+
+def test_muon_padding_groups_and_bounds(muon):
+    # Exercise the CUDA planner on CPU without dispatching any CUDA kernels.
+    keys = [(1024, 1024), (600, 1024), (463, 1024), (300, 1024), (16, 64), (32, 48), (16, 1025)]
+    buckets = {key: [key] for key in keys}
+    buckets[(512, 1024)] = ["a", "b"]
+    assert list(muon._muon_batches(buckets, coalesce=True)) == [
+        [(16, 64), (32, 48)], [(16, 1025)], [(300, 1024)], ["a", "b"],
+        [(463, 1024), (600, 1024), (1024, 1024)]]
+    assert list(muon._muon_batches(buckets, coalesce=False)) == [buckets[k] for k in sorted(buckets)]
+
+    def plan(counts):
+        buckets = {key: [key] * n for key, n in counts.items()}
+        batches = list(muon._muon_batches(buckets, coalesce=True))
+        assert sorted(item for batch in batches for item in batch) == sorted(
+            item for bucket in buckets.values() for item in bucket)
+        for batch in batches:
+            padded = len(batch) * max(r for r, c in batch) * max(c for r, c in batch)
+            assert padded <= 4 * sum(r*c for r, c in batch)
+            if len(set(batch)) > 1 or max(c for r, c in batch) <= 1024:
+                assert padded * 2 <= 64 * 1024**2
+        return list(map(len, batches))
+
+    big = (256, 1024)
+    assert plan({(16, 16): 4096, big: 1}) == [4096, 1]
+    assert plan({(16, 16): 4, big: 1}) == [4, 1]
+    assert plan({(256, 256): 65, big: 1}) == [66]
+    assert plan({big: 129}) == [128, 1]
+    stress = {(r, 1024): 1 for r in range(500, 509)}
+    stress[1024, 1024] = 32
+    assert plan(stress) == [9, 32]
+    # Production 128M shapes retain the full square GEMM and the unpadded 5K group.
+    counts = {(32, 128): 2, (128, 528): 1, (192, 1024): 1, (256, 256): 11,
+              (256, 441): 2, (256, 512): 3, (256, 1024): 5, (463, 1024): 1,
+              (600, 1024): 1, (1024, 1024): 32, (1024, 5120): 16}
+    assert plan(counts) == [25, 2, 32, 16]
+
+
+def test_muon_bucket_merging(muon):
+    rng = torch.Generator().manual_seed(8)
+    inputs = [torch.randn(shape, generator=rng) for shape in [(32, 130)] * 3 + [(256, 1024)]]
+    items = [(None, x) for x in inputs]
+    def run():
+        return muon._orthogonalize_muon_batch(items, 5, 1e-7, "none", None)
+
+    with patch.object(muon, "_newton_schulz", wraps=muon._newton_schulz) as calls, \
+            patch.object(muon, "_normalize_muon", wraps=muon._normalize_muon) as normalize:
+        merged = run()
+        assert [tuple(c.args[0].shape) for c in normalize.call_args_list] == [(3, 32, 130), (1, 256, 1024)]
+        padded = calls.call_args.args[0]
+    assert padded.dtype == torch.bfloat16
+    assert torch.equal(merged, run())
+    for x, before, after in zip(inputs, padded, merged, strict=True):
+        r, c = x.shape
+        assert torch.equal(before[:r, :c], muon._normalize_muon(x, 1e-7))
+        assert not before[r:].count_nonzero() and not before[:, c:].count_nonzero()
+        # GEMM reduction order may differ between single and padded batched kernels.
+        ref = muon.zeropower_via_newtonschulz5(x)
+        torch.testing.assert_close(after[:r, :c], ref, atol=.02, rtol=.02)
+        assert not after[r:].count_nonzero() and not after[:, c:].count_nonzero()
+
+
+@pytest.mark.parametrize("repeated", [False, True])
+def test_muon_transposed_normalization_bitwise(muon, repeated):
+    rng = torch.Generator().manual_seed(74)
+    inputs = [torch.randn(528, 128, generator=rng).mT]
+    if repeated:
+        inputs.extend([torch.randn(528, 128, generator=rng).mT,
+                       torch.randn(128, 528, generator=rng), torch.randn(128, 528, generator=rng)])
+    else:
+        inputs.append(torch.randn(192, 1024, generator=rng))
+    rows, cols = map(max, zip(*(x.shape for x in inputs)))
+    padded = torch.zeros(len(inputs), rows, cols, dtype=torch.bfloat16)
+    for dest, x in zip(padded, inputs, strict=True):
+        dest[:x.size(0), :x.size(1)].copy_(muon._normalize_muon(x, 1e-7))
+    expected = muon._newton_schulz(padded, 5, "none", 1.01, 1e-7)
+    with patch.object(muon, "_newton_schulz", wraps=muon._newton_schulz) as calls:
+        actual = muon._orthogonalize_muon_batch([(None, x) for x in inputs], 5, 1e-7, "none", None)
+    assert torch.equal(calls.call_args.args[0].view(torch.uint8), padded.view(torch.uint8))
+    assert torch.equal(actual.view(torch.uint8), expected.view(torch.uint8))
+
+
+def _mixed_muon(muon, device, **kwargs):
+    params = [torch.nn.Parameter(torch.randn(*shape).to(device))
+              for shape in [(16, 64), (64, 16), (8, 32), (16,), (1,)]]
+    params[1] = torch.nn.Parameter(params[1].detach().bfloat16())
+    opt = muon.MuonWithAuxAdamW([dict(params=params[:3]), dict(params=params[3:], use_muon=False)], **kwargs)
+    return params, opt
+
+
+def test_muon_found_inf_validation(muon):
+    params, opt = _mixed_muon(muon, "cpu")
+    params[0].grad = torch.ones_like(params[0])
+    for flag, error in ((1, TypeError), (torch.zeros(0), ValueError), (torch.ones(2), ValueError)):
+        opt.found_inf = flag
+        with pytest.raises(error, match="found_inf"):
+            opt.step()
+    opt.found_inf = torch.ones(1)
+    opt.step()
+    assert not opt.state
+
+
+@pytest.mark.parametrize("options", [{}, dict(fused_adamw=False), dict(adamw_cautious=True)])
+def test_muon_found_inf_and_resume(muon, muon_device, options):
+    params, opt = _mixed_muon(muon, muon_device, **options)
+    supported = muon_device.type == "cuda" and not options
+    assert opt._supports_device_found_inf is supported
+    if supported:
+        assert muon.MuonWithAuxAdamW(params[:1])._supports_device_found_inf
+        assert not muon.MuonWithAuxAdamW([params[0], torch.nn.Parameter(torch.zeros(2, 2))])._supports_device_found_inf
+    for p in params[:-1]:
+        p.grad = torch.randn_like(p)
+    opt.step()
+    assert params[-1] not in opt.state
+    assert set(opt.state[params[0]]) == {"momentum_buffer"}
+    assert set(opt.state[params[3]]) == {"step", "exp_avg", "exp_avg_sq"}
+    copied, resumed = _mixed_muon(muon, muon_device, **options)
+    saved = io.BytesIO()
+    torch.save(opt.state_dict(), saved)
+    saved.seek(0)
+    resumed.load_state_dict(torch.load(saved, map_location="cpu", weights_only=True))
+    with torch.no_grad():
+        for p, q in zip(params, copied, strict=True):
+            q.copy_(p)
+            if p.grad is not None:
+                p.grad = torch.randn_like(p)
+                q.grad = p.grad.clone()
+    _assert_optimizer_bits(resumed, _optimizer_bits(opt))
+    opt.step()
+    resumed.found_inf = torch.zeros(1, device=muon_device)
+    with _no_cuda_sync(muon_device if supported else torch.device("cpu")):
+        resumed.step()
+    _assert_optimizer_bits(resumed, _optimizer_bits(opt))
+    with torch.no_grad():
+        for p in copied[:-1]:
+            for t in (p, *resumed.state[p].values()):
+                if t.ndim:
+                    t.flatten()[0] = -0.
+                    t.flatten()[1] = 1e-40
+    snapshot = _optimizer_bits(resumed)
+    for fault in (None, float("nan"), float("inf")):
+        if fault is not None:
+            for p in copied[:-1]:
+                p.grad.fill_(fault)
+        resumed.found_inf = torch.ones((), device=muon_device)
+        with _no_cuda_sync(muon_device if supported else torch.device("cpu")):
+            resumed.step()
+        _assert_optimizer_bits(resumed, snapshot)
+
+
+@pytest.mark.parametrize("ema_kind", ["none", "gated", "plain"])
+def test_muon_train_step_commit(muon, muon_device, ema_kind):
+    class EMA:
+        def __init__(self):
+            self.calls = []
+
+        def __call__(self):
+            self.calls.append(True)
+
+        def step_if(self, accepted):
+            self.calls.append(accepted)
+
+    ema = EMA()
+    callback = {"none": None, "gated": ema, "plain": ema.__call__}[ema_kind]
+    x, p, y = g.g62.procedural_batch(1, 64, 2, seed=69, device=muon_device)
+    # The small probe has no accelerated teacher. Exercise real CUDA optimizer
+    # dispatch independently of production graph capture.
+    with patch.object(g, "_sm103", return_value=False), g.install_g65_stage3_train_accel(
+            ProbeTeacher().to(muon_device), tiny().to(muon_device), ema_callback=callback) as b:
+        opt = muon.build_muon_optimizer(b.trainable, include_conv1x1=True)
+        device_path = opt._supports_device_found_inf and ema_kind != "plain"
+        flags = []
+        opt.register_step_pre_hook(lambda opt, args, kwargs: flags.append(getattr(opt, "found_inf", None)))
+
+        def update(hard=False):
+            result = b.train_step(x, p, target_masks=y, optimizer=opt, hard_gt_only=hard)
+            assert not hasattr(opt, "found_inf")
+            assert torch.is_tensor(b.step_vetoed) is device_path
+            return result
+
+        initial = [v.detach().clone() for v in b.trainable.parameters()]
+        assert not update()["step_vetoed"]
+        assert any(not torch.equal(v, old) for v, old in zip(b.trainable.parameters(), initial, strict=True))
+        assert {"momentum_buffer", "step", "exp_avg", "exp_avg_sq"} == set().union(*opt.state.values())
+        snapshot = _optimizer_bits(opt)
+        b.veto_norm_max = 1e-12
+        rejected = update()
+        assert rejected["step_vetoed"] and rejected["vetoed_steps"] == 1
+        _assert_optimizer_bits(opt, snapshot)
+        assert all(v.grad is None or not v.grad.count_nonzero() for v in b.trainable.parameters())
+        b.veto_norm_max = 1e4
+        writer = [v.detach().clone() for v in b.writer_aux.parameters()]
+        assert not update(hard=True)["step_vetoed"]
+        assert all(v.grad is None and torch.equal(v, before)
+                   for v, before in zip(b.writer_aux.parameters(), writer, strict=True))
+        assert flags == ([0., 1., 0.] if device_path else [None, None])
+        assert ema.calls == ([] if callback is None else [True, False, True] if device_path else [True, True])
+
+
+@pytest.mark.parametrize("ema_kind", ["none", "gated", "plain"])
+def test_muon_commit_device_predicate_dispatch_cpu(muon, ema_kind):
+    # Force capability on CPU to exercise G65 dispatch even without CUDA.
+    from types import SimpleNamespace
+    calls = []
+    callback = {"none": None, "gated": SimpleNamespace(step_if=calls.append),
+                "plain": lambda: calls.append(True)}[ema_kind]
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), tiny(), ema_callback=callback) as b, \
+            patch.object(muon.MuonWithAuxAdamW, "_supports_device_found_inf", True):
+        opt = muon.build_muon_optimizer(b.trainable)
+        p = opt.param_groups[0]["params"][0]
+        flags = []
+        opt.register_step_pre_hook(lambda opt, args, kwargs: flags.append(getattr(opt, "found_inf", None)))
+        for norm in (1., 1e10):
+            p.grad = torch.ones_like(p)
+            b._commit(opt, torch.ones(1), torch.tensor(norm))
+            assert not hasattr(opt, "found_inf")
+        assert flags == ([None] if ema_kind == "plain" else [0., 1.])
+        assert calls == {"none": [], "gated": [True, False], "plain": [True]}[ema_kind]
+        opt.found_inf = torch.ones(())
+        b._pending_manual = True
+        with pytest.raises(RuntimeError, match="active AMP scaler"):
+            b._commit(opt, torch.ones(1), torch.tensor(1.))
+        assert b._pending_manual and len(flags) == (1 if ema_kind == "plain" else 2)
+
+
+@pytest.mark.skipif(not _GPU, reason="GB300 GPU1 required")
+def test_gpu1_muon_static_step_with_both_ablations(muon):
+    device, _ = g._gpu1()
+    torch._dynamo.reset()
+    raw = g._load_student(g._student(device, 512), g._S2_STUDENT)
+    x, p, y = g.g62.procedural_batch(1, 512, 2, seed=65, device=device)
+    block = raw.blocks[5]
+    original = block._gdn2_accepts_occ_freeze, block._gdn2_qkv_accepts_occ_freeze
+    with g.build_g65_stage3_train_accel_bridge(
+            checkpoint=g.SOUP7, student=raw, device=device, qm_absent_null_sink=True,
+            gdn2_l5_soft_occ_freeze=True) as b:
+        assert b.accelerated and block._gdn2_qkv_accepts_occ_freeze
+        opt = muon.build_muon_optimizer(b.trainable, include_conv1x1=True)
+        assert opt._supports_device_found_inf
+        for _ in range(g._SINGLE_WARMUP + 1):
+            assert not b.train_step(x, p, target_masks=y, optimizer=opt)["step_vetoed"]
+        assert isinstance(b._training_plan, g._StaticTrainStep)
+        with _no_cuda_sync(device):
+            row = b.train_step(x, p, target_masks=y, optimizer=opt)
+        assert not row["step_vetoed"] and torch.is_tensor(b.step_vetoed)
+        assert b.stats["train_captures"] == 1 and b.stats["train_replays"] >= 2
+        grad = raw.qm_refiner.absent_null_sink.grad
+        assert grad is not None and grad.isfinite().all() and grad.count_nonzero()
+    assert original == (block._gdn2_accepts_occ_freeze, block._gdn2_qkv_accepts_occ_freeze)
+    assert not block.mixer.use_occ_freeze and not hasattr(raw.qm_refiner, "absent_null_sink")
+    assert raw.qm_refiner._compiled_call_impl is None
+    assert not hasattr(raw.qm_refiner, "_g3_compile_mode")
+    with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
+        outputs = raw.eval()(x, p, return_aux=False)
+        assert all(outputs[k].isfinite().all() for k in ("mask_logits", "occ_logits"))
+
+
+def test_soft_freeze_k2_mid_occ_reduction():
+    # Match PR-2K models.py:21372-21376 valid-object-weighted reduction when mem_quality is None.
+    occ_bk = torch.tensor([[1.0, 2.0, 3.0], [5.0, 6.0, 7.0], [10.0, 20.0, 30.0], [100.0, 200.0, 300.0]])
+    occ_k1 = occ_bk[:2]
+
+    class Mid(torch.nn.Module):
+        def forward(self, x, prompt_mask, *, valid_objects=None):
+            return {"occ_logit_mid": occ_bk if prompt_mask.shape[1] == 2 else occ_k1}
+
+    wrapped = g.types.MethodType(g._mid_occ_reduce_forward, Mid())
+    x = torch.zeros(2, 3, 4, 4, 8)
+    # K == 1 leaves occ_logit_mid untouched.
+    out_k1 = wrapped(x, torch.zeros(2, 1, 4, 4))
+    assert out_k1["occ_logit_mid"] is occ_k1
+    # K == 2 without valid_objects averages across objects -> [B, T].
+    out_mean = wrapped(x, torch.zeros(2, 2, 4, 4))
+    assert out_mean["occ_logit_mid"].shape == (2, 3)
+    torch.testing.assert_close(out_mean["occ_logit_mid"], torch.tensor([[3.0, 4.0, 5.0], [55.0, 110.0, 165.0]]))
+    # K == 2 with valid_objects masks invalid slot (batch 1 has only obj 0 valid).
+    valid = torch.tensor([[1.0, 1.0], [1.0, 0.0]])
+    out_masked = wrapped(x, torch.zeros(2, 2, 4, 4), valid_objects=valid)
+    torch.testing.assert_close(out_masked["occ_logit_mid"], torch.tensor([[3.0, 4.0, 5.0], [10.0, 20.0, 30.0]]))
+
+
+def test_muon_found_inf_non_binary_normalization(muon, muon_device):
+    # Non-binary found_inf (e.g. 2.0 or NaN) must normalize to {0.0, 1.0} so fused AdamW
+    # never corrupts step counters (`step -= found_inf`).
+    model = torch.nn.Sequential(torch.nn.Linear(32, 32), torch.nn.LayerNorm(32)).to(muon_device)
+    opt = muon.build_muon_optimizer(model, lr=1e-3, muon_lr=1e-3, weight_decay=0.05)
+    for p in model.parameters():
+        p.grad = torch.ones_like(p) * 0.1
+    opt.step()
+    snap = _optimizer_bits(opt)
+    for bad_val in (2.0, -3.0, float("inf"), float("nan")):
+        for p in model.parameters():
+            p.grad = torch.full_like(p, float("nan"))
+        opt.found_inf = torch.tensor(bad_val, device=muon_device, dtype=torch.float32)
+        try:
+            opt.step()
+        finally:
+            del opt.found_inf
+        _assert_optimizer_bits(opt, snap)
+
+
+def test_soft_freeze_deepcopy_and_fullgraph():
+    raw = g._student(torch.device("cpu"), 64)
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), raw, gdn2_l5_soft_occ_freeze=True) as bridge:
+        clean = bridge.export_clean_student()
+    clone = copy.deepcopy(clean)
+    original, mid = clean.mid_corr_block, clone.mid_corr_block
+    assert mid.forward.__self__ is mid and original.forward.__self__ is original
+    x = torch.randn(1, 16, 4, 4, 1024)
+    prompt = g.g62.procedural_batch(1, 64, 2, seed=74).prompt
+    calls = []
+    with original.mid_q_norm.register_forward_hook(lambda *_: calls.append("original")), \
+            mid.mid_q_norm.register_forward_hook(lambda *_: calls.append("clone")):
+        out = mid(x, prompt)["occ_logit_mid"]
+        out.sum().backward()
+    assert calls == ["clone"]
+    weight = mid.mf_bank.mid_occ_head.weight
+    assert weight.data_ptr() != original.mf_bank.mid_occ_head.weight.data_ptr()
+    assert weight.grad is not None and weight.grad.count_nonzero()
+    assert all(p.grad is None for p in original.parameters())
+    with torch.no_grad():
+        invalid = torch.zeros(1, 2, dtype=torch.bool)
+        compiled = torch.compile(mid.forward, fullgraph=True, backend="eager")
+        for valid in (invalid, ~invalid):
+            eager = mid(x, prompt, valid_objects=valid)["occ_logit_mid"]
+            actual = compiled(x, prompt, valid_objects=valid)["occ_logit_mid"]
+            assert torch.equal(actual, eager) and actual.shape == (1, 16)
+            if not valid.any():
+                assert not actual.count_nonzero()
+
+
+def test_prepared_sink_static_ddp_survives_close():
+    if dist.is_initialized():
+        pytest.skip("requires a private reducer")
+    # A real static reducer with single-rank, in-memory collectives.
+    from torch.testing._internal.distributed import multi_threaded_pg  # noqa: F401 (registers backend)
+    dist.init_process_group("threaded", store=dist.HashStore(), rank=0, world_size=1)
+    try:
+        raw = g._student(torch.device("cpu"), 64)
+        g.prepare_g65_student_for_ddp(raw, qm_absent_null_sink=True)
+        student = g.DDP(raw, static_graph=True)
+        sink = raw.qm_refiner.absent_null_sink
+        x, prompt, _ = g.g62.procedural_batch(1, 64, 2, seed=74)
+
+        def reject_disabled():
+            hooks = g._hook_snapshot((raw,))
+            anchor = getattr(raw.qm_refiner, "_g65_sink_anchor", None)
+            for option in (None, False):
+                with pytest.raises(ValueError, match="student has registered absent_null_sink; pass qm_absent_null_sink=True"):
+                    g.install_g65_stage3_train_accel(ProbeTeacher(), student, qm_absent_null_sink=option,
+                                                     gdn2_l5_soft_occ_freeze=True)
+                assert g._hook_snapshot((raw,)) == hooks
+                assert getattr(raw.qm_refiner, "_g65_sink_anchor", None) is anchor
+                assert raw.qm_refiner.absent_null_sink is sink
+                assert not raw.blocks[5].mixer.use_occ_freeze and not hasattr(raw, "_g65_ablations")
+
+        reject_disabled()
+
+        def backward():
+            student.zero_grad(set_to_none=True)
+            result = student(x, prompt, return_aux=False)
+            sum(v.sum() for v in result.values() if torch.is_tensor(v) and v.requires_grad).backward()
+            assert sink.grad is not None
+        with g.install_g65_stage3_train_accel(ProbeTeacher(), student, qm_absent_null_sink=True):
+            backward()
+        assert raw._g65_prepared_sink and raw.qm_refiner.absent_null_sink is sink
+        assert "_cross_attn" not in vars(raw.qm_refiner)
+        assert len(list(student.parameters())) == 324
+        for _ in range(2):
+            backward()
+            assert not sink.grad.count_nonzero()
+        reject_disabled()
+        with g.install_g65_stage3_train_accel(ProbeTeacher(), student, qm_absent_null_sink=True) as bridge:
+            assert not bridge._has_user_hooks()
+            bridge.load_state_dict_with_aux(bridge.state_dict_with_aux())
+            assert not hasattr(raw.qm_refiner, "_g65_sink_anchor")
+            assert raw.qm_refiner.absent_null_sink is sink
+        assert list(raw.qm_refiner._forward_hooks.values()).count(g._anchor_prepared_sink) == 1
+    finally:
+        dist.destroy_process_group()
+
+
+def test_lease_checkpoint_ablation_topology_and_metadata():
+    raw = g._student(torch.device("cpu"), 64)
+    flags = dict(qm_absent_null_sink=True, gdn2_l5_soft_occ_freeze=True)
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), raw, **flags) as bridge:
+        state = bridge.state_dict_with_aux()
+        for key in g._ABLATION_KEYS:
+            with pytest.raises(ValueError, match="checkpoint ablation topology"):
+                bridge.load_state_dict_with_aux({k: v for k, v in state.items() if k != "student." + key},
+                                                strict=False)
+        bridge.load_state_dict_with_aux(state)
+        assert raw._g65_ablations == flags
+    assert not hasattr(raw, "_g65_ablations")
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), raw) as bridge:
+        assert not bridge.qm_absent_null_sink and not bridge.gdn2_l5_soft_occ_freeze
+        with pytest.raises(ValueError, match="checkpoint ablation topology"):
+            bridge.load_state_dict_with_aux(state)
+        assert not hasattr(raw.qm_refiner, "absent_null_sink")
+
+
+def test_certify_restored_soft_freeze_requires_qkv_dispatch(tmp_path):
+    reference = g._student(torch.device("cpu"), 64)
+    g._soft_freeze(reference)
+    clean = g._student(torch.device("cpu"), 64)
+    clean.load_state_dict(reference.state_dict(), strict=True)
+    view = g.g62.procedural_batch(1, 64, 2, seed=74)
+    for model in (reference, clean):
+        assert model.blocks[5]._gdn2_qkv_accepts_occ_freeze
+        with patch.object(model.blocks[5], "_gdn2_qkv_accepts_occ_freeze", False), pytest.raises(
+                RuntimeError, match="inactive occupancy QKV dispatch"):
+            g._certify_student_export(reference, clean, view.frames, view.prompt, tmp_path)
+
+
+def test_ablation_restore_schema():
+    raw = g._student(torch.device("cpu"), 64)
+    sink, scale, bias = g._ABLATION_KEYS
+    tensors = {sink: torch.randn(raw.qm_refiner.d_q, dtype=torch.float16),
+               scale: torch.tensor([1.0000000001], dtype=torch.float64),
+               bias: torch.tensor([-.2], dtype=torch.float64)}
+    for key, invalid in ((sink, torch.zeros(1)), (scale, torch.ones(2)), (bias, torch.tensor(1)),
+                         (bias, torch.tensor(float("nan"))), (scale, torch.tensor(1e60, dtype=torch.float64))):
+        with pytest.raises(ValueError):
+            g._restore_ablation(raw, {**tensors, key: invalid}, "")
+    raw.load_state_dict({**raw.state_dict(), **tensors}, strict=True)
+    for key, value in tensors.items():
+        assert g.g63b._bitwise(value, raw.state_dict()[key])
+
+
+def test_commit_gated_only_synchronous_fallback(muon):
+    from types import SimpleNamespace
+    calls = []
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), tiny(), ema_callback=SimpleNamespace(
+            step_if=calls.append)) as b:
+        opt = muon.build_muon_optimizer(b.trainable)
+        p = opt.param_groups[0]["params"][0]
+        for norm in (1., 1e10):
+            p.grad = torch.ones_like(p)
+            b._commit(opt, torch.ones(1), torch.tensor(norm))
+        assert [v.item() for v in calls] == [True, False]
+        assert all(v.dtype == torch.bool and v.device == b._device for v in calls)
+        b.ema_callback = object()
+        p.grad = torch.ones_like(p)
+        before = _optimizer_bits(opt)
+        with pytest.raises(TypeError, match="ema_callback"):
+            b._commit(opt, torch.ones(1), torch.tensor(1.))
+        _assert_optimizer_bits(opt, before)
+
+
+@pytest.mark.parametrize("precond", ["none", "aol", "specnorm"])
+@pytest.mark.parametrize("dtype,scale", [(torch.float32, 1e20), (torch.bfloat16, 1e20), (torch.float64, 1e60)])
+def test_muon_scale_safe_autocast(muon, precond, dtype, scale):
+    ns = muon.zeropower_via_newtonschulz5
+    eye = torch.eye(2, dtype=dtype)
+    batch = torch.stack([eye * scale, eye, eye * 1e-10, eye * 0])
+    expected = ns(batch, ns_precond=precond)
+    assert expected.isfinite().all() and not expected[-1].count_nonzero()
+    assert torch.equal(expected[0], expected[1]) and expected[0].count_nonzero()
+    if precond == "none":
+        assert 0 < expected[2].float().norm() < expected[1].float().norm()
+    with torch.autocast("cpu", dtype=torch.float16):
+        for x in (batch, batch[0]):
+            actual = ns(x, ns_precond=precond)
+            assert actual.dtype == torch.bfloat16
+            assert torch.equal(actual, expected if x.ndim == 3 else expected[0])
+    for eps in (0., -1., float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="eps"):
+            ns(batch, eps=eps, ns_precond=precond)
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32, torch.float64])
+def test_muon_zero_lr_no_writes(muon, dtype):
+    p = torch.nn.Parameter(torch.full((8, 8), -0., dtype=dtype))
+    opt = muon.MuonWithAuxAdamW([p], lr=0.)
+    version = p._version
+    for value in (1., float("nan")):
+        p.grad = torch.full_like(p, value)
+        opt.step()
+        assert p._version == version and not p.count_nonzero() and p.signbit().all()
+        buf = opt.state[p]["momentum_buffer"]
+        assert buf.isnan().all() if math.isnan(value) else buf.count_nonzero()
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+def test_muon_resume_hooks_and_no_alias(muon, dtype):
+    p = torch.nn.Parameter(torch.randn(8, 8, dtype=dtype))
+    opt = muon.MuonWithAuxAdamW([p])
+    p.grad = torch.ones_like(p)
+    opt.step()
+    checkpoint = copy.deepcopy(opt.state_dict())
+    original = checkpoint["state"][0]["momentum_buffer"]
+    original.fill_(1.0000123)
+    saved = original.clone()
+    opt.load_state_dict(checkpoint)
+    assert opt.state[p]["momentum_buffer"].data_ptr() != original.data_ptr()
+    assert torch.equal(opt.state[p]["momentum_buffer"], saved)
+    opt.step()
+    assert torch.equal(original, saved)
+    replacement = copy.deepcopy(checkpoint)
+    transformed = replacement["state"][0]["momentum_buffer"]
+    transformed.fill_(2.0000123)
+    def reset(optimizer):
+        buf = optimizer.state[p]["momentum_buffer"]
+        assert buf.dtype == torch.float32 and torch.equal(buf, transformed)
+        buf.zero_()
+    with opt.register_load_state_dict_pre_hook(lambda *_: replacement), \
+            opt.register_load_state_dict_post_hook(reset, prepend=True):
+        opt.load_state_dict(checkpoint)
+        assert not opt.state[p]["momentum_buffer"].count_nonzero()
+        assert transformed.count_nonzero() and torch.equal(original, saved)
+    with pytest.raises(ValueError):
+        opt.load_state_dict(dict(state={}, param_groups=[]))
+    assert not opt._optimizer_load_state_dict_pre_hooks and not opt._optimizer_load_state_dict_post_hooks
+
+
+def test_muon_resume_untagged_native_adamw(muon):
+    source = torch.nn.Parameter(torch.ones(3))
+    native = torch.optim.AdamW([source], foreach=True)
+    source.grad = torch.ones_like(source)
+    native.step()
+    checkpoint = native.state_dict()
+    saved = checkpoint["param_groups"][0]
+    assert "use_muon" not in saved
+
+    p = torch.nn.Parameter(source.detach().clone())
+    opt = muon.MuonWithAuxAdamW([dict(params=[p], use_muon=False)])
+    opt.load_state_dict(checkpoint)
+    assert opt.param_groups[0]["use_muon"] is False
+    assert opt.param_groups[0].keys() == saved.keys() | opt.defaults.keys()
+    assert "use_muon" not in saved
+    p.grad = source.grad = torch.full_like(p, -2.)
+    native.step()
+    opt.step()
+    assert opt.state[p]["step"].item() == 2
+    assert torch.equal(p, source)
+    for name in ("exp_avg", "exp_avg_sq"):
+        assert torch.equal(opt.state[p][name], native.state[source][name])
+
+
+@pytest.mark.parametrize("index", [0, 1])
+@pytest.mark.parametrize("field", ["lr", "weight_decay"])
+def test_muon_checkpoint_fills_missing_defaults(muon, index, field):
+    params, opt = _mixed_muon(muon, "cpu", lr=.002, weight_decay=.03)
+    for p in params:
+        p.grad = torch.ones_like(p)
+    opt.step()
+    checkpoint = copy.deepcopy(opt.state_dict())
+    saved = checkpoint["param_groups"][index]
+    del saved[field]
+    opt.param_groups[index][field] = .25
+    if index == 1:
+        del saved["use_muon"], saved["cautious"]
+        opt.param_groups[index]["cautious"] = True
+
+    opt.load_state_dict(checkpoint)
+    group = opt.param_groups[index]
+    assert group[field] == opt.defaults[field] and field not in saved
+    assert group["use_muon"] is (index == 0)
+    if index == 1:
+        assert group["cautious"] is True
+    opt.step()
+    assert opt.state[params[-1]]["step"].item() == 2
+
+
+@pytest.mark.parametrize("field,defect", [
+    *((name, defect) for name in ("momentum_buffer", "exp_avg", "exp_avg_sq")
+      for defect in ("missing", "shape", "sparse", "integer")),
+    ("step", "missing"), ("step", "sparse"),
+])
+def test_muon_incomplete_checkpoint_never_installed(muon, field, defect):
+    params, opt = _mixed_muon(muon, "cpu")
+    for p in params:
+        p.grad = torch.ones_like(p)
+    opt.step()
+    groups, state = opt.param_groups, opt.state
+    before = _optimizer_bits(opt)
+    checkpoint = copy.deepcopy(opt.state_dict())
+    checkpoint["param_groups"][0]["lr"] = .25
+    index = 0 if field == "momentum_buffer" else 1
+    key = checkpoint["param_groups"][index]["params"][-1]
+    saved = checkpoint["state"][key]
+    if defect == "missing":
+        # Keep the state non-empty to distinguish it from lazy initialization.
+        saved["extra"] = torch.tensor(42.)
+        del saved[field]
+    elif defect == "shape":
+        saved[field] = saved[field].unsqueeze(0)
+    elif defect == "sparse":
+        saved[field] = saved[field].to_sparse()
+    else:
+        saved[field] = saved[field].long()
+    with pytest.raises(ValueError, match=field):
+        opt.load_state_dict(checkpoint)
+    assert opt.param_groups is groups and opt.state is state
+    assert opt.param_groups[0]["lr"] != .25
+    _assert_optimizer_bits(opt, before)
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.int64])
+def test_muon_aux_resumed_counter(muon, dtype):
+    p = torch.nn.Parameter(torch.ones(2))
+    opt = muon.MuonWithAuxAdamW([dict(params=[p], use_muon=False)])
+    p.grad = torch.ones_like(p)
+    opt.step()
+    opt.state[p]["step"] = torch.tensor(256, dtype=dtype)
+    opt.step()
+    step = opt.state[p]["step"]
+    assert step.dtype == torch.float32 and step.item() == 257
+    for bad in (torch.ones(2), torch.tensor(float("inf"))):
+        opt.state[p]["step"] = bad
+        with pytest.raises(ValueError, match="step"):
+            opt.step()
+
+
+def test_muon_first_veto_and_large_step_rollback(muon, muon_device):
+    params, opt = _mixed_muon(muon, muon_device)
+    for p in params:
+        p.grad = torch.full_like(p, float("nan"))
+    before = _optimizer_bits(opt)
+    opt.found_inf = torch.ones((), device=muon_device)
+    # CPU fused AdamW exposes the same increment/subtract rollback as CUDA.
+    with patch.object(muon, "_uses_device_predicate", return_value=True):
+        with _no_cuda_sync(muon_device):
+            opt.step()
+        assert all(torch.equal(_optimizer_bits(opt)[k], v) for k, v in before.items())
+        for i, p in enumerate(params):
+            assert set(opt.state[p]) == ({"momentum_buffer"} if i < 3 else {"step", "exp_avg", "exp_avg_sq"})
+            assert all(not v.reshape(-1).view(torch.uint8).count_nonzero() for v in opt.state[p].values())
+            if i >= 3:
+                opt.state[p]["step"].fill_(2**24)
+        snapshot = _optimizer_bits(opt)
+        with _no_cuda_sync(muon_device):
+            opt.step()
+        _assert_optimizer_bits(opt, snapshot)
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.int64, torch.float32])
+def test_muon_aux_checkpoint_is_independent_before_post_hooks(muon, dtype):
+    p = torch.nn.Parameter(torch.ones(3))
+    opt = muon.MuonWithAuxAdamW([dict(params=[p], use_muon=False)])
+    p.grad = torch.ones_like(p)
+    opt.step()
+    checkpoint = copy.deepcopy(opt.state_dict())
+    saved = checkpoint["state"][0]
+    saved["step"] = torch.tensor([256], dtype=dtype)
+    original = copy.deepcopy(saved)
+
+    def check(optimizer):
+        state = optimizer.state[p]
+        assert state["step"].dtype == torch.float32 and state["step"].ndim == 0
+        assert state["step"].item() == 256
+        for key in saved:
+            assert state[key].data_ptr() != saved[key].data_ptr()
+
+    with opt.register_load_state_dict_post_hook(check, prepend=True):
+        opt.load_state_dict(checkpoint)
+    opt.step()
+    assert opt.state[p]["step"].item() == 257
+    for key in saved:
+        torch.testing.assert_close(saved[key], original[key], atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("counter", [torch.tensor(2**24 + 1), torch.tensor(2**24 + 1, dtype=torch.float64),
+                                     torch.tensor(-1.), torch.tensor(float("nan")), torch.tensor(float("inf"))])
+def test_muon_aux_rejects_invalid_counters_before_update(muon, counter):
+    params, opt = _mixed_muon(muon, "cpu")
+    for p in params:
+        p.grad = torch.ones_like(p)
+    opt.step()
+    opt.state[params[-1]]["step"] = counter
+    before = _optimizer_bits(opt)
+    with pytest.raises(ValueError, match="step"):
+        opt.step()
+    _assert_optimizer_bits(opt, before)
+    with pytest.raises(ValueError, match="step"):
+        opt.load_state_dict(copy.deepcopy(opt.state_dict()))
+
+
+@pytest.mark.parametrize("eps", [0., -1., float("nan"), float("inf")])
+def test_muon_invalid_eps_never_writes(muon, eps):
+    params, opt = _mixed_muon(muon, "cpu")
+    with pytest.raises(ValueError, match="eps"):
+        muon.MuonWithAuxAdamW([params[0]], eps=eps)
+    for p in params:
+        p.grad = torch.ones_like(p)
+    for group in opt.param_groups:
+        before = _optimizer_bits(opt)
+        with patch.dict(group, eps=eps), pytest.raises(ValueError, match="eps"):
+            opt.step()
+        _assert_optimizer_bits(opt, before)
+
+
+@pytest.mark.parametrize("index,key,bad", [
+    *((i, "eps", eps) for i in (0, 1) for eps in (0., -1., float("nan"), float("inf"))),
+    (0, "ns_steps", 0), (0, "nesterov_alpha", float("inf")), (1, "betas", (1., .9)),
+    (0, "nesterov_alpha", 1e300),
+])
+def test_muon_invalid_checkpoint_group_never_installed(muon, index, key, bad):
+    params, opt = _mixed_muon(muon, "cpu")
+    for p in params:
+        p.grad = torch.ones_like(p)
+    opt.step()
+    before = _optimizer_bits(opt)
+    groups = copy.deepcopy(opt.state_dict()["param_groups"])
+    checkpoint = copy.deepcopy(opt.state_dict())
+    for state in checkpoint["state"].values():
+        for value in state.values():
+            value.fill_(42)
+    checkpoint["param_groups"][index][key] = bad
+    with pytest.raises(ValueError, match=key):
+        opt.load_state_dict(checkpoint)
+    assert opt.state_dict()["param_groups"] == groups
+    _assert_optimizer_bits(opt, before)
+
+
+def test_muon_preflight_all_groups(muon):
+    params, opt = _mixed_muon(muon, "cpu")
+    with pytest.raises(ValueError, match="nesterov_alpha"):
+        muon.MuonWithAuxAdamW([params[0]], nesterov_alpha=1e300)
+    for p in params:
+        p.grad = torch.ones_like(p)
+    opt.step()
+    before = _optimizer_bits(opt)
+    for key, bad in (("ns_steps", 0), ("ns_precond", "bad"), ("scale_mode", "bad"), ("mup_d_ref", -1),
+                     ("momentum", 1.), ("nesterov_alpha", float("inf")), ("rms_scale", -1.),
+                     ("nesterov_alpha", 1e300),
+                     ("betas", (1., .9)), ("lr", float("nan")), ("weight_decay", -1.)):
+        group = opt.param_groups[int(key in ("betas", "lr", "weight_decay"))]
+        with patch.dict(group, {key: bad}), pytest.raises(ValueError):
+            opt.step()
+        _assert_optimizer_bits(opt, before)
+    params[-1].grad = params[-1].grad.to_sparse()
+    with pytest.raises(RuntimeError, match="sparse"):
+        opt.step()
+    _assert_optimizer_bits(opt, before)
+    params[-1].grad = torch.ones_like(params[-1])
+    opt.add_param_group(dict(params=[torch.nn.Parameter(torch.ones(3))]))
+    before = _optimizer_bits(opt)
+    with pytest.raises(ValueError, match="Muon parameter"):
+        opt.step()
+    _assert_optimizer_bits(opt, before)
+
+
+@pytest.mark.parametrize("predicate", [False, True])
+def test_muon_scale_safe_nesterov_lookahead(muon, predicate):
+    p = torch.nn.Parameter(torch.eye(4))
+    opt = muon.MuonWithAuxAdamW([p], momentum=.1, nesterov_alpha=1.2)
+    p.grad = 3e38 * torch.eye(4)
+    if predicate:
+        opt.found_inf = torch.zeros(())
+    with patch.object(muon, "_uses_device_predicate", return_value=predicate), \
+            patch.object(muon, "_newton_schulz", wraps=muon._newton_schulz) as ns:
+        opt.step()
+    assert torch.equal(ns.call_args.args[0][0], .5 * torch.eye(4))
+    assert p.isfinite().all() and not torch.equal(p, torch.eye(4))
+    buf = opt.state[p]["momentum_buffer"]
+    assert buf.isfinite().all() and buf.count_nonzero()
+
+
+@pytest.mark.parametrize("predicate", [False, True])
+@pytest.mark.parametrize("precond,magnitude", [("aol", 1e-13), ("specnorm", 1e-17)])
+def test_muon_lookahead_preserves_preconditioner_epsilon(muon, predicate, precond, magnitude):
+    p = torch.nn.Parameter(torch.zeros(4, 4))
+    opt = muon.MuonWithAuxAdamW([p], momentum=.1, nesterov_alpha=1.2, ns_precond=precond)
+    p.grad = magnitude * torch.eye(4)
+    if predicate:
+        opt.found_inf = torch.zeros(())
+    with patch.object(muon, "_uses_device_predicate", return_value=predicate):
+        opt.step()
+    # First step from zero momentum, using the original epsilon throughout.
+    lookahead = p.grad.double() * (1.2 * .9 + .1 * .9)
+    ref = muon.zeropower_via_newtonschulz5(lookahead, eps=1e-8, ns_precond=precond)
+    expected = torch.zeros_like(p).add_(ref.float(), alpha=-5e-4 * .4)
+    assert torch.equal(p, expected)
+
+
+@pytest.mark.parametrize("predicate", [False, True])
+def test_muon_lookahead_preserves_tiny_fp64_gradient(muon, predicate):
+    eye = torch.eye(4, dtype=torch.float64)
+    p = torch.nn.Parameter(torch.zeros_like(eye))
+    opt = muon.MuonWithAuxAdamW([p], momentum=.1, nesterov_alpha=1e38)
+    grad = 1e-46 * eye
+    p.grad = grad.clone()
+    if predicate:
+        opt.found_inf = torch.zeros(())
+    with patch.object(muon, "_uses_device_predicate", return_value=predicate), \
+            patch.object(muon, "_newton_schulz", wraps=muon._newton_schulz) as ns:
+        opt.step()
+    assert torch.equal(p.grad, grad)
+    assert torch.equal(ns.call_args.args[0][0], .5 * eye)
+    # The FP32 momentum rounds to zero, but the FP64 gradient term survives.
+    ref = muon.zeropower_via_newtonschulz5(grad * (.9 * 1e38), eps=1e-8)
+    assert torch.equal(p, ref.double() * (-5e-4 * .4))
+
+
+@pytest.mark.parametrize("predicate", [False, True])
+def test_muon_lookahead_preserves_small_momentum(muon, predicate):
+    p = torch.nn.Parameter(torch.zeros(4, 4))
+    opt = muon.MuonWithAuxAdamW([p], momentum=.1, nesterov_alpha=1e38, weight_decay=0.)
+    p.grad = 2e-6 * torch.eye(4)
+    if predicate:
+        opt.found_inf = torch.zeros(())
+    with patch.object(muon, "_uses_device_predicate", return_value=predicate):
+        opt.step()
+        before = p.detach().clone()
+        p.grad.zero_()
+        with patch.object(muon, "_newton_schulz", wraps=muon._newton_schulz) as ns:
+            opt.step()
+    ref_buf = torch.zeros(4, 4).lerp_(2e-6 * torch.eye(4), .9).lerp_(torch.zeros(4, 4), .9)
+    assert torch.equal(opt.state[p]["momentum_buffer"], ref_buf)
+    assert torch.equal(ns.call_args.args[0][0], .5 * torch.eye(4))
+    assert before.count_nonzero() and torch.equal(p, 2 * before)
+
+
+def test_muon_extreme_gradients_and_epsilon(muon):
+    p = torch.nn.Parameter(torch.eye(4))
+    opt = muon.MuonWithAuxAdamW([p], eps=1e60, ns_precond="aol", momentum=.1)
+    p.grad = torch.eye(4)
+    opt.step()
+    assert p.isfinite().all()
+    opt.param_groups[0]["eps"] = 1e-7
+    for predicate in (False, True):
+        if predicate:
+            opt.found_inf = torch.zeros(())
+        with patch.object(muon, "_uses_device_predicate", return_value=predicate):
+            for sign in [1, -1] * 3:
+                p.grad = torch.eye(4) * (sign * 3e38)
+                opt.step()
+                assert p.isfinite().all() and opt.state[p]["momentum_buffer"].isfinite().all()
+
+    q = torch.nn.Parameter(torch.eye(4, dtype=torch.float64))
+    q.grad = 1e60 * torch.eye(4, dtype=torch.float64)
+    opt.add_param_group(dict(params=[q]))
+    before = _optimizer_bits(opt)
+    with pytest.raises(ValueError, match="FP64 gradient magnitude exceeds FP32 momentum_buffer range"):
+        opt.step()
+    _assert_optimizer_bits(opt, before)
+
+
+@pytest.mark.parametrize("fused", [False, True])
+@pytest.mark.parametrize("grad", [-1., float("nan")])
+def test_muon_aux_zero_lr_state_only(muon, muon_device, fused, grad):
+    p = torch.nn.Parameter(torch.full((3,), -0., device=muon_device))
+    opt = muon.MuonWithAuxAdamW([dict(params=[p], use_muon=False)], lr=0., fused_adamw=fused)
+    p.grad = torch.full_like(p, grad)
+    version = p._version
+    with patch.object(muon, "_uses_device_predicate", return_value=fused or muon_device.type == "cuda"):
+        opt.step()
+        state = opt.state[p]
+        assert state["step"].item() == 1
+        for name, value in (("exp_avg", .1 * grad), ("exp_avg_sq", .001 * grad**2)):
+            torch.testing.assert_close(state[name], torch.full_like(p, value), equal_nan=True)
+        for veto in (2., 0.):
+            before = _optimizer_bits(opt)
+            opt.found_inf = torch.tensor(veto, device=muon_device)
+            with _no_cuda_sync(muon_device):
+                opt.step()
+            if veto:
+                _assert_optimizer_bits(opt, before)
+            else:
+                assert state["step"].item() == 2
+            assert p._version == version and p.signbit().all() and not p.count_nonzero()
