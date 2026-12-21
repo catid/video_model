@@ -20,8 +20,10 @@ view.forward(bridge) or view.train_step(bridge, optimizer). The adapter
 inherits rollout_chunks from its bridge. For a standalone loader or
 stage3_view pass rollout_chunks=3 or 4 for 48 or 64 chronological frames.
 Pass the complete view to train_step to carry state across its chunks.
-Long rollouts use one causal base warp per draw. Clip-wide occlusions,
-sweeps and donor overlays are disabled, including after schedule changes.
+Long rollouts use one causal base warp per draw by default. Pass
+rollout_aug=True to enable clip-wide occlusions, sweeps and donor overlays.
+PR-2K's _plan_occ_sweep_kernel uses 64-bit masks. At T=64, sweep endpoints
+must be < 61 and reappearance candidates < 62 (only frames 0..61 are tracked).
 Rollout DDP certification records 100 timed steps per rank at each size.
 Set use_fp8_staircase on the bridge at construction. The benchmark and DDP
 CLI forward this flag independently of teacher mode. Both load the clean
@@ -52,6 +54,7 @@ import sys
 import tempfile
 import threading
 import time
+import weakref
 
 import numpy as np
 import torch
@@ -110,8 +113,12 @@ _AUG = dict(occ_aug_v2=True, occ_aug_prob=.5, occ_max_frames=4,
             zoom_out_mean_pad=True, aug_downscale_aa=True, frame_photo_drift_prob=.25,
             frame_blur_prob=.1, prompt_jitter_prob=0., prompt_part_drop_prob=0., aspect_crop_prob=0.,
             temporal_reverse_prob=0., anchor_swap_prob=0., temporal_stride_prob=0., tiny_zoom_prob=0.)
+_ROLLOUT_AUG = dict(b1_longstride_prob=0., hard_distractor_prob=.35)
 _WINDOW = dict(long_window_prob=.3, long_window_mode="spread", long_window_min_frames=32,
                long_window_endpoint_only=False)
+
+
+_CHRONOLOGY_PROBS = ("temporal_reverse_prob", "anchor_swap_prob", "temporal_stride_prob", "tiny_zoom_prob")
 
 
 def _check_probs(settings):
@@ -119,8 +126,67 @@ def _check_probs(settings):
         if name.endswith("_prob") and value is not None:
             if not 0 <= float(value) <= 1:
                 raise ValueError(f"invalid probability {name}")
-            if value and name in ("temporal_reverse_prob", "anchor_swap_prob", "temporal_stride_prob", "tiny_zoom_prob"):
+            if value and name in _CHRONOLOGY_PROBS:
                 raise ValueError(f"{name} can move future frames into an earlier prefix")
+
+
+def _occ_min_frames(value):
+    if (isinstance(value, (bool, np.bool_, torch.Tensor)) or not isinstance(value, (int, np.integer))
+            or (isinstance(value, np.generic) and value.dtype.kind not in ("i", "u"))):
+        raise TypeError("occ_min_frames must be an integer")
+    value = int(value)
+    if not 1 <= value <= 2**31 - 1:
+        raise ValueError("occ_min_frames must be in [1, 2**31 - 1]")
+    return value
+
+
+def _effective_gpu_backend(loader, device, config, k):
+    is_cuda = torch.device(device).type == "cuda"
+    raw = config.get("gpu_aug_backend")
+    if raw is not None:
+        req = str(raw).strip().lower()
+        if req not in ("triton", "compiled", "eager"):
+            raise ValueError(f"Unsupported gpu_aug_backend={raw!r}; expected 'triton', 'compiled', or 'eager'")
+        eff = req if is_cuda else "eager"
+    elif k > 1 and is_cuda:
+        eff = "triton"
+    elif config.get("compile_gpu_aug") is False:
+        eff = "eager"
+    elif config.get("compile_gpu_aug") is True and is_cuda:
+        eff = "compiled"
+    elif is_cuda and config.get("training", True) and config.get("augment", True) and loader.dataset.height >= 256:
+        eff = "triton"
+    else:
+        eff = "eager"
+    if k > 1 and is_cuda and eff != "triton":
+        eff = "triton"
+    return eff
+
+
+def _check_occ_min_backend(minimum, loader, device, config, k):
+    if (minimum is not None and minimum > 1 and torch.device(device).type == "cuda"
+            and _effective_gpu_backend(loader, device, config, k) == "compiled"):
+        raise ValueError("compiled CUDA augmentation does not support occ_min_frames > 1")
+
+
+def _normalize_occ_min_frames(settings, aug_kwargs):
+    # Validate both inputs even when an explicit keyword takes precedence.
+    nested = aug_kwargs.pop("occ_min_frames", None)
+    minimum = None if nested is None else _occ_min_frames(nested)
+    explicit = settings.pop("occ_min_frames", None)
+    if explicit is not None:
+        minimum = _occ_min_frames(explicit)
+    if minimum is not None:
+        aug_kwargs["occ_min_frames"] = minimum
+    return minimum
+
+
+def _check_rollout_backend(rollout_aug, t, loader, device, config, k):
+    if rollout_aug and t > 16 and torch.device(device).type == "cuda":
+        if config.get("gpu_aug_backend") is None and config.get("compile_gpu_aug") is None:
+            config["gpu_aug_backend"] = "triton"
+        if _effective_gpu_backend(loader, device, config, k) != "triton":
+            raise ValueError("CUDA rollout_aug requires gpu_aug_backend='triton'")
 
 
 def _object_count(k):
@@ -367,19 +433,37 @@ class _SkipLookup:
         return self.lut[ids & _ID_MASK]
 
 
+def _uses_table(t, rollout_aug):
+    return t > 32 or (rollout_aug and t > 16)
+
+
+class _StagedState(dict):
+    """PR-2K carries the last slot state through H2D, then merges via dict(state)."""
+
+
 class _ResolvedReads:
     """Observe the exact indices chosen by native sampling before each memmap read."""
 
-    def __init__(self, loader, advice, capacity):
+    def __init__(self, loader, advice, capacity, *, rollout_aug: bool = False):
         self.loader, self.advice = loader, advice
+        self.rollout_aug = rollout_aug
         # One entry per in-flight row, independent of clip diversity.
         # Slot zero is the native ID path (no void bits), even across
         # queue flushes that enable or disable the long-window sampler.
-        self.patterns = np.zeros(capacity + 1, dtype=np.uint64)
+        # A rollout carries recording identity in the same pinned transfer
+        # as the void bits. The high half of dataset_ids remains a row index.
+        self._table = np.zeros((capacity + 1, 2) if rollout_aug else capacity + 1, dtype=np.int64)
+        self._bind_columns()
         self.cursor = 0
-        self.lock = threading.Lock()
+        self.lock = threading.RLock()
+        self.owners = weakref.WeakValueDictionary()
+        self.local = threading.local()
         self.device_patterns = None
         self.dirty = 0
+
+    def _bind_columns(self):
+        self.patterns = (self._table[:, 0] if self.rollout_aug else self._table).view(np.uint64)
+        self.rec_ids = self._table[:, 1] if self.rollout_aug else None
 
     def grow(self, rows):
         # Native set_batch_size can grow the queue after construction.
@@ -387,46 +471,79 @@ class _ResolvedReads:
         with self.lock:
             if rows >= self.patterns.size:
                 self.cursor = self.patterns.size - 1
-                self.patterns = np.pad(self.patterns, (0, max(self.cursor, rows - self.cursor)))
+                pad = (0, max(self.cursor, rows - self.cursor))
+                self._table = np.pad(self._table, (pad, (0, 0)) if self.rollout_aug else pad)
+                self._bind_columns()
 
-    def _reserve(self, masks):
-        if not any(masks):
+    def _reserve(self, masks, rec_ids=None):
+        if rec_ids is None and not any(masks):
             return masks
         with self.lock:
+            # Keep the index array alive on its native host slot, then in
+            # the consuming draw. A flush can recycle *other* slots any
+            # number of times while that draw is waiting for resolution.
             capacity = self.patterns.size - 1
-            indices = 1 + (self.cursor + np.arange(len(masks))) % capacity
+            if len(self.owners) + len(masks) > capacity:
+                self.grow(len(self.owners) + len(masks))
+                capacity = self.patterns.size - 1
+            indices = np.empty(len(masks), dtype=np.int64)
+            for i in range(len(masks)):
+                self.cursor = self.cursor % capacity + 1
+                while self.cursor in self.owners:
+                    self.cursor = self.cursor % capacity + 1
+                    self.dirty = capacity
+                indices[i] = self.cursor
+                self.owners[self.cursor] = indices
             self.patterns[indices] = masks
+            if self.rec_ids is not None:
+                self.rec_ids[indices] = 0 if rec_ids is None else rec_ids
             self.dirty = min(capacity, self.dirty + len(masks))
-            self.cursor = (self.cursor + len(masks)) % capacity
             return indices
 
-    def _resolve(self, indices):
+    @contextmanager
+    def draw(self, *, staged=False):
+        previous = getattr(self.local, "draw", None)
+        self.local.draw = ([], staged)
+        try:
+            yield
+        finally:
+            self.local.draw = previous
+
+    def _resolve(self, indices, *, with_rec=False):
         # Called on the native copy stream, before recording batch readiness.
         # Each dirty span owns a fresh pinned slot. The pinned allocator
         # defers reuse until DMA completes, even across queue rewinds.
         with self.lock:
-            table = torch.from_numpy(self.patterns.view(np.int64))
-            if not indices.is_cuda:
-                return table[indices]
-            if self.device_patterns is None or self.device_patterns.numel() != table.numel():
-                self.device_patterns = torch.zeros_like(table, device=indices.device)
-                self.dirty = table.numel() - 1
-            capacity = table.numel() - 1
-            start = (self.cursor - self.dirty) % capacity
-            for lo, hi in ((start, min(start + self.dirty, capacity)),
-                           (0, start + self.dirty - capacity)):
-                if hi > lo:
-                    sl = slice(1 + lo, 1 + hi)
-                    staging = torch.empty_like(table[sl], pin_memory=True)
-                    staging.copy_(table[sl])
-                    self.device_patterns[sl].copy_(staging, non_blocking=True)
-            self.dirty = 0
-            return self.device_patterns[indices]
+            table = torch.from_numpy(self._table)
+            if indices.is_cuda:
+                table = self._stage_table(table, indices.device)
+            rows = table[indices]
+            if self.rollout_aug:
+                return (rows[:, 0], rows[:, 1]) if with_rec else rows[:, 0]
+            return (rows, None) if with_rec else rows
 
-    def fill(self, indices, rgb, masks, valid, present, ignore, weights, ids, **options):
+    def _stage_table(self, table, device):
+        capacity = len(table) - 1
+        if self.device_patterns is None or self.device_patterns.numel() != table.numel():
+            self.device_patterns = torch.zeros_like(table, device=device)
+            self.dirty = capacity
+        start = (self.cursor - self.dirty) % capacity
+        for lo, hi in ((start, min(start + self.dirty, capacity)),
+                       (0, start + self.dirty - capacity)):
+            if hi > lo:
+                sl = slice(1 + lo, 1 + hi)
+                staging = torch.empty_like(table[sl], pin_memory=True)
+                staging.copy_(table[sl])
+                self.device_patterns[sl].copy_(staging, non_blocking=True)
+        self.dirty = 0
+        return self.device_patterns
+
+    def fill(self, indices, rgb, masks, valid, present, ignore, weights, ids, *, host_slot=None, **options):
         loader, ds = self.loader, self.loader.dataset
         sampler = options["long_window_sampler"]
-        if not self.advice.depth and ds._unknown_void_local is None and (
+        uses_table = _uses_table(rgb.shape[1], self.rollout_aug)
+        rec_ids = [0] * len(indices) if uses_table and self.rollout_aug else None
+        if rec_ids is None and not self.advice.depth and ds._unknown_void_local is None and (
                 sampler is None or sampler.source_dataset._unknown_void_local is None):
             return loader.fill_host_buffers(indices, rgb, masks, valid, present, ignore, weights, ids, **options)
         void = [0] * len(indices)
@@ -450,10 +567,18 @@ class _ResolvedReads:
                                         options["long_span_stride_prob"], rgb.shape[1])
                     pending = False
 
-        def record(row, positions, unknown):
+        def record(row, positions, unknown, key):
+            b = (row.ctypes.data - valid.ctypes.data) // valid.strides[0]
+            if rec_ids is not None and key:
+                # IDs only need to compare equal within this prefetcher.
+                rec_ids[b] = hash(key) or 1
             if unknown:
-                b = (row.ctypes.data - valid.ctypes.data) // valid.strides[0]
-                void[b] = sum(1 << i for i, pos in enumerate(positions) if int(pos) in unknown)
+                # Native reads populate valid, so clear void slots after the read.
+                for i, pos in enumerate(positions):
+                    if int(pos) in unknown:
+                        void[b] |= 1 << i
+                        if self.rollout_aug and rgb.shape[1] > 16:
+                            row[i] = 0
 
         def read(fn, index, positions, k, buffers, kwargs):
             plan_once()
@@ -464,13 +589,17 @@ class _ResolvedReads:
                     order = copy.deepcopy(kwargs["rng"]).permutation(len(members))
                     members = [members[j] for j in order]
             self.advice.clip(ds, members[0])
-            if ds._unknown_void_local is not None:
-                unknown = frozenset().union(*(ds._unknown_void_local[j] for j in members[:k]))
-                record(buffers[2], range(rgb.shape[1]) if positions is None else positions, unknown)
             args = () if positions is None else (positions,)
             if k > 1:
                 args += (k,)
-            return fn(index, *args, *buffers, **kwargs)
+            result = fn(index, *args, *buffers, **kwargs)
+            if ds._unknown_void_local is not None or rec_ids is not None:
+                unknown = (frozenset().union(*(ds._unknown_void_local[j] for j in members[:k]))
+                           if ds._unknown_void_local is not None else None)
+                keys = getattr(ds, "recording_keys", None)
+                record(buffers[2], range(rgb.shape[1]) if positions is None else positions, unknown,
+                       keys[members[0]] if keys is not None else None)
+            return result
 
         dataset = _Overlay(ds,
             read_clip_into=lambda i, *a: read(ds.read_clip_into, i, None, 1, a, {}),
@@ -482,8 +611,9 @@ class _ResolvedReads:
             def window(entry, positions, *buffers, **kwargs):
                 plan_once()
                 self.advice.window(sampler, entry, positions)
-                record(buffers[2], positions, entry.unknown_void_local)
-                return sampler.read_entry_window_into(entry, positions, *buffers, **kwargs)
+                result = sampler.read_entry_window_into(entry, positions, *buffers, **kwargs)
+                record(buffers[2], positions, entry.unknown_void_local, getattr(entry, "recording_key", None))
+                return result
 
             options["long_window_sampler"] = _Overlay(sampler, read_entry_window_into=window)
         # Preserve all native quota, RNG, parallel fill and rollback logic.
@@ -491,8 +621,10 @@ class _ResolvedReads:
                                                   rgb, masks, valid, present, ignore, weights, ids, **options)
         if deferred:
             plan_once(filled=True)
-        if rgb.shape[1] > 32:
-            void = self._reserve(void)
+        if uses_table:
+            void = self._reserve(void, rec_ids)
+            if host_slot is not None:
+                host_slot.metadata_rows = void
         ids |= np.asarray(void, dtype=np.int64) << 32
         return result
 
@@ -541,6 +673,488 @@ def _base_visibility(Masks, Stats, Source, Base, Valid, Objects, Present, Lost,
     tl.store(out, found == 0)
 
 
+@triton.jit
+def _ignore_box_residual(Masks, Source, Base, Flags, Boxes, Objects, OvCnt, OvMeta, Ignore, IgnIn,
+                         H, W, PackedW, OutH, OutW, K, T, DOWN: tl.constexpr,
+                         HAS_IGN_IN: tl.constexpr, BLOCK: tl.constexpr):
+    # The writer erases inside the inclusive box. Exactly its two inner
+    # edge rows/columns lack a full 5x5 footprint, even after clipping.
+    bt = tl.program_id(0)
+    fl = tl.load(Flags + bt)
+    if (fl & aug._C_FLAG_OCC_BOX) == 0:
+        return
+    ob = Boxes + bt * aug._C_OCC_BOX_STRIDE
+    if tl.load(ob + 12) <= 0.5:
+        return
+    y0 = tl.ceil(tl.load(ob)).to(tl.int32)
+    y1 = tl.floor(tl.load(ob + 1)).to(tl.int32)
+    x0 = tl.ceil(tl.load(ob + 2)).to(tl.int32)
+    x1 = tl.floor(tl.load(ob + 3)).to(tl.int32)
+    m = Base + bt * 6
+    b = bt // T
+    st = tl.load(Source + bt)
+    area = OutH.to(tl.int64) * OutW
+    for start in range(0, tl.maximum(y1 - y0, x1 - x0) + 1, BLOCK // 8):
+        i = tl.arange(0, BLOCK)
+        edge = i // (BLOCK // 8)
+        pos = start + i % (BLOCK // 8)
+        x = tl.where(edge < 4, x0 + pos, tl.where(edge < 6, x0 + edge - 4, x1 - (edge - 6)))
+        y = tl.where(edge >= 4, y0 + pos, tl.where(edge < 2, y0 + edge, y1 - (edge - 2)))
+        inside = (x >= x0) & (x <= x1) & (y >= y0) & (y <= y1)
+        # Give the horizontal strips sole ownership of the corners.
+        inside &= (edge < 4) | ((y >= y0 + 2) & (y <= y1 - 2))
+        inside &= ((edge < 2) | (edge >= 4) | (y >= y0 + 2)) & ((edge < 6) | (x >= x0 + 2))
+        ux = (x.to(tl.float32) + 0.5) * (2.0 / OutW.to(tl.float32)) - 1.0
+        uy = (y.to(tl.float32) + 0.5) * (2.0 / OutH.to(tl.float32)) - 1.0
+        sx = tl.load(m) * ux + tl.load(m + 1) * uy + tl.load(m + 2)
+        sy = tl.load(m + 3) * ux + tl.load(m + 4) * uy + tl.load(m + 5)
+        pixel = y.to(tl.int64) * OutW + x
+        residual = _mo_coverage(OvCnt, OvMeta, bt, x, y, BLOCK)
+        for k in range(0, K):
+            if tl.load(Objects + b * K + k) != 0:
+                src = (b * K + k) * T + st
+                mp = Masks + src.to(tl.int64) * H * PackedW
+                residual = residual | aug._sample_bit_mode_dev(
+                    mp, sx, sy, H, W, PackedW, DOWN, (fl & aug._C_FLAG_MASK_2X2_OR) != 0)
+        if HAS_IGN_IN:
+            ip = IgnIn + (b * T + st).to(tl.int64) * H * PackedW
+            residual = residual | aug._sample_bit_mode_dev(
+                ip, sx, sy, H, W, PackedW, DOWN, (fl & aug._C_FLAG_MASK_2X2_OR) != 0)
+        tl.store(Ignore + bt * area + pixel, 1, mask=inside & (residual != 0))
+
+
+@triton.jit
+def _mark_ignored(Ignore, Dist, idx, bad):
+    tl.store(Ignore + idx, 1, mask=bad)
+    if Dist is not None:
+        tl.store(Dist + idx, 0, mask=bad)
+
+
+@triton.jit
+def _rgb_support(Masks, Objects, IgnIn, b, st, x, y, reflect, H, W, PackedW, K, T, BLOCK: tl.constexpr):
+    plane = H.to(tl.int64) * PackedW
+    if reflect:
+        ws, hs = W.to(tl.float32), H.to(tl.float32)
+        ix = aug._reflect_coord_dev((x + 1.0) * (0.5 * ws) - 0.5, ws)
+        iy = aug._reflect_coord_dev((y + 1.0) * (0.5 * hs) - 0.5, hs)
+        x = (ix + 0.5) * (2.0 / ws) - 1.0
+        y = (iy + 0.5) * (2.0 / hs) - 1.0
+    bad = tl.zeros((BLOCK,), tl.int32)
+    if Masks is not None:
+        for k in range(0, K):
+            if tl.load(Objects + b * K + k) != 0:
+                mp = Masks + ((b * K + k) * T + st) * plane
+                bad = bad | aug._sample_bit_bilinear_any_clamped_dev(mp, x, y, H, W, PackedW)
+    if IgnIn is not None:
+        ip = IgnIn + (b * T + st) * plane
+        bad = bad | aug._sample_bit_bilinear_any_clamped_dev(ip, x, y, H, W, PackedW)
+    return bad
+
+
+@triton.jit
+def _base_rgb_support(Masks, Objects, IgnIn, b, st, m, fl, u, v, dx, dy, H, W, PackedW, K, T,
+                      PAN: tl.constexpr, BLOCK: tl.constexpr):
+    sx = tl.load(m) * u + tl.load(m + 1) * v + tl.load(m + 2)
+    sy = tl.load(m + 3) * u + tl.load(m + 4) * v + tl.load(m + 5)
+    aa = (fl & aug._C_FLAG_AA_DOWNSCALE) != 0
+    bad = tl.zeros((BLOCK,), tl.int32)
+    for tap in range(0, tl.where(aa, 4, 1)):
+        ox = tl.where(aa, tl.where((tap & 1) == 0, -0.25, 0.25) * dx, 0.0)
+        oy = tl.where(aa, tl.where((tap & 2) == 0, -0.25, 0.25) * dy, 0.0)
+        x = sx + (tl.load(m) * ox + tl.load(m + 1) * oy)
+        y = sy + (tl.load(m + 3) * ox + tl.load(m + 4) * oy)
+        outside = (tl.abs(x) > 1.0) | (tl.abs(y) > 1.0)
+        live = ~outside | ((fl & aug._C_FLAG_OOB_MEAN_PAD) == 0)
+        if PAN:
+            # At +1 the mean-fill predicate is false but nearest can round
+            # the last half-pixel to W/H. Keep all padded AA taps as well.
+            ix = aug._libdevice.rint((x + 1.0) * (0.5 * W.to(tl.float32)) - 0.5)
+            iy = aug._libdevice.rint((y + 1.0) * (0.5 * H.to(tl.float32)) - 0.5)
+            live &= outside | (ix < 0) | (ix >= W) | (iy < 0) | (iy >= H)
+        if tl.max(live.to(tl.int32), 0) != 0:
+            hit = _rgb_support(Masks, Objects, IgnIn, b, st, x, y, (fl & aug._C_FLAG_REFLECT_PAD) != 0,
+                               H, W, PackedW, K, T, BLOCK)
+            bad = bad | tl.where(live, hit, 0)
+    return bad
+
+
+@triton.jit
+def _ignore_pan_padding(Masks, Source, Base, Effective, Flags, Objects, Ignore, IgnIn, Dist,
+                        H, W, PackedW, OutH, OutW, K, T, BLOCK: tl.constexpr):
+    bt, split = tl.program_id(0), tl.program_id(1)
+    fl = tl.load(Flags + bt)
+    # PR-2K has no pan bit. Only M2 changes the translation.
+    if (fl & aug._C_FLAG_ZERO_MASKS) != 0:
+        return
+    m = Effective + bt * 6
+    base = Base + bt * 6
+    if (tl.load(m + 2) == tl.load(base + 2)) & (tl.load(m + 5) == tl.load(base + 5)):
+        return
+    area = OutH.to(tl.int64) * OutW
+    dx, dy = 2.0 / OutW.to(tl.float32), 2.0 / OutH.to(tl.float32)
+    for start in range(split * BLOCK, area, tl.num_programs(1) * BLOCK):
+        j = start + tl.arange(0, BLOCK)
+        u = ((j % OutW).to(tl.float32) + 0.5) * dx - 1.0
+        v = ((j // OutW).to(tl.float32) + 0.5) * dy - 1.0
+        bad = _base_rgb_support(Masks, Objects, IgnIn, bt // T, tl.load(Source + bt), m, fl, u, v,
+                                dx, dy, H, W, PackedW, K, T, True, BLOCK)
+        _mark_ignored(Ignore, Dist, bt * area + j, (j < area) & (bad != 0))
+
+
+@triton.jit
+def _ignore_donor_occlusion(IgnIn, Source, SrcB, Effective, Flags, Boxes, Ignore, Dist,
+                             H, W, PackedW, OutH, OutW, T, BLOCK: tl.constexpr):
+    bt, split = tl.program_id(0), tl.program_id(1)
+    fl = tl.load(Flags + bt)
+    cut = (fl & aug._C_FLAG_ZERO_MASKS) != 0
+    if not (cut | ((fl & (aug._C_FLAG_OCC_BOX | aug._C_FLAG_OCC_BOX_SAME_BG)) == aug._C_FLAG_OCC_BOX)):
+        return
+    ob = Boxes + bt * aug._C_OCC_BOX_STRIDE
+    if cut:
+        db = tl.load(SrcB + bt)
+        dt = tl.load(Source + db * T + bt % T)
+    else:
+        if tl.load(ob + 12) <= 0.5:
+            return
+        db, dt = tl.load(ob + 4).to(tl.int32), tl.load(ob + 5).to(tl.int32)
+    area = OutH.to(tl.int64) * OutW
+    dx, dy = 2.0 / OutW.to(tl.float32), 2.0 / OutH.to(tl.float32)
+    for start in range(split * BLOCK, area, tl.num_programs(1) * BLOCK):
+        j = start + tl.arange(0, BLOCK)
+        x, y = (j % OutW).to(tl.float32), (j // OutW).to(tl.float32)
+        u, v = (x + 0.5) * dx - 1.0, (y + 0.5) * dy - 1.0
+        if cut:
+            bad = _base_rgb_support(None, None, IgnIn, db, dt, Effective + bt * 6, fl, u, v,
+                                    dx, dy, H, W, PackedW, 1, T, False, BLOCK)
+        else:
+            # The flipped donor contributes wherever the 5x5 footprint
+            # intersects the inclusive box, including its outer two rows.
+            live = ((x + 2 >= tl.load(ob + 2)) & (x - 2 <= tl.load(ob + 3))
+                    & (y + 2 >= tl.load(ob)) & (y - 2 <= tl.load(ob + 1)))
+            sx = tl.load(ob + 6) * (-u) + tl.load(ob + 7) * (-v) + tl.load(ob + 8)
+            sy = tl.load(ob + 9) * (-u) + tl.load(ob + 10) * (-v) + tl.load(ob + 11)
+            ip = IgnIn + (db * T + dt).to(tl.int64) * H * PackedW
+            bad = tl.where(live, aug._sample_bit_bilinear_any_clamped_dev(ip, sx, sy, H, W, PackedW), 0)
+        _mark_ignored(Ignore, Dist, bt * area + j, (j < area) & (bad != 0))
+
+
+@triton.jit
+def _mo_coverage(OvCnt, OvMeta, bt, x, y, BLOCK: tl.constexpr):
+    covered = tl.zeros((BLOCK,), tl.int32)
+    if tl.load(OvCnt + bt) > 0:
+        ov = OvMeta + bt * aug._C_MAX_OVERLAYS * aug._C_OV_STRIDE
+        flags = tl.load(ov + 13).to(tl.int32)
+        if (flags & aug._C_OV_FLAG_IS_MO_PASTE) != 0:
+            inside = ((y >= tl.load(ov + 15)) & (y <= tl.load(ov + 16))
+                      & (x >= tl.load(ov + 17)) & (x <= tl.load(ov + 18)))
+            covered = tl.where(inside | ((flags & aug._C_OV_FLAG_HAS_BBOX) == 0), 1, 0)
+    return covered
+
+
+@triton.jit
+def _ignore_sweep_texture(Masks, IgnIn, Source, Effective, Flags, Boxes, Objects, OvCnt, OvMeta, Ignore, Dist,
+                          H, W, PackedW, OutH, OutW, K, T, BLOCK: tl.constexpr):
+    bt, split = tl.program_id(0), tl.program_id(1)
+    fl = tl.load(Flags + bt)
+    if (fl & aug._C_FLAG_OCC_SWEEP) == 0:
+        return
+    b = bt // T
+    ob = Boxes + bt * aug._C_OCC_BOX_STRIDE
+    tex_bt = tl.where((fl & aug._C_FLAG_OCC_SWEEP_TEX_T0) != 0, b * T, bt)
+    tex_st = tl.load(Source + tex_bt)
+    tm = Effective + tex_bt * 6
+    area = OutH.to(tl.int64) * OutW
+    dx, dy = 2.0 / OutW.to(tl.float32), 2.0 / OutH.to(tl.float32)
+    tw = tl.minimum(OutW.to(tl.float32), tl.maximum(32.0, (OutW // 2).to(tl.float32)))
+    th = tl.minimum(OutH.to(tl.float32), tl.maximum(32.0, (OutH // 2).to(tl.float32)))
+    fx = tl.where((fl & aug._C_FLAG_OCC_SWEEP_FLIP_X) != 0, -1.0, 1.0)
+    fy = tl.where((fl & aug._C_FLAG_OCC_SWEEP_FLIP_Y) != 0, -1.0, 1.0)
+    for start in range(split * BLOCK, area, tl.num_programs(1) * BLOCK):
+        j = start + tl.arange(0, BLOCK)
+        x, y = (j % OutW).to(tl.float32), (j // OutW).to(tl.float32)
+        strip, dn, dt, hw, hl = aug._overlay_sweep_dev(ob, x, y)
+        if tl.max(strip.to(tl.int32), 0) != 0:
+            # ob[12:14] holds the planner's _pick_sweep_tex_origin_dev result.
+            lx = aug._reflect_coord_dev((x - tl.load(ob + 10)) * fx, tw)
+            ly = aug._reflect_coord_dev((y - tl.load(ob + 11)) * fy, th)
+            u = (tl.load(ob + 12) + lx + 0.5) * dx - 1.0
+            v = (tl.load(ob + 13) + ly + 0.5) * dy - 1.0
+            sx = tl.load(tm) * u + tl.load(tm + 1) * v + tl.load(tm + 2)
+            sy = tl.load(tm + 3) * u + tl.load(tm + 4) * v + tl.load(tm + 5)
+            bad = _rgb_support(Masks, Objects, IgnIn, b, tex_st, sx, sy, True, H, W, PackedW, K, T, BLOCK)
+            edge = strip & ((hw - dn < 1.5) | (hl - dt < 1.5))
+            if tl.max(edge.to(tl.int32), 0) != 0:
+                residual = _base_rgb_support(Masks, Objects, IgnIn, b, tl.load(Source + bt), Effective + bt * 6,
+                                             fl, (x + 0.5) * dx - 1.0, (y + 0.5) * dy - 1.0, dx, dy,
+                                             H, W, PackedW, K, T, False, BLOCK)
+                residual = residual | _mo_coverage(OvCnt, OvMeta, bt, x, y, BLOCK)
+                bad = bad | tl.where(edge, residual, 0)
+            _mark_ignored(Ignore, Dist, bt * area + j, (j < area) & strip & (bad != 0))
+
+
+@triton.jit
+def _ignore_paste_taps(Masks, IgnIn, Source, Base, Flags, Boxes, Objects, OvCnt, OvMeta, Ignore, Dist,
+                       H, W, PackedW, OutH, OutW, K, T, DOWN: tl.constexpr, BLOCK: tl.constexpr):
+    bt, split = tl.program_id(0), tl.program_id(1)
+    n = tl.load(OvCnt + bt)
+    if n == 0:
+        return
+    fl = tl.load(Flags + bt)
+    box = (fl & aug._C_FLAG_OCC_BOX) != 0
+    if IgnIn is None:
+        if not box:
+            return
+    b = bt // T
+    st = tl.load(Source + bt)
+    m = Base + bt * 6
+    plane = H.to(tl.int64) * PackedW
+    area = OutH.to(tl.int64) * OutW
+    wo, ho = OutW.to(tl.float32), OutH.to(tl.float32)
+    ws, hs = W.to(tl.float32), H.to(tl.float32)
+    dx, dy = 2.0 / wo, 2.0 / ho
+    # A single paste typically covers only a small fraction of the
+    # frame. Skip rows outside the native writer's padded bounds.
+    first = area * 0
+    limit = area
+    if n == 1:
+        ov = OvMeta + bt * aug._C_MAX_OVERLAYS * aug._C_OV_STRIDE
+        if (tl.load(ov + 13).to(tl.int32) & aug._C_OV_FLAG_HAS_BBOX) != 0:
+            first = tl.maximum(0, tl.ceil(tl.load(ov + 15)).to(tl.int64)) * OutW
+            limit = tl.minimum(OutH, tl.floor(tl.load(ov + 16)).to(tl.int64) + 1) * OutW
+    for start in range(first + split * BLOCK, limit, tl.num_programs(1) * BLOCK):
+        j = (start + tl.arange(0, BLOCK)).to(tl.int32)
+        x, y = j % OutW, j // OutW
+        u = (x.to(tl.float32) + 0.5) * dx - 1.0
+        v = (y.to(tl.float32) + 0.5) * dy - 1.0
+        live = j < limit
+        feather = tl.full((BLOCK,), False, tl.int1)
+        if box:
+            ob = Boxes + bt * aug._C_OCC_BOX_STRIDE
+            if tl.load(ob + 12) > 0.5:
+                inside = ((x >= tl.load(ob + 2)) & (x <= tl.load(ob + 3))
+                          & (y >= tl.load(ob)) & (y <= tl.load(ob + 1)))
+                opaque = ((x - 2 >= tl.load(ob + 2)) & (x + 2 <= tl.load(ob + 3))
+                          & (y - 2 >= tl.load(ob)) & (y + 2 <= tl.load(ob + 1)))
+                live &= ~opaque
+                feather = inside & ~opaque
+        residual = tl.zeros((BLOCK,), tl.int32)
+        if IgnIn is not None:
+            residual = _base_rgb_support(None, None, IgnIn, b, st, m, fl, u, v, dx, dy,
+                                         H, W, PackedW, K, T, False, BLOCK)
+        pasted = tl.zeros((BLOCK,), tl.int32)
+        for oi in range(0, n):
+            ov = OvMeta + (bt * aug._C_MAX_OVERLAYS + oi) * aug._C_OV_STRIDE
+            db = tl.load(ov + 6).to(tl.int32)
+            dt = tl.load(ov + 7).to(tl.int32)
+            dk = tl.load(ov + 8).to(tl.int32)
+            a, c, tx = tl.load(ov), tl.load(ov + 1), tl.load(ov + 2)
+            d, e, ty = tl.load(ov + 3), tl.load(ov + 4), tl.load(ov + 5)
+            hit = tl.zeros((BLOCK,), tl.int32)
+            if IgnIn is not None:
+                ip = IgnIn + (db * T + dt) * plane
+                hit = aug._sample_bit_bilinear_any_clamped_dev(ip, a*u + c*v + tx, d*u + e*v + ty, H, W, PackedW)
+            if tl.max((live & (feather | ((hit | residual) != 0))).to(tl.int32), 0) != 0:
+                jx, jy = (ws / wo) * a, (hs / wo) * d
+                kx, ky = (ws / ho) * c, (hs / ho) * e
+                wide = tl.maximum(tl.sqrt(jx*jx + jy*jy), tl.sqrt(kx*kx + ky*ky)) > 1.15
+                mp = Masks + ((db * K + dk) * T + dt) * plane
+                guard = tl.zeros((BLOCK,), tl.int32)
+                if (tl.load(ov + 13).to(tl.int32) & aug._C_OV_FLAG_T0_GUARD) != 0:
+                    guard = aug._overlay_guard_dev(
+                        Masks, Objects, b, st, K*T*plane, T*plane, plane,
+                        tl.load(m), tl.load(m+1), tl.load(m+2), tl.load(m+3), tl.load(m+4), tl.load(m+5),
+                        u, v, dx, dy, x, y, H, W, PackedW, OutH, OutW, K,
+                        (fl & aug._C_FLAG_MASK_2X2_OR) != 0, DOWN, BLOCK, 2)
+                count = tl.zeros((BLOCK,), tl.int32)
+                for tap in range(9):
+                    ox, oy = tap % 3 - 1, tap // 3 - 1
+                    nu, nv = u + tl.cast(ox, tl.float32)*dx, v + tl.cast(oy, tl.float32)*dy
+                    nx, ny = a*nu + c*nv + tx, d*nu + e*nv + ty
+                    fg = aug._sample_bit_mode_dev(mp, nx, ny, H, W, PackedW, DOWN, wide)
+                    if IgnIn is not None:
+                        ig = aug._sample_bit_mode_dev(ip, nx, ny, H, W, PackedW, DOWN, wide)
+                        fg = tl.where(ig == 0, fg, 0)
+                    inside = (x+ox >= 0) & (x+ox < OutW) & (y+oy >= 0) & (y+oy < OutH)
+                    blocked = (guard & (0x1CE7 << ((oy+1)*5 + ox+1))) != 0
+                    count += tl.where(inside & ~blocked, fg, 0)
+                # Only 9/9 replaces every previous contribution. A later
+                # box also clears native soft-ring ignore on its inner edge.
+                residual = tl.where(count < 9, residual, 0) | tl.where(count > 0, hit, 0)
+                residual |= tl.where(feather & (count > 0) & (count < 7), 1, 0)
+                pasted |= tl.where(count > 0, 1, 0)
+        _mark_ignored(Ignore, Dist, bt * area + j, live & ((residual & pasted) != 0))
+
+
+@triton.jit
+def _same_frame_rgb(Rgb, Source, Right, Rec, Out, T, C, N, BLOCK: tl.constexpr):
+    candidate, split = tl.program_id(0), tl.program_id(1)
+    splits = tl.num_programs(1)
+    out = Out + candidate * splits + split
+    right_frame = tl.load(Right + candidate)
+    if right_frame < 0:
+        tl.store(out, 0)
+        return
+    bt = candidate // C
+    b = bt // T
+    if Rec is not None:
+        rec = tl.load(Rec + b)
+        if (rec != 0) & (rec == tl.load(Rec + right_frame // T)):
+            tl.store(out, 1)
+            return
+    left_frame = b * T + tl.load(Source + bt)
+    left = Rgb + left_frame.to(tl.int64) * N
+    right = Rgb + right_frame.to(tl.int64) * N
+    start = split.to(tl.int64) * BLOCK
+    diff = tl.full((), 0, tl.int32)
+    while (start < N) & (diff == 0):
+        idx = start + tl.arange(0, BLOCK)
+        a = tl.load(left + idx, idx < N, other=0)
+        d = tl.load(right + idx, idx < N, other=0)
+        diff = tl.max((a != d).to(tl.int32), 0)
+        start += splits * BLOCK
+    tl.store(out, diff == 0)
+
+
+def _same_donor_overlays(sc, rows, donor, t, k, oh, ow, surviving_new):
+    b = len(rows)
+    oi = torch.arange(aug.MAX_OVERLAYS, device=rows.device)
+    live = oi[None, None, :] < sc.ov_cnt.reshape(-1)[:b * t].reshape(b, t, 1)
+    n = b * t * aug.MAX_OVERLAYS * aug.OV_STRIDE
+    meta = sc.ov_meta.reshape(-1)[:n].reshape(b, t, aug.MAX_OVERLAYS, aug.OV_STRIDE)
+    flags = meta[..., 13].to(torch.int32)
+    db = meta[..., 6].to(torch.int32)
+    has_bbox = (flags & aug.OV_FLAG_HAS_BBOX) != 0
+    # Native tiles use inclusive pixel coordinates, clipped at W_o - 1.
+    y0, y1, x0, x1 = meta[..., 15:19].unbind(-1)
+    nonempty = ~has_bbox | ((y1 >= y0) & (x1 >= x0) & (y1 >= 0) & (x1 >= 0)
+                            & (y0 <= oh - 1) & (x0 <= ow - 1))
+    dt = meta[..., 7].to(torch.int32)
+    if getattr(sc, "stats_i", None) is not None:
+        # Unused metadata slots may carry arbitrary indices from a larger draw.
+        dk = meta[..., 8].to(torch.int32)
+        src = (db.clamp(0, b-1) * k + dk.clamp(0, k-1)) * t + dt.clamp(0, t-1)
+        nonempty &= sc.stats_i.reshape(-1, 7)[src.long(), 0] > 0
+    active = live & nonempty & (db == donor[:, None, None])
+    if surviving_new is not None:
+        # PR-2K can discard the prompt slot after the RGB writer ran.
+        dst = meta[..., 12].long()
+        labeled = surviving_new.gather(1, dst.flatten(1).clamp(0, k-1)).view_as(dst)
+        active &= ~(((flags & aug.OV_FLAG_IS_MO_PASTE) != 0) & (dst >= 0) & (dst < k) & labeled)
+    return torch.where(active, db * t + dt, -1)
+
+
+def _live_donor_box(sc, b, t):
+    # At B=1 only legacy boxes read self. Exempt intentional self-clones.
+    fl = sc.flags.reshape(-1)[:b * t].reshape(b, t)
+    box = ((fl & aug.FLAG_OCC_BOX) != 0) & ((fl & aug.FLAG_OCC_BOX_SAME_BG) == 0)
+    ob = getattr(sc, "occ_box", None)
+    if ob is not None:
+        ob = ob.reshape(-1)[:b * t * aug.OCC_BOX_STRIDE].reshape(b, t, aug.OCC_BOX_STRIDE)
+        box &= ob[..., 12] > .5
+    return box, ob, fl
+
+
+def _donor_occluders(sc, rows, donor, t, k, oh, ow, surviving_new):
+    # Packed source-frame numbers, -1 for inactive candidates. Cutaway
+    # and box are mutually exclusive, overlays can use different times.
+    b = len(rows)
+    box, ob, fl = _live_donor_box(sc, b, t)
+    sb = sc.src_b.reshape(-1)[:b * t].reshape(b, t)
+    source = sc.t_src.reshape(-1)[:b * t].reshape(b, t)
+    cutaway = ((fl & aug.FLAG_ZERO_MASKS) != 0) & (sb == donor[:, None])
+    dt = source.gather(0, sb.long())
+    primary = torch.where(cutaway, sb * t + dt, -1)
+    if ob is not None:
+        db = ob[..., 4].to(torch.int32)
+        primary = torch.where(box & (db == donor[:, None]), db * t + ob[..., 5].to(torch.int32), primary)
+    primary = primary.unsqueeze(-1)
+    if getattr(sc, "ov_meta", None) is None:
+        return primary
+    return torch.cat((primary, _same_donor_overlays(sc, rows, donor, t, k, oh, ow, surviving_new)), -1)
+
+
+@triton.jit
+def _pasted_visibility(Masks, IgnPtr, Stats, OvCnt, OvMeta, NewSlot, Present, NotVoid, Lost,
+                       H, W, PackedW, OutH, OutW, K: tl.constexpr, T: tl.constexpr,
+                       DOWN: tl.constexpr, HAS_IGN_IN: tl.constexpr, BLOCK: tl.constexpr):
+    # Replay only the donor core before intentional occlusion. Native slots
+    # and the guarded prompt need no overlay or source loads.
+    row, split = tl.program_id(0), tl.program_id(1)
+    splits = tl.num_programs(1)
+    out = Lost + row * splits + split
+    bt, k = row // K, row % K
+    b = bt // T
+    t = bt - b * T
+    if (t == 0) | (~tl.load(NewSlot + b * K + k)):
+        tl.store(out, 0)
+        return
+    count = tl.load(OvCnt + bt)
+    if tl.load(Present + row) | (~tl.load(NotVoid + bt)) | (count <= 0):
+        tl.store(out, 0)
+        return
+
+    overlays = OvMeta + bt * aug._C_MAX_OVERLAYS * aug._C_OV_STRIDE
+    index = tl.full((), -1, tl.int32)
+    for oi in range(0, tl.minimum(count, aug._C_MAX_OVERLAYS)):
+        entry = overlays + oi * aug._C_OV_STRIDE
+        flags = tl.load(entry + 13).to(tl.int32)
+        target = tl.load(entry + 12).to(tl.int32)
+        index = tl.where(((flags & aug._C_OV_FLAG_IS_MO_PASTE) != 0) & (target == k), oi, index)
+    if index < 0:
+        tl.store(out, 0)
+        return
+    ov = overlays + index * aug._C_OV_STRIDE
+    db = tl.load(ov + 6).to(tl.int32)
+    dt = tl.load(ov + 7).to(tl.int32)
+    dk = tl.load(ov + 8).to(tl.int32)
+    src = (db * K + dk) * T + dt
+    if tl.load(Stats + src * 7) <= 0:
+        tl.store(out, 0)
+        return
+
+    plane = H.to(tl.int64) * PackedW
+    mp = Masks + src * plane
+    if HAS_IGN_IN:
+        ip = IgnPtr + (db * T + dt) * plane
+    m00, m01, m02 = tl.load(ov), tl.load(ov + 1), tl.load(ov + 2)
+    m10, m11, m12 = tl.load(ov + 3), tl.load(ov + 4), tl.load(ov + 5)
+    ws, hs = W.to(tl.float32), H.to(tl.float32)
+    wo, ho = OutW.to(tl.float32), OutH.to(tl.float32)
+    j0x, j0y = (ws / wo) * m00, (hs / wo) * m10
+    j1x, j1y = (ws / ho) * m01, (hs / ho) * m11
+    dj_step = tl.maximum(tl.sqrt(j0x*j0x + j0y*j0y), tl.sqrt(j1x*j1x + j1y*j1y))
+    donor_use_2x2 = dj_step > 1.15
+    inv_wo2, inv_ho2 = 2.0 / wo, 2.0 / ho
+    area = OutH.to(tl.int64) * OutW
+    start = split.to(tl.int64) * BLOCK
+    found = tl.full((), 0, tl.int32)
+    while (start < area) & (found == 0):
+        j = (start + tl.arange(0, BLOCK)).to(tl.int32)
+        xo, yo = j % OutW, j // OutW
+        ux = (xo.to(tl.float32) + 0.5) * inv_wo2 - 1.0
+        uy = (yo.to(tl.float32) + 0.5) * inv_ho2 - 1.0
+        dm_sum = tl.zeros((BLOCK,), tl.int32)
+        ign_center = tl.zeros((BLOCK,), tl.int32)
+        # Accumulate one tap at a time. At t >= 1 there is no prompt guard.
+        for tap in range(9):
+            dx, dy = tap % 3 - 1, tap // 3 - 1
+            nx = ux + tl.cast(dx, tl.float32) * inv_wo2
+            ny = uy + tl.cast(dy, tl.float32) * inv_ho2
+            inside = (xo + dx >= 0) & (xo + dx < OutW) & (yo + dy >= 0) & (yo + dy < OutH)
+            sx = m00 * nx + m01 * ny + m02
+            sy = m10 * nx + m11 * ny + m12
+            bit = aug._sample_bit_mode_dev(mp, sx, sy, H, W, PackedW, DOWN, donor_use_2x2)
+            if HAS_IGN_IN:
+                ig = aug._sample_bit_mode_dev(ip, sx, sy, H, W, PackedW, DOWN, donor_use_2x2)
+                ign_center = tl.where(tap == 4, ig, ign_center)
+                bit = tl.where(ig != 0, 0, bit)
+            dm_sum += tl.where(inside, bit, 0)
+        core = (j < area) & (dm_sum >= 7) & (ign_center == 0)
+        found = tl.max(core.to(tl.int32), 0)
+        start += splits * BLOCK
+    tl.store(out, found == 0)
+
+
 # Absence, sweep and donor plans can depend on annotations elsewhere in
 # the clip. Keep the prompt-conditioned spatial warp and per-frame photo
 # transforms, with no change to the single-chunk augmentation schedule.
@@ -550,40 +1164,352 @@ _BASE_WARP = dict(occ_aug_prob=0., b1_longstride_prob=0., b1_occ_prob=0.,
 _BASE_TRITON = dict(_BASE_WARP, occluder_sweep_prob=0., b1_mo_paste_prob=0.)
 
 
-def _augment_cpu(rgb, masks, valid, ignore=None, **kwargs):
+# Observe the pinned eager implementation through private bindings, never
+# patching torch or PR-2K in another consumer. Only RGB selections following
+# feathering matter. Mask/ignore selections reuse the same predicates.
+_cpu_native = data.gpu_vos_augment
+
+
+def _cpu_donor_frames(rgb, masks, valid, ignore, initial, no_photo_kw, result):
+    b, t = valid.shape
+    b1 = no_photo_kw.get("b1_longstride_prob", 0.) > 0.
+    pastes = []
+    if b > 1 and no_photo_kw.get("copy_paste_prob", 0.) > 0.:
+        pastes.append("copy")
+    if no_photo_kw.get("hard_distractor_prob", 0.) > 0.:
+        pastes.append("twin")
+    if b > 1 and b1:
+        pastes.append("distinct")
+    plan = {}
+    selections = []
+    grids = {}
+    pan_fill = None
+
+    def sample(x, grid, **kw):
+        # Each paste samples RGB just before its mask and feather pool.
+        # The only bilinear read after the M1 pool is the M2 pan.
+        if kw["mode"] == "bilinear":
+            grids["pan" if "sweep" in plan else "latest"] = grid
+        return data.F.grid_sample(x, grid, **kw)
+
+    def feather(x, kernel_size, **kw):
+        alpha = data.F.avg_pool2d(x, kernel_size, **kw)
+        if kernel_size == 5:
+            name = "box"
+        elif "box" in plan:
+            name = "sweep"
+        else:
+            name = pastes.pop(0)
+        if name != "box":
+            grids[name] = grids.pop("latest")
+        plan[name] = alpha.view(b, t, *alpha.shape[-2:])
+        selections.clear()
+        return alpha
+
+    def select(cond, yes, no):
+        nonlocal pan_fill
+        # The native mean-fill mask already accounts for B1 skips and
+        # per-row overrides. It is the only spatial RGB selection here.
+        if "pan" in grids and cond.shape == (b, t, 1, h, w) and no.shape[2] == 3:
+            pan_fill = cond[:, :, 0]
+        if plan and yes.ndim == 5 and yes.shape[1:3] == (t, 3) and cond.shape[-2:] == (1, 1):
+            # The first RGB selection after each Step 4 pool enables that
+            # paste. After the sweep pool PR-2K selects pan, same-bg, M2,
+            # M1, then the per-frame run (nested where evaluates inside out).
+            selections.append(cond.reshape(b, -1))
+            if "box" not in plan and len(selections) == 1:
+                name = next(reversed(plan))
+                plan[name] = plan[name] * cond.reshape(b, 1, 1, 1)
+        return torch.where(cond, yes, no)
+
+    observe = g65.g62._bind(_cpu_native, F=_Overlay(data.F, avg_pool2d=feather, grid_sample=sample),
+                            torch=_Overlay(torch, where=select))
+
+    def replay(x, *, pre=False, base=False, run=_cpu_native):
+        kw = dict(no_photo_kw, generator=torch.Generator().set_state(initial), dtype=torch.float32)
+        if base:
+            kw.update(copy_paste_prob=0., hard_distractor_prob=0., b1_dist_paste_prob=0.)
+        if pre:
+            kw.update(occ_aug_prob=0., b1_occ_prob=0.)
+            if b1 and kw.get("probs_tensor") is not None:
+                kw["probs_tensor"] = kw["probs_tensor"].clone()
+                kw["probs_tensor"][4] = 0.
+                if kw["probs_tensor"].numel() >= 22:
+                    kw["probs_tensor"][20] = 0.
+                    if base:
+                        kw["probs_tensor"][21] = 0.
+        return run(x, masks, valid, ignore, **kw)
+
+    h, w = result[1].shape[-2:]
+    replay(rgb, run=observe)
+
+    def sampled(src, name, padding="zeros", mode="bilinear"):
+        # A positive weight at any contributing tap carries provenance,
+        # even when interpolation happens to reproduce the original RGB.
+        return data.F.grid_sample(src.float().reshape(b*t, 1, h, w), grids[name],
+                                  mode=mode, padding_mode=padding, align_corners=False).view(b, t, h, w)
+
+    step5 = torch.zeros_like(valid)
+    fallback = torch.zeros_like(valid)
+    contaminated = torch.zeros_like(valid)
+    # PR-2K feathers the donor RGB independently of its ignore plane.
+    # Carry ignored support through the same grids, including indirect
+    # contributions via the twin and the second distinct-clip paste.
+    ignored = residual = None
+    if ignore is not None and ignore.any():
+        # Feed provenance through the native RGB path, including resize,
+        # keep_warp, flips and per-row padding. Mean fill carries no source.
+        def identity_norm(*args):
+            return 0., 1.
+
+        warp = g65.g62._bind(_cpu_native, _get_imagenet_norm=identity_norm, _get_rgb_norm=identity_norm)
+        support_rgb = ignore.unsqueeze(-1).expand_as(rgb) if ignore.ndim == 4 else ignore.expand_as(rgb)
+        ignored = replay(support_rgb, pre=True, base=True, run=warp)[0][:, :, 0] > 0
+        for name in ("copy", "twin", "distinct"):
+            if name in plan:
+                alpha = plan[name]
+                donor = ignored if name == "twin" else ignored.roll(-1, 0)
+                incoming = (alpha > 0) & (sampled(donor, name) > 0)
+                contaminated |= incoming.any((-2, -1))
+                # Only a fractional paste can clear a still-visible recipient.
+                partial = ignored & (alpha > 0) & (alpha < 1)
+                residual = partial if residual is None else (partial | (residual & (alpha < 1)))
+                ignored = (ignored & (alpha < 1)) | incoming
+    if "box" in plan:
+        _, pre_masks, _, pre_ignore, *_ = replay(rgb, pre=True)
+        foreground = pre_masks[:, :, 0] > .5
+        if ignored is None and pre_ignore is not None:
+            ignored = pre_ignore[:, :, 0]
+        support = foreground if ignored is None else foreground | ignored
+        box = plan["box"]
+        if "sweep" in plan:
+            pan, same_bg, m2, m1, active = selections
+            boxes = active & ~(m1 | m2)
+            background = boxes & same_bg
+            if background.any():
+                rolled = support[background].roll((max(1, h // 3), max(1, w // 3)), (-2, -1))
+                contaminated[background] |= (rolled & (box[background] > 0)).any((-2, -1))
+            pans = active & m2 & pan
+            if pans.any() and not no_photo_kw.get("zoom_out_mean_pad", False):
+                padded = sampled(support, "pan", "border" if b1 else "reflection") > sampled(support, "pan")
+                exposed = padded & (sampled(support, "pan", mode="nearest") == 0)
+                if pan_fill is not None:
+                    exposed &= ~pan_fill
+                contaminated |= pans & exposed.any((-2, -1))
+            sweep = active & m1 & (plan["sweep"] > 0).any((-2, -1))
+            fallback = sweep & (pre_masks.sum((2, 3, 4)).roll(-1, 0) <= .5)
+            cut = active & m2 & ~pan
+            donor_box = boxes & ~same_bg
+            step5 = sweep | cut
+        else:
+            boxes = donor_box = selections[0]
+        step5 |= donor_box & (box > 0).any((-2, -1))
+        # PR-2K zeros the entire mask and ignore plane for boxes, even
+        # where a clipped feather leaves part of the original RGB visible.
+        partial = boxes[..., None, None] & (box < 1. - 1e-5)
+        erased = foreground & (result[1][:, :, 0] <= .5)
+        contaminated |= (partial & erased & (box > 0)).any((-2, -1))
+        if pre_ignore is not None:
+            result[3][:, :, 0] |= partial & pre_ignore[:, :, 0]
+    if residual is not None:
+        # Carry the residual through the final occluder before restoring it.
+        if "box" in plan:
+            residual &= ~boxes[..., None, None] | partial
+            if "sweep" in plan:
+                residual &= ~(cut[..., None, None] | (sweep[..., None, None] & (plan["sweep"] >= 1)))
+                if pans.any():
+                    pad = "border" if b1 or no_photo_kw.get("zoom_out_mean_pad") else "reflection"
+                    moved = sampled(residual, "pan", pad) > 0
+                    if pan_fill is not None:
+                        moved &= ~pan_fill
+                    residual = torch.where(pans[..., None, None], moved, residual)
+        result[3][:, :, 0] |= residual
+        if len(result) > 4 and result[4] is not None:
+            result[4][:, :, 0].masked_fill_(residual, 0)
+    if b == 1:
+        return step5 | contaminated, ()
+
+    # Step 4 reads the next row twice. The second donor already includes
+    # the first paste (possibly resampled by the intervening self-clone).
+    layers = []
+    if "copy" in plan:
+        copied = plan["copy"] > 0
+        if "twin" in plan:
+            twin = plan["twin"]
+            copied = (copied & (twin < 1)) | ((twin > 0) & (sampled(copied, "twin") > 0))
+        layers.append(copied)
+    if "distinct" in plan:
+        distinct = plan["distinct"]
+        if layers:
+            layers = [(copied & (distinct < 1)) | (distinct > 0),
+                      (distinct > 0) & (sampled(copied.roll(-1, 0), "distinct") > 0)]
+        else:
+            layers.append(distinct > 0)
+
+    # Carry each hop separately through Step 5, including M1's t=0 fallback.
+    dependencies = []
+    veto = contaminated
+
+    def check(hop, used, at_prompt=False):
+        if not used.any():
+            return
+        while len(dependencies) < hop:
+            dependencies.append(torch.zeros_like(valid))
+        dependencies[hop-1] |= used
+        for row, time in used.nonzero().tolist():
+            donor = (row + hop) % b
+            dt = 0 if at_prompt and fallback[row, time] else time
+            if donor == row or not valid[donor, dt] or torch.equal(rgb[row, time], rgb[donor, dt]):
+                veto[row, time] = True
+
+    def step5_reads(layer):
+        donor = layer.roll(-1, 0)
+        used = donor_box & (donor.flip((-2, -1)) & (box > 0)).any((-2, -1))
+        if "sweep" in plan:
+            used |= cut & donor.any((-2, -1))
+            if sweep.any():
+                src = torch.where(fallback[..., None, None], donor[:, :1], donor)
+                used |= sweep & ((sampled(src, "sweep") > 0) & (plan["sweep"] > 0)).any((-2, -1))
+        return used
+
+    check(1, step5, at_prompt=True)
+    if step5.any() and ignored is not None:
+        veto |= step5_reads(ignored)
+    for hop, layer in enumerate(layers, 1):
+        check(hop, layer.any((-2, -1)))
+        if step5.any():
+            check(hop + 1, step5_reads(layer), at_prompt=True)
+    return veto, dependencies
+
+
+def _augment_cpu(rgb, masks, valid, ignore=None, *, rollout_aug: bool = False, void_out=None, **kwargs):
+    if type(rollout_aug) is not bool:
+        raise TypeError("rollout_aug must be bool")
     rollout = rgb.size(1) > 16
     if rollout:
         _check_probs(kwargs)
-        kwargs.update(_BASE_WARP)
-    else:
-        initial = kwargs["generator"].get_state()
+        for key in _CHRONOLOGY_PROBS:
+            kwargs.setdefault(key, 0.)
+        if not rollout_aug:
+            kwargs.update(_BASE_WARP)
+    if not rollout or rollout_aug:
+        generator = kwargs.get("generator")
+        initial = generator.get_state() if generator is not None else torch.get_rng_state()
+    guarded = rollout and rollout_aug
+    all_ign = None
+    if guarded and ignore is not None:
+        all_ign = ignore.bool().flatten(2).all(-1)
+        valid = valid & ~all_ign
+    extra_void = all_ign
     result = data.gpu_vos_augment(rgb, masks, valid, ignore, **kwargs)
-    lost = masks.bool().any((-2, -1)) & ~result[1].bool().any((2, 3, 4))
-    if not rollout and kwargs.get("training", True) and lost.any():
-        # Only T16 has intentional overlays to distinguish from warp loss.
-        kwargs.update(generator=torch.Generator().set_state(initial), occ_aug_prob=0., b1_occ_prob=0.,
-                      b1_dist_paste_prob=0., copy_paste_prob=0., hard_distractor_prob=0.)
-        base = data.gpu_vos_augment(rgb, masks, valid, ignore, **kwargs)[1]
-        lost &= ~base.bool().any((2, 3, 4))
+    empty = ~result[1].bool().any((2, 3, 4))
+    lost = masks.bool().any((-2, -1)) & empty
+    if (not rollout or rollout_aug) and kwargs.get("training", True):
+        no_photo_kw = dict(kwargs, generator=torch.Generator().set_state(initial), color_jitter_prob=0.,
+                           frame_photo_drift_prob=0., frame_blur_prob=0.)
+        if guarded and (kwargs.get("occ_aug_prob", 0.) > 0. or kwargs.get("b1_longstride_prob", 0.) > 0.
+                        or (ignore is not None and kwargs.get("hard_distractor_prob", 0.) > 0.)
+                        or (len(rgb) > 1 and kwargs.get("copy_paste_prob", 0.) > 0.)):
+            veto, dependencies = _cpu_donor_frames(rgb, masks, valid, ignore, initial, no_photo_kw, result)
+            if void_out is not None and len(rgb) > 1:
+                void_out["dependencies"] = dependencies
+            extra_void = veto if extra_void is None else (extra_void | veto)
+        if lost.any():
+            # Only spatial disappearance requires a separate overlay-free warp.
+            base_kw = dict(no_photo_kw, generator=torch.Generator().set_state(initial),
+                           occ_aug_prob=0., b1_occ_prob=0., b1_dist_paste_prob=0.,
+                           copy_paste_prob=0., hard_distractor_prob=0.)
+            base_masks = data.gpu_vos_augment(rgb, masks, valid, ignore, **base_kw)[1]
+            lost &= ~base_masks.bool().any((2, 3, 4))
+    if extra_void is not None:
+        # valid_out can alias the input validity on an identity warp.
+        result = (*result[:2], result[2] & ~extra_void, *result[3:])
+        if all_ign is not None and result[3] is not None:
+            result[3].logical_or_(all_ign[..., None, None, None])
+        if len(result) > 4 and result[4] is not None:
+            result[4].masked_fill_(extra_void[..., None, None, None], 0)
+        lost &= ~extra_void
+        if void_out is not None:
+            void_out["void"] = extra_void
     return result, lost
 
 
 def _cpu_batch(prefetcher):
     vanished = None
+    flags = {}
 
     def augment(*args, **kwargs):
         nonlocal vanished
-        result, vanished = _augment_cpu(*args, **kwargs)
+        flags.clear()
+        result, vanished = _augment_cpu(*args, rollout_aug=getattr(prefetcher, "_rollout_aug", False),
+                                        void_out=flags, **kwargs)
         return result
 
     next_batch = g65.g62._bind(data.AsyncVOSBatchPrefetcher.next_batch, gpu_vos_augment=augment)
     batch = next_batch(prefetcher)
     batch.target_vanished = vanished
+    if "void" in flags:
+        extra = flags["void"]
+        # Native CPU augmentation receives no IDs. Resolve after stacking,
+        # once the native call returns the IDs for the committed draw.
+        if flags.get("dependencies") and _uses_table(batch.frames.size(1), prefetcher._rollout_aug):
+            batch.packed_void, rec = prefetcher._reads._resolve(batch.dataset_ids >> 32, with_rec=True)
+            for hop, used in enumerate(flags["dependencies"], 1):
+                extra |= used & ((rec != 0) & (rec == rec.roll(-hop)))[:, None]
+        batch.rollout_mo_void = extra
     return batch
 
 
+def _fully_ignored(packed, width):
+    full, rem = divmod(width, 8)
+    # all() over an empty byte range is true, including for widths below 8.
+    ignored = (packed[..., :full] == 255).all(dim=(-2, -1))
+    if rem:
+        tail = (1 << rem) - 1
+        ignored &= ((packed[..., full] & tail) == tail).all(dim=-1)
+    return ignored
+
+
+def _with_occ_min_frames(run, minimum):
+    # PR-2K forwards only occ_max_frames to its locally imported Triton
+    # function. Bind the missing keyword privately for this prefetcher.
+    def forward(*args, **kwargs):
+        return aug.vos_aug_triton_forward(*args, occ_min_frames=minimum, **kwargs)
+
+    provider = _Overlay(aug, vos_aug_triton_forward=forward)
+
+    def local_import(name, *args, **kwargs):
+        if name == aug.__name__:
+            return provider
+        return __import__(name, *args, **kwargs)
+
+    return g65.g62._bind(run, __builtins__=dict(run.__builtins__, __import__=local_import))
+
+
 class _GuardedPrefetcher(data.AsyncVOSBatchPrefetcher):
-    def __init__(self, loader, device, *, fadvise_lookahead=_LOOKAHEAD, use_posix_fadvise=True, **kwargs):
+    def __init__(self, loader, device, *, fadvise_lookahead=_LOOKAHEAD, use_posix_fadvise=True,
+                 rollout_aug: bool = False, **kwargs):
+        if type(rollout_aug) is not bool:
+            raise TypeError("rollout_aug must be bool")
+        self._rollout_aug = rollout_aug
+        aug_kwargs = dict(kwargs.get("aug_kwargs") or {})
+        minimum = _normalize_occ_min_frames(kwargs, aug_kwargs)
+        kwargs["aug_kwargs"] = aug_kwargs
+        target_t = int(kwargs.get("target_t_len") or 0)
+        effective_t = target_t if target_t > 0 else loader.dataset.t_len
+        k = kwargs.get("multi_obj_k")
+        k = int(getattr(loader, "multi_obj_k", 1) if k is None else k)
+        _check_rollout_backend(rollout_aug, effective_t, loader, device, kwargs, k)
+        _check_occ_min_backend(minimum, loader, device, kwargs, k)
+        if rollout_aug and effective_t > 16:
+            _check_probs(kwargs)
+            _check_probs(aug_kwargs)
+            for key in _CHRONOLOGY_PROBS:
+                if kwargs.get(key) is None and aug_kwargs.get(key) is None:
+                    kwargs[key] = 0.
+        if minimum is not None and torch.device(device).type == "cuda":
+            self._run_with_minimum = _with_occ_min_frames(
+                data.AsyncVOSBatchPrefetcher._run_gpu_aug_from_tensors, minimum)
         enabled = use_posix_fadvise and hasattr(os, "POSIX_FADV_WILLNEED")
         self._advice = _ReadAhead(fadvise_lookahead)
         if not enabled:
@@ -593,50 +1519,128 @@ class _GuardedPrefetcher(data.AsyncVOSBatchPrefetcher):
                    int(kwargs.get("max_batch_size") or 0))
         depth = max(2, kwargs.get("n_slots", 12)) + max(1, kwargs.get("gpu_queue_depth", 3)) + 2
         self._pattern_depth = depth
-        self._reads = _ResolvedReads(loader, self._advice, rows * depth)
+        self._reads = _ResolvedReads(loader, self._advice, rows * depth, rollout_aug=rollout_aug)
         super().__init__(loader, device, fadvise_lookahead=fadvise_lookahead,
                          use_posix_fadvise=use_posix_fadvise, **kwargs)
         # Native code clamps this to >=1 even when advice is disabled.
         self._fadvise_lookahead = fadvise_lookahead
-        self._has_void_metadata = any(ds is not None and ds._unknown_void_local is not None
-                                      for ds in (loader.dataset, self._long_window_dataset))
-        if self._has_void_metadata and self._b1_skip_ds_lut is not None:
+        self._has_recording_ids = rollout_aug and effective_t > 16
+        self._has_void_metadata = any(
+            ds is not None and ds._unknown_void_local is not None for ds in (loader.dataset, self._long_window_dataset))
+        if (self._has_void_metadata or self._has_recording_ids) and getattr(self, "_b1_skip_ds_lut", None) is not None:
             self._b1_skip_ds_lut = _SkipLookup(self._b1_skip_ds_lut)
 
     def _fill_one_slot_sync_locked(self, slot_idx):
         # Suppress the native loop over unsubstituted indices, including its
         # MADV fallback at lookahead=0. Leave the caller's loader unchanged.
-        loader = _Overlay(self.loader, peek_upcoming_indices=lambda depth: (), fill_host_buffers=self._reads.fill)
+        def fill(*args, **kwargs):
+            return self._reads.fill(*args, host_slot=self._slots[slot_idx], **kwargs)
+
+        loader = _Overlay(self.loader, peek_upcoming_indices=lambda depth: (), fill_host_buffers=fill)
         return data.AsyncVOSBatchPrefetcher._fill_one_slot_sync_locked(_Overlay(self, loader=loader), slot_idx)
 
+    def _pop_ready_item(self, *, block):
+        return self._retain_slot(super()._pop_ready_item(block=block))
+
+    def _retain_slot(self, item):
+        draw = getattr(self._reads.local, "draw", None)
+        if item is not None and draw is not None:
+            slot = self._slots[item]
+            if hasattr(slot, "metadata_rows"):
+                rows, staged = draw
+                rows.append(slot.metadata_rows)
+                if staged:
+                    # Stacked H2D keeps only the final loader state. Attach
+                    # all reservations outside its serialized dictionary.
+                    state = _StagedState(slot.loader_state_after)
+                    state.metadata_rows = rows
+                    slot.loader_state_after = state
+        return item
+
+    def _stage_h2d_slot(self, **kwargs):
+        with self._reads.draw(staged=True):
+            return super()._stage_h2d_slot(**kwargs)
+
+    def _build_gpu_batch_async(self, **kwargs):
+        with self._reads.draw():
+            return super()._build_gpu_batch_async(**kwargs)
+
     def next_batch(self):
-        batch = super().next_batch() if self.is_cuda else _cpu_batch(self)
-        if not self._has_void_metadata:
+        if not self.is_cuda and hasattr(self, "_reads"):
+            with self._reads.draw():
+                return self._finish_batch(_cpu_batch(self))
+        return self._finish_batch(super().next_batch() if self.is_cuda else _cpu_batch(self))
+
+    def _finish_batch(self, batch):
+        mo_void = getattr(batch, "rollout_mo_void", None)
+        t = batch.frames.size(1)
+        rollout_aug = getattr(self, "_rollout_aug", False)
+        if not self._has_void_metadata and not getattr(self, "_has_recording_ids", False):
+            if mo_void is not None:
+                batch.unknown_void_frames = mo_void
+                if not self.is_cuda and t > 16 and rollout_aug:
+                    self._clear_void(batch, mo_void)
             return batch
         ids = batch.dataset_ids
-        t = batch.frames.size(1)
         packed = ids >> 32
-        if t > 32:
+        if _uses_table(t, rollout_aug):
             # A signed int64 carries the high bit of frame 63 unchanged.
-            packed = batch.packed_void if self.is_cuda else self._reads._resolve(packed)
+            packed = batch.packed_void if hasattr(batch, "packed_void") else self._reads._resolve(packed)
         bits = torch.arange(t, device=ids.device)
-        batch.unknown_void_frames = ((packed[:, None] >> bits) & 1).bool()
+        void = ((packed[:, None] >> bits) & 1).bool()
+        batch.unknown_void_frames = void if mo_void is None else (void | mo_void)
         batch.dataset_ids = ids & _ID_MASK
+        if not self.is_cuda and t > 16 and rollout_aug:
+            self._clear_void(batch, batch.unknown_void_frames)
         return batch
+
+    def _effective_t_len(self):
+        return int(getattr(self, "_target_t_len", None) or getattr(self, "_slot_t_len", None)
+                   or self.loader.dataset.t_len)
+
+    def set_aug_probs(self, *args, **kwargs):
+        if getattr(self, "_rollout_aug", False) and self._effective_t_len() > 16:
+            sig = inspect.signature(data.AsyncVOSBatchPrefetcher.set_aug_probs)
+            _check_probs(sig.bind_partial(self, *args, **kwargs).arguments)
+        return super().set_aug_probs(*args, **kwargs)
+
+    def set_chronology_probs(self, *args, **kwargs):
+        if getattr(self, "_rollout_aug", False) and self._effective_t_len() > 16:
+            sig = inspect.signature(data.AsyncVOSBatchPrefetcher.set_chronology_probs)
+            _check_probs(sig.bind_partial(self, *args, **kwargs).arguments)
+        return super().set_chronology_probs(*args, **kwargs)
+
+    @property
+    def _triton_aug_scratch(self):
+        return getattr(self, "_draw_scratch", None)
+
+    @_triton_aug_scratch.setter
+    def _triton_aug_scratch(self, value):
+        # Native set_batch_size flushes first, then assigns None. Serialize
+        # only the assignment. Native construction precedes RLock creation.
+        if hasattr(self, "_aug_rng_lock"):
+            with self._aug_rng_lock:
+                self._draw_scratch = value
+        else:
+            self._draw_scratch = value
 
     def set_batch_size(self, batch_size):
         if batch_size and batch_size > self._max_batch_size:
-            _check_geometry(int(batch_size), self._target_t_len, self.loader.dataset.height,
+            _check_geometry(int(batch_size), self._effective_t_len(), self.loader.dataset.height,
                             self.loader.dataset.width, self.get_target_size(), k=self.multi_obj_k)
             self._reads.grow(int(batch_size) * self._pattern_depth)
         super().set_batch_size(batch_size)
 
     def set_target_size(self, hw):
-        previous = self.get_target_size()
-        super().set_target_size(hw)
-        if self.get_target_size() != previous:
-            # A retained max_hw would give the next launch larger strides.
+        # Publish the new resolution and invalidate its predecessor together,
+        # before a fresh draw can select scratch with larger square strides.
+        target = int(hw) if hw is not None and int(hw) > 0 else None
+        with self._aug_rng_lock, self._aug_lock:
+            if target == self._target_hw:
+                return
+            self._target_hw = target
             self._triton_aug_scratch = None
+        self.flush_gpu_queue(flush_host=True, rewind_to_consumed=True)
 
     @staticmethod
     def _record_batch_stream(batch, stream):
@@ -644,6 +1648,8 @@ class _GuardedPrefetcher(data.AsyncVOSBatchPrefetcher):
         batch.target_vanished.record_stream(stream)
         if hasattr(batch, "packed_void"):
             batch.packed_void.record_stream(stream)
+        if hasattr(batch, "rollout_mo_void"):
+            batch.rollout_mo_void.record_stream(stream)
 
     def _stage_probs_to_gpu(self, values):
         # One snapshot per draw normally fits the native ring. Even if DMA
@@ -651,7 +1657,7 @@ class _GuardedPrefetcher(data.AsyncVOSBatchPrefetcher):
         # PyTorch tracks the pinned allocation until its async copy finishes.
         idx = self._probs_ring_idx
         event = self._probs_copy_events[idx]
-        if self._target_t_len > 16 and event is not None and not event.query():
+        if self._effective_t_len() > 16 and event is not None and not event.query():
             old = self._probs_host_ring[idx]
             slot = torch.empty_like(old, pin_memory=old.is_pinned())
             self._probs_host_ring[idx] = slot
@@ -664,37 +1670,229 @@ class _GuardedPrefetcher(data.AsyncVOSBatchPrefetcher):
     def _run_gpu_aug_from_tensors(self, rgb_g, masks_p_g=None, *args, **kwargs):
         # PR-2K can resize or stack additional draws after construction.
         b, t, h, w, _ = rgb_g.shape
-        _check_geometry(b, t, h, w, self.get_target_size(), k=self.multi_obj_k)
+        rollout_aug = t > 16 and getattr(self, "_rollout_aug", False)
+        uses_table = _uses_table(t, rollout_aug)
+        valid_g = args[0] if args else kwargs.get("valid_g")
+        ds_ids_g = args[4] if len(args) >= 5 else kwargs.get("ds_ids_g")
+        carries_metadata = (getattr(self, "_has_void_metadata", hasattr(self, "_reads"))
+                            or getattr(self, "_has_recording_ids", False))
+        ignore = args[1] if len(args) > 1 else kwargs.get("ignore_p_g")
+        has_ignore = bool(kwargs.get("has_ignore", False) and ignore is not None)
         # Keep the planner scratch paired with this draw until the visibility
         # check has been enqueued on the same stream.
         with self._aug_rng_lock:
-            batch, event, state = super()._run_gpu_aug_from_tensors(rgb_g, masks_p_g, *args, **kwargs)
+            _check_geometry(b, t, h, w, self.get_target_size(), k=self.multi_obj_k)
+            all_ign = _fully_ignored(ignore, w) if rollout_aug and has_ignore else None
+            packed_void = void_bt = rec = None
+            if (rollout_aug and carries_metadata and ds_ids_g is not None
+                    and (not uses_table or hasattr(self, "_reads"))):
+                packed_void = ds_ids_g >> 32
+                if uses_table:
+                    packed_void, rec = self._reads._resolve(packed_void, with_rec=True)
+                bits = torch.arange(t, device=ds_ids_g.device)
+                void_bt = ((packed_void[:, None] >> bits) & 1).bool()
+            pre_void = void_bt
+            if all_ign is not None:
+                pre_void = all_ign if void_bt is None else (void_bt | all_ign)
+            call_args = args
+            if pre_void is not None and valid_g is not None:
+                valid_in = valid_g & (~pre_void).to(valid_g.dtype)
+                if args:
+                    call_args = (valid_in, *args[1:])
+                else:
+                    kwargs["valid_g"] = valid_in
+            if rollout_aug and b > 1 and self.training and self.augment and not rgb_g.is_contiguous():
+                rgb_g = rgb_g.contiguous()  # Share PR-2K's dense NHWC input.
+            if hasattr(self, "_run_with_minimum") and (t <= 16 or rollout_aug):
+                batch, event, state = self._run_with_minimum(self, rgb_g, masks_p_g, *call_args, **kwargs)
+            else:
+                batch, event, state = super()._run_gpu_aug_from_tensors(rgb_g, masks_p_g, *call_args, **kwargs)
             if batch is None:
                 return batch, event, state
-            self._mark_vanished(batch, masks_p_g, b, t, h, w)
-            if t > 32 and getattr(self, "_has_void_metadata", True):
-                batch.packed_void = self._reads._resolve(batch.dataset_ids >> 32)
+            if all_ign is not None and getattr(batch, "ignore_pixel_mask", None) is not None:
+                batch.ignore_pixel_mask.logical_or_(all_ign[..., None, None, None])
+            sc = self._triton_aug_scratch
+            packed_ignore = ignore.contiguous() if rollout_aug and has_ignore else None
+            self._mark_vanished(batch, masks_p_g, b, t, h, w, sc, packed_ignore)
+            extra = pre_void
+            surviving_new = candidates = None
+            # Validate against the completed draw before exempting labeled
+            # overlays. The first enabled paste can arrive without a flush.
+            if (rollout_aug and self.multi_obj_k > 1 and b > 1 and valid_g is not None
+                    and getattr(batch, "valid_objects", None) is not None):
+                # Match the native draw's stage-1 threshold, including downscaling.
+                draw = getattr(self, "_last_gpu_aug_snap", None)
+                settings = draw["aug_kwargs"] if draw else getattr(self, "aug_kwargs", {})
+                min_px = int(settings.get("min_prompt_pixels", 8))
+                oh = batch.frames.size(-2)
+                if oh < h:
+                    min_px = max(1, round(min_px * (oh / h)**2))
+                surviving_new, candidates, extra = self._mask_pasted_frames(
+                    batch, valid_g, kwargs.get("obj_valid_g"), pre_void, sc, min_px)
+            if rollout_aug and self.training and self.augment and sc is not None:
+                if b == 1:
+                    native_void = _live_donor_box(sc, b, t)[0]
+                else:
+                    if candidates is None:
+                        rows = torch.arange(b, device=rgb_g.device)
+                        candidates = _donor_occluders(sc, rows, (rows + 1) % b, t, self.multi_obj_k,
+                                                       *batch.frames.shape[-2:], surviving_new)
+                    n = h * w * 3
+                    splits = min(32, triton.cdiv(n, 256))
+                    partial = candidates.new_empty((*candidates.shape, splits), dtype=torch.bool)
+                    _same_frame_rgb[(candidates.numel(), splits)](
+                        rgb_g, sc.t_src, candidates, rec.contiguous() if rec is not None else None,
+                        partial, t, candidates.size(-1), n, 256, num_warps=4)
+                    native_void = partial.all(-1).any(-1)
+                    if valid_g is not None:
+                        donor_bad = ~valid_g.bool()
+                        if pre_void is not None:
+                            donor_bad = donor_bad | pre_void
+                        native_void |= ((candidates >= 0) &
+                                        donor_bad.reshape(-1)[candidates.clamp(min=0)]).any(-1)
+                extra = native_void if extra is None else (extra | native_void)
+            if extra is not None:
+                batch.rollout_mo_void = extra
+                self._clear_void(batch, extra)
+                if surviving_new is not None and self.training and self.augment and sc is not None:
+                    oh, ow = batch.frames.shape[-2:]
+                    present = batch.present_masks_k.contiguous()
+                    splits = min(32, triton.cdiv(oh * ow, 256))
+                    partial = present.new_empty((*present.shape, splits))
+                    _pasted_visibility[(present.numel(), splits)](
+                        masks_p_g.contiguous(), packed_ignore,
+                        sc.stats_i, sc.ov_cnt, sc.ov_meta, surviving_new.contiguous(),
+                        present, (~batch.rollout_mo_void).contiguous(), partial,
+                        h, w, masks_p_g.size(-1), oh, ow, self.multi_obj_k, t,
+                        oh < h or ow < w, has_ignore, 256, num_warps=4)
+                    pasted_lost = partial.all(-1).any(-1)
+                    batch.target_vanished = (batch.target_vanished | pasted_lost) & ~batch.rollout_mo_void
+            if uses_table and carries_metadata:
+                if packed_void is None:
+                    packed_void = self._reads._resolve(batch.dataset_ids >> 32)
+                batch.packed_void = packed_void
             return batch, self._copy_stream.record_event(), state
 
-    def _mark_vanished(self, batch, masks_p_g, b, t, h, w):
-        sc = self._triton_aug_scratch
-        if sc is not None and (self.training and self.augment or self.multi_obj_k > 1):
+    @staticmethod
+    def _mask_pasted_frames(batch, valid_g, obj_valid_g, void_bt, sc, min_px=8):
+        # Only a newly occupied object slot adds a donor supervision dependency.
+        b, t = valid_g.shape
+        if obj_valid_g is None:
+            original = torch.zeros_like(batch.valid_objects, dtype=torch.bool)
+            original[:, 0] = True
+        else:
+            original = obj_valid_g.bool()
+        new_slot = batch.valid_objects.bool() & ~original
+        rows = torch.arange(b, device=valid_g.device)
+        donor = (rows + 1) % b
+        bad = ~valid_g.bool()
+        if void_bt is not None:
+            bad = bad | void_bt
+        donor_bad = bad[donor]
+        if sc is not None:
+            # The planner uses packed b*T+t offsets even in a larger scratch allocation.
+            source = sc.t_src.reshape(-1)[:b * t].reshape(b, t)
+            donor_bad = donor_bad.gather(1, source[donor].long())
+            if getattr(sc, "valid_tmp", None) is not None:
+                # Already in output time. 0 is invalid and 3 is fully ignored.
+                vt = sc.valid_tmp.reshape(-1)[:b * t].reshape(b, t)
+                donor_bad = donor_bad | (vt[donor] != 1)
+
+        # A bad donor prompt invalidates only its pasted object, never the
+        # recipient's original prompt or other native tracks.
+        bad_t0 = donor_bad[:, :1] if void_bt is None else (donor_bad[:, :1] | void_bt[:, :1])
+        kill_slot = new_slot & bad_t0
+        if getattr(batch, "prompt_masks_k", None) is not None and getattr(batch, "ignore_pixel_mask", None) is not None:
+            # Post-writer ignore repairs can invalidate an otherwise accepted
+            # prompt. G65 also requires at least one unignored positive.
+            usable = (batch.prompt_masks_k > .5) & ~batch.ignore_pixel_mask[:, 0]
+            kill_slot |= new_slot & (usable.sum((-2, -1), dtype=torch.int32) < max(1, min_px))
+        batch.valid_objects = batch.valid_objects.bool() & ~kill_slot
+        if getattr(batch, "prompt_masks_k", None) is not None:
+            batch.prompt_masks_k.masked_fill_(kill_slot[..., None, None], 0)
+        if getattr(batch, "target_masks_k", None) is not None:
+            batch.target_masks_k.masked_fill_(kill_slot[:, None, :, None, None], 0)
+        if getattr(batch, "present_masks_k", None) is not None:
+            batch.present_masks_k = batch.present_masks_k & ~kill_slot[:, None, :]
+        surviving_new = batch.valid_objects & ~original
+        active = surviving_new.any(dim=1)
+        # A second rendering of the pasted donor has no corresponding label.
+        candidates = None
+        if getattr(sc, "flags", None) is not None and getattr(sc, "src_b", None) is not None:
+            candidates = _donor_occluders(sc, rows, donor, t, original.size(1), *batch.frames.shape[-2:], surviving_new)
+            donor_bad = donor_bad | (candidates >= 0).any(-1)
+        extra = active[:, None] & donor_bad
+        if void_bt is not None:
+            extra |= void_bt
+        return surviving_new, candidates, extra
+
+    @staticmethod
+    def _clear_void(batch, void):
+        known = ~void
+        batch.valid_frame_mask = batch.valid_frame_mask & known
+        batch.present_mask = batch.present_mask & known
+        if getattr(batch, "present_masks_k", None) is not None:
+            batch.present_masks_k = batch.present_masks_k & known[..., None]
+        if getattr(batch, "target_vanished", None) is not None:
+            batch.target_vanished = batch.target_vanished & known
+        if getattr(batch, "distractor_mask", None) is not None:
+            batch.distractor_mask = batch.distractor_mask.masked_fill(void[..., None, None, None], 0)
+
+    def _mark_vanished(self, batch, masks_p_g, b, t, h, w, sc=None, ignore=None):
+        if sc is None:
+            sc = self._triton_aug_scratch
+        if sc is not None and self.training and self.augment:
             oh, ow = batch.frames.shape[-2:]
             present = batch.present_masks_k if self.multi_obj_k > 1 else batch.present_mask
             # Split the rare empty-mask scan across CTAs even for a
             # singleton draw. Each split owns a disjoint output byte.
             splits = min(32, triton.cdiv(oh * ow, 256))
             partial = present.new_empty((*present.shape, splits))
+            packed = masks_p_g.contiguous()
+            if (t > 16 and getattr(self, "_rollout_aug", False)
+                    and getattr(batch, "ignore_pixel_mask", None) is not None):
+                _ignore_box_residual[(b * t,)](
+                    packed, sc.t_src, sc.m_base, sc.flags, sc.occ_box, sc.obj_valid_pre, sc.ov_cnt, sc.ov_meta,
+                    batch.ignore_pixel_mask, ignore, h, w, packed.size(-1), oh, ow, self.multi_obj_k, t,
+                    oh < h or ow < w, ignore is not None, 256, num_warps=4)
+                dist = getattr(batch, "distractor_mask", None)
+                grid = (b * t, splits)
+                _ignore_sweep_texture[grid](
+                    packed, ignore, sc.t_src, sc.m_eff, sc.flags, sc.occ_box, sc.obj_valid_pre,
+                    sc.ov_cnt, sc.ov_meta, batch.ignore_pixel_mask, dist,
+                    h, w, packed.size(-1), oh, ow, self.multi_obj_k, t, 128, num_warps=4)
+                _ignore_pan_padding[grid](
+                    packed, sc.t_src, sc.m_base, sc.m_eff, sc.flags, sc.obj_valid_pre,
+                    batch.ignore_pixel_mask, ignore, dist, h, w, packed.size(-1), oh, ow, self.multi_obj_k, t,
+                    128, num_warps=4)
+                if ignore is not None:
+                    _ignore_donor_occlusion[grid](
+                        ignore, sc.t_src, sc.src_b, sc.m_eff, sc.flags, sc.occ_box, batch.ignore_pixel_mask, dist,
+                        h, w, packed.size(-1), oh, ow, t, 128, num_warps=4)
+                _ignore_paste_taps[grid](
+                    packed, ignore, sc.t_src, sc.m_eff, sc.flags, sc.occ_box, sc.obj_valid_pre, sc.ov_cnt, sc.ov_meta,
+                    batch.ignore_pixel_mask, dist, h, w, packed.size(-1), oh, ow, self.multi_obj_k, t,
+                    oh < h or ow < w, 32, num_warps=1)
             _base_visibility[(present.numel(), splits)](
-                masks_p_g.contiguous(), sc.stats_i, sc.t_src, sc.m_base, batch.valid_frame_mask,
+                packed, sc.stats_i, sc.t_src, sc.m_base, batch.valid_frame_mask,
                 batch.valid_objects, present, partial, h, w, masks_p_g.size(-1), oh, ow, self.multi_obj_k,
                 oh < h or ow < w, 256, t, num_warps=4)
             lost = partial.all(-1)
             batch.target_vanished = lost.any(-1) if lost.ndim == 3 else lost
+        elif self.multi_obj_k > 1:
+            # PR-2K skips stats initialization outside training augmentation.
+            source = masks_p_g.reshape(b, self.multi_obj_k, t, -1).any(-1).transpose(1, 2).bool()
+            if batch.valid_objects is not None:
+                source = source & batch.valid_objects[:, None, :].bool()
+            visible = (batch.target_masks_k > .5).any((-2, -1))
+            batch.target_vanished = (source & ~visible).any(-1)
         else:
             # K=1 without Triton augmentation can still resize the source.
             source = masks_p_g.reshape(b, t, -1).any(-1).bool()
-            batch.target_vanished = source & ~batch.present_mask
+            visible = batch.present_mask
+            if t > 16 and getattr(self, "_rollout_aug", False):
+                visible = (batch.target_masks > .5).any((-3, -2, -1))
+            batch.target_vanished = source & ~visible
 
 
 class Stage3View(g65._TrainBatch):
@@ -796,7 +1994,10 @@ class G67Stage3AsyncPrefetchAugAdapter:
     def __init__(self, loader, device, *, bridge=None, n_slots=6, gpu_queue_depth=2,
                  target_hw=None, multi_obj_k=None, dtype=torch.bfloat16, _factory=_GuardedPrefetcher,
                  allow_live_repo: bool = True, hard_gt_only: bool = False, clean_occ_pan: bool = True,
-                 lookahead=None, worker_cpus=None, rollout_chunks=None, **settings):
+                 lookahead=None, worker_cpus=None, rollout_chunks=None, rollout_aug: bool = False, **settings):
+        if type(rollout_aug) is not bool:
+            raise TypeError("rollout_aug must be bool")
+        self.rollout_aug = rollout_aug
         expected = getattr(bridge, "rollout_chunks", None)
         if rollout_chunks is None:
             rollout_chunks = expected if expected is not None else 1
@@ -812,6 +2013,8 @@ class G67Stage3AsyncPrefetchAugAdapter:
         if type(clean_occ_pan) is not bool:
             raise TypeError("clean_occ_pan must be bool")
         aug_kwargs = dict(settings.get("aug_kwargs") or {})
+        minimum = _normalize_occ_min_frames(settings, aug_kwargs)
+        k = _object_count(getattr(loader, "multi_obj_k", 1) if multi_obj_k is None else multi_obj_k)
         aug_kwargs.setdefault("aug_clean_occ_pan", clean_occ_pan)
         for key in ("prompt_jitter_prob", "prompt_part_drop_prob", "aspect_crop_prob"):
             if settings.get(key) is not None:
@@ -828,22 +2031,25 @@ class G67Stage3AsyncPrefetchAugAdapter:
         _check_probs(aug_kwargs)
         if loader.dataset.t_len < t:
             raise ValueError(f"Stage 3 requires at least {t} source frames")
-        k = _object_count(getattr(loader, "multi_obj_k", 1) if multi_obj_k is None else multi_obj_k)
         if torch.device(device).type == "cpu" and k != 1:
             raise ValueError("PR-2K multi-object augmentation requires CUDA")
         if target_hw is None and bridge is not None:
             target_hw = g65._raw(bridge.student).config.img_size
         config = dict(
-            training=True, augment=True, dtype=dtype,
-            gpu_aug_backend="triton", rgb_norm=g65.g62.RGB_NORM,
+            training=True, augment=True, dtype=dtype, rollout_aug=rollout_aug,
+            gpu_aug_backend="triton",
+            rgb_norm=g65.g62.RGB_NORM,
             fadvise_lookahead=_LOOKAHEAD, use_posix_fadvise=True, double_buffer=True,
             target_t_len=t, target_hw=target_hw, multi_obj_k=k, load_distractors=True,
             n_slots=n_slots, gpu_queue_depth=gpu_queue_depth, worker_cpus=worker_cpus)
         # PR-2K gives explicit keyword arguments precedence over aug_kwargs.
-        config.update({k: v for k, v in _AUG.items() if k not in aug_kwargs})
-        config.update({k: v for k, v in settings.items() if v is not None or k not in _AUG})
-        if t > 16:
+        defaults = {**_AUG, **_ROLLOUT_AUG} if t > 16 and rollout_aug else _AUG
+        config.update({k: v for k, v in defaults.items() if k not in aug_kwargs})
+        config.update({k: v for k, v in settings.items() if v is not None or k not in defaults})
+        if t > 16 and not rollout_aug:
             config.update(_BASE_TRITON)
+        _check_rollout_backend(rollout_aug, t, loader, device, config, k)
+        _check_occ_min_backend(minimum, loader, device, config, k)
         if config["rgb_norm"] != g65.g62.RGB_NORM or config["target_t_len"] != t:
             raise ValueError(f"Stage 3 requires rgb_norm={g65.g62.RGB_NORM!r} and target_t_len={t}")
         # Check both the packed source and the optional resized output before
@@ -902,7 +2108,7 @@ class G67Stage3AsyncPrefetchAugAdapter:
         """Always rewind stale host and GPU draws on entry to a clean tail."""
         pf = self._active()
         _check_probs(settings)
-        if self.rollout_chunks > 1:
+        if self.rollout_chunks > 1 and not self.rollout_aug:
             settings.update({k: v for k, v in _BASE_TRITON.items() if k in settings})
         previous = self.get_aug_probs()
         flush = flush or any(key.endswith("_prob") and value == 0. and previous.get(key, 0.) > 0.
@@ -1152,7 +2358,7 @@ class _SyncPrefetcher(_TimedPrefetcher):
             if not self._fill_one_slot_sync_locked(idx):
                 raise RuntimeError("unexpected schedule change in synchronous sweep")
         self.stall_ms += (time.perf_counter() - start) * 1000
-        return idx
+        return self._retain_slot(idx)
 
 
 def _step_metrics(bridge, row):
@@ -1360,9 +2566,15 @@ def _rollout_causality(bridge, manifest, loader_options):
         baseline = draw(_GuardedPrefetcher)
         for frame in range(7, baseline.frames.size(1), 8):
             cut = frame
-            class Intervention(_ChangeFutureAnnotation):
-                intervention = frame
-            changed = draw(Intervention)
+            if loader_options.get("rollout_aug", False):
+                # Hold the clip-wide augmentation plan fixed and perturb its output.
+                changed = baseline._replace(frames=baseline.frames.clone(), target_masks=baseline.target_masks.clone())
+                changed.frames[:, frame:].neg_()
+                changed.target_masks[:, frame:] = ~changed.target_masks[:, frame:]
+            else:
+                class Intervention(_ChangeFutureAnnotation):
+                    intervention = frame
+                changed = draw(Intervention)
             if torch.equal(baseline.target_masks[:, frame], changed.target_masks[:, frame]):
                 raise RuntimeError(f"no change to consumed annotation at frame {frame}")
             delta = {key: (a.float()-b.float()).abs().amax().item()
@@ -1444,8 +2656,8 @@ def _smoke(teacher, manifest, rank, *, size=512, student_ckpt=g65._S2_STUDENT, h
                 result["shared_view_max_abs"] = _shared_view_delta(bridge, view)
             result["sync_max_abs"] = g65._sync_max_abs(bridge)
         opt.zero_grad(set_to_none=True)
-        # Probe a 24-frame extension for T16. Longer rollouts also
-        # perturb annotations before planning augmentation.
+        # Probe a 24-frame extension for T16. Long rollouts test either raw
+        # annotations or the augmented suffix when the plan spans the clip.
         with bridge.student.no_sync(), bridge.writer_aux.no_sync():
             causal = (g65._causal(bridge, view) if bridge.rollout_chunks == 1 else
                       _rollout_causality(bridge, manifest, loader_options))
@@ -1482,6 +2694,9 @@ def _ddp(rank, port, hashes, *, hard_gt_only=False, **config):
     try:
         warmup, iters = _ddp_counts(config)
         g65._verify_ddp_config(hashes, hard_gt_only, config, warmup=warmup, iters=iters)
+        vals = g65._gather(bool(config.get("rollout_aug", False)))
+        if len(set(vals)) != 1:
+            raise RuntimeError(f"DDP ranks disagree on rollout_aug: {vals}")
         teacher = g65.g62.load_pr2i_frozen_soup_teacher(g65.SOUP7, device)
         # Redirect native stderr to a scratch fd for the measured lifetime
         # including reducer construction, teardown and clean export.
@@ -1992,6 +3207,7 @@ def main():
     parser.add_argument("--hard-gt-only", action="store_true",
                         help="train on Q4 plus optional distractor_compete_weight supervision and print separate results")
     g65._rollout_arguments(parser)
+    parser.add_argument("--rollout-aug", action=argparse.BooleanOptionalAction, default=False)
     parser.add_argument("--student-ckpt", type=Path, default=g65._S2_STUDENT)
     parser.add_argument("--use-fp8-staircase", action=argparse.BooleanOptionalAction, default=False)
     for name in ("prompt-jitter-prob", "prompt-part-drop-prob", "aspect-crop-prob"):
@@ -2002,9 +3218,11 @@ def main():
     parser.add_argument("--lookahead", "--fadvise-lookahead", type=int, default=_LOOKAHEAD)
     parser.add_argument("--worker-cpus", nargs="+", type=int, help="CPU IDs local to this rank")
     args = parser.parse_args()
+    if args.rollout_aug and not (args.bench or args.ddp):
+        parser.error("--rollout-aug requires --bench or --ddp")
     config = {name: getattr(args, name) for name in (
         "student_ckpt", "use_fp8_staircase", "prompt_jitter_prob", "prompt_part_drop_prob", "aspect_crop_prob",
-        "clean_occ_pan", "load_siblings", "eager_open_mmaps", "lookahead", "worker_cpus")
+        "clean_occ_pan", "load_siblings", "eager_open_mmaps", "lookahead", "worker_cpus", "rollout_aug")
         if getattr(args, name) is not None}
     rollout = g65._rollout_options(parser, args)
     config.update(rollout)
@@ -2013,7 +3231,8 @@ def main():
         parser.error("--lookahead must be nonnegative")
     # Default-policy T48 and T64 runs have separate release sections.
     frames = 16 * rollout.get("rollout_chunks", 1)
-    custom = (bool(rollout.keys() - {"rollout_chunks"}) or args.student_ckpt != g65._S2_STUDENT or args.use_fp8_staircase or not args.clean_occ_pan
+    custom = (args.rollout_aug or bool(rollout.keys() - {"rollout_chunks"}) or args.student_ckpt != g65._S2_STUDENT
+              or args.use_fp8_staircase or not args.clean_occ_pan
               or args.eager_open_mmaps or args.lookahead != _LOOKAHEAD or args.load_siblings is not None or args.worker_cpus
               or any(key.endswith("_prob") for key in config))
     if args.hard_gt_only and not (args.bench or args.ddp):

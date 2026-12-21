@@ -30,8 +30,7 @@ gpu = pytest.mark.skipif(os.environ.get("G67_TEST_DEVICE") != "cuda", reason="gu
 
 @pytest.fixture
 def manifest():
-    g._WORK.mkdir(exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=g._WORK) as root:
+    with tempfile.TemporaryDirectory() as root:
         yield g._fixture(Path(root), 64, 16)
     assert not Path(root).exists()
 
@@ -652,7 +651,7 @@ def test_geometry_accepts_safe_rectangles_and_limit():
                                           (1, 4, 46344, "pixel limit"), (2048, 2, 64, "grid-Y")])
 def test_runtime_geometry_before_triton_or_view_materialization(b, k, hw, match):
     rgb = torch.empty(b, 16, hw, hw, 3, device="meta")
-    pf = SimpleNamespace(get_target_size=lambda: None, multi_obj_k=k)
+    pf = SimpleNamespace(get_target_size=lambda: None, multi_obj_k=k, _aug_rng_lock=g.threading.RLock())
     with pytest.raises(ValueError, match=match):
         g._GuardedPrefetcher._run_gpu_aug_from_tensors(pf, rgb)
     y = torch.empty(b, 16, k, hw, hw, device="meta")
@@ -673,8 +672,7 @@ def test_shrinking_target_releases_square_scratch(manifest):
 
 @pytest.mark.parametrize("bsz", [1, 2])
 def test_rectangular_sibling_distractors_from_memmap(bsz):
-    g._WORK.mkdir(exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=g._WORK) as root:
+    with tempfile.TemporaryDirectory() as root:
         path = g._fixture(Path(root), 64, 16, width=80)
         with g.build_g67_stage3_prefetch_aug_loader(
                 path, "cpu", batch_size=bsz, seed=173, load_siblings=True, long_window_prob=0.) as batches:
@@ -980,11 +978,15 @@ def test_soup7_ovis_unlabeled_t7(unlabeled_kd_gate, hard_gt_only):
             norms = []
             for _ in range(g.g65._SINGLE_WARMUP + 2):
                 raw = a.prefetcher.next_batch()
+                baseline = g.stage3_view(raw)
+                assert baseline.supervise_frame_mask[:, 7].all()
+                assert baseline.supervise_frame_mask[:, 8:].any()
                 raw.valid_frame_mask[:, 7] = False
                 raw.target_masks_k[:, 7] = float("nan")
                 view = g.stage3_view(raw)
                 assert view.context_frame_mask[:, 7].all() and not view.label_valid_mask[:, 7].any()
-                assert not view.supervise_frame_mask[:, 7].any() and view.supervise_frame_mask[:, 8:].all()
+                assert not view.supervise_frame_mask[:, 7].any()
+                assert torch.equal(view.supervise_frame_mask[:, 8:], baseline.supervise_frame_mask[:, 8:])
                 assert torch.equal(view.frames[:, 7], raw.frames[:, 7])
                 row = view.train_step(b, opt)
                 assert row["loss"].isfinite() and not row["step_vetoed"]
@@ -994,7 +996,8 @@ def test_soup7_ovis_unlabeled_t7(unlabeled_kd_gate, hard_gt_only):
                 assert 0 < norms[-1] < 1e3
             assert b.stats["train_captures"] == 1 and b.stats["train_replays"] == 2
             print("OVIS t7", json.dumps(dict(unlabeled_kd_gate=unlabeled_kd_gate, hard_gt_only=hard_gt_only,
-                                             grad_norms=norms, engines=dict(b.stats)), allow_nan=False))
+                                             grad_norms=norms, engines={k: int(v) for k, v in b.stats.items()}),
+                                        allow_nan=False))
 
 
 @gpu
@@ -1021,6 +1024,9 @@ def test_soup7_graph_replay_with_changing_validity():
                     raw = a.prefetcher.next_batch()
                     if i == 2:
                         # Internal annotation gap at the first teacher endpoint.
+                        baseline = g.stage3_view(raw)
+                        assert baseline.supervise_frame_mask[:, 7].all()
+                        assert baseline.supervise_frame_mask[:, 8:].any()
                         raw.valid_frame_mask[:, 7] = False
                         raw.target_masks_k[:, 7] = float("nan")
                     if i == 3:
@@ -1029,7 +1035,8 @@ def test_soup7_graph_replay_with_changing_validity():
                     view = g.stage3_view(raw)
                     if i == 2:
                         assert view.context_frame_mask[:, 7].all() and not view.label_valid_mask[:, 7].any()
-                        assert view.supervise_frame_mask[:, 8:].all()
+                        assert not view.supervise_frame_mask[:, 7].any()
+                        assert torch.equal(view.supervise_frame_mask[:, 8:], baseline.supervise_frame_mask[:, 8:])
                         assert torch.equal(view.frames[:, 7], raw.frames[:, 7])
                     view.distractor_mask[..., :16, :16] = bool(i % 2)
                     result = view.train_step(b, opt)
@@ -1357,7 +1364,8 @@ def test_cli_passthrough(mode, monkeypatch):
         g.main()
         assert run.call_args.kwargs == dict(hard_gt_only=False, use_fp8_staircase=True, student_ckpt=Path("override.pt"),
             prompt_jitter_prob=.4, prompt_part_drop_prob=.2, aspect_crop_prob=.3,
-            clean_occ_pan=False, load_siblings=False, eager_open_mmaps=False, lookahead=0, worker_cpus=[2, 3])
+            clean_occ_pan=False, load_siblings=False, eager_open_mmaps=False, lookahead=0, worker_cpus=[2, 3],
+            rollout_aug=False)
 
 
 def test_vanished_and_unknown_veto_hard_and_unlabeled_kd():
@@ -1410,7 +1418,8 @@ g._base_visibility[(32, 2)](masks, stats, source, base, valid, objects, present,
 assert lost.all(-1).nonzero().tolist() == [[7, 1], [15, 1]], lost
 '''
     subprocess.run([sys.executable, "-B", "-c", script], check=True, timeout=60,
-                   env=dict(os.environ, CUDA_VISIBLE_DEVICES="", TRITON_INTERPRET="1"))
+                   env=dict(os.environ, CUDA_VISIBLE_DEVICES="", TRITON_INTERPRET="1",
+                            PYTHONPATH=os.pathsep.join(map(str, (g._SRC, g._MODULE.parents[2])))))
 
 
 @pytest.mark.parametrize("policy", ["shared", "reclaimed", "repeat", "shared_window", "shared_repeat", "epoch_wrap"])
@@ -1504,15 +1513,22 @@ def test_rollout_stage3_view_and_long_void_bits(tmp_path, chunks):
 
 
 @pytest.mark.parametrize("mode", ["--bench", "--ddp"])
-def test_rollout_cli(mode, monkeypatch):
-    monkeypatch.setattr(sys, "argv", ["g67", mode, "--rank", "0", "--rollout-chunks", "4"])
+@pytest.mark.parametrize("flag", [None, "--rollout-aug", "--no-rollout-aug"])
+def test_rollout_cli(mode, flag, monkeypatch, capsys):
+    argv = ["g67", mode, "--rank", "0", "--rollout-chunks", "4"]
+    monkeypatch.setattr(sys, "argv", argv if flag is None else [*argv, flag])
     with patch.object(g, "files_sha256", return_value={}), \
             patch.object(g, "benchmark" if mode == "--bench" else "_ddp",
                          return_value={"cases": {"512:64": {"ranks": [{}]}}}) as run, \
             patch.object(g, "_validate_rollout"), \
             patch.object(g, "_save") as save:
         g.main()
-        assert save.call_args.args[0] == mode[2:] + "_64"
+        assert run.call_args.kwargs["rollout_aug"] is (flag == "--rollout-aug")
+        if flag == "--rollout-aug":
+            save.assert_not_called()
+            assert mode[2:].lower() in capsys.readouterr().out.lower()
+        else:
+            assert save.call_args.args[0] == mode[2:] + "_64"
         assert run.call_args.kwargs["rollout_chunks"] == 4 and not run.call_args.kwargs["use_fp8_staircase"]
 
 
@@ -1652,7 +1668,8 @@ with g.g65.install_g65_stage3_train_accel(ProbeTeacher(), tiny(), rollout_chunks
                 assert grad[:, 7].abs().max().item() == 0.
 """
     subprocess.run([sys.executable, "-B", "-c", script], check=True, timeout=90,
-                   env=dict(os.environ, CUDA_VISIBLE_DEVICES="", TRITON_INTERPRET="1"))
+                   env=dict(os.environ, CUDA_VISIBLE_DEVICES="", TRITON_INTERPRET="1",
+                            PYTHONPATH=os.pathsep.join(map(str, (g._SRC, g._MODULE.parents[2])))))
 
 
 def test_long_void_registry_and_engine_json():
@@ -1686,12 +1703,13 @@ def test_both_rollout_cli_policies(module, command):
 
 
 @gpu
-def test_live_rollout_annotation_smoke(tmp_path):
+@pytest.mark.parametrize("rollout_aug", [False, True])
+def test_live_rollout_annotation_smoke(tmp_path, rollout_aug):
     device, _ = g.g65._gpu1()
     path = g._fixture(tmp_path, 64, 8, rollout_chunks=3)
     raw = g.g65._load_student(g.g65._student(device, 64), g.g65._S2_STUDENT)
     with g.g65.install_g65_stage3_train_accel(ProbeTeacher().to(device), raw, rollout_chunks=3) as bridge:
-        report = g._rollout_causality(bridge, path, dict(rollout_chunks=3))
+        report = g._rollout_causality(bridge, path, dict(rollout_chunks=3, rollout_aug=rollout_aug))
         for cut in range(7, 48, 8):
             check = report[str(cut)]
             assert check["annotation_changed"] and check["prefix_frames"] == cut
@@ -1908,7 +1926,7 @@ def test_calibrated_stage3_view_excludes_void_and_vanished():
 @pytest.mark.parametrize("module,setting", [
     (module, name) for module in (g.g65, g)
     for name in ("absent_mask_kl_weight", "distractor_compete_weight", "q4_empty_topk_pixels", "warmup", "iters")
-] + [(g, "use_fp8_staircase")])
+] + [(g, "use_fp8_staircase"), (g, "rollout_aug")])
 def test_ddp_rejects_config_drift_before_teacher_load(module, setting):
     hashes = {"student_ckpt": "same"}
     options = dict(absent_mask_kl_weight=.25, distractor_compete_weight=.15, q4_empty_topk_pixels=512)
@@ -1918,6 +1936,11 @@ def test_ddp_rejects_config_drift_before_teacher_load(module, setting):
         options.update(use_fp8_staircase=True, rollout_chunks=4 if setting == "iters" else 1)
 
     def gather(local):
+        if setting == "rollout_aug":
+            if isinstance(local, bool):
+                assert local is True
+                return [local, False]
+            return [local, local]
         sources, hard, calibration, rollout, execution = local
         assert sources == hashes and hard
         assert calibration == expected
@@ -1939,7 +1962,11 @@ def test_ddp_rejects_config_drift_before_teacher_load(module, setting):
             patch.object(module.dist, "init_process_group"), patch.object(module.dist, "destroy_process_group"), \
             patch.object(g.g65, "_gather", side_effect=gather), \
             patch.object(g.g65.g62, "load_pr2i_frozen_soup_teacher") as load:
-        with pytest.raises(RuntimeError, match="objective settings differ"):
+        error = "objective settings differ"
+        if setting == "rollout_aug":
+            options.update(rollout_aug=True, rollout_chunks=4)
+            error = "DDP ranks disagree on rollout_aug"
+        with pytest.raises(RuntimeError, match=error):
             args = (3, 100) if module is g.g65 else (hashes,)
             module._ddp(0, 29500, *args, hard_gt_only=True, **options)
         load.assert_not_called()
@@ -2030,3 +2057,2160 @@ def test_rollout_replay_builder_checks_measured_teacher_deltas():
     for key in ("train_captures", "stem_calls", "prefix_calls"):
         with patch.dict(before, {key: before[key]-1}), pytest.raises(RuntimeError, match="teacher calls"):
             g._check_replays(bridge, before, 2)
+
+
+@pytest.mark.parametrize("value", [1, "true", None])
+def test_rollout_aug_requires_bool(value):
+    for constructor in (g.G67Stage3AsyncPrefetchAugAdapter, g._GuardedPrefetcher):
+        with pytest.raises(TypeError, match="rollout_aug must be bool"):
+            constructor(None, "cpu", rollout_aug=value)
+    with pytest.raises(TypeError, match="rollout_aug must be bool"):
+        g._augment_cpu(None, None, None, rollout_aug=value)
+
+
+@pytest.mark.parametrize("args", [("--pytest", "--cpu"), ("--validate",)])
+def test_rollout_aug_rejects_non_training_cli(args, monkeypatch, capsys):
+    monkeypatch.setattr(sys, "argv", ["g67", *args, "--rollout-aug"])
+    with pytest.raises(SystemExit) as exc:
+        g.main()
+    assert exc.value.code == 2
+    assert "--rollout-aug requires --bench or --ddp" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("chunks", [3, 4])
+@pytest.mark.parametrize("backend", ["eager", " COMPILED ", True, False])
+def test_rollout_aug_requires_triton_before_slots(chunks, backend):
+    loader = SimpleNamespace(dataset=SimpleNamespace(t_len=16*chunks))
+    with patch.object(g.data, "_HostSlot", side_effect=AssertionError("allocated host slot")):
+        for ctor, options in ((g._GuardedPrefetcher, {}),
+                              (g.G67Stage3AsyncPrefetchAugAdapter, dict(rollout_chunks=chunks))):
+            if ctor is g.G67Stage3AsyncPrefetchAugAdapter and isinstance(backend, bool):
+                continue  # The adapter supplies an explicit Triton default.
+            with pytest.raises(ValueError, match="CUDA rollout_aug requires gpu_aug_backend='triton'"):
+                key = "compile_gpu_aug" if isinstance(backend, bool) else "gpu_aug_backend"
+                ctor(loader, "cuda", rollout_aug=True, **{key: backend}, **options)
+
+
+@pytest.mark.parametrize("bad,error", [(True, TypeError), (g.np.bool_(True), TypeError),
+                                       (torch.tensor(True), TypeError), (torch.tensor([1]), TypeError),
+                                       (torch.tensor(1), TypeError), (0, ValueError),
+                                       (g.np.timedelta64(750, "ns"), TypeError), (2**100, ValueError)])
+def test_occ_min_frames_validation_before_allocation(bad, error):
+    for ctor in (g._GuardedPrefetcher, g.G67Stage3AsyncPrefetchAugAdapter):
+        for device in ("cpu", "cuda"):
+            for options in (dict(occ_min_frames=bad), dict(aug_kwargs=dict(occ_min_frames=bad)),
+                            dict(occ_min_frames=2, aug_kwargs=dict(occ_min_frames=bad))):
+                with pytest.raises(error, match="occ_min_frames"):
+                    ctor(None, device, **options)
+    assert g._occ_min_frames(g.np.int64(3)) == 3
+
+
+@pytest.mark.parametrize("backend", [dict(gpu_aug_backend="compiled"), dict(gpu_aug_backend=" COMPILED "),
+                                     dict(compile_gpu_aug=True)])
+def test_occ_min_frames_compiled_cuda_rejected_before_slots(backend):
+    loader = SimpleNamespace(dataset=SimpleNamespace(t_len=16))
+    for ctor in (g._GuardedPrefetcher, g.G67Stage3AsyncPrefetchAugAdapter):
+        if ctor is g.G67Stage3AsyncPrefetchAugAdapter and "compile_gpu_aug" in backend:
+            continue
+        with pytest.raises(ValueError, match="compiled CUDA augmentation does not support occ_min_frames > 1"):
+            ctor(loader, "cuda", occ_min_frames=4, **backend)
+
+
+@pytest.mark.parametrize("compile_aug", [True, False])
+@pytest.mark.parametrize("enabled", [False, True])
+def test_adapter_preserves_explicit_triton_default(compile_aug, enabled):
+    loader = SimpleNamespace(batch_size=1, dataset=SimpleNamespace(t_len=48, height=32, width=32))
+    def factory(loader, device, **kwargs):
+        assert kwargs["gpu_aug_backend"] == "triton"
+        assert kwargs["compile_gpu_aug"] == compile_aug
+        return SimpleNamespace(is_cuda=False, get_aug_probs=dict, get_long_window_config=dict)
+
+    g.G67Stage3AsyncPrefetchAugAdapter(loader, "cuda", rollout_chunks=3, rollout_aug=enabled,
+        compile_gpu_aug=compile_aug, occ_min_frames=4, _factory=factory)
+
+
+def test_rollout_backend_resolution():
+    loader = SimpleNamespace(dataset=SimpleNamespace(height=32))
+    resolve = g._effective_gpu_backend
+    assert resolve(loader, "cuda", {}, 1) == "eager"
+    config = {}
+    g._check_rollout_backend(True, 24, loader, "cuda", config, 1)
+    assert config == dict(gpu_aug_backend="triton")
+    assert resolve(loader, "cuda", dict(gpu_aug_backend=" TRITON ", compile_gpu_aug=True), 1) == "triton"
+    assert resolve(loader, "cuda", dict(gpu_aug_backend="compiled"), 2) == "triton"
+    assert resolve(loader, "cpu", dict(gpu_aug_backend="compiled"), 1) == "eager"
+    loader.dataset.height = 256
+    assert resolve(loader, "cuda", {}, 1) == "triton"
+    assert resolve(loader, "cuda", dict(compile_gpu_aug=False), 1) == "eager"
+    with pytest.raises(ValueError, match="Unsupported gpu_aug_backend"):
+        resolve(loader, "cuda", dict(gpu_aug_backend="bad"), 2)
+
+
+def test_rollout_direct_inherited_length_and_chronology(tmp_path):
+    path = g._fixture(tmp_path, 32, 8, rollout_chunks=4)
+    ds = g.data.VOSMemmapDataset(path, load_siblings=False, long_window_prob=0.)
+    loader = g.data.DistributedVOSLoader(ds, 1, shuffle=False)
+    for key in ("temporal_reverse_prob", "anchor_swap_prob", "temporal_stride_prob", "tiny_zoom_prob"):
+        for opts in ({key: .5}, dict(aug_kwargs={key: .5})):
+            with pytest.raises(ValueError, match=key):
+                g._GuardedPrefetcher(loader, "cpu", rollout_aug=True, **opts)
+    with g._GuardedPrefetcher(loader, "cpu", rollout_aug=True, n_slots=3) as pf:
+        assert pf._target_t_len is None and pf._effective_t_len() == 64
+        assert pf.get_aug_probs()["temporal_reverse_prob"] == 0.
+        for update in (pf.set_aug_probs, pf.set_chronology_probs):
+            with pytest.raises(ValueError, match="temporal_reverse_prob"):
+                update(temporal_reverse_prob=.5)
+        with pytest.raises(ValueError, match="tiny_zoom_prob"):
+            pf.set_aug_probs(None, None, .5)
+        pf.set_batch_size(2)
+        batch = pf.next_batch()
+        assert batch.frames.shape[:2] == (2, 64)
+        assert batch.dataset_ids.max() < 2**32
+
+
+@pytest.mark.parametrize("t,enabled", [(16, False), (64, True), (64, False)])
+def test_occ_min_frames_cuda_dispatch_with_inherited_length(t, enabled):
+    import threading
+
+    loader = SimpleNamespace(batch_size=1, dataset=SimpleNamespace(t_len=t, height=32, _unknown_void_local=None))
+
+    def init(pf, *args, **kwargs):
+        assert kwargs["aug_kwargs"]["occ_min_frames"] == 4
+        pf._long_window_dataset = None
+        pf._aug_rng_lock = threading.RLock()
+        pf.multi_obj_k = 1
+        pf.get_target_size = lambda: None
+
+    def native(pf, rgb, masks):
+        from second_opt.vos.vos_aug_triton import vos_aug_triton_forward
+        return vos_aug_triton_forward(occ_max_frames=6)
+
+    with patch.object(g.data.AsyncVOSBatchPrefetcher, "__init__", init), \
+            patch.object(g.data.AsyncVOSBatchPrefetcher, "_run_gpu_aug_from_tensors", native), \
+            patch.object(g.aug, "vos_aug_triton_forward", return_value=(None, None, None)) as run:
+        opts = dict(occ_min_frames=4, target_t_len=16) if t == 16 else dict(aug_kwargs=dict(occ_min_frames=4))
+        pf = g._GuardedPrefetcher(loader, "cuda", rollout_aug=enabled, **opts)
+        pf._run_gpu_aug_from_tensors(torch.empty(1, t, 32, 32, 3))
+        expected = dict(occ_min_frames=4) if t == 16 or enabled else {}
+        run.assert_called_once_with(occ_max_frames=6, **expected)
+
+
+@pytest.mark.parametrize("t", [48, 64])
+def test_rollout_aug_cpu_default_chronology(t):
+    rgb = torch.arange(t, dtype=torch.uint8).view(1, t, 1, 1, 1).expand(1, t, 16, 16, 3).contiguous()
+    result, _ = g._augment_cpu(rgb, torch.ones(1, t, 16, 16), torch.ones(1, t, dtype=torch.bool),
+                               rollout_aug=True, generator=torch.Generator().manual_seed(3),
+                               hflip_prob=0., affine_prob=0., color_jitter_prob=0., dtype=torch.float32)
+    assert (result[0][0, :, 0, 8, 8].diff() > 0).all()
+
+
+@pytest.mark.parametrize("training,augment", [(True, False), (False, True)])
+def test_rollout_multi_object_vanished_without_stats(training, augment):
+    pf = object.__new__(g._GuardedPrefetcher)
+    pf.training, pf.augment, pf.multi_obj_k = training, augment, 2
+    pf._triton_aug_scratch = SimpleNamespace(stats_i=torch.full((2, 2, 48, 7), -1))
+    masks = torch.zeros(2, 2, 48, 8, 1, dtype=torch.uint8)
+    masks[:, 1, 7, 0] = 1
+    masks[:, 0, 9, 0] = 128
+    batch = SimpleNamespace(valid_objects=torch.tensor([[True, True], [True, False]]),
+                            target_masks_k=torch.zeros(2, 48, 2, 8, 8))
+    batch.target_masks_k[0, 9, 0, 0, 7] = 1
+    with patch.object(g, "_base_visibility", None):
+        pf._mark_vanished(batch, masks, 2, 48, 8, 8)
+    assert batch.target_vanished.nonzero().tolist() == [[0, 7], [1, 9]]
+
+
+@pytest.mark.parametrize("chunks", [1, 3, 4])
+def test_rollout_aug_off_matches_native_policy(tmp_path, chunks):
+    path = g._fixture(tmp_path, 32, 8, rollout_chunks=chunks)
+    policy = {**g._AUG, **(g._BASE_TRITON if chunks > 1 else {})}
+    ds = g.data.VOSMemmapDataset(path, load_siblings=False, enforce_cleanroom=True, long_window_prob=0.)
+    native = g.data.DistributedVOSLoader(ds, 1, seed=75, shuffle=False)
+    with g.data.AsyncVOSBatchPrefetcher(native, "cpu", dtype=torch.bfloat16, target_t_len=16*chunks,
+            load_distractors=True, n_slots=3, rgb_norm=g.g65.g62.RGB_NORM,
+            aug_kwargs=dict(aug_clean_occ_pan=True), **policy) as pf:
+        probs = pf.get_aug_probs()
+        expected = pf.next_batch()
+    options = dict(batch_size=1, seed=75, shuffle=False, long_window_prob=0., rollout_chunks=chunks, n_slots=3)
+    with g.build_g67_stage3_prefetch_aug_loader(path, "cpu", **options) as implicit, \
+            g.build_g67_stage3_prefetch_aug_loader(path, "cpu", **options, rollout_aug=False) as explicit:
+        for adapter in (implicit, explicit):
+            assert adapter.rollout_aug is adapter.prefetcher._rollout_aug is False
+            assert adapter.prefetcher.get_aug_probs() == probs
+        if chunks > 1:
+            explicit.set_aug_probs(**{k: 1. for k in g._BASE_TRITON if k != "temporal_reverse_prob"})
+            for scale in (0., 1.):
+                explicit.set_aug_scale(scale)
+                assert all(explicit.get_aug_probs()[k] == 0. for k in g._BASE_TRITON)
+            assert explicit.prefetcher.get_aug_probs() == probs
+        a, b = implicit.prefetcher.next_batch(), explicit.prefetcher.next_batch()
+        assert all(not hasattr(batch, "unknown_void_frames") for batch in (expected, a, b))
+        for name in ("frames", "prompt_mask", "target_masks", "valid_frame_mask", "present_mask",
+                     "ignore_pixel_mask", "distractor_mask", "dataset_ids"):
+            ref = getattr(expected, name)
+            for batch in (a, b):
+                got = getattr(batch, name)
+                assert (got is None if ref is None else torch.equal(got, ref)), name
+        _assert_same_views(g.stage3_view(a, rollout_chunks=chunks), g.stage3_view(b, rollout_chunks=chunks))
+
+
+@pytest.mark.parametrize("chunks", [3, 4])
+def test_rollout_aug_policy_and_schedule(tmp_path, chunks):
+    path = g._fixture(tmp_path, 32, 8, rollout_chunks=chunks)
+    opts = dict(batch_size=1, rollout_chunks=chunks, rollout_aug=True, n_slots=3, long_window_prob=0.)
+    locked = ("temporal_reverse_prob", "anchor_swap_prob", "temporal_stride_prob", "tiny_zoom_prob")
+    with g.build_g67_stage3_prefetch_aug_loader(path, "cpu", **opts) as adapter:
+        pf = adapter.prefetcher
+        assert adapter.rollout_aug is pf._rollout_aug is pf._reads.rollout_aug is True
+        base = adapter.get_aug_probs()
+        assert dict(occ_aug_prob=.5, occluder_sweep_prob=.35, copy_paste_prob=.45, hard_distractor_prob=.35,
+                    b1_longstride_prob=0., b1_occ_prob=.6, b1_dist_paste_prob=.65, camera_affine_prob=.55).items() <= base.items()
+        assert dict(b1_paste_to_distractor=True, occ_aug_v2=True, occ_max_frames=4).items() <= pf.aug_kwargs.items()
+        for key in locked:
+            assert base[key] == 0.
+            with pytest.raises(ValueError, match=key):
+                adapter.set_aug_probs(**{key: .1})
+        next(adapter)
+        update = dict(occ_aug_prob=.9, hard_distractor_prob=.8, b1_longstride_prob=.2,
+                      occluder_sweep_prob=.7, b1_mo_paste_prob=.3, copy_paste_prob=.1)
+        adapter.set_aug_probs(**update)
+        assert update.items() <= adapter.get_aug_probs().items()
+        with patch.object(pf, "flush_gpu_queue", wraps=pf.flush_gpu_queue) as flush:
+            adapter.set_aug_scale(0., flush=False)
+            flush.assert_called_once_with(flush_host=True, rewind_to_consumed=True)
+            assert not pf._gpu_ready_q
+            assert all(v == 0. for k, v in adapter.get_aug_probs().items() if k.endswith("_prob"))
+        adapter.set_aug_scale(1.)
+        assert adapter.get_aug_probs() == base
+    overrides = dict(b1_longstride_prob=.2, b1_occ_prob=.8, b1_dist_paste_prob=.7, b1_mo_paste_prob=.9,
+                     hard_distractor_prob=0., occ_aug_prob=.1, occluder_sweep_prob=.6, occ_min_frames=2,
+                     occ_max_frames=6, occ_aug_v2=False, b1_paste_to_distractor=False)
+    for settings in (overrides, dict(aug_kwargs=overrides)):
+        with g.build_g67_stage3_prefetch_aug_loader(path, "cpu", **opts, **settings) as adapter:
+            assert overrides.items() <= adapter.prefetcher.aug_kwargs.items()
+    for key in locked:
+        with pytest.raises(ValueError, match=key):
+            g.build_g67_stage3_prefetch_aug_loader(path, "cpu", **opts, aug_kwargs={key: .1})
+    for bad in (True, 1.5, "2"):
+        with pytest.raises(TypeError, match="occ_min_frames"):
+            g.build_g67_stage3_prefetch_aug_loader(path, "cpu", **opts, occ_min_frames=bad)
+    for bad in (0, -2):
+        with pytest.raises(ValueError, match="occ_min_frames"):
+            g.build_g67_stage3_prefetch_aug_loader(path, "cpu", **opts, occ_min_frames=bad)
+    with g.build_g67_stage3_prefetch_aug_loader(path, "cpu", **opts, occ_min_frames=None) as adapter:
+        assert "occ_min_frames" not in adapter.prefetcher.aug_kwargs
+
+
+@pytest.mark.parametrize("t,seed", [(48, 3), (64, 2)])
+def test_rollout_aug_cpu_occlusion_distractor_and_crop(t, seed):
+    rgb = torch.randint(256, (1, t, 32, 32, 3), dtype=torch.uint8, generator=torch.Generator().manual_seed(75))
+    masks = torch.zeros(1, t, 32, 32)
+    masks[:, :, 8:24, 8:24] = 1
+    valid = torch.ones(1, t, dtype=torch.bool)
+
+    def draw(**settings):
+        options = dict(hflip_prob=0., affine_prob=0., color_jitter_prob=0., temporal_reverse_prob=0.,
+                       b1_paste_to_distractor=True, return_distractor=True)
+        options.update(settings)
+        return g._augment_cpu(rgb, masks, valid, rollout_aug=True, generator=torch.Generator().manual_seed(seed),
+                              **options)
+
+    base, _ = draw()
+    # Force a run spanning every propagation frame, including chunk boundaries.
+    occ, lost = draw(occ_aug_prob=1., occ_aug_v2=True, occ_min_frames=t-1, occ_max_frames=t-1)
+    assert not lost.any() and not occ[1][:, 1:].any()
+    twin, lost = draw(hard_distractor_prob=1.)
+    assert not lost.any()
+    for result in (occ, twin):
+        assert torch.equal(result[1][:, 0], base[1][:, 0])
+        for start in range(0, t, 16):
+            part = slice(start+1, start+16)
+            assert not torch.equal(result[0][:, part], base[0][:, part])
+            assert not torch.equal(result[1][:, part], base[1][:, part])
+            assert twin[4][:, part].any()
+    masks[:, 7::16] = 0
+    masks[:, 7::16, :2, :2] = 1
+    _, lost = draw(affine_prob=1., scale_range=(2., 2.), max_rotation_deg=0.)
+    assert lost.nonzero().tolist() == [[0, i] for i in range(7, t, 16)]
+
+
+@pytest.mark.parametrize("t,seed,start", [(48, 7, 30), (64, 10, 19)])
+def test_rollout_cpu_singleton_self_cutaway(tmp_path, t, seed, start):
+    path = g._fixture(tmp_path, 32, 4, rollout_chunks=t//16)
+    root = tmp_path / "shard_0000"
+    rgb = torch.from_numpy(g.np.fromfile(root / "rgb.bin", dtype=g.np.uint8).reshape(4, t, 32, 32, 3))
+    masks = torch.zeros(4, t, 32, 32)
+    masks[:, :, 8:24, 8:24] = 1
+    g.data.pack_bitmasks(masks.numpy()).tofile(root / "masks.bin")
+    valid = torch.ones(1, t, dtype=torch.bool)
+    cut = torch.zeros_like(valid)
+    cut[:, start:start+4] = True
+    opts = dict(hflip_prob=0., affine_prob=0., color_jitter_prob=0., occ_aug_prob=1.,
+                occ_aug_v2=True, occ_min_frames=4, occ_max_frames=4)
+    result, lost = g._augment_cpu(rgb[:1], masks[:1], valid, rollout_aug=True,
+                                  generator=torch.Generator().manual_seed(seed), **opts)
+    assert torch.equal(~result[1].bool().flatten(2).any(-1), cut)
+    assert torch.equal(result[2], ~cut) and valid.all() and not lost.any()
+    photo = dict(opts, color_jitter_prob=1., frame_photo_drift_prob=1., frame_blur_prob=1.)
+    gen = torch.Generator().manual_seed(seed)
+    result, lost = g._augment_cpu(rgb[:1], masks[:1], valid, rollout_aug=True, generator=gen, **photo)
+    reference = torch.Generator().manual_seed(seed)
+    native = g.data.gpu_vos_augment(rgb[:1], masks[:1], valid, temporal_reverse_prob=0.,
+                                    generator=reference, **photo)
+    assert torch.equal(result[0], native[0]) and torch.equal(gen.get_state(), reference.get_state())
+    assert torch.equal(result[2], ~cut) and not lost.any()
+    ds = g.data.VOSMemmapDataset(path, load_siblings=False, long_window_prob=0.)
+    loader = g.data.DistributedVOSLoader(ds, 1, shuffle=False)
+    with g._GuardedPrefetcher(loader, "cpu", rollout_aug=True, n_slots=3, aug_kwargs=opts) as pf:
+        pf._aug_rng.manual_seed(seed)
+        batch = pf.next_batch()
+    assert torch.equal(batch.unknown_void_frames, cut)
+    assert torch.equal(batch.valid_frame_mask, ~cut) and not batch.target_vanished.any()
+
+
+@pytest.mark.parametrize("b,seed,start,settings", [
+    (1, 1, 14, dict(hard_distractor_prob=1.)),
+    (2, 7, 13, dict(copy_paste_prob=1.)),
+    (1, 113, 37, dict(hard_distractor_prob=.35, occ_aug_prob=.5)),
+    (1, 3, 13, {}), (2, 3, 21, {}),  # feathered, flipped donor boxes
+    (1, 3, 13, dict(occ_aug_v2=False)),
+    (1, 4, 5, {}),  # rolled foreground in same-background box
+    (1, 5, None, dict(zoom_out_mean_pad=False)),  # reflection-padded M2 pan
+])
+def test_rollout_cpu_combined_paste_and_donor_box(b, seed, start, settings):
+    rgb = torch.randint(256, (1, 48, 32, 32, 3), dtype=torch.uint8,
+                        generator=torch.Generator().manual_seed(75)).repeat(b, 1, 1, 1, 1)
+    masks = torch.zeros(b, 48, 32, 32)
+    region = slice(3, 11) if seed == 5 else slice(8, 24)
+    masks[:, :, region, region] = 1
+    valid = torch.ones(b, 48, dtype=torch.bool)
+    opts = dict(hflip_prob=0., affine_prob=0., color_jitter_prob=1., frame_photo_drift_prob=1.,
+                frame_blur_prob=1., occ_aug_prob=1., occ_aug_v2=True, occ_min_frames=4, occ_max_frames=4)
+    opts.update(settings)
+    gen = torch.Generator().manual_seed(seed)
+    result, lost = g._augment_cpu(rgb, masks, valid, rollout_aug=True, generator=gen, **opts)
+    reference = torch.Generator().manual_seed(seed)
+    native = g.data.gpu_vos_augment(rgb, masks, valid, temporal_reverse_prob=0., generator=reference, **opts)
+    assert torch.equal(gen.get_state(), reference.get_state()) and torch.equal(result[0], native[0])
+    expected = torch.zeros_like(valid)
+    if start is not None:
+        expected[0, start:start+4] = True
+    if (b, seed) == (2, 3):
+        expected[1, 3:7] = True  # The second row pans reflected foreground into background.
+    if settings.get("copy_paste_prob"):
+        expected[:] = True  # both siblings paste, including the guarded prompt halo
+    empty = ~result[1][0].flatten(1).any(-1)
+    assert empty.sum() == 4
+    if seed == 5:
+        assert empty.nonzero().flatten().tolist() == [40, 41, 42, 43]
+    assert torch.equal(result[2], ~expected) and not lost.any()
+
+
+@pytest.mark.parametrize("t,seed,start", [(24, 16, 20), (48, 0, 14)])
+def test_rollout_direct_absent_recipient_same_recording(tmp_path, t, seed, start):
+    path = g._fixture(tmp_path, 32, 4, rollout_chunks=3)
+    root = tmp_path / "shard_0000"
+    meta = json.loads(path.read_text())
+    clips = meta["shards"][0]["clips"]
+    clips[1], clips[2] = clips[2], clips[1]
+    path.write_text(json.dumps(meta))
+    rgb = g.np.fromfile(root / "rgb.bin", dtype=g.np.uint8).reshape(4, 48, 32, 32, 3)
+    rgb[[1, 2]] = rgb[[2, 1]]
+    rgb.tofile(root / "rgb.bin")
+    masks = g.np.zeros((4, 48, 32, 32), dtype=g.np.uint8)
+    masks[:, :, 8:24, 8:24] = 1
+    masks[0, 1:] = 0
+    g.data.pack_bitmasks(masks).tofile(root / "masks.bin")
+    masks.any(axis=(2, 3)).astype(g.np.uint8).tofile(root / "present.bin")
+    ds = g.data.VOSMemmapDataset(path, load_siblings=False, long_window_prob=0.)
+    loader = g.data.DistributedVOSLoader(ds, 2, shuffle=False)
+    opts = dict(hflip_prob=0., affine_prob=0., color_jitter_prob=0., occ_aug_prob=1.,
+                occ_aug_v2=True, occ_min_frames=4, occ_max_frames=4)
+    with g._GuardedPrefetcher(loader, "cpu", rollout_aug=True, target_t_len=t, n_slots=3,
+                              fadvise_lookahead=0, aug_kwargs=opts) as pf:
+        pf._aug_rng.manual_seed(seed)
+        batch = pf.next_batch()
+    cut = torch.zeros(t, dtype=torch.bool)
+    cut[start:start+4] = True
+    assert batch.dataset_ids.max() < 2**32 and not batch.target_masks[0, 1:].any()
+    assert torch.equal(batch.unknown_void_frames[0], cut)
+    assert torch.equal(batch.valid_frame_mask[0], ~cut)
+    assert not (batch.present_mask | batch.target_vanished)[batch.unknown_void_frames].any()
+
+
+@pytest.mark.parametrize("b,seed,start", [(1, 0, 4), (1, 1, 18), (2, 5, 41)])
+def test_rollout_cpu_m1_partial_and_full(b, seed, start):
+    masks = torch.zeros(b, 48, 32, 32)
+    masks[:, :, 10:22, 10:22] = 1
+    rgb = (255 * masks[..., None]).byte().repeat(1, 1, 1, 1, 3)
+    valid = torch.ones(b, 48, dtype=torch.bool)
+    opts = dict(hflip_prob=0., affine_prob=0., color_jitter_prob=0., occ_aug_prob=1.,
+                occ_aug_v2=True, occ_min_frames=4, occ_max_frames=4)
+    result, lost = g._augment_cpu(rgb, masks, valid, rollout_aug=True,
+                                  generator=torch.Generator().manual_seed(seed), **opts)
+    assert (~result[2][0]).nonzero().flatten().tolist() == list(range(start, start + 4))
+    assert (~result[1][0].flatten(1).any(-1)).nonzero().flatten().tolist() == [start + 1, start + 2]
+    assert not lost.any()
+
+
+@pytest.mark.parametrize("match_zero", [True, False])
+def test_rollout_cpu_m1_effective_donor_time(match_zero):
+    masks = torch.zeros(2, 48, 32, 32)
+    masks[:, :, 10:22, 10:22] = 1
+    masks[1, 41:45] = 0
+    rgb = torch.zeros(2, 48, 32, 32, 3, dtype=torch.uint8)
+    rgb[1, 0 if not match_zero else slice(1, None)] = 127
+    result, _ = g._augment_cpu(rgb, masks, torch.ones(2, 48, dtype=torch.bool), rollout_aug=True,
+        generator=torch.Generator().manual_seed(5), hflip_prob=0., affine_prob=0., color_jitter_prob=0.,
+        occ_aug_prob=1., occ_aug_v2=True, occ_min_frames=4, occ_max_frames=4)
+    assert (~result[2][0, 41:45] == match_zero).all()
+
+
+@pytest.mark.parametrize("b,start", [(1, 5), (2, 1)])
+@pytest.mark.parametrize("size", [32, 96])
+def test_rollout_cpu_rolled_background_coverage(b, start, size):
+    masks = torch.zeros(b, 48, size, size)
+    masks[:, :, size//2-4:size//2+4, size//2-4:size//2+4] = 1
+    rgb = (255 * masks[..., None]).byte().repeat(1, 1, 1, 1, 3)
+    result, _ = g._augment_cpu(rgb, masks, torch.ones(b, 48, dtype=torch.bool), rollout_aug=True,
+        generator=torch.Generator().manual_seed(4), hflip_prob=0., affine_prob=0., color_jitter_prob=0.,
+        occ_aug_prob=1., occ_aug_v2=True, occ_min_frames=4, occ_max_frames=4)
+    run = slice(start, start + 4)
+    assert not result[1][0, run].any()
+    assert ((result[0][0, run] > 0).flatten(1).any(-1) == (size == 32)).all()
+    assert (result[2][0, run] == (size == 96)).all()
+
+
+def test_rollout_cpu_unchanged_rotated_donor(tmp_path):
+    path = g._fixture(tmp_path, 32, 4, rollout_chunks=3)
+    root = tmp_path / "shard_0000"
+    rgb = g.np.fromfile(root / "rgb.bin", dtype=g.np.uint8).reshape(4, 48, 32, 32, 3)
+    rgb[1] = rgb[0, :, ::-1, ::-1]
+    rgb.tofile(root / "rgb.bin")
+    masks = g.np.zeros((4, 48, 32, 32), dtype=g.np.uint8)
+    masks[:, :, 12:20, 12:20] = 1
+    g.data.pack_bitmasks(masks).tofile(root / "masks.bin")
+    ds = g.data.VOSMemmapDataset(path, load_siblings=False, long_window_prob=0.)
+    loader = g.data.DistributedVOSLoader(ds, 2, shuffle=False)
+    opts = dict(hflip_prob=0., affine_prob=0., color_jitter_prob=0., occ_aug_prob=1.,
+                occ_aug_v2=True, occ_min_frames=4, occ_max_frames=4)
+    with g._GuardedPrefetcher(loader, "cpu", rollout_aug=True, aug_kwargs=opts, n_slots=2) as pf:
+        pf._aug_rng.manual_seed(3)
+        batch = pf.next_batch()
+    assert batch.unknown_void_frames[0].nonzero().flatten().tolist() == [21, 22, 23, 24]
+    assert not batch.target_masks[0, 21:25].any()
+
+
+@pytest.mark.parametrize("mode", ["copy", "distinct", "sweep"])
+def test_rollout_cpu_same_recording_different_rgb(tmp_path, mode):
+    path = g._fixture(tmp_path, 32, 4, rollout_chunks=3)
+    _swap_fixture_rows(path, 2, 32, 48)
+    ds = g.data.VOSMemmapDataset(path, load_siblings=False, long_window_prob=0.)
+    loader = g.data.DistributedVOSLoader(ds, 2, shuffle=False)
+    opts = dict(hflip_prob=0., affine_prob=0., color_jitter_prob=0., occ_aug_prob=0.)
+    if mode == "copy":
+        opts.update(copy_paste_prob=1.)
+    elif mode == "distinct":
+        opts.update(b1_longstride_prob=1., b1_dist_paste_prob=1., b1_occ_prob=0.)
+    else:
+        opts.update(occ_aug_prob=1., occ_aug_v2=True, occ_min_frames=4, occ_max_frames=4)
+    with g._GuardedPrefetcher(loader, "cpu", rollout_aug=True, aug_kwargs=opts, n_slots=2,
+                              fadvise_lookahead=0) as pf:
+        pf._aug_rng.manual_seed(5 if mode == "sweep" else 0)
+        batch = pf.next_batch()
+    void = batch.unknown_void_frames
+    if mode == "copy":
+        assert void[0, 0] and void[:, 1:].all()
+    elif mode == "distinct":
+        assert void[0, 1:].any() and not void[0, 0]
+    else:
+        assert void[0, 42:44].all()
+    assert not batch.valid_frame_mask[void].any()
+
+
+def test_rollout_cpu_odd_batch_wraparound():
+    rgb = torch.zeros(3, 48, 32, 32, 3, dtype=torch.uint8)
+    rgb[1] = 127
+    masks = torch.zeros(3, 48, 32, 32)
+    masks[:, :, 10:22, 10:22] = 1
+    result, _ = g._augment_cpu(rgb, masks, torch.ones(3, 48, dtype=torch.bool), rollout_aug=True,
+        generator=torch.Generator().manual_seed(0), hflip_prob=0., affine_prob=0., color_jitter_prob=0.,
+        copy_paste_prob=1.)
+    assert result[2][:2].all() and not result[2][2, 1:].any()
+
+
+def test_rollout_cpu_reciprocal_cutaway(tmp_path):
+    path = g._fixture(tmp_path, 32, 8, rollout_chunks=3)
+    _swap_fixture_rows(path, 4, 32, 48)
+    with g.build_g67_stage3_prefetch_aug_loader(path, "cpu", batch_size=2, rollout_chunks=3,
+            rollout_aug=True, shuffle=False, long_window_prob=0., n_slots=2, lookahead=0) as adapter:
+        adapter.prefetcher._aug_rng.manual_seed(6)
+        batch = adapter.prefetcher.next_batch()
+    assert batch.unknown_void_frames[0].nonzero().flatten().tolist() == [7, 8, 9, 10]
+    assert not batch.valid_frame_mask[0, 7:11].any()
+    assert all(not gate[0].any() for gate in _endpoint_gates(g.stage3_view(batch, rollout_chunks=3)))
+
+
+def test_stacked_gpu_stage_owns_metadata_until_discard():
+    pf = object.__new__(g._GuardedPrefetcher)
+    reads = pf._reads = g._ResolvedReads(None, None, 2, rollout_aug=True)
+    pf._slots = [SimpleNamespace(metadata_rows=reads._reserve([1 << i], [20 + i]),
+                                 loader_state_after={"index": i}) for i in (7, 8)]
+    indices = torch.tensor([int(slot.metadata_rows[0]) for slot in pf._slots])
+    with reads.draw(staged=True):
+        for i in range(2):
+            pf._retain_slot(i)
+        # PR-2K keeps only the last host slot's state on the H2D stage.
+        state = pf._slots[-1].loader_state_after
+    for j in range(100):
+        slot = pf._slots[j % 2]
+        slot.metadata_rows = reads._reserve([1 << (j % 64)], [j])
+        slot.loader_state_after = {}
+    void, rec = reads._resolve(indices, with_rec=True)
+    assert void.tolist() == [128, 256] and rec.tolist() == [27, 28]
+    assert dict(state) == {"index": 8} and len(reads.owners) == 4
+    del state
+    gc.collect()
+    assert len(reads.owners) == 2
+
+
+def test_rollout_committed_metadata_survives_flush(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    import threading
+    import time
+
+    path = g._fixture(tmp_path, 32, 8, rollout_chunks=3)
+    meta = json.loads(path.read_text())
+    for i, row in enumerate(meta["shards"][0]["clips"]):
+        row["unknown_void_frames"] = [row["frame_indices"][8 if i else 7]]
+    path.write_text(json.dumps(meta))
+    ds = g.data.VOSMemmapDataset(path, load_siblings=False, long_window_prob=0.)
+    loader = g.data.DistributedVOSLoader(ds, 1, shuffle=False)
+    entered, resume = threading.Event(), threading.Event()
+    with g._GuardedPrefetcher(loader, "cpu", rollout_aug=True, n_slots=2, gpu_queue_depth=1,
+                              fadvise_lookahead=0, augment=False) as pf, ThreadPoolExecutor(1) as pool:
+        resolve = pf._reads._resolve
+
+        def pause(indices, **kwargs):
+            entered.set()
+            assert resume.wait(20)
+            return resolve(indices, **kwargs)
+
+        def filled():
+            deadline = time.monotonic() + 10
+            while pf._ready_q.qsize() < 2:
+                assert time.monotonic() < deadline
+                time.sleep(.005)
+
+        with patch.object(pf._reads, "_resolve", pause):
+            pending = pool.submit(pf.next_batch)
+            try:
+                assert entered.wait(10)
+                filled()
+                for _ in range(2):
+                    pf.flush_gpu_queue(flush_host=True, rewind_to_consumed=True)
+                    filled()
+            finally:
+                resume.set()
+            batch = pending.result(timeout=10)
+    assert batch.unknown_void_frames.nonzero().tolist() == [[0, 7]]
+    assert all(not gate.any() for gate in _endpoint_gates(g.stage3_view(batch, rollout_chunks=3)))
+
+
+def test_rollout_cpu_clear_void_without_metadata():
+    pf = object.__new__(g._GuardedPrefetcher)
+    pf.is_cuda = pf._has_void_metadata = False
+    pf._rollout_aug = True
+    void = torch.zeros(1, 24, dtype=torch.bool)
+    void[0, 7] = True
+    batch = SimpleNamespace(frames=torch.empty(1, 24, 3, 8, 8), rollout_mo_void=void,
+                            valid_frame_mask=torch.ones_like(void), present_mask=torch.ones_like(void),
+                            target_vanished=torch.ones_like(void), distractor_mask=torch.ones(1, 24, 1, 8, 8))
+    with patch.object(g, "_cpu_batch", return_value=batch):
+        assert pf.next_batch() is batch
+    assert torch.equal(batch.unknown_void_frames, void)
+    for mask in (batch.valid_frame_mask, batch.present_mask, batch.target_vanished, batch.distractor_mask):
+        assert mask[~void].all() and not mask[void].any()
+
+
+@pytest.mark.parametrize("source", ["sibling", "next_window", "unrelated"])
+def test_rollout_cpu_cutaway_and_full_ignore(tmp_path, source):
+    path = g._fixture(tmp_path, 32, 8, rollout_chunks=3)
+    root = tmp_path / "shard_0000"
+    # Stack two native slots. Change the second draw to another window or recording.
+    i = {"sibling": 1, "next_window": 2, "unrelated": 4}[source]
+    meta = json.loads(path.read_text())
+    clips = meta["shards"][0]["clips"]
+    clips[1], clips[i] = clips[i], clips[1]
+    path.write_text(json.dumps(meta))
+    rgb = g.np.fromfile(root / "rgb.bin", dtype=g.np.uint8).reshape(8, 48, 32, 32, 3)
+    rgb[[1, i]] = rgb[[i, 1]]
+    rgb.tofile(root / "rgb.bin")
+    ignore = g.np.zeros((2, 48, 32, 4), dtype=g.np.uint8)
+    ignore[1, 15] = 255
+    ignore.tofile(root / "ignore_masks.bin")
+    g.np.array([1] + [0]*7, dtype=g.np.int32).tofile(root / "ignore_idx.bin")
+    ds = g.data.VOSMemmapDataset(path, load_siblings=False, long_window_prob=0.)
+    loader = g.data.DistributedVOSLoader(ds, 1, shuffle=False)
+    opts = dict(hflip_prob=0., affine_prob=0., color_jitter_prob=0., occ_aug_prob=1.,
+                occ_aug_v2=True, occ_min_frames=4, occ_max_frames=4)
+    with g._GuardedPrefetcher(loader, "cpu", rollout_aug=True, target_batch_size=2,
+                              fadvise_lookahead=0, aug_kwargs=opts) as pf:
+        pf._aug_rng.manual_seed(0)
+        with patch.object(g.data, "gpu_vos_augment", wraps=g.data.gpu_vos_augment) as run:
+            batch = pf.next_batch()
+        assert not run.call_args_list[0].args[2][0, 15]
+    assert not batch.target_masks[0, 14:18].any()
+    expected = torch.zeros(2, 48, dtype=torch.bool)
+    expected[0, 15] = True
+    if source != "unrelated":
+        expected[0, 14:18] = True
+        expected[1, 28:32] = True  # other row draws M1, including partial coverage
+    assert torch.equal(batch.unknown_void_frames, expected)
+    assert batch.ignore_pixel_mask[0, 15].all()
+    assert not (batch.valid_frame_mask | batch.present_mask | batch.target_vanished)[expected].any()
+    assert batch.valid_frame_mask[0, 14].item() == (source == "unrelated")
+
+
+def _rollout_void_fixture(root, chunks):
+    path = g._fixture(root, 64, 8, rollout_chunks=chunks)
+    meta = json.loads(path.read_text())
+    positions = [*range(4, 16*chunks, 16), 16*chunks-1]
+    for row in meta["shards"][0]["clips"]:
+        row["unknown_void_frames"] = [row["frame_indices"][i] for i in positions]
+    path.write_text(json.dumps(meta))
+    return path, positions
+
+
+@pytest.mark.parametrize("chunks", [3, 4])
+def test_rollout_aug_cpu_void_before_planning(tmp_path, chunks):
+    path, positions = _rollout_void_fixture(tmp_path, chunks)
+    expected = torch.zeros(2, 16*chunks, dtype=torch.bool)
+    expected[:, positions] = True
+    with g.build_g67_stage3_prefetch_aug_loader(path, "cpu", batch_size=1, target_batch_size=2, n_slots=3,
+            rollout_chunks=chunks, rollout_aug=True, long_window_prob=0., hard_distractor_prob=1.,
+            occ_aug_prob=0., load_siblings=True) as adapter:
+        with patch.object(g.data, "gpu_vos_augment", wraps=g.data.gpu_vos_augment) as run:
+            batch = adapter.prefetcher.next_batch()
+        assert torch.equal(run.call_args_list[0].args[2], ~expected)
+        assert torch.equal(batch.unknown_void_frames, expected)
+        assert not (batch.valid_frame_mask | batch.present_mask | batch.target_vanished)[expected].any()
+        assert not batch.distractor_mask[expected].any()
+        view = g.stage3_view(batch, rollout_chunks=chunks)
+        assert view.context_frame_mask.all() and not view.supervise_frame_mask[expected].any()
+        assert not view.distractor_mask[expected].any() and view.distractor_mask[~expected].any()
+
+
+def test_rollout_aug_min_frames_binding_is_private():
+    def native_draw():
+        from second_opt.vos.vos_aug_triton import vos_aug_triton_forward
+        return vos_aug_triton_forward(occ_max_frames=5)
+
+    with patch.object(g.aug, "vos_aug_triton_forward", side_effect=lambda **kwargs: kwargs):
+        draw = g._with_occ_min_frames(native_draw, 3)
+        assert draw() == dict(occ_min_frames=3, occ_max_frames=5)
+        assert native_draw() == dict(occ_max_frames=5)
+
+
+@pytest.mark.parametrize("t,enabled", [(16, True), (24, True), (32, False), (48, False), (48, True), (64, True)])
+def test_rollout_aug_host_void_cleared_after_native_reads(t, enabled):
+    np = g.np
+
+    def native(*args):
+        # Every reader deliberately overwrites any pre-cleared values.
+        args[-1][:] = 1
+
+    class Loader:
+        _shared_quota_pool = None
+        dataset = SimpleNamespace(_unknown_void_local=[{3}, {10}], load_siblings=True,
+                                  _sib_offsets=np.array([0, 1]), _sib_indices=np.array([1]),
+                                  read_clip_into=native, read_multi_object_strided_into=native)
+
+        def fill_host_buffers(self, indices, rgb, masks, valid, *args, long_window_sampler):
+            self.dataset.read_clip_into(0, None, None, valid[0])
+            self.dataset.read_multi_object_strided_into(0, 2*np.arange(t), 2, None, None, valid[1])
+            entry = SimpleNamespace(unknown_void_local={t + 7})
+            long_window_sampler.read_entry_window_into(entry, t + np.arange(t), None, None, valid[2])
+
+    loader = Loader()
+    sampler = SimpleNamespace(source_dataset=loader.dataset, read_entry_window_into=native)
+    reads = g._ResolvedReads(loader, g._ReadAhead(0), 3, rollout_aug=enabled)
+    valid = np.zeros((3, t), dtype=np.uint8)
+    ids = np.zeros(3, dtype=np.int64)
+    reads.fill([0, 0, 0], np.empty((3, t)), None, valid, None, None, None, ids, long_window_sampler=sampler)
+    assert np.argwhere(valid == 0).tolist() == ([[0, 3], [1, 5], [2, 7]] if enabled and t > 16 else [])
+    bits = torch.from_numpy(ids >> 32)
+    assert (reads._resolve(bits) if t > 32 or (enabled and t > 16) else bits).tolist() == [1 << 3, 1 << 5, 1 << 7]
+
+
+@pytest.mark.parametrize("void_prompt", [True, False])
+def test_rollout_aug_bad_donor_prompt_kills_only_pasted_slot(void_prompt):
+    pf = object.__new__(g._GuardedPrefetcher)
+    pf._triton_aug_scratch = None
+    valid = torch.ones(2, 48, dtype=torch.bool)
+    void = torch.zeros_like(valid)
+    if void_prompt:
+        void[1, 0] = True
+    else:
+        valid[1, 0] = False
+    valid[1, 9] = False
+    original = torch.tensor([[True, False, True], [True, True, True]])
+    batch = SimpleNamespace(valid_objects=torch.ones_like(original), valid_frame_mask=valid, present_mask=valid,
+                            prompt_masks_k=torch.ones(2, 3, 4, 4), target_masks_k=torch.ones(2, 48, 3, 4, 4),
+                            present_masks_k=torch.ones(2, 48, 3, dtype=torch.bool))
+    batch.target_masks = batch.target_masks_k[:, :, :1]
+    batch.prompt_mask = batch.prompt_masks_k[:, :1]
+    assert batch.target_masks.data_ptr() == batch.target_masks_k.data_ptr()
+    assert batch.prompt_mask.data_ptr() == batch.prompt_masks_k.data_ptr()
+    surviving, _, extra = pf._mask_pasted_frames(batch, valid, original, void, None)
+    assert batch.target_masks.data_ptr() == batch.target_masks_k.data_ptr()
+    assert batch.prompt_mask.data_ptr() == batch.prompt_masks_k.data_ptr()
+    assert not surviving.any() and torch.equal(extra, void)
+    assert torch.equal(batch.valid_objects, original) and batch.valid_frame_mask[0].all()
+    assert torch.equal(batch.prompt_masks_k.bool(), original[..., None, None].expand_as(batch.prompt_masks_k))
+    assert torch.equal(batch.target_masks_k.bool(), original[:, None, :, None, None].expand_as(batch.target_masks_k))
+    assert torch.equal(batch.present_masks_k, original[:, None].expand_as(batch.present_masks_k))
+
+
+@pytest.mark.parametrize("metadata", [False, True])
+def test_rollout_aug_first_enable_donor_time_map_and_inactive_slots(metadata):
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    pf = object.__new__(g._GuardedPrefetcher)
+    pf.is_cuda = pf._rollout_aug = True
+    pf._slot_t_len = 64
+    pf._has_void_metadata = metadata
+    pf._reads = g._ResolvedReads(None, None, 4, rollout_aug=True)
+    pf._aug_rng_lock = threading.RLock()
+    pf._copy_stream = SimpleNamespace(record_event=lambda: None)
+    pf.get_target_size = lambda: 32
+    pf.multi_obj_k = 2
+    pf.training = pf.augment = False
+    # Emulate a larger scratch allocation with a nonidentity donor time map.
+    source = torch.arange(64).repeat(4, 1)
+    source[1] = source[1].roll(1)
+    vt = torch.ones_like(source)
+    vt[1, 12] = 3  # Fully ignored in output time, independent of the source roll.
+    flags = torch.zeros_like(source)
+    flags[0, 14:16] = g.aug.FLAG_ZERO_MASKS
+    sb = torch.arange(4)[:, None].expand_as(source).clone()
+    sb[0, 14] = 1  # Cross-clip cutaway. Frame 15 stays on the same clip.
+    pf._triton_aug_scratch = SimpleNamespace(t_src=source.flatten(), valid_tmp=vt, flags=flags, src_b=sb)
+    pf._aug_lock = threading.RLock()
+    pf.aug_kwargs, pf._ever_enabled_augs = {}, set()
+    adapter = object.__new__(g.G67Stage3AsyncPrefetchAugAdapter)
+    adapter.prefetcher, adapter.closed = pf, False
+    adapter.rollout_chunks, adapter.rollout_aug = 4, True
+    adapter.get_aug_probs = lambda: dict(pf.aug_kwargs)
+    valid = torch.ones(2, 64, dtype=torch.bool)
+    valid[0, 9] = valid[1, 37] = False
+    original = valid.clone()
+    objects = torch.tensor([[True, False], [True, True]])
+    void = torch.zeros_like(valid)
+    ids = torch.tensor([3, 5])
+    if metadata:
+        void[0, 63] = void[1, 20] = True
+        ids |= torch.from_numpy(pf._reads._reserve([1 << 63, 1 << 20])) << 32
+
+    def plan(self, rgb, masks, valid_in, *args, **kwargs):
+        # Enable after the wrapper enters super(), before the native snapshot.
+        with ThreadPoolExecutor(1) as pool:
+            pool.submit(adapter.set_aug_probs, b1_mo_paste_prob=1., flush=False).result(timeout=5)
+        assert self.aug_kwargs["b1_mo_paste_prob"] == 1.
+        assert torch.equal(valid_in, original & ~void)
+        return SimpleNamespace(frames=rgb, dataset_ids=ids, valid_objects=torch.ones_like(objects),
+                               valid_frame_mask=valid_in, present_mask=valid_in,
+                               present_masks_k=valid_in[..., None].expand(-1, -1, 2)), None, None
+
+    pf._mark_vanished = lambda batch, *args: setattr(batch, "target_vanished", torch.ones_like(valid))
+    rgb = torch.empty(2, 64, 32, 32, 3, dtype=torch.uint8)
+    with patch.object(g.data.AsyncVOSBatchPrefetcher, "_run_gpu_aug_from_tensors", plan), \
+            patch.object(pf._reads, "_resolve", wraps=pf._reads._resolve) as resolve:
+        batch, _, _ = pf._run_gpu_aug_from_tensors(rgb, None, valid, None, None, None, ids, obj_valid_g=objects)
+        assert resolve.call_count == int(metadata)
+    with patch.object(g.data.AsyncVOSBatchPrefetcher, "next_batch", return_value=batch):
+        batch = pf.next_batch()
+    expected = void.clone()
+    expected[0, [12, 14, 38]] = True
+    expected[0, 21] = metadata
+    assert torch.equal(valid, original) and batch.dataset_ids.tolist() == [3, 5]
+    assert torch.equal(batch.unknown_void_frames, expected)
+    assert torch.equal(batch.valid_frame_mask, original & ~expected)
+    assert torch.equal(batch.present_mask, batch.valid_frame_mask)
+    assert torch.equal(batch.present_masks_k, batch.valid_frame_mask[..., None].expand(-1, -1, 2))
+    assert torch.equal(batch.target_vanished, ~expected)
+
+
+def _endpoint_gates(view):
+    truth = view.target_masks[:, :16]
+    mask = torch.zeros_like(truth, dtype=torch.float32)
+    occ = mask[..., 0, 0]
+    kd = g.g65._endpoint_kd(mask, occ, torch.full_like(mask[:, 7::8], 8.), torch.full_like(occ[:, 7::8], 8.),
+                            truth, valid_objects=view.valid_objects, label_valid_mask=view.label_valid_mask[:, :16],
+                            supervise_frame_mask=view.supervise_frame_mask[:, :16],
+                            unknown_void_frames=view.unknown_void_frames[:, :16],
+                            target_vanished=view.target_vanished[:, :16], unlabeled_kd_gate=True)
+    return kd.mask_gate[:, 0], kd.occ_gate[:, 0]
+
+
+@pytest.mark.parametrize("k", [1, 2])
+@pytest.mark.parametrize("chunks,enabled", [(1, False), (1, True), (3, False), (3, True), (4, False)])
+@pytest.mark.parametrize("training,augment", [(True, False), (True, True), (False, True)])
+def test_rollout_identity_unlabeled_visible_kd(k, chunks, enabled, training, augment):
+    batch = _batch()
+    for name in ("frames", "valid_frame_mask", "present_mask", "target_masks", "target_masks_k"):
+        x = getattr(batch, name)
+        setattr(batch, name, torch.cat([x] * chunks, 1))
+    batch.present_mask[:, 7] = False
+    batch.valid_frame_mask[:, 7] = False
+    batch.present_masks_k = batch.valid_frame_mask[..., None].expand(-1, -1, k)
+    if k == 1:
+        batch.prompt_masks_k = batch.target_masks_k = batch.valid_objects = None
+    y = batch.target_masks_k if k == 2 else batch.target_masks
+    assert y[:, 7].bool().flatten(2).any(-1).all()
+    packed = torch.from_numpy(g.data.pack_bitmasks(y.transpose(1, 2).numpy()))
+    pf = object.__new__(g._GuardedPrefetcher)
+    pf.training, pf.augment, pf.multi_obj_k = training, augment, k
+    pf._triton_aug_scratch = None
+    pf._rollout_aug = enabled
+    pf._mark_vanished(batch, packed, 2, 16 * chunks, 64, 64)
+    legacy = k == 1 and not (enabled and chunks > 1)
+    assert (batch.target_vanished[:, 7] == legacy).all()
+    view = g.stage3_view(batch, rollout_chunks=chunks)
+    assert all((gate == (not legacy)).all() for gate in _endpoint_gates(view))
+
+
+def test_rollout_active_paste_m1_m3_donor_void():
+    pf = object.__new__(g._GuardedPrefetcher)
+    pf.is_cuda, pf._has_void_metadata = True, False
+    batch = _batch()
+    valid = batch.valid_frame_mask
+    batch.present_masks_k = valid[..., None].expand(-1, -1, 2)
+    flags = torch.zeros_like(valid, dtype=torch.int32)
+    flags[:, 5:8] = g.aug.FLAG_OCC_BOX
+    flags[:, 6] |= g.aug.FLAG_OCC_BOX_SAME_BG
+    flags[:, 8] = g.aug.FLAG_OCC_SWEEP
+    ob = torch.zeros(2, 16, g.aug.OCC_BOX_STRIDE)
+    ob[:, :, 4] = torch.tensor([[1], [0]])
+    ob[:, 5:7, 12] = 1  # Frame 7 has no live box.
+    meta = torch.zeros(2, 16, g.aug.MAX_OVERLAYS, g.aug.OV_STRIDE)
+    meta[:, :, :, 6] = torch.tensor([1, 0])[:, None, None]
+    meta[:, :, 0, 12] = 1
+    meta[:, :, 0, 13] = g.aug.OV_FLAG_IS_MO_PASTE
+    count = torch.ones_like(flags)
+    count[:, 3:5] = count[:, 10:12] = 2
+    meta[:, 10, 1, 13] = g.aug.OV_FLAG_HAS_BBOX
+    meta[:, 10, 1, 15:17] = torch.tensor([1e9, -1e9])
+    meta[:, 11, 1, 7:9] = torch.tensor([12., 1.])
+    stats = torch.ones(2, 2, 16, 7, dtype=torch.int64)
+    stats[1, 1, 12, 0] = 0
+    meta[0, 4, 1, 6] = 0  # Self-clone. Frame 3 has the donor sweep.
+    pf._triton_aug_scratch = SimpleNamespace(t_src=torch.arange(16).repeat(2, 1), flags=flags,
+        src_b=torch.arange(2)[:, None].expand_as(flags), ov_meta=meta, ov_cnt=count, occ_box=ob, stats_i=stats)
+    count[:, 12:16] = 2
+    meta[:, 12:16, 1, 13] = g.aug.OV_FLAG_HAS_BBOX
+    meta[:, 12:16, 1, 15:19] = torch.tensor([[0., 3., -33.79, -17.33], [-4., -1., 0., 1.],
+                                             [64., 65., 0., 1.], [0., 1., 64., 65.]])
+    meta[:, 3, 1, 13] = g.aug.OV_FLAG_HAS_BBOX
+    meta[:, 3, 1, 15:19] = torch.tensor([63., 67., -3., 0.])
+    original = torch.tensor([[True, False], [True, True]])
+    active, _, batch.rollout_mo_void = pf._mask_pasted_frames(batch, valid, original, None, pf._triton_aug_scratch)
+    pf._clear_void(batch, batch.rollout_mo_void)
+    assert active.nonzero().tolist() == [[0, 1]]
+    with patch.object(g.data.AsyncVOSBatchPrefetcher, "next_batch", return_value=batch):
+        view = g.stage3_view(pf.next_batch())
+    assert view.unknown_void_frames.nonzero().tolist() == [[0, 3], [0, 5]]
+    assert torch.equal(view.supervise_frame_mask[:, 1:], ~view.unknown_void_frames[:, 1:])
+
+
+def _run_interpreted(fn, *args):
+    # Triton selects the interpreter when importing the kernel and its callees.
+    script = "import runpy, sys; runpy.run_path(sys.argv[1])[sys.argv[2]](*sys.argv[3:])"
+    subprocess.run([sys.executable, "-B", "-c", script, __file__, fn.__name__, *args], check=True, timeout=60,
+                   env=dict(os.environ, CUDA_VISIBLE_DEVICES="", TRITON_INTERPRET="1",
+                            PYTHONPATH=os.pathsep.join(map(str, (g._SRC, g._MODULE.parents[2])))))
+
+
+@pytest.mark.parametrize("source", ["rgb", "recording", "unrelated"])
+def test_rollout_triton_native_cutaway_ignore_and_kd(source):
+    _run_interpreted(_native_cutaway_ignore_and_kd, source)
+
+
+def _native_cutaway_ignore_and_kd(source):
+    # Simulate a completed Triton draw with zeroed masks and cleared output ignore.
+    import threading
+
+    pf = object.__new__(g._GuardedPrefetcher)
+    pf.is_cuda = pf._rollout_aug = pf.training = pf.augment = True
+    pf._aug_rng_lock = threading.RLock()
+    pf._copy_stream = SimpleNamespace(record_event=lambda: None)
+    pf.get_target_size = lambda: None
+    pf.multi_obj_k = 1
+    pf._has_void_metadata = source != "rgb"
+    ids = torch.tensor([3, 5])
+    if pf._has_void_metadata:
+        pf._reads = g._ResolvedReads(None, None, 4, rollout_aug=True)
+        slots = pf._reads._reserve([0, 0], [11, 11 if source == "recording" else 12])
+        ids |= torch.from_numpy(slots) << 32
+    valid = torch.ones(2, 64, dtype=torch.bool)
+    rgb = torch.zeros(2, 64, 16, 16, 3, dtype=torch.uint8)
+    if source != "rgb":
+        rgb[1] = 127
+    ignore = torch.zeros(2, 64, 16, 2, dtype=torch.uint8)
+    ignore[0, 7] = 255
+    ignore[1, 7] = 255
+    ignore[1, 7, 0, 1] = 254
+    flags = torch.zeros_like(valid, dtype=torch.int32)
+    flags[:, 7:10] = g.aug.FLAG_ZERO_MASKS
+    sb = torch.arange(2)[:, None].expand_as(flags).clone()
+    sb[:, 7:9] = sb.flip(0)[:, 7:9]  # Frame 9 is a clean pan.
+    flags[:, 10:12] = g.aug.FLAG_OCC_BOX
+    flags[:, 11] |= g.aug.FLAG_OCC_BOX_SAME_BG
+    flags[:, 12] = g.aug.FLAG_OCC_SWEEP
+    box = torch.zeros(2, 64, g.aug.OCC_BOX_STRIDE)
+    box[:, :, 4] = torch.tensor([[1], [0]])
+    box[:, 10:12, 12] = 1
+    count = torch.zeros_like(flags)
+    count[:, 13:17] = 1
+    meta = torch.zeros(2, 64, g.aug.MAX_OVERLAYS, g.aug.OV_STRIDE)
+    meta[:, :, 0, 6] = torch.tensor([[1], [0]])
+    meta[:, :, 0, 7] = torch.arange(64)
+    meta[:, 14, 0, 6] = torch.tensor([0, 1])  # self-clone
+    meta[:, 15, 0, 13] = g.aug.OV_FLAG_HAS_BBOX
+    meta[:, 15, 0, 17:19] = torch.tensor([1e9, -1e9])
+    stats = torch.ones(2, 1, 64, 7, dtype=torch.int64)
+    stats[:, 0, 16, 0] = 0
+    pf._triton_aug_scratch = SimpleNamespace(flags=flags, src_b=sb, occ_box=box, ov_cnt=count,
+                                             t_src=torch.arange(64).repeat(2, 1),
+                                             ov_meta=meta, stats_i=stats)
+
+    def plan(self, rgb, masks, valid_in, *args, **kwargs):
+        assert (~valid_in).nonzero().tolist() == [[0, 7]]
+        y = torch.ones(2, 64, 1, 16, 16)
+        y[:, 7:10] = 0
+        batch = g.data.VOSBatch(rgb.permute(0, 1, 4, 2, 3).float(), y[:, 0], y, valid, valid,
+                                torch.zeros_like(y, dtype=torch.bool), torch.ones(2), ids,
+                                distractor_mask=torch.ones_like(y, dtype=torch.bool))
+        return batch, None, None
+
+    pf._mark_vanished = lambda batch, *args: setattr(batch, "target_vanished", torch.zeros_like(valid))
+    with patch.object(g.data.AsyncVOSBatchPrefetcher, "_run_gpu_aug_from_tensors", plan):
+        batch, _, _ = pf._run_gpu_aug_from_tensors(rgb, None, valid, ignore, None, None, ids, has_ignore=True)
+    with patch.object(g.data.AsyncVOSBatchPrefetcher, "next_batch", return_value=batch):
+        batch = pf.next_batch()
+    view = g.stage3_view(batch, rollout_chunks=4)
+    expected = torch.zeros_like(valid)
+    expected[:, 7] = True  # The other row cuts to the fully ignored source.
+    if source != "unrelated":
+        expected[:, [7, 8, 10, 13]] = True
+    assert batch.ignore_pixel_mask[0, 7].all() and not batch.ignore_pixel_mask[1, 7].any()
+    assert torch.equal(batch.unknown_void_frames, expected) and valid.all()
+    assert not batch.distractor_mask[expected].any() and not batch.present_mask[expected].any()
+    assert not view.supervise_frame_mask[expected].any() and view.supervise_frame_mask[:, 9].all()
+    assert all(not gate[0].any() for gate in _endpoint_gates(view))
+
+
+def test_rollout_native_donor_source_frames_and_singleton():
+    _run_interpreted(_native_donor_sources)
+
+
+def _native_donor_sources():
+    import threading
+
+    t = 48
+    for b in (1, 2):
+        pf = object.__new__(g._GuardedPrefetcher)
+        pf._rollout_aug = pf.training = pf.augment = True
+        pf._has_void_metadata = False
+        pf._aug_rng_lock = threading.RLock()
+        pf._copy_stream = SimpleNamespace(record_event=lambda: None)
+        pf.multi_obj_k = 1
+        pf.get_target_size = lambda: None
+        valid = torch.ones(b, t, dtype=torch.bool)
+        flags = torch.zeros(b, t, dtype=torch.int32)
+        source = torch.arange(t, dtype=torch.int32).repeat(b, 1)
+        sb = torch.arange(b, dtype=torch.int32)[:, None].expand_as(flags).clone()
+        ob = torch.zeros(b, t, g.aug.OCC_BOX_STRIDE)
+        count = torch.zeros_like(flags)
+        meta = torch.zeros(b, t, g.aug.MAX_OVERLAYS, g.aug.OV_STRIDE)
+        rgb = torch.zeros(b, t, 16, 17, 3, dtype=torch.uint8)[:, :, :, :16]
+        expected = torch.zeros_like(valid)
+        if b == 1:
+            flags[0, 7:10] = g.aug.FLAG_OCC_BOX
+            flags[0, 8] |= g.aug.FLAG_OCC_BOX_SAME_BG
+            ob[0, 7:9, 12] = 1
+            count[0, 10] = 1  # live Evil Twin with db == 0
+            expected[0, 7] = True
+        else:
+            rgb[1] = 123
+            # Both directions of M1 fallback, including a nonidentity left
+            # map. Candidate 1 at t=9 matches, candidate 0 does not.
+            source[0, 7] = 17
+            rgb[0, 17] = rgb[1, 0] = 42
+            rgb[1, 8] = 0
+            count[0, 7:10] = torch.tensor([1, 1, 2])
+            meta[0, 7:10, :, 6] = 1
+            meta[0, 9, 1, 7] = 8
+            flags[0, 10:12] = g.aug.FLAG_ZERO_MASKS
+            sb[0, 10:12] = 1
+            source[1, 10:12] = torch.tensor([8, 0])
+            rgb[1, 11] = 0
+            flags[0, 12:14] = g.aug.FLAG_OCC_BOX
+            ob[0, 12:14, 4] = ob[0, 12:14, 12] = 1
+            ob[0, 12:14, 5] = torch.tensor([8, 0])
+            rgb[1, 13] = 0
+            expected[0, [7, 9, 10, 12]] = True
+        pf._triton_aug_scratch = SimpleNamespace(t_src=source, flags=flags, src_b=sb, occ_box=ob,
+            ov_cnt=count, ov_meta=meta, stats_i=torch.ones(b, 1, t, 7, dtype=torch.int64))
+        pf._mark_vanished = lambda batch, *args: setattr(batch, "target_vanished", torch.zeros_like(valid))
+
+        def native(self, dense, *args, **kwargs):
+            if b > 1:
+                assert dense.is_contiguous() and torch.equal(rgb, dense)
+            return SimpleNamespace(frames=dense.permute(0, 1, 4, 2, 3), valid_frame_mask=valid,
+                                   present_mask=valid), None, None
+
+        class Copies(torch.utils._python_dispatch.TorchDispatchMode):
+            copies = 0
+
+            def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+                if func == torch.ops.aten.clone.default and args[0].shape == rgb.shape:
+                    self.copies += 1
+                return func(*args, **(kwargs or {}))
+
+        with patch.object(g.data.AsyncVOSBatchPrefetcher, "_run_gpu_aug_from_tensors", native), Copies() as trace:
+            batch, _, _ = pf._run_gpu_aug_from_tensors(rgb, None, valid)
+        assert trace.copies == int(b > 1)
+        assert torch.equal(batch.rollout_mo_void, expected), batch.rollout_mo_void.nonzero()
+        assert torch.equal(batch.valid_frame_mask, ~expected)
+
+
+def test_rollout_exact_rgb_cpu_interpreter():
+    _run_interpreted(_exact_rgb)
+
+
+def _exact_rgb():
+    rgb = torch.zeros(2, 4, 256, 256, 3, dtype=torch.uint8)
+    rgb[1, 1, 1, 1:73] = 13  # misses the old 32x32 sample grid
+    rgb[1, 2, -1, -1, -1] = 1
+    check = torch.tensor([[True, True, True, False]]).repeat(2, 1)
+    partial = torch.empty(2, 4, 32, dtype=torch.bool)
+    source = torch.arange(4).repeat(2, 1)
+    right = torch.where(check, torch.arange(8).view(2, 4).flip(0), -1)
+    g._same_frame_rgb[(8, 32)](rgb, source, right, None, partial, 4, 1, 256*256*3, 256)
+    assert partial.all(-1).tolist() == [[True, False, False, False]] * 2
+    assert not partial[:, 3].any()
+
+
+def test_rollout_full_ignore_partial_byte():
+    packed = torch.tensor([[[[255, 7]], [[255, 3]], [[254, 255]]]], dtype=torch.uint8)
+    assert g._fully_ignored(packed, 11).tolist() == [[True, False, False]]
+    assert g._fully_ignored(packed[..., 1:], 3).tolist() == [[True, False, True]]
+
+
+def test_rollout_aug_pasted_visibility_cpu_interpreter():
+    # An empty output may be a crop, genuine absence or intentional occlusion.
+    _run_interpreted(_pasted_visibility)
+
+
+def _pasted_visibility():
+    t = 48
+    masks = torch.zeros(2, 2, t, 16, 2, dtype=torch.uint8)
+    masks[1, 0, :, 6:12, 0] = 63  # exactly one 3x3 core, spanning a split boundary
+    ignore = torch.zeros(2, t, 16, 2, dtype=torch.uint8)
+    ignore[1, 5, 8, 0] = 4  # ignored center, even though eight neighbors remain
+    ignore[1, 6, 6, 0] = 17  # seven taps still suffice
+    ignore[1, 7, 6, 0] = 21  # six do not
+    stats = torch.ones(2, 2, t, 7, dtype=torch.int64)
+    stats[1, 0, 8, 0] = 0
+    new = torch.tensor([[False, True]])
+    present = torch.zeros(1, t, 2, dtype=torch.bool)
+    not_void = torch.ones(1, t, dtype=torch.bool)
+    count = torch.zeros(t, dtype=torch.int32)
+    count[:11] = 2
+    meta = torch.zeros(t, g.aug.MAX_OVERLAYS, g.aug.OV_STRIDE)
+    ov = meta[:, 1]
+    ov[:, 0] = ov[:, 4] = ov[:, 6] = ov[:, 12] = 1
+    ov[:, 7] = torch.arange(t)
+    ov[:, 13] = g.aug.OV_FLAG_IS_MO_PASTE
+    ov[[0, 1, 2, 3, 4, 8, 9], 2] = 5.  # donor outside the image
+    count[2] = 0  # clean pan
+    present[0, 3, 1] = True
+    not_void[0, 4] = False  # explicit void
+    ov[9, 12] = 0  # no matching overlay
+    partial = torch.empty(1, t, 2, 2, dtype=torch.bool)
+    g._pasted_visibility[(2*t, 2)](masks, ignore, stats, count, meta, new, present, not_void, partial,
+                                  16, 16, 2, 8, 8, 2, t, True, True, 32)
+    assert partial.all(-1).nonzero().tolist() == [[0, 1, 1], [0, 5, 1], [0, 7, 1]], partial
+
+
+def test_rollout_missing_recipient_pasted_crop_endpoint_kd():
+    # Exercise the wrapper's actual NotVoid argument with a simulated native
+    # draw. Both endpoints lack annotations, only the first loses the donor.
+    _run_interpreted(_missing_recipient)
+
+
+def _missing_recipient():
+    import threading
+
+    t = 24
+    pf = object.__new__(g._GuardedPrefetcher)
+    pf.is_cuda = pf._rollout_aug = pf.training = pf.augment = True
+    pf._has_void_metadata = False
+    pf._aug_rng_lock = threading.RLock()
+    pf._copy_stream = SimpleNamespace(record_event=lambda: None)
+    pf.get_target_size = lambda: 8
+    pf.multi_obj_k = 2
+    valid = torch.ones(2, t, dtype=torch.bool)
+    valid[0, [7, 15]] = False
+    rgb = torch.zeros(2, t, 16, 16, 3, dtype=torch.uint8)
+    masks = torch.full((2, 2, t, 16, 2), 255, dtype=torch.uint8)
+    count = torch.zeros(2, t, dtype=torch.int32)
+    count[0, [7, 15]] = 1
+    meta = torch.zeros(2, t, g.aug.MAX_OVERLAYS, g.aug.OV_STRIDE)
+    ov = meta[0, :, 0]
+    ov[:, 0] = ov[:, 4] = ov[:, 6] = ov[:, 12] = 1
+    ov[:, 7] = torch.arange(t)
+    ov[:, 13] = g.aug.OV_FLAG_IS_MO_PASTE
+    ov[7, 2] = 5.
+    pf._triton_aug_scratch = SimpleNamespace(t_src=torch.arange(t).repeat(2, 1),
+        flags=torch.zeros_like(count), src_b=torch.arange(2)[:, None].expand_as(count),
+        ov_cnt=count, ov_meta=meta, stats_i=torch.ones(2, 2, t, 7, dtype=torch.int64))
+    original = torch.tensor([[True, False], [True, True]])
+    pf._mark_vanished = lambda batch, *args: setattr(batch, "target_vanished", torch.zeros_like(valid))
+    for ignored_prompt in (False, True):
+        ignore = torch.zeros(2, t, 16, 2, dtype=torch.uint8)
+        if ignored_prompt:
+            ignore[0, 0] = 255
+        batch = SimpleNamespace(frames=torch.zeros(2, t, 3, 8, 8), valid_frame_mask=valid, present_mask=valid,
+            valid_objects=torch.ones_like(original), present_masks_k=valid[..., None].expand(-1, -1, 2),
+            prompt_masks_k=torch.ones(2, 2, 8, 8), target_masks_k=torch.zeros(2, t, 2, 8, 8),
+            ignore_pixel_mask=torch.zeros(2, t, 1, 8, 8, dtype=torch.bool))
+        with patch.object(g.data.AsyncVOSBatchPrefetcher, "_run_gpu_aug_from_tensors", return_value=(batch, None, None)):
+            pf._run_gpu_aug_from_tensors(rgb, masks, valid, ignore, has_ignore=True, obj_valid_g=original)
+        if ignored_prompt:
+            assert batch.ignore_pixel_mask[0, 0].all() and batch.rollout_mo_void[0, 0]
+            assert torch.equal(batch.valid_objects, original) and not batch.prompt_masks_k[0, 1].any()
+            assert batch.rollout_mo_void[0, 15] and not batch.valid_frame_mask[0, 15]
+            continue
+        assert not batch.rollout_mo_void.any() and batch.target_vanished.nonzero().tolist() == [[0, 7]]
+        y = batch.target_masks_k[:, :16]
+        occ = y[..., 0, 0]
+        kd = g.g65._endpoint_kd(y, occ, torch.full_like(y[:, 7::8], 8.), torch.full_like(occ[:, 7::8], 8.),
+            y, valid_objects=batch.valid_objects, label_valid_mask=valid[:, :16], unlabeled_kd_gate=True,
+            unknown_void_frames=batch.rollout_mo_void[:, :16], target_vanished=batch.target_vanished[:, :16])
+        for gate in (kd.mask_gate, kd.occ_gate):
+            assert not gate[0, 0].any() and gate[0, 1].all()
+
+
+def _swap_fixture_rows(path, other, size, t):
+    meta = json.loads(path.read_text())
+    clips = meta["shards"][0]["clips"]
+    clips[1], clips[other] = clips[other], clips[1]
+    path.write_text(json.dumps(meta))
+    for name, shape in (("rgb", (size, 3)), ("masks", (size // 8,))):
+        file = path.parent / "shard_0000" / (name + ".bin")
+        x = g.np.fromfile(file, dtype=g.np.uint8).reshape(len(clips), t, size, *shape)
+        x[[1, other]] = x[[other, 1]]
+        x.tofile(file)
+
+
+def _rollout_triton_loader(path, device, chunks, b, *, rollout_aug=True, **settings):
+    # Isolate the overlay from geometry, photometry and pre-existing sibling labels.
+    probs = dict(g._BASE_TRITON, camera_affine_prob=0., scale_jitter_prob=0.,
+                 frame_photo_drift_prob=0., frame_blur_prob=0.)
+    probs.update(settings)
+    return g.build_g67_stage3_prefetch_aug_loader(path, device, batch_size=b, multi_obj_k=2,
+        rollout_chunks=chunks, rollout_aug=rollout_aug, shuffle=False, n_slots=3, gpu_queue_depth=1,
+        long_window_prob=0., load_siblings=False, seed=75,
+        aug_kwargs=dict(hflip_prob=0., affine_prob=0., color_jitter_prob=0.), **probs)
+
+
+def _check_rollout_overlay(base, view):
+    assert torch.equal(view.prompt[:, 0], base.prompt[:, 0])
+    assert torch.equal(view.target_masks[:, 0, 0], base.target_masks[:, 0, 0])
+    assert not (view.target_masks & view.ignore_pixel_mask).any()
+    assert not (view.distractor_mask & (view.target_masks | view.ignore_pixel_mask)).any()
+    assert not view.target_vanished.any()
+
+
+@gpu
+@pytest.mark.parametrize("chunks", [3, 4])
+@pytest.mark.parametrize("key,b", [("hard_distractor_prob", 1), ("copy_paste_prob", 2)])
+def test_rollout_aug_triton_pastes(tmp_path, chunks, key, b):
+    device, _ = g.g65._gpu1()
+    path = g._fixture(tmp_path, 64, 8, rollout_chunks=chunks)
+    if b == 2:
+        _swap_fixture_rows(path, 4, 64, 16 * chunks)
+    with _rollout_triton_loader(path, device, chunks, b) as loader:
+        base = next(loader)
+    with _rollout_triton_loader(path, device, chunks, b, **{key: 1.}) as loader:
+        view = next(loader)
+    _check_rollout_overlay(base, view)
+    assert not base.distractor_mask.any()
+    for before, after in zip(base.chunks(), view.chunks(), strict=True):
+        assert after.distractor_mask[:, 1:].any()
+        assert not torch.equal(before.frames[:, 1:], after.frames[:, 1:])
+
+
+@gpu
+@pytest.mark.parametrize("chunks", [3, 4])
+def test_rollout_aug_triton_sibling_paste_veto(tmp_path, chunks):
+    device, _ = g.g65._gpu1()
+    path = g._fixture(tmp_path, 64, 8, rollout_chunks=chunks)
+    with _rollout_triton_loader(path, device, chunks, 2, copy_paste_prob=1.) as loader:
+        view = next(loader)
+    assert view.unknown_void_frames[:, 0].all()
+    for chunk in view.chunks():
+        assert chunk.unknown_void_frames[:, 1:].any()
+        assert not chunk.supervise_frame_mask[chunk.unknown_void_frames].any()
+        assert not chunk.distractor_mask[chunk.unknown_void_frames].any()
+
+
+@gpu
+@pytest.mark.parametrize("mode,pan", [(.2, .9), (.6, .9), (.6, .1), (.9, .9)],
+                         ids=["M1", "M2-cutaway", "M2-pan", "M3"])
+def test_rollout_aug_triton_occlusion_modes(tmp_path, mode, pan):
+    device, _ = g.g65._gpu1()
+    path = g._fixture(tmp_path, 64, 8, rollout_chunks=4)
+    if pan < .5:
+        # Keep both targets near the edge so clean pan never falls back to a cutaway.
+        masks = g.np.zeros((8, 64, 64, 64), dtype=g.np.uint8)
+        masks[:, :, 16:32, 5:17] = 1
+        g.data.pack_bitmasks(masks).tofile(tmp_path / "shard_0000/masks.bin")
+    # Adjacent fixture tracks share RGB. Give the cutaway donor a different image.
+    with (tmp_path / "shard_0000/rgb.bin").open("r+b") as f:
+        f.seek(64 * 64 * 64 * 3)
+        f.write(bytes([127]) * (64 * 64 * 64 * 3))
+    with _rollout_triton_loader(path, device, 4, 2) as loader:
+        base = next(loader)
+
+    def controlled_rand(*args, **kwargs):
+        # PR-2K draws one Philox buffer. Pin the run length, start, mode and pan
+        # choice while leaving donor geometry and all per-frame draws intact.
+        values = torch.rand(*args, **kwargs)
+        clip = values[:2*g.aug.N_CLIP_RAND].view(2, -1)
+        clip[:, 41] = .01
+        clip[:, 42] = (start + 5) / 60
+        clip[:, 44] = mode
+        clip[:, 45] = pan
+        return values
+
+    for start in range(0, 64, 16):
+        # Disable queue top-up so the scratch still describes this exact draw.
+        with _rollout_triton_loader(path, device, 4, 2, occ_aug_prob=1., occ_min_frames=4,
+                                    double_buffer=False) as loader, \
+                patch.object(g.aug, "torch", g._Overlay(torch, rand=controlled_rand)):
+            view = next(loader)
+            sc = loader.prefetcher._triton_aug_scratch
+        _check_rollout_overlay(base, view)
+        changed = (view.target_masks != base.target_masks).flatten(2).any(-1)
+        assert changed[:, start+5:start+11].any()
+        flags = sc.flags[:2][changed]
+        overlays = sc.ov_cnt[:2][changed]
+        if mode == .2:
+            assert (overlays > 0).all()
+            assert not (flags & (g.aug.FLAG_OCC_BOX | g.aug.FLAG_ZERO_MASKS)).any()
+        elif mode == .6:
+            assert (changed.sum(1) == 4).all()
+            same = sc.src_b[:2] == torch.arange(2, device=device)[:, None]
+            if pan < .5:
+                assert same[changed].all() and not overlays.any()
+                assert (sc.m_eff[:2][changed] != sc.m_base[:2][changed]).any(-1).all()
+            else:
+                assert not same[changed].any()
+                assert (flags & g.aug.FLAG_ZERO_MASKS).all()
+        else:
+            assert (flags & g.aug.FLAG_OCC_BOX).all()
+        assert not changed[:, :start].any() and not changed[:, start+16:].any()
+        assert not torch.equal(view.frames[changed], base.frames[changed])
+
+
+@gpu
+@pytest.mark.parametrize("reappear,ignored", [(61, False), (62, False), (63, False), (61, True)])
+def test_rollout_aug_triton_sweep_t64_bound(tmp_path, reappear, ignored):
+    device, _ = g.g65._gpu1()
+    path = g._fixture(tmp_path, 64, 8, rollout_chunks=4)
+    # PR-2K's 64-bit planner requires t_e < 61 and reappearance t < 62.
+    # With only frame 60 in the sweep, exactly frame 61 can qualify.
+    valid = torch.zeros(8, 64, dtype=torch.uint8)
+    valid[:, [0, 60, reappear]] = 1
+    valid.numpy().tofile(tmp_path / "shard_0000/valid.bin")
+    if ignored:
+        ignore = g.np.zeros((2, 64, 64, 8), dtype=g.np.uint8)
+        ignore[1, reappear] = 255
+        ignore.tofile(tmp_path / "shard_0000/ignore_masks.bin")
+        g.np.ones(8, dtype=g.np.int32).tofile(tmp_path / "shard_0000/ignore_idx.bin")
+    with _rollout_triton_loader(path, device, 4, 1, occluder_sweep_prob=1., double_buffer=False) as loader:
+        view = next(loader)
+        assert view.unknown_void_frames[0, reappear].item() == ignored
+        flags = loader.prefetcher._triton_aug_scratch.flags[0]
+        sweep = (flags & g.aug.FLAG_OCC_SWEEP) != 0
+        assert not sweep[61:].any()
+        assert sweep[60].item() == (reappear == 61 and not ignored)
+        assert sweep.any().item() == (reappear == 61 and not ignored)
+
+
+@gpu
+@pytest.mark.parametrize("chunks", [3, 4])
+def test_rollout_aug_triton_sweep_and_void(tmp_path, chunks):
+    device, _ = g.g65._gpu1()
+    path, positions = _rollout_void_fixture(tmp_path, chunks)
+    t = 16 * chunks
+    # Restrict reappearance candidates to one chunk per draw. The sweep window
+    # must include a positive frame and leave another valid frame after it.
+    for start in range(0, t, 16):
+        valid = torch.zeros(8, t, dtype=torch.uint8)
+        valid[:, 0] = valid[:, start+3:start+13] = valid[:, positions] = 1
+        valid.numpy().tofile(tmp_path / "shard_0000/valid.bin")
+        with _rollout_triton_loader(path, device, chunks, 1) as control, \
+                _rollout_triton_loader(path, device, chunks, 1, occluder_sweep_prob=1.) as loader:
+            # A strip grazing the edge can miss the only labeled foreground.
+            for _ in range(8):
+                base = next(control)
+                batch = loader.prefetcher.next_batch()
+                view = g.stage3_view(batch, rollout_chunks=chunks)
+                _check_rollout_overlay(base, view)
+                assert batch.unknown_void_frames[0].nonzero().flatten().tolist() == positions
+                assert not batch.valid_frame_mask[:, positions].any()
+                assert view.context_frame_mask.all() and not view.supervise_frame_mask[:, positions].any()
+                assert not view.distractor_mask[:, positions].any()
+                if not torch.equal(view.target_masks[:, start:start+16], base.target_masks[:, start:start+16]):
+                    assert not torch.equal(view.frames[:, start:start+16], base.frames[:, start:start+16])
+                    break
+            else:
+                pytest.fail(f"no visible sweep in chunk {start // 16}")
+
+
+def _mo_draw_rand(*args, **kwargs):
+    values = torch.rand(*args, **kwargs)
+    clip = values[:2*g.aug.N_CLIP_RAND].view(2, -1)
+    clip[:, 24:27] = .5  # Unit scale and zero translation for disjoint prompts.
+    return values
+
+
+@gpu
+def test_rollout_aug_t16_active_paste_native_parity(tmp_path):
+    device, _ = g.g65._gpu1()
+    path = g._fixture(tmp_path, 64, 8)
+    valid = torch.ones(8, 16, dtype=torch.uint8)
+    valid[1, 9] = 0
+    valid.numpy().tofile(tmp_path / "shard_0000/valid.bin")
+
+    def native(loader, device, *, rollout_aug, **kwargs):
+        return g.data.AsyncVOSBatchPrefetcher(loader, device, **kwargs)
+
+    def draw(factory):
+        with _rollout_triton_loader(path, device, 1, 2, b1_mo_paste_prob=1., rollout_aug=False,
+                                    _factory=factory, double_buffer=False) as loader, \
+                patch.object(g.aug, "torch", g._Overlay(torch, rand=_mo_draw_rand)):
+            return loader.prefetcher.next_batch()
+
+    expected = draw(native)
+    with patch.object(g._GuardedPrefetcher, "_mask_pasted_frames", side_effect=AssertionError("T16 veto")):
+        batch = draw(g._GuardedPrefetcher)
+    assert batch.valid_objects.all() and batch.valid_frame_mask[0, 9] and not batch.valid_frame_mask[1, 9]
+    assert not hasattr(batch, "rollout_mo_void") and not hasattr(batch, "unknown_void_frames")
+    for name in ("frames", "valid_objects", "prompt_masks_k", "target_masks_k", "valid_frame_mask",
+                 "present_mask", "present_masks_k", "ignore_pixel_mask", "distractor_mask"):
+        ref = getattr(expected, name)
+        actual = getattr(batch, name)
+        assert (actual is None if ref is None else torch.equal(actual, ref)), name
+
+
+@gpu
+@pytest.mark.parametrize("t", [16, 64])
+def test_occ_min_frames_triton_direct(tmp_path, t):
+    device, _ = g.g65._gpu1()
+    path = g._fixture(tmp_path, 64, 8, rollout_chunks=t//16)
+    ds = g.data.VOSMemmapDataset(path, load_siblings=False, enforce_cleanroom=True, long_window_prob=0.)
+    loader = g.data.DistributedVOSLoader(ds, 2, seed=75, shuffle=False)
+
+    def cutaway(*args, **kwargs):
+        values = _mo_draw_rand(*args, **kwargs)
+        clip = values[:2*g.aug.N_CLIP_RAND].view(2, -1)
+        clip[:, 41], clip[:, 44], clip[:, 45] = 0., .6, .9
+        return values
+
+    with g._GuardedPrefetcher(loader, device, gpu_aug_backend="triton", rollout_aug=t > 16,
+            n_slots=3, double_buffer=False, temporal_reverse_prob=0., occ_aug_v2=True,
+            occ_aug_prob=1., occ_min_frames=4, occ_max_frames=4) as pf, \
+            patch.object(g.aug, "torch", g._Overlay(torch, rand=cutaway)):
+        batch = pf.next_batch()
+        flags = pf._triton_aug_scratch.flags[:2]
+        cut = (flags & g.aug.FLAG_ZERO_MASKS) != 0
+        assert (cut.count_nonzero(dim=1) == 4).all()
+        if t > 16:
+            # Adjacent sibling tracks have identical RGB, with no pasted slot.
+            assert torch.equal(batch.unknown_void_frames, cut)
+            assert not g.stage3_view(batch, rollout_chunks=4).supervise_frame_mask[cut].any()
+
+
+@gpu
+def test_rollout_aug_triton_ignored_cutaway_kd(tmp_path):
+    device, _ = g.g65._gpu1()
+    path = g._fixture(tmp_path, 64, 8, rollout_chunks=3)
+    root = tmp_path / "shard_0000"
+    # Use an unrelated donor so only the original ignore can veto t=7.
+    meta = json.loads(path.read_text())
+    clips = meta["shards"][0]["clips"]
+    clips[1], clips[4] = clips[4], clips[1]
+    path.write_text(json.dumps(meta))
+    rgb = g.np.fromfile(root / "rgb.bin", dtype=g.np.uint8).reshape(8, 48, 64, 64, 3)
+    rgb[[1, 4]] = rgb[[4, 1]]
+    rgb.tofile(root / "rgb.bin")
+    ignore = g.np.zeros((2, 48, 64, 8), dtype=g.np.uint8)
+    ignore[1, 7] = 255
+    ignore.tofile(root / "ignore_masks.bin")
+    g.np.array([1] + [0]*7, dtype=g.np.int32).tofile(root / "ignore_idx.bin")
+
+    def cutaway(*args, **kwargs):
+        values = _mo_draw_rand(*args, **kwargs)
+        clip = values[:2*g.aug.N_CLIP_RAND].view(2, -1)
+        clip[:, 42], clip[:, 44], clip[:, 45] = 5.5 / 44, .6, .9
+        return values
+
+    with _rollout_triton_loader(path, device, 3, 2, occ_aug_prob=1., occ_min_frames=4,
+                                double_buffer=False) as loader, \
+            patch.object(g.aug, "torch", g._Overlay(torch, rand=cutaway)):
+        batch = loader.prefetcher.next_batch()
+        assert (loader.prefetcher._triton_aug_scratch.flags[:2, 7] & g.aug.FLAG_ZERO_MASKS).all()
+        view = g.stage3_view(batch, rollout_chunks=3)
+    assert view.unknown_void_frames.nonzero().tolist() == [[0, 7], [1, 7]]
+    assert batch.ignore_pixel_mask[0, 7].all()
+    assert not batch.valid_frame_mask[:, 7].any() and not view.supervise_frame_mask[:, 7].any()
+    assert all(not gate[0].any() for gate in _endpoint_gates(view))
+
+
+@gpu
+@pytest.mark.parametrize("case", ["crop_and_box", "ignored", "bad_prompt", "bad_sibling_prompt",
+                                  "ignored_recipient", "cutaway", "m1", "m3"])
+def test_rollout_aug_triton_pasted_supervision(tmp_path, case):
+    device, _ = g.g65._gpu1()
+    path = g._fixture(tmp_path, 64, 8, rollout_chunks=3)
+    root = tmp_path / "shard_0000"
+    occ = case in ("crop_and_box", "cutaway", "m1", "m3")
+    if case in ("ignored", "ignored_recipient"):
+        idx = g.np.zeros(8, dtype=g.np.int32)
+        idx[1 if case == "ignored" else 0] = 1
+        idx.tofile(root / "ignore_idx.bin")
+        ignore = g.np.zeros((2, 48, 64, 8), dtype=g.np.uint8)
+        ignore[1, 12 if case == "ignored" else 0] = 255
+        ignore.tofile(root / "ignore_masks.bin")
+    elif case in ("bad_prompt", "bad_sibling_prompt"):
+        if case == "bad_prompt":
+            _swap_fixture_rows(path, 5, 64, 48)
+        valid = torch.ones(8, 48, dtype=torch.uint8)
+        valid[1, 0] = 0  # The stored mask is still positive.
+        valid.numpy().tofile(root / "valid.bin")
+    elif case == "crop_and_box":
+        masks = g.np.zeros((8, 48, 64, 64), dtype=g.np.uint8)
+        masks[::2, :, 16:32, 8:20] = 1
+        masks[1::2, :, 16:32, 42:54] = 1
+        # Translate the donor left 12 pixels. At t=6 the pasted object
+        # lands inside the M3 box. At t=7 it leaves the image entirely.
+        masks[1, 6:8] = 0
+        masks[1, 6, 16:32, 20:32] = 1
+        masks[1, 7, 16:32, :8] = 1
+        g.data.pack_bitmasks(masks).tofile(root / "masks.bin")
+
+    def controlled(*args, **kwargs):
+        values = _mo_draw_rand(*args, **kwargs)
+        clip = values[:2*g.aug.N_CLIP_RAND].view(2, -1)
+        clip[:, 42] = 5.5 / 44  # four frames starting at t=6
+        clip[:, 44:47] = .9
+        if case == "m1":
+            clip[:, 44] = .2
+        if case == "cutaway":
+            clip[:, 44] = .6
+        if case == "crop_and_box":
+            clip[:, 46] = .1  # Same-background M3 preserves supervision.
+            clip[0, 25] = .5 + .375 / .9
+        return values
+
+    with _rollout_triton_loader(path, device, 3, 2, b1_mo_paste_prob=1., occ_aug_prob=float(occ),
+                                occ_min_frames=4, double_buffer=False) as loader, \
+            patch.object(g.aug, "torch", g._Overlay(torch, rand=controlled)):
+        batch = loader.prefetcher.next_batch()
+        sc = loader.prefetcher._triton_aug_scratch
+        if case == "ignored_recipient":
+            assert batch.unknown_void_frames[0, 0] and batch.ignore_pixel_mask[0, 0].all()
+            assert not batch.valid_objects[0, 1] and not batch.prompt_masks_k[0, 1].any()
+            assert not batch.target_masks_k[0, :, 1].any() and not batch.present_masks_k[0, :, 1].any()
+            return
+        if case in ("bad_prompt", "bad_sibling_prompt"):
+            assert sc.stats_i.flatten()[2*48*7] > 0
+            assert batch.valid_objects[0].tolist() == [True, False]
+            assert batch.prompt_masks_k[0, 0].any()
+            assert not batch.prompt_masks_k[0, 1].any() and not batch.target_masks_k[0, :, 1].any()
+            assert not batch.present_masks_k[0, :, 1].any()
+            assert batch.unknown_void_frames[0, 0]
+            assert (batch.unknown_void_frames[0, 1:] == (case == "bad_sibling_prompt")).all()
+            assert torch.equal(batch.valid_frame_mask[0], ~batch.unknown_void_frames[0])
+            return
+        assert batch.valid_objects.all()
+        if case == "ignored":
+            assert sc.valid_tmp[1, 12] != 1
+            assert batch.unknown_void_frames[1, 12] and not batch.valid_frame_mask[1, 12]
+            assert batch.unknown_void_frames[0, 12] and not batch.valid_frame_mask[0, 12]
+        elif case in ("m1", "m3"):
+            if case == "m1":
+                assert (sc.ov_cnt[:2, 6:10] >= 2).all()
+            else:
+                assert (sc.flags[:2, 6:10] & g.aug.FLAG_OCC_BOX).all()
+                assert not (sc.flags[:2, 6:10] & g.aug.FLAG_OCC_BOX_SAME_BG).any()
+            expected = torch.zeros_like(batch.valid_frame_mask)
+            expected[:, 6:10] = True
+            assert torch.equal(batch.unknown_void_frames, expected)
+            assert not g.stage3_view(batch, rollout_chunks=3).supervise_frame_mask[expected].any()
+        elif case == "cutaway":
+            cut = (sc.flags[:2] & g.aug.FLAG_ZERO_MASKS) != 0
+            assert cut[:, 6:10].all() and torch.equal(batch.unknown_void_frames, cut)
+            assert not batch.valid_frame_mask[cut].any() and not batch.present_masks_k[cut].any()
+        else:
+            assert (sc.flags[0, 6:8] & g.aug.FLAG_OCC_BOX).all()
+            assert batch.valid_frame_mask[0, 6:8].all() and not batch.present_masks_k[0, 6:8, 1].any()
+            assert batch.target_vanished[0].nonzero().flatten().tolist() == [7]
+
+
+@gpu
+@pytest.mark.parametrize("chunks", [3, 4])
+def test_rollout_aug_triton_mo_donor_void_without_host_sync(tmp_path, chunks):
+    device, _ = g.g65._gpu1()
+    path, positions = _rollout_void_fixture(tmp_path, chunks)
+    meta = json.loads(path.read_text())
+    for row in meta["shards"][0]["clips"][::2]:
+        row.pop("unknown_void_frames")
+    path.write_text(json.dumps(meta))
+    t = 16 * chunks
+    valid = torch.ones(8, t, dtype=torch.uint8)
+    valid[1::2, 9::16] = 0
+    valid.numpy().tofile(tmp_path / "shard_0000/valid.bin")
+
+    class NoHostReads(torch.utils._python_dispatch.TorchDispatchMode):
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            kwargs = kwargs or {}
+            if func == torch.ops.aten._local_scalar_dense.default:
+                assert not args[0].is_cuda
+            elif func == torch.ops.aten.copy_.default:
+                assert args[0].is_cuda or not args[1].is_cuda
+            elif func == torch.ops.aten._to_copy.default and args[0].is_cuda:
+                assert torch.device(kwargs.get("device", args[0].device)).type == "cuda"
+            return func(*args, **kwargs)
+
+    class CheckedPrefetcher(g._GuardedPrefetcher):
+        def _run_gpu_aug_from_tensors(self, *args, **kwargs):
+            class Pending:
+                def query(self):
+                    return False
+
+                def synchronize(self):
+                    pytest.fail("waited for a pending probability copy")
+
+            self._probs_copy_events[:] = [Pending() for _ in self._probs_copy_events]
+            with NoHostReads(), ExitStack() as stack:
+                for owner in (torch.cuda, torch.cuda.Stream, torch.cuda.Event):
+                    stack.enter_context(patch.object(owner, "synchronize", side_effect=AssertionError("host sync")))
+                return super()._run_gpu_aug_from_tensors(*args, **kwargs)
+
+    with _rollout_triton_loader(path, device, chunks, 2) as loader:
+        base = next(loader)
+    assert base.valid_objects.tolist() == [[True, False]] * 2
+    with _rollout_triton_loader(path, device, chunks, 2, b1_mo_paste_prob=1., _factory=CheckedPrefetcher) as loader, \
+            patch.object(g.aug, "torch", g._Overlay(torch, rand=_mo_draw_rand)):
+        batch = loader.prefetcher.next_batch()
+        view = g.stage3_view(batch, rollout_chunks=chunks)
+    _check_rollout_overlay(base, view)
+    assert batch.valid_objects.all() and view.valid_objects.all()
+    expected = torch.zeros_like(view.unknown_void_frames)
+    expected[:, positions] = True
+    expected[0, 9::16] = True
+    assert torch.equal(batch.unknown_void_frames, expected)
+    assert torch.equal(view.unknown_void_frames, expected)
+    assert not batch.valid_frame_mask[expected].any() and not batch.present_mask[expected].any()
+    assert not batch.present_masks_k[expected].any() and not batch.target_vanished[expected].any()
+    assert batch.distractor_mask is None or not batch.distractor_mask[expected].any()
+    assert view.context_frame_mask.all() and not view.supervise_frame_mask[expected].any()
+    assert not view.distractor_mask[expected].any()
+    for part in view.chunks():
+        assert part.target_masks[:, :, 1].any() and part.supervise_frame_mask.any()
+
+
+@pytest.mark.parametrize("case", ["copy", "pan", "mean", "box", "box_down", "twin1", "twin2",
+                                  "feather", "occluders", "starved", "boundary", "ignored_corner", "wide_target"])
+def test_rollout_native_donor_and_padding(case):
+    _run_interpreted(_native_donor_and_padding, case)
+
+
+def _native_donor_and_padding(case):
+    import threading
+
+    aug = g.aug
+    sweep = case in ("ignored_corner", "wide_target")
+    b = 2 if case in ("copy", "twin2", "feather", "occluders", "starved") else 1
+    t, out = 48, 64 if sweep else 32
+    k = 2 if case in ("box_down", "pan", "mean", "boundary", "starved") else 1
+    has_ignore = case != "wide_target"
+    h = 64 if case == "box_down" else out
+    scale = h // out
+    w, ow = (200, 200) if case == "boundary" else (h, out)
+    sc = aug._VOSAugScratch(torch.device("cpu"))
+    sc.ensure(b, k, t)
+    sc.t_src[:b] = torch.arange(t)
+    sc.src_b[:b] = torch.arange(b)[:, None]
+    sc.valid_tmp.fill_(1)
+    sc.m_base[:] = torch.tensor([1., 0., 0., 0., 1., 0.])
+    sc.m_eff.copy_(sc.m_base)
+    sc.obj_valid_pre.fill_(1)
+    for buf in (sc.flags, sc.geo_flags, sc.ov_cnt, sc.ov_meta, sc.stats_i, sc.pix_cnt, sc.occ_box):
+        buf.zero_()
+    masks = torch.zeros(b, k, t, h, w)
+    ignored = torch.zeros(b, t, h, w, dtype=torch.bool)
+    probs = torch.zeros(32)
+    probs[18] = 8
+    draws = torch.full((b, aug.N_CLIP_RAND), .5)
+    per_frame = torch.zeros(b, t, aug.N_FRAME_RAND)
+    stats = sc.stats_i.view(-1, 7)[:b*k*t].view(b, k, t, 7)
+    original = torch.ones(b, k, dtype=torch.bool)
+
+    # Native dynamic loop indices support .to() inside the planners.
+    def indices(*args):
+        for i in range(*args):
+            yield g.tl.full((), i, g.tl.int32)
+
+    if sweep:
+        if has_ignore:
+            masks[0, 0, :, 40:52, 40:52] = 1
+            stats[0, 0, :, :5] = torch.tensor([144, 40, 51, 40, 51])
+            ignored[0, :, :32, :32] = True
+            bright = ignored
+        else:
+            masks[0, 0, :, 24:40, 8:56] = 1
+            stats[0, 0, :, :5] = torch.tensor([768, 24, 39, 8, 55])
+            bright = masks[:, 0].bool()
+        probs[24] = 1.
+        draws.fill_(.81)
+        planner = aug._plan_occ_sweep_kernel
+        mp = torch.from_numpy(g.data.pack_bitmasks(masks.numpy()))
+        with patch.dict(planner.rewrite().__globals__, range=indices), patch.object(
+                aug._libdevice, "rint", lambda x: g.tl.floor(x + .5)):
+            planner[(b,)](sc.stats_i, mp, sc.t_src, sc.valid_tmp, sc.m_base, sc.obj_valid_pre, None,
+                probs, draws, sc.geo_flags, sc.flags, sc.occ_box, b, k, t, h, w, w//8, out, ow,
+                *mp.stride()[:3], False)
+        assert sc.flags[0, 11] & aug.FLAG_OCC_SWEEP, sc.flags[0].nonzero()
+        sc.flags[0, :11] = sc.flags[0, 12:] = 0
+    elif case.startswith("twin"):
+        masks[:, 0, :, 4:12, 4:12] = 1
+        ignored[0, 9, 7, 7] = True
+        masks[0, 0, 10, 10:21, 10:21] = 1
+        ignored[0, 10, 15, 15] = True
+        bright = ignored
+        probs[6] = draws[:, 29] = 1.
+        planner = aug._plan_paste_overlays_kernel
+        with patch.dict(planner.rewrite().__globals__, range=indices):
+            planner[(b,)](sc.t_src, sc.m_base, sc.geo_flags, probs, draws, per_frame,
+                sc.ov_cnt, sc.ov_meta, sc.obj_valid_pre, b, k, t, True, False)
+        assert sc.ov_meta[0, 9, 0, 6] == 0
+        sc.ov_cnt.zero_()
+        sc.ov_cnt[0, 9:11] = 1
+        sc.ov_meta[0, 10, 0, 2] = 3.25 * 2 / w
+    elif case in ("feather", "starved"):
+        masks[0, 0, :, 2:8, 2:8] = 1
+        masks[1, 0, :, 12:22, 12:22] = 1
+        bright = torch.zeros_like(ignored)
+        if case == "starved":
+            original[:, 1] = False
+            sc.obj_valid_pre.flatten()[:b*k] = original.flatten().int()
+            sc.m_base[1, 0, [2, 5]] = .25 * 2 / w
+            ignored[1, 0, 10:24:2, 10:24:2] = True
+            probs[22], draws[1, 50] = 1., 1.
+            bright[1] = masks[1, 0].bool()
+        else:
+            probs[5], draws[:, 24] = 1., .625
+            masks[0, 0, 8] = 0  # Keep the same-background source at (5, 5) clean.
+            masks[1, 0, 7, 14, 14:16] = 0  # 7/9 core
+            ignored[0, 7, 15, 15] = True
+            masks[1, 0, 8, 5:20, 10:21] = 1
+            ignored[1, 8, [5, 15], 15] = True
+            bright.copy_(ignored)
+            sc.flags[0, 8] = aug.FLAG_OCC_BOX | aug.FLAG_OCC_BOX_SAME_BG
+            sc.occ_box[0, 8, :4] = torch.tensor([3.6, 27.4, 3.6, 27.4])
+            sc.occ_box[0, 8, 12] = 1.
+        aug._plan_paste_overlays_kernel[(b,)](sc.t_src, sc.m_base, sc.geo_flags, probs, draws, per_frame,
+            sc.ov_cnt, sc.ov_meta, sc.obj_valid_pre, b, k, t, True, False)
+        sc.ov_cnt.zero_()
+        sc.ov_cnt[0, [0, 7] if case == "starved" else [7, 8]] = 1
+    elif case == "occluders":
+        masks[:, 0, :, 2:8, 2:8] = 1
+        ignored[1, 7:9, 10:20, 10:20] = True
+        bright = ignored
+        sc.src_b[0, 7] = 1
+        sc.flags[0, 7] = aug.FLAG_ZERO_MASKS
+        sc.flags[0, 8] = aug.FLAG_OCC_BOX
+        sc.occ_box[0, 8, :13] = torch.tensor([4, 27, 4, 27, 1, 8, 1, 0, 0, 0, 1, 0, 1])
+    elif case == "boundary":
+        masks[:, 0, :, 2:10, :20] = 1
+        masks[:, 1, :, 2:10, -8:] = 1
+        ignored[:, :, 16:20, -1] = True
+        bright = masks[:, 1].bool() | ignored
+        sc.m_eff[0, 7:9, 2] = .255
+        sc.flags[0, 8] = aug.FLAG_OOB_MEAN_PAD
+    elif case == "copy":
+        masks[:, 0, :, 12:20, 12:20] = 1
+        masks[0, 0, 7:9] = 0
+        masks[0, 0, 7:9, 13:19, 13:19] = 1
+        sc.valid_tmp[1, 7] = 0
+        ignored[1, 8, 11:21, 11:21] = True
+        sc.m_base[1, 9, 2] = .25 * 2 / h
+        ignored[1, 9, 15, 15] = True
+        probs[5] = 1.
+        draws[:, 24] = .625  # unit scale
+        aug._plan_paste_overlays_kernel[(b,)](sc.t_src, sc.m_base, sc.geo_flags, probs, draws, per_frame,
+            sc.ov_cnt, sc.ov_meta, sc.obj_valid_pre, b, k, t, True, False)
+        assert sc.ov_cnt[0, 7] == 1
+        sc.ov_cnt[1].zero_()
+        sc.ov_cnt[0, :7] = sc.ov_cnt[0, 10:] = 0
+        bright = masks[:, 0].bool()
+        bright[0] = False
+        bright[1, 9] = ignored[1, 9]
+    elif case.startswith("box"):
+        masks[:, 0, :, 8*scale:16*scale, 8*scale:16*scale] = 1
+        masks[:, 0, 5] = 0
+        masks[:, 0, 5, 12*scale:20*scale, 12*scale:20*scale] = 1
+        ignored[:, 5, 4*scale:7*scale, 12*scale:20*scale] = True
+        ignored[:, 7, :2*scale, 8*scale:16*scale] = True
+        sc.flags[0, [5, 7]] = aug.FLAG_OCC_BOX | aug.FLAG_OCC_BOX_SAME_BG
+        sc.occ_box[0, 5, :4] = torch.tensor([4., 27., 4., 27.])
+        sc.occ_box[0, 7, :4] = torch.tensor([0., 25., 0., 25.])
+        sc.occ_box[0, [5, 7], 12] = 1.
+        bright = ignored
+    else:
+        masks[:, 0, :, 2:10, 2:10] = 1
+        masks[:, 1, :, 2:10, 26:] = 1
+        ignored[:, 8, 16:20, 26:] = True
+        bright = masks[:, 1].bool() | ignored
+        stats[0, 0, :, :5] = torch.tensor([64, 2, 9, 2, 9])
+        stats[0, 1, :, :5] = torch.tensor([48, 2, 9, 26, 31])
+        sc.geo_flags.fill_(2 if case == "mean" else 0)
+        probs[4] = 1.
+        draws[:, 42], draws[:, 44], draws[:, 45] = 6.5/46, .6, .1
+        planner = aug._finalize_overlays_and_photo_kernel
+        with patch.dict(planner.rewrite().__globals__, range=indices):
+            planner[(b,)](sc.stats_i, sc.t_src, sc.valid_tmp, sc.m_base, sc.geo_flags, sc.flags,
+                probs, draws, per_frame, sc.m_eff, sc.src_b, sc.flags, sc.ov_cnt, sc.ov_meta,
+                sc.occ_box, sc.cj_meta, sc.obj_valid_pre, sc.morph_meta,
+                b, k, t, h, h, out, out, 2, 2, 1, True, True, True, True, False, False)
+        assert sc.m_eff[0, 7, 2].item() == pytest.approx(.65375)
+    stats[..., 0] = masks.sum((-2, -1)).long()
+    packed = torch.from_numpy(g.data.pack_bitmasks(masks.numpy()))
+    ip = torch.from_numpy(g.data.pack_bitmasks(ignored.numpy()))
+    rgb = (bright.byte() * 255)[..., None].repeat(1, 1, 1, 1, 3)
+    frames = torch.zeros(b, t, 3, out, ow)
+    y = torch.zeros(b, t, k, out, ow)
+    ign = torch.zeros(b, t, 1, out, ow, dtype=torch.bool)
+    dist = torch.zeros_like(ign)
+    geometry = (t, h, w, w//8, out, ow)
+    strides = (*rgb.stride()[:4], *packed.stride()[:3], *ip.stride()[:2], 0, 0,
+               *frames.stride()[:4], *y.stride()[:4])
+    with patch.object(aug._libdevice, "rint", lambda x: g.tl.floor(x + .5)):
+        if case in ("pan", "mean", "boundary", "occluders"):
+            base_grid = (g.triton.cdiv(out*ow, 256), 9 if case in ("boundary", "occluders") else t)
+            aug._vos_aug_base_warp_kernel[base_grid](rgb, packed, ip, ip, sc.src_b, sc.t_src, sc.m_eff,
+                sc.flags, sc.ov_cnt, sc.cj_meta, sc.mean_rgb, sc.obj_valid_pre, frames, frames, y, ign,
+                dist, sc.pix_cnt, *geometry, *strides, k, True, True, False, False, False, 0, 256, True, False)
+        if case not in ("pan", "mean", "boundary"):
+            meta = (sc.src_b, sc.t_src, sc.m_eff, sc.flags, sc.ov_cnt, sc.ov_meta, sc.occ_box, sc.obj_valid_pre)
+            aug._launch_overlay_writers(rgb, packed, ip, ip, meta, sc.cj_meta, sc.mean_rgb, frames, frames,
+                y, ign, dist, sc.pix_cnt, geometry, strides, k=k, has_ign=has_ignore, write_ign=True,
+                has_dist_in=False, write_dist=True, is_down=h > out, out_dtype_code=0,
+                minus1_1=True, blur_fp32=False)
+        valid = torch.empty(b, t, dtype=torch.bool)
+        objects = torch.empty(b, k, dtype=torch.bool)
+        present = torch.empty(b, t, k, dtype=torch.bool)
+        aug._post_stage1_finalize_kernel[(b,)](sc.valid_tmp, sc.flags, sc.obj_valid_pre, sc.pix_cnt, probs,
+            valid, objects, present, sc.morph_cnt, sc.ppd_minmax, sc.ppd_cnt, b, k, t, False)
+        if sweep:
+            exposed = (frames[0, 11, 0] > .99) & ~y[0, 11, 0].bool() & ~ign[0, 11, 0]
+            assert exposed.any()
+            if not has_ignore:
+                # The hard mask is erased even where the 1.5px edge leaves
+                # a fractional contribution from the original white target.
+                intensity = frames[0, 11, 0]
+                edge = masks[0, 0, 11].bool() & ~y[0, 11, 0].bool() & (intensity > -.89) & (intensity < .99)
+                assert edge.any()
+                exposed |= edge
+        elif case.startswith("twin"):
+            assert dist[0, 9, 0, 7, 13] and frames[0, 9, 0, 7, 13] > -.6
+            assert dist[0, 10, 0, 15, 11] and frames[0, 10, 0, 15, 11] > -.6
+        elif case == "feather":
+            assert dist[0, 7, 0, 15, 15] and frames[0, 7, 0, 15, 15].item() == pytest.approx(-5/9)
+            assert not ign[0, 8, 0, 5, 15] and frames[0, 8, 0, 5, 15].item() == pytest.approx(-7/9)
+            assert not ign[0, 8, 0, 15, 15] and frames[0, 8, 0, 15, 15] == -1
+        elif case == "starved":
+            assert objects[0].all() and y[0, 7, 1].sum() == 64
+            assert ((frames[0, 7, 0] > .99) & ~ign[0, 7, 0]).sum() == 64
+        elif case == "occluders":
+            exposed = (frames[0, 7:9, 0] > .99) & ~ign[0, 7:9, 0]
+            assert (exposed.sum((-2, -1)) == 100).all()
+        elif case == "boundary":
+            exposed = (frames[0, 7:9, 0, :, 174] > .99) & ~y[0, 7:9, :, :, 174].bool().any(1)
+            assert (exposed.sum(-1) == 12).all() and not ign[0, 7:9, 0, :, 174].any()
+        elif case == "copy":
+            assert valid[0, 7] and not y[0, 7].any() and dist[0, 7].sum() == 36
+            assert not dist[0, 8].any() and not (frames[0, 8] > -.999).any()
+            assert frames[0, 9, 0, 15, 14] > -.6 and dist[0, 9, 0, 15, 14] and not ign[0, 9, 0, 15, 14]
+        elif case.startswith("box"):
+            assert not ign[0, 5, 0, 4:7, 12:20].any() and not ign[0, 7, 0, :2, 8:16].any()
+            assert torch.allclose(frames[0, 5, 0, 4:7, 12], torch.tensor([-.2, -.6, -1.]))
+            assert (frames[0, 7, 0, :2, 8:16] > -.999).all()
+        else:
+            exposed = (frames[0, 7, 0] > .99) & ~y[0, 7].bool().any(0) & ~ign[0, 7, 0]
+            assert objects.all() and exposed.sum() == (80 if case == "pan" else 0)
+        pf = object.__new__(g._GuardedPrefetcher)
+        pf.is_cuda = pf.training = pf.augment = pf._rollout_aug = pf._has_void_metadata = True
+        pf._aug_rng_lock = threading.RLock()
+        pf._triton_aug_scratch = sc
+        pf._copy_stream = SimpleNamespace(record_event=lambda: None)
+        pf.get_target_size = lambda: out
+        pf.multi_obj_k = k
+        pf._last_gpu_aug_snap = dict(aug_kwargs=dict(zoom_out_mean_pad=case == "mean"))
+        pf.aug_kwargs = dict(zoom_out_mean_pad=case != "mean")
+        pf._reads = g._ResolvedReads(None, None, 4, rollout_aug=True)
+        ids = torch.from_numpy(pf._reads._reserve([0]*b, [11, 11] if case == "starved" else list(range(11, 11+b)))) << 32
+        batch = g.data.VOSBatch(frames, y[:, 0, :1], y[:, :, :1], valid, present[..., 0], ign, torch.ones(b),
+            ids, target_masks_k=y, prompt_masks_k=y[:, 0], valid_objects=objects, present_masks_k=present,
+            distractor_mask=dist)
+        with patch.object(g.data.AsyncVOSBatchPrefetcher, "_run_gpu_aug_from_tensors", return_value=(batch, None, None)):
+            pf._run_gpu_aug_from_tensors(rgb, packed, valid, ip, ds_ids_g=ids,
+                                         obj_valid_g=original if case == "starved" else objects, has_ignore=has_ignore)
+        pf._finish_batch(batch)
+        if sweep:
+            assert ign[0, 11, 0][exposed].all() and batch.valid_frame_mask[0, 11]
+        elif case.startswith("twin"):
+            assert ign[0, 9, 0, 7, 13] and ign[0, 10, 0, 15, 11]
+            assert not batch.unknown_void_frames[0, 9:11].any()
+        elif case == "feather":
+            assert ign[0, 7, 0, 15, 15] and ign[0, 8, 0, 5, 15] and not ign[0, 8, 0, 15, 15]
+        elif case == "starved":
+            view = g.stage3_view(batch, rollout_chunks=3)
+            assert batch.valid_objects[0].tolist() == view.valid_objects[0].tolist() == [True, False]
+            assert batch.unknown_void_frames[0, 7] and not view.supervise_frame_mask[0, 7]
+            return
+        elif case == "occluders":
+            assert ign[0, 7:9, 0][exposed].all() and batch.valid_frame_mask[0, 7:9].all()
+        elif case == "boundary":
+            assert ign[0, 7:9, 0, :, 174][exposed].all() and not ign[0, 8, :, :, 175:].any()
+        elif case == "copy":
+            assert batch.unknown_void_frames.nonzero().tolist() == [[0, 7]]
+            assert not batch.distractor_mask[0, 7].any() and not batch.target_vanished[0, 7]
+            assert not g.stage3_view(batch, rollout_chunks=3).supervise_frame_mask[0, 7]
+            assert ign[0, 9, 0, 15, 14] and not batch.distractor_mask[0, 9, 0, 15, 14]
+            assert not ign[0, 9, 0, 15, 16] and batch.distractor_mask[0, 9, 0, 15, 16]
+        elif case.startswith("box"):
+            assert ign[0, 5, 0, 4:6, 12:20].all() and not ign[0, 5, 0, 6, 12:20].any()
+            assert ign[0, 7, 0, :2, 8:16].all()
+        else:
+            assert ign[0, 7, 0][exposed].all()
+            assert ign[0, 7].sum() == (80 if case == "pan" else 0)
+            assert ign[0, 8, 0, 16:20, -10:].all() == (case == "pan")
+        assert not (batch.distractor_mask & ign).any()
+        assert batch.valid_frame_mask[0, 7] == (case != "copy")
+
+
+def test_rollout_native_rejected_paste_and_box_feather():
+    _run_interpreted(_native_rejected_paste_and_box_feather)
+
+
+def _native_rejected_paste_and_box_feather():
+    import threading
+
+    aug = g.aug
+    b, k, t, h = 2, 2, 48, 32
+    sc = aug._VOSAugScratch(torch.device("cpu"))
+    sc.ensure(b, k, t)
+    sc.t_src[:b] = torch.arange(t)
+    sc.src_b[:b] = torch.arange(b)[:, None]
+    sc.valid_tmp.fill_(1)
+    sc.flags.zero_()
+    sc.ov_cnt.zero_()
+    sc.ov_meta.zero_()
+    sc.pix_cnt.zero_()
+    sc.m_base[:] = torch.tensor([1., 0., 0., 0., 1., 0.])
+    sc.m_eff.copy_(sc.m_base)
+    original = torch.tensor([[True, False], [True, False]])
+    sc.obj_valid_pre.flatten()[:b*k] = original.flatten().int()
+    probs = torch.zeros(32)
+    probs[18], probs[22] = 8, .75
+    draws = torch.full((b, aug.N_CLIP_RAND), .5)
+    draws[1, 50] = 1.
+    aug._plan_paste_overlays_kernel[(b,)](
+        sc.t_src, sc.m_base, sc.flags, probs, draws, torch.zeros(b, t, aug.N_FRAME_RAND),
+        sc.ov_cnt, sc.ov_meta, sc.obj_valid_pre, b, k, t, False, False)
+    assert sc.ov_cnt[0, 7] == 1 and sc.ov_meta[0, 7, 0, 12] == 1
+    # Only interpret the prompt and the affected propagation tiles.
+    sc.ov_cnt[0, 1:7] = sc.ov_cnt[0, 8:] = 0
+    sc.flags[1, 7:9] = aug.FLAG_OCC_BOX | aug.FLAG_OCC_BOX_SAME_BG
+    sc.occ_box[1, 7, :4] = torch.tensor([4., 27., 4., 27.])
+    sc.occ_box[1, 8, :4] = torch.tensor([0., 16., 0., 16.])
+    sc.occ_box[1, 7:9, 12] = 1.
+    masks = torch.zeros(b, k, t, h, h)
+    masks[:, 0, :, 12:20, 12:20] = 1
+    masks[:, 0, 8] = 0
+    masks[:, 0, 8, :8, :8] = 1
+    rgb = (255 * masks[:, 0, ..., None]).byte().repeat(1, 1, 1, 1, 3)
+    masks[0, 0, 7] = 0
+    masks[0, 0, 7, 13:19, 13:19] = 1
+    packed = torch.from_numpy(g.data.pack_bitmasks(masks.numpy()))
+    sc.stats_i.reshape(-1, 7)[:b*k*t, 0] = masks.sum((-2, -1)).flatten().long()
+    frames = torch.zeros(b, t, 3, h, h)
+    y = torch.zeros(b, t, k, h, h)
+    ign = torch.zeros(b, t, 1, h, h, dtype=torch.bool)
+    meta = (sc.src_b, sc.t_src, sc.m_base, sc.flags, sc.ov_cnt, sc.ov_meta, sc.occ_box, sc.obj_valid_pre)
+    strides = (*rgb.stride()[:4], *packed.stride()[:3], 0, 0, 0, 0, *frames.stride()[:4], *y.stride()[:4])
+    # Interpreter libdevice lacks rint. All coordinates here are integral.
+    with patch.object(aug._libdevice, "rint", lambda x: g.tl.floor(x + .5)):
+        aug._launch_overlay_writers(rgb, packed, packed, packed, meta, sc.cj_meta, sc.mean_rgb, frames,
+            frames, y, ign, None, sc.pix_cnt, (t, h, h, h//8, h, h), strides, k=k, has_ign=False,
+            write_ign=True, has_dist_in=False, write_dist=False, is_down=False, out_dtype_code=0,
+            minus1_1=True, blur_fp32=False)
+        valid = torch.empty(b, t, dtype=torch.bool)
+        objects = torch.empty_like(original)
+        present = torch.empty(b, t, k, dtype=torch.bool)
+        aug._post_stage1_finalize_kernel[(b,)](sc.valid_tmp, sc.flags, sc.obj_valid_pre, sc.pix_cnt, probs,
+            valid, objects, present, sc.morph_cnt, sc.ppd_minmax, sc.ppd_cnt, b, k, t, False)
+        assert not objects[0, 1] and y[0, 7, 1].sum() == 36
+        aug._zero_invalid_k_slots_kernel[(4, b*t*k)](y, sc.obj_valid_pre, objects, t, k, h, h, *y.stride()[:4], 256)
+        assert not y[0, 7].any() and ((frames[0, 7, :1] > 0) & ~ign[0, 7]).sum() == 36
+        residual = frames[1, 8, :1] > -.999
+        assert residual.sum() == 28 and not ign[1, 8][residual].any()
+        clean_ignore = ign[1, 7].clone()
+        pf = object.__new__(g._GuardedPrefetcher)
+        pf._rollout_aug = pf.training = pf.augment = True
+        pf._aug_rng_lock = threading.RLock()
+        pf._triton_aug_scratch = sc
+        pf._copy_stream = SimpleNamespace(record_event=lambda: None)
+        pf.get_target_size = lambda: None
+        pf.multi_obj_k = k
+        pf._reads = g._ResolvedReads(None, None, 4, rollout_aug=True)
+        slots = pf._reads._reserve([0, 0], [11, 11])
+        ids = torch.from_numpy(slots) << 32
+        batch = g.data.VOSBatch(frames, y[:, 0, :1], y[:, :, :1], valid, present[..., 0], ign, torch.ones(b),
+            ids, target_masks_k=y, prompt_masks_k=y[:, 0], valid_objects=objects, present_masks_k=present)
+        with patch.object(g.data.AsyncVOSBatchPrefetcher, "_run_gpu_aug_from_tensors", return_value=(batch, None, None)):
+            pf._run_gpu_aug_from_tensors(rgb, packed, valid, ds_ids_g=ids, obj_valid_g=original)
+        assert batch.rollout_mo_void[0, 7] and not batch.valid_frame_mask[0, 7] and not batch.target_vanished[0, 7]
+        assert batch.ignore_pixel_mask[1, 8][residual].all()
+        assert torch.equal(batch.ignore_pixel_mask[1, 7], clean_ignore) and batch.valid_frame_mask[1, 7]
+
+
+@pytest.mark.parametrize("seed,lo,hi,ignored,void", [
+    (4, 44, 52, True, True), (4, 44, 52, False, False), (4, 0, 8, False, True),
+    (5, 6, 26, False, True), (5, 3, 11, False, False), (5, 3, 11, True, True),
+])
+def test_rollout_cpu_box_and_pan_support(seed, lo, hi, ignored, void):
+    h = 96 if seed == 4 else 32
+    masks = torch.zeros(1, 48, h, h)
+    masks[:, :, lo:hi, lo:hi] = 1
+    ignore = torch.zeros_like(masks, dtype=torch.bool)
+    if ignored:
+        region = slice(12, 20) if seed == 4 else slice(20, 26)
+        ignore[:, :, region, region] = True
+    if seed == 4:
+        ignore[:, :, 80:82, 80:82] = True
+    rgb = ((masks.bool() | ignore).byte() * 255)[..., None].repeat(1, 1, 1, 1, 3)
+    valid = torch.ones(1, 48, dtype=torch.bool)
+    result, lost = g._augment_cpu(rgb, masks, valid, ignore, rollout_aug=True,
+        generator=torch.Generator().manual_seed(seed), hflip_prob=0., affine_prob=0., color_jitter_prob=0.,
+        occ_aug_prob=1., occ_aug_v2=True, occ_min_frames=4, occ_max_frames=4, zoom_out_mean_pad=False,
+        rgb_norm="minus1_1", dtype=torch.float32)
+    run = slice(5, 9) if seed == 4 else slice(40, 44)
+    expected = valid.clone()
+    expected[:, run] = not void
+    assert torch.equal(result[2], expected) and not lost.any()
+    if seed == 4:
+        assert result[3][0, run, 0, 80:82, 80:82].all()
+        if lo == 0:
+            assert ((result[0][0, run, 0, :8, :8] > -.999).sum((-2, -1)) == 28).all()
+        if ignored:
+            assert (result[0][0, run, 0, 44:52, 44:52] > .99).all()
+
+
+@pytest.mark.parametrize("mode,seed,donor_frame,recipient_frame", [
+    ("copy", 0, 7, 7), ("distinct", 0, 7, 7), ("sweep", 5, 41, 41),
+    ("fallback", 5, 0, 41), ("cut", 0, 14, 14), ("box", 3, 21, 21), ("legacy", 3, 21, 21),
+    ("two_hop", 0, 7, 7), ("three_hop", 2, 30, 30),
+])
+@pytest.mark.parametrize("ignored", [False, True, "partial"])
+def test_rollout_cpu_bad_donor(mode, seed, donor_frame, recipient_frame, ignored):
+    b = {"two_hop": 3, "three_hop": 4}.get(mode, 2)
+    masks = torch.zeros(b, 48, 32, 32)
+    masks[:, :, 8:24, 8:24] = 1
+    if mode == "fallback":
+        masks[1, 41:45] = 0
+    rgb = torch.arange(b, dtype=torch.uint8)[:, None, None, None, None].expand(b, 48, 32, 32, 3).contiguous()
+    valid = torch.ones(b, 48, dtype=torch.bool)
+    ignore = torch.zeros_like(masks, dtype=torch.bool)
+    if ignored == "partial":
+        ignore[-1, donor_frame, 7:25, 7:25] = True
+        rgb[-1, donor_frame, 8:24, 8:24] = 255
+    elif ignored:
+        ignore[-1, donor_frame] = True
+    else:
+        valid[-1, donor_frame] = False
+    options = dict(hflip_prob=0., affine_prob=0., color_jitter_prob=0., b1_paste_to_distractor=True,
+                   return_distractor=True, occ_min_frames=4, occ_max_frames=4)
+    if mode == "copy" or b > 2:
+        options.update(copy_paste_prob=1.)
+    if mode == "distinct" or b > 2:
+        options.update(b1_longstride_prob=1., b1_dist_paste_prob=1., b1_occ_prob=0.)
+        if mode == "three_hop":
+            options["b1_occ_prob"] = 1.
+    elif mode != "copy":
+        options.update(occ_aug_prob=1., occ_aug_v2=mode != "legacy")
+    result, lost = g._augment_cpu(rgb, masks, valid, ignore, rollout_aug=True,
+                                  generator=torch.Generator().manual_seed(seed), **options)
+    assert not result[2][0, recipient_frame] and not result[4][0, recipient_frame].any()
+    assert not lost[0, recipient_frame] and result[2][0, 1]
+    if mode == "fallback":
+        assert not result[2][0, 41:45].any()
+    if mode == "copy" and ignored == "partial":
+        ignore[-1, donor_frame] = False
+        ignore[-1, donor_frame, :2, :2] = True
+        control, _ = g._augment_cpu(rgb, masks, valid, ignore, rollout_aug=True,
+                                    generator=torch.Generator().manual_seed(seed), **options)
+        assert control[2][0, donor_frame] and control[4][0, donor_frame].sum() == 144
+        assert torch.equal(result[0], control[0])
+
+
+@pytest.mark.parametrize("mean", [False, True])
+def test_rollout_cpu_pan_skipped_b1(mean):
+    masks = torch.zeros(1, 48, 32, 32)
+    masks[:, :, 2:10, 2:10] = 1
+    ignore = torch.zeros_like(masks, dtype=torch.bool)
+    ignore[:, :, 26:, 26:] = True
+    rgb = (255 * ignore.byte())[..., None].repeat(1, 1, 1, 1, 3)
+    valid = torch.ones(1, 48, dtype=torch.bool)
+    result, lost = g._augment_cpu(rgb, masks, valid, ignore, rollout_aug=True,
+        generator=torch.Generator().manual_seed(5), hflip_prob=0., affine_prob=0., color_jitter_prob=0.,
+        occ_aug_prob=1., occ_aug_v2=True, occ_min_frames=4, occ_max_frames=4, zoom_out_mean_pad=mean,
+        b1_longstride_prob=.25, rgb_norm="minus1_1", dtype=torch.float32)
+    expected = valid.clone()
+    expected[:, 20:24] = mean
+    assert torch.equal(result[2], expected) and not lost.any()
+    exposed = (result[0][:, 20:24, :1] > .99) & ~result[3][:, 20:24]
+    assert (exposed.sum((2, 3, 4)) == (0 if mean else 315)).all()
+
+
+def test_rollout_cpu_two_hop_recording(tmp_path):
+    path = g._fixture(tmp_path, 32, 8, rollout_chunks=3)
+    _swap_fixture_rows(path, 4, 32, 48)
+    masks = g.np.zeros((8, 48, 32, 32), dtype=g.np.uint8)
+    masks[:, :, 8:24, 8:24] = 1
+    g.data.pack_bitmasks(masks).tofile(tmp_path / "shard_0000" / "masks.bin")
+    ds = g.data.VOSMemmapDataset(path, load_siblings=False, long_window_prob=0.)
+    assert ds.recording_keys[0] == ds.recording_keys[2] != ds.recording_keys[1]
+    loader = g.data.DistributedVOSLoader(ds, 3, shuffle=False)
+    options = dict(hflip_prob=0., affine_prob=0., color_jitter_prob=0., copy_paste_prob=1.,
+                   b1_longstride_prob=1., b1_dist_paste_prob=1., b1_occ_prob=0., b1_paste_to_distractor=True)
+    with g._GuardedPrefetcher(loader, "cpu", rollout_aug=True, n_slots=2, aug_kwargs=options) as pf:
+        pf._aug_rng.manual_seed(0)
+        batch = pf.next_batch()
+    assert batch.unknown_void_frames[0, 7] and not batch.valid_frame_mask[0, 7]
+    assert not batch.distractor_mask[0, 7].any() and batch.valid_frame_mask[0, 10]
+
+
+def test_rollout_concurrent_scratch_reset(tmp_path):
+    _run_interpreted(_concurrent_scratch_reset, str(g._fixture(tmp_path, 16, 4, rollout_chunks=3)))
+
+
+def _concurrent_scratch_reset(path):
+    from concurrent.futures import ThreadPoolExecutor
+    import threading
+
+    b, t = 2, 48
+    valid = torch.ones(b, t, dtype=torch.bool)
+    rgb = torch.zeros(b, t, 16, 16, 3, dtype=torch.uint8)
+    for setter, value in (("set_target_size", 16), ("set_batch_size", 4)):
+        ds = g.data.VOSMemmapDataset(path, load_siblings=False, long_window_prob=0.)
+        loader = g.data.DistributedVOSLoader(ds, 2, shuffle=False)
+        flushed, drawing, reset = (threading.Event() for _ in range(3))
+        with g._GuardedPrefetcher(loader, "cpu", rollout_aug=True, n_slots=2, target_hw=32) as pf, \
+                ThreadPoolExecutor(1) as pool:
+            flush = pf.flush_gpu_queue
+
+            def after_flush(**kwargs):
+                result = flush(**kwargs)
+                flushed.set()
+                assert drawing.wait(10)
+                return result
+
+            class ObservedLock(type(threading.RLock())):
+                def __enter__(self):
+                    if drawing.is_set() and not self._is_owned():
+                        reset.set()
+                    return super().__enter__()
+
+            pf._aug_rng_lock = ObservedLock()
+            pf._triton_aug_scratch = g.aug._VOSAugScratch(torch.device("cpu"), max_hw=32)
+            pf._mark_vanished = lambda batch, *args: setattr(batch, "target_vanished", torch.zeros_like(valid))
+
+            def native(self, *args):
+                if setter == "set_target_size":
+                    assert self._triton_aug_scratch is None
+                sc = g.aug._VOSAugScratch(torch.device("cpu"))
+                sc.ensure(b, 1, t)
+                sc.t_src[:b] = torch.arange(t)
+                sc.src_b[:b] = torch.arange(b)[:, None]
+                sc.ov_cnt.zero_()
+                sc.ov_cnt[0, 7] = 1
+                sc.ov_meta.zero_()
+                sc.ov_meta[0, 7, 0, 6:8] = torch.tensor([1., 7.])
+                sc.stats_i.fill_(1)
+                sc.flags.zero_()
+                self._triton_aug_scratch = sc
+                drawing.set()
+                # Target changes invalidate before flushing. Batch changes
+                # reach the native post-flush reset while this draw is live.
+                if setter == "set_target_size":
+                    pending.result(timeout=10)
+                else:
+                    assert reset.wait(10) and not pending.done()
+                assert self._triton_aug_scratch is sc
+                return SimpleNamespace(frames=rgb.movedim(-1, 2), valid_frame_mask=valid, present_mask=valid,
+                                       dataset_ids=torch.zeros(b, dtype=torch.long)), None, None
+
+            with patch.object(pf, "flush_gpu_queue", after_flush), \
+                    patch.object(g.data.AsyncVOSBatchPrefetcher, "_run_gpu_aug_from_tensors", native):
+                pending = pool.submit(getattr(pf, setter), value)
+                assert flushed.wait(10)
+                with patch.object(pf, "_copy_stream", SimpleNamespace(record_event=lambda: None, synchronize=lambda: None)):
+                    batch, _, _ = pf._run_gpu_aug_from_tensors(rgb, None, valid)
+                    pending.result(timeout=10)
+            assert batch.rollout_mo_void.nonzero().tolist() == [[0, 7]]
+            assert not batch.valid_frame_mask[0, 7]
+
+
+@pytest.mark.parametrize("affine", [False, True])
+def test_rollout_cpu_bilinear_ignore_provenance(affine):
+    masks = torch.zeros(2, 48, 32, 32)
+    masks[:, :, 8:24, 8:24] = 1
+    ignore = torch.zeros_like(masks, dtype=torch.bool)
+    if affine:
+        ignore[1, 7, 15, 15] = True
+    else:
+        ignore[0, 7, 10, 12] = True
+    rgb = (ignore.byte() * 255)[..., None].repeat(1, 1, 1, 1, 3)
+    valid = torch.ones(2, 48, dtype=torch.bool)
+    result, _ = g._augment_cpu(rgb, masks, valid, ignore, rollout_aug=True,
+        generator=torch.Generator().manual_seed(3 if affine else 0), hflip_prob=0., affine_prob=float(affine),
+        color_jitter_prob=0., copy_paste_prob=1., b1_paste_to_distractor=True, return_distractor=True,
+        rgb_norm="minus1_1", dtype=torch.float32)
+    frames, _, supervised, ignored, dist = result
+    intensity = (frames[0, 7, 0] + 1) / 2
+    if affine:
+        assert (intensity > 0).sum() == 6
+        assert not supervised[0, 7] and not dist[0, 7].any()
+    else:
+        assert intensity[10, 12].item() == pytest.approx(5/9)
+        assert supervised[0, 7] and ignored[0, 7, 0, 10, 12] and not dist[0, 7, 0, 10, 12]
