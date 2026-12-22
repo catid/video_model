@@ -72,6 +72,14 @@ requires_sm103 = pytest.mark.skipif(
 # =============================================================================
 
 
+def test_hyena_caller_in_scope_teacher_precedence(monkeypatch):
+    monkeypatch.setattr(g29, "_HYENA_GLOBAL_REFS", [1])
+    monkeypatch.setattr(g29._TLS, "active_g29_teacher_v2", None, raising=False)
+    assert g29._hyena_caller_in_scope()
+    g29._TLS.active_g29_teacher_v2 = SimpleNamespace(enable_hyena_tc_fft_eval=False)
+    assert not g29._hyena_caller_in_scope()
+
+
 def test_cpu_api_contract_and_files_sha256() -> None:
     shas = g29.files_sha256()
     for rel in g29.OWN_FILES:

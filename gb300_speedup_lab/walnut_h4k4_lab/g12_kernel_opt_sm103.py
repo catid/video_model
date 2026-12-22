@@ -361,6 +361,9 @@ def _g12_router_logits(self: nn.Module, z_pre: torch.Tensor) -> tuple[torch.Tens
 # 4. (2) Misaligned-K nn.Linear drop-in (instance-level, reversible)
 # =============================================================================
 
+_PADK_MIN_ROWS = 128
+
+
 def _padk_eligible(mod: nn.Module) -> bool:
     return (type(mod) in (nn.Linear, _G12PadKLinear) and int(mod.in_features) % 8 != 0 and int(mod.in_features) >= 64
             and int(mod.out_features) % 8 == 0)
@@ -373,8 +376,16 @@ class _G12PadKLinear(nn.Linear):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         k = int(self.in_features)
-        if not (type(self) is _G12PadKLinear and x.is_cuda and x.dim() >= 2 and int(x.shape[-1]) == k
-                and x.numel() > 0):
+        # Eight elements align 16-bit Tensor Core GEMMs to 16 bytes. Below 128 rows the copies cost more
+        # than they save. In the FP32 presence head, saving padded x also lets Inductor reuse cat_28,
+        # clobbering its g_max alias (view_145) before amax backward and causing 0/0 gradients.
+        half_compute = self.weight.dtype != torch.float64 and (
+            x.dtype in (torch.bfloat16, torch.float16)
+            or (x.dtype == torch.float32 and torch.is_autocast_enabled("cuda")
+                and torch.get_autocast_dtype("cuda") in (torch.bfloat16, torch.float16))
+        )
+        if not (type(self) is _G12PadKLinear and x.is_cuda and k > 0 and x.dim() >= 2
+                and int(x.shape[-1]) == k and x.numel() // k >= _PADK_MIN_ROWS and half_compute):
             if not torch.compiler.is_compiling():
                 G12_STATS["padk_fallback"] += 1
             return nn.Linear.forward(self, x)
@@ -599,7 +610,8 @@ def unpatch_walnut_h4k4_g12_router_norm(model: nn.Module | None = None) -> dict[
 
 
 def patch_walnut_h4k4_g12_padk_linear(model: nn.Module) -> dict[str, Any]:
-    """Zero-pad K to a multiple of 8 for every plain `nn.Linear` with K % 8 != 0, K >= 64, N % 8 == 0 (class swap).
+    """Patch plain `nn.Linear` with K % 8 != 0, K >= 64, N % 8 == 0 (class swap).
+    Pad K only for CUDA FP16/BF16 compute with at least 128 rows.
     Per-module refcounted (one acquisition of `model`); see the section header for the exact semantics."""
     with _LOCK:
         st = _STATE["padk"]

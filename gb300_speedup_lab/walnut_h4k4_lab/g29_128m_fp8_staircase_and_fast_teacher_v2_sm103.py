@@ -1569,11 +1569,11 @@ _HYENA_SHIM_STATE: dict[str, Any] = {"shims": {}, "buried": {}, "targets": [], "
 
 
 def _hyena_caller_in_scope() -> bool:
-    """When only a teacher holds `_HYENA_SHIM_REFS` (`_HYENA_GLOBAL_REFS[0] == 0`), restrict dispatch to that teacher's thread."""
-    if _HYENA_GLOBAL_REFS[0] > 0:
-        return True
+    """Restrict G29 Hyena TC-FFT dispatch; an active teacher TLS scope takes precedence over global refs."""
     active_t = getattr(_TLS, "active_g29_teacher_v2", None)
-    return active_t is not None and bool(getattr(active_t, "enable_hyena_tc_fft_eval", False))
+    if active_t is not None:
+        return bool(getattr(active_t, "enable_hyena_tc_fft_eval", False))
+    return _HYENA_GLOBAL_REFS[0] > 0
 
 
 def _shim_nvsubq_fft2d_eligible(

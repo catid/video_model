@@ -4214,3 +4214,70 @@ def test_rollout_cpu_bilinear_ignore_provenance(affine):
     else:
         assert intensity[10, 12].item() == pytest.approx(5/9)
         assert supervised[0, 7] and ignored[0, 7, 0, 10, 12] and not dist[0, 7, 0, 10, 12]
+
+
+@pytest.mark.parametrize("chunks,size", [(3, 512), (4, 1024)])
+@pytest.mark.parametrize("infer", [True, False])
+def test_g79_auto_adapter(chunks, size, infer):
+    loader = SimpleNamespace(batch_size=1, dataset=SimpleNamespace(t_len=chunks*16, height=size, width=size))
+    settings = {} if infer else dict(rollout_chunks=chunks, target_hw=size)
+    pf = SimpleNamespace(is_cuda=False, get_aug_probs=dict, get_long_window_config=dict)
+    with (g.g65.install_g65_stage3_train_accel(ProbeTeacher(), tiny(), rollout_chunks="auto") as bridge,
+          patch.object(g, "_GuardedPrefetcher", return_value=pf) as factory):
+        adapter = g.G67Stage3AsyncPrefetchAugAdapter(loader, "cpu", bridge=bridge, _factory=factory, **settings)
+        assert adapter.rollout_chunks == chunks
+        assert factory.call_args.kwargs["target_t_len"] == chunks * 16
+        assert factory.call_args.kwargs["target_hw"] == size
+        batch = _batch()
+        for name in ("frames", "target_masks", "target_masks_k", "valid_frame_mask", "present_mask"):
+            setattr(batch, name, torch.cat([getattr(batch, name)] * chunks, dim=1))
+        assert g.stage3_view(batch, rollout_chunks=bridge.rollout_chunks).rollout_chunks == chunks
+        bridge._rollout_graph = True
+        bridge.stats.update(train_replays=2, train_captures=2, rollout_chunks=2*chunks,
+                            prefix_calls=4*chunks, stem_calls=2*(2*chunks-1))
+        before = dict(train_captures=2)
+        assert g._check_replays(bridge, before, 2)["teacher_chunks"] == chunks
+        bridge.stats["rollout_chunks"] += 1
+        with pytest.raises(RuntimeError, match="rollout"):
+            g._check_replays(bridge, before, 2)
+
+
+def test_g79_auto_adapter_requires_unambiguous_geometry():
+    dataset = SimpleNamespace(t_len=65, height=512, width=1024)
+    loader = SimpleNamespace(batch_size=1, dataset=dataset)
+    bridge = SimpleNamespace(rollout_chunks=(3, 4), student=SimpleNamespace(config=SimpleNamespace(img_size=1024)))
+    adapter = g.G67Stage3AsyncPrefetchAugAdapter
+    for length in (16, 49, 65, 80, None):
+        dataset.t_len = length
+        with pytest.raises(ValueError, match="specify rollout_chunks"):
+            adapter(loader, "cpu", bridge=bridge)
+    dataset.t_len = 64
+    for chunks in (1, "auto", (3, 4)):
+        with pytest.raises(ValueError, match="rollout_chunks"):
+            adapter(loader, "cpu", bridge=bridge, rollout_chunks=chunks)
+    with pytest.raises(ValueError, match="specify target_hw"):
+        adapter(loader, "cpu", bridge=bridge)
+    with patch.object(g, "_GuardedPrefetcher", return_value=SimpleNamespace(
+            is_cuda=False, get_aug_probs=dict, get_long_window_config=dict)) as factory:
+        adapter(loader, "cpu", bridge=bridge, rollout_chunks=3, target_hw=512, _factory=factory)
+        assert factory.call_args.kwargs["target_hw"] == 512
+        assert factory.call_args.kwargs["target_t_len"] == 48
+
+
+@pytest.mark.parametrize("chunks", [3, 4])
+def test_g79_cached_fp8_rollout_replays(chunks):
+    steps = 2
+    before = dict(train_captures=1, train_replays=4, stem_calls=9, prefix_calls=12, rollout_chunks=6)
+    stats = dict(before, train_replays=4+steps, stem_calls=9+chunks*steps,
+                 prefix_calls=12+2*chunks*steps, rollout_chunks=6+chunks*steps, stair_fallback=0)
+    bridge = SimpleNamespace(stats=stats, rollout_chunks=(3, 4), teacher_mode="fp8_fast",
+                             hard_gt_only=False, _rollout_graph=True)
+    assert g._check_replays(bridge, before, steps)["teacher_replays"] == chunks*steps
+    bridge._training_plan = SimpleNamespace(chunks=chunks, counts={"cached_rollout_steps": 1})
+    assert g._check_replays(bridge, before, steps)["teacher_chunks"] == chunks
+    stats["stem_calls"] = 9 + (2*chunks-1)*steps
+    with pytest.raises(RuntimeError, match="teacher calls"):
+        g._check_replays(bridge, before, steps)
+    # An FP8 preference can still record the native route.
+    bridge._training_plan.counts.clear()
+    assert g._check_replays(bridge, before, steps)["teacher_chunks"] == chunks

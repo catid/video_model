@@ -223,9 +223,18 @@ def test_router_dropin_matches_installed_router(stack) -> None:
 
 @pytest.mark.skipif(not CUDA, reason="CUDA required")
 def test_router_dropin_requires_per_group_aware_router() -> None:
-    """The ae84b63 class method ignores `per_group_norm`; the drop-in must then not apply it either."""
+    """A router class method that ignores `per_group_norm` (like ae84b63) must never get the per-group drop-in."""
     dev = torch.device("cuda")
     moe = _moe(dev)
+    if g12._prev_honors_per_group(type(moe)._router_logits):
+        # On newer PR-2K trees whose native class method honors `per_group_norm`, test a local unaware subclass.
+        class _UnawareMoE(type(moe)):
+            def _router_logits(self, z_pre):
+                z = self.inner_norm(z_pre)
+                rin = z.float().view(int(z.shape[0]), int(self.groups), int(self.d_g))
+                return z, torch.einsum("tgd,gnd->tgn", rin, self.router_w.to(rin.dtype))
+
+        moe.__class__ = _UnawareMoE
     g12.patch_walnut_h4k4_g12_router_norm(moe)
     try:
         z_pre = torch.randn(64, 256, device=dev).to(torch.bfloat16)
@@ -320,43 +329,286 @@ def test_padk_linear_exact_semantics(k, n, bias) -> None:
             assert _rel(o, r64) <= max(1.05 * _rel(r, r64), 2.5e-3), (_rel(o, r64), _rel(r, r64))
         if bias:
             assert _rel(out[3], ref[3]) < 1e-5
-        # FP32 (no autocast) path: exact up to FP32 accumulation order
+        # FP32 without autocast uses the original linear.
         assert type(lin) is g12._G12PadKLinear and all(type(m_) is nn.Linear for m_ in model[1:])
         with torch.no_grad():
             xf = x0.float()
-            assert _rel(lin(xf), F.linear(xf, lin.weight, lin.bias)) < 1e-6
+            assert torch.equal(lin(xf), F.linear(xf, lin.weight, lin.bias))
     finally:
         assert g12.unpatch_walnut_h4k4_g12_padk_linear(model)["restored"] == 1
     assert type(lin) is nn.Linear and "forward" not in lin.__dict__
     assert all(torch.equal(a, b) for a, b in zip(ref[:3], run()[:3])), "unpatch restores nn.Linear exactly"
 
 
+_PADK_DEVICES = ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(not CUDA, reason="CUDA required"))]
+
+
+class _PadKCPUInput(torch.Tensor):
+    """Exercise the CUDA dispatch predicate on CPU. All operators still use real CPU storage and kernels."""
+    __torch_function__ = torch._C._disabled_torch_function_impl
+
+    @property
+    def is_cuda(self):
+        return True
+
+
+@pytest.mark.filterwarnings("ignore:Initializing zero-element tensors is a no-op:UserWarning")
+@pytest.mark.parametrize("k,shape", [(0, (128, 0)), (97, (97,)), (97, (0, 97)), (97, (2, 0, 97))])
+def test_padk_linear_zero_width_vector_and_empty_fallback(k, shape):
+    lin = g12._G12PadKLinear(k, 16, dtype=torch.bfloat16)
+    x = torch.randn(shape, dtype=torch.bfloat16).as_subclass(_PadKCPUInput)
+    expected = F.linear(x, lin.weight, lin.bias)
+    g12.G12_STATS.update(padk=0, padk_fallback=0)
+    assert torch.equal(lin(x), expected)
+    assert g12.G12_STATS["padk"] == 0 and g12.G12_STATS["padk_fallback"] == 1
+    compiled = torch.compile(lin, backend="eager", fullgraph=True)
+    assert torch.equal(compiled(x), expected)
+
+
+@pytest.mark.parametrize("shape", [(), (256, 98)], ids=["scalar", "wrong_final_dim"])
+def test_padk_linear_preserves_native_shape_error(shape):
+    lin = g12._G12PadKLinear(97, 16, dtype=torch.bfloat16)
+    x = torch.randn(shape, dtype=torch.bfloat16).as_subclass(_PadKCPUInput)
+    with pytest.raises(RuntimeError) as native:
+        F.linear(x, lin.weight, lin.bias)
+    g12.G12_STATS.update(padk=0, padk_fallback=0)
+    with pytest.raises(RuntimeError) as actual:
+        lin(x)
+    assert str(actual.value) == str(native.value)
+    assert g12.G12_STATS["padk"] == 0 and g12.G12_STATS["padk_fallback"] == 1
+
+
+@pytest.mark.parametrize("dev", _PADK_DEVICES)
+def test_padk_linear_dynamic_fullgraph_row_threshold(dev):
+    lin = g12._G12PadKLinear(97, 16, device=dev, dtype=torch.bfloat16)
+    executed = []
+
+    def backend(gm, example_inputs):
+        pads = sum(getattr(node.target, "__name__", None) == "pad" for node in gm.graph.nodes)
+
+        def run(*args):
+            # Record the selected graph on every call, including cached graph reuse.
+            executed.append(pads)
+            return gm(*args)
+
+        return run
+
+    torch._dynamo.reset()
+    try:
+        compiled = torch.compile(lin, backend=backend, fullgraph=True, dynamic=True)
+        for rows in (127, 128, 129, 127):
+            x = torch.randn(rows, 97, device=dev, dtype=torch.bfloat16)
+            if dev == "cpu":
+                x = x.as_subclass(_PadKCPUInput)
+            assert torch.equal(compiled(x), lin(x))
+        assert executed == [0, 2, 2, 0]
+    finally:
+        torch._dynamo.reset()
+
+
 @pytest.mark.skipif(not CUDA, reason="CUDA required")
-def test_padk_linear_compile_guards_stay_bounded() -> None:
+def test_padk_linear_fp16_input_cuda_bf16_autocast_grad_parity():
+    torch.manual_seed(79)
+    lin = g12._G12PadKLinear(97, 64, device="cuda")
+    x = torch.randn(256, 97, device="cuda", dtype=torch.float16, requires_grad=True)
+    dy = torch.randn(256, 64, device="cuda", dtype=torch.bfloat16)
+    g12.G12_STATS.update(padk=0, padk_fallback=0)
+    with torch.autocast("cuda", dtype=torch.bfloat16):
+        expected = F.linear(x, lin.weight, lin.bias)
+        actual = lin(x)
+    assert g12.G12_STATS["padk"] == 1 and g12.G12_STATS["padk_fallback"] == 0
+    assert actual.dtype == expected.dtype == torch.bfloat16
+    targets = (x, lin.weight, lin.bias)
+    ref_grads = torch.autograd.grad(expected, targets, dy)
+    grads = torch.autograd.grad(actual, targets, dy)
+    for a, r in zip((actual, *grads), (expected, *ref_grads)):
+        assert a.dtype == r.dtype and a.shape == r.shape
+        assert _rel(a, r) < 5e-3
+
+
+@pytest.mark.parametrize("dev", _PADK_DEVICES)
+@pytest.mark.parametrize("shape,dtype,amp,pad", [
+    ((3, 16), torch.bfloat16, False, False),
+    ((127,), torch.float16, False, False),
+    ((48,), torch.float32, True, False),
+    ((512,), torch.float32, False, False),
+    ((512,), torch.float64, True, False),
+    ((4, 32), torch.bfloat16, False, True),
+    ((256,), torch.float16, False, True),
+    ((3, 77), torch.float32, True, True),
+])
+def test_padk_linear_skips_fp32_and_small_rows_and_preserves_bf16_large_rows(dev, shape, dtype, amp, pad):
+    lin = nn.Linear(390, 128, device=dev, dtype=dtype)
+    x = torch.randn(*shape, 390, device=dev, dtype=dtype)
+    if dev == "cpu":
+        x = x.as_subclass(_PadKCPUInput)
+        pad = pad and not amp  # CPU autocast must never enable CUDA padding.
+    g12.patch_walnut_h4k4_g12_padk_linear(lin)
+    try:
+        g12.G12_STATS.update(padk=0, padk_fallback=0)
+        with torch.no_grad(), torch.autocast(dev, dtype=torch.bfloat16, enabled=amp):
+            actual = lin(x)
+            if pad:
+                expected = F.linear(F.pad(x, (0, 2)), F.pad(lin.weight, (0, 2)), lin.bias)
+            else:
+                expected = F.linear(x, lin.weight, lin.bias)
+        assert torch.equal(actual, expected)
+        assert g12.G12_STATS["padk"] == int(pad)
+        assert g12.G12_STATS["padk_fallback"] == int(not pad)
+    finally:
+        assert g12.unpatch_walnut_h4k4_g12_padk_linear(lin)["restored"] == 1
+
+
+@pytest.mark.parametrize("dev", _PADK_DEVICES)
+def test_padk_linear_double_weight_preserves_dtype_error(dev):
+    lin = nn.Linear(390, 128, device=dev, dtype=torch.float64)
+    x = torch.randn(128, 390, device=dev, dtype=torch.bfloat16)
+    if dev == "cpu":
+        x = x.as_subclass(_PadKCPUInput)
+    g12.patch_walnut_h4k4_g12_padk_linear(lin)
+    try:
+        g12.G12_STATS.update(padk=0, padk_fallback=0)
+        with torch.autocast(dev, dtype=torch.bfloat16), pytest.raises(RuntimeError, match="dtype"):
+            lin(x)
+        assert g12.G12_STATS["padk"] == 0 and g12.G12_STATS["padk_fallback"] == 1
+    finally:
+        g12.unpatch_walnut_h4k4_g12_padk_linear(lin)
+
+
+@pytest.mark.parametrize("dev", _PADK_DEVICES)
+def test_padk_linear_compile_guards_stay_bounded(dev) -> None:
     """Inside a fullgraph-compiled region, patch / unpatch toggles must hit two cached graphs (class guard), not
     recompile every time (instance `forward` patching did: Dynamo recompile limit in the 400M A/B)."""
-    dev = torch.device("cuda")
+    _check_padk_compile_guards(dev, 64, torch.float32, padded=False)
+
+
+@pytest.mark.parametrize("dev", _PADK_DEVICES)
+def test_padk_linear_compile_guards_stay_bounded_bf16_active_path(dev) -> None:
+    _check_padk_compile_guards(dev, 256, torch.bfloat16, padded=True)
+
+
+@pytest.mark.skipif(not CUDA, reason="CUDA required")
+def test_padk_linear_compile_guards_cuda_autocast() -> None:
+    with torch.autocast("cuda", dtype=torch.bfloat16):
+        _check_padk_compile_guards("cuda", 256, torch.float32, padded=True)
+
+
+def _check_padk_compile_guards(dev, rows, dtype, *, padded):
     torch.manual_seed(0)
-    model = nn.Sequential(nn.Linear(441, 256), nn.GELU()).to(dev)
-    x = torch.randn(64, 441, device=dev)
+    model = nn.Sequential(nn.Linear(441, 256), nn.GELU()).to(device=dev, dtype=dtype)
+    x = torch.randn(rows, 441, device=dev, dtype=dtype)
+    if dev == "cpu" and padded:
+        x = x.as_subclass(_PadKCPUInput)
     torch._dynamo.reset()
     cnt = {"n": 0}
+    pad_counts = []
 
     def backend(gm, ex):
         cnt["n"] += 1
+        pad_counts.append(sum(getattr(node.target, "__name__", None) == "pad" for node in gm.graph.nodes))
         return gm.forward
 
     f = torch.compile(model, backend=backend, fullgraph=True)
     ref = model(x)
+    patched_ref = ref
+    if padded:
+        patched_ref = model[1](F.linear(F.pad(x, (0, 7)), F.pad(model[0].weight, (0, 7)), model[0].bias))
     try:
         for _ in range(6):
             g12.patch_walnut_h4k4_g12_padk_linear(model)
-            assert _rel(f(x), ref) < 1e-6
+            assert torch.equal(f(x), patched_ref)
             g12.unpatch_walnut_h4k4_g12_padk_linear(model)
-            assert _rel(f(x), ref) < 1e-6
+            assert torch.equal(f(x), ref)
         assert cnt["n"] == 2, cnt
+        assert pad_counts == [2 if padded else 0, 0]
     finally:
         _drain_g12()
+        torch._dynamo.reset()
+
+
+@pytest.mark.parametrize("dev", _PADK_DEVICES)
+@pytest.mark.parametrize("b,k,t", [(1, 3, 16), (4, 4, 16)])
+def test_padk_linear_objbank_presence_and_compic2_inductor_zero_nan_grads(dev, b, k, t):
+    """G79-A2: keep the FP32 cat -> LayerNorm -> fc1 path intact for amax backward under outer BF16 AMP."""
+    from second_opt.vos.object_bank_v1 import DecoderCompIC2Branch, DecoupledPresenceHead
+
+    torch.manual_seed(79)
+    heads = nn.ModuleDict({
+        "pos_drm_presence": DecoupledPresenceHead(16, hidden_dim=128),
+        "decoder_compic2": DecoderCompIC2Branch(16, 8, comp_dim=8, hidden_dim=8),
+        # The real head has only fc1 and scalar readouts. Exercise a second eligible
+        # projection on its hidden state and auxiliary logit without replacing the head.
+        "fc2": nn.Linear(129, 16),
+    }).to(dev)
+    rows = b * k * t
+    tap = torch.randn(b, t, 4, 4, 16, device=dev, requires_grad=True)
+    f4 = torch.randn(rows, 16, 4, 4, device=dev, requires_grad=True)
+    f8 = torch.randn(rows, 8, 4, 4, device=dev, requires_grad=True)
+    inputs = dict(taps=[tap], f4=f4, f8=f8, B=b, K=k, T=t, out_hw=(4, 4),
+                  logits_full=torch.randn(rows, 1, 4, 4, device=dev),
+                  occ_logits=torch.randn(b * k, t, 1, device=dev),
+                  prompt_mask=torch.rand(b * k, 1, 4, 4, device=dev))
+
+    def decode(inputs):
+        comp = heads["decoder_compic2"](**inputs)
+        mid = dict(comp, r_trig=inputs["occ_logits"])
+        pres = heads["pos_drm_presence"](**inputs, objbank_mid_out=mid)
+        with torch.autocast(dev, enabled=False):
+            projected = heads["fc2"](torch.cat([pres["presence_hidden"], pres["aux_presence_logit"]], dim=-1))
+        # Both residual heads start at zero. Supervise the auxiliary outputs to drive upstream gradients.
+        return (pres["aux_presence_logit"], pres["occ_logits"], comp["logits_full"],
+                comp["occ_logits"], comp["comp_hidden"], projected)
+
+    # Compiled code skips G12_STATS. Inspect the actual operands sent to Inductor instead.
+    inductor = torch._dynamo.lookup_backend("inductor")
+    projections = []
+
+    def backend(gm, example_inputs):
+        for node in gm.graph.nodes:
+            if node.target is F.linear:
+                x = node.args[0].meta["example_value"]
+                if x.shape[-1] >= 128:
+                    projections.append((x.numel() // x.shape[-1], x.shape[-1], x.dtype))
+        return inductor(gm, example_inputs)
+
+    def step():
+        with torch.autocast(dev, dtype=torch.bfloat16):
+            outputs = compiled(inputs)
+        assert outputs[0].dtype == outputs[-1].dtype == torch.float32
+        loss = sum(y.float().square().mean() for y in outputs)
+        targets = dict(tap=tap, f4=f4, f8=f8, **dict(heads.named_parameters()))
+        grads = torch.autograd.grad(loss, tuple(targets.values()))
+        assert grads[0].count_nonzero() > 0
+        result = {f"output_{i}": y.detach() for i, y in enumerate(outputs)}
+        result.update(zip(targets, grads))
+        for name, value in result.items():
+            assert torch.isfinite(value).all(), name
+        return result
+
+    _drain_g12()
+    torch._dynamo.reset()
+    try:
+        compiled = torch.compile(decode, backend=backend, fullgraph=True)
+        ref = step()
+        projections.clear()
+        report = g12.patch_walnut_h4k4_g12_padk_linear(heads)
+        try:
+            assert report["padk_linears"] == ["pos_drm_presence.fc1(390->128)", "fc2(129->16)"]
+            actual = step()
+            assert (rows, 390, torch.float32) in projections
+            assert (rows, 129, torch.float32) in projections
+            for name, value in ref.items():
+                if dev == "cuda" and ".conv" in name:
+                    # cuDNN Conv2d weight backward uses nondeterministic atomics on CUDA.
+                    torch.testing.assert_close(actual[name], value, rtol=1e-4, atol=1e-5)
+                else:
+                    assert torch.equal(actual[name], value), name
+        finally:
+            released = g12.unpatch_walnut_h4k4_g12_padk_linear(heads)
+        assert released == {"restored": 2, "refs": 0, "model_refs": 0}
+        assert type(heads["pos_drm_presence"].fc1) is type(heads["fc2"]) is nn.Linear
+        assert not g12._STATE["padk"]["mods"] and not g12._STATE["padk"]["acq"]
+    finally:
         torch._dynamo.reset()
 
 

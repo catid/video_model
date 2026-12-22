@@ -17,7 +17,9 @@ After successful construction the adapter owns the loader and prefetcher.
 The caller owns the bridge. Use build_g67_stage3_prefetch_aug_loader with a
 manifest and batch_size, then pass next(batches) to an existing bridge via
 view.forward(bridge) or view.train_step(bridge, optimizer). The adapter
-inherits rollout_chunks from its bridge. For a standalone loader or
+inherits rollout_chunks from a fixed-length bridge. For an automatic bridge
+use one adapter per resolution. Specify rollout_chunks and target_hw when
+the dataset length or square output size is ambiguous. For a standalone loader or
 stage3_view pass rollout_chunks=3 or 4 for 48 or 64 chronological frames.
 Pass the complete view to train_step to carry state across its chunks.
 Long rollouts use one causal base warp per draw by default. Pass
@@ -70,7 +72,7 @@ _SRC = _ROOT / "cache/walnut_pr2k_src/src"
 BENCH_JSON = _ROOT / "walnut_h4k4_runs/g67_pr2i_g65_async_prefetch_triton_aug_gb300_bench.json"
 _WAVE = "G67-PR2I-G65-AsyncPrefetch-TritonAug-SM103"
 _VERSION = "v6"
-_G65_SHA256 = "ee1c431af45e814ca2a69341f4a72683fe7794f61bce257ff06c3d22193ece02"
+_G65_SHA256 = "6f7b14fccd11e15e19341ca2a775e5b33ac1741d2b3faacaa4a706e12d6510ff"
 _COMMIT = "b920b5e87d2b0d5c9c77d8aea907c2b636063322"
 _SEED = 6701
 _CASES = ((512, 12), (1024, 4))
@@ -1922,9 +1924,11 @@ class Stage3View(g65._TrainBatch):
 
 @torch.no_grad()
 def stage3_view(batch: data.VOSBatch, *, hard_gt_only: bool = False, unknown_void_frames=None,
-                target_vanished=None, rollout_chunks: int = 1) -> Stage3View:
+                target_vanished=None, rollout_chunks: int | tuple[int, ...] = 1) -> Stage3View:
     """One view per draw. Materialize optional masks with stable shapes for capture."""
     x = batch.frames.detach()
+    if isinstance(rollout_chunks, tuple):
+        rollout_chunks = g65._resolve_chunks(x, g65._normalize_rollout_chunks(rollout_chunks))
     if x.ndim != 5 or x.shape[1:3] != (g65._rollout_length(rollout_chunks), 3):
         raise ValueError("expected [B,16*rollout_chunks,3,H,W] frames")
     multi = batch.target_masks_k is not None
@@ -1999,11 +2003,23 @@ class G67Stage3AsyncPrefetchAugAdapter:
             raise TypeError("rollout_aug must be bool")
         self.rollout_aug = rollout_aug
         expected = getattr(bridge, "rollout_chunks", None)
+        multi = isinstance(expected, tuple)
         if rollout_chunks is None:
-            rollout_chunks = expected if expected is not None else 1
+            if multi:
+                length = getattr(loader.dataset, "t_len", None)
+                if type(length) is not int or length % 16 or length // 16 not in expected:
+                    raise ValueError("specify rollout_chunks (e.g. 3 or 4) when attaching G67 to a multi-length G65 bridge")
+                rollout_chunks = length // 16
+            else:
+                rollout_chunks = expected if expected is not None else 1
         t = g65._rollout_length(rollout_chunks)
-        if expected is not None and rollout_chunks != expected:
+        if expected is not None and rollout_chunks not in (expected if multi else (expected,)):
             raise ValueError("rollout_chunks must match the G65 bridge")
+        if target_hw is None and multi:
+            height = getattr(loader.dataset, "height", None)
+            if type(height) is not int or height <= 0 or height != getattr(loader.dataset, "width", None):
+                raise ValueError("specify target_hw when attaching G67 to a multi-length G65 bridge")
+            target_hw = height
         self.rollout_chunks = rollout_chunks
         if type(hard_gt_only) is not bool:
             raise TypeError("hard_gt_only must be bool")
@@ -2376,17 +2392,38 @@ def _check_replays(bridge, before, count):
         stats.update(bridge.staircase_stats())
     if stats.get("vetoed_steps", 0) or getattr(bridge, "step_vetoed", False):
         raise RuntimeError("training update vetoed")
-    if getattr(bridge, "rollout_chunks", 1) > 1:
-        chunks = bridge.rollout_chunks
-        if stats["rollout_chunks"] - before.get("rollout_chunks", 0) != count * chunks:
+    expected = getattr(bridge, "rollout_chunks", 1)
+    if expected != 1:
+        # Each measured loader has a single length, even on a dual-length bridge.
+        total = stats["rollout_chunks"] - before.get("rollout_chunks", 0)
+        if isinstance(expected, tuple):
+            plan = getattr(bridge, "_training_plan", None)
+            chunks = getattr(plan, "chunks", None) or total // count
+            if chunks not in expected:
+                raise RuntimeError("unexpected rollout length")
+        else:
+            chunks = expected
+        if total != count * chunks:
             raise RuntimeError("missing rollout steps")
         replays = stats.get("train_replays", 0) - before.get("train_replays", 0)
         teacher_steps = 0 if bridge.hard_gt_only else count
         prefixes = stats.get("prefix_calls", 0) - before.get("prefix_calls", 0)
         stems = stats.get("stem_calls", 0) - before.get("stem_calls", 0)
         if getattr(bridge, "_rollout_graph", False):
-            if (replays != count or before.get("train_captures") != 1 or stats.get("train_captures") != 1
-                    or prefixes != 2*chunks*teacher_steps or stems != (2*chunks-1)*teacher_steps):
+            # Capture records the effective route, including native fallbacks
+            # under fp8_fast. Older adapters only expose the requested mode.
+            plan_counts = getattr(getattr(bridge, "_training_plan", None), "counts", None)
+            if plan_counts is not None:
+                cached = bool(plan_counts.get("cached_rollout_steps", 0))
+            elif "cached_rollout_steps" in stats:
+                cached = stats["cached_rollout_steps"] > before.get("cached_rollout_steps", 0)
+            else:
+                cached = getattr(bridge, "teacher_mode", getattr(bridge, "teacher_precision", None)) == "fp8_fast"
+            expected_stems = (chunks if cached else 2*chunks-1) * teacher_steps
+            captures = before.get("train_captures", 0)
+            if (replays != count or captures < 1 or stats.get("train_captures") != captures
+                    or (not isinstance(expected, tuple) and captures != 1)
+                    or prefixes != 2*chunks*teacher_steps or stems != expected_stems):
                 raise RuntimeError("missing rollout graph replays or teacher calls")
         g65._check_staircase(stats)
         return dict(graph_replays=replays, replay_fraction=replays/count,
@@ -2416,7 +2453,7 @@ def _shared_view_delta(bridge, view):
                for x, y in zip(view, fixed, strict=True)):
         raise RuntimeError("stale student or supervision graph inputs")
     # Rollouts derive every teacher window directly from the same graph inputs.
-    if fixed.hard_only(bridge) or bridge.rollout_chunks > 1:
+    if fixed.hard_only(bridge) or bridge.rollout_chunks != 1:
         return 0.
     x, p, obj, _ = fixed.prepare(bridge)
     pair = zip((x, p, obj), bridge._plan.inputs, strict=True)
@@ -2651,7 +2688,7 @@ def _smoke(teacher, manifest, rank, *, size=512, student_ckpt=g65._S2_STUDENT, h
             result = _check_replays(bridge, counts, iters)
             if rollout:
                 result.update(objects=2, step_ms=times, ms_per_step=statistics.median(times),
-                              options=dict(rollout_chunks=bridge.rollout_chunks))
+                              options=dict(rollout_chunks=adapter.rollout_chunks))
             if bridge._training_plan is not None:
                 result["shared_view_max_abs"] = _shared_view_delta(bridge, view)
             result["sync_max_abs"] = g65._sync_max_abs(bridge)
@@ -2667,7 +2704,7 @@ def _smoke(teacher, manifest, rank, *, size=512, student_ckpt=g65._S2_STUDENT, h
                       rank=rank, hostname=socket.gethostname(), gpu_index=1, gpu=torch.cuda.get_device_name(),
                       backend=dist.get_backend(), world_size=dist.get_world_size(), hw=size, mbs=mbs,
                       loss_backend=None if hard_gt_only else _LOSS_BACKEND, hard_gt_only=hard_gt_only,
-                      frames=16*bridge.rollout_chunks, warmup=warmup, iters=iters, metrics=steps, replay_parity=parity,
+                      frames=16*adapter.rollout_chunks, warmup=warmup, iters=iters, metrics=steps, replay_parity=parity,
                       static_graph=bridge.student.static_graph, writer_static_graph=bridge.writer_aux.static_graph,
                       compiled_regions=list(bridge.compiled_regions), causality=causal, teardown=adapter.teardown,
                       nan_count=sum(math.isnan(v) for row in steps for v in row.values()),
