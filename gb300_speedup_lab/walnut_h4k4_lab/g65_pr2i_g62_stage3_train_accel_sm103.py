@@ -63,8 +63,8 @@ foreground vetoes its own KD only. This includes a shared ignore_pixel_mask
 when one object is empty and a sibling is visible. The sibling retains
 endpoint KD in _chunk_loss, matching G59 at T=16.
 Fixed-shape Soup7 rollouts on one device or static NCCL can capture the complete
-truncated forward and backward after warmup. S2 keeps singleton numerical
-transitions per object. Small batches below 1024 pixels can use independent
+truncated forward and backward after warmup. S2 batches objects on SM103
+when they share one stream. Small batches below 1024 pixels can use independent
 CUDA streams during graph replay. For DDP, enable each trainable ablation
 in both prepare_g65_student_for_ddp and the bridge before training.
 
@@ -91,6 +91,7 @@ import copy
 from collections import OrderedDict, defaultdict, deque
 from collections.abc import Mapping
 from contextlib import ExitStack, contextmanager, nullcontext
+from contextvars import ContextVar
 from dataclasses import Field, _FIELD, dataclass
 from decimal import Decimal
 from enum import Enum
@@ -276,6 +277,129 @@ def _remember(kernel):
         _PTX.setdefault(kernel.name, {})[kernel.hash] = kernel
 
 
+@triton.jit
+def _g65_hring_tuple_fwd_kernel(H, K, Sc, Out, C, HW, L: tl.constexpr, BLOCK: tl.constexpr):
+    pid = tl.program_id(0)
+    c = (pid % C).to(tl.int64)
+    bc = pid.to(tl.int64)
+    offs = tl.program_id(1).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    idx = bc * tl.cast(HW, tl.int64) + offs
+    acc = tl.zeros((BLOCK,), tl.float32)
+    for lag in tl.static_range(L):
+        weight = tl.load(K + c * L + lag)
+        if lag == 0:
+            weight += tl.load(Sc + c)
+        acc += tl.load(H[lag] + idx, offs < HW, 0.).to(tl.float32) * weight
+    tl.store(Out + idx, acc, offs < HW)
+
+
+@triton.jit
+def _g65_hring_tuple_bwd_dh_kernel(DY, K, Sc, DH, C, HW, L: tl.constexpr,
+                                    REQ_MASK: tl.constexpr, BLOCK: tl.constexpr):
+    pid = tl.program_id(0)
+    c = (pid % C).to(tl.int64)
+    bc = pid.to(tl.int64)
+    offs = tl.program_id(1).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    idx = bc * tl.cast(HW, tl.int64) + offs
+    dy = tl.load(DY + idx, offs < HW, 0.).to(tl.float32)
+    for lag in tl.static_range(L):
+        if (REQ_MASK >> lag) & 1:
+            weight = tl.load(K + c * L + lag)
+            if lag == 0:
+                weight += tl.load(Sc + c)
+            tl.store(DH[lag] + idx, dy * weight, offs < HW)
+
+
+@triton.jit
+def _g65_hring_tuple_bwd_dk_kernel(DY, H, DK, B, C, HW, L: tl.constexpr, BLOCK: tl.constexpr):
+    c = tl.program_id(0).to(tl.int64)
+    lag = tl.program_id(1)
+    # Select one pointer outside the reduction. Each program owns a tap.
+    src = H[0]
+    for i in tl.static_range(1, L):
+        src = tl.where(lag == i, H[i], src)
+    acc = tl.zeros((BLOCK,), tl.float32)
+    for b in range(B):
+        for start in range(0, HW, BLOCK):
+            offs = start.to(tl.int64) + tl.arange(0, BLOCK)
+            idx = (b.to(tl.int64) * C + c) * tl.cast(HW, tl.int64) + offs
+            dy = tl.load(DY + idx, offs < HW, 0.).to(tl.float32)
+            acc += dy * tl.load(src + idx, offs < HW, 0.).to(tl.float32)
+    tl.store(DK + c * L + lag, tl.sum(acc, 0))
+
+
+class _G65HRingTupleTConv(torch.autograd.Function):
+    """Causal per-channel taps, newest first. Detached history still contributes to dK."""
+
+    @staticmethod
+    def forward(ctx, k_t, shortcut_t, *slices):
+        length = len(slices)
+        if not length:
+            raise ValueError("empty Hyena history")
+        x = slices[0]
+        b, c, h, w = x.shape
+        if (k_t.shape != (1, c, length) or shortcut_t.numel() not in (1, c)
+                or k_t.device != x.device or shortcut_t.device != x.device
+                or any(t.shape != x.shape or t.device != x.device for t in slices)):
+            raise ValueError("incompatible Hyena history and temporal taps")
+        acc_dtype = torch.float64 if x.dtype == torch.float64 else torch.float32
+        k = k_t[0].to(acc_dtype).contiguous()
+        sc = shortcut_t.reshape(-1).to(acc_dtype).expand(c).contiguous()
+        ctx.types = k_t.dtype, shortcut_t.dtype, shortcut_t.shape
+        ctx.grid = (b*c, triton.cdiv(h*w, 512))
+        ctx.fast = (length <= 16 and x.dtype in (torch.bfloat16, torch.float32)
+                    and 0 < ctx.grid[0] < 2**31 and 0 < ctx.grid[1] <= 65535
+                    and _sm103(x.device) and all(t.dtype == x.dtype for t in slices))
+        if ctx.fast:
+            slices = tuple(t.contiguous() for t in slices)
+            out = torch.empty_like(slices[0])
+            with torch.cuda.device(x.device):
+                _remember(_g65_hring_tuple_fwd_kernel[ctx.grid](slices, k, sc, out, c, h*w, length, 512))
+        else:
+            out = x.to(acc_dtype) * (k[:, 0] + sc)[None, :, None, None]
+            for lag in range(1, length):
+                out = out + slices[lag].to(acc_dtype) * k[None, :, lag, None, None]
+        ctx.save_for_backward(k, sc, *slices)
+        return out.to(x.dtype).unsqueeze(2)
+
+    @staticmethod
+    def backward(ctx, grad_out):
+        k, sc, *history = ctx.saved_tensors
+        need_k, need_sc, *reqs = ctx.needs_input_grad
+        k_dtype, sc_dtype, sc_shape = ctx.types
+        dy = grad_out.squeeze(2).contiguous()
+        b, c, h, w = dy.shape
+        length = len(history)
+        dh = [None] * length
+        dk = torch.empty_like(k) if need_k or need_sc else None
+        if ctx.fast:
+            with torch.cuda.device(dy.device):
+                mask = sum(1 << lag for lag, req in enumerate(reqs) if req)
+                if mask:
+                    dh = [torch.empty_like(dy) if req else None for req in reqs]
+                    # Masked pointers are never stored to, even for holes in the history.
+                    ptrs = tuple(d if d is not None else dy for d in dh)
+                    _remember(_g65_hring_tuple_bwd_dh_kernel[ctx.grid](
+                        dy, k, sc, ptrs, c, h*w, length, mask, 512))
+                if dk is not None:
+                    _remember(_g65_hring_tuple_bwd_dk_kernel[(c, length)](
+                        dy, tuple(history), dk, b, c, h*w, length, 512))
+        else:
+            dy = dy.to(k.dtype)
+            for lag, t in enumerate(history):
+                if reqs[lag]:
+                    weight = k[:, 0] + sc if lag == 0 else k[:, lag]
+                    dh[lag] = (dy * weight[None, :, None, None]).to(t.dtype)
+                if dk is not None:
+                    dk[:, lag] = (dy * t.to(k.dtype)).sum((0, 2, 3))
+        # The shortcut and lag zero have the same derivative before broadcasting.
+        dsc = None
+        if need_sc:
+            dsc = dk[:, 0] if sc_shape.numel() == c else dk[:, 0].sum()
+            dsc = dsc.reshape(sc_shape).to(sc_dtype).clone()
+        return (dk.unsqueeze(0).to(k_dtype) if need_k else None, dsc, *dh)
+
+
 def _cpu_bands(s, t, y, ignore, missing):
     missing = missing[..., None, None]
     valid = g59._valid_pixels(y.masked_fill(missing, 0), ignore)
@@ -459,15 +583,21 @@ def _endpoint_kd(mask, occ, tm, to, truth, *, group=None, valid_objects=None,
         return g59.EndpointKD(mask_kl, occ_bce, iou.float(), mg, og)
 
 
+_HRING_KERNELS = {"_g65_hring_tuple_fwd_kernel", "_g65_hring_tuple_bwd_dh_kernel",
+                  "_g65_hring_tuple_bwd_dk_kernel"}
+
+
 def _valid_kernel_set(names):
     required = {"_g65_kl_fwd", "_g65_kl_bwd"}
-    return required <= names <= required | {"_g65_repair_counts"}
+    return required <= names <= required | _HRING_KERNELS | {"_g65_repair_counts"}
 
 
 def audit_sm103a():
     """Assemble the actual G65 runtime specializations under all three policies."""
     audit = g62._bind(g63b._audit_ptx, _WORK=_WORK)
-    if not _valid_kernel_set(set(_PTX)):
+    # A standalone temporal forward/backward can be audited without running KL.
+    # Full benchmark reports still require both KL kernels.
+    if set(_PTX) != _HRING_KERNELS and not _valid_kernel_set(set(_PTX)):
         raise RuntimeError("missing G65 kernel executions")
     rows = []
     for name, variants in sorted(_PTX.items()):
@@ -809,6 +939,25 @@ def _finite_update(ok, new, old):
     return torch.where(ok.view(-1, *([1] * (new.ndim - 1))), new, old)
 
 
+_RESET_GUARDS = ContextVar("g65_reset_guards", default=frozenset())
+
+
+class _ZeroInvalidRows(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, value, ok):
+        ctx.save_for_backward(ok)
+        return _finite_update(ok, value, 0.)
+
+    @staticmethod
+    def backward(ctx, grad):
+        ok, = ctx.saved_tensors
+        return _finite_update(ok, grad, 0.), None
+
+
+def _zero_invalid_rows(value, ok):
+    return value if ok is None else _ZeroInvalidRows.apply(value, ok)
+
+
 class _MFTileSumCPU(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x):
@@ -892,6 +1041,8 @@ class _Rollout:
         self._engine_coord_cache, self._engine_yx_cache, self._engine_base_yx_cache = {}, {}, {}
         self.rope_q_table, self.rope_k_table = {}, {}
         self.kv, self.hyena, self.gdn = {}, {}, {}
+        self._kv_heads = {}
+        self._prompt_ok = None
         self.qm_state = self.qm_seed = self.ic2_slots = self.bank = None
         self.mf_state = self.motion_state = self.mf_reliability = None
         self.phi0_mid = self.phi_prev_mid = self.m0_2ch_mid = None
@@ -900,6 +1051,7 @@ class _Rollout:
         self.ddp_anchors = ()
         self.recompute = False
         self.object_streams = ()
+        self._shared_stem = None
         engine = g.G28B2SlimB128MStreamEngine
         # Only bind pure/reference paths. The inference-only fused kernels
         # for these operators have no registered backward.
@@ -914,8 +1066,8 @@ class _Rollout:
         # G28 checks prompt projections eagerly. The rollout also records
         # reset inside a graph, so its checks must stay on device.
         def check_prompt(name, *values):
-            ok = torch.stack([g._finite_rows(x).all() for x in values]).all()
-            torch._assert_async(ok, f"nonfinite prompt {name}")
+            ok = torch.stack([g._finite_rows(x) for x in values]).all(0)
+            self._record_prompt(name, ok)
 
         self._check_prompt = check_prompt
         self._motion = g62._bind(engine._motion_gate_step, _require_finite_prompt=check_prompt).__get__(self)
@@ -935,9 +1087,12 @@ class _Rollout:
     def _norm(module, x, dt):
         return module(x).to(dt)
 
-    @staticmethod
-    def _lin(x, module, dt):
-        return module(x).to(dt)
+    def _lin(self, x, module, dt):
+        y = module(x).to(dt)
+        if not self.step_idx and self._prompt_ok is not None:
+            rows = y.reshape(self.rows.numel(), -1)
+            y = self._prompt_projection("mid projection", rows).view_as(y)
+        return y
 
     def _adj_corr_step(self, module, prev, cur, dt):
         return self._adj(module, prev.clone(), cur, dt)
@@ -1023,10 +1178,13 @@ class _Rollout:
                   else self._mf_read)
         if self.recompute:
             # G28 overwrites the oldest slot immediately after attention.
-            # Save the small ring instead of quadratic attention maps.
+            args = (q, keys.clone(), masks.clone(), prev, best, wp, wb, scale.clone(), dust.clone(), pmid)
+            # Flash already avoids saving the quadratic attention maps.
+            if (q.is_cuda and _sm103(q.device) and q.dtype == torch.bfloat16
+                    and q.size(-1) <= 128 and not masks.requires_grad):
+                return reader(*args, **kwargs)
             return torch.utils.checkpoint.checkpoint(
-                reader, q, keys.clone(), masks.clone(), prev, best, wp, wb,
-                scale.clone(), dust.clone(), pmid, use_reentrant=False, preserve_rng_state=False, **kwargs)
+                reader, *args, use_reentrant=False, preserve_rng_state=False, **kwargs)
         return reader(q, keys, masks, prev, best, wp, wb, scale.clone(), dust.clone(), pmid, **kwargs)
 
     def _mf_bank_step(self, *args):
@@ -1039,14 +1197,79 @@ class _Rollout:
         with torch.autograd.graph.saved_tensors_hooks(lambda t: t.detach().clone(), lambda t: t):
             return self._motion(*args)
 
+    @staticmethod
+    def _has_hooks(module, *, include_global=True):
+        return (module._forward_hooks or module._forward_pre_hooks or module._backward_hooks
+                or module._backward_pre_hooks or getattr(module, "_full_backward_hooks", None)
+                or (include_global and any(_global_hook_key())))
+
+    @staticmethod
+    def _can_fuse_hyena(m):
+        # An earlier module can register a hook during this very tick.
+        if (m.short_conv_mode != "separable" or m.film_mode != "none"
+                or m.spatial_temporal_mode == "3d"
+                or _Rollout._has_hooks(m)
+                or any(_Rollout._has_hooks(sub, include_global=False)
+                       for sub in m._modules.values() if sub is not None)):
+            return False
+
+        def stock(sub, cls):
+            return type(sub) is cls and "forward" not in vars(sub)
+
+        return (all(stock(proj, torch.nn.Linear) and proj.bias is None for proj in (m.wq, m.wk, m.wv))
+                and stock(m.short_conv, torch.nn.Conv3d) and stock(m.short_conv_t, torch.nn.Conv3d)
+                and m.short_conv.kernel_size == (1, 3, 3) and m.short_conv_t.kernel_size == (3, 1, 1)
+                and m.short_conv.padding == (0, 1, 1) and m.short_conv_t.padding == (0, 0, 0)
+                and all(conv.groups == 3*m.d_model and conv.stride == conv.dilation == (1, 1, 1)
+                        and conv.padding_mode == "zeros" for conv in (m.short_conv, m.short_conv_t)))
+
+    @staticmethod
+    def _stock_history(state, x, step_idx):
+        ring = state.h_ring
+        if isinstance(state.short_hist, tuple):
+            state.short_hist = torch.stack(state.short_hist, 2)
+        if isinstance(ring, tuple):
+            state.h_ring = torch.stack(ring, 2)
+        elif ring is not None and ring.ndim == 3:
+            # CPU physical slots -> newest-first spatial, oldest-first short.
+            b, _, h, w, _ = x.shape
+            slots = [ring[(step_idx-1-i) % len(ring)].view(b, h, w, -1)
+                     for i in range(min(step_idx, len(ring)))]
+            state.h_ring = torch.stack(slots, 1).movedim(-1, 1).contiguous()
+            state.short_hist = state.short_hist.roll(-(step_idx % 2), 0).permute(1, 4, 0, 2, 3).contiguous()
+        if state.h_ring is not ring:
+            # Stock caches a complex spectrum, fused paths cache a spatial kernel.
+            state.kern_hw_fft = state.kern_t_exp = None
+
+    def _stock_hyena_step(self, m, x, state, *, step_idx, max_hist, prompt_mask):
+        def step(value, *, prompt_mask):
+            # Install only after fusion selection. A projection hook must run
+            # before stock concatenates QKV or saves a convolution input.
+            guard = nullcontext()
+            if not step_idx and self._prompt_ok is not None:
+                # Earlier modules can install observers during this tick.
+                # Recheck the conditioned generators immediately before use.
+                generators = (m.kernel_gen, m.temporal_kernel) if m.film_mode != "none" else ()
+                observed = (sub for gen in generators if gen is not None
+                            for sub in gen.modules() if sub._forward_hooks)
+                guard = self._guard_prompt_projections(
+                    m.wq, m.wk, m.wv, m.short_conv, m.short_conv_t, m.wo, *observed)
+            with guard:
+                return self.ss._hyena_step(m, value, state, step_idx=step_idx, max_hist=max_hist,
+                                           prompt_mask=prompt_mask)
+
+        if self._has_hooks(m):
+            # Route the streaming operation through Module.__call__ for mixer hooks.
+            with patch.object(m, "forward", step):
+                return m(x, prompt_mask=prompt_mask)
+        return step(x, prompt_mask=prompt_mask)
+
     def _hyena_reference(self, m, x, state):
         # G63B reduces in physical slot order, with channels contiguous.
         # Keep these updates functional so BPTT can read earlier states.
-        b, _, h, w, c = x.shape
+        b, _, h, w, _ = x.shape
+        c = m.d_model
         length = self.cfg.eff_hyena_history
-        if state.short_hist is None:
-            state.short_hist = x.new_zeros(2, b, h, w, 3*c)
-            state.h_ring = x.new_zeros(length, b*h*w, c)
         if state.kern_hw_fft is None:
             kernel, coords = m.kernel_gen((1, h, w), conditioning=None, use_triton=False)
             state.kern_hw_fft = m.mask.apply_and_to_bhl(kernel, coords, use_triton=False).squeeze(2).contiguous()
@@ -1054,31 +1277,144 @@ class _Rollout:
             slots = torch.arange(length, device=x.device)
             lags = (slots[:, None] - slots) % length
             state.kern_t_exp = taps[0].repeat_interleave(m.kernel_group_size, 0)[:, lags].permute(1, 2, 0).contiguous()
-        weights = torch.cat([proj.weight for proj in (m.wq, m.wk, m.wv)])
-        qkv = F.linear(x.reshape(-1, c), weights).view(b, h, w, 3*c)
-        conv, temporal = m.short_conv, m.short_conv_t
-        cur = F.conv2d(qkv.permute(0, 3, 1, 2).contiguous(), conv.weight.reshape(3*c, 1, 3, 3),
-                       conv.bias, padding=1, groups=3*c).permute(0, 2, 3, 1).contiguous()
+        cur = self._hyena_short_spatial(m, x, self.step_idx).movedim(1, -1).contiguous()
+        # Stock rounds the causal conv, both long-conv stages and the
+        # pre-output norm to the projected dtype, even without wo.
+        dt = cur.dtype
+        if state.short_hist is None:
+            state.short_hist = cur.new_zeros(2, b, h, w, 3*c)
+            state.h_ring = cur.new_zeros(length, b*h*w, c)
         idx = self.step_idx % 2
-        wt = temporal.weight.view(3*c, 3)
-        short = state.short_hist[idx]*wt[:, 0] + state.short_hist[1-idx]*wt[:, 1] + cur*wt[:, 2]
-        state.short_hist = state.short_hist.clone()
-        state.short_hist[idx] = cur
-        if temporal.bias is not None:
-            short = short + temporal.bias
-        q, k, v = short.chunk(3, -1)
-        normed = q * torch.rsqrt(q.square().sum(-1, keepdim=True).clamp_min(1e-24))
+
         def rms(value, weight):
             return value * torch.rsqrt(value.square().mean(-1, keepdim=True) + m.rms_norm_eps) * weight
 
-        z = rms(normed * F.silu(k), m.in_norm_w).permute(0, 3, 1, 2).contiguous().unsqueeze(2)
+        prev2, prev1 = state.short_hist[idx], state.short_hist[1-idx]
+        if dt == torch.bfloat16:
+            # BF16 boundaries require stock's Conv3d and channel-first reductions.
+            win = torch.stack((prev2, prev1, cur), 1)
+            qkv = m.short_conv_t(win.movedim(-1, 1).contiguous())
+            z, v = self._hyena_inner_gate(m, qkv, self.step_idx)
+        else:
+            # Preserve G63B's exact FP32 controller decisions at the admission threshold.
+            temporal = m.short_conv_t
+            wt = temporal.weight.to(dt).float().view(3*c, 3)
+            short = prev2.float()*wt[:, 0] + prev1.float()*wt[:, 1] + cur.float()*wt[:, 2]
+            if temporal.bias is not None:
+                short = short + temporal.bias.to(dt).float()
+            if not self.step_idx and self._prompt_ok is not None:
+                short = self._prompt_projection("Hyena short convolution", short)
+            q, k, v = short.to(dt).float().chunk(3, -1)
+            normed = q * torch.rsqrt(q.square().sum(-1, keepdim=True).clamp_min(1e-24))
+            z = rms(normed * F.silu(k), m.in_norm_w).to(dt).permute(0, 3, 1, 2).contiguous().unsqueeze(2)
+        state.short_hist = state.short_hist.to(torch.promote_types(state.short_hist.dtype, dt), copy=True)
+        state.short_hist[idx] = cur
         spatial = self.g._hyena640_fftconv2d_fwd_op(z, state.kern_hw_fft, m.shortcut, h-1, w-1)
         idx = self.step_idx % length
-        state.h_ring = state.h_ring.clone()
+        state.h_ring = state.h_ring.to(torch.promote_types(state.h_ring.dtype, dt), copy=True)
         state.h_ring[idx] = spatial.squeeze(2).permute(0, 2, 3, 1).reshape(-1, c)
+        if dt == torch.bfloat16:
+            slots = [(idx-i) % length for i in range(min(self.step_idx+1, length))]
+            history = [state.h_ring[i].view(b, h, w, c).movedim(-1, 1) for i in slots]
+            taps = state.kern_t_exp[idx, slots].T.unsqueeze(0)
+            mixed = self._hyena_cpu_temporal(m, taps, history, dt)
+            return self._hyena_outer_gate(m, v, mixed)
         mixed = (state.h_ring * state.kern_t_exp[idx, :, None]).sum(0)
         mixed = mixed + m.temporal_kernel.shortcut_t.reshape(-1) * state.h_ring[idx]
-        return m.wo(rms(v.reshape(-1, c).contiguous().sigmoid() * mixed, m.out_norm_w)).reshape_as(x)
+        y = rms(v.reshape(-1, c).contiguous().sigmoid() * mixed.to(dt).float(), m.out_norm_w).to(dt)
+        return (m.wo(y) if m.wo is not None else y).reshape(b, 1, h, w, c)
+
+    def _hyena_short_spatial(self, m, x_t, step_idx):
+        b, _, h, w, cin = x_t.shape
+        c = m.d_model
+        weights = torch.cat((m.wq.weight, m.wk.weight, m.wv.weight))
+        qkv = F.linear(x_t.reshape(b*h*w, cin), weights).view(b, h, w, 3*c)
+        if not step_idx and self._prompt_ok is not None:
+            qkv = self._prompt_projection("Hyena QKV", qkv)
+        conv = m.short_conv
+        if not qkv.is_cuda and qkv.dtype == torch.bfloat16:
+            cur = conv(qkv.movedim(-1, 1).contiguous().unsqueeze(2)).squeeze(2)
+        else:
+            inputs = qkv.permute(0, 3, 1, 2)
+            if not inputs.is_cuda:
+                inputs = inputs.contiguous()
+            cur = F.conv2d(inputs, conv.weight.squeeze(2), conv.bias,
+                           padding=1, groups=3*c).contiguous()
+        if not step_idx and self._prompt_ok is not None:
+            cur = self._prompt_projection("Hyena spatial projection", cur)
+        return cur
+
+    @staticmethod
+    def _hyena_cpu_temporal(m, taps, history, dtype):
+        # Round once after reducing newest-first, then adding the shortcut.
+        ring = torch.stack(history, 2).contiguous().float()
+        mixed = (ring * taps[..., None, None]).sum(2, keepdim=True)
+        return (mixed + m.temporal_kernel.shortcut_t.float().view(1, -1, 1, 1, 1) * ring[:, :, :1]).to(dtype)
+
+    def _hyena_inner_gate(self, m, qkv, step_idx):
+        if not step_idx and self._prompt_ok is not None:
+            qkv = self._prompt_projection("Hyena short convolution", qkv)
+        q, k, v = qkv.chunk(3, dim=1)
+        q_hat = F.normalize(q.float(), p=2.0, dim=1, eps=1e-12)
+        z = m._rmsnorm_cf_pytorch(q_hat * F.silu(k.float()), m.in_norm_w, m.rms_norm_eps)
+        return z.to(qkv.dtype), v
+
+    @staticmethod
+    def _hyena_outer_gate(m, v, mixed):
+        y = m._rmsnorm_cf_pytorch(torch.sigmoid(v.float()) * mixed.float(), m.out_norm_w, m.rms_norm_eps)
+        y = y.to(v.dtype).movedim(1, -1).contiguous()
+        return m.wo(y) if m.wo is not None else y
+
+    def _hyena_cuda_step(self, m, x_t, state, *, step_idx, max_hist, prompt_mask=None):
+        # Once materialized, keep the stock history until the next reset.
+        if not self._can_fuse_hyena(m) or torch.is_tensor(state.h_ring):
+            self._stock_history(state, x_t, step_idx)
+            return self._stock_hyena_step(m, x_t, state, step_idx=step_idx, max_hist=max_hist,
+                                          prompt_mask=prompt_mask)
+        temporal = m.short_conv_t
+        h, w = x_t.shape[2:4]
+        c = m.d_model
+        cur = self._hyena_short_spatial(m, x_t, step_idx)
+        if state.short_hist is None:
+            prev2 = prev1 = torch.zeros_like(cur)
+        else:
+            prev2, prev1 = state.short_hist
+        if not cur.is_cuda and cur.dtype == torch.bfloat16:
+            qkv = temporal(torch.stack((prev2, prev1, cur), 2)).squeeze(2)
+        else:
+            wt = temporal.weight.to(cur.dtype).float().view(1, 3*c, 3, 1, 1)
+            qkv = prev2.float() * wt[:, :, 0] + prev1.float() * wt[:, :, 1] + cur.float() * wt[:, :, 2]
+            if temporal.bias is not None:
+                qkv = qkv + temporal.bias.to(cur.dtype).float().view(1, 3*c, 1, 1)
+            qkv = qkv.to(cur.dtype)
+        if prev1.dtype != cur.dtype:
+            history_dtype = torch.promote_types(prev1.dtype, cur.dtype)
+            prev1, cur = prev1.to(history_dtype), cur.to(history_dtype)
+        state.short_hist = (prev1, cur)
+        z_t, v = self._hyena_inner_gate(m, qkv.unsqueeze(2), step_idx)
+
+        length = max(1, int(max_hist))
+        if state.kern_hw_fft is None or state.kern_t_exp is None:
+            kernel, coords = m.kernel_gen((1, h, w), conditioning=None, use_triton=False)
+            state.kern_hw_fft = m.mask.apply_and_to_bhl(kernel, coords, use_triton=False).squeeze(2).contiguous()
+            taps = m.temporal_kernel(length, conditioning=None, causal=True, out_dtype=torch.float32)
+            if m.kernel_group_size > 1:
+                taps = taps.repeat_interleave(m.kernel_group_size, dim=1)
+            state.kern_t_exp = taps.contiguous()
+        spatial = self.g._hyena640_fftconv2d_fwd_op(
+            z_t.contiguous(), state.kern_hw_fft, m.shortcut, h - 1, w - 1)
+        history = () if state.h_ring is None else state.h_ring[:length - 1]
+        ring = (spatial.squeeze(2).contiguous(),) + history
+        if history and history[0].dtype != spatial.dtype:
+            history_dtype = torch.promote_types(history[0].dtype, spatial.dtype)
+            ring = tuple(t.to(history_dtype) for t in ring)
+        state.h_ring = ring
+        taps = state.kern_t_exp[:, :, :len(ring)]
+        if not spatial.is_cuda and spatial.dtype == torch.bfloat16:
+            mixed = self._hyena_cpu_temporal(m, taps, ring, z_t.dtype)
+        else:
+            mixed = _G65HRingTupleTConv.apply(taps, m.temporal_kernel.shortcut_t, *ring)
+        return self._hyena_outer_gate(m, v, mixed.to(z_t.dtype))
 
     def _attention(self, i, block, x, v0):
         m = block.mixer
@@ -1094,41 +1430,61 @@ class _Rollout:
 
         def project(linear, src, norm, angles, heads):
             z = linear(src).reshape(b, -1, heads, m.head_dim)
+            if not self.step_idx and self._prompt_ok is not None:
+                z = self._prompt_projection("attention projection", z)
             return self.g._apply_norm_and_3d_rope(z, norm, *angles, m.rms_norm_eps, self.fast_corr)
 
         q = project(m.wq, x, m.q_norm_w, rope[:2], m.n_heads)
         k = project(m.wk, kv, m.k_norm_w, rope[2:], m.n_kv_heads)
         v = m.wv(kv).reshape_as(k)
         if block.use_value_resid and v0 is not None:
+            if not self.step_idx and self._prompt_ok is not None:
+                v = self._prompt_projection("attention value", v)
             v = m._apply_v0_resid(v, v0, block.v_resid_logit)
         if not self.step_idx:
             self._check_prompt("KV", k, v)
-            self.kv[i] = (k, v, None, None)
-            keys, values = k, v
+            # The first attention block also publishes v for later residuals.
+            v = _zero_invalid_rows(v, self._prompt_ok)
+        kh = k.transpose(1, 2).contiguous()
+        vh = v.transpose(1, 2).contiguous()
+        mask = None
+        if self._prompt_ok is not None:
+            kh = _finite_update(self._prompt_ok, kh, 0.)
+            if self.step_idx:
+                vh = _finite_update(self._prompt_ok, vh, 0.)
+        if not self.step_idx:
+            if m.n_kv_heads not in self._kv_heads:
+                self._kv_heads[m.n_kv_heads] = torch.arange(m.n_kv_heads, device=x.device)
+            self.kv[i] = (kh, vh, None, None)
+            keys, values = kh, vh
         else:
             pk, pv, old_k, old_v = self.kv[i]
             # Keep the physical slot order (including the spare) used by
             # zero-copy G63B. A rejected write is overwritten next tick.
+            indices = (self.rows[:, None], self._kv_heads[m.n_kv_heads], self.slot[:, None])
+
             def stage(old, value):
                 if old is None:
-                    old = value.new_zeros((b, 15, *value.shape[1:]))
-                return old.index_put((self.rows, self.slot), value)
+                    old = value.new_zeros((b, m.n_kv_heads, 15, *value.shape[2:]))
+                return old.index_put(indices, value)
 
-            sk, sv = stage(old_k, k), stage(old_v, v)
+            sk, sv = stage(old_k, kh), stage(old_v, vh)
             self.kv[i] = pk, pv, sk, sv
-            keys = torch.cat((pk, sk.flatten(1, 2)), 1)
-            values = torch.cat((pv, sv.flatten(1, 2)), 1)
-        # Like G63B, bound the physical prefix by elapsed ticks, then
-        # mask rejected slots separately per object entirely on device.
-        mask = None
-        if self.step_idx:
-            end = h*w + min(self.step_idx, 15)*k.size(1)
-            keys, values = keys[:, :end], values[:, :end]
-            lengths = h*w + self.staged_counts*k.size(1)
+            # Bound the physical prefix by elapsed ticks, then mask rejected
+            # slots separately per object entirely on device.
+            n_slots, lk = min(self.step_idx, 15), kh.size(2)
+
+            def prefix(slots):
+                return slots[:, :, :n_slots].view(
+                    b, m.n_kv_heads, n_slots * lk, m.head_dim)
+
+            keys = torch.cat((pk, prefix(sk)), 2)
+            values = torch.cat((pv, prefix(sv)), 2)
+            end = h*w + n_slots*lk
+            lengths = h*w + self.staged_counts*lk
             mask = torch.arange(end, device=x.device) < lengths[:, None, None, None]
         attended = F.scaled_dot_product_attention(
-            q.transpose(1, 2).contiguous(), keys.transpose(1, 2).contiguous(),
-            values.transpose(1, 2).contiguous(), attn_mask=mask, enable_gqa=m.enable_gqa)
+            q.transpose(1, 2).contiguous(), keys, values, attn_mask=mask, enable_gqa=m.enable_gqa)
         out = attended.transpose(1, 2).reshape(b, 1, h, w, -1)
         return (m.wo(out) if m.wo is not None else out), v
 
@@ -1179,15 +1535,136 @@ class _Rollout:
         self.step_idx += 1
         self.step_t = self.step_t + 1
 
+    def _record_prompt(self, name, ok):
+        if ok.is_cuda or self._prompt_ok is not None:
+            # Device assertions can poison a replaying context. Keep failed
+            # rows invalid across all chunks until the next rollout reset.
+            self._prompt_ok = ok if self._prompt_ok is None else self._prompt_ok & ok
+        else:
+            torch._assert_async(ok.all(), f"nonfinite prompt {name}")
+
+    def _prompt_projection(self, name, value):
+        # Mask before normalization or any operation whose backward saves
+        # the projection. A zero upstream gradient cannot cancel a NaN Jacobian.
+        self._record_prompt(name, self.g._finite_rows(value))
+        return _zero_invalid_rows(value, self._prompt_ok)
+
+    @contextmanager
+    def _guard_prompt_projections(self, *projections, global_hooks=False):
+        active = _RESET_GUARDS.get()
+        targets = frozenset(projections) - active - {None}
+        if not targets:
+            yield
+            return
+
+        def guard(module, inputs, output):
+            def clean(t):
+                if (not torch.is_tensor(t) or not t.is_floating_point() or t.ndim < 2
+                        or not t.numel() or isinstance(t, torch.nn.Parameter)):
+                    return t
+                n = self.rows.numel()
+                if t.shape[0] == n:
+                    return self._prompt_projection("projection", t)
+                # Accept explicit [B, K, ...] axes and linears that fold
+                # spatial positions into the batch. Shared kernels lack K.
+                if ((t.ndim >= 3 and t.shape[:2] == getattr(self, "_object_shape", None))
+                        or (isinstance(module, torch.nn.Linear) and t.ndim == 2 and t.shape[0] % n == 0)):
+                    return self._prompt_projection("projection", t.reshape(n, -1)).reshape_as(t)
+                return t
+
+            return clean(output) if torch.is_tensor(output) else torch.utils._pytree.tree_map(clean, output)
+
+        with ExitStack() as stack:
+            local = targets
+            if global_hooks:
+                # Adding local hooks to unobserved layers can disable fused
+                # norms and change rounding. Follow global observers in their
+                # own hook chain, scoped to this student and calling thread.
+                owner = threading.get_ident()
+                local = frozenset(mod for mod in targets if mod._forward_hooks)
+
+                def after_global(module, inputs, output):
+                    if threading.get_ident() == owner and module in targets and module not in local:
+                        return guard(module, inputs, output)
+
+                stack.enter_context(torch.nn.modules.module.register_module_forward_hook(after_global))
+            # Local observers run last, after any global replacements.
+            for proj in local:
+                stack.enter_context(proj.register_forward_hook(guard))
+            stack.callback(_RESET_GUARDS.reset, _RESET_GUARDS.set(active | targets))
+            yield
+
+    def _sanitize_prompt_state(self):
+        # A late rejection (e.g. IC2) also invalidates earlier seeds. Replace
+        # references once at reset, without mutating tensors saved for backward.
+        ok = self._prompt_ok
+
+        def clean(t):
+            if not torch.is_tensor(t):
+                return t
+            return _finite_update(ok, t, False if t.dtype == torch.bool else 0)
+
+        for name in ("phi_prev_in", "m0_2ch_in", "phi0_mid", "phi_prev_mid", "m0_2ch_mid",
+                     "_prompt_mask_t0", "_prompt_area_t", "mid_occ", "ic2_slots", "qm_state",
+                     "mf_reliability", "last_quality"):
+            if hasattr(self, name):
+                setattr(self, name, clean(getattr(self, name)))
+        self.phi0_in = self.phi_prev_in.flatten(2, 3)
+        self.qm_seed = self.qm_state
+        for obj in (self.dec_state, self.motion_state, *self.gdn.values()):
+            if obj is not None:
+                for name, t in vars(obj).items():
+                    if torch.is_tensor(t):
+                        setattr(obj, name, clean(t))
+        if self.mf_state is not None:
+            for name in ("k_bank", "m_bank", "conf_bank", "best_conf", "best_score"):
+                setattr(self.mf_state, name, clean(getattr(self.mf_state, name)))
+        self.kv = {i: tuple(map(clean, values)) for i, values in self.kv.items()}
+        for state in self.hyena.values():
+            if state.cond_t0 is not None:
+                # Only conditioned kernels have an object axis. Unconditioned
+                # FFTs and taps are shared and must never be expanded per row.
+                for name in ("kern_hw_fft", "kern_t_exp", "kern_3d_fft"):
+                    setattr(state, name, clean(getattr(state, name)))
+            physical = torch.is_tensor(state.h_ring) and state.h_ring.ndim == 3
+            for name in ("short_hist", "h_ring", "z_ring", "cond_t0"):
+                t = getattr(state, name)
+                if isinstance(t, tuple):
+                    t = tuple(map(clean, t))
+                elif physical and t is not None and name != "cond_t0":
+                    t = clean(t.reshape(len(t), ok.numel(), -1).transpose(0, 1)).transpose(0, 1).reshape_as(t)
+                else:
+                    t = clean(t)
+                setattr(state, name, t)
+
     def _commit_recurrence(self, old, state, b, physical):
         # The training mixers replace attributes on a shallow copy. Commit
         # all histories of a mixer together, independently for each object.
+        ring = getattr(state, "h_ring", None)
+        if isinstance(ring, tuple):
+            # Older entries were guarded at insertion. Keep their storage
+            # and advance time with zeros for failed objects only.
+            short = getattr(state, "short_hist", None)
+            ok = self.g._finite_rows(ring[0])
+            if isinstance(short, tuple):
+                ok = ok & self.g._finite_rows(short[1])
+            if not self.step_idx:
+                self._record_prompt("recurrent state", ok)
+            if self._prompt_ok is not None:
+                ok = ok & self._prompt_ok
+            state.h_ring = (_finite_update(ok, ring[0], 0.),) + ring[1:]
+            if isinstance(short, tuple):
+                state.short_hist = (short[0], _finite_update(ok, short[1], 0.))
+            vars(old).update(vars(state))
+            return
         candidates = {}
         for key in ("S", "theta_prev", "WU_prev", "short_hist", "h_ring", "z_ring"):
             new = getattr(state, key, None)
             if new is None:
                 continue
             prior = getattr(old, key)
+            if isinstance(prior, tuple):
+                prior = torch.stack(prior, 2)
             if physical:
                 size = new.size(0)
                 idx = self.step_idx % size
@@ -1208,7 +1685,9 @@ class _Rollout:
                 checks.append(self.g._finite_rows(value))
             ok = torch.stack(checks).all(0)
             if not self.step_idx:
-                torch._assert_async(ok.all(), "nonfinite prompt recurrent state")
+                self._record_prompt("recurrent state", ok)
+            if self._prompt_ok is not None:
+                ok = ok & self._prompt_ok
             for key, (new, prior) in candidates.items():
                 kept = _finite_update(ok, new, 0. if prior is None else prior)
                 if physical:
@@ -1222,8 +1701,10 @@ class _Rollout:
     def _objects(self, count):
         if not self.step_idx:
             self.engines = [_Rollout(self.model, self.freeze) for _ in range(count)]
-            for engine in self.engines:
+            for i, engine in enumerate(self.engines):
                 engine.recompute = self.recompute
+                if self._prompt_ok is not None:
+                    engine._prompt_ok = self._prompt_ok[i:i+1]
         return self.engines
 
     def _collect_objects(self):
@@ -1234,12 +1715,50 @@ class _Rollout:
         for key in ("phys", "valid", "step", "qual", "prompt_step"):
             setattr(self.bank, key, torch.cat([getattr(e.bank, key) for e in self.engines]))
         self.last_quality = torch.cat([e.last_quality for e in self.engines])
+        if not self.step_idx and first._prompt_ok is not None:
+            self._prompt_ok = torch.cat([e._prompt_ok for e in self.engines])
         self.step_idx, self.step_t = first.step_idx, first.step_t
 
-    def _tick(self, frame, prompt):
+    @staticmethod
+    def _propagate_stem(stem, rgb):
+        # G28 switches from the patch GEMM to a convolution for global
+        # observers on continuation ticks. Expose the same projection through
+        # Module.__call__ without changing its reduction order.
+        if torch.nn.modules.module._global_forward_hooks:
+            pe = stem.patch_embed
+            proj, p = pe.rgb_proj, pe.patch_size
+            if (type(proj) is torch.nn.Conv2d and "forward" not in vars(proj)
+                    and pe._can_use_patch_linear(proj, p, *rgb.shape[-2:])):
+                def project(x):
+                    return pe._patch_conv2d_linear(proj, x, p).movedim(-1, 1)
+
+                with patch.object(proj, "forward", project):
+                    return stem(rgb)
+        return stem(rgb)
+
+    def _batch_objects(self, frames, count):
+        return (count > 1 and not self.object_streams and frames.is_cuda and _sm103(frames.device)
+                and hasattr(self.model, "qm_refiner"))
+
+    def _tick(self, frame, prompt, *, stem_features=None):
         if self.step_idx:
-            return self._transition(frame, prompt)
+            return self._transition(frame, prompt, stem_features=stem_features)
         try:
+            m = self.model
+            if ((self._prompt_ok is not None or frame.is_cuda)
+                    and (len(frame) == 1 or not hasattr(m, "qm_refiner") or self._batch_objects(frame, len(frame)))):
+                # Guard observed activations before their consumers save them
+                # for backward, including FiLM and both conditioned kernel MLPs.
+                global_hooks = bool(torch.nn.modules.module._global_forward_hooks)
+                tap_id = getattr(self, "_feature_tap_id", None)
+
+                def observed(mod):
+                    hooks = mod._forward_hooks
+                    return global_hooks or (hooks and (len(hooks) > 1 or tap_id not in hooks))
+
+                hooked = (mod for mod in m.modules() if mod is not m and observed(mod))
+                with self._guard_prompt_projections(*hooked, global_hooks=global_hooks):
+                    return self._transition(frame, prompt)
             return self._transition(frame, prompt)
         except Exception:
             # A rejected reset must not leave partially seeded histories
@@ -1249,11 +1768,10 @@ class _Rollout:
             self.__init__(raw, freeze)
             raise
 
-    def _transition(self, frame, prompt):
-        # BLAS and convolution kernels can change reduction order with
-        # batch size, even in BF16. Match G63B through the entire transition.
+    def _transition(self, frame, prompt, *, stem_features=None):
+        # Retain singleton reduction order on the reference and side-stream paths.
         b = frame.size(0)
-        if b > 1 and hasattr(self.model, "qm_refiner"):
+        if b > 1 and hasattr(self.model, "qm_refiner") and not self._batch_objects(frame, b):
             masks = prompt.split(1) if prompt is not None else [None]*b
             outputs = [engine._tick(x.contiguous(), p) for engine, x, p in
                        zip(self._objects(b), frame.split(1), masks, strict=True)]
@@ -1268,18 +1786,31 @@ class _Rollout:
                 valid=torch.zeros((b, 14), device=frame.device, dtype=torch.bool),
                 step=self.step_t.new_full((b, 14), -1), qual=frame.new_full((b, 14), -1., dtype=torch.float32),
                 prompt_step=self.step_t.new_zeros((b, 1)))
+            if prompt.is_cuda and self._prompt_ok is None:
+                self._record_prompt("mask", prompt.isfinite().flatten(1).all(1))
+            if self._prompt_ok is not None:
+                prompt = _finite_update(self._prompt_ok, prompt, 0.)
             prompt = self._bind_prompt_mask(prompt)
             f2, f4 = m.stem(frame, prompt)
             x = m.patch_embed(frame, prompt)
             hp, wp = x.shape[2:4]
-            phi = F.interpolate(m.corr_enc(f4), size=(hp, wp), mode="bilinear", align_corners=False)
+            self._check_prompt("stem", f2, f4, x, prompt)
+            if self._prompt_ok is not None:
+                f2, f4, x = (_finite_update(self._prompt_ok, t, 0.) for t in (f2, f4, x))
+            phi = m.corr_enc(f4)
+            if self._prompt_ok is not None:
+                # Mask before normalization so its backward never sees NaN inputs.
+                phi = self._prompt_projection("input projection", phi)
+            phi = F.interpolate(phi, size=(hp, wp), mode="bilinear", align_corners=False)
             phi = phi.movedim(1, -1)[:, None].contiguous()
             if self.fast_corr:
                 from second_opt.vos.corr_kernels import l2_normalize_last_fast
                 phi = l2_normalize_last_fast(phi, x.dtype)
             else:
                 phi = F.normalize(phi.float(), dim=-1, eps=1e-6).to(x.dtype)
-            self._check_prompt("input correlation", phi, x, prompt)
+            self._check_prompt("input correlation", phi)
+            if self._prompt_ok is not None:
+                phi = _finite_update(self._prompt_ok, phi, 0.)
             self.phi0_in = phi.flatten(2, 3)
             self.phi_prev_in = phi
             self.m0_2ch_in = self.g._dual_area_max_prompt(prompt, hp, wp).flatten(2).transpose(1, 2).to(x.dtype)
@@ -1288,26 +1819,43 @@ class _Rollout:
             prompt = None
             self.slot = self.bank.staging_slot(True)
             self.staged_counts = 1 + self.bank.valid.sum(1, dtype=torch.int32)
-            f2, f4, x, phi = self.stem(frame[:, 0])
+            if stem_features is None:
+                stem_features = self._propagate_stem(self.stem, frame[:, 0])
+            f2, f4, x, phi = stem_features
         dt = x.dtype
         cv = self._anchor_cv_step(m.anchor_cv_in, phi, self.phi0_in, self.m0_2ch_in, dt)
         adj = self._adj_corr_step(m.adj_corr_in, self.phi_prev_in, phi, dt)
         if not first:
             self.phi_prev_in = _finite_update(self.g._finite_rows(phi), phi, self.phi_prev_in)
         corr = m.corr_in_norm(torch.cat((cv["dense"], *adj), -1))
-        x = x + torch.tanh(m.gamma_in.to(dt)) * m.corr_to_trunk(corr)
+        projected = m.corr_to_trunk(corr)
+        if first and self._prompt_ok is not None:
+            projected = self._prompt_projection("correlation projection", projected)
+        x = x + torch.tanh(m.gamma_in.to(dt)) * projected
+        del projected
+        if first and self._prompt_ok is not None:
+            x = self._prompt_projection("trunk input", x)
         taps, v0, mid = [], None, None
         for i, block in enumerate(m.blocks):
             z = block.norm1(x).to(dt)
             if block.kind == "H":
+                if first and self._prompt_ok is not None:
+                    # Both patch_mean and prompt_fg reduce z before generating
+                    # the cached spatial and temporal kernels.
+                    z = self._prompt_projection("Hyena conditioning", z)
                 old = self.hyena.setdefault(i, ss._HyenaBlockState())
+                accelerated = _sm103(z.device)
+                physical = (not accelerated and not z.is_cuda and self._can_fuse_hyena(block.mixer)
+                            and (old.h_ring is None or old.h_ring.ndim == 3))
+                if not physical and not accelerated:
+                    self._stock_history(old, z, self.step_idx)
                 state = copy.copy(old)
-                physical = not z.is_cuda and block.mixer.short_conv_mode == "separable" and block.mixer.film_mode == "none"
                 if physical:
                     delta = self._hyena_reference(block.mixer, z, state)
                 else:
-                    delta = ss._hyena_step(block.mixer, z, state, step_idx=self.step_idx,
-                                       max_hist=self.cfg.eff_hyena_history, prompt_mask=prompt)
+                    step = self._hyena_cuda_step if accelerated else self._stock_hyena_step
+                    delta = step(block.mixer, z, state, step_idx=self.step_idx,
+                                 max_hist=self.cfg.eff_hyena_history, prompt_mask=prompt)
             elif block.kind == "G":
                 old = self.gdn.setdefault(i, ss._GDN2BlockState())
                 state = copy.copy(old)
@@ -1320,6 +1868,8 @@ class _Rollout:
             if block.kind in ("H", "G"):
                 self._commit_recurrence(old, state, b, block.kind == "H" and physical)
             x = x + delta
+            if first and self._prompt_ok is not None:
+                x = self._prompt_projection("mixer output", x)
             x = x + block.mlp(block.norm2(x).flatten(1, 3)).reshape_as(x)
             if i == m.mid_requery_idx:
                 mid = self._mid_trunk_step(m.mid_corr_block, x, prompt, cv["occ_stats"], first, dt)
@@ -1331,18 +1881,23 @@ class _Rollout:
             taps[-1], _, q = m.qm_refiner(taps[-1], self._prompt_mask_t0, online_state=self.qm_state)
         stats = torch.cat((cv["occ_stats"], mid["occ_stats"]), -1)
         pending = []
-        if m.decoder.use_fast_2tap_v2:
-            out, finite = self._decoder_step(taps, f2, f4, (h, w), prompt, frame, mid["u_flow"], stats, first, dt, pending=pending)
-        else:
-            def refine(ic, f, pm, occ, state, **kwargs):
-                nonlocal finite
-                refined, finite = self._iter_corr_2pass_step(ic, f, pm, occ, first, dt, pending=pending)
-                return refined, None, None
-            finite = None
-            decode = g62._bind(ss._decoder_step, _iter_corr_2pass_step=refine)
-            out = decode(m.decoder, taps, f2, f4, (h, w), prompt_mask=prompt, frame_rgb_t=frame,
-                         u_flow_s16_t=mid["u_flow"], occ_stats_t=stats, mid_dist_margin_t=mid["dist_margin"],
-                         dec_state=self.dec_state, step_idx=self.step_idx)
+        guard = nullcontext()
+        if first and self._prompt_ok is not None:
+            guard = self._guard_prompt_projections(getattr(m.decoder.iter_corr, "s8_sem_proj", None),
+                                                   getattr(m.decoder.s8_anchor_corr, "s8_enc", None))
+        with guard:
+            if m.decoder.use_fast_2tap_v2:
+                out, finite = self._decoder_step(taps, f2, f4, (h, w), prompt, frame, mid["u_flow"], stats, first, dt, pending=pending)
+            else:
+                def refine(ic, f, pm, occ, state, **kwargs):
+                    nonlocal finite
+                    refined, finite = self._iter_corr_2pass_step(ic, f, pm, occ, first, dt, pending=pending)
+                    return refined, None, None
+                finite = None
+                decode = g62._bind(ss._decoder_step, _iter_corr_2pass_step=refine)
+                out = decode(m.decoder, taps, f2, f4, (h, w), prompt_mask=prompt, frame_rgb_t=frame,
+                             u_flow_s16_t=mid["u_flow"], occ_stats_t=stats, mid_dist_margin_t=mid["dist_margin"],
+                             dec_state=self.dec_state, step_idx=self.step_idx)
         rows_ok = self.g._finite_rows
         valid = rows_ok(out["mask_logits"]) & rows_ok(out["occ_logits"])
         for flag in (mid["mf_finite"], finite):
@@ -1351,7 +1906,12 @@ class _Rollout:
         if first:
             if q is not None:
                 valid = valid & rows_ok(q)
-            torch._assert_async(valid.all(), "nonfinite prompt anchor")
+            self._record_prompt("anchor", valid)
+        if self._prompt_ok is not None:
+            valid = valid & self._prompt_ok
+            if first:
+                out["mask_logits"] = _finite_update(self._prompt_ok, out["mask_logits"], 0.)
+            out["occ_logits"] = _finite_update(self._prompt_ok, out["occ_logits"], float("nan"))
         for buf, value in pending:
             update = _finite_update(valid, value, buf)
             if buf is self.ic2_slots:
@@ -1360,6 +1920,8 @@ class _Rollout:
                 key = next(k for k, v in vars(self.dec_state).items() if v is buf)
                 setattr(self.dec_state, key, update)
         self._advance(out, valid, cv["p_warp"].detach(), q)
+        if first and self._prompt_ok is not None:
+            self._sanitize_prompt_state()
         return out
 
     def close(self):
@@ -1372,17 +1934,24 @@ class _Rollout:
     def detach(self):
         # Recompute weight-dependent convolution kernels in the next chunk.
         for state in self.hyena.values():
-            state.kern_hw_fft = state.kern_t_exp = None
+            state.kern_hw_fft = state.kern_t_exp = state.kern_3d_fft = None
+            for key in ("h_ring", "short_hist"):
+                history = getattr(state, key)
+                if isinstance(history, tuple):
+                    setattr(state, key, tuple(t.detach() for t in history))
         for obj in (self, self.dec_state, self.mf_state, self.motion_state, *self.hyena.values(), *self.gdn.values()):
             if obj is not None:
                 for k, v in vars(obj).items():
                     if torch.is_tensor(v):
                         setattr(obj, k, v.detach())
-        self.kv = {i: tuple(x.detach() for x in values) for i, values in self.kv.items()}
+        self.kv = {i: tuple(x.detach() if x is not None else None for x in values)
+                   for i, values in self.kv.items()}
 
     def __call__(self, frames, prompt, **kwargs):
         b, k, h, w = prompt.shape
-        if b*k > 1 and hasattr(self.model, "qm_refiner"):
+        t_chunk = frames.size(1)
+        batched = self._batch_objects(frames, b*k)
+        if b*k > 1 and hasattr(self.model, "qm_refiner") and not batched:
             # Fork once per chunk, not once per frame. Each engine sees
             # exactly the same shapes as the singleton inference streamer.
             outputs = []
@@ -1409,7 +1978,7 @@ class _Rollout:
                     for tensor in output.values():
                         tensor.record_stream(owner)
             self._collect_objects()
-            result = {name: torch.cat([o[name] for o in outputs]).reshape(b, k, 16, *outputs[0][name].shape[3:])
+            result = {name: torch.cat([o[name] for o in outputs]).reshape(b, k, t_chunk, *outputs[0][name].shape[3:])
                       .transpose(1, 2).contiguous() for name in ("mask_logits", "occ_logits")}
             result["features"] = torch.cat([o["features"] for o in outputs])
             for param in self.ddp_anchors:
@@ -1418,10 +1987,21 @@ class _Rollout:
         features = []
         def tap(module, inputs, output):
             features.append(output)
-        with self.model.mid_corr_block.mid_q_norm.register_forward_hook(tap):
-            rows = [self._tick(_expand(frame, k), prompt.reshape(b*k, 1, h, w))
-                    for frame in frames.split(1, 1)]
-        result = {key: torch.cat([row[key] for row in rows], 1).reshape(b, k, 16, *rows[0][key].shape[3:])
+        with self.model.mid_corr_block.mid_q_norm.register_forward_hook(tap) as handle:
+            self._feature_tap_id = handle.id
+            self._object_shape = (b, k)
+            rows = []
+            prompts = prompt.reshape(b*k, 1, h, w)
+            for frame in frames.split(1, 1):
+                shared = None
+                if batched and self.step_idx and k > 1:
+                    if self._shared_stem is None:
+                        m = self.model
+                        self._shared_stem = self.g._StatelessStemPropagate(m.stem, m.patch_embed, m.corr_enc)
+                    shared = tuple(t.unsqueeze(1).expand(b, k, *t.shape[1:]).reshape(b*k, *t.shape[1:]).contiguous()
+                                   for t in self._propagate_stem(self._shared_stem, frame[:, 0]))
+                rows.append(self._tick(_expand(frame, k), prompts, stem_features=shared))
+        result = {key: torch.cat([row[key] for row in rows], 1).reshape(b, k, t_chunk, *rows[0][key].shape[3:])
                        .transpose(1, 2).contiguous() for key in ("mask_logits", "occ_logits")}
         result["features"] = torch.cat(features, 1)
         # Prompt-only weights participate on every DDP iteration, including
@@ -1823,9 +2403,17 @@ def _checkpoint_large_blocks(stack, raw, *, force=False):
     """Recompute deterministic expansion layers for the current microbatch."""
     from torch.utils.checkpoint import checkpoint
 
-    def wrap(fn):
+    def wrap(mod):
+        fn = mod.forward
+
         def forward(x):
             if (force or x.numel() >= 2**29) and torch.is_grad_enabled():
+                # A reset guard goes away before backward. A one-shot user
+                # hook may also produce a different value on replay. Retain
+                # just this guarded block on this tick, then resume checkpointing.
+                guarded = _RESET_GUARDS.get()
+                if guarded and not guarded.isdisjoint(mod.modules()):
+                    return fn(x)
                 return checkpoint(fn, x, use_reentrant=False, preserve_rng_state=False)
             return fn(x)
         return forward
@@ -1835,7 +2423,7 @@ def _checkpoint_large_blocks(stack, raw, *, force=False):
             mod = raw.get_submodule(path)
         except AttributeError:
             continue
-        stack.enter_context(patch.object(mod, "forward", wrap(mod.forward)))
+        stack.enter_context(patch.object(mod, "forward", wrap(mod)))
 
 
 def _decoder_region(forward):
@@ -2022,6 +2610,164 @@ class _GraphPlans:
     signature: tuple | None = None
     training: _StaticTrainStep | _StaticRollout | None = None
     warm: int = 0
+    hyena_tables: tuple = ()
+
+
+def _hyena_table_spec(entry):
+    # Check live leaves without reading device data or retaining pool storage.
+    return torch.utils._pytree.tree_map(
+        lambda t: (t.shape, t.dtype, t.device) if torch.is_tensor(t) and t.data_ptr() else None, entry)
+
+
+_HYENA_TABLE_CACHES = {
+    "_w10_get_1d_dft_tables": "_W10_DFT1D_TABLE_CACHE",
+    "_w10_get_cufft_bwd_phase": "_W10_PHASE_TABLE_CACHE",
+    "_get_temporal_dft_tables": "_DFT_CACHE",
+    "_get_spatial_2d_dft_tables": "_SPATIAL_2D_DFT_CACHE",
+}
+
+
+def _table_args(getter, args, kwargs):
+    return inspect.signature(getter).bind(*args, **kwargs).args if kwargs else args
+
+
+_TABLE_OWNER = "g65_hyena_table_owner"
+
+
+def _table_dispatch(name, getter, lock, active):
+    @wraps(getter)
+    def lookup(*args, **kwargs):
+        # Deep reentrant backward may still move to an engine worker.
+        # PyTorch propagates its TLS to that worker, unlike threading.local.
+        tid = threading.get_ident()
+        with lock:
+            frames = active.get(tid)
+            if not frames and torch._C._is_key_in_tls(_TABLE_OWNER):
+                frames = active.get(torch._C._get_obj_in_tls(_TABLE_OWNER))
+            callback = frames[-1][1] if frames else None
+        return getter(*args, **kwargs) if callback is None else callback(name, getter, *args, **kwargs)
+
+    return lookup
+
+
+@contextmanager
+def _legacy_table_hooks(names, callback):
+    # Older accepted G63A releases predate the shared dispatcher.
+    from second_opt.vos import hyena_nd
+
+    lock, registry = vars(hyena_nd).setdefault("_G77_TABLE_HOOK_DISPATCHER", (threading.Lock(), {}))
+    tid, token = threading.get_ident(), object()
+    installed = []
+    try:
+        with lock:
+            for name in names:
+                if name not in registry:
+                    getter, active = getattr(hyena_nd, name), {}
+                    setattr(hyena_nd, name, _table_dispatch(name, getter, lock, active))
+                    registry[name] = getter, active
+                _, active = registry[name]
+                active.setdefault(tid, []).append((token, callback))
+                installed.append(name)
+        yield
+    finally:
+        with lock:
+            for name in installed:
+                getter, active = registry[name]
+                frames = active[tid]
+                frames[:] = [frame for frame in frames if frame[0] is not token]
+                if not frames:
+                    del active[tid]
+                if not active:
+                    setattr(hyena_nd, name, getter)
+                    del registry[name]
+
+
+@contextmanager
+def _student_table_hooks(callback):
+    from second_opt.vos import hyena_nd
+
+    hooks = getattr(g63a, "_hyena_table_hooks", None) or _legacy_table_hooks
+    with hooks(_HYENA_TABLE_CACHES, callback):
+        # Keep G63A's registry and teardown, including overlapping teacher
+        # scopes. Always dispatch from the original getter, never a wrapper.
+        lock, registry = hyena_nd._G77_TABLE_HOOK_DISPATCHER
+        with lock:
+            for name in _HYENA_TABLE_CACHES:
+                getter, active = registry[name]
+                setattr(hyena_nd, name, _table_dispatch(name, getter, lock, active))
+        yield
+
+
+@contextmanager
+def _autograd_table_owner():
+    # Hook lifetimes can span threads. Only the lexical execution scope
+    # may change the caller's autograd state and propagate it to workers.
+    owner = threading.get_ident()
+    present = torch._C._is_key_in_tls(_TABLE_OWNER)
+    prior = torch._C._get_obj_in_tls(_TABLE_OWNER) if present else None
+    with ExitStack() as restore:
+        restore.enter_context(torch.autograd.grad_mode.set_multithreading_enabled(False))
+        torch._C._stash_obj_in_tls(_TABLE_OWNER, owner)
+        if present:
+            restore.callback(torch._C._stash_obj_in_tls, _TABLE_OWNER, prior)
+        else:
+            restore.callback(torch._C._remove_obj_from_tls, _TABLE_OWNER)
+        try:
+            yield
+        finally:
+            if threading.get_ident() != owner:
+                restore.pop_all()
+                raise RuntimeError("autograd table owner must exit on its entering thread")
+
+
+@contextmanager
+def _record_hyena_tables(pair):
+    # Warmup evacuates new tensors from the scratch pool. Retain only specs.
+    required = dict(pair.hyena_tables)
+
+    def track(name, getter, *args, **kwargs):
+        args = _table_args(getter, args, kwargs)
+        entry = getter(*args)
+        if (name, args) not in required:
+            required[name, args] = _hyena_table_spec(entry)
+        return entry
+
+    with _student_table_hooks(track):
+        yield
+    pair.hyena_tables = tuple(required.items())
+
+
+def _ensure_warm_hyena_tables(pair):
+    from second_opt.vos import hyena_nd as hyena
+
+    # Keep strong references as each lookup completes. The bounded global
+    # caches may evict any of these entries before recording even starts.
+    tables = {}
+    for (name, args), spec in pair.hyena_tables:
+        device = args[-1]
+        key = (*args[:-1], device.type, device.index)
+        cache_name = _HYENA_TABLE_CACHES[name]
+        if cache_name == "_W10_PHASE_TABLE_CACHE" and not hasattr(hyena, cache_name):
+            cache_name = "_W10_BWD_PHASE_CACHE"
+        cache = getattr(hyena, cache_name)
+        entry = cache.get(key)
+        if _hyena_table_spec(entry) != spec:
+            cache.pop(key, None)
+            entry = getattr(hyena, name)(*args)
+            if _hyena_table_spec(entry) != spec:
+                raise RuntimeError("Hyena table missing after warmup")
+        tables[name, args] = entry
+    return tables
+
+
+def _capture_hyena_tables(tables):
+    def lookup(name, getter, *args, **kwargs):
+        key = name, _table_args(getter, args, kwargs)
+        if key not in tables:
+            raise RuntimeError("missing warmed Hyena table during capture")
+        return tables[key]
+
+    return _student_table_hooks(lookup)
 
 
 def _preserve_teacher_diagnostics(fn):
@@ -2049,7 +2795,7 @@ _POOL_CACHES = {
     "gb300_speedup_lab.walnut_h4k4_lab.g29_128m_fp8_staircase_and_fast_teacher_v2_sm103": ("_DFT_MATS_CACHE",),
     "second_opt.vos.corr_kernels": ("_COORD_CACHE",),
     "second_opt.vos.hyena_nd": ("_DFT_CACHE", "_SPATIAL_2D_DFT_CACHE", "_CONV1D_T_DIAG_CACHE",
-                                "_W10_DFT1D_TABLE_CACHE", "_W10_PHASE_TABLE_CACHE"),
+                                "_W10_DFT1D_TABLE_CACHE", "_W10_PHASE_TABLE_CACHE", "_W10_BWD_PHASE_CACHE"),
     "second_opt.vos.sm103_speedups.gluon_nvfp4_hyena_sm103": (
         "_GLUON_HYENA_DFT_CACHE", "_GLUON_EMPTY_SENTINELS", "_GLUON_Q64_DESC_CACHE"),
     "second_opt.vos.nvfp4_mlp": ("_RHT16_MAT_CACHE", "_RHT64_BF16_CACHE", "_GPU_SR_SEED_BUFS"),
@@ -2653,9 +3399,9 @@ def _hook_snapshot(roots):
 def _global_hook_key():
     mod = torch.nn.modules.module
     return tuple(
-        tuple((key, id(hook)) for key, hook in getattr(mod, name).items() if type(hook) is not _ProfileHook)
+        tuple((key, id(hook)) for key, hook in getattr(mod, name, {}).items() if type(hook) is not _ProfileHook)
         for name in ("_global_forward_pre_hooks", "_global_forward_hooks",
-                     "_global_backward_pre_hooks", "_global_backward_hooks")
+                     "_global_backward_pre_hooks", "_global_backward_hooks", "_global_full_backward_hooks")
     )
 
 
@@ -3158,6 +3904,7 @@ class Stage3TrainAccelBridge(g62.CausalEndpointStage3Bridge):
                 self._release_rollout_pins(pins, getattr(pair.training, "_pre_pins", 0))
             pair.training = pair.teacher = pair.signature = None
             pair.warm = 0
+            pair.hyena_tables = ()
         if drain or self._used_g29_rollout:
             self._collect_rollout_filters(drain=drain)
 
@@ -3470,7 +4217,7 @@ class Stage3TrainAccelBridge(g62.CausalEndpointStage3Bridge):
                        and _cfg_float(q4, term + "_weight", 0.) > 0
                        for term in ("occ", "joint_empty", "occ_brier", "flicker_occ"))
 
-    def _chunk_loss(self, batch, mask, occ, features, targets, anchor, *, q4_only=False):
+    def _chunk_loss(self, batch, mask, occ, features, targets, anchor, *, q4_only=False, prompt_ok=None):
         b, k, h, w = batch.prompt.shape
         labels = batch.label_valid_mask
         if labels is None:
@@ -3511,6 +4258,9 @@ class Stage3TrainAccelBridge(g62.CausalEndpointStage3Bridge):
         hard_frames = prepend(queries & ~eff_unknown) & ~shared.flatten(2).all(-1)
         y = prepend(truth.float(), batch.prompt[:, None].float())
         pred = prepend(mask)
+        if prompt_ok is not None:
+            # Keep diagnostic NaNs out of the differentiable losses on every chunk.
+            occ = torch.where(prompt_ok[:, None], occ, 0.)
         hard, _ = self.q4(pred, y, occ_logits=prepend(occ), valid_frame_mask=hard_frames,
                           ignore_pixel_mask=shared, return_metrics=False, **common)
         distractor = _distractor_mask(batch.distractor_mask, truth)
@@ -3521,6 +4271,10 @@ class Stage3TrainAccelBridge(g62.CausalEndpointStage3Bridge):
             hard = hard + self.distractor_compete_weight * dc
         if self._anchors_occupancy():
             hard = hard + occ.reshape(-1)[:0].sum(dtype=torch.float32)
+        if anchor is None and prompt_ok is not None:
+            # Prompt frames are unsupervised. Even when all occupancy losses
+            # are masked, report prompt rejection to the finite-step veto.
+            hard = hard.masked_fill(~prompt_ok.all(), float("nan"))
         if q4_only:
             return hard
         if targets:
@@ -3548,12 +4302,30 @@ class Stage3TrainAccelBridge(g62.CausalEndpointStage3Bridge):
         if not self.active or self.teacher.training:
             raise RuntimeError("rollout requires an active bridge and frozen teacher")
         self._checked_q4()
+        # Preparation replaces nonfinite pixels with background. Keep the
+        # original per-object verdict for the captured finite-step veto.
+        raw_prompt = batch.prompt
+        raw_objects = batch.valid_objects
+        if raw_prompt.ndim == 3:
+            raw_prompt = raw_prompt.unsqueeze(1)
+        if raw_objects is not None and raw_objects.ndim == 1 and raw_prompt.size(1) == 1:
+            raw_objects = raw_objects.unsqueeze(1)
+        if raw_prompt is not batch.prompt or raw_objects is not batch.valid_objects:
+            batch = batch._replace(prompt=raw_prompt, valid_objects=raw_objects)
+        ignored = None if batch.ignore_pixel_mask is None else batch.ignore_pixel_mask[:, 0]
         frames, prompt, objects, context = batch.prepare(self)
         if batch.target_masks.shape != (*frames.shape[:2], *prompt.shape[1:]):
             raise ValueError("expected target_masks [B,T,K,H,W]")
         batch = batch._replace(frames=frames, prompt=prompt, valid_objects=objects, context_frame_mask=context)
         raw = _raw(self.student)
         stream = _Rollout(raw, self.gdn2_l5_soft_occ_freeze)
+        finite = raw_prompt.isfinite()
+        if ignored is not None:
+            finite |= ignored.unsqueeze(1).bool() if ignored.ndim == 3 else ignored.bool()
+        active = context[:, :1] if raw_objects is None else context[:, :1] & raw_objects.bool()
+        stream._prompt_ok = (~active | finite.flatten(2).all(2)).flatten()
+        del finite
+        prompt_ok = None
         count = prompt.size(0) * prompt.size(1)
         parallel = self._rollout_graph and 1 < count <= 4 and frames.size(-1) < 1024 and hasattr(raw, "qm_refiner")
         if parallel:
@@ -3598,12 +4370,13 @@ class Stage3TrainAccelBridge(g62.CausalEndpointStage3Bridge):
                    and self._lease._teacher_single_object
                    and getattr(self._window_targets, "__func__", None) is Stage3TrainAccelBridge._window_targets)
             if fp8 and pins is None:
-                # Permanent SDPA scales and G29 DFT tables must be created on
-                # the owner stream before the shared scratch allocator or capture.
+                # Permanent SDPA scales, G29 DFT tables, cuFFT 2D plans, and
+                # TC-FFT cubin must be ready on the owner stream before capture
+                # (warmup skips G29 "fft" to avoid unused _EVAL_KF_TC_SIDE rows).
                 providers = g63a._providers()
                 providers.cudnn_fp8_sdpa_probe._get_const_scalars(frames.device)
                 if frames.size(-1) == 1024:
-                    providers.g29.get_dft_mats(frames.device, 128)
+                    _warm_g29_fft128(self.teacher, frames.device)
             # Keep a cold single-stream pass out of the shared capture pool so
             # owner-stream arenas never stack on top of later side-stream arenas.
             active_pool = None if (parallel and not stream.object_streams) else pool
@@ -3615,11 +4388,15 @@ class Stage3TrainAccelBridge(g62.CausalEndpointStage3Bridge):
                     if not hard_only:
                         targets = cached[i] if cached is not None else self._window_targets(frames, prompt, objects, i*16)
                     out = self.student(chunk.frames, prompt, valid_objects=objects, return_aux=False)
+                    if not i:
+                        # Forward hooks may edit the published logits. Only the
+                        # engines own the reset verdict used by loss and commit.
+                        prompt_ok = stream._prompt_ok.view_as(objects)
                     if backward_scale is None:
                         parts.append((chunk, out, targets, anchor))
                     else:
                         result = self._chunk_loss(chunk, out["mask_logits"], out["occ_logits"],
-                                                  out["features"], targets, anchor)
+                                                  out["features"], targets, anchor, prompt_ok=prompt_ok)
                         metrics.append(_loss_metrics(result))
                         with torch.autocast(frames.device.type, enabled=False):
                             _backward(self, result, backward_scale / self.rollout_chunks)
@@ -3646,7 +4423,8 @@ class Stage3TrainAccelBridge(g62.CausalEndpointStage3Bridge):
                          for name in ("mask_logits", "occ_logits"))
             for i, (chunk, o, targets, anchor) in enumerate(parts):
                 sl = slice(i*16, (i+1)*16)
-                outputs.append(self._chunk_loss(chunk, mask[:, sl], occ[:, sl], o["features"], targets, anchor))
+                outputs.append(self._chunk_loss(chunk, mask[:, sl], occ[:, sl], o["features"], targets, anchor,
+                                                prompt_ok=prompt_ok))
 
         def mean(name):
             return torch.stack([getattr(row, name) for row in outputs]).mean()
@@ -3866,6 +4644,16 @@ class Stage3TrainAccelBridge(g62.CausalEndpointStage3Bridge):
     def _cached_tables(self, root, pins=None):
         """Snapshot leaf storage, including nested Hyena spectra and RoPE pairs."""
         tables = set()
+        if pins is not None:
+            # The student FFT operators read process-global bounded tables.
+            # Pin their leaves independently of the mutable cache dictionaries
+            # and keep unrelated LRU churn out of the module signature.
+            path = "second_opt.vos.hyena_nd"
+            hyena = sys.modules.get(path)
+            for name in _POOL_CACHES[path]:
+                cache = getattr(hyena, name, None)
+                if isinstance(cache, dict):
+                    pins.extend(x for x in torch.utils._pytree.tree_leaves(cache.copy()) if torch.is_tensor(x))
         for module in root.modules():
             def record(name, key, value):
                 tensors = [x for x in torch.utils._pytree.tree_leaves(value) if torch.is_tensor(x)]
@@ -4218,7 +5006,9 @@ class Stage3TrainAccelBridge(g62.CausalEndpointStage3Bridge):
         if self._warm < warmup:
             with self._live_replay():
                 if self._rollout_graph:
-                    metrics = self._rollout_step(batch, opt, True, True, 1., warmup=True)
+                    _ensure_warm_hyena_tables(self._current)
+                    with _record_hyena_tables(self._current), _autograd_table_owner():
+                        metrics = self._rollout_step(batch, opt, True, True, 1., warmup=True)
                     parity = None
                 else:
                     out, norm, parity = _train_step(self, opt, batch, reference=reference, warmup=True)
@@ -5727,6 +6517,40 @@ class _CaptureDispatch(torch.utils._python_dispatch.TorchDispatchMode):
         return func(*args, **(kwargs or {}))
 
 
+def _warm_g29_fft128(teacher, device):
+    """Warm G29 DFT tables, cuFFT 2D plans, and TC-FFT n=128 cubin outside capture."""
+    g29 = g63a._providers().g29
+    mats = g29.get_dft_mats(device, 128)
+    if not (isinstance(device, torch.device) and device.type == "cuda"):
+        return list(mats.values())
+    ck_pairs = {
+        (int(getattr(mx, "d_model", 0)),
+         int(getattr(mx, "kernel_channels", 0)
+             or getattr(getattr(mx, "kernel_gen", None), "out_dim", 0)
+             or getattr(mx, "kernel_groups", 0)
+             or getattr(mx, "d_model", 0)))
+        for b in getattr(teacher, "blocks", ())
+        for mx in (getattr(b, "mixer", None),)
+        if mx is not None and hasattr(mx, "kernel_gen")
+    }
+    valid = sorted(
+        p for p in ck_pairs if p[0] > 0 and p[1] > 0 and (p[0] % p[1]) == 0 and ((p[0] // p[1]) % 2) == 0
+    )
+    if valid:
+        with torch.no_grad():
+            for c_m, ck in valid:
+                k_w = torch.zeros((1, ck, 127, 127), device=device, dtype=torch.bfloat16)
+                kfh_w, sg_w = g29.build_kf_hat_general(k_w, 63, 63, 128)
+                x_w = torch.zeros((1, 1, c_m, 64, 64), device=device, dtype=torch.bfloat16)
+                sc_w = torch.zeros((c_m,), device=device, dtype=torch.bfloat16)
+                with g29._LOCK:
+                    prev_stat = g29.G29_STATS.get("tc_fft_n128_eval", 0)
+                g29.g29_hyena_tc_fft_eval_fwd_op(x_w, kfh_w, sg_w, sc_w, 128)
+                with g29._LOCK:
+                    g29.G29_STATS["tc_fft_n128_eval"] = prev_stat
+    return list(mats.values())
+
+
 class _StaticRollout:
     """Record the full sequence so KV admissions stay dynamic on replay.
 
@@ -5741,11 +6565,23 @@ class _StaticRollout:
         self.pins = []
         # Pin incoming hits before any bounded LRU can evict them, then
         # include lazy tables populated during capture alongside engine pins.
+        tables = _ensure_warm_hyena_tables(bridge._current)
+        self.pins.extend(t for t in torch.utils._pytree.tree_leaves(tables) if torch.is_tensor(t))
+        if self.inputs.frames.is_cuda and self.inputs.frames.size(-1) == 1024 and not self.inputs.hard_only(bridge):
+            with torch.autocast("cuda", dtype=torch.bfloat16, cache_enabled=False):
+                fp8_cap = (bridge._rollout_fp8(self.inputs.frames)
+                           and hasattr(bridge.teacher, "encode_rgb_stem_2d")
+                           and bridge._lease._teacher_single_object
+                           and getattr(bridge._window_targets, "__func__", None)
+                           is Stage3TrainAccelBridge._window_targets)
+            if fp8_cap:
+                self.pins.extend(_warm_g29_fft128(bridge.teacher, self.inputs.frames.device))
         bridge._cached_tables(bridge.teacher, self.pins)
         self._pre_pins = len(self.pins)
         before = dict(bridge.stats)
         try:
-            with (bridge._preserve_lovasz_seed(), bridge._publish_pooled_grads(),
+            with (_capture_hyena_tables(tables), _autograd_table_owner(),
+                  bridge._preserve_lovasz_seed(), bridge._publish_pooled_grads(),
                   _capture_training_graph(bridge, self.graph, stream=torch.cuda.current_stream(),
                                           pool=bridge._shared_pool().id), _CaptureDispatch()):
                 with torch.autocast("cuda", dtype=torch.bfloat16, cache_enabled=False):

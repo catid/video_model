@@ -14,6 +14,10 @@ accelerated kernels eagerly. Strict TTA uses eager kernels by default.
 Runtime dispatch can only be verified after evaluation, so check the exit
 status before consuming a shard.
 
+With G1 streaming and --g63a-triton-objbank, bf16_hyena and fp8_fast
+enable suffix decoding by default. Use --no-g63a-objbank-suffix to disable it. Explicitly enabling
+--g63a-objbank-suffix in bf16_exact relaxes the bitwise parity guarantee.
+
 Use --g63a-belady-stem-cache with --mem-policy spread --stream-spread-v2 for
 index-only next-use eviction and fixed per-view RGB feature slabs.
 In the 1,000-frame W24 spread-v2 regression, bf16_exact defaults to LRU64
@@ -59,6 +63,7 @@ def _parse_args(argv):
     parser.add_argument("--g63a-max-graph-vram-gib", type=float, default=48.0)
     parser.add_argument("--g63a-no-graphs", action="store_true")
     parser.add_argument("--g63a-g1-streaming", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--g63a-objbank-suffix", action=argparse.BooleanOptionalAction, default=None)
     parser.add_argument("--g63a-triton-objbank", action=argparse.BooleanOptionalAction, default=False)
     parser.add_argument("--g63a-belady-stem-cache", "--g63a-belady-stem", dest="g63a_belady_stem",
                         action=argparse.BooleanOptionalAction, default=False)
@@ -141,6 +146,7 @@ def _evaluator(root):
                              "{off,bf16_exact,bf16_hyena,fp8_fast} (default bf16_exact), "
                              "--g63a-stats-json PATH, --g63a-require-eligible, --g63a-no-graphs, "
                              "--[no-]g63a-g1-streaming (default on), --[no-]g63a-triton-objbank (default off), "
+                             "--[no-]g63a-objbank-suffix (auto with G1 and Triton in bf16_hyena and fp8_fast), "
                              "--[no-]g63a-belady-stem-cache (spread-v2 only, default off), "
                              "--g63a-max-graphs N (default 4, zero disables capture), "
                              "--g63a-max-graph-batch B (default 2), and --g63a-max-graph-vram-gib G "
@@ -151,6 +157,10 @@ def _evaluator(root):
             yield ev
     finally:
         sys.path[:] = original
+
+
+def _objbank_suffix(opts):
+    return "auto" if opts.g63a_objbank_suffix is None else opts.g63a_objbank_suffix
 
 
 def _install(model, opts):
@@ -164,7 +174,8 @@ def _install(model, opts):
         max_graph_batch=opts.g63a_max_graph_batch,
         max_graph_vram_gib=opts.g63a_max_graph_vram_gib,
         allow_cuda_graphs=opts.allow_cuda_graphs, window=opts.window,
-        enable_g1_streaming=opts.g63a_g1_streaming, enable_triton_objbank=opts.g63a_triton_objbank)
+        enable_g1_streaming=opts.g63a_g1_streaming, enable_triton_objbank=opts.g63a_triton_objbank,
+        enable_objbank_suffix=_objbank_suffix(opts))
 
 
 def _provenance(opts):
@@ -182,6 +193,8 @@ def _provenance(opts):
                 enable_spatial_spectra=opts.g63a_mode == "bf16_exact",
                 precision_mode=opts.g63a_mode, enable_g1_streaming=opts.g63a_g1_streaming,
                 enable_triton_objbank=opts.g63a_triton_objbank, enable_ic2_causal_guard=True,
+                enable_objbank_suffix=g63a._resolve_objbank_suffix(
+                    _objbank_suffix(opts), opts.g63a_mode, opts.g63a_triton_objbank, opts.g63a_g1_streaming),
                 source_sha256=g63a._sha(g63a._MODULE), g71c_sha256=g63a._sha(Path(g71c.__file__)),
                 runner_sha256=g63a._sha(Path(__file__)), upstream_tree_sha256=g63a._TREE,
                 providers_sha256={k: g63a._sha(v) for k, v in g63a._PROVIDERS.items()})
@@ -207,6 +220,7 @@ def _hook_loader(ev, opts, report):
             # The pinned _make_cfg_meta expands ckpt_meta before hashing
             # for both protocols. Keep merge-only and off runs native.
             report["accelerator"] = _provenance(opts)
+            report["enable_objbank_suffix"] = report["accelerator"]["enable_objbank_suffix"]
             return result[0], dict(result[1], accelerator=report["accelerator"])
         return result
 
@@ -221,7 +235,7 @@ def _hook_loader(ev, opts, report):
         report["leases"] = [lease.stats() for lease in leases]
         for key in ("captures", "replays", "graph_hits", "eager_fallback_calls",
                     "graph_cap_hits", "batch_cap_skips", "graph_oom_fallbacks",
-                    "graph_pressure_evictions"):
+                    "graph_pressure_evictions", "objbank_suffix_calls", "objbank_init_skips"):
             report[key] = sum(row.get(key, 0) for row in report["leases"])
         report["max_graph_batch"] = opts.g63a_max_graph_batch
         report["max_graph_vram_gib"] = opts.g63a_max_graph_vram_gib

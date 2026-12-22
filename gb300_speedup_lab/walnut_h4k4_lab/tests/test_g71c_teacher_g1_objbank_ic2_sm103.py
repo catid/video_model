@@ -74,12 +74,12 @@ def _case(device, mode="pos_drm_presence", v11=True, *, b=1, k=1, t=9, d=128, hp
                 pred_iou=torch.sigmoid(noise(b, t, k) + 3), min_long_gap=1, objbank_v11_gates=v11)
 
 
-def _equal(ref, actual):
+def _equal(ref, actual, *, atol=0):
     assert vars(ref).keys() == vars(actual).keys()
     for key, expected in vars(ref).items():
         result = getattr(actual, key)
         if isinstance(expected, torch.Tensor):
-            torch.testing.assert_close(result, expected, rtol=0, atol=0, equal_nan=True,
+            torch.testing.assert_close(result, expected, rtol=0, atol=atol, equal_nan=True,
                                        msg=lambda diff: f"{key} {diff}")
         else:
             assert expected == result
@@ -1194,3 +1194,278 @@ def test_pr2k_timestamp_reader(gpu, monkeypatch, dedup):
     assert torch.equal(masks[0], masks[1])
     assert masks[1][0, -8].item() == (dedup is False)
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+def _suffix_teacher(mode, ic=True):
+    model = g.models.CorrHyena4DV3(g.models.VOSModelConfig(
+        family="corr_4d_v3", img_size=64, t_len=24, d_model=64, n_layers=4,
+        layer_pattern=tuple("AAAA"), d_ff=128, head_dim=32, dec_dim=64, stem_c2=16,
+        stem_c4=32, corr_feat_dim=32, corr_mid_dim=32, corr_radius=1, corr_mid_requery=True,
+        objbank_mode=mode, objbank_dim=16, objbank_num_parts=2, objbank_v11_gates=True,
+        hyena_backend="pytorch", use_iter_corr_2pass=ic, ic2_causal_proto=True,
+        use_s4_occ_iou_head=True, use_pointrend=True, pointrend_eval_pts=32, vis_pre_head=True)).eval()
+    # Make the graft and IC2 residual observable even without a checkpoint.
+    head = model.decoder.objbank_dec
+    if mode == "decoder_compic2":
+        head.w_mask_out.weight.normal_(std=.02)
+        head.w_occ_out.weight.normal_(std=.02)
+    else:
+        head.pres_occ_out.weight.normal_(std=.02)
+    if ic:
+        model.decoder.iter_corr.iter_fb_s4[-1].weight.normal_(std=.02)
+    return model
+
+
+@pytest.mark.parametrize("mode", ["pos_drm_presence", "decoder_compic2"])
+@pytest.mark.parametrize("b,n", [(1, 1), (1, 4), (2, 1), (2, 4)])
+@torch.inference_mode()
+def test_suffix_teacher(mode, b, n, monkeypatch):
+    from second_opt.vos.graft_harness import suppress_carry_staging_guard
+
+    torch.manual_seed(7725)
+    model = _suffix_teacher(mode)
+    x = torch.randn(b, 24, 3, 64, 64)
+    pm = (torch.rand(b, 1, 64, 64) > .7).float()
+    cache = model.encode_rgb_stem_2d(x, include_f2=True)
+    f2 = cache.pop("f2_rgb")
+    kw = dict(query_only_last_n=n, return_occ_diag=True, update_objbank_state=True)
+    ref = model(x, pm, cached_rgb_stem=cache, **kw)
+    ref_dec = ref["objbank_aux"]["dec"]
+    ic = model.decoder.iter_corr
+    orig = ic.forward
+    shapes = []
+
+    def record(f4, prompt, occ, **kwargs):
+        shapes.append((f4.shape, occ.shape, kwargs["T"], kwargs["query_only_last_n"]))
+        return orig(f4, prompt, occ, **kwargs)
+
+    monkeypatch.setattr(ic, "forward", record)
+    s2 = model.stem.encode_s2_only
+    lengths = []
+
+    def encode(frames):
+        lengths.append(frames.shape[1])
+        return s2(frames)
+
+    monkeypatch.setattr(model.stem, "encode_s2_only", encode)
+    before = {module: set(vars(module)) for module in (model, model.decoder, ic, model.decoder.objbank_dec)}
+    with g.install_g71c_g1_streaming(model, objbank_suffix=True):
+        for features in (cache, dict(cache, f2_rgb=f2[:, -n:]), dict(cache, f2_rgb=f2)):
+            shapes.clear()
+            out = model(x, pm, cached_rgb_stem=features, **kw)
+            assert lengths == [n]
+            expected = [((b * 24, 64, 16, 16), (b, 24, 1), 24, n)]
+            if mode == "decoder_compic2":
+                expected.append(((b, 64, 16, 16), (b, 1, 1), 1, None))
+            assert shapes == expected
+            assert g._SUFFIX_CALL.get() is g._SUFFIX_WRITER_ACTIVE.get() is None
+            for key, val in ref.items():
+                if torch.is_tensor(val):
+                    torch.testing.assert_close(out[key], val, rtol=0, atol=5e-6)
+            for key, val in ref_dec.items():
+                if key in ("logits_full", "comp_hidden"):
+                    val = val.unflatten(0, (b, 24))[:, -n:].flatten(0, 1)
+                elif not key.startswith("live_"):
+                    val = val[:, -n:]
+                torch.testing.assert_close(out["objbank_aux"]["dec"][key], val, rtol=0, atol=1e-5,
+                                           msg=lambda diff: f"{key} {diff}")
+            state = out["objbank_next_state"]
+            assert (state.global_frame_step == n).all()
+            _equal(ref["objbank_next_state"], state, atol=3e-6)
+        with suppress_carry_staging_guard():
+            held = model(x, pm, cached_rgb_stem=features, objbank_state=state, objbank_update_last_n=n, **kw)
+        _equal(state, held["objbank_next_state"])
+    assert ic.forward is record
+    for module, attrs in before.items():
+        assert set(vars(module)) == attrs
+
+
+@pytest.mark.parametrize("mode", ["pos_drm_presence", "decoder_compic2"])
+@pytest.mark.parametrize("route", ["direct", "intervening", "prepend", "append"])
+@torch.inference_mode()
+def test_suffix_nested_visibility(mode, route):
+    from contextlib import ExitStack
+
+    model = _suffix_teacher(mode)
+    mid = model.mid_corr_block
+    hooks = dict(model._forward_hooks)
+    x = torch.randn(1, 6, 3, 64, 64)
+    pm = torch.ones(1, 1, 64, 64)
+    kw = dict(update_objbank_state=True, return_occ_diag=True)
+    with ExitStack() as stack:
+        stack.enter_context(g.install_g71c_g1_streaming(model, objbank_suffix=True))
+        assert dict(model._forward_hooks) == hooks
+        outer_ref = model(x, pm, query_only_last_n=4, **kw)
+        inner_ref = model(-x, pm, query_only_last_n=1, **kw)
+        nested = []
+
+        def fail(*args):
+            assert mid._pre_occ_last is not None
+            raise RuntimeError("inner hook failed")
+
+        def inner(*args):
+            previous = mid._pre_occ_last
+            parents = g._VISIBILITY_STACK.get()
+            with model.register_forward_hook(fail, prepend=True), pytest.raises(RuntimeError, match="inner hook"):
+                model(-x, pm, query_only_last_n=1, **kw)
+            assert g._VISIBILITY_STACK.get() is parents
+            assert mid._pre_occ_last is previous
+            nested.append(model(-x, pm, query_only_last_n=1, **kw))
+            assert g._VISIBILITY_STACK.get() is parents
+            assert mid._pre_occ_last is previous
+
+        if route == "intervening":
+            other = _suffix_teacher(mode)
+            stack.enter_context(g.install_g71c_g1_streaming(other, objbank_suffix=True))
+            other_ref = other(x, pm, query_only_last_n=2, **kw)
+            stack.enter_context(other.decoder.register_forward_pre_hook(inner))
+
+        def reenter(*args):
+            handle.remove()
+            if route == "intervening":
+                result = other(x, pm, query_only_last_n=2, **kw)
+                for key in ("pre_occ_logits", "pre_occ_logit"):
+                    torch.testing.assert_close(result[key], other_ref[key], rtol=0, atol=0)
+                assert other.mid_corr_block._pre_occ_last is None
+            else:
+                inner()
+
+        if route in ("prepend", "append"):
+            handle = model.register_forward_hook(reenter, prepend=route == "prepend")
+        else:
+            handle = model.decoder.register_forward_pre_hook(reenter)
+        stack.enter_context(handle)
+        outer = model(x, pm, query_only_last_n=4, **kw)
+        for key in ("pre_occ_logits", "pre_occ_logit"):
+            torch.testing.assert_close(outer[key], outer_ref[key], rtol=0, atol=0)
+            torch.testing.assert_close(nested[0][key], inner_ref[key], rtol=0, atol=0)
+        assert mid._pre_occ_last is None
+        assert not g._VISIBILITY_STACK.get()
+        assert g._SUFFIX_CALL.get() is g._SUFFIX_WRITER_ACTIVE.get() is None
+    assert "_call_impl" not in vars(model)
+    assert dict(model._forward_hooks) == hooks
+
+
+@pytest.mark.parametrize("mode", ["pos_drm_presence", "decoder_compic2"])
+@torch.inference_mode()
+def test_suffix_failed_writer(mode, monkeypatch):
+    model = _suffix_teacher(mode)
+    mid = model.mid_corr_block
+    x = torch.randn(1, 6, 3, 64, 64)
+    pm = torch.ones(1, 1, 64, 64)
+    kw = dict(update_objbank_state=True, return_occ_diag=True)
+    with g.install_g71c_g1_streaming(model, objbank_suffix=True):
+
+        def fail(*args):
+            assert g._SUFFIX_WRITER_ACTIVE.get() is not None
+            assert mid._pre_occ_last is not None
+            raise RuntimeError("writer failed")
+
+        monkeypatch.setattr(g.models, "_update_objbank_output", fail)
+        for previous in (torch.zeros(1), None):
+            mid._pre_occ_last = previous
+            with pytest.raises(RuntimeError, match="writer failed"):
+                model(x, pm, query_only_last_n=4, **kw)
+            assert mid._pre_occ_last is previous
+            assert g._SUFFIX_CALL.get() is g._SUFFIX_WRITER_ACTIVE.get() is None
+            assert not g._VISIBILITY_STACK.get()
+    assert mid._pre_occ_last is None
+
+
+@torch.inference_mode()
+def test_suffix_eligibility_blockers(monkeypatch):
+    model = _suffix_teacher("decoder_compic2")
+    kw = dict(t_frames=6, n_query=4, update_objbank_state=True, objbank_update_last_n=4)
+    assert g._suffix_eligible(model, **kw)
+    for change in (dict(n_query=None), dict(n_query=0), dict(n_query=6), dict(k_obj=2),
+                   dict(return_aux=True), dict(objbank_update_last_n=1)):
+        assert not g._suffix_eligible(model, **dict(kw, **change))
+    assert g._suffix_eligible(model, **dict(kw, update_objbank_state=False, objbank_update_last_n=1))
+    for mod, name in ((model, "id_bank"), (model, "roi_refiner"), (model, "cutie_drm"),
+                      (model, "recycle_conv"), (model.mid_corr_block, "obj_dist_q8"),
+                      (model.decoder, "s8_win_fusion"), (model.decoder, "s8_recmem")):
+        with monkeypatch.context() as patch:
+            patch.setattr(mod, name, torch.nn.Identity(), raising=False)
+            assert not g._suffix_eligible(model, **kw)
+    assert not g._suffix_eligible(model.train(), **kw)
+
+
+@torch.inference_mode()
+def test_suffix_fallback_and_cleanup(monkeypatch):
+    model = _suffix_teacher("decoder_compic2")
+    x = torch.randn(2, 6, 3, 64, 64)
+    pm = torch.ones(2, 1, 64, 64)
+    kw = dict(query_only_last_n=4, update_objbank_state=True)
+    ic = model.decoder.iter_corr
+    with g.install_g71c_g1_streaming(model, objbank_suffix=True):
+        ic.ic2_causal_proto = False
+        assert model(x, pm, **kw)["objbank_aux"]["dec"]["writer_tok"].size(1) == 6
+        ic.ic2_causal_proto = True
+        mismatch = model(x, pm, objbank_update_last_n=2, **kw)
+        assert mismatch["objbank_aux"]["dec"]["writer_tok"].size(1) == 6
+        assert (mismatch["objbank_next_state"].global_frame_step == 2).all()
+        read = model(x, pm, query_only_last_n=4, objbank_update_last_n=2)
+        assert read["objbank_aux"]["dec"]["writer_tok"].size(1) == 4
+
+        def fail(*args):
+            assert g._SUFFIX_WRITER_ACTIVE.get() is not None
+            assert g._SUFFIX_CALL.get().f4_t0 is not None
+            raise RuntimeError("writer failed")
+
+        monkeypatch.setattr(g.models, "_update_objbank_output", fail)
+        with pytest.raises(RuntimeError, match="writer failed"):
+            model(x, pm, **kw)
+        assert g._SUFFIX_CALL.get() is g._SUFFIX_WRITER_ACTIVE.get() is None
+    for mod in (model, ic, model.decoder.objbank_dec):
+        assert "forward" not in vars(mod)
+
+
+@torch.inference_mode()
+def test_suffix_without_iter_corr():
+    model = _suffix_teacher("decoder_compic2", ic=False)
+    x = torch.randn(2, 5, 3, 64, 64)
+    pm = torch.ones(2, 1, 64, 64)
+    with g.install_g71c_g1_streaming(model):
+        ref = model(x, pm, query_only_last_n=4)
+    with g.install_g71c_g1_streaming(model, objbank_suffix=True):
+        out = model(x, pm, query_only_last_n=4)
+        assert out["objbank_aux"]["dec"]["writer_tok"].shape[:2] == (2, 4)
+        torch.testing.assert_close(out["mask_logits"], ref["mask_logits"], rtol=0, atol=5e-6)
+    assert "forward" not in vars(model.decoder.fuse_s4[-1])
+
+
+def _suffix_writer():
+    for mode in ("pos_drm_presence", "decoder_compic2"):
+        kw = _case("cpu", mode, b=2, t=6, d=48 if mode == "decoder_compic2" else 128)
+        if mode == "decoder_compic2":
+            kw["dec_out"], kw["mid_out"] = kw["mid_out"], None
+        for n in (1, 4):
+            bound = g._WRITER_SIGNATURE.bind(**kw, objbank_update_last_n=n)
+            bound.apply_defaults()
+            full = bound.arguments
+            kernels = []
+            ref = g._write(full, kernels)
+            short = full.copy()
+            for key in ("mask_logits", "occ_logits", "pred_iou"):
+                short[key] = full[key][:, -n:].contiguous()
+            if mode == "decoder_compic2":
+                short["dec_out"] = dict(full["dec_out"])
+                for key in ("writer_tok", "s_pos_map", "admit_prob"):
+                    short["dec_out"][key] = full["dec_out"][key][:, -n:]
+            token = g._SUFFIX_WRITER_ACTIVE.set(short["mask_logits"])
+            try:
+                suffix_kernels = []
+                _equal(ref, g._write(short, suffix_kernels))
+                assert len(suffix_kernels) == len(kernels)
+            finally:
+                g._SUFFIX_WRITER_ACTIVE.reset(token)
+            for invalid in (n, n + 1):
+                with pytest.raises(ValueError, match="exclude prompt"):
+                    g._write(dict(short, objbank_update_last_n=invalid), [])
+
+
+def test_suffix_writer_interpreter():
+    subprocess.run([sys.executable, "-c",
+                    "import runpy, sys, torch; torch.set_num_threads(2); "
+                    "runpy.run_path(sys.argv[1])['_suffix_writer']()", __file__],
+                   env=dict(os.environ, TRITON_INTERPRET="1", CUDA_VISIBLE_DEVICES=""), check=True)

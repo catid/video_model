@@ -191,7 +191,8 @@ def test_install_mode_and_stats(ev, loader, monkeypatch, tmp_path, mode):
         assert calls == [(loader, dict(mode=mode or "bf16_exact", allow_live_repo=True,
                                        max_graphs=4, max_graph_batch=2, max_graph_vram_gib=48.0,
                                        allow_cuda_graphs="auto", window=8,
-                                       enable_g1_streaming=True, enable_triton_objbank=False))]
+                                       enable_g1_streaming=True, enable_triton_objbank=False,
+                                       enable_objbank_suffix="auto"))]
         assert lease.closed and report["leases"] == [lease.stats()]
         assert (report["captures"], report["replays"]) == (2, 7)
 
@@ -707,3 +708,35 @@ def test_belady_effective_provenance(ev):
     assert ev.compute_config_hash(enabled) != ev.compute_config_hash(disabled)
     assert not identity("--replay-mem-jsonl", "replay.jsonl")["belady_stem_active"]
     assert not identity("--mem-policy=quality")["belady_stem_active"]
+
+
+@pytest.mark.parametrize("mode,flags,option,enabled", [
+    ("bf16_exact", [], "auto", False),
+    ("bf16_hyena", [], "auto", True),
+    ("fp8_fast", [], "auto", True),
+    ("bf16_exact", ["--g63a-objbank-suffix"], True, True),
+    ("fp8_fast", ["--no-g63a-objbank-suffix"], False, False),
+    ("fp8_fast", ["--no-g63a-g1-streaming"], "auto", False),
+])
+def test_objbank_suffix_cli_and_report(ev, loader, monkeypatch, tmp_path, mode, flags, option, enabled):
+    from gb300_speedup_lab.walnut_h4k4_lab import g63a_pr2i_w24_soup7_streaming_eval_accel_sm103 as g
+
+    def install(model, **kwargs):
+        assert model is loader
+        assert kwargs["enable_triton_objbank"] is True
+        assert kwargs["enable_objbank_suffix"] == option
+        assert kwargs["enable_g1_streaming"] == ("--no-g63a-g1-streaming" not in flags)
+        return Lease(enable_objbank_suffix=enabled, objbank_suffix_calls=3 if enabled else 0)
+
+    monkeypatch.setattr(g, "install_pr2i_w24_streaming_eval_accel", install)
+    path = tmp_path / "stats.json"
+    args = ["--g63a-mode", mode, "--g63a-triton-objbank", *flags, "--g63a-stats-json", str(path), "--window", "24"]
+    opts, tail = runner._parse_args(args)
+    assert opts.g63a_objbank_suffix is (None if option == "auto" else option)
+    assert tail == ["--window", "24"]
+    runner.main(args)
+    report = _read(path)
+    assert report["accelerator"] == runner._provenance(opts)
+    assert report["objbank_suffix_calls"] == (3 if enabled else 0)
+    assert report["accelerator"]["enable_objbank_suffix"] is enabled
+    assert report["leases"][0]["enable_objbank_suffix"] is report["enable_objbank_suffix"] is enabled

@@ -6,6 +6,8 @@ the given instance. Shared Walnut entry points are reference counted.
 from __future__ import annotations
 
 from contextlib import ExitStack
+from contextvars import ContextVar
+from dataclasses import dataclass
 from functools import cache, wraps
 import hashlib
 import inspect
@@ -28,11 +30,11 @@ def _spatial_tap(x, prefix, thw):
 
 
 @cache
-def _streaming_trunk():
+def _streaming_trunk(objbank_suffix: bool = False):
     """Compose the pinned G1 loop with V3's full streaming prologue and epilogue.
 
     Keep both sides of the decoder contract together (including PointRend,
-    visibility hooks, diagnostics and full-window bank writes before slicing).
+    visibility hooks, diagnostics and bank writes before output trimming).
     Only compile verified bytes, in a private namespace, once at install time.
     """
     from second_opt.vos.sm103_speedups import hyena_a_to_h_and_seam_fusions as seams
@@ -60,6 +62,20 @@ def _streaming_trunk():
               + native[native.index("    out = self.decoder("):])
     scope = {**vars(seams), "_update_objbank_output": models._update_objbank_output,
              "fused_drop_prefix_5d": _spatial_tap}
+    if objbank_suffix:
+        # Keep the pinned stateless path intact. Banked queries use the
+        # same predicate as the accelerator's S2 cache and graph dispatch.
+        source = source.replace(
+            "    eff_query_last_n: int | None =",
+            """    use_suffix = use_suffix or _suffix_eligible(
+        self, t_frames=T, n_query=query_only_last_n, k_obj=K_obj, return_aux=return_aux,
+        update_objbank_state=update_objbank_state, objbank_update_last_n=objbank_update_last_n)
+    eff_query_last_n: int | None =""")
+        # The CPU singleton workaround would widen the bank frontier and
+        # invalidate an already cached one-frame S2 feature.
+        source = source.replace('if frames_rgb.device.type == "cpu" and B == 1',
+                                'if self.config.objbank_mode == "none" and frames_rgb.device.type == "cpu" and B == 1')
+        scope.update(_suffix_eligible=_suffix_eligible, _update_objbank_output=_suffix_update)
     exec(compile(source, "<PR-2K G71-C streaming G1>", "exec"), scope)
     return scope["forward"]
 
@@ -70,10 +86,21 @@ def _g1_available(model):
 
 
 @wraps(models.CorrHyena4DV3.forward)
-def _g1_corrgdn2_forward(self, frames_rgb, prompt_mask, **kw):
+def _g1_corrgdn2_forward(self, frames_rgb, prompt_mask, *, _objbank_suffix=False, _counts=None, **kw):
     if not _g1_available(self):
         return models.CorrHyena4DV3.forward(self, frames_rgb, prompt_mask, **kw)
-    return _streaming_trunk()(self, frames_rgb, prompt_mask, **kw)
+    if not _objbank_suffix:
+        return _streaming_trunk(objbank_suffix=False)(self, frames_rgb, prompt_mask, **kw)
+    call = _SuffixCall(self.decoder, frames_rgb.size(1))
+    token = _SUFFIX_CALL.set(call)
+    try:
+        out = _streaming_trunk(objbank_suffix=True)(self, frames_rgb, prompt_mask, **kw)
+        if call.decoded_suffix and _counts is not None:
+            _counts["objbank_suffix_calls"] += 1
+        return out
+    finally:
+        call.f4_t0 = None
+        _SUFFIX_CALL.reset(token)
 
 
 def _restore_attr(obj, key, previous, installed):
@@ -84,21 +111,247 @@ def _restore_attr(obj, key, previous, installed):
             setattr(obj, key, previous)
 
 
-def install_g71c_g1_streaming(model):
-    """Enable streaming G1 on one CorrHyena4DV3, preserving preinstalled G1."""
+@dataclass
+class _SuffixCall:
+    decoder: torch.nn.Module
+    window: int
+    f4_t0: torch.Tensor | None = None
+    decoded_suffix: bool = False
+
+
+_SUFFIX_CALL = ContextVar("g71c_suffix_call", default=None)
+_SUFFIX_WRITER_ACTIVE = ContextVar("g71c_suffix_writer_mask", default=None)
+_VISIBILITY_STACK = ContextVar("g71c_visibility_stack", default=())
+
+
+def _query_suffix_eligible(model, *, t_frames, n_query, k_obj=1, return_aux=False):
+    """PR-2K CorrHyena4DV3 query slicing constraints shared by both paths."""
+    mid = getattr(model.mid_corr_block, "_orig_mod", model.mid_corr_block)
+    decoder = getattr(model.decoder, "_orig_mod", model.decoder)
+    return (not model.training and not return_aux and n_query is not None
+            and 0 < int(n_query) < t_frames and k_obj == 1
+            and model.id_bank is None and model.roi_refiner is None
+            and model.cutie_drm is None and model.recycle_conv is None
+            and getattr(mid, "obj_dist_q8", None) is None
+            and getattr(decoder, "s8_win_fusion", None) is None
+            and getattr(decoder, "s8_recmem", None) is None)
+
+
+def _suffix_eligible(model, *, t_frames, n_query, update_objbank_state, objbank_update_last_n,
+                     k_obj=1, return_aux=False):
+    mode = model.config.objbank_mode
+    if mode not in ("pos_drm_presence", "decoder_compic2") or not _query_suffix_eligible(
+            model, t_frames=t_frames, n_query=n_query, k_obj=k_obj, return_aux=return_aux):
+        return False
+    if update_objbank_state and objbank_update_last_n is not None and int(objbank_update_last_n) != int(n_query):
+        return False
+    ic = model.decoder.iter_corr
+    return mode != "decoder_compic2" or ic is None or bool(getattr(ic, "ic2_causal_proto", False))
+
+
+def _suffix_update(config, out, state, n):
+    call = _SUFFIX_CALL.get()
+    mask = out["mask_logits"]
+    if (call is None or mask.size(1) == call.window or mask.size(1) != n
+            or bank.is_checkpoint_or_aux_replay_active()):
+        return models._update_objbank_output(config, out, state, n)
+    token = _SUFFIX_WRITER_ACTIVE.set(mask)
+    try:
+        if bank.update_object_bank_post_chunk is update_object_bank_post_chunk:
+            return models._update_objbank_output(config, out, state, n)
+        # Standalone G1 can also be installed without the Triton writer.
+        aux = out["objbank_aux"]
+        padded = _pad_native_writer(dict(mask_logits=mask, occ_logits=out["occ_logits"],
+                                         pred_iou=out.get("pred_iou"), mid_out=aux["mid"], dec_out=aux["dec"]))
+        full = dict(padded, objbank_aux=dict(mid=padded["mid_out"], dec=padded["dec_out"]))
+        models._update_objbank_output(config, full, state, n)
+        out["objbank_next_state"] = full["objbank_next_state"]
+    finally:
+        _SUFFIX_WRITER_ACTIVE.reset(token)
+
+
+def _pad_native_writer(kw):
+    # Native CPU / unsupported-device fallback indexes the whole window.
+    t = kw["mask_logits"].size(1)
+    mid = kw["mid_out"]
+    length = mid["writer_tok"].size(1) if mid is not None and "writer_tok" in mid else t + 1
+
+    def pad(x):
+        prefix = x[:, :1].expand(-1, length - t, *x.shape[2:])
+        return torch.cat((prefix, x), dim=1)
+
+    kw = kw.copy()
+    for name in ("mask_logits", "occ_logits", "pred_iou"):
+        if kw.get(name) is not None:
+            kw[name] = pad(kw[name])
+    dec = kw["dec_out"]
+    if dec is not None and "writer_tok" in dec and dec["writer_tok"].size(1) == t:
+        kw["dec_out"] = dict(dec, **{k: pad(dec[k]) for k in ("writer_tok", "s_pos_map", "admit_prob")})
+    return kw
+
+
+def _presence_suffix(native, kw, n):
+    mid = kw["objbank_mid_out"]
+    if mid is not None:
+        mid = dict(mid)
+        for key in ("reid_margin_map", "s_pos_map", "s_neg_map", "r_trig", "admit_prob"):
+            if torch.is_tensor(mid.get(key)):
+                mid[key] = mid[key][:, -n:].contiguous()
+    kw.update(taps=[kw["taps"][-1][:, -n:].contiguous()], T=n, objbank_mid_out=mid)
+    return native(**kw)
+
+
+def _compic2_suffix(native, kw, n, f4_t0):
+    bk = kw["B"] * kw["K"]
+    f8 = kw["f8"].unflatten(0, (bk, kw["T"]))
+    f4 = kw["f4"].unflatten(0, (bk, n))
+    logits = kw["logits_full"].unflatten(0, (bk, n))
+    occ = kw["occ_logits"]
+    # Only F4 and F8 supply the live anchor. Logits for slot zero are
+    # row-local and discarded. Join along time before flattening BK*T.
+    kw.update(T=n + 1, f4=torch.cat((f4_t0[:, None], f4), 1).flatten(0, 1),
+              f8=torch.cat((f8[:, :1], f8[:, -n:]), 1).flatten(0, 1),
+              logits_full=torch.cat((logits[:, :1], logits), 1).flatten(0, 1),
+              occ_logits=torch.cat((occ[:, :1], occ), 1))
+    result = native(**kw)
+    for key in ("logits_full", "comp_hidden"):
+        result[key] = result[key].unflatten(0, (bk, n + 1))[:, 1:].flatten(0, 1)
+    for key in ("occ_logits", "writer_tok", "writer_fg_frame", "admit_logit", "admit_prob",
+                "s_pos_map", "s_neg_map", "reid_margin_map"):
+        result[key] = result[key][:, 1:]
+    return result
+
+
+def _install_suffix_visibility(stack, model):
+    # _call_impl encloses all pre/post hooks, including ones added after
+    # installation. Let PR-2K publish normally before restoring the parent.
+    mid = getattr(model.mid_corr_block, "_orig_mod", model.mid_corr_block)
+    if mid is None:
+        return
+    native = model._call_impl
+    missing = object()
+    owner = id(mid)
+
+    @wraps(native)
+    def call(*args, **kwargs):
+        if torch.compiler.is_compiling():
+            return native(*args, **kwargs)
+        parents = _VISIBILITY_STACK.get()
+        previous = getattr(mid, "_pre_occ_last", missing)
+        token = _VISIBILITY_STACK.set(parents + (owner,))
+        completed = False
+        try:
+            out = native(*args, **kwargs)
+            completed = True
+            return out
+        finally:
+            _VISIBILITY_STACK.reset(token)
+            if not completed or owner in parents:
+                if previous is not missing:
+                    mid._pre_occ_last = previous
+                elif hasattr(mid, "_pre_occ_last"):
+                    del mid._pre_occ_last
+
+    stack.callback(_restore_attr, model, "_call_impl", vars(model).get("_call_impl"), call)
+    model._call_impl = call
+
+
+def _install_suffix_decoder(stack, model):
+    decoder = model.decoder
+    head = decoder.objbank_dec
+    comp = isinstance(head, bank.DecoderCompIC2Branch)
+    if not comp and not isinstance(head, bank.DecoupledPresenceHead):
+        return
+
+    _install_suffix_visibility(stack, model)
+
+    def patch(module, wrapper):
+        stack.callback(_restore_attr, module, "forward", vars(module).get("forward"), wrapper)
+        module.forward = wrapper
+
+    def active():
+        call = _SUFFIX_CALL.get()
+        return call if call is not None and call.decoder is decoder else None
+
+    if comp and decoder.iter_corr is not None:
+        ic = decoder.iter_corr
+        corr = ic.forward
+
+        @wraps(corr)
+        def iter_corr(f4_1, prompt_mask, occ_logits, *, B, T, ring_proto_fn=None, query_only_last_n=None):
+            result = corr(f4_1, prompt_mask, occ_logits, B=B, T=T, ring_proto_fn=ring_proto_fn,
+                          query_only_last_n=query_only_last_n)
+            call = active()
+            if call is not None and query_only_last_n is not None and 0 < int(query_only_last_n) < T:
+                f4_0 = f4_1.unflatten(0, (B, T))[:, 0].contiguous()
+                call.f4_t0, _, _ = corr(f4_0, prompt_mask, occ_logits[:, :1].contiguous(), B=B, T=1,
+                                        ring_proto_fn=ring_proto_fn, query_only_last_n=None)
+            return result
+
+        patch(ic, iter_corr)
+    elif comp:
+        # Without IC2 the decoder slices immediately after the final S4 block.
+        block = decoder.fuse_s4[-1]
+        fuse = block.forward
+
+        @wraps(fuse)
+        def capture_prompt(x):
+            f4 = fuse(x)
+            call = active()
+            if call is not None:
+                call.f4_t0 = f4[::call.window]
+            return f4
+
+        patch(block, capture_prompt)
+
+    native = head.forward
+
+    @wraps(native)
+    def objbank_dec(**kw):
+        call = active()
+        n = kw["occ_logits"].size(1)
+        if call is None or n >= kw["T"]:
+            return native(**kw)
+        call.decoded_suffix = True
+        if not comp:
+            return _presence_suffix(native, kw, n)
+        prompt = call.f4_t0
+        if decoder.iter_corr is None and decoder.ring_proto_s4 is not None:
+            _, delta = decoder.ring_proto_s4(prompt, None)
+            prompt = prompt + delta.to(prompt.dtype)
+        return _compic2_suffix(native, kw, n, prompt)
+
+    patch(head, objbank_dec)
+
+
+def install_g71c_g1_streaming(model, *, objbank_suffix: bool = False):
+    """Enable streaming G1 on one CorrHyena4DV3, preserving preinstalled G1.
+
+    objbank_suffix opts into query-only decoding for presence and causal
+    CompIC2 teachers. Incoming carry still covers the full window.
+    """
     from second_opt.vos.sm103_speedups import hyena_a_to_h_and_seam_fusions as seams
 
     if not isinstance(model, models.CorrHyena4DV3):
         raise TypeError("expected CorrHyena4DV3")
-    _streaming_trunk()
+    if type(objbank_suffix) is not bool:
+        raise TypeError("objbank_suffix must be bool")
+    _streaming_trunk(objbank_suffix=objbank_suffix)
     previous = vars(model).get("forward")
     if previous is not None and not isinstance(previous, seams._G1BoundMethod):
         raise RuntimeError("model.forward already overridden")
-    stack = ExitStack()
-    installed = MethodType(_g1_corrgdn2_forward, model)
-    model.forward = installed
-    stack.callback(_restore_attr, model, "forward", previous, installed)
-    return stack
+
+    @wraps(models.CorrHyena4DV3.forward)
+    def forward(mod, frames_rgb, prompt_mask, **kw):
+        return _g1_corrgdn2_forward(mod, frames_rgb, prompt_mask, _objbank_suffix=objbank_suffix, **kw)
+
+    with ExitStack() as stack:
+        if objbank_suffix:
+            _install_suffix_decoder(stack, model)
+        installed = MethodType(forward, model)
+        model.forward = installed
+        stack.callback(_restore_attr, model, "forward", previous, installed)
+        return stack.pop_all()
 
 
 _PATCH_LOCK = threading.RLock()
@@ -909,7 +1162,9 @@ def _frontier(kw, n, mid, token_key):
     valid = torch.isfinite(logits).flatten(1).all(1) & torch.isfinite(occ)
     admit = None
     if "admit_prob" in mid:
-        admit = mid["admit_prob"].reshape(b * k, t)[:, -n:].reshape(rows).float().contiguous()
+        # The midpoint retains full-window indices even for suffix logits.
+        feature_t = mid[token_key].size(1)
+        admit = mid["admit_prob"].reshape(b * k, feature_t)[:, -n:].reshape(rows).float().contiguous()
         valid &= torch.isfinite(admit)
     occ = torch.sigmoid(occ.clamp(-20., 20.))
     iou = occ
@@ -1045,6 +1300,12 @@ def _write(kw, kernels):
     n = kw["objbank_update_last_n"]
     if n is None:
         n = t - 1
+    if _SUFFIX_WRITER_ACTIVE.get() is mask and n == t and t >= 1:
+        # Logical left padding only. _frontier reads the last n rows of
+        # each tensor independently. Materializing the unused prefix would
+        # launch copies for the entire high-resolution mask on every step.
+        mid = kw["mid_out"]
+        t = mid["writer_tok"].size(1) if mid is not None and "writer_tok" in mid else t + 1
     if not isinstance(n, int) or not 0 <= n < t:
         raise ValueError(f"objbank_update_last_n={n} must exclude prompt slot zero (T={t})")
     incoming = kw["incoming_state"]
@@ -1135,6 +1396,8 @@ def _dispatch(kwargs, kernels):
     if (not mask.is_cuda or bank.normalize_objbank_mode(kwargs["mode"]) not in WRITER_MODES
             or bank.is_checkpoint_or_aux_replay_active()
             or torch.cuda.get_device_capability(mask.device) != (10, 3)):
+        if _SUFFIX_WRITER_ACTIVE.get() is mask:
+            kwargs = _pad_native_writer(kwargs)
         return _NATIVE_WRITER(**kwargs)
     bound = _WRITER_SIGNATURE.bind(**kwargs)
     bound.apply_defaults()

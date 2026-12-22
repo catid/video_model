@@ -3,9 +3,10 @@ from __future__ import annotations
 
 import array
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 import copy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from decimal import Decimal
 from enum import Enum
 from fractions import Fraction
@@ -23,6 +24,7 @@ from pathlib import Path
 import socket
 import subprocess
 import sys
+import threading
 import weakref
 from unittest.mock import patch
 
@@ -1158,6 +1160,357 @@ def test_offline_sm103a_dense_kl_and_repair_spills(monkeypatch, tmp_path):
              dict(BLOCK=256))
 
 
+def _offline_hring_audit():
+    from triton.backends.compiler import GPUTarget
+    from triton.compiler import ASTSource
+
+    audit = g.g62._bind(g.g63b._audit_ptx, _WORK=g._WORK)
+    for length in range(1, 17):
+        for dtype in ("*fp32", "*bf16"):
+            history = (dtype,) * length
+            types = dict(H=history, DH=history, DY=dtype, Out=dtype, K="*fp32", Sc="*fp32",
+                         DK="*fp32", B="i32", C="i32", HW="i32")
+            for fn in (g._g65_hring_tuple_fwd_kernel, g._g65_hring_tuple_bwd_dh_kernel,
+                       g._g65_hring_tuple_bwd_dk_kernel):
+                sig = {name: types.get(name, "constexpr") for name in fn.arg_names}
+                attrs = {}
+                for i, arg in enumerate(sig.values()):
+                    if isinstance(arg, tuple):
+                        for j in range(length):
+                            attrs[i, j] = [["tt.divisibility", 16]]
+                    elif arg.startswith("*"):
+                        attrs[i,] = [["tt.divisibility", 16]]
+                constants = dict(L=length, BLOCK=512)
+                masks = (None,)
+                if "REQ_MASK" in sig:
+                    full = (1 << length) - 1
+                    masks = sorted({full, full & 0x5555, (1 << max(1, length // 2)) - 1})
+                for mask in masks:
+                    if mask is not None:
+                        constants["REQ_MASK"] = mask
+                    src = ASTSource(fn, sig, constexprs=constants, attrs=attrs)
+                    obj = g.triton.compile(src, target=GPUTarget("cuda", 103, 32))
+                    yield audit(obj.name, obj.asm["ptx"])
+                    if length == 1:
+                        # Triton specializes scalar launch arguments equal to one.
+                        ones = {key: 1 for key in ("B", "C", "HW") if key in sig}
+                        single = {**sig, **dict.fromkeys(ones, "constexpr")}
+                        src = ASTSource(fn, single, constexprs={**constants, **ones}, attrs=attrs)
+                        obj = g.triton.compile(src, target=GPUTarget("cuda", 103, 32))
+                        yield audit(obj.name, obj.asm["ptx"])
+
+
+def test_g65_hring_tuple_tconv_parity_and_spills(monkeypatch, tmp_path):
+    monkeypatch.setattr(g, "_PTX", {})
+    monkeypatch.setenv("TRITON_CACHE_DIR", str(tmp_path))
+    device = torch.device("cuda" if _GPU else "cpu")
+    c = 7
+    for length in (1, 3, 16, 19):
+        for b in (1, 2):
+            for h, w in ((19, 29), (29, 19)):
+                # A truncated tap table, strided history and non-contiguous cotangent.
+                k = torch.randn(1, c, length + 3, device=device)[:, :, :length].requires_grad_()
+                scalar = b == 2 and h > w
+                sc = torch.randn(() if scalar else (1, c, 1), device=device, requires_grad=True)
+                dtype = torch.bfloat16 if h > w else torch.float32
+                history = []
+                for lag in range(length):
+                    req = (lag < (length + 1) // 2 if b == 1 else lag % 2 == 0)
+                    if scalar and length == 3:
+                        req = False
+                    history.append(torch.randn(b, c, w, h, device=device, dtype=dtype)
+                                   .transpose(2, 3).requires_grad_(req))
+                y = g._G65HRingTupleTConv.apply(k, sc, *history)
+                assert y.shape == (b, c, 1, h, w) and y.dtype == dtype
+                dy = torch.randn(b, c, 1, w, h, device=device, dtype=dtype).transpose(3, 4)
+                y.backward(dy)
+                args = (k, sc, *history)
+                kr, sr, *hr = [x.detach().double().requires_grad_(x.requires_grad) for x in args]
+                ref = (torch.stack(hr, 2) * kr[..., None, None]).sum(2)
+                ref = (ref + hr[0] * sr.reshape(1, -1, 1, 1)).unsqueeze(2)
+                ref.backward(dy.double())
+                tol = 8e-3 if dtype == torch.bfloat16 else 3e-6
+                torch.testing.assert_close(y.double(), ref, atol=3e-6, rtol=tol)
+                for x, xr in zip(args, (kr, sr, *hr), strict=True):
+                    if not x.requires_grad:
+                        assert x.grad is None
+                    elif x is k or x is sc:
+                        torch.testing.assert_close(x.grad.double(), xr.grad, atol=6e-5, rtol=3e-6)
+                    else:
+                        torch.testing.assert_close(x.grad.double(), xr.grad, atol=2e-6, rtol=tol)
+    reports = g.audit_sm103a() if g._sm103(device) else list(_offline_hring_audit())
+    assert {row["kernel"] for row in reports} == {
+        "_g65_hring_tuple_fwd_kernel", "_g65_hring_tuple_bwd_dh_kernel", "_g65_hring_tuple_bwd_dk_kernel"}
+    for row in reports:
+        assert set(row["by_mode"]) == {"O3", "RA2", "RUL2"}
+        for stats in row["by_mode"].values():
+            assert stats["stack_B"] == stats["spill_stores_B"] == stats["spill_loads_B"] == 0
+
+
+@pytest.mark.parametrize("channels", [1, 4])
+def test_g65_hring_single_tap_independent_gradients(channels):
+    device = torch.device("cuda" if _GPU else "cpu")
+    k = torch.ones(1, channels, 1, device=device, requires_grad=True)
+    sc = torch.ones(() if channels == 1 else k.shape, device=device, requires_grad=True)
+    x = torch.ones(1, channels, 1, 1, device=device)
+    for count in (1, 2):
+        g._G65HRingTupleTConv.apply(k, sc, x).sum().backward()
+        assert k.grad.data_ptr() != sc.grad.data_ptr()
+        assert (k.grad == count).all() and (sc.grad == count).all()
+    sc.grad.mul_(3)
+    assert (k.grad == 2).all()
+    k.grad.mul_(5)
+    assert (sc.grad == 6).all() and (k.grad == 10).all()
+
+
+def test_g65_hring_fallback_dtype_and_grid():
+    def run(dtype):
+        args = [torch.randn(shape, dtype=dtype, requires_grad=True)
+                for shape in ((1, 2, 2), (), (1, 2, 2, 2), (1, 2, 2, 2))]
+        out = g._G65HRingTupleTConv.apply(*args)
+        assert not out.grad_fn.fast and out.dtype == dtype
+        return args
+
+    with patch.object(g, "_sm103", return_value=True):
+        run(torch.float16)
+        assert torch.autograd.gradcheck(g._G65HRingTupleTConv.apply, run(torch.float64))
+        # Meta tensors exercise the actual grid boundary without allocating 128 MiB.
+        args = [torch.empty(shape, device="meta", requires_grad=True)
+                for shape in ((1, 1, 1), (), (1, 1, 65536, 512))]
+        assert not g._G65HRingTupleTConv.apply(*args).grad_fn.fast
+
+
+def _tiny_hyena(mode="2d_plus_1d_causal", *, film_mode="none", **kwargs):
+    from second_opt.vos.hyena_nd import HyenaND3D
+
+    model = tiny()
+    block = model.blocks[1]
+    block.kind = "H"
+    block.mixer = HyenaND3D(64, l_cache=(16, 4, 4), film_mode=film_mode, backend="pytorch",
+                            causal_temporal=True, spatial_temporal_mode=mode, short_conv_mode="separable", **kwargs)
+    return model
+
+
+@pytest.mark.parametrize("kwargs", [{"d_in": 32}, {"use_out_proj": False}])
+def test_g65_hyena_projection_layout(kwargs):
+    stream = g._Rollout(_tiny_hyena(**kwargs))
+    m = stream.model.blocks[1].mixer
+    stock, physical, fused = (stream.ss._HyenaBlockState() for _ in range(3))
+    for i in range(3):
+        stream.step_idx = i
+        x = torch.randn(2, 1, 4, 4, m.d_in)
+        opts = dict(step_idx=i, max_hist=stream.cfg.eff_hyena_history)
+        expected = stream.ss._hyena_step(m, x, stock, **opts)
+        for y in (stream._hyena_reference(m, x, physical), stream._hyena_cuda_step(m, x, fused, **opts)):
+            torch.testing.assert_close(y, expected, atol=3e-6, rtol=1e-4)
+    stream.close()
+
+
+@torch.no_grad()
+@pytest.mark.parametrize("use_out_proj", [False, True])
+@pytest.mark.parametrize("seed", range(128))
+def test_g65_hyena_bf16_parity_and_promotion(seed, use_out_proj):
+    torch.random.default_generator.manual_seed(seed)
+    stream = g._Rollout(_tiny_hyena(use_out_proj=use_out_proj))
+    mixer = stream.model.blocks[1].mixer
+    stock, physical, fused = (stream.ss._HyenaBlockState() for _ in range(3))
+    for i in range(18):
+        stream.step_idx = i
+        x = torch.randn(2, 1, 4, 4, 64)
+        opts = dict(step_idx=i, max_hist=stream.cfg.eff_hyena_history)
+        with torch.autocast("cpu", dtype=torch.bfloat16, enabled=i < 16):
+            expected = stream.ss._hyena_step(mixer, x, stock, **opts)
+            for y in (stream._hyena_reference(mixer, x, physical), stream._hyena_cuda_step(mixer, x, fused, **opts)):
+                assert y.dtype == expected.dtype == (torch.bfloat16 if i < 16 else torch.float32)
+                if i < 16:
+                    assert torch.equal(y, expected)
+                else:
+                    torch.testing.assert_close(y, expected, atol=3e-6, rtol=1e-4)
+        for name in ("short_hist", "h_ring"):
+            assert getattr(physical, name).dtype == getattr(stock, name).dtype
+            assert all(t.dtype == getattr(stock, name).dtype for t in getattr(fused, name))
+    stream.close()
+
+
+def test_g65_hyena_global_hook():
+    stream = g._Rollout(_tiny_hyena())
+    mixer = stream.model.blocks[1].mixer
+    x, p, _ = g.g62.procedural_batch(1, 64, 1, seed=18)
+    seen = []
+    handle = torch.nn.modules.module.register_module_forward_hook(lambda m, args, out: seen.append(m))
+    try:
+        stream._tick(x[:, :1], p)
+        assert seen.count(mixer) == seen.count(mixer.short_conv_t) == 1
+    finally:
+        handle.remove()
+        stream.close()
+
+
+@pytest.mark.parametrize("from_stem", [False, True])
+def test_g65_hyena_dynamic_hook(from_stem):
+    model = _tiny_hyena()
+    m = model.blocks[1].mixer
+    x, p, _ = g.g62.procedural_batch(1, 64, 1, seed=18)
+
+    def run(force_stock):
+        stream = g._Rollout(model)
+        calls = []
+
+        def hook(module, inputs, output):
+            calls.append(stream.step_idx)
+            return output + .25
+
+        with ExitStack() as stack:
+            if force_stock:
+                stack.enter_context(patch.object(stream, "_can_fuse_hyena", return_value=False))
+
+            def install(*args):
+                stack.enter_context(m.short_conv_t.register_forward_hook(hook))
+
+            if from_stem:
+                stack.enter_context(model.stem.register_forward_hook(install))
+            first = stream._tick(x[:, :1], p)
+            if not from_stem:
+                install()
+            second = stream._tick(x[:, 1:2], p)
+            assert calls == ([0, 1] if from_stem else [1])
+        third = stream._tick(x[:, 2:3], p)
+        stream.close()
+        return first, second, third
+
+    expected = run(True)
+    actual = run(False)
+    torch.testing.assert_close(actual, expected, atol=2e-5, rtol=1e-4)
+    actual[-1]["mask_logits"].square().mean().backward()
+    assert m.wq.weight.grad.isfinite().all()
+
+
+def test_g65_hyena_tuple_hook_switch():
+    stream = g._Rollout(_tiny_hyena())
+    m = stream.model.blocks[1].mixer
+    stock, old = stream.ss._HyenaBlockState(), stream.ss._HyenaBlockState()
+    calls = []
+    for i in range(4):
+        stream.step_idx = i
+        x = torch.randn(2, 1, 4, 4, 64)
+        opts = dict(step_idx=i, max_hist=16)
+        expected = stream.ss._hyena_step(m, x, stock, **opts)
+        state = copy.copy(old)
+        with ExitStack() as stack:
+            if i == 2:
+                for sub in (m, m.short_conv_t, m.wo):
+                    stack.enter_context(sub.register_forward_hook(lambda mod, *_: calls.append(mod)))
+                    assert not stream._can_fuse_hyena(m)
+            actual = stream._hyena_cuda_step(m, x, state, **opts)
+        stream._commit_recurrence(old, state, 2, False)
+        assert isinstance(old.h_ring, tuple) == (i < 2)
+        torch.testing.assert_close(actual, expected, atol=3e-6, rtol=1e-4)
+    assert calls == [m.short_conv_t, m.wo, m]
+    actual.square().mean().backward()
+    assert m.short_conv_t.weight.grad.isfinite().all()
+    stream.close()
+
+
+@pytest.mark.parametrize("name", ["wq", "wk", "wv", "wo", "short_conv", "short_conv_t", "mixer"])
+def test_g65_hyena_dynamic_pre_and_backward_hooks(name):
+    stream = g._Rollout(_tiny_hyena())
+    m = stream.model.blocks[1].mixer
+    sub = m if name == "mixer" else getattr(m, name)
+    state = stream.ss._HyenaBlockState()
+    x = torch.randn(1, 1, 4, 4, 64, requires_grad=True)
+    stream._hyena_cuda_step(m, x, state, step_idx=0, max_hist=16)
+    calls = []
+    with sub.register_full_backward_hook(lambda *_: calls.append("backward")):
+        assert not stream._can_fuse_hyena(m)
+        with sub.register_forward_pre_hook(lambda *_: calls.append("pre")):
+            stream._hyena_cuda_step(m, x, state, step_idx=1, max_hist=16).sum().backward()
+    assert calls == ["pre", "backward"]
+    assert stream._can_fuse_hyena(m)
+    stream.close()
+
+
+@torch.no_grad()
+def test_g65_hyena_bf16_history():
+    stream = g._Rollout(_tiny_hyena())
+    mixer = stream.model.blocks[1].mixer
+    assert stream._can_fuse_hyena(mixer)
+    ref, actual = stream.ss._HyenaBlockState(), stream.ss._HyenaBlockState()
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        for i in range(4):
+            x = torch.randn(2, 1, 4, 4, 64, dtype=torch.bfloat16)
+            expected = stream.ss._hyena_step(mixer, x, ref, step_idx=i, max_hist=16)
+            got = stream._hyena_cuda_step(mixer, x, actual, step_idx=i, max_hist=16)
+            assert all(t.dtype == torch.bfloat16 for t in (*actual.h_ring, *actual.short_hist))
+            assert torch.equal(got, expected)
+    stream.close()
+
+
+@torch.no_grad()
+def test_g65_hyena_cuda_step_respects_overrides():
+    stream = g._Rollout(_tiny_hyena())
+    mixer = stream.model.blocks[1].mixer
+    state = stream.ss._HyenaBlockState()
+    x = torch.randn(1, 1, 4, 4, 64)
+    calls = []
+    with mixer.short_conv_t.register_forward_hook(lambda *args: calls.append(1)), \
+            patch.object(mixer.wq, "forward", wraps=mixer.wq.forward) as projection:
+        stream._hyena_cuda_step(mixer, x, state, step_idx=0, max_hist=16)
+        projection.assert_called_once()
+    assert calls == [1]
+    stream._hyena_cuda_step(mixer, x, state, step_idx=1, max_hist=16)
+    assert torch.is_tensor(state.h_ring) and state.h_ring.size(2) == 2
+    stream.close()
+
+
+@pytest.mark.parametrize("mode", ["3d", "2d_plus_1d_causal"])
+def test_g65_hyena_hook_and_second_chunk_kernel_gradients(mode):
+    model = _tiny_hyena(mode)
+    mixer = model.blocks[1].mixer
+    stream = g._Rollout(model)
+    x, p, _ = g.g62.procedural_batch(1, 64, 1, seed=13)
+    calls = []
+    with mixer.short_conv_t.register_forward_hook(lambda *args: calls.append(1)):
+        stream(x[:, :2], p)
+    assert calls == [1, 1]
+    state = stream.hyena[1]
+    assert state.kern_3d_fft is state.kern_hw_fft is state.kern_t_exp is None
+    # Removing the hook must not switch the layout of an existing history.
+    with patch.object(stream.ss, "_hyena_step", wraps=stream.ss._hyena_step) as step:
+        result = stream(x[:, 2:4], p)
+        assert step.call_count == 2
+    result["mask_logits"].square().mean().backward()
+    grads = [v.grad for v in mixer.kernel_gen.parameters() if v.grad is not None]
+    assert grads and all(t.isfinite().all() for t in grads) and any(t.count_nonzero() for t in grads)
+    stream.close()
+
+
+def test_g65_tuple_history_guards_newest_and_detaches():
+    stream = g._Rollout(tiny())
+    old = stream.ss._HyenaBlockState()
+    candidate = copy.copy(old)
+    previous = torch.ones(3, 2, 3, 4, requires_grad=True)
+    spatial, short = previous.clone(), previous.clone()
+    spatial[0, 0, 0, 0] = float("nan")
+    short[1, 0, 0, 0] = float("inf")
+    candidate.h_ring = (spatial, previous)
+    candidate.short_hist = (previous, short)
+    with pytest.raises(RuntimeError, match="nonfinite prompt recurrent state"):
+        stream._commit_recurrence(old, candidate, 3, False)
+    assert old.h_ring is old.short_hist is None
+    stream.step_idx = 1
+    stream._commit_recurrence(old, candidate, 3, False)
+    assert old.h_ring[1] is previous and old.short_hist[0] is previous
+    for new in (old.h_ring[0], old.short_hist[1]):
+        assert not new[:2].count_nonzero() and torch.equal(new[2], previous[2])
+    stream.hyena[0] = old
+    old.kern_hw_fft = old.kern_t_exp = previous
+    stream.detach()
+    assert old.kern_hw_fft is old.kern_t_exp is None
+    assert all(not t.requires_grad for t in (*old.h_ring, *old.short_hist))
+    assert old.h_ring[1].data_ptr() == previous.data_ptr()
+    stream.close()
+
+
 def test_fp64_iou_boundary_disables_mask_loss_and_gradient():
     # Ten foreground pixels give 3.5 + 5.79 ULPs of intersection.
     # A background pixel adds 4.22 ULPs to the union of 10. Each tiny
@@ -1663,6 +2016,101 @@ def test_rollout_static_ddp_accumulation():
         dist.destroy_process_group()
 
 
+@pytest.mark.skipif(not _GPU or not g._sm103(torch.device("cuda")), reason="SM103 required")
+def test_g65_rollout_batched_bk2_fast_hyena_gpu():
+    device = torch.device("cuda")
+    raw = g._load_student(g._student(device, 128), g._S2_STUDENT).train()
+    x, p, _ = g.g62.procedural_batch(1, 128, 2, seed=77, device=device)
+    # Cross a truncation boundary after a prompt-only chunk. The next
+    # chunk starts with detached history and shares every RGB projection.
+    def train(stream):
+        stream.recompute = True
+        raw.zero_grad(set_to_none=True)
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            stream(x[:, :1], p)
+            result = stream(x[:, 1:5], p)
+            loss = sum(t.float().square().mean() for t in result.values())
+        loss.backward()
+        grads = torch.cat([param.grad.detach().flatten().float()
+                           for param in raw.parameters() if param.grad is not None])
+        return {key: t.detach().float() for key, t in result.items()}, grads
+
+    serial = g._Rollout(raw)
+    try:
+        with patch.object(serial, "_batch_objects", return_value=False), \
+                patch.object(g._Rollout, "_hyena_cuda_step", staticmethod(serial.ss._hyena_step)):
+            expected, ref_grad = train(serial)
+        assert len(serial.engines) == 2
+    finally:
+        serial.close()
+
+    stream = g._Rollout(raw)
+    calls = []
+    stem = stream.g._StatelessStemPropagate
+    forward = stem.forward
+
+    def count(module, rgb):
+        calls.append(rgb.shape)
+        return forward(module, rgb)
+
+    try:
+        with patch.object(stem, "forward", count), g._CaptureDispatch():
+            actual, grad = train(stream)
+        assert calls == [(1, 3, 128, 128)] * 4
+        assert not hasattr(stream, "engines") and stream.bank.step.shape == (2, 14)
+        assert stream.hyena and stream.step_idx == 5
+        for state in stream.hyena.values():
+            assert isinstance(state.h_ring, tuple) and isinstance(state.short_hist, tuple)
+            assert all(t.dtype == torch.bfloat16 for t in (*state.h_ring, *state.short_hist))
+            assert state.kern_hw_fft is state.kern_t_exp is None
+            assert all(not t.requires_grad for t in (*state.h_ring, *state.short_hist))
+        for key, ref in expected.items():
+            assert actual[key].shape == ref.shape
+            assert (actual[key] - ref).norm() <= .04 * ref.norm() + 1e-3
+        assert g.F.cosine_similarity(grad.double(), ref_grad.double(), dim=0) >= .999
+
+        def corrupt(module, inputs, out):
+            bad = out.clone()
+            bad[0, 0] = float("nan")
+            return bad
+
+        with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
+            previous = stream.gdn[5].S[0].clone()
+            with raw.mid_corr_block.mid_to_corr.register_forward_hook(corrupt):
+                stream(x[:, 5:6], p)
+            assert torch.equal(previous, stream.gdn[5].S[0])
+            for state in stream.hyena.values():
+                assert all(t.isfinite().all() for t in (*state.h_ring, *state.short_hist))
+            recovered = stream(x[:, 6:8], p)
+            assert all(t.isfinite().all() for t in recovered.values())
+    finally:
+        stream.close()
+    assert not hasattr(stream, "_shared_stem")
+
+    # Inject a bad history after computing the delta so only the sticky
+    # prompt check can reject it. The other object must remain usable.
+    stream = g._Rollout(raw)
+    commit = stream._commit_recurrence
+
+    def reject_first(old, state, b, physical):
+        if not stream.step_idx and isinstance(getattr(state, "h_ring", None), tuple):
+            state.h_ring[0][0].fill_(float("nan"))
+        commit(old, state, b, physical)
+
+    try:
+        with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16), g._CaptureDispatch(), \
+                patch.object(stream, "_commit_recurrence", reject_first):
+            first = stream(x[:, :1], p)
+            histories = [state.h_ring[0] for state in stream.hyena.values()]
+            second = stream(x[:, 1:3], p)
+        assert all(not t[0].count_nonzero() for t in histories)
+        for out in (first, second):
+            assert out["occ_logits"][..., 0].isnan().all()
+            assert out["occ_logits"][..., 1].isfinite().all()
+    finally:
+        stream.close()
+
+
 @torch.no_grad()
 def test_rollout_s2_matches_g63b_controller():
     raw = g._load_student(g._student(torch.device("cpu"), 64), g._S2_STUDENT).eval()
@@ -1773,20 +2221,32 @@ def test_rollout_s2_ablation_gradients_and_export():
 
 
 @pytest.mark.skipif(not _GPU, reason="GB300 required")
-def test_rollout_1024_soup7_memory():
+@pytest.mark.parametrize("chunks,window,mode", [(3, 16, "bf16_exact"), (4, 24, "fp8_fast")])
+def test_rollout_1024_soup7_memory(chunks, window, mode, monkeypatch):
+    from second_opt.vos import hyena_nd as hyena
+
     device, _ = g._gpu1()
+    for name in ("_W10_DFT1D_TABLE_CACHE", "_W10_PHASE_TABLE_CACHE"):
+        monkeypatch.setattr(hyena, name, {})
     gc.collect()
     torch.cuda.empty_cache()
     torch.cuda.reset_peak_memory_stats()
     teacher = g.g62.load_pr2i_frozen_soup_teacher(g.SOUP7, device)
-    with g._make(teacher, 1024, "bf16_exact", False, student_ckpt=g._S2_STUDENT, rollout_chunks=3) as bridge:
+    with g._make(teacher, 1024, mode, False, student_ckpt=g._S2_STUDENT,
+                 rollout_chunks=chunks, teacher_window=window) as bridge:
         x, p, y = g.g62.procedural_batch(1, 1024, 2, seed=7, device=device)
-        x, y = x.repeat(1, 3, 1, 1, 1), y.repeat(1, 3, 1, 1, 1)
+        x, y = x.repeat(1, chunks, 1, 1, 1), y.repeat(1, chunks, 1, 1, 1)
         opt = bridge.make_optimizer()
         for _ in range(g._SINGLE_WARMUP + 1):
             bridge.train_step(x, p, target_masks=y, optimizer=opt)
-        assert isinstance(bridge._training_plan, g._StaticRollout)
+        plan = bridge._training_plan
+        assert isinstance(plan, g._StaticRollout)
         replays = bridge.stats["train_replays"]
+        refs = [weakref.ref(t) for table in hyena._W10_DFT1D_TABLE_CACHE.values() for t in table.values()]
+        _churn_hyena_tables(hyena, device)
+        assert refs and all(r() is not None and any(r() is x for x in plan.pins) for r in refs)
+        before = bridge.student.blocks[0].mixer.short_conv_t.weight.detach().clone()
+        x[:, -1].neg_()
         previous = torch.cuda.get_sync_debug_mode()
         try:
             torch.cuda.set_sync_debug_mode("error")
@@ -1794,9 +2254,12 @@ def test_rollout_1024_soup7_memory():
                 result = bridge.train_step(x, p, target_masks=y, optimizer=opt)
         finally:
             torch.cuda.set_sync_debug_mode(previous)
-        assert bridge.stats["train_replays"] == replays + 1
+        assert bridge._training_plan is plan and bridge.stats["train_replays"] == replays + 1
+        assert g._training_values(result).isfinite().all()
         assert not result["step_vetoed"] and 0 < result["grad_norm"] < float("inf")
+        assert not torch.equal(before, bridge.student.blocks[0].mixer.short_conv_t.weight)
         assert torch.cuda.max_memory_allocated(device) <= 210 * 2**30
+    assert not plan.pins and all(r() is None for r in refs)
 
 
 @torch.no_grad()
@@ -1911,6 +2374,36 @@ def test_export_lease_cleanup_and_dustbin_roundtrip(tmp_path):
         g._load_student(restored, path)
     with g.install_g65_stage3_train_accel(ProbeTeacher(), raw.train(), rollout_chunks=3) as default:
         assert set(default.export_clean_student().state_dict()) == native
+
+
+def test_g65_batched_kv_prefix_views_and_gradients():
+    stream = g._Rollout(tiny())
+    x, p, _ = g.g62.procedural_batch(2, 64, 1, seed=8)
+    stream._tick(x[:, :1], p)
+    stream._tick(x[:, 1:2], p)
+    stream.bank.valid.zero_()
+    stream.bank.valid[0, -1] = True
+    prior = stream.kv[0][2:]
+    prefixes = []
+    cat = torch.cat
+
+    def observe(tensors, *args, **kwargs):
+        if len(tensors) == 2 and tensors[0] is stream.kv[0][len(prefixes) % 2]:
+            prefixes.append(tensors[1])
+        return cat(tensors, *args, **kwargs)
+
+    with patch.object(torch, "cat", observe), _ScalarReads() as reads:
+        stream._tick(x[:, 2:3], p)
+        # Use only the two and one visible slots, respectively.
+        grads = torch.autograd.grad(sum(t[0].sum() + t[1, :, :16].sum() for t in prefixes), prior)
+    assert reads.reads == 0
+    for slots, prefix, grad in zip(stream.kv[0][2:], prefixes, grads, strict=True):
+        assert slots.shape == (2, 2, 15, 16, 32)
+        assert prefix.data_ptr() == slots.data_ptr()
+        assert torch.equal(prefix, slots[:, :, :2].flatten(2, 3))
+        # Row zero kept its first slot. Row one overwrote it after rejection.
+        assert (grad[0, :, 0] == 1).all() and not grad[1].count_nonzero()
+    stream.close()
 
 
 def test_batched_kv_rejection_without_host_lengths():
@@ -2085,6 +2578,431 @@ def _check_mf_read(device, mask, weight, expected, seed, dust, feature, p_dust, 
         else:
             assert torch.equal(out, baseline)
             assert all(torch.equal(a, b) for a, b in zip(grads, baseline_grads, strict=True))
+
+
+def test_zero_invalid_rows_masks_nonfinite_backward_without_scalar_reads():
+    x = torch.tensor([[float("nan")], [2.]], requires_grad=True)
+    ok = torch.tensor([False, True])
+    assert g._zero_invalid_rows(x, None) is x
+    with _ScalarReads() as trace:
+        y = g._zero_invalid_rows(x, ok)
+        y.backward(torch.tensor([[float("nan")], [3.]]))
+    assert trace.reads == 0
+    assert torch.equal(y, torch.tensor([[0.], [2.]]))
+    assert torch.equal(x.grad, torch.tensor([[0.], [3.]]))
+
+
+@pytest.mark.parametrize("film_mode", ["prompt_fg", "patch_mean"])
+def test_rollout_conditioned_prompt_kernels(film_mode):
+    raw = _tiny_hyena(film_mode=film_mode)
+    x, p, _ = g.g62.procedural_batch(2, 64, 1, seed=8)
+    stream = g._Rollout(raw)
+    stream._prompt_ok = torch.ones(2, dtype=torch.bool)
+
+    def corrupt(module, inputs, output):
+        bad = output.clone()
+        bad[0, 0] = float("nan")
+        return bad
+
+    with raw.corr_to_trunk.register_forward_hook(corrupt):
+        stream._tick(x[:, :1], p)
+    assert stream._prompt_ok.tolist() == [False, True]
+    state = stream.hyena[1]
+    for t in (state.cond_t0, state.kern_hw_fft, state.kern_t_exp):
+        assert t.isfinite().all() and not t[0].count_nonzero()
+    assert stream._tick(x[:, 1:2], p)["mask_logits"].isfinite().all()
+    stream.close()
+
+
+@pytest.mark.parametrize("projection", [
+    "s8_sem_proj", "corr_enc", "prompt_proj", "mid_to_corr", "wk", "wo", "mlp", "tap", "conv",
+])
+def test_rollout_prompt_chunk_gradients(projection):
+    _check_prompt_gradients(_tiny_hyena(), projection, False)
+
+
+@pytest.mark.parametrize("film_mode", ["prompt_fg", "patch_mean"])
+@pytest.mark.parametrize("projection", ["s8_sem_proj", "corr_to_trunk", "hyena_wq", "mid_proj_back"])
+@pytest.mark.parametrize("public", [False, True], ids=["chunk", "bridge48"])
+def test_rollout_conditioned_prompt_gradients(film_mode, projection, public):
+    _check_prompt_gradients(_conditioned_student(film_mode), projection, public)
+
+
+def _conditioned_student(film_mode):
+    from second_opt.vos.models import CorrHyena4DV3
+
+    cfg = replace(tiny().config, layer_pattern=tuple("AHAA"), film_mode=film_mode,
+                  spatial_temporal_mode="2d_plus_1d_causal", short_conv_mode="separable")
+    raw = CorrHyena4DV3(cfg)
+    assert raw.blocks[1].mixer.film_mode == film_mode
+    return raw
+
+
+def test_rollout_reset_hook_nested_outputs():
+    stream = g._Rollout(tiny())
+    stream.rows = torch.arange(6)
+    stream._object_shape = (2, 3)
+    stream._prompt_ok = torch.ones(6, dtype=torch.bool)
+    module = torch.nn.Identity()
+    x = torch.ones(2, 3, 4, requires_grad=True)
+    data = x.clone()
+    data[0, 1, 0] = float("nan")
+    bias = torch.nn.Parameter(torch.ones(6, 2))
+    flags = torch.ones(6, 2, dtype=torch.bool)
+    shared = torch.ones(1, 7, 4)
+    with stream._guard_prompt_projections(module):
+        out = module(dict(rows=([data], bias, flags, shared)))
+    assert type(out) is dict and type(out["rows"]) is tuple and type(out["rows"][0]) is list
+    (clean,), weight, mask, kernel = out["rows"]
+    assert weight is bias and mask is flags and kernel is shared
+    assert stream._prompt_ok.tolist() == [True, False, True, True, True, True]
+    assert torch.equal(clean, stream._prompt_ok.view(2, 3, 1).expand_as(clean).float())
+    clean.sum().backward()
+    assert torch.equal(x.grad, clean) and not module._forward_hooks and not g._RESET_GUARDS.get()
+    stream.close()
+
+
+def test_rollout_reset_hook_installed_by_stem():
+    raw = _conditioned_student("prompt_fg")
+    stream = g._Rollout(raw)
+    stream._prompt_ok = torch.ones(2, dtype=torch.bool)
+    x, p, _ = g.g62.procedural_batch(2, 64, 1, seed=8)
+
+    def corrupt(module, inputs, output):
+        bad = output.clone()
+        bad[0, 0] = float("nan")
+        return bad
+
+    with ExitStack() as stack:
+        def install(*_):
+            proj = raw.blocks[1].mixer.kernel_gen.film_mlp[2]
+            stack.enter_context(proj.register_forward_hook(corrupt))
+
+        stack.enter_context(raw.stem.register_forward_hook(install))
+        out = stream._tick(x[:, :1], p)
+        assert stream._prompt_ok.tolist() == [False, True]
+        out["mask_logits"][1].square().mean().backward()
+        assert all(t.grad.isfinite().all() for t in raw.parameters() if t.grad is not None)
+    stream.close()
+
+
+def _observe(target, hook, global_hook):
+    if global_hook:
+        def dispatch(module, args, output):
+            if module is target:
+                return hook(module, args, output)
+        return torch.nn.modules.module.register_module_forward_hook(dispatch)
+    return target.register_forward_hook(hook)
+
+
+@pytest.mark.parametrize("film_mode", ["prompt_fg", "patch_mean"])
+@pytest.mark.parametrize("projection,global_hook", [
+    ("blocks.1.mixer.kernel_gen.film_mlp.2", False),
+    ("blocks.1.mixer.temporal_kernel.film_mlp.2", False),
+    ("blocks.1.mixer.kernel_gen.out_linear", False),
+    ("blocks.0.mlp.w1", True),
+    ("decoder.tap_projs.0", True),
+    ("stem.s2_in.conv", True),
+])
+def test_rollout_reset_hook_gradients(film_mode, projection, global_hook):
+    _check_prompt_gradients(_conditioned_student(film_mode), projection, True,
+                            global_hook=global_hook, train=True)
+
+
+@pytest.mark.parametrize("path,global_hook", [
+    ("stem.s2_blk.pw1", False), ("decoder.fuse_s4.1.dwconv", False), ("stem.s2_blk.pw1", True),
+])
+def test_rollout_checkpoint_passive_hook(path, global_hook):
+    x, p, y = g.g62.procedural_batch(1, 64, 2, seed=8)
+    x, y = (a.repeat(1, 3, 1, 1, 1) for a in (x, y))
+    initial = tiny()
+    calls = []
+
+    def run(observe):
+        raw = copy.deepcopy(initial)
+        target = raw.get_submodule(path)
+        with torch.random.fork_rng(devices=[]), ExitStack() as stack:
+            bridge = stack.enter_context(g.install_g65_stage3_train_accel(
+                ProbeTeacher(), raw, rollout_chunks=3, checkpoint_large_blocks=True))
+            if observe:
+                stack.enter_context(_observe(target, lambda *_: calls.append(1), global_hook))
+            row = bridge.train_step(x, p, target_masks=y, hard_gt_only=True, optimizer=bridge.make_optimizer())
+            assert bridge.stats["checkpoint_calls"] == 1 and not row["step_vetoed"]
+            metrics = g._training_values(row)
+            assert metrics.isfinite().all() and row["grad_norm"] > 0
+            return metrics, [t.detach().clone() for t in bridge.trainable.parameters()]
+
+    expected = run(False)
+    torch.testing.assert_close(run(True), expected, atol=0, rtol=0)
+    assert len(calls) > 48  # continuation ticks still recompute
+
+
+def _check_prompt_gradients(raw, projection, public, *, global_hook=False, train=False):
+    x, p, y = g.g62.procedural_batch(1, 64, 2, seed=8)
+    if public:
+        x, y = (a.repeat(1, 3, 1, 1, 1) for a in (x, y))
+    targets = dict(s8_sem_proj=raw.decoder.iter_corr.s8_sem_proj, corr_enc=raw.corr_enc,
+                  wk=raw.blocks[0].mixer.wk, wo=raw.blocks[0].mixer.wo, hyena_wq=raw.blocks[1].mixer.wq,
+                  corr_to_trunk=raw.corr_to_trunk, mid_proj_back=raw.mid_corr_block.mid_proj_back,
+                  mlp=raw.blocks[0].mlp.w1, tap=raw.decoder.tap_projs[0], conv=raw.stem.s2_in.conv,
+                  prompt_proj=raw.patch_embed.prompt_proj, mid_to_corr=raw.mid_corr_block.mid_to_corr)
+    target = targets[projection] if projection in targets else raw.get_submodule(projection)
+
+    def run(inject, *, checkpoint=False):
+        def corrupt(module, inputs, output):
+            nonlocal fired
+            if not fired:
+                fired = True
+                bad = output.clone()
+                bad[(0,) * bad.ndim] = float("nan")
+                return bad
+
+        fired = False
+        raw.zero_grad(set_to_none=True)
+        with ExitStack() as stack:
+            if public:
+                bridge = stack.enter_context(g.install_g65_stage3_train_accel(
+                    ProbeTeacher(), raw, rollout_chunks=3, checkpoint_large_blocks=checkpoint))
+            else:
+                stream = g._Rollout(raw)
+                stack.callback(stream.close)
+                stream._prompt_ok = torch.ones(2, dtype=torch.bool)
+            if inject:
+                stack.enter_context(_observe(target, corrupt, global_hook))
+            if checkpoint:
+                row = bridge.train_step(x, p, target_masks=y, hard_gt_only=True, optimizer=bridge.make_optimizer())
+                assert fired and row["step_vetoed"] and row["grad_norm"].isfinite()
+                assert bridge.stats["checkpoint_calls"] == 1
+                return
+            if public:
+                out = bridge.forward(x, p, target_masks=y, hard_gt_only=True)
+                logits = out.mask_logits, out.occ_logits
+            else:
+                out = stream(x, p)
+                assert stream._prompt_ok.tolist() == [not inject, True]
+                logits = out["mask_logits"], out["occ_logits"]
+            assert fired == inject and logits[0].size(1) == (48 if public else 16)
+            assert bool(logits[1][:, :, 0].isnan().all()) == inject
+            queries = torch.cat([v[:, 1:, 1].flatten() for v in logits])
+            assert queries.isfinite().all()
+            queries.square().mean().backward()
+            grads = {n: t.grad for n, t in raw.named_parameters() if t.grad is not None}
+            assert grads and not [n for n, grad in grads.items() if not grad.isfinite().all()]
+            if train:
+                assert len(grads) == 182
+            return tuple(v[:, :, 1].detach() for v in logits), grads
+
+    clean = run(False)
+    torch.testing.assert_close(run(True), clean, atol=0, rtol=0)
+    if train:
+        run(True, checkpoint=True)
+
+
+@torch.no_grad()
+def test_rollout_singleton_engines_publish_projection_rejection():
+    class Refiner(torch.nn.Module):
+        def forward(self, x, prompt, online_state):
+            return x, None, x.mean((2, 3))
+
+    raw = tiny()
+    raw.qm_refiner = Refiner()
+    stream = g._Rollout(raw)
+    stream._prompt_ok = torch.ones(2, dtype=torch.bool)
+    x, p, _ = g.g62.procedural_batch(2, 64, 1, seed=8)
+    calls = []
+
+    def corrupt_second(module, args, out):
+        calls.append(out.shape[0])
+        if len(calls) == 2:
+            return torch.full_like(out, float("nan"))
+
+    with raw.decoder.iter_corr.s8_sem_proj.register_forward_hook(corrupt_second):
+        stream._tick(x[:, :1], p)
+    assert calls == [1, 1] and stream._prompt_ok.tolist() == [True, False]
+    stream.close()
+
+
+@pytest.mark.parametrize("k", [1, 2])
+@pytest.mark.parametrize("fault", ["mask", "projection"])
+def test_rollout_prompt_veto_survives_student_hook(k, fault):
+    x, p, y = g.g62.procedural_batch(1, 64, k, seed=8)
+    x, y = (t.repeat(1, 3, 1, 1, 1) for t in (x, y))
+    raw = tiny()
+    ema = []
+
+    def scrub(module, args, out):
+        out["occ_logits"] = out["occ_logits"].nan_to_num()
+
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), raw, rollout_chunks=3,
+            ema_callback=lambda: ema.append(True)) as bridge, raw.register_forward_hook(scrub):
+        opt = bridge.make_optimizer()
+
+        def update(prompt):
+            return bridge.train_step(x, prompt, target_masks=y, hard_gt_only=True, optimizer=opt)
+
+        assert not update(p)["step_vetoed"]
+        before = [t.detach().clone() for t in bridge.trainable.parameters()]
+        steps = {t: state["step"].clone() for t, state in opt.state.items()}
+        if fault == "mask":
+            bad = p.float().clone()
+            bad[0, -1, 0, 0] = float("nan")
+            row = update(bad)
+        else:
+            def corrupt(module, args, out):
+                bad = out.clone()
+                bad[-1, 0] = float("nan")
+                return bad
+
+            with raw.patch_embed.prompt_proj.register_forward_hook(corrupt):
+                row = update(p)
+        assert row["step_vetoed"] and row["grad_norm"].isfinite()
+        assert ema == [True] and steps and steps.keys() == opt.state.keys()
+        assert all(torch.equal(step, opt.state[t]["step"]) for t, step in steps.items())
+        assert all(torch.equal(t, prev) for t, prev in zip(bridge.trainable.parameters(), before, strict=True))
+
+
+@pytest.mark.parametrize("case", ["ignored", "inactive", "context", "active"])
+def test_rollout_prompt_pixel_validity(case):
+    k = 1 if case in ("ignored", "context") else 2
+    x, p, y = g.g62.procedural_batch(2, 64, k, seed=8)
+    x, y = (t.repeat(1, 3, 1, 1, 1) for t in (x, y))
+    p = p.float()
+    row, col = p[0, -1].nonzero()[0]
+    p[0, -1, row, col] = float("nan")
+    kwargs = {}
+    if case == "ignored":
+        ignore = torch.zeros_like(y[:, :, 0])
+        ignore[0, 0, row, col] = True
+        kwargs["ignore_pixel_mask"] = ignore
+        p = p[:, 0]
+        kwargs["valid_objects"] = torch.ones(2, dtype=torch.bool)
+    elif case == "inactive":
+        kwargs["valid_objects"] = torch.tensor([[True, False], [True, True]])
+    elif case == "context":
+        ctx = torch.ones(x.shape[:2], dtype=torch.bool)
+        ctx[0, 0] = False
+        kwargs["context_frame_mask"] = ctx
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), tiny(), rollout_chunks=3) as bridge:
+        opt = bridge.make_optimizer()
+        result = bridge.train_step(x, p, target_masks=y, hard_gt_only=True, optimizer=opt, **kwargs)
+        assert bool(result["step_vetoed"]) == (case == "active")
+        if case != "active":
+            assert result["loss"].isfinite() and result["grad_norm"] > 0 and opt.state
+
+
+@pytest.mark.parametrize("projection", ["corr_enc", "mid_to_corr", "s8_sem_proj", "s2"])
+def test_rollout_invalid_prompt_state_cpu(projection):
+    raw = (g._load_student(g._student(torch.device("cpu"), 64), g._S2_STUDENT).eval()
+           if projection == "s2" else _tiny_hyena())
+    x, p, _ = g.g62.procedural_batch(2, 64, 1, seed=8)
+    ref, stream = g._Rollout(raw), g._Rollout(raw)
+    # Seed the device-mask branch on CPU, including G28's bound checks.
+    stream._prompt_ok = torch.ones(2, dtype=torch.bool)
+    if projection == "s2":
+        ref._batch_objects = stream._batch_objects = lambda *args: True
+    target = dict(corr_enc=raw.corr_enc, s2=raw.corr_enc, mid_to_corr=raw.mid_corr_block.mid_to_corr,
+                  s8_sem_proj=raw.decoder.iter_corr.s8_sem_proj)[projection]
+
+    def corrupt(module, inputs, output):
+        bad = output.clone()
+        bad[0, 0] = float("nan")
+        return bad
+
+    def states(s):
+        for name in ("phi0_in", "phi_prev_in", "phi0_mid", "phi_prev_mid", "m0_2ch_in",
+                     "m0_2ch_mid", "_prompt_mask_t0", "_prompt_area_t", "qm_state", "qm_seed",
+                     "ic2_slots", "mid_occ", "mf_reliability", "last_quality"):
+            yield getattr(s, name, None)
+        for obj in (s.dec_state, s.motion_state, s.mf_state, s.bank, *s.gdn.values()):
+            if obj is not None:
+                for name, value in vars(obj).items():
+                    if torch.is_tensor(value) and name not in ("dense_out_buf", "scale_buf", "zdust_buf"):
+                        yield value
+        for values in s.kv.values():
+            yield from values
+        for state in s.hyena.values():
+            for value in (state.short_hist, state.h_ring):
+                yield value.reshape(len(value), 2, -1).transpose(0, 1)
+
+    for i in range(2):
+        frame = x[:, i:i+1]
+        with torch.no_grad():
+            expected = ref._tick(frame, p)
+        with ExitStack() as stack:
+            if projection == "s2":
+                stack.enter_context(torch.no_grad())
+            if not i:
+                stack.enter_context(target.register_forward_hook(corrupt))
+            out = stream._tick(frame, p)
+        assert stream._prompt_ok.tolist() == [False, True]
+        assert out["occ_logits"][0].isnan().all()
+        for key in ("mask_logits", "occ_logits"):
+            torch.testing.assert_close(out[key][1], expected[key][1], atol=0, rtol=0)
+        assert stream.dec_state.ic2_e_fg0 is not None and stream.dec_state.ic2_e_bg0 is not None
+        for t, clean in zip(states(stream), states(ref), strict=True):
+            if t is not None:
+                assert t.isfinite().all()
+                torch.testing.assert_close(t[1], clean[1], atol=0, rtol=0)
+    if projection == "s2":
+        assert stream.gdn and stream.qm_state is not None and stream.mf_state is not None
+    else:
+        out["mask_logits"][1].square().mean().backward()
+        assert all(t.grad.isfinite().all() for t in raw.parameters() if t.grad is not None)
+    stream.close()
+    ref.close()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA graph required")
+def test_static_rollout_prompt_veto_and_recovery_gpu():
+    device = torch.device("cuda")
+    if not g._sm103(device):
+        pytest.skip("SM103 rollout required")
+    raw = g._load_student(g._student(device, 512), g._S2_STUDENT).train()
+    weight = raw.blocks[0].mixer.short_conv_t.weight
+
+    class EMA:
+        def __init__(self):
+            self.value = weight.detach().clone()
+
+        @torch.no_grad()
+        def step_if(self, accepted):
+            self.value.copy_(torch.where(accepted, self.value.lerp(weight, .5), self.value))
+
+    ema = EMA()
+    teacher = g.g62.load_pr2i_frozen_soup_teacher(g.SOUP7, device)
+    with g.install_g65_stage3_train_accel(teacher, raw, rollout_chunks=3, ema_callback=ema) as b:
+        x, p, y = g.g62.procedural_batch(1, 512, 1, seed=7, device=device)
+        x, y = (t.repeat(1, 3, 1, 1, 1) for t in (x, y))
+        p = p.float()
+        opt = b.make_optimizer()
+
+        def update(prompt):
+            return b.train_step(x, prompt, target_masks=y, hard_gt_only=True, optimizer=opt)
+
+        for _ in range(g._SINGLE_WARMUP):
+            update(p)
+        bad = p.clone()
+        bad[0, 0, 0, 0] = float("nan")
+        plan = None
+        for prompt in (p, bad, p):
+            before = weight.detach().clone()
+            prev = ema.value.clone()
+            state = {k: t.clone() for k, t in opt.state[weight].items()}
+            row = update(prompt)
+            if plan is None:
+                plan = b._training_plan
+            assert isinstance(plan, g._StaticRollout) and plan is b._training_plan
+            assert bool(row["step_vetoed"]) == (prompt is bad)
+            assert ema.value.isfinite().all()
+            assert all(t.isfinite().all() for t in b.trainable.parameters())
+            if prompt is bad:
+                assert torch.equal(weight, before) and torch.equal(ema.value, prev)
+                assert all(torch.equal(t, opt.state[weight][k]) for k, t in state.items())
+            else:
+                assert opt.state[weight]["step"] == state["step"] + 1
+                assert not torch.equal(weight, before) and not torch.equal(ema.value, prev)
+                torch.testing.assert_close(ema.value, prev.lerp(weight.detach(), .5))
+        assert b.stats["train_replays"] == 3
 
 
 @torch.no_grad()
@@ -5365,6 +6283,225 @@ def test_benchmark_distractors_exercise_asymmetric_nonzero_loss():
             assert loss > 0 and torch.autograd.grad(loss, z)[0].any()
 
 
+def _churn_hyena_tables(hyena, device):
+    for w in range(2, 68):
+        hyena._w10_get_1d_dft_tables(w, w, 2*w, 0, device)
+        hyena._w10_get_cufft_bwd_phase(8, 2*w, 0, 0, device)
+    assert len(hyena._W10_DFT1D_TABLE_CACHE) == len(hyena._W10_PHASE_TABLE_CACHE) == 32
+    gc.collect()
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_student_hyena_reentrant_backward_tables(monkeypatch, legacy):
+    from second_opt.vos import hyena_nd as hyena
+
+    if legacy:
+        monkeypatch.delattr(g.g63a, "_hyena_table_hooks", raising=False)
+    g._verify()
+    dft, phase = {}, {}
+    monkeypatch.setattr(hyena, "_W10_DFT1D_TABLE_CACHE", dft)
+    monkeypatch.setattr(hyena, "_W10_PHASE_TABLE_CACHE", phase)
+    originals = {name: getattr(hyena, name) for name in g._HYENA_TABLE_CACHES}
+    device = torch.device("cpu")
+    owner = threading.get_ident()
+    pair = g._GraphPlans()
+    seen = []
+    workers = []
+
+    def forward_table():
+        return hyena._w10_get_1d_dft_tables(8, 15, 16, 7, device)
+
+    class Reentrant(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, x, depth, cold):
+            ctx.depth, ctx.cold = depth, cold
+            return x
+
+        @staticmethod
+        def backward(ctx, grad):
+            assert not torch.autograd.is_multithreading_enabled()
+            if ctx.depth:
+                with torch.enable_grad():
+                    Reentrant.apply(torch.ones((), requires_grad=True), ctx.depth-1, ctx.cold).backward()
+            else:
+                workers.append(threading.get_ident())
+                tables = forward_table(), hyena._w10_get_cufft_bwd_phase(8, 16, 1, 6 if ctx.cold else 7, device)
+                seen.extend(torch.utils._pytree.tree_leaves(tables))
+            return grad, None, None
+
+    def run(cold=False):
+        with g._autograd_table_owner():
+            assert not torch.autograd.is_multithreading_enabled()
+            forward_table()
+            # Exceed the engine's inline recursion limit to force a real CPU worker.
+            Reentrant.apply(torch.ones((), requires_grad=True), 70, cold).backward()
+
+    with torch.autograd.grad_mode.set_multithreading_enabled(True):
+        with g._record_hyena_tables(pair):
+            run()
+        assert torch.autograd.is_multithreading_enabled()
+        assert not torch._C._is_key_in_tls(g._TABLE_OWNER)
+        assert len(pair.hyena_tables) == 2
+        tables = g._ensure_warm_hyena_tables(pair)
+        pins = torch.utils._pytree.tree_leaves(tables)
+        assert len(pins) == 14
+        seen.clear()
+        dft.clear()
+        phase.clear()
+        with g._capture_hyena_tables(tables):
+            run()
+        assert torch.autograd.is_multithreading_enabled()
+        assert all(a is b for a, b in zip(seen, pins, strict=True))
+        with pytest.raises(RuntimeError, match="missing warmed Hyena table"), g._capture_hyena_tables(tables):
+            run(cold=True)
+        assert torch.autograd.is_multithreading_enabled()
+    assert not torch._C._is_key_in_tls(g._TABLE_OWNER)
+    assert len(workers) == 3 and owner not in workers
+    assert not dft and not phase
+    assert all(getattr(hyena, name) is getter for name, getter in originals.items())
+
+
+def test_student_hyena_table_cross_thread_teardown(monkeypatch):
+    from second_opt.vos import hyena_nd as hyena
+
+    cache = {}
+    monkeypatch.setattr(hyena, "_W10_DFT1D_TABLE_CACHE", cache)
+    originals = {name: getattr(hyena, name) for name in g._HYENA_TABLE_CACHES}
+    pair = g._GraphPlans()
+    refs = []
+
+    def state():
+        return torch.autograd.is_multithreading_enabled(), torch._C._is_key_in_tls(g._TABLE_OWNER)
+
+    def enter(stack, capture):
+        context = (g._capture_hyena_tables(g._ensure_warm_hyena_tables(pair)) if capture
+                   else g._record_hyena_tables(pair))
+        stack.enter_context(context)
+        table = hyena._w10_get_1d_dft_tables(8, 15, 16, 7, torch.device("cpu"))
+        refs.extend(weakref.ref(t) for t in torch.utils._pytree.tree_leaves(table) if torch.is_tensor(t))
+
+    with torch.autograd.grad_mode.set_multithreading_enabled(False), ThreadPoolExecutor(1) as pool:
+        assert pool.submit(state).result() == (True, False)
+        for capture in (False, True):
+            with ExitStack() as stack:
+                pool.submit(enter, stack, capture).result()
+                cache.clear()
+                if capture:
+                    assert refs and all(ref() is not None for ref in refs)
+            assert state() == (False, False)
+            assert pool.submit(state).result() == (True, False)
+            assert all(getattr(hyena, name) is getter for name, getter in originals.items())
+            assert refs and all(ref() is None for ref in refs)
+            refs.clear()
+
+
+def test_student_hyena_warmup_ignores_other_threads(monkeypatch):
+    from second_opt.vos import hyena_nd as hyena
+
+    for name in ("_W10_DFT1D_TABLE_CACHE", "_W10_PHASE_TABLE_CACHE"):
+        monkeypatch.setattr(hyena, name, {})
+    pair = g._GraphPlans()
+    device = torch.device("cpu")
+    with ThreadPoolExecutor(1) as pool, g._record_hyena_tables(pair):
+        hyena._w10_get_1d_dft_tables(8, 15, 16, 7, device)
+        hyena._w10_get_cufft_bwd_phase(8, 16, 1, 7, device)
+        pool.submit(_churn_hyena_tables, hyena, device).result()
+    assert len(pair.hyena_tables) == len(g._ensure_warm_hyena_tables(pair)) == 2
+
+
+@torch.no_grad()
+def test_static_rollout_rebuilds_evicted_warm_hyena_tables(monkeypatch):
+    from second_opt.vos import hyena_nd as hyena
+
+    # PR-2K calls the backward-phase cache _W10_PHASE_TABLE_CACHE.
+    dft, phase = {}, {}
+    monkeypatch.setattr(hyena, "_W10_DFT1D_TABLE_CACHE", dft)
+    monkeypatch.setattr(hyena, "_W10_PHASE_TABLE_CACHE", phase)
+    device = torch.device("cpu")
+    batch = _hard_batch(3)
+    refs = []
+
+    def warm(*args, **kwargs):
+        hyena._w10_get_1d_dft_tables(8, 15, 16, 7, device)
+        hyena._w10_get_cufft_bwd_phase(8, 16, 1, 7, device)
+        return torch.zeros(5)
+
+    @contextmanager
+    def capture(*args, **kwargs):
+        # Both entries must exist before CUDA recording starts.
+        tables = dft[8, 15, 16, 7, "cpu", None], phase[8, 16, 1, 7, "cpu", None]
+        refs.extend(weakref.ref(t) for t in torch.utils._pytree.tree_leaves(tables))
+        del tables
+        dft.clear()
+        phase.clear()
+        assert len(refs) == 14 and all(r() is not None for r in refs)
+        yield
+
+    def record(*args, **kwargs):
+        tables = (hyena._w10_get_1d_dft_tables(8, 15, 16, 7, device=device),
+                  hyena._w10_get_cufft_bwd_phase(8, 16, 1, 7, device))
+        assert all(r() is t for r, t in zip(refs, torch.utils._pytree.tree_leaves(tables), strict=True))
+        for getter in (hyena._w10_get_1d_dft_tables, hyena._w10_get_cufft_bwd_phase):
+            with pytest.raises(RuntimeError, match="missing warmed Hyena table during capture"):
+                getter(8, 16, 16, 0, device)
+        assert not dft and not phase
+        return torch.zeros(5)
+
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), tiny(), rollout_chunks=3) as b, \
+            patch.object(torch.cuda, "current_stream"), patch.object(torch.cuda, "synchronize"), \
+            patch.object(torch.cuda, "CUDAGraph"), patch.object(g, "_capture_training_graph", capture), \
+            patch.object(b, "_shared_pool"), patch.object(torch, "autocast"), \
+            patch.object(b, "_rollout_step", warm), patch.object(b, "_rollout", record):
+        b._rollout_graph = True
+        b._select_graph("hyena-warm")
+        warm()  # Exercise pre-existing hits on every warmup.
+        for _ in range(g._SINGLE_WARMUP):
+            b._update_on_stream(None, batch, None)
+        assert len(b._current.hyena_tables) == 2
+        _churn_hyena_tables(hyena, device)
+        assert (8, 15, 16, 7, "cpu", None) not in dft
+        assert (8, 16, 1, 7, "cpu", None) not in phase
+        b._current.training = plan = g._StaticRollout(b, batch)
+        assert all(any(r() is t for t in plan.pins) for r in refs)
+        b._drop_graph()
+        assert not plan.pins and all(r() is None for r in refs)
+
+
+@torch.no_grad()
+def test_static_rollout_pins_global_hyena_tables(monkeypatch):
+    from second_opt.vos import hyena_nd as hyena
+
+    for name in ("_W10_DFT1D_TABLE_CACHE", "_W10_PHASE_TABLE_CACHE"):
+        monkeypatch.setattr(hyena, name, {})
+    device = torch.device("cpu")
+    refs = []
+
+    def seed(w):
+        dft = hyena._w10_get_1d_dft_tables(w, 2*w-1, 2*w, w-1, device)
+        phase = hyena._w10_get_cufft_bwd_phase(8, 2*w, 1, w-1, device)
+        refs.extend(weakref.ref(t) for t in (*dft.values(), *phase))
+
+    def capture(*args, **kwargs):
+        # Unrelated workers may evict or populate global tables during capture.
+        with ThreadPoolExecutor(1) as pool:
+            pool.submit(_churn_hyena_tables, hyena, device).result()
+            pool.submit(seed, 8).result()
+        return torch.zeros(5)
+
+    batch = g._TrainBatch(*g.g62.procedural_batch(1, 64, 1, seed=23))
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), tiny(), rollout_chunks=4) as b, \
+            patch.object(torch.cuda, "current_stream"), patch.object(torch.cuda, "synchronize"), \
+            patch.object(torch.cuda, "CUDAGraph"), patch.object(g, "_capture_training_graph"), \
+            patch.object(b, "_shared_pool"), patch.object(torch, "autocast"), patch.object(b, "_rollout", capture):
+        seed(64)
+        b._select_graph("hyena-tables")
+        b._current.training = plan = g._StaticRollout(b, batch)
+        _churn_hyena_tables(hyena, device)
+        assert refs and all(r() is not None and any(r() is x for x in plan.pins) for r in refs)
+        b._drop_graph()
+        assert not plan.pins and all(r() is None for r in refs)
+
+
 @torch.no_grad()
 def test_static_rollout_pins_real_hyena_lru_and_rope_until_retirement():
     from second_opt.vos.hyena_nd import HyenaND3D
@@ -7237,3 +8374,48 @@ def test_native_sink_score_saturation_and_opposite_sign():
         spatial = -qm.absent_null_sink.view(1, 1, 1)
         out = g._sink_attention(qm, torch.ones_like(spatial), None, spatial, coarse)
         assert out.item() == (-39904. if dtype == torch.float16 else qm.absent_null_sink.item())
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_warm_g29_fft128_cold_cufft_plan_cache():
+    """Cold cuFFT 2D plan cache must survive G29 build_kf_hat_general inside CUDA graph capture."""
+    from types import SimpleNamespace
+
+    device, _ = g._gpu1()
+    torch.cuda.set_device(device)
+    g29 = g.g63a._providers().g29
+
+    class _StubMixer:
+        d_model = 2048
+        kernel_channels = 256
+        kernel_gen = object()
+
+    class _StubTeacher:
+        blocks = [SimpleNamespace(mixer=_StubMixer())]
+
+    with g29._LOCK:
+        g29._drain_dead_eval_kf_locked()
+        side_before = len(g29._EVAL_KF_TC_SIDE)
+        stat_before = g29.G29_STATS.get("tc_fft_n128_eval", 0)
+
+    torch.backends.cuda.cufft_plan_cache[device.index].clear()
+    stream = torch.cuda.Stream(device=device)
+    with torch.cuda.stream(stream):
+        pins = g._warm_g29_fft128(_StubTeacher(), device)
+        assert pins and all(torch.is_tensor(t) for t in pins)
+        assert torch.backends.cuda.cufft_plan_cache[device.index].size > 0
+        k_in = torch.randn((1, 256, 127, 127), device=device, dtype=torch.bfloat16)
+        x_in = torch.randn((1, 1, 2048, 64, 64), device=device, dtype=torch.bfloat16)
+        sc_in = torch.ones((2048,), device=device, dtype=torch.bfloat16)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            kfh, sg = g29.build_kf_hat_general(k_in, 63, 63, 128)
+            y = g29.g29_hyena_tc_fft_eval_fwd_op(x_in, kfh, sg, sc_in, 128)
+        graph.replay()
+        torch.cuda.synchronize(device)
+        assert y.isfinite().all()
+
+    with g29._LOCK:
+        g29._drain_dead_eval_kf_locked()
+        assert len(g29._EVAL_KF_TC_SIDE) == side_before
+        g29.G29_STATS["tc_fft_n128_eval"] = stat_before

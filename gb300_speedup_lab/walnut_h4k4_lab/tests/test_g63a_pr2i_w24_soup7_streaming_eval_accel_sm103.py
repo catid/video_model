@@ -224,12 +224,20 @@ def test_mask_iou_and_fp8_measurements():
 def test_hygiene_clean_tracked_checkout(monkeypatch, tmp_path):
     import subprocess
 
+    # Isolate all roots inspected by _hygiene, including the source
+    # checkout, which can be shared with unrelated Python processes.
+    repo = tmp_path / "repo"
+    src = tmp_path / "src"
+    repo.mkdir()
+    src.mkdir()
+    monkeypatch.setattr(g, "_source", lambda: src)
+
     def git(*args):
         return subprocess.check_output(["git", "-c", "user.name=Test", "-c", "user.email=test@example.org",
-                                        *args], cwd=tmp_path, text=True)
+                                        *args], cwd=repo, text=True)
 
-    module = tmp_path / g._MODULE.name
-    tests = tmp_path / "tests" / ("test_" + module.name)
+    module = repo / g._MODULE.name
+    tests = repo / "tests" / ("test_" + module.name)
     tests.parent.mkdir()
     module.write_text(g._MODULE.read_text())
     tests.write_text(Path(__file__).read_text())
@@ -238,7 +246,7 @@ def test_hygiene_clean_tracked_checkout(monkeypatch, tmp_path):
     git("commit", "-qm", "fixture")
     assert len(git("ls-files").splitlines()) == 2
     monkeypatch.setattr(g, "_MODULE", module)
-    monkeypatch.setattr(g, "_REPO", tmp_path)
+    monkeypatch.setattr(g, "_REPO", repo)
     monkeypatch.setattr(g, "_WORK", tmp_path / "work")
     assert not g._hygiene()["git_diff"]
     tests.write_text("import unexpected_package")
@@ -249,13 +257,14 @@ def test_hygiene_clean_tracked_checkout(monkeypatch, tmp_path):
     with pytest.raises(RuntimeError, match="unexpected_package"):
         g._hygiene()
     git("checkout", "-q", "HEAD~1")
-    stale = tmp_path / "stale.pyc"
-    stale.touch()
-    try:
-        with pytest.raises(RuntimeError, match="stale.pyc"):
-            g._hygiene()
-    finally:
-        stale.unlink()
+    for root in (repo, src):
+        stale = root / "stale.pyc"
+        stale.touch()
+        try:
+            with pytest.raises(RuntimeError, match="stale.pyc"):
+                g._hygiene()
+        finally:
+            stale.unlink()
 
 
 def test_release_report_if_present(upstream):
@@ -1633,3 +1642,497 @@ def test_spread_v2_1000_frame_bitwise_logits(upstream, device, dtype):
                 assert peak == 0.0166015625
     finally:
         torch.set_num_threads(threads)
+
+
+@pytest.mark.parametrize("mode,option,enabled", [
+    ("bf16_exact", "auto", False), ("bf16_hyena", "auto", True), ("fp8_fast", "auto", True),
+    ("bf16_exact", True, True), ("fp8_fast", False, False),
+])
+def test_objbank_suffix_policy(upstream, mode, option, enabled, monkeypatch):
+    from types import SimpleNamespace
+    from second_opt.vos.graft_harness import suppress_carry_staging_guard
+
+    _, models = upstream
+    model = tiny(models, "decoder_compic2")
+    model.decoder.iter_corr.ic2_causal_proto = True
+    originals = {m: vars(m).get("forward") for m in model.modules()}
+    kwargs = dict(mode=mode, enable_triton_objbank=True, enable_objbank_suffix=option)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda device: SimpleNamespace(cuda_stream=1))
+    x = torch.randn(2, 6, 3, 64, 64)
+    pm = torch.ones(2, 1, 64, 64)
+    with g.install_pr2i_w24_streaming_eval_accel(model, **kwargs) as lease, torch.inference_mode():
+        assert lease.stats()["enable_objbank_suffix"] is enabled
+        assert lease.state._ready(x)
+        with g.install_pr2i_w24_streaming_eval_accel(model, **dict(kwargs, enable_objbank_suffix=enabled)) as nested:
+            assert nested.state is lease.state
+        with pytest.raises(ValueError, match="conflicting G71-C"):
+            g.install_pr2i_w24_streaming_eval_accel(model, **dict(kwargs, enable_objbank_suffix=not enabled))
+        cache = model.encode_rgb_stem_2d(x, include_f2=False)
+        call = dict(query_only_last_n=4, cached_rgb_stem=cache, update_objbank_state=True, return_occ_diag=True)
+        out = lease.state.run_model(x, pm, lease.state.counters, **call)
+        assert lease.stats()["objbank_suffix_calls"] == int(enabled)
+        assert out["objbank_aux"]["dec"]["writer_tok"].shape[:2] == (2, 4 if enabled else 6)
+        state = out["objbank_next_state"]
+        assert (state.global_frame_step == 4).all()
+        with suppress_carry_staging_guard():
+            held = lease.state.run_model(x, pm, lease.state.counters, objbank_state=state, **call)
+        assert lease.stats()["objbank_suffix_calls"] == 2 * int(enabled)
+        assert (held["objbank_next_state"].global_frame_step == 4).all()
+    assert lease.stats()["enable_objbank_suffix"] is enabled
+    for mod, orig in originals.items():
+        assert vars(mod).get("forward") is orig
+
+
+@pytest.mark.parametrize("value", [0, 1, None, "on", [], object()])
+def test_objbank_suffix_validation(value):
+    install = g.install_pr2i_w24_streaming_eval_accel
+    with pytest.raises((TypeError, ValueError), match="enable_objbank_suffix"):
+        install(enable_objbank_suffix=value)
+
+
+@pytest.mark.parametrize("triton,g1", [(False, True), (True, False)])
+def test_objbank_suffix_requires_writer_and_g1(triton, g1):
+    with pytest.raises(ValueError, match="enable_objbank_suffix requires enable_triton_objbank=True "
+                                         "and enable_g1_streaming=True"):
+        g.install_pr2i_w24_streaming_eval_accel(enable_objbank_suffix=True, enable_triton_objbank=triton,
+                                                enable_g1_streaming=g1)
+
+
+@pytest.mark.parametrize("mode", ["decoder_compic2", "pos_drm_presence"])
+def test_objbank_suffix_cache_key(upstream, monkeypatch, mode):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    from second_opt.vos import object_bank_v1 as bank
+
+    _, models = upstream
+    model = tiny(models, mode)
+    model.decoder.iter_corr.ic2_causal_proto = True
+    monkeypatch.setattr(g, "_cuda_eval", lambda frames: True)
+    monkeypatch.setattr(torch.cuda, "device", lambda device: nullcontext())
+    x = torch.empty(2, 24, 3, 1024, 1024, device="meta")
+    pm = torch.empty(2, 1, 1024, 1024, device="meta")
+    stem_calls = []
+
+    def encode(frames):
+        stem_calls.append(frames.shape)
+        return frames.flatten(0, 1)
+
+    def capture(*args):
+        return SimpleNamespace(calls={}, replay=lambda inputs: "f2_rgb" in inputs)
+
+    monkeypatch.setattr(model.stem, "encode_s2_only", encode)
+    with g.install_pr2i_w24_streaming_eval_accel(model, mode="fp8_fast", max_graphs=5, enable_triton_objbank=True) as lease:
+        monkeypatch.setattr(lease.state, "eligible", lambda: True)
+        monkeypatch.setattr(lease.state, "_signature", lambda device: ())
+        monkeypatch.setattr(lease.state, "_capture", capture)
+        cached = {}
+        kw = dict(query_only_last_n=4, update_objbank_state=True, cached_rgb_stem=cached,
+                  objbank_state=bank.make_empty_object_bank_state(2, mode=mode, device="meta"))
+        with torch.inference_mode():
+            assert model(x, pm, **kw)
+            assert cached == {}
+            assert model(x, pm, **dict(kw, cached_rgb_stem=dict(f2_rgb=x[:, -4:].contiguous())))
+            assert lease.stats()["graph_hits"] == 1
+            assert not model(x, pm, objbank_update_last_n=2, **kw)
+            assert model(x, pm, objbank_update_last_n=4, **kw)
+            assert model(x, pm, objbank_update_last_n=2, **dict(kw, update_objbank_state=False))
+        assert stem_calls == [(2, 4, 3, 1024, 1024)] * 3
+        with torch.inference_mode():
+            model.decoder.iter_corr.ic2_causal_proto = False
+            if mode == "decoder_compic2":
+                assert not model(x, pm, **kw)
+                assert len(stem_calls) == 3
+            else:
+                assert model(x, pm, **kw)
+                assert len(stem_calls) == 4
+            assert lease.stats()["graph_hits"] == 1
+
+
+def _emulate_capture(model, monkeypatch):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    state = g._RGBWindows(model)
+    state.stages.clear()
+    state.capture_stream = SimpleNamespace(wait_stream=lambda _: None, synchronize=lambda: None)
+    monkeypatch.setattr(torch.cuda, "CUDAGraph", object)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda: None)
+    monkeypatch.setattr(torch.cuda, "stream", lambda stream: nullcontext())
+    monkeypatch.setattr(torch.cuda, "graph", lambda *args, **kw: nullcontext())
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+    monkeypatch.setattr(torch, "autocast", lambda *args, **kw: nullcontext())
+    monkeypatch.setattr(g, "_engines", lambda *args, **kw: nullcontext())
+    return state
+
+
+def _wave10_refs(table):
+    # Pack and unpack kernels in _w10_launch_toeplitz_fwd_from_khat.
+    return [weakref.ref(table[k]) for k in ("Wr_re", "Wr_im", "IWr_re", "IWr_im")]
+
+
+def _churn_wave10(get_tables, device):
+    for crop in range(66):
+        get_tables(8, 1, 80, crop, device)
+
+
+@pytest.mark.parametrize("evict_before_capture", [False, True])
+def test_replay_pins_wave10_tables(upstream, monkeypatch, evict_before_capture):
+    from second_opt.vos import hyena_nd as hyena
+
+    state = _emulate_capture(tiny(upstream[1]), monkeypatch)
+    device = torch.device("cpu")
+    monkeypatch.setattr(hyena, "_W10_DFT1D_TABLE_CACHE", {})
+    original = hyena._w10_get_1d_dft_tables
+    refs = []
+
+    def run(*args, **kw):
+        table = hyena._w10_get_1d_dft_tables(48, 1, 96, 47, device)
+        if state.capturing:
+            assert all(a() is b() for a, b in zip(refs, _wave10_refs(table), strict=True))
+        else:
+            refs.extend(_wave10_refs(table))
+            if evict_before_capture:
+                _churn_wave10(original, device)
+        return {}
+
+    monkeypatch.setattr(state, "run_model", run)
+    inputs = dict(rgb=torch.zeros(1, 1, 3, 768, 768), prompt=torch.zeros(1, 1, 768, 768))
+    state.graphs["test"] = g._Replay(state, inputs, g._Call(1, False, False, None), True)
+    assert hyena._w10_get_1d_dft_tables is original
+    _churn_wave10(original, device)
+    assert not any(key[0] == 48 for key in hyena._W10_DFT1D_TABLE_CACHE)
+    assert len(refs) == 4 and all(ref() is not None for ref in refs)
+    state._reset_graphs()
+    assert all(ref() is None for ref in refs)
+
+
+@pytest.mark.parametrize("other_thread", [False, True])
+def test_teacher_exits_before_student_table_hooks(upstream, monkeypatch, other_thread):
+    from concurrent.futures import ThreadPoolExecutor
+    from contextlib import ExitStack
+    from gb300_speedup_lab.walnut_h4k4_lab import g65_pr2i_g62_stage3_train_accel_sm103 as student
+    from second_opt.vos import hyena_nd as hyena
+
+    state = _emulate_capture(tiny(upstream[1]), monkeypatch)
+    monkeypatch.setattr(hyena, "_W10_DFT1D_TABLE_CACHE", {})
+    originals = {name: getattr(hyena, name) for name in student._HYENA_TABLE_CACHES}
+    refs = []
+    pair = student._GraphPlans()
+    device = torch.device("cpu")
+    with ThreadPoolExecutor(1) as pool, ExitStack() as stack:
+        def enter_student():
+            stack.enter_context(student._record_hyena_tables(pair))
+            hyena._w10_get_1d_dft_tables(8, 1, 16, 7, device)
+
+        def run(*args, **kw):
+            table = hyena._w10_get_1d_dft_tables(48, 1, 96, 47, device)
+            if state.capturing:
+                if other_thread:
+                    pool.submit(enter_student).result()
+                else:
+                    enter_student()
+            else:
+                refs.extend(_wave10_refs(table))
+            return {}
+
+        monkeypatch.setattr(state, "run_model", run)
+        inputs = dict(rgb=torch.zeros(1, 1, 3, 768, 768), prompt=torch.zeros(1, 1, 768, 768))
+        state.graphs["test"] = g._Replay(state, inputs, g._Call(1, False, False, None), True)
+        hyena._W10_DFT1D_TABLE_CACHE.clear()
+        assert len(refs) == 4 and all(r() is not None for r in refs)
+        state._reset_graphs()
+        assert all(r() is None for r in refs)
+    assert len(pair.hyena_tables) == 1
+    assert all(getattr(hyena, name) is getter for name, getter in originals.items())
+
+
+@pytest.mark.parametrize("failure", [None, "warmup", "capture"])
+def test_replay_restores_teacher_diagnostics(upstream, monkeypatch, failure):
+    from contextlib import nullcontext
+
+    model = tiny(upstream[1])
+    mid = model.mid_corr_block
+    old = model._last_mid_tap = torch.ones(1)
+    prior = mid._pre_occ_last = torch.ones(1)
+    if hasattr(mid, "_last_mid_delta_x"):
+        del mid._last_mid_delta_x
+    state = _emulate_capture(model, monkeypatch)
+
+    def run(*args, **kw):
+        phase = "capture" if state.capturing else "warmup"
+        model._last_mid_tap = torch.zeros(1)
+        mid._last_mid_delta_x = torch.zeros(1)
+        mid._pre_occ_last = torch.zeros(1)
+        if phase == failure:
+            raise RuntimeError(phase)
+        return {}
+
+    monkeypatch.setattr(state, "run_model", run)
+    inputs = dict(rgb=torch.zeros(1, 4, 3, 64, 64), prompt=torch.zeros(1, 1, 64, 64))
+    with pytest.raises(RuntimeError, match=failure) if failure else nullcontext():
+        state.graphs["test"] = g._Replay(state, inputs, g._Call(1, False, False, None), True)
+    assert not state.capturing
+    assert model._last_mid_tap is old and mid._pre_occ_last is prior
+    assert not hasattr(mid, "_last_mid_delta_x")
+    state._reset_graphs()
+    assert model._last_mid_tap is mid._pre_occ_last is None
+
+
+def test_extension_failure_still_restores_every_forward(upstream):
+    _, models = upstream
+    model = tiny(models, "decoder_compic2")
+    original = {m: vars(m).get("forward") for m in model.modules()}
+    opts = dict(enable_triton_objbank=True, enable_objbank_suffix=True)
+    lease = g.install_pr2i_w24_streaming_eval_accel(model, **opts)
+    state = lease.state
+    assert len(state.slots) > 2
+    state.views.append(object())
+    state.graphs["test"] = object()
+    mid = model.mid_corr_block
+    model._last_mid_tap = mid._last_mid_delta_x = mid._pre_occ_last = torch.ones(1)
+
+    def fail():
+        raise RuntimeError("extension teardown failed")
+
+    state.extensions.callback(fail)
+    with pytest.raises(RuntimeError, match="extension teardown failed"):
+        lease.close()
+    assert lease.closed and not state.slots and not state.graphs and not state.views
+    assert model._last_mid_tap is mid._last_mid_delta_x is mid._pre_occ_last is None
+    for module, before in original.items():
+        assert vars(module).get("forward") is before
+    with g.install_pr2i_w24_streaming_eval_accel(model, **opts):
+        pass
+
+
+def test_batched_objbank_init_reserves_steady_state_graph(upstream, monkeypatch):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    from second_opt.vos import object_bank_v1 as bank
+
+    _, models = upstream
+    model = tiny(models, "pos_bank")
+    monkeypatch.setattr(g, "_cuda_eval", lambda frames: True)
+    monkeypatch.setattr(torch.cuda, "device", lambda device: nullcontext())
+    x = torch.empty(2, 24, 3, 1024, 1024, device="meta")
+    pm = torch.empty(2, 1, 1024, 1024, device="meta")
+    carry = bank.make_empty_object_bank_state(2, mode="pos_bank", device="meta")
+    kw = dict(query_only_last_n=4, update_objbank_state=True, cached_rgb_stem={})
+    with g.install_pr2i_w24_streaming_eval_accel(
+            model, max_graphs=1, enable_triton_objbank=True) as lease, torch.inference_mode():
+        state = lease.state
+        monkeypatch.setattr(state, "eligible", lambda: True)
+        monkeypatch.setattr(state, "_signature", lambda device: ())
+        monkeypatch.setattr(g, "_engines", lambda *args, **kw: nullcontext())
+        monkeypatch.setattr(state, "run_model", lambda *args, **kw: "eager")
+
+        def capture(inputs, *args):
+            assert "bank.global_frame_step" in inputs
+            state.graph_bytes = int(45.37 * 2**30)
+            state.counters["captures"] += 1
+            return SimpleNamespace(calls={}, replay=lambda inputs: "steady")
+
+        monkeypatch.setattr(state, "_capture", capture)
+        assert model(x, pm, **kw) == "eager"
+        assert not state.graphs and not state.graph_bytes
+        for _ in range(3):
+            assert model(x, pm, objbank_state=carry, **kw) == "steady"
+        stats = lease.stats()
+        assert stats["objbank_init_skips"] == stats["eager_fallback_calls"] == 1
+        assert stats["captures"] == stats["retained_graphs"] == 1
+        assert stats["graph_cap_hits"] == 0 and stats["graph_hits"] == 2
+    for opts in (dict(allow_cuda_graphs=True), dict(max_graph_vram_gib=None)):
+        with g.install_pr2i_w24_streaming_eval_accel(model, enable_triton_objbank=True, **opts) as lease:
+            assert lease.state._can_capture(dict(rgb=x), update=True)
+
+
+def test_auto_suffix_disabled_without_g1(upstream):
+    _, models = upstream
+    model = tiny(models, "pos_drm_presence")
+    with g.install_pr2i_w24_streaming_eval_accel(
+            model, mode="fp8_fast", enable_g1_streaming=False, enable_triton_objbank=True) as lease:
+        assert not lease.stats()["enable_objbank_suffix"]
+        assert lease.stats()["objbank_suffix_calls"] == 0
+
+
+def _soup_suffix_teacher(soup, monkeypatch, mode):
+    from second_opt.vos import object_bank_v1 as bank
+
+    _, model = soup
+    mid, decoder, cfg = model.mid_corr_block, model.decoder, model.config
+    # Install only the missing ObjectBank branches on the shared Soup7 EMA.
+    # Keep parameters outside inference_mode for graph signature tracking.
+    branch = bank.build_mid_object_bank(cfg.d_model, mode=mode, objbank_v11_gates=True)
+    head = bank.build_decoder_object_bank(d_model=cfg.d_model, dec_dim=cfg.dec_dim,
+                                          d4=max(64, cfg.dec_dim // 2), mode=mode)
+    if branch is not None:
+        monkeypatch.delitem(vars(mid), "objbank_mid")
+        monkeypatch.setitem(mid._modules, "objbank_mid", branch.cuda().eval())
+    monkeypatch.delitem(vars(decoder), "objbank_dec")
+    monkeypatch.setitem(decoder._modules, "objbank_dec", head.cuda().eval())
+    for target in (mid, decoder, cfg):
+        monkeypatch.setattr(target, "objbank_mode", mode)
+    monkeypatch.setattr(cfg, "objbank_v11_gates", True)
+    monkeypatch.setattr(decoder.iter_corr, "ic2_causal_proto", True)
+    return model
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="GB300 integration")
+@pytest.mark.parametrize("mode", ["pos_drm_presence", "decoder_compic2"])
+def test_soup_suffix_wave10_cache_churn(soup, monkeypatch, mode):
+    from second_opt.vos import hyena_nd as hyena
+
+    model = _soup_suffix_teacher(soup, monkeypatch, mode)
+    opts = dict(enable_triton_objbank=True, enable_objbank_suffix=True)
+    with torch.inference_mode(), torch.autocast("cuda", dtype=torch.bfloat16):
+        x = torch.rand(2, 24, 3, 768, 768, device="cuda")
+        pm = torch.zeros(2, 1, 768, 768, device="cuda")
+        pm[:, :, 100:300, 200:400] = 1
+        kw = dict(query_only_last_n=4, update_objbank_state=True, return_occ_diag=True,
+                  cached_rgb_stem=model.encode_rgb_stem_2d(x, include_f2=False))
+        with g.install_pr2i_w24_streaming_eval_accel(model, allow_cuda_graphs=False, **opts):
+            kw["objbank_state"] = model(x, pm, **kw)["objbank_next_state"]
+            expected = model(x, pm.flip(-1), **kw)
+
+        cache = {}
+        monkeypatch.setattr(hyena, "_W10_DFT1D_TABLE_CACHE", cache)
+        with g.install_pr2i_w24_streaming_eval_accel(model, **opts) as lease:
+            model(x, pm, **kw)
+            assert lease.stats()["captures"] == 1
+            key, = (k for k in cache if k[:2] == (48, 1))
+            refs = _wave10_refs(cache[key])
+            _churn_wave10(hyena._w10_get_1d_dft_tables, x.device)
+            assert key not in cache and all(ref() is not None for ref in refs)
+            actual = model(x, pm.flip(-1), **kw)
+            assert lease.stats()["graph_hits"] == 1 and lease.stats()["objbank_suffix_calls"] == 2
+            for out in (expected, actual):
+                out["objbank_next_state"] = vars(out["objbank_next_state"])
+            ref, spec = torch.utils._pytree.tree_flatten(expected)
+            got, got_spec = torch.utils._pytree.tree_flatten(actual)
+            assert spec == got_spec
+            for a, b in zip(ref, got, strict=True):
+                if torch.is_tensor(a):
+                    assert a.dtype == b.dtype and a.shape == b.shape
+                    assert torch.equal(a.contiguous().reshape(-1).view(torch.uint8),
+                                       b.contiguous().reshape(-1).view(torch.uint8))
+                else:
+                    assert a == b
+            lease.state._reset_graphs()
+            assert all(ref() is None for ref in refs)
+
+
+@pytest.mark.parametrize("mode", ["pos_drm_presence", "decoder_compic2"])
+def test_g71c_soup_suffix_graph(soup, monkeypatch, mode):
+    """Batched W24 initialization, changing carry and two real graph signatures."""
+    from second_opt.vos.graft_harness import suppress_carry_staging_guard
+
+    model = _soup_suffix_teacher(soup, monkeypatch, mode)
+    mid = model.mid_corr_block
+
+    with torch.inference_mode(), torch.autocast("cuda", dtype=torch.bfloat16):
+        x = torch.rand(2, 24, 3, 768, 768, device="cuda")
+        pm = torch.zeros(2, 1, 768, 768, device="cuda")
+        pm[0, :, 100:300, 200:400] = 1
+        pm[1, :, 200:500, 100:300] = 1
+        kw = dict(query_only_last_n=4, update_objbank_state=True, return_occ_diag=True,
+                  cached_rgb_stem=model.encode_rgb_stem_2d(x, include_f2=False))
+        with g.install_pr2i_w24_streaming_eval_accel(
+                model, enable_triton_objbank=True, enable_objbank_suffix=True) as lease:
+            state = model(x, pm, **kw)["objbank_next_state"]
+            assert lease.stats()["captures"] == 0
+            assert lease.stats()["objbank_init_skips"] == 1
+            assert (state.global_frame_step == 4).all()
+            # The initialization call published eager diagnostics. Capture
+            # must restore these pointers before the next signature is built.
+            tap, delta = model._last_mid_tap, mid._last_mid_delta_x
+            first = model(x, pm, objbank_state=state, **kw)
+            carry = first["objbank_next_state"]
+            saved = {k: first[k].clone() for k in ("mask_logits", "occ_logits", "pre_occ_logits", "pre_occ_logit")}
+            aux_key = "presence_hidden" if mode == "pos_drm_presence" else "writer_tok"
+            aux = first["objbank_aux"]["dec"][aux_key]
+            assert aux.shape[:2] == (2, 4)
+            saved_aux = aux.clone()
+            with suppress_carry_staging_guard():
+                held = model(x, pm, objbank_state=carry, **kw)
+            assert (held["objbank_next_state"].global_frame_step == 8).all()
+            assert model._last_mid_tap is tap and mid._last_mid_delta_x is delta
+            assert mid._pre_occ_last is None
+
+            pm.zero_()
+            pm[:, :, 300:500, 400:600] = 1
+            prior_debug = torch.cuda.get_sync_debug_mode()
+            try:
+                torch.cuda.set_sync_debug_mode("error")
+                second = model(x, pm, objbank_state=carry, **kw)
+                with suppress_carry_staging_guard():
+                    frozen = model(x, pm, objbank_state=second["objbank_next_state"], **kw)
+            finally:
+                torch.cuda.set_sync_debug_mode(prior_debug)
+            assert (carry.global_frame_step == 8).all()
+            assert (second["objbank_next_state"].global_frame_step == 12).all()
+            assert (frozen["objbank_next_state"].global_frame_step == 12).all()
+            assert (held["objbank_next_state"].global_frame_step == 8).all()
+            for key, value in saved.items():
+                assert first[key].data_ptr() != second[key].data_ptr()
+                torch.testing.assert_close(first[key], value, rtol=0, atol=0)
+            torch.testing.assert_close(aux, saved_aux, rtol=0, atol=0)
+            assert not torch.equal(first["mask_logits"], second["mask_logits"])
+            stats = lease.stats()
+            assert stats["captures"] == stats["retained_graphs"] == stats["graph_hits"] == 2
+            assert stats["replays"] == 4 and stats["objbank_suffix_calls"] == 5
+            assert stats["graph_cap_hits"] == 0 and stats["eager_fallback_calls"] == 1
+            assert 0 < stats["peak_graph_vram_gib"] <= stats["max_graph_vram_gib"]
+            pool = lease.state.graph_pool
+        assert lease.stats()["retained_graphs"] == 0
+        assert model._last_mid_tap is mid._last_mid_delta_x is mid._pre_occ_last is None
+        segments = torch.cuda.memory_snapshot(mempool_id=pool, include_traces=False)
+        assert sum(segment["allocated_size"] for segment in segments) == 0
+
+
+@torch.inference_mode()
+def test_suffix_s2_fallback_encodes_once(upstream, monkeypatch):
+    """Run the actual pinned pre-trunk and decoder behind CPU dispatch stubs."""
+    from contextlib import nullcontext
+
+    _, models = upstream
+    model = tiny(models, "decoder_compic2")
+    x = torch.randn(1, 3, 3, 768, 768)
+    prompt = torch.ones(1, 1, 768, 768)
+    cache = model.encode_rgb_stem_2d(x, include_f2=False)
+    lengths = []
+    encode = model.stem.encode_s2_only
+
+    def record(frames):
+        lengths.append(frames.size(1))
+        return encode(frames)
+
+    monkeypatch.setattr(model.stem, "encode_s2_only", record)
+    monkeypatch.setattr(g, "_cuda_eval", lambda frames: True)
+    monkeypatch.setattr(torch.cuda, "device", lambda device: nullcontext())
+    monkeypatch.setattr(g, "_engines", lambda *args, **kw: nullcontext())
+    with g.install_pr2i_w24_streaming_eval_accel(
+            model, enable_triton_objbank=True, enable_objbank_suffix=True, allow_cuda_graphs=False) as lease:
+        monkeypatch.setattr(lease.state, "eligible", lambda: True)
+        monkeypatch.setattr(lease.state, "_signature", lambda device: ())
+        for causal, available, expected in ((False, True, 3), (True, False, 3), (True, True, 1)):
+            model.decoder.iter_corr.ic2_causal_proto = causal
+            monkeypatch.setattr(model, "_g1_a_to_h_enabled", available, raising=False)
+            lengths.clear()
+            out = model(x, prompt, query_only_last_n=1, cached_rgb_stem=cache)
+            assert lengths == [expected]
+            assert out["objbank_aux"]["dec"]["writer_tok"].size(1) == expected
+            assert "f2_rgb" not in cache
+            assert lease.stats()["objbank_suffix_calls"] == int(expected == 1)
+
+
+def test_unattached_sync_debug_bypasses_host_comparisons(upstream, monkeypatch):
+    _, models = upstream
+    model = tiny(models, "pos_bank")
+    x = torch.empty(1, 4, 3, 768, 768, device="meta")
+    pm = torch.empty(1, 1, 768, 768, device="meta")
+    monkeypatch.setattr(g, "_cuda_eval", lambda frames: True)
+    monkeypatch.setattr(torch.cuda, "get_sync_debug_mode", lambda: 2)
+    monkeypatch.setattr(type(model.stem), "forward", lambda *args: "uncached")
+    with g.install_pr2i_w24_streaming_eval_accel(model, enable_triton_objbank=True) as lease:
+        monkeypatch.setattr(lease.state, "_ready", lambda frames: pytest.fail("host weight comparison"))
+        assert model.stem(x, pm) == "uncached"
