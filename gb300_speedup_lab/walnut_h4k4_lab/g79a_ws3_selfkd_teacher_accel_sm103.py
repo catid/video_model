@@ -280,6 +280,7 @@ def _batch_step(batch, size, cap, cuda_graph):
 
 
 def _chunked(run, inputs, step):
+    # Slice clips only. The prompt's K siblings jointly determine one trunk feature.
     batch = inputs[0].size(0)
     if step == batch:
         return run(inputs)
@@ -551,10 +552,13 @@ class _Plan:
 
 
 def _supported_inputs(frames, prompt, valid):
-    if (not torch.is_tensor(frames) or frames.ndim != 5 or not frames.is_floating_point()
+    # Capture and replay require dense, rectangular inputs for contiguous() and copy_().
+    if (not torch.is_tensor(frames) or frames.layout != torch.strided or frames.is_nested
+            or frames.ndim != 5 or not frames.is_floating_point()
             or frames.size(0) < 1 or frames.size(1) < 1 or frames.size(2) != 3
             or frames.size(-1) != frames.size(-2) or frames.size(-1) not in (512, 1024)
-            or not torch.is_tensor(prompt) or prompt.ndim not in (3, 4)
+            or not torch.is_tensor(prompt) or prompt.layout != torch.strided or prompt.is_nested
+            or prompt.ndim not in (3, 4)
             or prompt.size(0) != frames.size(0) or prompt.shape[-2:] != frames.shape[-2:]
             or not (prompt.is_floating_point() or prompt.dtype == torch.bool)
             or prompt.device != frames.device):
@@ -563,7 +567,8 @@ def _supported_inputs(frames, prompt, valid):
     # indexes objects, not batches, so it cannot be sliced by _chunked.
     k = prompt.size(1) if prompt.ndim == 4 else 1
     return k > 0 and (valid is None or (
-        torch.is_tensor(valid) and valid.dtype == torch.bool and valid.device == frames.device
+        torch.is_tensor(valid) and valid.layout == torch.strided and not valid.is_nested
+        and valid.dtype == torch.bool and valid.device == frames.device
         and valid.shape == (frames.size(0), k)))
 
 

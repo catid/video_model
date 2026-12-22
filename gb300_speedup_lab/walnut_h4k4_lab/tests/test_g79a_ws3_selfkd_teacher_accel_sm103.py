@@ -23,8 +23,13 @@ from second_opt.vos.self_kd import SelfKDConfig, SelfKDTeacherHandle, _DecoderTa
 from gb300_speedup_lab.walnut_h4k4_lab import g79a_ws3_selfkd_teacher_accel_sm103 as g
 
 install = g.install_g79a_ws3_selfkd_teacher_accel
-CUDA_SM103 = torch.cuda.is_available() and torch.cuda.get_device_capability() == (10, 3)
-sm103 = pytest.mark.skipif(not CUDA_SM103, reason="requires live SM103")
+
+
+def _is_sm103():
+    return torch.cuda.is_available() and torch.cuda.get_device_capability() == (10, 3)
+
+
+sm103 = pytest.mark.skipif(not _is_sm103(), reason="requires live SM103")
 
 
 class Decoder(nn.Module):
@@ -336,6 +341,171 @@ def test_chunks(batch, cap, size, graph, step):
     tap.close()
 
 
+# G80-A: keep all K prompts together through the shared trunk and decoder tap.
+@pytest.fixture
+def k3_teacher():
+    threads = torch.get_num_threads()
+    try:
+        torch.set_num_threads(1)
+        with torch.random.fork_rng(devices=[]):
+            torch.random.default_generator.manual_seed(8001)
+            h = _small_hyena_teacher(use_multi_obj_idbank=True, multi_obj_k_train=3, delta_num_anchors=4)
+            h.meta["accepts_valid_objects"] = True
+            frames = torch.randn(2, 2, 3, 64, 64)
+            prompt = (torch.rand(2, 3, 64, 64) > 0.7).float()
+            yield h, frames, prompt
+    finally:
+        torch.set_num_threads(threads)
+
+
+@torch.no_grad()
+def test_g80a_k3_chunked_tap(k3_teacher):
+    h, frames, prompt = k3_teacher
+    valid = torch.tensor([[True, True, False], [True, True, True]])
+    _tap(h, True)
+    inputs = frames, prompt, valid
+    expected = h.forward_teacher(frames, prompt, valid_objects=valid, amp_ctx_factory=nullcontext)
+    step = g._batch_step(2, 1024, cap="auto", cuda_graph=True)
+    assert step == g._batch_step(1, 1024, cap="auto", cuda_graph=True) == 1
+    seen = []
+
+    def run(chunk):
+        i = len(seen)
+        torch.testing.assert_close(chunk, tuple(x[i:i + 1] for x in inputs), rtol=0, atol=0)
+        seen.append(chunk[1].shape)
+        return g._forward(h.model, chunk, h.teacher_tap_capture)
+
+    try:
+        out, feat = g._chunked(run, inputs, step)
+        assert seen == [(1, 3, 64, 64)] * 2
+        assert out["mask_logits"].shape == (2, 2, 3, 64, 64)
+        assert out["occ_logits"].shape == (2, 2, 3)
+        assert feat.shape == (2, 2, 4, 4, 64)
+        torch.testing.assert_close((out, feat), expected, rtol=1e-4, atol=1e-4)
+        assert not h.teacher_tap_capture._active and h.teacher_tap_capture.holder == [None]
+    finally:
+        h.close()
+
+
+@torch.no_grad()
+def test_g80a_id_bank_eval_and_dependencies(k3_teacher, monkeypatch):
+    h, frames, _ = k3_teacher
+    bank = h.model.id_bank
+    baseline = g._dependency_signature(h, frames.device)
+    assert baseline.safe
+    private = g._private_view(h.model, {}).id_bank
+    assert private is not bank and not list(bank.buffers())
+    assert all(private.get_parameter(name) is p for name, p in bank.named_parameters())
+    rng = torch.get_rng_state()
+    for k in (1, 3, bank.k_bank + 1):
+        valid = torch.arange(k)[None, :] < torch.tensor([[k], [0]])
+        canonical = torch.arange(k).expand(2, k) % bank.k_bank
+        for source in (bank, private):
+            for mask in (valid, None):
+                perm, actual = source.sample_perm_and_valid(2, k, mask, frames.device, training=False)
+                assert torch.equal(perm, canonical)
+                assert torch.equal(actual, valid if mask is not None else torch.ones_like(valid))
+                source.gather_embeddings(perm, frames.dtype)
+    assert torch.equal(torch.get_rng_state(), rng)
+    assert g._dependency_signature(h) == baseline
+    with monkeypatch.context() as mp:
+        mp.setattr(bank, "k_bank", bank.k_bank - 1)
+        assert g._dependency_signature(h) != baseline
+    assert g._dependency_signature(h) == baseline
+    bank.e_mid.add_(1)
+    assert g._dependency_signature(h) != baseline
+
+
+def _k3_input_views(batch):
+    return torch.empty(1).expand(batch, 24, 3, 1024, 1024), torch.empty(1).expand(batch, 3, 1024, 1024)
+
+
+@pytest.mark.parametrize("batch", [1, 2])
+def test_g80a_k3_input_guards(batch):
+    x, p = _k3_input_views(batch)
+    valid = torch.ones(batch, 6, dtype=torch.bool)[:, ::2]
+    assert g._supported_inputs(x, p, None)
+    assert g._supported_inputs(x, p, valid)
+    for bad in (valid[:, :2], valid[0], valid.float(), valid.to("meta"), valid.to_sparse()):
+        assert not g._supported_inputs(x, p, bad)
+    assert not g._supported_inputs(x, torch.empty(p.shape, layout=torch.sparse_coo), valid)
+    assert not g._supported_inputs(torch.empty(x.shape, layout=torch.sparse_coo), p, valid)
+
+
+@pytest.mark.parametrize("accepts", [True, False])
+def test_g80a_k3_plan_replay_and_fallback(k3_teacher, monkeypatch, accepts):
+    h, frames, prompt = k3_teacher
+    h.meta["accepts_valid_objects"] = accepts
+    # Validate at pilot resolution while running the real packed teacher at 64px.
+    x, p = _k3_input_views(2)
+    monkeypatch.setattr(g, "_eligible", lambda model, f, pm, v: g._supported_inputs(x, p, v))
+    monkeypatch.setattr(torch.cuda, "device", lambda device: nullcontext())
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(torch, "is_autocast_enabled", lambda *args: args == ("cuda",))
+    monkeypatch.setattr(torch, "get_autocast_dtype", lambda *args: torch.bfloat16)
+
+    def capture(plan, inputs, stream, forward, stack, counts):
+        # Only the static buffers are visible to replay. _Plan.replay must refresh them.
+        plan.inputs = tuple(t.clone() if t is not None else None for t in inputs)
+
+        def replay():
+            plan.outputs = forward(plan.inputs)
+
+        plan.graph = SimpleNamespace(replay=replay)
+
+    def accelerate(f, pm, v, want_tap, signature):
+        accel._signature = signature
+        return accel._run((f, pm, v), want_tap=want_tap)
+
+    monkeypatch.setattr(g._Plan, "capture", capture)
+    native = h.forward_teacher
+    with install(h, mode="bf16_exact", compile_vision=False) as accel:
+        monkeypatch.setattr(accel, "_accelerate", accelerate)
+
+        def check(mask):
+            kwargs = dict(valid_objects=mask, amp_ctx_factory=nullcontext)
+            expected = native(frames, prompt, **kwargs)
+            actual = h.forward_teacher(frames, prompt, **kwargs)
+            torch.testing.assert_close(actual, expected, rtol=1e-4, atol=1e-4)
+            return actual[0]["mask_logits"]
+
+        masks = []
+        for count in (3, 2, 1, 0):
+            valid = torch.arange(3).expand(2, 3) < count
+            masks.append(check(valid))
+            assert accel.graph_count == accel.stats["captures"] == 1
+            static = next(iter(accel._graphs.values())).inputs[2]
+            if accepts:
+                assert torch.equal(static, valid) and static.data_ptr() != valid.data_ptr()
+            else:
+                assert static is None
+        assert accel.stats["graph_hits"] == 3
+        if accepts:
+            assert all(not torch.equal(prev, curr) for prev, curr in zip(masks, masks[1:]))
+        else:
+            assert all(torch.equal(masks[0], other) for other in masks[1:])
+        torch.testing.assert_close(check(None), masks[0])
+        assert accel.graph_count == accel.stats["captures"] == (2 if accepts else 1)
+        assert not accel.stats["eager_fallbacks"]
+        resident = tuple(accel._graphs.values())
+        if accepts:
+            assert resident[0].inputs[2] is not None and resident[1].inputs[2] is None
+            check(valid[0])
+            check(valid.float())
+            for bad in (valid[:, :2], valid.to("meta"), valid.to_sparse()):
+                kwargs = dict(valid_objects=bad, amp_ctx_factory=nullcontext)
+                with pytest.raises(RuntimeError) as native_error:
+                    native(frames, prompt, **kwargs)
+                with pytest.raises(type(native_error.value)) as error:
+                    h.forward_teacher(frames, prompt, **kwargs)
+                assert str(error.value) == str(native_error.value)
+            assert accel.stats["eager_fallbacks"] == 5
+            assert tuple(accel._graphs.values()) == resident
+            check(valid)
+            assert accel.stats["captures"] == 2 and accel.stats["graph_hits"] == 4
+        assert not accel.stats["invalidations"] and not accel.stats["evictions"]
+
+
 @pytest.mark.parametrize("rows", [127, 128, 98312, 196624])
 def test_dense_prefix_padding(monkeypatch, rows):
     from second_opt.vos import fp8_linear
@@ -479,7 +649,7 @@ def _tables():
         return set(g29._EVAL_KF_TC_SIDE), set(g29._G29_TEACHER_GMOE_OWNERS)
 
 
-def _parity(got, ref, mode):
+def _parity(got, ref, mode, *, scalar_head=False):
     assert got.shape == ref.shape and got.dtype == ref.dtype and not got.requires_grad
     assert torch.isfinite(got).all()
     # Reduce in chunks so a full 1024 tap needs no second FP32 clip-sized buffer.
@@ -496,7 +666,7 @@ def _parity(got, ref, mode):
         return
     fast = mode == "fp8_fast"
     assert (xy / (xx * yy).sqrt()).item() > (0.95 if fast else 0.995)
-    lo, hi = (0.90, 1.10) if fast else (0.97, 1.03)
+    lo, hi = ((0.85, 1.15) if scalar_head else (0.90, 1.10)) if fast else (0.97, 1.03)
     assert lo <= (xx / yy).sqrt().item() <= hi
     assert (dd / yy).sqrt().item() <= (0.30 if fast else 0.10)
     assert max_abs <= 0.01 + peak * (0.65 if fast else 0.40)
@@ -582,6 +752,48 @@ def test_soup7_graph(request, soup7, mode, size, batch, k, cap, tap):
         assert _tables() == tables
     finally:
         _tap(h, False)
+        h.close()
+
+
+@pytest.mark.skipif(not _is_sm103(), reason="requires live SM103")
+@pytest.mark.parametrize("mode", ["bf16_exact", "fp8_fast"])
+@pytest.mark.parametrize("compile_vision", [False, True])
+def test_g80a_k3_soup7_graph(soup7, multi_soup7, mode, compile_vision):
+    cfg = multi_soup7.config
+    assert cfg.use_multi_obj_idbank and cfg.multi_obj_k_train == 3 and cfg.objbank_mode == "none"
+    h = SelfKDTeacherHandle(replace(soup7.cfg), multi_soup7, dict(soup7.meta))
+    assert h.meta["accepts_valid_objects"]
+    _tap(h, True)
+    native = h.forward_teacher
+    frames, prompt, valid = _clip(1024, 2, 3)
+    tables = _tables()
+    try:
+        with install(h, mode=mode, compile_vision=compile_vision, cuda_graph=True, batch_cap="auto") as accel:
+            # Identical clips, changing validity. m2 also changes the mask between its two replays.
+            for batch in (1, 2):
+                for last in (False, True):
+                    valid[0, 2], valid[1, 2] = last, not last
+                    args = frames[:batch], prompt[:batch]
+                    kwargs = dict(valid_objects=valid[:batch], amp_ctx_factory=_amp)
+                    expected, ref_feat = native(*args, **kwargs)
+                    with _no_sync() if accel.graph_count else nullcontext():
+                        out, feat = h.forward_teacher(*args, **kwargs)
+                    assert accel.stats["captures"] == accel.graph_count == 1
+                    assert not accel.stats["eager_fallbacks"] and not accel.stats["invalidations"]
+                    plan = next(iter(accel._graphs.values()))
+                    assert plan.inputs[1].shape == (1, 3, 1024, 1024)
+                    assert torch.equal(plan.inputs[2], valid[batch - 1:batch])
+                    assert out["mask_logits"].shape == (batch, 24, 3, 1024, 1024)
+                    assert out["occ_logits"].shape == (batch, 24, 3)
+                    assert feat.shape == (batch, 24, 64, 64, 2048)
+                    for name in expected:
+                        _parity(out[name], expected[name], mode, scalar_head=(name == "occ_logits"))
+                    _parity(feat, ref_feat, mode)
+                    assert not h.teacher_tap_capture._active and h.teacher_tap_capture.holder == [None]
+                    del out, feat, expected, ref_feat
+            assert accel.stats["replays"] == 6 and accel.stats["graph_hits"] == 5
+        assert not accel.graph_count and _tables() == tables
+    finally:
         h.close()
 
 
@@ -996,14 +1208,27 @@ def meta_model():
     return _make_meta_model()
 
 
-def _make_meta_model():
+def _make_meta_model(**kwargs):
     from second_opt.vos.models import CorrHyena4DV3, VOSModelConfig
 
     cfg = VOSModelConfig(family="corr_4d_v3", d_model=2048, n_layers=8, head_dim=128,
                          layer_pattern=tuple("HHAAHHAA"), asym_kv_pool=True, hyena_backend="pytorch",
-                         num_registers=4, delta_num_anchors=4)
+                         num_registers=4, delta_num_anchors=4, **kwargs)
     with torch.device("meta"):
         return CorrHyena4DV3(cfg).eval()
+
+
+def test_g80a_k3_geometry():
+    model = _make_meta_model(use_multi_obj_idbank=True, multi_obj_k_train=3, objbank_mode="none")
+    h = SelfKDTeacherHandle(SelfKDConfig(weight=1.), model, {"accepts_valid_objects": True})
+    _tap(h, True)
+    try:
+        assert model.id_bank is not None and g._dependency_signature(h).safe
+        for batch in (1, 2):
+            frames = torch.empty(batch, 24, 3, 1024, 1024, device="meta")
+            assert g._supported_model(model, frames)
+    finally:
+        h.close()
 
 
 def test_meta_model_guards(meta_model, monkeypatch):

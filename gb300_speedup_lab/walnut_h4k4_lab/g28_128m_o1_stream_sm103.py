@@ -3361,6 +3361,7 @@ class G28B2SlimB128MStreamEngine:
         self._session_dirty_epoch: int = 0
         self._last_model_sig: tuple[Any, ...] | None = None
         self._session_model_sig: tuple[Any, ...] | None = None
+        self._needs_reset_after_weight_refresh: bool = False
         self._inf_tensor_snaps: dict[tuple[int, str, str], tuple[tuple[Any, ...], torch.Tensor]] = {}
         self._hook_handles: list[Any] = []
         self._hook_finalizer: weakref.finalize | None = None
@@ -4242,6 +4243,7 @@ class G28B2SlimB128MStreamEngine:
                     if cur_s is not None and self._bound_device is not None:
                         self._sync_stream_exit(cur_s, self._bound_device)
 
+            self._needs_reset_after_weight_refresh = False
             if run_t0_now:
                 assert prompt_frame_or_mask is not None and prompt_mask is not None
                 return self.step(prompt_frame_or_mask, prompt_mask, frame_idx=eff_f_idx)
@@ -4421,25 +4423,23 @@ class G28B2SlimB128MStreamEngine:
     def _ensure_hyena_weights(
         self, idx: int, mixer: Any, B: int, Hp: int, Wp: int, dev: torch.device, dt: torch.dtype
     ) -> _G28B2HyenaWeights:
-        C = int(mixer.d_model)
-        C3 = 3 * C
-        W_t = int(self.cfg.eff_hyena_history)
-        w_sig = (
-            B,
-            Hp,
-            Wp,
-            W_t,
-            dev,
-            dt,
-            bool(self.cfg.use_nvsubq_fft),
-            _compute_modules_signature((mixer,)),
-        )
+        w_sig = (B, Hp, Wp, int(self.cfg.eff_hyena_history), dev, dt,
+                 bool(self.cfg.use_nvsubq_fft), _compute_modules_signature((mixer,)))
         cached = self._hyena_w_cache.get(idx)
         if cached is not None and cached.sig == w_sig:
             return cached
         if cached is not None:
             self._drop_cudagraph_locked()
 
+        entry = self._build_hyena_weights(mixer, w_sig)
+        self._hyena_w_cache[idx] = entry
+        return entry
+
+    @staticmethod
+    def _build_hyena_weights(mixer: Any, w_sig: tuple[Any, ...]) -> _G28B2HyenaWeights:
+        B, Hp, Wp, W_t, dev, dt, use_nvsubq, _ = w_sig
+        C = int(mixer.d_model)
+        C3 = 3 * C
         use_tri = dev.type == "cuda"
         with torch.inference_mode(False), torch.no_grad():
             w_qkv = torch.cat(
@@ -4507,7 +4507,7 @@ class G28B2SlimB128MStreamEngine:
                     allow_reduced_precision=bool(getattr(mixer, "allow_reduced_precision", True)),
                     is_eval_cached=True,
                 )
-                if (use_tri and bool(self.cfg.use_nvsubq_fft))
+                if (use_tri and use_nvsubq)
                 else None
             )
             if tile is not None:
@@ -4533,8 +4533,69 @@ class G28B2SlimB128MStreamEngine:
                 ks_ri_cufft=ks_ri_cufft,
                 cufft_hw=cufft_hw,
             )
-        self._hyena_w_cache[idx] = hw_entry
         return hw_entry
+
+    def refresh_weight_caches_inplace(self) -> None:
+        """Refresh packed weights under the caller's capture autocast policy. Reset before reuse."""
+        error = "model structure changed during in-place weight refresh"
+
+        def refresh(dst, src):
+            # Includes optional FFT tensors and the (kf, scale, fft_size, Bk, C_k) tuple.
+            if isinstance(dst, torch.Tensor):
+                if (not isinstance(src, torch.Tensor) or dst.shape != src.shape
+                        or dst.device != src.device or dst.dtype != src.dtype):
+                    raise RuntimeError(error)
+                if dst.data_ptr() != src.data_ptr():
+                    dst.copy_(src)
+            elif isinstance(dst, tuple):
+                if not isinstance(src, tuple) or len(dst) != len(src):
+                    raise RuntimeError(error)
+                for old, new in zip(dst, src):
+                    refresh(old, new)
+            elif type(dst) is not type(src) or dst != src:
+                raise RuntimeError(error)
+
+        with self._engine_lock, torch.inference_mode(False), torch.no_grad():
+            if self._closed or self.model.training or self._cg is not None:
+                raise RuntimeError("weight refresh requires an open eval engine without an internal graph")
+            self._needs_reset_after_weight_refresh = True
+            self._fence_before_storage_release()
+            linears = {id(m): m for m in self.model.modules() if isinstance(m, nn.Linear)}
+            for key, (_, wc, bc) in self._lin_w_cache.items():
+                mid, dt, dev = key
+                layer = linears.get(mid)
+                if layer is None:
+                    raise RuntimeError(error)
+                w, b = layer.weight, layer.bias
+                if w.device != dev or (b is not None and b.device != dev):
+                    raise RuntimeError(error)
+                refresh(wc, _materialize_clean_contig(w.detach()).to(dtype=dt))
+                refresh(bc, _materialize_clean_contig(b.detach()).to(dtype=dt) if b is not None else None)
+                sig = (_tensor_meta_sig(w), _tensor_meta_sig(b) if b is not None else None)
+                self._lin_w_cache[key] = (sig, wc, bc)
+
+            for cache, names in ((self._gdn2_w_qkv, ("wq", "wk", "wv")), (self._fa3d_w_kv, ("wk", "wv"))):
+                for idx, (meta, dst) in cache.items():
+                    mixer = self.model.blocks[idx].mixer
+                    weights = [getattr(mixer, name).weight for name in names]
+                    if any(w.device != dst.device or w.shape != old[2] for w, old in zip(weights, meta)):
+                        raise RuntimeError(error)
+                    src = torch.cat([_materialize_clean_contig(w.detach()) for w in weights], dim=0)
+                    refresh(dst, src.to(dtype=dst.dtype).contiguous())
+                    cache[idx] = (tuple(_tensor_meta_sig(w) for w in weights), dst)
+
+            for idx, hw in list(self._hyena_w_cache.items()):
+                mixer = self.model.blocks[idx].mixer
+                fresh = self._build_hyena_weights(mixer, hw.sig)
+                for field in dataclasses.fields(hw):
+                    if field.name != "sig":
+                        refresh(getattr(hw, field.name), getattr(fresh, field.name))
+                # Some contiguous shortcuts alias model parameters. Sign only after all copies.
+                hw.sig = (*fresh.sig[:-1], _compute_modules_signature((mixer,)))
+
+            self._last_model_sig = self._session_model_sig = _compute_modules_signature((self.model,))
+            self._synced_epoch = self._session_dirty_epoch = self._dirty_epoch
+            _inf_tensors_changed_and_refresh((self.model,), self._inf_tensor_snaps, commit=True)
 
     def _hyena_step(self, idx: int, blk: Any, x_in: torch.Tensor, dt: torch.dtype) -> torch.Tensor:
         mixer = blk.mixer
@@ -6636,6 +6697,8 @@ class G28B2SlimB128MStreamEngine:
         with self._engine_lock:
             if self._closed:
                 raise RuntimeError("G28B2SlimB128MStreamEngine.close() was already called")
+            if self._needs_reset_after_weight_refresh:
+                raise RuntimeError("reset() must be called after refresh_weight_caches_inplace() before stepping")
             _validate_protect_recent(self.cfg.protect_recent, self.cfg.cap_dyn)
             if dataclasses.astuple(self.cfg) != self._frozen_cfg_sig:
                 raise RuntimeError("G28B2StreamConfig was mutated after initialization; build a new engine instead")

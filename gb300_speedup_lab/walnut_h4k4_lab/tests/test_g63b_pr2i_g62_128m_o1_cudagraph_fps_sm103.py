@@ -2,11 +2,13 @@
 from __future__ import annotations
 
 from copy import copy, deepcopy
+import gc
 import hashlib
 import importlib.util
 import json
 import math
 import tempfile
+import weakref
 from pathlib import Path
 
 import pytest
@@ -218,8 +220,10 @@ def test_fingerprints_and_report_if_current():
         assert row["version"] == "v2"
         archived = row["files_sha256"]
         assert archived.keys() == hashes.keys()
+        # G79 (c4b95d5) changed the teacher provider after this v2 benchmark.
+        assert hashes["g29"] == "37de1330953230b91106a544e6dcda15fb2b1737638cca0a60d0f8f100b8c54f"
         assert {k for k in hashes if archived[k] != hashes[k]} == {
-            "module", "tests", "g28", "g62", "g62_tests", "attention_3d", "self_kd", "eval_vos_streaming",
+            "module", "tests", "g28", "g29", "g62", "g62_tests", "attention_3d", "self_kd", "eval_vos_streaming",
             "second_opt.vos.attention_3d", "second_opt.vos.data", "second_opt.vos.ema_clip",
             "second_opt.vos.self_kd", "second_opt.vos.train_vos", "second_opt.vos.vos_aug_triton",
             "q4", "second_opt.vos.models", "second_opt.vos.loss_kernels_q4",
@@ -1387,3 +1391,358 @@ def test_u1_rope_dustbin_dual_resolution_native_parity():
                 assert all(g._bitwise(a, b) for a, b in zip(actual, expected, strict=True))
         with g.PR2ICUDAGraph128MStreamer(model) as stream:
             _check_native_dustbin(stream._engine, size, 4096)
+
+
+@torch.no_grad()
+def _check_swap(device, size, objects, ablations, dtype=torch.float32):
+    graph = device.type == "cuda"
+    frames, prompt = g._video(size, 17 if graph else 3, dtype, objects, device, 80)
+    old, new = (g._student(device, 64).eval() for _ in range(2))
+    if ablations:
+        for model in (old, new):
+            g._restore_ablations(model, dict(qm_absent_null_sink=True, gdn2_l5_soft_occ_freeze=True))
+        new.qm_refiner.absent_null_sink.normal_()
+        new.blocks[5].mixer.occ_freeze_scale.fill_(1.25)
+        new.blocks[5].mixer.occ_freeze_bias.fill_(-0.5)
+    new.qm_refiner.delta_gates.fill_(0.1)
+    new.qm_refiner.out_gate.fill_(0.1)
+
+    def pointers(stream):
+        rope = tuple(tuple(t.data_ptr() for pair in e._gdn2_rope_cache.values() for t in pair)
+                     for e in stream._engines)
+        if graph:
+            assert all(rope)
+        return (stream._storage_pointers(), stream._input.data_ptr(),
+                {k: v.data_ptr() for k, v in stream._outputs.items()}, rope)
+
+    with (g.PR2ICUDAGraph128MStreamer(old, cuda_graph=graph, dtype=dtype) as stream,
+          g.PR2ICUDAGraph128MStreamer(new, cuda_graph=graph, dtype=dtype) as cold):
+        stream.reset(frames[0], prompt)
+        stream.step(frames[1])
+        graphs = tuple(stream._graphs)
+        assert len(graphs) == (15 if graph else 0)
+        before = pointers(stream)
+        gens = [e._cache_gen for e in stream._engines]
+        state = {key: value.cpu() for key, value in new.state_dict().items()}
+        stream.swap_weights_inplace(state)
+        assert stream.step_idx == 0
+        with pytest.raises(RuntimeError, match="reset"):
+            stream.step(frames[1])
+        for i, frame in enumerate(frames):
+            out = stream.step(frame) if i else stream.reset(frame, prompt)
+            ref = cold.step(frame) if i else cold.reset(frame, prompt)
+            for key in g._LOGITS:
+                assert torch.equal(out[key].contiguous().view(torch.int16),
+                                   ref[key].contiguous().view(torch.int16)), (i, key)
+        assert tuple(stream._graphs) == graphs
+        assert pointers(stream) == before
+        assert [e._cache_gen for e in stream._engines] == gens
+        assert all(g._bitwise(v.cpu(), state[k]) for k, v in old.state_dict().items())
+
+
+@pytest.mark.parametrize("ablations", [False, True])
+def test_swap_weights_cpu(ablations):
+    _check_swap(torch.device("cpu"), 64, 2 if ablations else 1, ablations)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 3),
+                    reason="requires GB300")
+@pytest.mark.parametrize("size", [512, 1024])
+@pytest.mark.parametrize("objects", [1, 2])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("ablations", [False, True])
+def test_swap_weights_graph(size, objects, dtype, ablations):
+    _check_swap(torch.device("cuda"), size, objects, ablations, dtype)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 3),
+                    reason="requires GB300")
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+@torch.no_grad()
+def test_swap_before_reset_binds_cuda_stream(dtype):
+    device = torch.device("cuda")
+    owner, other = torch.cuda.Stream(), torch.cuda.Stream()
+    with torch.cuda.stream(owner):
+        model = g._student(device, 64).eval()
+        g._restore_ablations(model, dict(qm_absent_null_sink=True, gdn2_l5_soft_occ_freeze=True))
+        frames, mask = g._video(512, 1, dtype, 1, device, 80)
+        with g.PR2ICUDAGraph128MStreamer(model, dtype=dtype) as stream:
+            state = model.state_dict()
+            key = "blocks.0.mixer.wq.weight"
+            state[key] = torch.zeros_like(state[key], device="cpu")
+            stream.swap_weights_inplace(state)
+            assert stream._owner == owner
+            with torch.cuda.stream(other), pytest.raises(RuntimeError, match="use the same CUDA stream"):
+                stream.reset(frames[0], mask)
+            stream.reset(frames[0], mask)
+            stream.step(frames[1])
+            assert stream.graph_active and stream.replays == 1
+            assert not model.blocks[0].mixer.wq.weight.count_nonzero()
+
+
+@torch.no_grad()
+def test_swap_aliased_weights():
+    model = g._student("cpu", 64).eval()
+    q, k = "blocks.0.mixer.wq.weight", "blocks.0.mixer.wk.weight"
+    with g.PR2ICUDAGraph128MStreamer(model) as stream:
+        state = model.state_dict()
+        old_q, old_k = state[q].clone(), state[k].clone()
+        state[q], state[k] = state[k], state[q]
+        stream.swap_weights_inplace(state)
+        state = model.state_dict()
+        assert torch.equal(state[q], old_k) and torch.equal(state[k], old_q)
+        state[q] = state[q].T
+        stream.swap_weights_inplace(state)
+        assert torch.equal(model.state_dict()[q], old_k.T)
+        state = model.state_dict()
+        state[q] = torch._neg_view(state[q])
+        stream.swap_weights_inplace(state)
+        assert torch.equal(model.state_dict()[q], -old_k.T)
+
+
+@pytest.mark.parametrize("layout", ["identical", "partial", "expanded", "strided", "negative", "disjoint"])
+@torch.no_grad()
+def test_swap_destination_storage(layout):
+    model = g._student("cpu", 64).eval()
+    q, k = "blocks.0.mixer.wq.weight", "blocks.0.mixer.wk.weight"
+    requested = model.state_dict()
+    installed = requested.copy()
+    weight = requested[q]
+    error = "destination parameters share overlapping storage"
+    if layout == "identical":
+        installed[k] = weight
+    elif layout in ("partial", "disjoint"):
+        flat = torch.ones(2 * weight.numel())
+        offset = 1 if layout == "partial" else weight.numel()
+        installed[q] = flat[:weight.numel()].view_as(weight)
+        installed[k] = flat[offset:offset + weight.numel()].view_as(weight)
+    elif layout == "negative":
+        installed[k] = torch._neg_view(requested[k])
+        error = "not writable"
+    else:
+        installed[k] = requested[k].as_strided(weight.shape, (0 if layout == "expanded" else 1, 1))
+        error = "internally overlapping"
+    model.load_state_dict(installed, assign=True)
+    requested[q] = torch.zeros_like(weight)
+    with g.PR2ICUDAGraph128MStreamer(model) as stream:
+        if layout == "disjoint":
+            stream.swap_weights_inplace(requested)
+            assert all(torch.equal(model.state_dict()[key], requested[key]) for key in (q, k))
+            return
+        before = {key: installed[key].clone() for key in (q, k)}
+        with pytest.raises(RuntimeError, match=error):
+            stream.swap_weights_inplace(requested)
+        assert tuple(t._version for t in stream._weights) == stream._versions
+        assert all(torch.equal(model.state_dict()[key], value) for key, value in before.items())
+
+
+@torch.no_grad()
+def test_swap_distinct_students_sharing_storage():
+    model, alias = (g._student("cpu", 64).eval() for _ in range(2))
+    alias.load_state_dict(model.state_dict(), assign=True)
+    q = "blocks.0.mixer.wq.weight"
+    state = model.state_dict()
+    original = state[q].clone()
+    key = ("cpu", state[q].untyped_storage().data_ptr())
+    state[q] = torch.zeros_like(original)
+    with g.PR2ICUDAGraph128MStreamer(model) as first:
+        with g.PR2ICUDAGraph128MStreamer(alias) as second:
+            for stream in (first, second):
+                with pytest.raises(RuntimeError, match="another live G63B streamer shares weight storage"):
+                    stream.swap_weights_inplace(state)
+                assert tuple(t._version for t in stream._weights) == stream._versions
+            assert torch.equal(alias.state_dict()[q], original)
+        assert set(g._LIVE_STORAGE_OWNERS[key]) == {first}
+        first.swap_weights_inplace(state)
+        assert not model.state_dict()[q].count_nonzero()
+    assert key not in g._LIVE_STORAGE_OWNERS
+    transient = g.PR2ICUDAGraph128MStreamer(alias)
+    ref = weakref.ref(transient)
+    del transient
+    gc.collect()
+    assert ref() is None and key not in g._LIVE_STORAGE_OWNERS
+
+
+@pytest.mark.parametrize("failure", ["transfer", "copy", "rollback"])
+@torch.no_grad()
+def test_swap_failure_preserves_student(monkeypatch, failure):
+    model = g._student("cpu", 64).eval()
+    q, k = "blocks.0.mixer.wq.weight", "blocks.0.mixer.wk.weight"
+    original = model.state_dict()
+    state = original.copy()
+    before = {name: original[name].clone() for name in (q, k)}
+    for name in before:
+        state[name] = torch.zeros_like(original[name])
+    transfer, copy_into = torch.Tensor.to, torch.Tensor.copy_
+    staged = []
+
+    def fail_transfer(t, *args, **kwargs):
+        if "device" in kwargs:
+            if t is state[q]:
+                staged.append(q)
+            if t is state[k]:
+                assert staged == [q]
+                raise RuntimeError("injected transfer failure")
+        return transfer(t, *args, **kwargs)
+
+    def fail_copy(t, *args, **kwargs):
+        result = copy_into(t, *args, **kwargs)
+        if t.data_ptr() == original[k].data_ptr():
+            assert not original[q].count_nonzero()
+            raise RuntimeError("injected copy failure")
+        return result
+
+    restore = torch.ops.aten.copy_.default
+
+    def fail_restore(t, backup):
+        if t.data_ptr() == original[k].data_ptr():
+            raise RuntimeError("injected rollback failure")
+        return restore(t, backup)
+
+    with g.PR2ICUDAGraph128MStreamer(model) as stream:
+        if failure == "transfer":
+            monkeypatch.setattr(torch.Tensor, "to", fail_transfer)
+        else:
+            monkeypatch.setattr(torch.Tensor, "copy_", fail_copy)
+        if failure == "rollback":
+            monkeypatch.setattr(torch.ops.aten.copy_, "default", fail_restore)
+        versions = stream._versions
+        with pytest.raises(RuntimeError, match="injected (transfer|copy) failure") as exc:
+            stream.swap_weights_inplace(state)
+        assert torch.equal(original[q], before[q])
+        if failure == "rollback":
+            assert str(exc.value.__cause__) == "injected rollback failure"
+            assert not original[k].count_nonzero()
+        else:
+            assert torch.equal(original[k], before[k])
+        if failure == "transfer":
+            assert tuple(p._version for p in stream._weights) == versions
+        else:
+            assert stream._engine is None
+
+
+def test_swap_rejects_invalid_state_and_closes_on_mutation_error(monkeypatch):
+    model = g._student("cpu", 64).eval()
+    state = model.state_dict()
+    key = "qm_refiner.delta_gates"
+    t = state[key]
+    with torch.inference_mode():
+        inference = t.clone()
+    with g.PR2ICUDAGraph128MStreamer(model) as stream:
+        versions = stream._versions
+        missing = state.copy()
+        del missing[key]
+        with pytest.raises(TypeError):
+            stream.swap_weights_inplace([])
+        for bad in (missing, dict(state, extra=t), *(dict(state, **{key: v}) for v in (
+                inference, t.long(), t.unsqueeze(0), torch.full_like(t, float("nan")),
+                torch.full_like(t, float("inf")), torch.full_like(t, 1e100, dtype=torch.float64)))):
+            with pytest.raises(ValueError):
+                stream.swap_weights_inplace(bad)
+            assert tuple(p._version for p in stream._weights) == versions
+        model.qm_refiner.train()
+        with pytest.raises(RuntimeError, match="student changed"):
+            stream.swap_weights_inplace(state)
+        model.eval()
+
+        def fail():
+            raise KeyboardInterrupt
+
+        monkeypatch.setattr(stream._engine, "refresh_weight_caches_inplace", fail)
+        before = t.clone()
+        state[key] = t + 1
+        with pytest.raises(KeyboardInterrupt):
+            stream.swap_weights_inplace(state)
+        assert torch.equal(t, before)
+        assert stream._engine is None
+        with pytest.raises(RuntimeError, match="streamer closed"):
+            stream.swap_weights_inplace(state)
+
+
+@torch.no_grad()
+def test_shared_student_swap_and_fft_cache(monkeypatch):
+    model = g._student("cpu", 64).eval()
+    frames, mask = g._video(64, 1, torch.float32, 1, "cpu", 80)
+    with g.PR2ICUDAGraph128MStreamer(model) as first, g.PR2ICUDAGraph128MStreamer(model) as second:
+        first.reset(frames[0], mask)
+        second.reset(frames[0], mask)
+        engine = first._engine
+        hw = next(iter(engine._hyena_w_cache.values()))
+        kf, scale = torch.zeros(2), torch.zeros(1)
+        hw.kf_nvsubq = (kf, scale, 32, 1, 2)
+        build = engine._build_hyena_weights
+
+        def with_fft(mixer, sig):
+            fresh = build(mixer, sig)
+            if sig is hw.sig:
+                fresh.kf_nvsubq = (torch.ones_like(kf), torch.ones_like(scale), 32, 1, 2)
+            return fresh
+
+        monkeypatch.setattr(engine, "_build_hyena_weights", with_fft)
+        linear = model.blocks[0].mixer.wq
+        engine._lin(torch.ones(1, linear.in_features), linear, torch.bfloat16)
+        key = (id(linear), torch.bfloat16, linear.weight.device)
+        packed = engine._lin_w_cache[key][1]
+        versions = linear.weight._version, model.blocks[0].mixer.shortcut._version
+        state = {k: t.clone() for k, t in model.state_dict().items()}
+        state["blocks.0.mixer.wq.weight"].zero_()
+        generation = first._weight_gen
+        original = linear.weight.clone()
+        with pytest.raises(RuntimeError, match="all live streamers"):
+            first.swap_weights_inplace(state)
+        with pytest.raises(RuntimeError, match="all live streamers"):
+            first._swap_shared_weights(state, (first, first))
+        assert torch.equal(linear.weight, original)
+        second_q = second._engine._hyena_w_cache[0].w_qkv_cat[:linear.out_features]
+        assert torch.equal(second_q, original)
+        assert second._weight_gen == first._weight_gen == generation
+        second.step(frames[1])
+        first._swap_shared_weights(state, (first, second))
+        assert second._weight_gen == first._weight_gen == generation + 1
+        assert not second_q.count_nonzero()
+        assert not packed.count_nonzero() and engine._lin_w_cache[key][1] is packed
+        assert kf.min() == scale.min() == 1
+        hw.kf_nvsubq = None  # Restore the CPU FFT path before running the next episode.
+        monkeypatch.setattr(engine, "_build_hyena_weights", build)
+        assert (linear.weight._version, model.blocks[0].mixer.shortcut._version) == tuple(v + 1 for v in versions)
+        assert first.step_idx == second.step_idx == 0
+        left, right = first.reset(frames[0], mask), second.reset(frames[0], mask)
+        assert all(g._bitwise(left[key], right[key]) for key in g._LOGITS)
+        second._weight_gen = generation
+        with pytest.raises(RuntimeError, match="stale student weight generation"):
+            second.step(frames[1])
+        with pytest.raises(RuntimeError, match="stale student weight generation"):
+            second.reset(frames[0], mask)
+        second.close()
+        first.swap_weights_inplace(model.state_dict())
+        assert first._weight_gen == generation + 2
+
+
+@pytest.mark.parametrize("alias_kind", ["dlpack", "numpy"])
+@torch.no_grad()
+def test_swap_rejects_cross_student_byte_interval_aliasing(alias_kind):
+    a = g._student("cpu", 64).eval()
+    b = g._student("cpu", 64).eval()
+    torch.nn.utils.vector_to_parameters(
+        torch.nn.utils.parameters_to_vector(a.parameters()), a.parameters()
+    )
+    q = "blocks.0.mixer.wq.weight"
+    sd_b = b.state_dict()
+    if alias_kind == "dlpack":
+        sd_b[q] = torch.from_dlpack(a.state_dict()[q])
+    else:
+        sd_b[q] = torch.from_numpy(a.state_dict()[q].numpy())
+    b.load_state_dict(sd_b, assign=True)
+    # Distinct storage bases, identical virtual byte interval!
+    assert a.state_dict()[q].untyped_storage().data_ptr() != b.state_dict()[q].untyped_storage().data_ptr()
+    assert a.state_dict()[q].data_ptr() == b.state_dict()[q].data_ptr()
+    before_q = a.state_dict()[q].clone()
+    state_zero = {k: t.clone() for k, t in a.state_dict().items()}
+    state_zero[q].zero_()
+    with g.PR2ICUDAGraph128MStreamer(a) as sa, g.PR2ICUDAGraph128MStreamer(b) as sb:
+        with pytest.raises(RuntimeError, match="shares weight storage"):
+            sa.swap_weights_inplace(state_zero)
+        assert torch.equal(a.state_dict()[q], before_q)
+        sb.close()
+        sa.swap_weights_inplace(state_zero)
+        assert not a.state_dict()[q].count_nonzero()

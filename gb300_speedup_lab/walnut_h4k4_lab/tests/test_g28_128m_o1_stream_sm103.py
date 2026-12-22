@@ -475,6 +475,25 @@ def test_cpu_asym_kv_pool_t_gt_0_and_mfbank_mature_long_occlusion() -> None:
             assert (1 in kept_steps) is expect_t1_kept
 
 
+@pytest.mark.parametrize("seeded", [False, True])
+@torch.no_grad()
+def test_cpu_refresh_weight_caches_requires_reset(seeded) -> None:
+    model = _build_mini_slimb_128m_qm(d_model=96)
+    frame, mask = torch.randn(1, 3, 64, 64), torch.ones(1, 1, 64, 64)
+    cfg = G.G28B2StreamConfig(cuda_graph=False, compile_regions=False)
+    with G.G28B2SlimB128MStreamEngine(model, cfg) as engine:
+        if seeded:
+            engine.reset(frame, mask)
+        model.blocks[0].mixer.wq.weight.zero_()
+        engine.refresh_weight_caches_inplace()
+        with pytest.raises(RuntimeError, match="reset.*after refresh_weight_caches_inplace"):
+            engine.step(frame, None if seeded else mask)
+        assert engine.step_idx == int(seeded)
+        engine.reset(frame, mask)
+        engine.step(frame)
+        assert engine.step_idx == 2
+
+
 def test_cpu_causal_no_leak_batch_isolation_guards_and_zero_param_leak() -> None:
     m = _build_mini_slimb_128m_qm(d_model=96, head_dim=32, asym_kv_min_hw=2, with_qm=True)
     torch.manual_seed(91)

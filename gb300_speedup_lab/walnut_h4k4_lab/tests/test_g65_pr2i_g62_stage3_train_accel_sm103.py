@@ -7547,7 +7547,8 @@ def test_distractor_weight_validation():
         assert b.distractor_compete_weight == .25
 
 
-@pytest.mark.parametrize("k,hard", [(1, False), (1, True), (2, False), (2, True)])
+@pytest.mark.parametrize("k,hard", [(1, False), (1, True), (2, False), (2, True),
+                                    pytest.param(3, False, id="g80-k3")])
 def test_distractor_single_chunk_matches_walnut(k, hard):
     from second_opt.vos import ws2_losses
 
@@ -10220,23 +10221,28 @@ def test_g79_rollout_vote_layout():
                     b._vote_layout("cpu", False, chunks=7-chunks)
 
 
-def _g79_batch(size, chunks, device="cpu", batch=1):
-    x, p, y = g.g62.procedural_batch(batch, size, 2, seed=79, device=torch.device(device))
+def _g79_batch(size, chunks, device="cpu", batch=1, k=2):
+    x, p, y = g.g62.procedural_batch(batch, size, k, seed=79, device=torch.device(device))
     return g._TrainBatch(x.repeat(1, chunks, 1, 1, 1), p, y.repeat(1, chunks, 1, 1, 1))
 
 
-def test_g79_dual_res_cpu(deterministic_rollout, g79_cpu_convolutions):
+def _g79_cpu_student():
     from second_opt.vos import models
     from second_opt.vos.sm103_speedups import query_mask_k2_sm103 as qm
 
+    raw = models.build_vos_model(
+        g.g63b._PRESET, d_model=128, d_ff=256, kernel_groups=16, img_size=64, t_len=16,
+        causal_temporal=True, spatial_temporal_mode="2d_plus_1d_causal", num_registers=0,
+        delta_num_anchors=0, mfbank_causal_best=True, ic2_causal_proto=True,
+        hyena_backend="pytorch", grad_checkpoint=False).train()
+    qm.patch_walnut_h4k4_query_mask_k2(raw, strict_pattern=False, iter1_aux=False)
+    return raw
+
+
+def test_g79_dual_res_cpu(deterministic_rollout, g79_cpu_convolutions):
     def make(chunks):
         torch.random.default_generator.manual_seed(79)
-        raw = models.build_vos_model(
-            g.g63b._PRESET, d_model=128, d_ff=256, kernel_groups=16, img_size=64, t_len=16,
-            causal_temporal=True, spatial_temporal_mode="2d_plus_1d_causal", num_registers=0,
-            delta_num_anchors=0, mfbank_causal_best=True, ic2_causal_proto=True,
-            hyena_backend="pytorch", grad_checkpoint=False).train()
-        qm.patch_walnut_h4k4_query_mask_k2(raw, strict_pattern=False, iter1_aux=False)
+        raw = _g79_cpu_student()
         return g.install_g65_stage3_train_accel(ProbeTeacher(), raw, rollout_chunks=chunks, **_G79_OPTIONS)
 
     def step(b, batch):
@@ -10265,8 +10271,9 @@ def test_g79_dual_res_cpu(deterministic_rollout, g79_cpu_convolutions):
                 torch.testing.assert_close(actual, reference, rtol=0, atol=0)
 
 
-def test_g79_dual_res_lazy_capture_tables(simulated_capture, g79_cpu_convolutions):
-    batches = [_g79_batch(64, 4), _g79_batch(96, 3)]
+@pytest.mark.parametrize("k", [2, pytest.param(3, id="g80-k3")])
+def test_g79_dual_res_lazy_capture_tables(simulated_capture, g79_cpu_convolutions, k):
+    batches = [_g79_batch(64, 4, k=k), _g79_batch(96, 3, k=k)]
     class Teacher(ProbeTeacher):
         def forward(self, x, *args, **kwargs):
             key = tuple(x.shape[1:])
@@ -11289,3 +11296,203 @@ def test_g79_frame_guards_before_capture_and_fp8():
         for bad in (None, frames[:0], frames.int(), frames[:, :, :2], frames[:, :-1], frames[..., :-1]):
             assert not b._can_capture(bad, True, True, 1.)
             assert not b._rollout_fp8(bad)
+
+
+_G80_VALID = torch.tensor([[True, True, True], [True, True, False],
+                           [True, False, False], [False, False, False]])
+
+
+@pytest.mark.parametrize("chunks", [1, 3, 4])
+def test_g80_k3_prepare_chunk(chunks):
+    frames = torch.zeros(4, 16*chunks, 3, 6, 8)
+    frames[1, -2, 0, 0, 0] = math.nan
+    prompt = torch.zeros(4, 3, 6, 8)
+    for k in range(3):
+        prompt[:, k, :, k] = 1.
+    ignore = torch.zeros(4, 16*chunks, 3, 6, 8, dtype=torch.bool)
+    ignore[1, 0, 2] = True
+    x, p, valid, context = g._prepare_chunk(
+        frames, prompt, valid_objects=_G80_VALID, ignore_pixel_mask=ignore,
+        rollout_chunks=1 if chunks == 1 else (3, 4))
+    assert torch.equal(valid, _G80_VALID)
+    assert torch.equal(p, prompt * valid[..., None, None])
+    assert x.isfinite().all() and (~context).nonzero().tolist() == [[1, 16*chunks-2], [1, 16*chunks-1]]
+
+
+@pytest.mark.parametrize("mode", ["none", "pos_drm_presence", "decoder_compic2"])
+@pytest.mark.parametrize("chunks", [1, 3], ids=["T16", "T48"])
+def test_g80_k3_teacher_padding_parity(mode, chunks, g79_cpu_convolutions):
+    from second_opt.vos.models import CorrHyena4DV3
+
+    cfg = replace(tiny(False).config, use_multi_obj_idbank=True, multi_obj_k_train=3,
+                  num_registers=4, delta_num_anchors=4, objbank_mode=mode,
+                  objbank_dim=16, objbank_num_parts=2, objbank_v11_gates=True, vis_pre_head=True)
+    teacher = CorrHyena4DV3(cfg)
+    x = torch.randn(1, 16*chunks, 3, 64, 64)
+    prompt = torch.zeros(1, 3, 64, 64)
+    prompt[:, 0, 12:36, 16:40] = 1.
+    valid = torch.tensor([[True, False, False]])
+    with g.install_g65_stage3_train_accel(teacher, tiny(), rollout_chunks=chunks) as b:
+        assert not b._lease._teacher_single_object
+        for start in range(0, x.size(1), 16):
+            # The first chunk uses _targets, continuations use _window_rows.
+            ref = b._window_targets(x, prompt[:, :1], valid[:, :1], start)
+            padded = b._window_targets(x, prompt, valid, start)
+            assert len(ref) == len(padded) == 2
+            for (mask, occ), (ref_mask, ref_occ) in zip(padded, ref):
+                torch.testing.assert_close(mask[:, 0], ref_mask[:, 0], atol=1e-6, rtol=0.)
+                torch.testing.assert_close(occ[:, 0], ref_occ[:, 0], atol=1e-6, rtol=0.)
+
+
+def test_g80_k3_single_object_teacher_padding(g79_cpu_convolutions):
+    teacher = ProbeTeacher()
+    x = torch.randn(1, 48, 3, 64, 64)
+    prompt = torch.zeros(1, 3, 64, 64)
+    prompt[:, 0, 12:36, 16:40] = 1.
+    with g.install_g65_stage3_train_accel(teacher, tiny(), rollout_chunks=3) as b:
+        assert b._lease._teacher_single_object
+        b._cached_rollout_targets(x, prompt, torch.tensor([[True, False, False]]), pins=None)
+        assert teacher.objects == [None] * 6
+        for rgb, _ in teacher.calls:
+            assert torch.equal(rgb, rgb[:1].expand_as(rgb))
+
+
+def test_g80_k3_soft_freeze_mid_occ():
+    values = torch.arange(48.).view(12, 4).requires_grad_()
+
+    class Mid(torch.nn.Module):
+        def forward(self, x, prompt_mask, *, valid_objects=None):
+            return {"occ_logit_mid": values}
+
+    mid = g.types.MethodType(g._mid_occ_reduce_forward, Mid())
+    x, p = torch.zeros(4, 4, 2, 2, 8), torch.zeros(4, 3, 2, 2)
+    assert torch.equal(mid(x, p)["occ_logit_mid"], values[1::3])
+    actual = mid(x, p, valid_objects=_G80_VALID)["occ_logit_mid"]
+    expected = torch.stack((values[1], (values[3]+values[4])/2, values[6], torch.zeros(4)))
+    assert torch.equal(actual, expected)
+    actual.sum().backward()
+    weights = _G80_VALID / _G80_VALID.sum(1, keepdim=True).clamp_min(1)
+    assert torch.equal(values.grad, weights.flatten()[:, None].expand_as(values))
+
+
+def test_g80_k3_endpoint_padding_and_void():
+    mask = torch.zeros(4, 16, 3, 4, 4, requires_grad=True)
+    occ = torch.zeros(4, 16, 3, requires_grad=True)
+    tm = torch.full_like(mask[:, 7::8], 6.)
+    tm[:, 1] = -6.
+    labels = torch.ones(4, 16, dtype=torch.bool)
+    labels[:, 7] = False
+    ignore = (~_G80_VALID)[:, None, :, None, None].expand_as(mask).clone()
+    ignore[0, 7, 2, 0, 0] = True  # A real sibling void vetoes the whole sparse endpoint.
+    kd = g._endpoint_kd(mask, occ, tm, tm[..., 0, 0], torch.zeros_like(mask),
+                        valid_objects=_G80_VALID, label_valid_mask=labels, ignore_pixel_mask=ignore,
+                        unlabeled_kd_gate=True, absent_mask_kl_weight=.4)
+    expected = _G80_VALID[:, None].expand(-1, 2, -1).clone()
+    expected[0, 0] = False
+    assert torch.equal(kd.mask_gate, expected) and torch.equal(kd.occ_gate, expected)
+    ds, do = torch.autograd.grad(kd.loss, (mask, occ))
+    assert torch.equal(ds[:, 7::8].ne(0).any((-2, -1)), expected)
+    assert torch.equal(do[:, 7::8].ne(0), expected)
+
+
+def test_g80_k3_trainable_ablations_and_competition(g79_cpu_convolutions):
+    raw = _g79_cpu_student()
+    # Open the zero-initialized refiner gates so the sink receives a gradient.
+    with torch.no_grad():
+        raw.qm_refiner.out_gate.fill_(.1)
+        raw.qm_refiner.delta_gates.fill_(.1)
+    x = torch.randn(2, 16, 3, 64, 64)
+    y = torch.zeros_like(x, dtype=torch.bool)
+    for k in range(3):
+        y[:, :, k, 12:36, 16*k:16*k+12] = True
+    valid = _G80_VALID[:2]
+    y[:, 15] = False
+    dist = torch.ones_like(y[:, :, :1])
+    negative = (torch.full((2, 3, 64, 64), -6.), torch.full((2, 3), -6.))
+    targets = ((y[:, 7].float()*12-6, -negative[1]), negative)
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), raw, **_G79_OPTIONS,
+            absent_mask_kl_weight=.4, distractor_compete_weight=.25) as b:
+        assert g.g63b._dustbin_policy(raw) == dict(scale_norm_dustbin=True, dustbin_ref_tokens=4096)
+        assert b.q4.mo_compete_weight > 0
+        out = g._Call(b, targets)(x, y[:, 0].float(), target_masks=y, valid_objects=valid, distractor_mask=dist)
+        assert out.loss.isfinite() and out.kd_loss > 0
+        assert torch.equal(out.endpoints.mask_gate, valid[:, None].expand(-1, 2, -1))
+        out.mask_logits.retain_grad()
+        out.occ_logits.retain_grad()
+        out.loss.backward()
+        for logits in (out.mask_logits, out.occ_logits):
+            grad = logits.grad.transpose(1, 2).flatten(2)
+            assert grad.isfinite().all() and torch.equal(grad.ne(0).any(-1), valid)
+        for name in g._ABLATION_KEYS:
+            parameter = raw.get_parameter(name)
+            assert parameter.requires_grad and parameter.grad.isfinite().all() and parameter.grad.any()
+
+
+@pytest.mark.parametrize("batch,chunks", [(1, 4), (2, 3), (3, 3)])
+def test_g80_k3_teacher_expansion(batch, chunks):
+    t = chunks * 16
+    x = torch.arange(batch*t).float().view(batch, t, 1, 1, 1).expand(-1, -1, 3, 4, 4)
+    prompt = torch.eye(4)[:3, None].expand(3, 4, 4).repeat(batch, 1, 1, 1)
+    valid = _G80_VALID[:batch]
+    prepared = prompt * valid[..., None, None]
+
+    class Teacher(_RolloutTeacher):
+        def forward(self, x, prompt, *, query_only_last_n, cached_rgb_stem=None):
+            assert torch.equal(cached_rgb_stem["f2_rgb"], x[:, -1:, :1, :1, :1])
+            assert torch.equal(prompt, prepared.flatten(0, 1)[:, None])
+            return super().forward(x, prompt, query_only_last_n=query_only_last_n)
+
+    teacher = Teacher()
+    stems = teacher.encode_rgb_stem_2d(x)
+    suffix = {"f2_rgb": stems["f2_rgb"][:, 7::8]}
+    with g.install_g65_stage3_train_accel(teacher, tiny(), teacher_window=24, rollout_chunks="auto") as b:
+        pairs = [g._prefix_pair(teacher, x[:, :16], prompt, valid, True)]
+        for start in range(16, t, 16):
+            pairs.append(b._window_rows(x, prepared, valid, start, suffix, True))
+        for i, (mask, occ) in enumerate(pair for chunk in pairs for pair in chunk):
+            expected = x[:, 8*i+7, :1] + prepared
+            assert torch.equal(mask, expected) and torch.equal(occ, expected.amax((-2, -1)))
+
+
+@pytest.mark.parametrize("policy,shapes", [
+    (1, ((1024, 2, 1), (512, 4, 1))),
+    ("auto", ((1024, 1, 4), (512, 2, 3))),
+])
+def test_g80_k3_dual_resolution_residency(policy, shapes, simulated_capture):
+    # Exercise real layout keys and LRU transitions at production geometry
+    # without allocating full clips or recording a device graph.
+    def layout(size, batch, chunks, k=3):
+        t = 16 * chunks
+        return g._TrainBatch(torch.empty(batch, t, 3, size, size, device="meta"),
+                             torch.empty(batch, k, size, size, device="meta"),
+                             torch.empty(batch, t, k, size, size, dtype=torch.bool, device="meta"),
+                             torch.ones(batch, k, dtype=torch.bool))
+
+    def capture(*args):
+        return g.types.SimpleNamespace(step=lambda *args: None)
+
+    with (g.install_g65_stage3_train_accel(ProbeTeacher(), _g79_cpu_student(), **_G79_OPTIONS,
+            rollout_chunks=policy, max_graph_shapes=2) as b,
+          patch.object(g, "_StaticRollout", side_effect=capture),
+          patch.object(g, "_StaticTrainStep", side_effect=capture),
+          patch.object(b, "_training_targets", return_value=()),
+          patch.object(torch.cuda, "empty_cache")):
+        b._rollout_graph = policy == "auto"
+        plans = {}
+        for shape in shapes * 3:
+            batch = layout(*shape)
+            assert not g._use_checkpoint(b.checkpoint_large_blocks, shape[0], shape[1])
+            key = b._training_signature(batch)
+            assert key != b._training_signature(layout(*shape, k=2))
+            batch.valid_objects[-1, -1] = False
+            assert b._training_signature(batch) == key and not b._stale_rollouts(key)
+            b._select_graph(key)
+            b._current.warm = g._SINGLE_WARMUP
+            b._update_on_stream(None, batch, None)
+            assert plans.setdefault(shape, b._training_plan) is b._training_plan
+        assert len(b._training_plans) == b.stats["train_captures"] == 2
+        # A third shape evicts the least recently used entry only.
+        third = layout(512, 3, 3 if policy == "auto" else 1)
+        b._select_graph(b._training_signature(third))
+        assert b._lookup_graph(b._training_signature(layout(*shapes[0]))) is None
+        assert b._lookup_graph(b._training_signature(layout(*shapes[1]))).training is plans[shapes[1]]

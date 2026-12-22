@@ -886,8 +886,10 @@ def _endpoint_kd(mask, occ, tm, to, truth, *, group=None, valid_objects=None,
             # require no teacher foreground and exclude missing-label rows.
             clean_empty = absent & (pred == 0) & (nr + nb == valid)
         if unlabeled_kd_gate and label_valid_mask is not None:
-            # A real ignore anywhere in a sparse frame vetoes pseudo-labels for all objects.
-            extra = ok & missing & full.all(-1, keepdim=True)
+            # Any active sibling's ignore vetoes the sparse frame. Padding
+            # may be entirely ignored and must not veto the real objects.
+            complete = full if valid_objects is None else full | ~valid_objects[:, None].bool()
+            extra = ok & missing & complete.all(-1, keepdim=True)
             pseudo = extra & (prob >= .85) & (pred >= .001 * valid)
             absent |= extra & (prob <= .05) & (pred < .0005 * valid)
             visible |= pseudo
@@ -5384,9 +5386,10 @@ class Stage3TrainAccelBridge(g62.CausalEndpointStage3Bridge):
         if model.training:
             raise RuntimeError("frozen teacher must stay in eval mode")
         if not hasattr(model, "encode_rgb_stem_2d") or not self._lease._teacher_single_object:
-            # The prompt is already masked. Passing invalid K=1 rows back
-            # through G34 would erase their finite RGB a second time.
-            return tuple(self._teacher_endpoint(frames[:, :n], prompt)
+            # Single-object prompts are already masked. G34 would erase RGB
+            # for invalid K=1 rows, but shared ID banks need the slot mask.
+            valid = None if self._lease._teacher_single_object else objects
+            return tuple(self._teacher_endpoint(frames[:, :n], prompt, valid_objects=valid)
                          for n in g62.PREFIXES)
         inputs = frames.detach(), prompt.detach(), objects
         size = frames.shape[-1]
@@ -5539,7 +5542,8 @@ class Stage3TrainAccelBridge(g62.CausalEndpointStage3Bridge):
                 rows.append((result["mask_logits"][:, -1].reshape(b, k, h, w).float().clone(),
                              result["occ_logits"][:, -1].reshape(b, k).float().clone()))
             else:
-                rows.append(self._teacher_endpoint(window, prompt))
+                valid = None if self._lease._teacher_single_object else objects
+                rows.append(self._teacher_endpoint(window, prompt, valid_objects=valid))
             self.stats["prefix_calls"] += 1
         return rows
 

@@ -8,7 +8,7 @@ Run the benchmark with --bench --warmup 32 --iters 128.
         output = stream.step(rgb1)
         saved = output["mask_logits"].clone()
 
-One immutable model, device, CUDA stream and geometry per instance. Inputs
+One model (explicit in-place swaps between videos), device, CUDA stream and geometry per instance. Inputs
 are normalized RGB [1,3,H,W], with [1,K,H,W] masks. K=1 or 2 independently
 conditioned objects run along the batch axis. Outputs are borrowed until
 the next call, with shapes [1,1,K,H,W] and [1,1,K]. First reset prepares
@@ -19,6 +19,7 @@ from __future__ import annotations
 import argparse
 from collections.abc import Mapping
 from copy import copy
+from functools import wraps
 import gc
 import hashlib
 import importlib.util
@@ -37,6 +38,7 @@ import threading
 import time
 from types import MethodType
 from unittest.mock import patch
+import weakref
 
 import torch
 
@@ -561,10 +563,33 @@ def _check_ablations(model, ablations):
         raise RuntimeError(f"model ablations {actual} differ from checkpoint {ablations}")
 
 
-def _load_native(ev, load, *args, **kwargs):
+def _select_native(ev, payload, which):
+    """Audit all checkpoint containers before selecting raw or EMA weights."""
+    from gb300_speedup_lab.walnut_h4k4_lab.run_g63b_certify_128m_ckpt import _state_siblings, _tensor_paths
+
+    if not isinstance(payload, Mapping):
+        raise ValueError("expected a checkpoint mapping")
+    siblings = _state_siblings(payload)
+    for key, sibling in siblings.items():
+        if not sibling:
+            raise ValueError(f"expected nonempty {key}")
+        _validate_ablation_state(sibling)
+        if not all(isinstance(k, str) and torch.is_tensor(v) for k, v in sibling.items()):
+            raise ValueError(f"{key} must map names to tensors")
+    for path in _tensor_paths(payload):
+        if len(path) != 2 or path[0] not in siblings or path[1] not in siblings[path[0]]:
+            raise ValueError(f"unexpected checkpoint tensor at {path}")
+    state = siblings[ev.STATE_DICT_KEYS[which]]
+    for key, sibling in siblings.items():
+        if sibling.keys() != state.keys():
+            raise ValueError(f"{key} keys differ from selected checkpoint state")
+    tensors = ev.load_checkpoint_state_dict(payload, which=which)
+    return tensors, siblings, _checkpoint_dustbin(payload, state), _checkpoint_u1_rope(payload, state)
+
+
+def _load_native(ev, load, *args, observe_checkpoint=None, **kwargs):
     """Keep PR-2K's strict loader and capture its actual raw/EMA selection."""
     from second_opt.vos import models
-    from gb300_speedup_lab.walnut_h4k4_lab.run_g63b_certify_128m_ckpt import _state_siblings, _tensor_paths
 
     policy = rope_policy = None
     ablations = _checkpoint_ablations({})
@@ -575,25 +600,11 @@ def _load_native(ev, load, *args, **kwargs):
 
     def select(payload, which):
         nonlocal policy, rope_policy, ablations, siblings
-        siblings = _state_siblings(payload)
-        for key, sibling in siblings.items():
-            if not sibling:
-                raise ValueError(f"expected nonempty {key}")
-            _validate_ablation_state(sibling)
-            if not all(isinstance(k, str) and torch.is_tensor(v) for k, v in sibling.items()):
-                raise ValueError(f"{key} must map names to tensors")
-        for path in _tensor_paths(payload):
-            if len(path) != 2 or path[0] not in siblings or path[1] not in siblings[path[0]]:
-                raise ValueError(f"unexpected checkpoint tensor at {path}")
-        state = siblings[ev.STATE_DICT_KEYS[which]]
-        for key, sibling in siblings.items():
-            if sibling.keys() != state.keys():
-                raise ValueError(f"{key} keys differ from selected checkpoint state")
-        tensors = ev.load_checkpoint_state_dict(payload, which=which)
-        source.update((k, state[k]) for k in _ABLATION_KEYS if k in state)
-        policy = _checkpoint_dustbin(payload, state)
-        rope_policy = _checkpoint_u1_rope(payload, state)
-        ablations = _checkpoint_ablations(state)
+        tensors, siblings, policy, rope_policy = _select_native(ev, payload, which)
+        source.update((k, tensors[k]) for k in _ABLATION_KEYS if k in tensors)
+        ablations = _checkpoint_ablations(tensors)
+        if observe_checkpoint is not None:
+            observe_checkpoint(payload, tensors, policy, rope_policy)
         return tensors
 
     def restore(model, state, *unused):
@@ -836,6 +847,116 @@ def _pack_convolutions(student):
     return packed
 
 
+class _StudentStreams:
+    def __init__(self):
+        self.lock = threading.RLock()
+        self.owners = weakref.WeakSet()
+        self.generation = 0
+
+
+_STUDENT_STREAMERS = weakref.WeakKeyDictionary()
+_LIVE_STORAGE_OWNERS = {}
+_LIVE_STREAMERS = weakref.WeakSet()
+_REGISTRY_LOCK = threading.RLock()
+
+
+def _storage_keys(weights):
+    return frozenset((str(t.device), t.untyped_storage().data_ptr()) for t in weights
+                     if t.numel() and not t.is_meta)
+
+
+def _tensor_byte_interval(t):
+    lo = hi = 0
+    for stride, size in zip(t.stride(), t.shape):
+        if size > 1:
+            delta = (size - 1) * stride
+            if delta < 0:
+                lo += delta
+            else:
+                hi += delta
+    base = t.data_ptr()
+    step = t.element_size()
+    return str(t.device), base + lo * step, base + (hi + 1) * step
+
+
+def _weight_intervals(weights):
+    raw = sorted(_tensor_byte_interval(t) for t in weights
+                 if t.layout == torch.strided and t.numel() and not t.is_meta and not t._is_zerotensor())
+    merged = []
+    for device, start, end in raw:
+        if merged and merged[-1][0] == device and start <= merged[-1][2]:
+            prev_dev, prev_start, prev_end = merged[-1]
+            if end > prev_end:
+                merged[-1] = (prev_dev, prev_start, end)
+        else:
+            merged.append((device, start, end))
+    return tuple(merged)
+
+
+def _intervals_overlap(a, b):
+    i = j = 0
+    while i < len(a) and j < len(b):
+        da, la, ha = a[i]
+        db, lb, hb = b[j]
+        if da < db or (da == db and ha <= lb):
+            i += 1
+        elif db < da or hb <= la:
+            j += 1
+        else:
+            return True
+    return False
+
+
+def _prune_storage_owners(keys):
+    with _REGISTRY_LOCK:
+        for key in keys:
+            owners = _LIVE_STORAGE_OWNERS.get(key)
+            if owners is not None and not any(True for _ in owners):
+                del _LIVE_STORAGE_OWNERS[key]
+
+
+def _validate_swap_destinations(student):
+    # Include nonpersistent buffers and repeated registrations. Detached state_dict
+    # entries alone cannot tell us whether the registered tensors are leaves.
+    intervals = []
+    for tensors in (student.named_parameters(remove_duplicate=False),
+                    student.named_buffers(remove_duplicate=False)):
+        for name, dst in tensors:
+            if (dst.layout != torch.strided or dst.is_meta or not dst.is_leaf or dst.is_inference()
+                    or dst._is_zerotensor() or dst.is_neg() or dst.is_conj()):
+                raise RuntimeError(f"destination {name} is not writable for in-place swap")
+            if not dst.numel():
+                continue
+            span = 1
+            for stride, size in sorted((s, n) for s, n in zip(dst.stride(), dst.shape) if n > 1):
+                if stride < span:
+                    raise RuntimeError(f"destination {name} has internally overlapping or invalid strides")
+                span += (size - 1) * stride
+            # Absolute half-open byte intervals also catch distinct storage wrappers.
+            start = dst.data_ptr()
+            intervals.append((str(dst.device), start, start + span * dst.element_size()))
+    intervals.sort()
+    for (device, _, end), (other, start, _) in zip(intervals, intervals[1:]):
+        if device == other and start < end:
+            raise RuntimeError("destination parameters share overlapping storage; cannot swap weights in place")
+    return tuple(intervals)
+
+
+def _student_locked(method):
+    @wraps(method)
+    def locked(self, *args, **kwargs):
+        with self._shared.lock:
+            return method(self, *args, **kwargs)
+    return locked
+
+
+def _same_weight_view(src, dst):
+    return (src.device == dst.device and src.dtype == dst.dtype and src.shape == dst.shape
+            and src.stride() == dst.stride() and src.storage_offset() == dst.storage_offset()
+            and src.is_neg() == dst.is_neg() and src.is_conj() == dst.is_conj()
+            and src.untyped_storage().data_ptr() == dst.untyped_storage().data_ptr())
+
+
 class PR2ICUDAGraph128MStreamer:
     """One prompt, fourteen history slots and one current slot per attention layer.
 
@@ -897,17 +1018,34 @@ class PR2ICUDAGraph128MStreamer:
         self._config = cfg
         self._policy_links, self._rope_owners, self._dustbin_owners = _policy_owners(student)
         self._cross_attn = vars(student.qm_refiner).get("_cross_attn")
-        self._ablation_sig = _ablation_snapshot(student)
-        self._student = student.requires_grad_(False)
-        model = _pack_convolutions(student) if self.dtype == torch.bfloat16 else student
-        self._engine = g28.G28B2SlimB128MStreamEngine(model, g28.G28B2StreamConfig(
+        stream_cfg = g28.G28B2StreamConfig(
             k_mem=k_mem, kv_policy=kv_policy, protect_recent=protect_recent,
             quality_mode=quality_mode, min_commit_qual=min_commit_qual,
             qm_prompt_alpha=qm_prompt_alpha, qm_vis_gate=qm_vis_gate, ic2_dyn_decay=ic2_dyn_decay,
             ic2_slot_aligned=ic2_slot_aligned, mf_delayed_rel=mf_delayed_rel,
             mf_num_mature=4 if mf_delayed_rel else 0, zero_copy_kv=zero_copy_kv,
             asym_kv_mode="pool_t_gt_0" if pool_kv else "match_causal_full",
-            compile_regions=False, cuda_graph=False))
+            compile_regions=False, cuda_graph=False)
+        with _REGISTRY_LOCK:
+            self._shared = _STUDENT_STREAMERS.setdefault(student, _StudentStreams())
+        # Serialize packing with swaps even for distinct students using assign=True.
+        with self._shared.lock, _REGISTRY_LOCK:
+            self._initialize(student, stream_cfg)
+            self._weight_gen = self._shared.generation
+            self._shared.owners.add(self)
+            self._storage_keys = _storage_keys(self._weights)
+            self._weight_intervals = _weight_intervals(self._weights)
+            self._storage_cleanup = weakref.finalize(self, _prune_storage_owners, self._storage_keys)
+            _LIVE_STREAMERS.add(self)
+            for key in self._storage_keys:
+                _LIVE_STORAGE_OWNERS.setdefault(key, weakref.WeakSet()).add(self)
+
+    def _initialize(self, student, stream_cfg):
+        g28 = _provider()
+        self._ablation_sig = _ablation_snapshot(student)
+        self._student = student.requires_grad_(False)
+        model = _pack_convolutions(student) if self.dtype == torch.bfloat16 else student
+        self._engine = g28.G28B2SlimB128MStreamEngine(model, stream_cfg)
         # Hold the model storage for the entire graph lifetime. Check
         # versions before reset can invalidate any packed weight caches.
         self._weights = (*student.parameters(), *student.buffers())
@@ -930,15 +1068,25 @@ class PR2ICUDAGraph128MStreamer:
         # The signature tuple is immutable and reused by identity between resets.
         return tuple((e, e._cache_gen, e._last_model_sig) for e in self._engines)
 
-    def _pointers_now(self):
-        # Scan addresses only at capture/reset boundaries. G28 advances the
-        # generation before replacing packed storage between these checks.
+    def _storage_pointers(self):
         def packed(e):
-            return tuple(t.data_ptr() for cache in (e._lin_w_cache, e._gdn2_w_qkv, e._fa3d_w_kv)
-                         for entry in cache.values() for t in entry[1:] if t is not None)
+            for cache in (e._lin_w_cache, e._gdn2_w_qkv, e._fa3d_w_kv):
+                for entry in cache.values():
+                    for t in entry[1:]:
+                        if t is not None:
+                            yield t.data_ptr()
+            for hw in e._hyena_w_cache.values():
+                for value in vars(hw).values():
+                    for t in value if isinstance(value, tuple) else (value,):
+                        if torch.is_tensor(t):
+                            yield t.data_ptr()
 
-        return (self._cache_keys_now(), _ablation_snapshot(self._student),
-                tuple((e._anchor_ptr_sig(), packed(e)) for e in self._engines))
+        return (tuple(t.data_ptr() for t in self._weights),
+                tuple(m.weight.data_ptr() for m in self._engine.model.modules() if isinstance(m, torch.nn.Conv2d)),
+                tuple((e._anchor_ptr_sig(), tuple(packed(e))) for e in self._engines))
+
+    def _pointers_now(self):
+        return self._cache_keys_now(), _ablation_snapshot(self._student), self._storage_pointers()
 
     def _dispatch_delta(self, before):
         gluon, wave6 = self._counts()
@@ -964,9 +1112,11 @@ class PR2ICUDAGraph128MStreamer:
         sizes = [e.state_breakdown() for e in self._engines]
         return {key: sum(row[key] for row in sizes) for key in sizes[0]}
 
-    def _check(self, frame):
+    def _check_student(self):
         if self._engine is None:
             raise RuntimeError("streamer closed")
+        if self._weight_gen != self._shared.generation:
+            raise RuntimeError("stale student weight generation, rebuild streamer")
         if getattr(self._student, "blocks", None) is not self._blocks or len(self._blocks) != self._n_blocks:
             raise RuntimeError("student changed u1_rope policy, rebuild streamer")
         if getattr(self._student, "config", None) is not self._config:
@@ -1009,6 +1159,9 @@ class PR2ICUDAGraph128MStreamer:
                 raise RuntimeError("student changed dustbin policy, rebuild streamer")
         if self._owner is not None and self._owner != torch.cuda.current_stream(self.device):
             raise RuntimeError("use the same CUDA stream for the entire session")
+
+    def _check(self, frame):
+        self._check_student()
         if (frame.device != self.device or frame.dtype not in (torch.float32, torch.bfloat16)
                 or frame.ndim != 4 or frame.shape[:2] != (1, 3)
                 or any(n < 16 or n % 16 for n in frame.shape[-2:])):
@@ -1020,7 +1173,7 @@ class PR2ICUDAGraph128MStreamer:
         return torch.autocast(self.device.type, dtype=torch.bfloat16,
                               enabled=self.dtype == torch.bfloat16, cache_enabled=False)
 
-    def _seed(self, prompt):
+    def _check_frozen(self):
         version = _provider()._safe_version
         current = (*self._student.parameters(), *self._student.buffers())
         if (any(p.requires_grad for p in self._student.parameters())
@@ -1030,6 +1183,116 @@ class PR2ICUDAGraph128MStreamer:
                 or any(old is not new for old, new in zip(self._weights, current, strict=True))
                 or tuple(version(p) for p in self._weights) != self._versions):
             raise RuntimeError("student changed, rebuild streamer")
+
+    def swap_weights_inplace(self, state_dict):
+        """Replace checkpoint weights between episodes, retaining all captured storage."""
+        self._swap_shared_weights(state_dict, (self,))
+
+    @staticmethod
+    def _swap_shared_weights(state_dict, streams):
+        streams = tuple(streams)
+        if not streams:
+            raise ValueError("expected at least one streamer")
+        with streams[0]._shared.lock, _REGISTRY_LOCK:
+            streams[0]._swap_locked(state_dict, streams)
+
+    def _swap_locked(self, state_dict, streams):
+        for stream in streams:
+            stream._check_student()
+            stream._check_frozen()
+            if stream._student is not self._student:
+                raise RuntimeError("expected streams sharing one student")
+            if stream._graphs and stream._pointers_now() != stream._pointers:
+                raise RuntimeError("graph storage changed before swap")
+        if len(streams) != len(self._shared.owners) or set(streams) != set(self._shared.owners):
+            raise RuntimeError("use _swap_shared_weights with all live streamers sharing this student")
+        intervals = _validate_swap_destinations(self._student)
+        keys = _storage_keys(self._weights)
+        if (any(owner not in streams for key in keys for owner in _LIVE_STORAGE_OWNERS.get(key, ()))
+                or any(owner not in streams and _intervals_overlap(intervals, owner._weight_intervals)
+                       for owner in _LIVE_STREAMERS)):
+            raise RuntimeError("another live G63B streamer shares weight storage with this student")
+        if keys != self._storage_keys or _weight_intervals(self._weights) != self._weight_intervals:
+            raise RuntimeError("student storage changed, rebuild streamer")
+        if not isinstance(state_dict, Mapping):
+            raise TypeError("swap_weights_inplace requires a state dict mapping")
+        expected = self._student.state_dict()
+        _validate_state_schema(state_dict, expected, "swap_weights_inplace")
+        for key in _ABLATION_KEYS:
+            if key in expected and (state_dict[key].shape != expected[key].shape
+                                    or state_dict[key].dtype != expected[key].dtype):
+                raise ValueError(f"swap_weights_inplace incompatible ablation tensor {key}")
+        if self.device.type == "cuda":
+            owner = torch.cuda.current_stream(self.device)
+            for stream in streams:
+                if stream._owner is None:
+                    stream._owner = owner
+            owner.synchronize()
+        pointers = [stream._storage_pointers() for stream in streams]
+        with torch.inference_mode(False), torch.no_grad():
+            # A state_dict may alias any destination, including a later source in a cycle.
+            staged = []
+            for name, dst in expected.items():
+                src = state_dict[name]
+                if not _same_weight_view(src, dst):
+                    value = src.to(device=dst.device, dtype=dst.dtype, non_blocking=dst.is_cuda, copy=True)
+                    staged.append((dst, value, dst.clone()))
+            if self._owner is not None:
+                self._owner.synchronize()
+            written = 0
+            try:
+                for dst, value, _ in staged:
+                    written += 1
+                    dst.copy_(value)
+                for stream, before in zip(streams, pointers, strict=True):
+                    stream._refresh_after_swap(before)
+                if self._owner is not None:
+                    self._owner.synchronize()
+            except BaseException as failure:
+                rollback_error = None
+                try:
+                    # Restore even the failing destination if copy_ wrote before raising.
+                    for i in reversed(range(written)):
+                        dst, _, backup = staged[i]
+                        try:
+                            torch.ops.aten.copy_.default(dst, backup)
+                        except Exception as exc:
+                            if rollback_error is None:
+                                rollback_error = exc
+                finally:
+                    for stream in streams:
+                        stream.close()
+                if rollback_error is not None:
+                    raise failure from rollback_error
+                raise
+            self._shared.generation += 1
+            for stream in streams:
+                stream._weight_gen = self._shared.generation
+
+    def _refresh_after_swap(self, before):
+        # Kernel generation must round exactly as it did at capture, including under BF16 AMP.
+        with self._amp():
+            packed = self._engine.model
+            if packed is not self._student:
+                modules = dict(self._student.named_modules())
+                for name, dst in packed.named_modules():
+                    if isinstance(dst, torch.nn.Conv2d):
+                        src = modules[name]
+                        if dst.weight.data_ptr() != src.weight.data_ptr():
+                            dst.weight.copy_(src.weight.detach())
+            for engine in self._engines:
+                engine.refresh_weight_caches_inplace()
+        self.step_idx = 0
+        self._versions = tuple(_provider()._safe_version(t) for t in self._weights)
+        self._ablation_sig = _ablation_snapshot(self._student)
+        self._cache_keys = self._cache_keys_now()
+        if self._storage_pointers() != before:
+            raise RuntimeError("weight refresh moved graph storage")
+        if self._graphs:
+            self._pointers = self._pointers_now()
+
+    def _seed(self, prompt):
+        self._check_frozen()
         outputs = []
         for i, e in enumerate(self._engines):
             e.reset()
@@ -1073,6 +1336,7 @@ class PR2ICUDAGraph128MStreamer:
         finally:
             self._owner.wait_stream(side)
 
+    @_student_locked
     @torch.no_grad()
     def reset(self, prompt_frame, prompt_mask):
         """Start a video. Reset never carries KV, queries or temporal state across videos."""
@@ -1128,6 +1392,7 @@ class PR2ICUDAGraph128MStreamer:
         self.step_idx = 1
         return dict(self._outputs)
 
+    @_student_locked
     @torch.no_grad()
     def step(self, frame_t):
         """Consume one frame. Take ownership with .clone() outside the replay path."""
@@ -1151,6 +1416,7 @@ class PR2ICUDAGraph128MStreamer:
         self.step_idx += 1
         return dict(self._outputs)
 
+    @_student_locked
     def close(self):
         if self._engine is not None:
             if self._owner is not None:
@@ -1159,6 +1425,13 @@ class PR2ICUDAGraph128MStreamer:
             for engine in self._engines:
                 engine.close()
             self._engines = ()
+            self._shared.owners.discard(self)
+            with _REGISTRY_LOCK:
+                _LIVE_STREAMERS.discard(self)
+                self._weight_intervals = ()
+                for key in self._storage_keys:
+                    _LIVE_STORAGE_OWNERS[key].discard(self)
+                self._storage_cleanup()
             self._student = self._cross_attn = None
             self._cache_keys = ()
             self._weights = ()

@@ -94,7 +94,7 @@ def test_parser_and_help(capsys):
         runner.main(["--help"])
     assert exc.value.code == 0
     help_text = capsys.readouterr().out
-    for flag in ("--shard", "--g63b-mode", "--g63b-require-eligible", "--out-dir", "--certify-out-json",
+    for flag in ("--g63b-ckpt-list", "--g63b-frame-cache-gb", "--shard", "--g63b-mode", "--g63b-require-eligible", "--out-dir", "--certify-out-json",
                  "--eval-resolution", "--which model", "--g63b-kv-policy", "--g63b-mf-delayed-rel",
                  "--g63b-qm-vis-gate", "--g63b-ic2-dyn-decay", "--g63b-zero-copy-kv"):
         assert flag in help_text
@@ -180,6 +180,10 @@ class FakeStream:
 
     def __exit__(self, *exc):
         self.close()
+
+    def swap_weights_inplace(self, state_dict):
+        self.model.load_state_dict(state_dict, strict=True)
+        self.step_idx = 0
 
     def reset(self, frame, prompt):
         assert frame.shape[:2] == (1, 3) and prompt.shape[:2] == (1, 1)
@@ -1113,3 +1117,483 @@ def test_u1_native_checkpoint_and_cli_provenance(tmp_path, monkeypatch, pixels):
         assert report["eligible"] and report["steps"] == 2
         assert report["u1_rope_policy"] == report["accelerator"]["u1_rope_policy"] == rope
         assert report["dustbin_policy"] == report["accelerator"]["dustbin_policy"] == dustbin
+
+
+@pytest.mark.parametrize("flags", [["--ckpt=x"], ["--out", "dir"], ["--out-dir=x"], ["--merge-only=x"],
+                                   ["--merge-shards", "dir"], ["--self-test"], ["--certify-out-json", "x"]])
+def test_list_conflicts(flags):
+    with pytest.raises(SystemExit, match="2"):
+        runner.main(["--g63b-ckpt-list", "unused", "--", *flags])
+
+
+@pytest.mark.parametrize("value", ["-1", "inf", "nan"])
+def test_list_cache_budget(value):
+    with pytest.raises(SystemExit, match="2"):
+        runner._parse_args(["--g63b-frame-cache-gb", value])
+
+
+def test_list_preflight(tmp_path, monkeypatch):
+    monkeypatch.setattr(ev, "main", _unexpected)
+    spec = tmp_path / "spec.json"
+    stats = tmp_path / "stats.json"
+    ckpt = tmp_path / "weights.pt"
+    ckpt.write_bytes(b"private")
+    first = dict(out=str(tmp_path / "first"), ckpt=str(ckpt))
+    second = dict(first, out=str(tmp_path / "second"))
+    args = ["--g63b-ckpt-list", str(spec), "--g63b-stats-json", str(stats)]
+    opts, rest = runner._parse_args(args)
+    assert not rest and opts.g63b_frame_cache_gb == 32 and opts.g63b_ckpt_list == spec
+    spec.write_text("[")
+    with pytest.raises(json.JSONDecodeError):
+        runner.main(args)
+    for bad in ([], {}, {"checkpoints": [first], "extra": 1}, [1], [{}], [dict(first, name=1)],
+                [dict(first, which="bad")], [dict(first, ckpt=" ")], [dict(first, typo=True)],
+                [dict(first, out_dir="other")], [first, dict(first, out=first["out"] + "/.")],
+                [first, dict(second, stats_json=str(spec))], [first, dict(second, stats_json=str(stats))],
+                [first, dict(second, stats_json=str(ckpt))]):
+        spec.write_text(json.dumps(bad))
+        with pytest.raises(ValueError):
+            runner.main(args)
+    spec.write_text(json.dumps([first, dict(second, ckpt=str(tmp_path / "missing"))]))
+    with pytest.raises(FileNotFoundError):
+        runner.main(args)
+    path = Path(second["out"]) / "per_frame.jsonl"
+    path.parent.mkdir()
+    path.write_text("preserve me")
+    spec.write_text(json.dumps([first, second]))
+    with pytest.raises(ValueError, match="non-JSON"):
+        runner.main(args)
+    assert not stats.exists() and not Path(first["out"]).exists()
+    assert path.read_text() == "preserve me"
+
+
+@pytest.mark.parametrize("protocol,folder", [("official", ""), ("both", "official"), ("both", "internal")])
+def test_list_reserves_png_trees_and_json_sidecars(tmp_path, monkeypatch, protocol, folder):
+    monkeypatch.setattr(ev, "main", _unexpected)
+    spec = tmp_path / "spec.json"
+    ckpt = tmp_path / "weights.pt"
+    ckpt.write_bytes(b"private")
+    first = dict(out=str(tmp_path / "first"), ckpt=str(ckpt))
+    second = dict(first, out=str(tmp_path / "second"))
+    png = Path(first["out"]) / folder / "preds_png"
+    png.mkdir(parents=True)
+    flags = ["--g63b-ckpt-list", str(spec), "--save-png", "--protocol", protocol]
+    for destination in (png / "video/stats.json", tmp_path / "wrong.png"):
+        spec.write_text(json.dumps([dict(second, stats_json=str(destination)), first]))
+        with pytest.raises(ValueError, match="parent or child|[.]json suffix"):
+            runner.main(flags)
+        spec.write_text(json.dumps([first, second]))
+        with pytest.raises(ValueError, match="parent or child|[.]json suffix"):
+            runner.main([*flags, "--g63b-stats-json", str(destination)])
+        assert not destination.exists()
+    spec.write_text(json.dumps([first, dict(second, out=str(png / "nested"))]))
+    with pytest.raises(ValueError, match="parent or child"):
+        runner.main(flags)
+    assert not list(png.iterdir())
+    link = png / "stats.json"
+    link.symlink_to(tmp_path / "external.json")
+    spec.write_text(json.dumps([dict(second, stats_json=str(link)), first]))
+    with pytest.raises(ValueError, match="parent or child"):
+        runner.main(flags)
+    assert link.is_symlink()
+
+
+@pytest.mark.parametrize("writer", ["entry", "global", "native"])
+def test_list_protects_shard_metadata(tmp_path, monkeypatch, writer):
+    monkeypatch.setattr(ev, "main", _unexpected)
+    root = tmp_path / "cache"
+    meta = root / "shard/meta.json"
+    meta.parent.mkdir(parents=True)
+    meta.write_text('{"clips":[]}')
+    val = tmp_path / "val.json"
+    val.write_text(json.dumps(dict(cache_root=str(root), shards=[dict(path="shard")])))
+    spec, ckpt, out = tmp_path / "spec.json", tmp_path / "student.pt", tmp_path / "out"
+    ckpt.touch()
+    job = dict(ckpt=str(ckpt), out=str(out))
+    args = ["--g63b-ckpt-list", str(spec), "--val-manifest", str(val)]
+    if writer == "native":
+        out.mkdir()
+        (out / "summary.json").hardlink_to(meta)
+    elif writer == "entry":
+        job["stats_json"] = str(meta)
+    else:
+        args += ["--g63b-stats-json", str(meta)]
+    spec.write_text(json.dumps([job]))
+    with pytest.raises(ValueError, match="separate paths"):
+        runner.main(args)
+    assert meta.read_text() == '{"clips":[]}'
+
+
+def test_list_cache_rechecks_firewall_inputs(tmp_path, monkeypatch):
+    val = tmp_path / "val.json"
+    val.write_text(json.dumps(dict(shards=[dict(path=".")])))
+    meta = tmp_path / "meta.json"
+    meta.write_text('{"clips":[{"dataset":"sav","recording_key":"sav:a"}]}')
+    split = tmp_path / "sav/sav_test/sav_test.txt"
+    split.parent.mkdir(parents=True)
+    # Even a filesystem reporting identical stat fields must invalidate on content.
+    monkeypatch.setattr(runner, "_file_identity", lambda path: str(path))
+    with runner.ExitStack() as stack:
+        runner._cache_discovery(stack, ev)
+
+        def firewall():
+            return ev.discover_val_videos([], data_root=tmp_path, val_manifest_path=val,
+                                          val_blocklist_path=None)[1]
+
+        initial = firewall()
+        assert firewall() is initial
+        meta.write_text(meta.read_text().replace("sav:a", "sav:b"))
+        assert firewall().allowed_recording_keys == {"sav:b"}
+        split.write_text("a")
+        assert firewall().test_recording_keys == {"sav:a"}
+        split.write_text("b")
+        with pytest.raises(RuntimeError, match="Eval firewall violation"):
+            firewall()
+        split.unlink()
+        assert not firewall().test_recording_keys
+        for lock in (val.with_suffix(".sha256"), Path(f"{val}.sha256")):
+            lock.write_text("0" * 64)
+            with pytest.raises(RuntimeError, match="Manifest SHA-256 mismatch"):
+                firewall()
+            lock.write_text(runner._sha(val))
+            locked = firewall()
+            lock.unlink()
+            assert firewall() is not locked
+        meta.unlink()
+        with pytest.raises(FileNotFoundError):
+            firewall()
+
+
+def test_list_cache_rechecks_dataset_controls_and_prompt(tmp_path, davis):
+    root = tmp_path / "davis2017/DAVIS"
+    with runner.ExitStack() as stack:
+        runner._cache_discovery(stack, ev)
+
+        def discover():
+            return ev.discover_val_videos(["davis2017"], data_root=tmp_path,
+                                          val_manifest_path=tmp_path / "val.json", val_blocklist_path=None)[0]
+
+        assert len(discover()) == 2
+        (root / "ImageSets/2017/val.txt").write_text("first\n")
+        assert len(discover()) == 1
+        prompt = root / "Annotations/Full-Resolution/first/00000.png"
+        Image.fromarray(np.full((12, 23), 5, np.uint8)).save(prompt)
+        assert discover()[0].object_ids == (5,)
+        (root / "JPEGImages/Full-Resolution/first/00001.jpg").unlink()
+        with pytest.raises(RuntimeError, match="jpeg count"):
+            discover()
+
+
+def test_list_cache_rechecks_lvos_and_sav_discovery(tmp_path):
+    val = tmp_path / "val.json"
+    val.write_text(json.dumps(dict(shards=[dict(path=str(tmp_path))])))
+    clips = [dict(dataset=ds, recording_key=f"{ds}:v") for ds in ("lvos_v2", "sav")]
+    (tmp_path / "meta.json").write_text(json.dumps(dict(clips=clips)))
+    lvos, sav = tmp_path / "lvos_v2/valid/valid", tmp_path / "sav/sav_val"
+    for images in (lvos / "JPEGImages/v", sav / "JPEGImages_24fps/v"):
+        images.mkdir(parents=True)
+        Image.new("RGB", (16, 16)).save(images / "000.jpg")
+    ann = sav / "Annotations_6fps/v/1"
+    ann.mkdir(parents=True)
+    Image.new("L", (16, 16), 1).save(ann / "000.png")
+    split, metadata = sav / "sav_val.txt", lvos / "meta.json"
+    split.write_text("v\n")
+    metadata.write_text('{"videos":{"v":{"objects":{"1":{"frame_range":{"start":"000"}}}}}}')
+    with runner.ExitStack() as stack:
+        runner._cache_discovery(stack, ev)
+
+        def discover():
+            return ev.discover_val_videos(["lvos_v2", "sav"], data_root=tmp_path,
+                                          val_manifest_path=val, val_blocklist_path=None)[0]
+
+        tasks = discover()
+        assert len(tasks) == 2 and discover()[0] is tasks[0]
+        metadata.write_text('{"videos":{}}')
+        assert [t.dataset for t in discover()] == ["sav"]
+        split.write_text("")
+        assert discover() == []
+
+
+def test_list_cache_invalidates_changed_files(tmp_path, monkeypatch):
+    frame, val, block, subset = (tmp_path / name for name in ("frame", "val", "block", "subset"))
+    for path in (frame, val, block, subset):
+        path.write_text("1")
+
+    def decode(paths, size, **kwargs):
+        return [torch.tensor(int(path.read_text())) for path in paths]
+
+    def discover(datasets, **kwargs):
+        return [val.read_text() + block.read_text()], object()
+
+    def select(tasks, manifest_path, firewall):
+        return tasks, dict(version=manifest_path.read_text())
+
+    monkeypatch.setattr(ev, "preload_video_frames_u8", decode)
+    monkeypatch.setattr(ev, "discover_val_videos", discover)
+    monkeypatch.setattr(ev, "apply_video_subset_manifest", select)
+    stats = {}
+    with runner.ExitStack() as stack:
+        runner._cache_frames(stack, ev, 128, stats)
+        runner._cache_discovery(stack, ev)
+        read = ev.preload_video_frames_u8
+        assert read([frame], 1)[0] == read([frame], 1)[0] == 1
+        frame.write_text("22")
+        assert read([frame], 1)[0] == 22
+        replacement = tmp_path / "new"
+        replacement.write_text("33")
+        stamp = frame.stat().st_mtime_ns
+        runner.os.utime(replacement, ns=(stamp, stamp))
+        replacement.replace(frame)
+        assert read([frame], 1)[0] == 33
+        before = runner._file_identity(frame)
+        frame.write_text("44")
+        runner.os.utime(frame, ns=(stamp, stamp))
+        assert runner._file_identity(frame)[:-1] == before[:-1]
+        assert read([frame], 1)[0] == 44
+        assert stats["hits"] == 1 and stats["misses"] == 4
+
+        def versions():
+            tasks, firewall = ev.discover_val_videos(["davis"], val_manifest_path=val, val_blocklist_path=block)
+            return ev.apply_video_subset_manifest(tasks, subset, firewall=firewall)
+
+        assert versions() == (["11"], {"version": "1"})
+        val.write_text("22")
+        assert versions() == (["221"], {"version": "1"})
+        block.write_text("33")
+        assert versions() == (["2233"], {"version": "1"})
+        subset.write_text("44")
+        assert versions() == (["2233"], {"version": "44"})
+        monkeypatch.setattr(runner, "_file_identity", lambda path: str(path))
+        assert versions() == (["2233"], {"version": "44"})
+        for path, value, expected in ((val, "55", "5533"), (block, "66", "5566"), (subset, "77", "5566")):
+            stamp = path.stat().st_mtime_ns
+            path.write_text(value)
+            runner.os.utime(path, ns=(stamp, stamp))
+            assert versions() == ([expected], {"version": subset.read_text()})
+
+
+def test_list_frame_cache_lru_mutation_and_disable(monkeypatch):
+    calls = []
+
+    def decode(paths, size, **kwargs):
+        calls.append(paths)
+        return [torch.ones(3, size, size, dtype=torch.uint8) for _ in paths]
+
+    monkeypatch.setattr(ev, "preload_video_frames_u8", decode)
+    stats = {}
+    with runner.ExitStack() as stack:
+        runner._cache_frames(stack, ev, 24, stats)
+        read = ev.preload_video_frames_u8
+        read(["a"], 2)[0].zero_()
+        read(["b"], 2)
+        read([Path("a")], 2, max_workers=1)[0].zero_()
+        read(["c"], 2)
+        assert read(["a"], 2)[0].min() == 1
+        read(["b"], 2)
+        read(["b"], 3)
+        read(["b"], 3)
+        assert stats == dict(budget_bytes=24, hits=2, misses=6, evictions=2, peak_bytes=24)
+        read(["b"], 2, use_inter_area=True)
+        read(["b"], 2, resize_policy="anisotropic_area")
+        assert stats["misses"] == 8
+    with runner.ExitStack() as stack:
+        runner._cache_frames(stack, ev, 0, stats)
+        assert ev.preload_video_frames_u8 is decode
+    assert len(calls) == 8
+
+
+@pytest.fixture
+def list_students(tmp_path, monkeypatch):
+    # Keep the real evaluator, state selection, metadata, strict loading and metrics.
+    from second_opt.vos import models
+
+    class Tiny(Student):
+        def __init__(self):
+            super().__init__()
+            self.gain = torch.nn.Parameter(torch.ones(()))
+            self.config.img_size = 16
+            self.config.t_len = 16
+
+        def forward(self, frames, prompt, return_aux=False):
+            return super().forward(frames * self.gain, prompt, return_aux)
+
+    streams = []
+
+    def build(*args, **kwargs):
+        streams.append(FakeStream(*args, **kwargs))
+        return streams[-1]
+
+    monkeypatch.setattr(models, "build_vos_model", lambda *a, **kw: Tiny())
+    monkeypatch.setattr(runner._provider(), "_PRESET", "student")
+    monkeypatch.setattr(runner._provider(), "build_pr2i_128m_o1_cudagraph_streamer", build)
+    entries = []
+    for i in range(3):
+        path = tmp_path / f"student{i}.pt"
+        torch.save(dict(model_config=dict(preset_name="student"), step=i, best_ema_decay=0.9+i/100,
+                        training_config=dict(rgb_norm=" minus1_1 ", router_rev=f"r{i}"),
+                        model_state_dict=dict(gain=torch.tensor(i + 0.2)),
+                        ema_state_dict=dict(gain=torch.tensor(i + 0.7))), path)
+        entries.append(dict(ckpt=str(path), out_dir=str(tmp_path / f"list{i}"), name=f"test{i}",
+                            stats_json=str(tmp_path / f"stats{i}.json")))
+    entries[1]["which"] = "ema"
+    entries[2]["which"] = "model"
+    return entries, streams
+
+
+@pytest.mark.parametrize("prefix", ["qm_refiner", "alf"])
+def test_list_rebuilds_for_inferred_modules(tmp_path, davis, list_students, monkeypatch, prefix):
+    from second_opt.vos import models
+    from second_opt.vos.sm103_speedups import alf_slim_h4k4, query_mask_k2_sm103
+
+    def mount(model, **kwargs):
+        module = torch.nn.Module()
+        module.active_loop_k = 2
+        module.register_buffer("scale", torch.ones(()))
+        setattr(model, prefix, module)
+
+    entries, streams = list_students
+    if prefix == "qm_refiner":
+        build = models.build_vos_model
+
+        def without_qm(*args, **kwargs):
+            model = build(*args, **kwargs)
+            del model.qm_refiner
+            return model
+
+        monkeypatch.setattr(models, "build_vos_model", without_qm)
+        monkeypatch.setattr(query_mask_k2_sm103, "patch_walnut_h4k4_query_mask_k2", mount)
+        with_module = (entries[0], entries[2])
+    else:
+        monkeypatch.setattr(alf_slim_h4k4, "patch_walnut_h4k4_alf_slim", mount)
+        with_module = (entries[1],)
+    for entry in with_module:
+        payload = torch.load(entry["ckpt"], weights_only=True)
+        for key in ("model_state_dict", "ema_state_dict"):
+            payload[key][prefix + ".scale"] = torch.ones(())
+        torch.save(payload, entry["ckpt"])
+    spec, stats = tmp_path / "spec.json", tmp_path / "all.json"
+    spec.write_text(json.dumps(entries))
+    runner.main(["--g63b-ckpt-list", str(spec), "--g63b-stats-json", str(stats), *davis[2:]])
+    report = json.loads(stats.read_text())
+    # Missing QM and the native ALF wrapper both use the sliding-window fallback.
+    assert report["success"] and report["stream_rebuilds"] == 1 and report["weight_swaps"] == 0
+    assert report["entries"][1]["rebuilt"]
+    assert [row["eligible"] for row in report["entries"]] == [True, False, True]
+    assert len(streams) == 2 and all(stream.closed == 1 for stream in streams)
+
+
+def _without_times(path):
+    def clean(data):
+        return {k: v for k, v in data.items() if not k.endswith("wall_s")}
+    return json.loads(path.read_text(), object_hook=clean)
+
+
+@pytest.mark.parametrize("case", ["normal", "sharded", "rebuild"])
+def test_list_native_parity(tmp_path, davis, list_students, case, monkeypatch):
+    entries, streams = list_students
+    if case == "rebuild":
+        for entry in entries[1:]:
+            path = entry["ckpt"]
+            payload = torch.load(path, weights_only=True)
+            torch.save(dict(payload, rgb_norm="imagenet"), path)
+    spec, stats = tmp_path / "spec.json", tmp_path / "all.json"
+    spec.write_text(json.dumps({"checkpoints": entries} if case == "normal" else entries))
+    forwarded = davis[2:] + ["--g63b-require-eligible"]
+    num = 2 if case == "sharded" else 1
+    for rank in range(num):
+        flags = [*forwarded, "--shard", f"{rank}/{num}"]
+        with runner.patch.object(ev, "discover_val_videos", wraps=ev.discover_val_videos) as discover, \
+                runner.patch.object(ev, "apply_video_subset_manifest", wraps=ev.apply_video_subset_manifest) as subset:
+            runner.main(["--g63b-ckpt-list", str(spec), "--g63b-stats-json", str(stats), *flags])
+            assert discover.call_count == subset.call_count == 1
+        result = json.loads(stats.read_text())
+        assert result["eligible"] and result["success"] and result["mode"] == "ckpt_list"
+        rebuild = int(case == "rebuild")
+        assert result["captures"] == result["streams"] == 1 + rebuild
+        assert result["weight_swaps"] == 2 - rebuild and result["stream_rebuilds"] == rebuild
+        assert result["frame_cache_hits"] == 4 // num and result["frame_cache_misses"] == 2 // num
+        assert result["replays"] == result["steps"] > 0
+        for i, entry in enumerate(entries):
+            record = result["entries"][i]
+            assert record == json.loads(Path(entry["stats_json"]).read_text())
+            assert record["swapped"] == (i > rebuild) and record["rebuilt"] == (i == 1 and bool(rebuild))
+            assert record["replays"] == record["steps"] == 5 * record["resets"] > 0
+            assert record["videos"] == 2 // num and record["success"] and record["eligible"]
+            assert record["ckpt_sha256"] == runner._sha(Path(entry["ckpt"]))
+            out, cold = Path(entry["out_dir"]), tmp_path / f"cold{i}"
+            runner.main([*flags, "--ckpt", entry["ckpt"], "--out", str(cold),
+                         "--which", entry.get("which", "raw")])
+            if num > 1:
+                name = f"shard_{rank}_of_{num}.objects.json"
+                assert _without_times(out / name) == _without_times(cold / name)
+                name = f"per_frame.shard_{rank}_of_{num}.jsonl"
+                assert runner._sha(out / name) == runner._sha(cold / name)
+    hashes = set()
+    for i, entry in enumerate(entries):
+        out, cold = Path(entry["out_dir"]), tmp_path / f"cold{i}"
+        if num > 1:
+            for folder in (out, cold):
+                ev.merge_shard_outputs(folder)
+        summary = _without_times(out / "summary.json")
+        assert summary == _without_times(cold / "summary.json")
+        assert summary["config"]["config_hash"] and summary["config"]["ckpt_sha256"] == runner._sha(Path(entry["ckpt"]))
+        assert runner._sha(out / "per_frame.jsonl") == runner._sha(cold / "per_frame.jsonl")
+        hashes.add(runner._sha(out / "per_frame.jsonl"))
+    assert len(hashes) == 3 and all(s.closed == 1 for s in streams)
+
+
+def test_list_invalid_sibling_closes_session(tmp_path, davis, list_students):
+    entries, streams = list_students
+    path = entries[1]["ckpt"]
+    payload = torch.load(path, weights_only=True)
+    payload["model_state_dict"]["gain"].fill_(float("nan"))
+    torch.save(payload, path)
+    spec = tmp_path / "spec.json"
+    spec.write_text(json.dumps(entries))
+    with pytest.raises(ValueError, match="nonfinite"):
+        runner.main(["--g63b-ckpt-list", str(spec), *davis[2:]])
+    assert len(streams) == 1 and streams[0].closed == 1
+    assert not Path(entries[2]["out_dir"]).exists()
+
+
+@pytest.mark.parametrize("mode", ["off", "eager"])
+def test_list_without_frame_cache(tmp_path, davis, list_students, mode):
+    entries, streams = list_students
+    spec, stats = tmp_path / "spec.json", tmp_path / "stats.json"
+    spec.write_text(json.dumps(entries))
+    runner.main(["--g63b-mode", mode, "--g63b-frame-cache-gb", "0", "--g63b-ckpt-list", str(spec),
+                 "--g63b-stats-json", str(stats), *davis[2:]])
+    report = json.loads(stats.read_text())
+    assert report["success"] and report["eligible"] == (mode == "eager")
+    assert report["frame_cache_peak_bytes"] == report["frame_cache_hits"] == report["captures"] == 0
+    assert report["weight_swaps"] == (2 if mode == "eager" else 0)
+    assert len(streams) == int(mode == "eager") and all(s.closed == 1 for s in streams)
+
+
+@torch.no_grad()
+def test_list_real_eager_ablation_and_override_parity(tmp_path, davis):
+    g = runner._provider()
+    model = g._student("cpu", 64).eval()
+    g._restore_ablations(model, dict(qm_absent_null_sink=True, gdn2_l5_soft_occ_freeze=True))
+    raw, ema = model.state_dict(), model.state_dict()
+    ema["qm_refiner.delta_gates"] = torch.full_like(raw["qm_refiner.delta_gates"], 0.1)
+    ema["qm_refiner.out_gate"] = torch.full_like(raw["qm_refiner.out_gate"], 0.1)
+    ema["qm_refiner.absent_null_sink"] = torch.randn_like(raw["qm_refiner.absent_null_sink"])
+    ema._metadata[""]["g65_u1_rope"] = g._u1_rope_settings(True, (8, 8))
+    ema._metadata[""]["g65_dustbin"] = g._dustbin_settings(False, 1024)
+    path = tmp_path / "dual.pt"
+    torch.save(dict(model_config=model.config.to_dict(), g3_qm_cfg=model.qm_refiner.cfg.to_dict(),
+                    model_state_dict=raw, ema_state_dict=ema), path)
+    del model, raw, ema
+    spec, stats = tmp_path / "list.json", tmp_path / "report.json"
+    spec.write_text(json.dumps([dict(ckpt=str(path), which=key, out=str(tmp_path / key)) for key in ("raw", "ema")]))
+    flags = [*davis[4:], "--img-size", "64", "--max-videos", "1", "--hyena-backend", "pytorch",
+             "--g63b-require-eligible", "--g63b-mode", "eager", "--g63b-u1-ref-hw", "16",
+             "--g63b-dustbin-ref-tokens", "256", "--override-arch2", "on"]
+    runner.main([*flags, "--g63b-ckpt-list", str(spec), "--g63b-stats-json", str(stats)])
+    report = json.loads(stats.read_text())
+    assert report["weight_swaps"] == 1 and report["stream_rebuilds"] == 0
+    assert report["entries"][1]["swapped"] and report["entries"][1]["which"] == "ema"
+    runner.main([*flags, "--ckpt", str(path), "--out", str(tmp_path / "cold")])
+    assert _without_times(tmp_path / "ema/summary.json") == _without_times(tmp_path / "cold/summary.json")
+    assert runner._sha(tmp_path / "ema/per_frame.jsonl") == runner._sha(tmp_path / "cold/per_frame.jsonl")

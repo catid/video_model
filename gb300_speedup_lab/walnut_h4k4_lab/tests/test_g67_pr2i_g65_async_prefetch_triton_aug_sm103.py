@@ -4281,3 +4281,138 @@ def test_g79_cached_fp8_rollout_replays(chunks):
     # An FP8 preference can still record the native route.
     bridge._training_plan.counts.clear()
     assert g._check_replays(bridge, before, steps)["teacher_chunks"] == chunks
+
+
+def _g80_host_batch(loader):
+    """Decode the native K=3 host draw independently of the device writer."""
+    ds = loader.dataset
+    b, t, h, w = loader.batch_size, ds.t_len, ds.height, ds.width
+    slot = g.data._HostSlot(b, t, h, w, pin=False, multi_obj_k=3, load_distractors=True)
+    inputs = (slot.rgb, slot.masks_p, slot.valid, slot.present, slot.ignore_p, slot.weights, slot.ds_ids)
+    has_dist = []
+    has_ignore = loader.fill_host_buffers(
+        loader.next_indices(), *(v.numpy() for v in inputs), target_t_len=t, multi_obj_k=3,
+        obj_valid_buf=slot.obj_valid.numpy(), distractor_buf=slot.distractor_p.numpy(),
+        has_distractor_out=has_dist, long_window_prob=0.)
+    assert has_ignore
+    unpack = g.data.unpack_bitmasks_torch
+    masks = unpack(slot.masks_p, w).transpose(1, 2).bool()
+    present = slot.present.transpose(1, 2).bool()
+    ignore = unpack(slot.ignore_p, w).bool().unsqueeze(2)
+    dist = unpack(slot.distractor_p, w).bool().unsqueeze(2) if has_dist[0] else torch.zeros_like(ignore)
+    rgb = slot.rgb.permute(0, 1, 4, 2, 3).float() / 127.5 - 1
+    batch = g.data.VOSBatch(
+        rgb, masks[:, 0, :1], masks[:, :, :1], slot.valid.bool(), present[:, :, 0], ignore,
+        slot.weights, slot.ds_ids, distractor_mask=dist, prompt_masks_k=masks[:, 0].float(),
+        target_masks_k=masks, valid_objects=slot.obj_valid.bool(), present_masks_k=present)
+    return batch, slot.masks_p
+
+
+@pytest.mark.parametrize("chunks", [1, 3, 4])
+@pytest.mark.parametrize("objects", [2, 3])
+def test_g80_k3_fixture_and_adapter(tmp_path, chunks, objects):
+    t = 16 * chunks
+    path = g._fixture(tmp_path, 64, 2*objects, rollout_chunks=chunks, objects=objects)
+    assert g._G65_SHA256 == g.g65._sha(g.g65._MODULE)
+
+    def host_factory(loader, device, **options):
+        # Multi-object PR-2K augmentation is CUDA-only. Keep the actual loader
+        # and adapter, replacing just the device prefetcher with a host draw.
+        assert loader.multi_obj_k == options["multi_obj_k"] == 3
+        assert options["target_t_len"] == t and options["gpu_aug_backend"] == "triton"
+        batch, packed = _g80_host_batch(loader)
+        return SimpleNamespace(loader=loader, is_cuda=False, get_aug_probs=dict, get_long_window_config=dict,
+                               next_batch=lambda: batch, packed=packed)
+
+    with g.g65.install_g65_stage3_train_accel(ProbeTeacher(), tiny(),
+            rollout_chunks=1 if chunks == 1 else "auto") as bridge:
+        adapter = g.wrap_g65_with_async_prefetch_augs(
+            bridge, path, device="cuda", batch_size=2, multi_obj_k=3, _factory=host_factory,
+            shuffle=False, long_window_prob=0., num_threads=1, target_hw=64)
+        try:
+            batch = adapter.prefetcher.next_batch()
+            expected = torch.tensor([[True, True, objects == 3]] * 2)
+            assert torch.equal(batch.valid_objects, expected)
+            assert batch.target_masks_k.shape == (2, t, 3, 64, 64)
+            assert batch.prompt_masks_k.shape == (2, 3, 64, 64)
+            assert torch.equal(batch.present_masks_k, expected[:, None].expand(-1, t, -1))
+            assert torch.equal(batch.present_masks_k, batch.target_masks_k.any((-2, -1)))
+            assert batch.target_masks_k.sum(2).max() == 1
+            pf = object.__new__(g._GuardedPrefetcher)
+            pf.multi_obj_k, pf.training, pf._triton_aug_scratch = 3, False, None
+            packed = adapter.prefetcher.packed
+            pf._mark_vanished(batch, packed, 2, t, 64, 64)
+            assert not batch.target_vanished.any()
+            batch.distractor_mask.fill_(True)
+            view = next(adapter)
+            assert view.rollout_chunks == chunks and view.valid_objects.shape == (2, 3)
+            assert torch.equal(view.valid_objects, expected)
+            assert torch.equal(view.prompt, batch.prompt_masks_k)
+            assert torch.equal(view.target_masks, batch.target_masks_k)
+            assert torch.equal(view.ignore_pixel_mask, batch.ignore_pixel_mask.expand_as(view.target_masks))
+            assert torch.equal(view.distractor_mask, ~(batch.ignore_pixel_mask | view.target_masks.any(2, True)))
+            # Erase only the third output mask, leaving the source packed bits intact.
+            batch.target_masks_k[1, -1, 2].zero_()
+            pf._mark_vanished(batch, packed, 2, t, 64, 64)
+            view = g.stage3_view(batch, rollout_chunks=chunks)
+            assert view.target_vanished.shape == (2, t)
+            assert view.target_vanished.nonzero().tolist() == ([[1, t-1]] if objects == 3 else [])
+            assert not view.supervise_frame_mask[view.target_vanished].any()
+        finally:
+            adapter.prefetcher.loader.close()
+
+
+@gpu
+def test_g80_k3_sm103_rollout_aug_cpu_parity(tmp_path):
+    device, _ = g.g65._gpu1()
+    path = g._fixture(tmp_path, 64, 12, rollout_chunks=3, objects=3)
+    # A guaranteed flip exercises packed reads and output ordering without
+    # depending on the GPU and CPU random generators producing identical draws.
+    probs = dict(g._BASE_TRITON, camera_affine_prob=0., scale_jitter_prob=0.,
+                 frame_photo_drift_prob=0., frame_blur_prob=0.)
+    with g.build_g67_stage3_prefetch_aug_loader(
+            path, device, batch_size=2, multi_obj_k=3, rollout_chunks=3, rollout_aug=True,
+            shuffle=False, long_window_prob=0., seed=80, num_threads=1, gpu_queue_depth=1,
+            dtype=torch.float32, aug_kwargs=dict(hflip_prob=1., affine_prob=0., color_jitter_prob=0.),
+            **probs) as adapter:
+        actual = adapter.prefetcher.next_batch()
+        assert adapter.prefetcher._triton_aug_scratch is not None
+        view = g.stage3_view(actual, rollout_chunks=3)
+    ds = g.data.VOSMemmapDataset(path, load_siblings=True, enforce_cleanroom=True)
+    loader = g.data.DistributedVOSLoader(ds, 2, seed=80, shuffle=False, num_threads=1, multi_obj_k=3)
+    try:
+        ref, _ = _g80_host_batch(loader)
+    finally:
+        loader.close()
+    assert actual.valid_objects.all() and not view.target_vanished.any()
+    assert torch.equal(actual.present_masks_k.cpu(), ref.present_masks_k)
+    assert torch.equal(actual.valid_objects.cpu(), ref.valid_objects)
+    assert torch.equal(view.prompt.cpu(), ref.prompt_masks_k.flip(-1))
+    assert torch.equal(view.target_masks.cpu(), ref.target_masks_k.flip(-1))
+    assert torch.equal(view.ignore_pixel_mask.cpu(), ref.ignore_pixel_mask.flip(-1).expand_as(ref.target_masks_k))
+    assert torch.equal(view.distractor_mask.cpu(), ref.distractor_mask.flip(-1))
+    torch.testing.assert_close(view.frames.cpu(), ref.frames.flip(-1), atol=2e-5, rtol=0.)
+
+
+def test_g80_k3_strided_visibility_cpu():
+    _run_interpreted(_g80_visibility)
+
+
+def _g80_visibility():
+    b, k, t = 2, 3, 48
+    packed = torch.zeros(b, k, t, 8, 2, dtype=torch.uint8)
+    packed[:, 2, [7, 23, 39], 4, 1] = 255
+    stats = torch.zeros(b, k, t, 7, dtype=torch.int64)
+    stats[..., 0] = packed.any((-2, -1))
+    base = torch.tensor([1., 0., 0., 0., 1., 0.]).repeat(b, t, 1)
+    base[:, [7, 23], 2] = 5.  # cropped out, while 39 remains in the base view
+    sc = SimpleNamespace(stats_i=stats, m_base=base, t_src=torch.arange(t, dtype=torch.int32).repeat(b, 1))
+    present = torch.zeros(b, k, t, dtype=torch.bool)
+    present[:, 2, 23] = True
+    objects = torch.tensor([[True, True, True], [True, True, False]]).T.contiguous().T
+    batch = SimpleNamespace(frames=torch.zeros(b, t, 3, 4, 8), present_masks_k=present.transpose(1, 2),
+                            valid_objects=objects, valid_frame_mask=torch.ones(b, t, dtype=torch.bool))
+    pf = object.__new__(g._GuardedPrefetcher)
+    pf.multi_obj_k, pf.training, pf.augment = k, True, True
+    pf._mark_vanished(batch, packed, b, t, 8, 16, sc)
+    assert batch.target_vanished.nonzero().tolist() == [[0, 7]], batch.target_vanished.nonzero()

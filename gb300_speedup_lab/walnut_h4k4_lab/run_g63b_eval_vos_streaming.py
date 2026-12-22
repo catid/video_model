@@ -24,17 +24,20 @@ at least two videos. Temporary shard outputs are removed after comparison.
 from __future__ import annotations
 
 import argparse
+from collections import OrderedDict
 from collections.abc import Mapping
 from contextlib import ExitStack, contextmanager
 from functools import wraps
 import hashlib
 import importlib.util
 import json
+import math
 import os
 from pathlib import Path
 import sys
 import tempfile
 import time
+from threading import Lock
 from unittest.mock import patch
 
 
@@ -93,12 +96,21 @@ def _parse_args(argv):
         parser.add_argument("--g63b-" + flag, action="store_true")
     parser.add_argument("--pr2i-root", type=Path)
     parser.add_argument("--g63b-stats-json", type=Path)
+    parser.add_argument("--g63b-ckpt-list", type=Path)
+    parser.add_argument("--g63b-frame-cache-gb", type=float, default=32.0)
     parser.add_argument("--g63b-require-eligible", action="store_true")
     parser.add_argument("--certify-out-json", type=Path)
     args = list(sys.argv[1:] if argv is None else argv)
     if "--" in args:
         args.remove("--")
     opts, rest = parser.parse_known_args(args)
+    if not math.isfinite(opts.g63b_frame_cache_gb) or opts.g63b_frame_cache_gb < 0:
+        parser.error("--g63b-frame-cache-gb must be finite and nonnegative")
+    if opts.g63b_ckpt_list:
+        conflicts = {"--ckpt", "--out", "--out-dir", "--merge-shards", "--merge-only", "--self-test"}
+        if opts.certify_out_json or any(arg.partition("=")[0] in conflicts for arg in rest):
+            parser.error("--g63b-ckpt-list conflicts with certification, merge, self-test and single paths. "
+                         "Put ckpt and out inside --g63b-ckpt-list")
     for key in ("min_commit_qual", "qm_prompt_alpha", "ic2_dyn_decay"):
         if not 0 <= getattr(opts, "g63b_" + key) <= 1:
             parser.error("--g63b-" + key.replace("_", "-") + " must be in [0,1]")
@@ -177,6 +189,8 @@ def _evaluator(root):
                     action.help = action.help.replace("0.000%", "0.000%%")
             parser.epilog = ("--pr2i-root PATH, --g63b-mode {cuda_graph,eager,off} (default cuda_graph), "
                              "--g63b-stats-json PATH, --g63b-require-eligible, --certify-out-json PATH. "
+                             "--g63b-ckpt-list PATH sweeps JSON entries with ckpt and out, reusing graphs. "
+                             "--g63b-frame-cache-gb FLOAT sets the sweep RAM budget (default 32, 0 disables). "
                              "Optional --g63b-u1-ref-hw N or H,W and --g63b-dustbin-ref-tokens N. "
                              f"{_FIFO_REQUIRED}. Controller options include "
                              "--g63b-kv-policy {fifo,spread,transformed_age_qual}, "
@@ -278,6 +292,7 @@ class _Stream:
         self.graph = graph
         self.report = report
         self.graphs = None
+        self.counts = dict.fromkeys(("replays", "gdn2_gluon_calls", "gdn2_wave6_calls"), 0)
 
     def reset(self, ad):
         frame = _normalize(ad, [ad._prompt_frame_u8])
@@ -337,12 +352,16 @@ class _Stream:
             masks[None], occ[None], iou[None] if has_iou else None)[0]
         return masks, torch.from_numpy(stats[:, 0].astype("float32")), stats, history.tolist()
 
+    def collect(self):
+        for key, previous in self.counts.items():
+            current = getattr(self.stream, key)
+            self.report[key] += current - previous
+            self.counts[key] = current
+
     def close(self):
         self.graphs = None
         try:
-            self.report["replays"] += self.stream.replays
-            self.report["gdn2_gluon_calls"] += self.stream.gdn2_gluon_calls
-            self.report["gdn2_wave6_calls"] += self.stream.gdn2_wave6_calls
+            self.collect()
         finally:
             self.stream.close()
 
@@ -432,13 +451,174 @@ def _supports_memory(window, policy):
     return window == 16 and policy == "recent_fifo"
 
 
+def _checkpoint_fields(payload):
+    """The pinned load_streaming_model metadata precedence, including legacy training stamps."""
+    cfg = payload.get("model_config") or {}
+    preset = payload.get("model_preset")
+    if preset is None:
+        preset = cfg.get("preset_name")
+    if not preset:
+        raise KeyError("missing 'model_preset' / 'model_config.preset_name'")
+
+    def stamp(key, default="unstamped"):
+        for source in (payload, payload.get("meta"), payload.get("training_config"), cfg):
+            value = source.get(key) if isinstance(source, Mapping) else None
+            if value is not None and str(value).strip():
+                return str(value).strip()
+        return default
+
+    return dict(model_preset=str(preset), step=payload.get("step"), best_ema_decay=payload.get("best_ema_decay"),
+                ckpt_rgb_norm=stamp("rgb_norm", "imagenet").lower(), ckpt_router_rev=stamp("router_rev"),
+                ckpt_tf32_mode=stamp("tf32_mode").lower())
+
+
+class _Sweep:
+    """Own the current student's sessions across otherwise independent native main calls."""
+
+    def __init__(self, ev, args, report, stack):
+        self.read_arch = ev.apply_model_arch_overrides
+        self.args = args
+        self.report = report
+        self.sessions = {}
+        self.precision = stack.enter_context(ExitStack())
+        self.cleanup = stack.enter_context(ExitStack())
+        self.model = self.meta = self.signature = self.arch = None
+
+    def compatibility(self, payload, state, dustbin, rope):
+        g = _provider()
+        fields = _checkpoint_fields(payload)
+        cfg = dict(payload.get("model_config") or {})
+        overrides = self.report["policy_overrides"]
+        if "dustbin_ref_tokens" in overrides:
+            dustbin = g._dustbin_settings(True, overrides["dustbin_ref_tokens"])
+        if dustbin is None:
+            dustbin = g._dustbin_settings(cfg.get("scale_norm_dustbin", False), cfg.get("dustbin_ref_tokens", 1024))
+        cfg.update({key: dustbin[key] for key in ("scale_norm_dustbin", "dustbin_ref_tokens")})
+        if "u1_ref_hw" in overrides:
+            rope = g._u1_rope_settings(True, overrides["u1_ref_hw"])
+        norm = self.args.rgb_norm if self.args.imagenet_norm else "none"
+        if norm == "auto":
+            norm = "minus1_1" if fields["ckpt_rgb_norm"] == "minus1_1" else "imagenet"
+        ablations = {k: (state[k].shape, state[k].dtype) for k in g._ABLATION_KEYS if k in state}
+        # Native loading also mounts default QM/ALF modules from unstamped weights.
+        qm, alf = payload.get("g3_qm_cfg"), payload.get("g5_alf_slim_cfg")
+        return dict(preset=fields["model_preset"], config=cfg, qm=qm, alf=alf,
+                    has_qm=qm is not None or any(k.startswith("qm_refiner.") for k in state),
+                    has_alf=alf is not None or any(k.startswith("alf.") for k in state),
+                    ablations=ablations, dustbin=dustbin,
+                    rope=rope, rgb_norm=norm, tf32=fields["ckpt_tf32_mode"])
+
+    def observe(self, *args):
+        # Retain metadata only, so an mmap and its raw/EMA tensors never span entries.
+        self.signature = self.compatibility(*args)
+
+    def try_swap(self, ev, path, which, report):
+        g = _provider()
+        path = Path(path).resolve()
+        sha = ev._compute_file_sha256(path)
+        payload = ev.torch.load(path, map_location="cpu", weights_only=True, mmap=True)
+        state, siblings, dustbin, rope = g._select_native(ev, payload, which)
+        if self.compatibility(payload, state, dustbin, rope) != self.signature:
+            return None
+
+        # Even a CLI override must not hide invalid serialized module paths.
+        if dustbin and dustbin.get("overrides"):
+            owners = {name for name, m in self.model.named_modules() if hasattr(m, "scale_norm_dustbin")}
+            if dustbin["overrides"].keys() - owners:
+                return None
+        if rope:
+            mixers = dict(g._rope_mixers(self.model))
+            names = rope.get("overrides", {}).keys()
+            if names - mixers.keys() or len(names) == len(mixers):
+                return None
+        if self.arch != self.architecture() or not self.matches_config():
+            return None
+        expected = self.model.state_dict()
+        for key, sibling in siblings.items():
+            g._validate_state_schema(sibling, expected, key)
+
+        # Geometry, device, router patch count and effective TF32 are invariant for a compatible model.
+        meta = dict(self.meta, **_checkpoint_fields(payload), ckpt_path=str(path), ckpt_sha256=sha, which=which)
+        if not meta["g5_router_compat"]:
+            rev = meta["ckpt_router_rev"]
+            meta["router_rev"] = "g5_bitexact_v2" if rev == "unstamped" else rev
+        for key, policy in (("g65_dustbin", dustbin), ("g65_u1_rope", rope)):
+            if policy is None:
+                meta.pop(key, None)
+            else:
+                meta[key] = policy
+
+        streams = [session.stream for session in self.sessions.values()]
+        start = time.perf_counter()
+        if len(streams) == 1:
+            streams[0].swap_weights_inplace(state)
+        else:
+            g.PR2ICUDAGraph128MStreamer._swap_shared_weights(state, streams)
+        self.report["swap_wall_s"] += time.perf_counter() - start
+        self.report["weight_swaps"] += 1
+        report["swapped"] = True
+        for session in self.sessions.values():
+            session.report = report
+        report["accelerator"] = _provenance(report["controller"], streams[0].dustbin, streams[0].u1_rope_policy)
+        self.meta = meta
+        return self.model, meta
+
+    def architecture(self):
+        # 'keep' only reads effective module flags. Check config owners and policy overrides as well.
+        g = _provider()
+        cfg = self.model.config
+        return (self.read_arch(self.model),
+                tuple(getattr(cfg, field, None) for field in
+                      ("preset_name", "scale_norm_dustbin", "s4_occ_scale_norm", "mfbank_causal_best")),
+                g._effective_dustbin_policy(self.model), g._effective_u1_rope_policy(self.model))
+
+    def matches_config(self):
+        cfg = self.signature["config"]
+        if self.model.config.preset_name != self.signature["preset"]:
+            return False
+        for flag, field in (("arch1", "scale_norm_dustbin"), ("arch2", "s4_occ_scale_norm"),
+                            ("causal_best", "mfbank_causal_best")):
+            if getattr(self.args, "override_" + flag) != "keep" or field not in cfg:
+                continue
+            expected = cfg[field]
+            if getattr(self.model.config, field, expected) != expected:
+                return False
+            # Per-module ARCH-1 exceptions are already part of the validated dustbin policy.
+            if flag == "arch1" and "overrides" in self.signature["dustbin"]:
+                continue
+            if any(value != expected for value in self.arch[0]["effective_" + flag]):
+                return False
+        return True
+
+    def load(self, ev, native, report, path, **kwargs):
+        if self.sessions:
+            result = self.try_swap(ev, path, kwargs["which"], report)
+            if result is not None:
+                return result
+            self.cleanup.close()
+            self.sessions.clear()
+            self.report["stream_rebuilds"] += 1
+            report["rebuilt"] = True
+        self.model = self.meta = self.signature = self.arch = None
+        # A stamped checkpoint may toggle global TF32 settings. Unstamped cold loads
+        # must start with the process defaults, even after an incompatible checkpoint.
+        self.precision.close()
+        torch = ev.torch
+        if torch.device(kwargs["device"]).type == "cuda":
+            self.precision.callback(torch.set_float32_matmul_precision, torch.get_float32_matmul_precision())
+            self.precision.callback(setattr, torch.backends.cudnn, "allow_tf32", torch.backends.cudnn.allow_tf32)
+        self.model, self.meta = _provider()._load_native(
+            ev, native, path, observe_checkpoint=self.observe, **kwargs)
+        return self.model, self.meta
+
+
 @contextmanager
-def _hooks(ev, mode, required, report):
+def _hooks(ev, mode, required, report, sweep=None):
     native_load = ev.load_streaming_model
     native_iter = ev.iter_infer_videos_batched
     native_overrides = ev.apply_model_arch_overrides
     native_hash = ev.compute_config_hash
-    sessions = {}
+    sessions = {} if sweep is None else sweep.sessions
     loaded = None
     pending_config = None
     expected_dustbin = None
@@ -473,17 +653,21 @@ def _hooks(ev, mode, required, report):
         nonlocal loaded, expected_dustbin
         if required and mode == "off":
             raise RuntimeError("--g63b-require-eligible conflicts with off mode")
-        result = _provider()._load_native(ev, native_load, *args, **kwargs)
-        if sessions and loaded is not result[0]:
+        if sweep is not None:
+            result = sweep.load(ev, native_load, report, *args, **kwargs)
+        else:
+            result = _provider()._load_native(ev, native_load, *args, **kwargs)
+        if sweep is None and sessions and loaded is not result[0]:
             raise RuntimeError("Cannot replace the model of an active G63B shard")
         loaded, meta = result
         g = _provider()
         overrides = report["policy_overrides"]
-        g.apply_u1_rope_and_dustbin_policy(loaded, **overrides)
+        if not report.get("swapped"):
+            g.apply_u1_rope_and_dustbin_policy(loaded, **overrides)
         report.update(u1_rope_policy=g._effective_u1_rope_policy(loaded),
                       dustbin_policy=g._effective_dustbin_policy(loaded))
         expected_dustbin = report["dustbin_policy"] if "dustbin_ref_tokens" in overrides else meta.get("g65_dustbin")
-        report["models_loaded"] += 1
+        report["models_loaded"] += int(not report.get("swapped"))
         report.update(ckpt_sha256=meta.get("ckpt_sha256"), which=meta.get("which"))
         if mode != "off":
             loaded.requires_grad_(False)
@@ -502,6 +686,11 @@ def _hooks(ev, mode, required, report):
             g._check_dustbin(model, expected_dustbin)
             g._check_u1_rope(model, report["u1_rope_policy"])
             report["dustbin_policy"] = g._effective_dustbin_policy(model)
+            if sweep is not None and mode != "off" and not report["fallback"]:
+                arch = sweep.architecture()
+                if report["swapped"] and arch != sweep.arch:
+                    raise RuntimeError("architecture changed after weight swap")
+                sweep.arch = arch
         return result
 
     @wraps(native_iter)
@@ -526,7 +715,7 @@ def _hooks(ev, mode, required, report):
                 fallback(str(exc))
             else:
                 session = _Stream(stream, graph, report)
-                stack.callback(session.close)
+                (stack if sweep is None else sweep.cleanup).callback(session.close)
                 sessions[key] = session
                 report["accelerator"] = _provenance(report["controller"], stream.dustbin, stream.u1_rope_policy)
                 if pending_config is not None:
@@ -535,10 +724,10 @@ def _hooks(ev, mode, required, report):
                     pending_config["config_hash"] = config_hash(pending_config)
                     pending_config = None
                 report["streams"] += 1
-                report.update(img_size=cfg.img_size, dtype=str(ad._amp_dtype), rgb_norm=ad._rgb_norm_mode)
         if report["fallback"]:
             yield from native_iter(video_inputs, adapter_factory, **kwargs)
             return
+        report.update(img_size=cfg.img_size, dtype=str(ad._amp_dtype), rgb_norm=ad._rgb_norm_mode)
         for name in ("video_batch", "max_batch_objs", "async_preload"):
             kwargs.pop(name, None)
         kwargs.update(use_device_frame_ring=False, use_rgb_stem_cache=False)
@@ -552,20 +741,25 @@ def _hooks(ev, mode, required, report):
               patch.object(ev, "apply_model_arch_overrides", apply_overrides),
               patch.object(ev, "compute_config_hash", config_hash),
               patch.object(ev, "iter_infer_videos_batched", infer)):
-            yield
+            try:
+                yield
+            finally:
+                if sweep is not None:
+                    for session in sessions.values():
+                        session.collect()
     if sessions and not report["fallback"]:
         if graph and (report["replays"] != report["steps"] or
-                      (report["resets"] and report["captures"] != len(sessions))):
+                      (report["resets"] and report["captures"] != report["streams"])):
             raise RuntimeError("G63B graph capture or replay count mismatch")
         report["eligible"] = True
-    if required and report["models_loaded"] and not report["eligible"]:
+    if required and loaded is not None and not report["eligible"]:
         raise RuntimeError("G63B ineligible: no streaming dispatch")
 
 
-def _run(ev, argv, mode, required, report):
+def _run(ev, argv, mode, required, report, sweep=None):
     start = time.perf_counter()
     try:
-        with _hooks(ev, mode, required, report):
+        with _hooks(ev, mode, required, report, sweep):
             result = ev.main(argv)
         report["success"] = True
         return result
@@ -610,26 +804,77 @@ def _check_existing_json(path, suffix):
         raise ValueError(f"Refusing to overwrite a non-JSON artifact: {path}") from exc
 
 
-def _validate_outputs(ev, root, args, opts):
+def _discovery_inputs(datasets, data_root, manifest, blocklist, subset):
+    """Mirror verify_eval_firewall and the pinned evaluator's dataset controls."""
+    root = Path(data_root)
+    yield root / "sav/sav_test/sav_test.txt"
+    for path in (blocklist, subset):
+        if path is not None:
+            yield Path(path)
+    splits = {"davis2017": "davis2017/DAVIS/ImageSets/2017/val.txt",
+              "lvos_v2": "lvos_v2/valid/valid/meta.json", "sav": "sav/sav_val/sav_val.txt"}
+    for dataset in datasets:
+        name = dataset.strip().lower()
+        if name in splits:
+            yield root / splits[name]
+    if manifest is None:
+        return
+    yield Path(manifest)
+    mpath = Path(manifest).resolve()
+    if "test_videos" in mpath.name:
+        raise RuntimeError(f"Refusing to evaluate on test manifest: {mpath}")
+    # verify_manifest_sha256 checks both names, in this order.
+    yield mpath.with_suffix(".sha256")
+    yield Path(f"{mpath}.sha256")
+    if mpath.is_file():
+        data = json.loads(mpath.read_text())
+        if isinstance(data, Mapping):
+            # Keep symlink components until each signature check or preflight resolve.
+            base = Path(data.get("cache_root", mpath.parent))
+            for shard in data.get("shards", ()):
+                yield base / shard["path"] / "meta.json"
+
+
+def _validate_outputs(ev, root, args, opts, protected=None):
     inputs = [args.ckpt, args.val_manifest, args.val_blocklist, args.video_subset_manifest,
               args.replay_mem_jsonl]
     if args.merge_shards:
         inputs.extend(args.merge_shards.glob("shard_*_of_*.objects.json"))
         inputs.extend(args.merge_shards.glob("per_frame.shard_*_of_*.jsonl"))
-    protected = {p.resolve() for p in inputs if p is not None}
+    sweep = protected is not None
+    if sweep:
+        inputs.extend(_discovery_inputs(args.datasets.split(","), args.data_root, args.val_manifest,
+                                        args.val_blocklist, args.video_subset_manifest))
+    if protected is None:
+        protected = set()
+    protected.update(p.resolve() for p in inputs if p is not None)
 
-    def check(path, sidecar=False):
+    def check(path, sidecar=False, tree=False):
         dest = path.resolve()
+        if sweep and sidecar and path.suffix.lower() != ".json":
+            raise ValueError(f"Sweep stats sidecar must have a .json suffix: {path}")
         if sidecar and (dest.is_relative_to(root) or any(
                 p.name == "summary.json" or p.match("per_frame*.jsonl")
                 or p.match("shard_*_of_*.objects.json") for p in (path, dest))):
             raise ValueError("Use a separate sidecar outside PR-2I and official output files")
+        locations = {dest}
+        if sweep:
+            # Atomic sidecar writes replace the directory entry itself, even for a symlink.
+            if sidecar:
+                locations.add(path.parent.resolve() / path.name)
+            for location in locations:
+                if (any(parent.is_file() or parent in protected for parent in location.parents)
+                        or any(location in p.parents for p in protected)):
+                    raise ValueError(f"Output conflicts with a parent or child path: {path}")
         exists = dest.exists()
-        if dest in protected or (exists and any(p.exists() and dest.samefile(p) for p in protected)):
+        if locations & protected or (exists and any(p.exists() and dest.samefile(p) for p in protected)):
             raise ValueError(f"Use separate paths for inputs and outputs: {path}")
-        if exists:
+        if exists and tree:
+            if not dest.is_dir():
+                raise ValueError(f"Expected a PNG output directory: {path}")
+        elif exists:
             _check_existing_json(dest, ".json" if sidecar else path.suffix)
-        protected.add(dest)
+        protected.update(locations)
 
     for path in (opts.g63b_stats_json, opts.certify_out_json):
         if path:
@@ -637,6 +882,215 @@ def _validate_outputs(ev, root, args, opts):
     if not opts.certify_out_json:
         for path in _native_outputs(ev, args):
             check(path)
+        if sweep and args.save_png and args.out is not None:
+            for folder in (("official", "internal") if args.protocol == "both" else ("",)):
+                check(args.out / folder / "preds_png", tree=True)
+
+
+def _prepare_ckpt_list(ev, root, opts, args, forwarded):
+    if args.ckpt or args.out or args.self_test or args.merge_shards:
+        raise ValueError("Put ckpt and out inside --g63b-ckpt-list and omit merge/self-test")
+    spec = opts.g63b_ckpt_list
+    entries = json.loads(spec.read_text(encoding="utf-8"))
+    if isinstance(entries, dict) and entries.keys() == {"checkpoints"}:
+        entries = entries["checkpoints"]
+    if not isinstance(entries, list) or not entries:
+        raise ValueError("expected a nonempty list or an object containing only checkpoints")
+    jobs = []
+    directories = set()
+    protected = {spec.resolve()}
+    for index, entry in enumerate(entries):
+        if not isinstance(entry, dict) or entry.keys() - {"ckpt", "out", "out_dir", "which", "name", "stats_json"}:
+            raise ValueError(f"invalid checkpoint entry or unknown keys at index {index}")
+        out = entry.get("out", entry.get("out_dir"))
+        if "out_dir" in entry and entry["out_dir"] != out:
+            raise ValueError(f"conflicting out and out_dir at index {index}")
+        if any(not isinstance(v, str) or not v.strip() for v in (entry.get("ckpt"), out, entry.get("stats_json", "-"))):
+            raise ValueError(f"expected nonempty ckpt, out and optional stats_json paths at index {index}")
+        ckpt = Path(entry["ckpt"])
+        if not ckpt.is_file():
+            raise FileNotFoundError(ckpt)
+        protected.add(ckpt.resolve())
+        directory = Path(out).resolve()
+        if directory in directories:
+            raise ValueError(f"duplicate out directory {directory}")
+        directories.add(directory)
+        name = entry.get("name", f"{index}-{ckpt.stem}")
+        which = entry.get("which", args.which)
+        if not isinstance(name, str) or which not in ("ema", "raw", "model"):
+            raise ValueError(f"invalid name or which at index {index}")
+        argv = [*forwarded, f"--ckpt={ckpt}", f"--out={out}", f"--which={which}"]
+        parsed = ev.build_arg_parser().parse_args(argv)
+        jobs.append((name, argv, parsed, Path(entry["stats_json"]) if "stats_json" in entry else None))
+
+    # Protect all inputs, including later checkpoints, before enabling any failure sidecars.
+    for _, _, parsed, stats in jobs:
+        sidecars = argparse.Namespace(g63b_stats_json=stats, certify_out_json=None)
+        _validate_outputs(ev, root, parsed, sidecars, protected)
+    if opts.g63b_stats_json:
+        _validate_outputs(ev, root, args, opts, protected)
+    return jobs
+
+
+def _file_identity(path):
+    if path is None:
+        return None
+    resolved = os.path.realpath(path)
+    try:
+        stat = os.stat(resolved)
+    except FileNotFoundError:
+        # The evaluator treats a missing blocklist as empty.
+        return resolved, None
+    return resolved, stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+
+
+def _discovery_media(tasks, root, protocol, sav_fps):
+    # Track directory membership and hash the one mask/image read per video
+    # during discovery. Other frames are decoded separately by the frame cache.
+    for task in tasks:
+        dataset = getattr(task, "dataset", None)
+        if dataset == "davis2017":
+            base = root / "davis2017/DAVIS"
+            yield base / "JPEGImages/Full-Resolution" / task.video_id
+            ann = base / "Annotations/Full-Resolution" / task.video_id
+            if protocol == "internal":
+                internal = base / "Annotations_unsupervised/Full-Resolution" / task.video_id
+                yield internal
+                if internal.is_dir():
+                    ann = internal
+            yield ann
+            yield min(ann.glob("*.png"))
+        elif dataset == "lvos_v2":
+            base = root / "lvos_v2/valid/valid"
+            images = base / "JPEGImages" / task.video_id
+            yield images
+            yield base / "Annotations" / task.video_id
+            yield min(images.glob("*.jpg"))
+        elif dataset == "sav":
+            base = root / "sav/sav_val"
+            images = base / "JPEGImages_24fps" / task.video_id
+            ann = base / "Annotations_6fps" / task.video_id
+            yield images
+            yield ann
+            objects = [d for d in ann.iterdir() if d.is_dir()]
+            yield from objects
+            if sav_fps == 6:
+                stems = {p.stem for d in objects for p in d.glob("*.png")}
+                yield min((p for p in images.glob("*.jpg") if p.stem in stems), key=lambda p: p.stem)
+            else:
+                yield min(images.glob("*.jpg"))
+
+
+def _discovery_dep_signature(paths, previous=None):
+    # Include absent optional files so creating a lockfile or split invalidates a hit.
+    identities = tuple(map(_file_identity, paths))
+    if previous is not None and identities != previous[0]:
+        # Let native discovery validate a retargeted manifest before opening it.
+        return None
+    return identities, tuple(_sha(p) if p.is_file() else None for p in paths)
+
+
+def _cache_discovery(stack, ev, subset_manifest=None):
+    # Only cache task descriptors. VideoTask.build_inputs still constructs a fresh GT loader.
+    discover, subset = ev.discover_val_videos, ev.apply_video_subset_manifest
+    discovered, subsets = {}, {}
+
+    def discover_once(datasets, **kwargs):
+        datasets = tuple(datasets)
+        key = (datasets, tuple(sorted(kwargs.items())))
+        if key in discovered:
+            tasks, firewall, paths, signature = discovered[key]
+            if _discovery_dep_signature(paths, signature) == signature:
+                return list(tasks), firewall
+            del discovered[key]
+            subsets.clear()
+        tasks, firewall = discover(datasets, **kwargs)
+        root = Path(kwargs.get("data_root", getattr(ev, "DEFAULT_DATA_ROOT", ".")))
+        manifest = kwargs.get("val_manifest_path", getattr(ev, "DEFAULT_VAL_MANIFEST", None))
+        blocklist = kwargs.get("val_blocklist_path", getattr(ev, "DEFAULT_VAL_BLOCKLIST", None))
+        paths = tuple(_discovery_inputs(datasets, root, manifest, blocklist, subset_manifest))
+        paths += tuple(_discovery_media(tasks, root, kwargs.get("protocol", "official"), kwargs.get("sav_fps", 6)))
+        discovered[key] = tasks, firewall, paths, _discovery_dep_signature(paths)
+        return list(tasks), firewall
+
+    def subset_once(all_tasks, manifest_path, firewall):
+        key = tuple(map(id, all_tasks)), _discovery_dep_signature((Path(manifest_path),)), id(firewall)
+        if key not in subsets:
+            subsets[key] = subset(all_tasks, manifest_path, firewall=firewall)
+        tasks, meta = subsets[key]
+        return list(tasks), dict(meta)
+
+    stack.enter_context(patch.object(ev, "discover_val_videos", discover_once))
+    stack.enter_context(patch.object(ev, "apply_video_subset_manifest", subset_once))
+
+
+def _cache_frames(stack, ev, budget, stats):
+    stats.update(budget_bytes=budget, hits=0, misses=0, evictions=0, peak_bytes=0)
+    if not budget:
+        return
+    cache = OrderedDict()
+    used = 0
+    lock = Lock()
+    decode = ev.preload_video_frames_u8
+
+    @wraps(decode)
+    def preload(frame_paths, img_size, *, max_workers=16, use_inter_area=False, resize_policy="legacy"):
+        nonlocal used
+        key = (tuple(map(_file_identity, frame_paths)), int(img_size), bool(use_inter_area), str(resize_policy))
+        with lock:
+            cached = cache.get(key)
+            if cached is None:
+                stats["misses"] += 1
+            else:
+                stats["hits"] += 1
+                cache.move_to_end(key)
+        if cached is not None:
+            return [t.clone() for t in cached[0]]
+        frames = decode(frame_paths, img_size, max_workers=max_workers, use_inter_area=use_inter_area,
+                        resize_policy=resize_policy)
+        size = sum(t.numel() * t.element_size() for t in frames)
+        if not size or size > budget:
+            return frames
+        with lock:
+            if key not in cache:
+                while used + size > budget:
+                    _, (evicted, removed) = cache.popitem(last=False)
+                    used -= removed
+                    del evicted
+                    stats["evictions"] += 1
+                cache[key] = ([t.clone() for t in frames], size)
+                used += size
+                stats["peak_bytes"] = max(stats["peak_bytes"], used)
+        return frames
+
+    stack.enter_context(patch.object(ev, "preload_video_frames_u8", preload))
+
+
+def _run_ckpt_list(ev, root, jobs, opts, report):
+    mode = opts.g63b_mode
+    report.update(mode="ckpt_list", g63b_mode=mode, weight_swaps=0, stream_rebuilds=0,
+                  swap_wall_s=0., frame_cache={}, entries=[])
+    numerator, denominator = opts.g63b_frame_cache_gb.as_integer_ratio()
+    with ExitStack() as stack:
+        _cache_discovery(stack, ev, jobs[0][2].video_subset_manifest)
+        _cache_frames(stack, ev, (numerator << 30) // denominator, report["frame_cache"])
+        sweep = _Sweep(ev, jobs[0][2], report, stack)
+        for name, argv, args, stats in jobs:
+            entry = _report(root, mode, report["controller"], report["policy_overrides"])
+            entry.update(name=name, ckpt=str(args.ckpt), out=str(args.out), which=args.which,
+                         ckpt_sha256=None, swapped=False, rebuilt=False)
+            report["entries"].append(entry)
+            try:
+                _run(ev, argv, mode, opts.g63b_require_eligible, entry, sweep)
+            finally:
+                for key in ("captures", "graphs", "streams", "models_loaded", "steps", "resets", "replays",
+                            "replay_allocations", "videos", "gdn2_gluon_calls", "gdn2_wave6_calls"):
+                    report[key] += entry[key]
+                for key in ("hits", "misses", "evictions", "peak_bytes"):
+                    report["frame_cache_" + key] = report["frame_cache"][key]
+                if stats:
+                    _write_json(stats, entry)
+    report.update(success=True, eligible=all(row["eligible"] for row in report["entries"]))
 
 
 def _write_json(path, report):
@@ -847,8 +1301,13 @@ def main(argv=None):
         args = _cert_args(ev, forwarded) if certificate else ev.build_arg_parser().parse_args(forwarded)
         if "dustbin_ref_tokens" in overrides and args.override_arch1 == "off":
             raise ValueError("--g63b-dustbin-ref-tokens conflicts with --override-arch1 off")
-        _validate_outputs(ev, root, args, opts)
+        if opts.g63b_ckpt_list:
+            jobs = _prepare_ckpt_list(ev, root, opts, args, forwarded)
+        else:
+            _validate_outputs(ev, root, args, opts)
         try:
+            if opts.g63b_ckpt_list:
+                return _run_ckpt_list(ev, root, jobs, opts, report)
             if certificate:
                 result = certify_runner(ev, root, forwarded, report["controller"], overrides)
                 _write_json(certificate, result)

@@ -72,7 +72,7 @@ _SRC = _ROOT / "cache/walnut_pr2k_src/src"
 BENCH_JSON = _ROOT / "walnut_h4k4_runs/g67_pr2i_g65_async_prefetch_triton_aug_gb300_bench.json"
 _WAVE = "G67-PR2I-G65-AsyncPrefetch-TritonAug-SM103"
 _VERSION = "v6"
-_G65_SHA256 = "6f7b14fccd11e15e19341ca2a775e5b33ac1741d2b3faacaa4a706e12d6510ff"
+_G65_SHA256 = "f0211757a887703209fb12bb467e7413842f045e8da3012cb153143207cb2dd5"
 _COMMIT = "b920b5e87d2b0d5c9c77d8aea907c2b636063322"
 _SEED = 6701
 _CASES = ((512, 12), (1024, 4))
@@ -1845,7 +1845,12 @@ class _GuardedPrefetcher(data.AsyncVOSBatchPrefetcher):
             sc = self._triton_aug_scratch
         if sc is not None and self.training and self.augment:
             oh, ow = batch.frames.shape[-2:]
-            present = batch.present_masks_k if self.multi_obj_k > 1 else batch.present_mask
+            # _base_visibility indexes dense [B,T,K] and [B,K] flags, even
+            # when the producer exposes a transposed object-major view.
+            present = (batch.present_masks_k if self.multi_obj_k > 1 else batch.present_mask).contiguous()
+            objects = batch.valid_objects
+            if objects is not None:
+                objects = objects.contiguous()
             # Split the rare empty-mask scan across CTAs even for a
             # singleton draw. Each split owns a disjoint output byte.
             splits = min(32, triton.cdiv(oh * ow, 256))
@@ -1877,7 +1882,7 @@ class _GuardedPrefetcher(data.AsyncVOSBatchPrefetcher):
                     oh < h or ow < w, 32, num_warps=1)
             _base_visibility[(present.numel(), splits)](
                 packed, sc.stats_i, sc.t_src, sc.m_base, batch.valid_frame_mask,
-                batch.valid_objects, present, partial, h, w, masks_p_g.size(-1), oh, ow, self.multi_obj_k,
+                objects, present, partial, h, w, masks_p_g.size(-1), oh, ow, self.multi_obj_k,
                 oh < h or ow < w, 256, t, num_warps=4)
             lost = partial.all(-1)
             batch.target_vanished = lost.any(-1) if lost.ndim == 3 else lost
@@ -2232,40 +2237,50 @@ def wrap_g65_with_async_prefetch_augs(bridge, loader, *, device=None, **options)
     return build_g67_stage3_prefetch_aug_loader(loader, device, bridge=bridge, **options)
 
 
-def _fixture(root, size, clips, *, width=None, rollout_chunks=1):
-    """Write PR-2K v1 memmap shards from scratch, two annotated tracks per recording.
+def _fixture(root, size, clips, *, width=None, rollout_chunks=1, objects: int = 2):
+    """Write PR-2K v1 memmap shards with one clip row per track per window.
 
     Each synthetic recording has two adjacent windows. Exercise PR-2K's
     OVIS domain policy with procedural RGB and masks, including a void border.
     """
     length = g65._rollout_length(rollout_chunks)
     width = size if width is None else width
-    if width % 8 or clips % 4:
+    objects = _object_count(objects)
+    recording = 2 * objects
+    shard_size = 16 // recording * recording
+    palette = ((232, 154, 43), (36, 201, 229), (203, 62, 152), (81, 225, 79))
+    if width % 8 or clips % recording:
         raise ValueError("expected width divisible by 8 and complete recordings")
     rng = np.random.default_rng(_SEED)
     shards = []
-    for base in range(0, clips, 16):
-        n = min(16, clips - base)
+    for base in range(0, clips, shard_size):
+        n = min(shard_size, clips - base)
         folder = root / f"shard_{base:04}"
         folder.mkdir()
         rows = []
         with (folder / "rgb.bin").open("wb") as colors, (folder / "masks.bin").open("wb") as labels:
-            for i in range(base, base + n, 4):
-                video = f"scene_{i // 4}"
+            for i in range(base, base + n, recording):
+                video = f"scene_{i // recording}"
                 for start in (0, length):
                     rgb = rng.integers(8, 112, (length, size, width, 3), dtype=np.uint8)
-                    masks = np.zeros((2, length, size, width), np.uint8)
+                    masks = np.zeros((objects, length, size, width), np.uint8)
                     for t in range(length):
                         s = t + start
-                        for k, color in enumerate(((232, 154, 43), (36, 201, 229))):
-                            left = width * (13 + 44*k + (s + i) % 15) // 100
+                        for k, color in enumerate(palette[:objects]):
+                            # Keep the original two-track draw byte-for-byte. More
+                            # tracks move within disjoint horizontal lanes.
+                            if objects <= 2:
+                                left = width * (13 + 44*k + (s + i) % 15) // 100
+                            else:
+                                margin = width // objects - width // 5
+                                left = k * width // objects + (s + i) % (margin + 1)
                             top = size * (20 + (s * 2 + i + 8*k) % 32) // 100
                             area = np.s_[top:top + size//4, left:left + width//5]
                             masks[k, t][area] = 1
                             rgb[t][area] = color
                     # PR-2K groups exact-window siblings by the shared clip
                     # base after stripping the :trN track suffix.
-                    for k in range(2):
+                    for k in range(objects):
                         rgb.tofile(colors)
                         data.pack_bitmasks(masks[k]).tofile(labels)
                         rows.append(dict(dataset="ovis", video=video, recording_key=f"ovis:{video}",
