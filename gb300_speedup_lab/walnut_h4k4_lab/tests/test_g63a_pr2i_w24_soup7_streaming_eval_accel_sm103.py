@@ -5,6 +5,7 @@ from collections import Counter
 import hashlib
 import importlib.util
 import json
+import os
 from pathlib import Path
 import statistics
 import weakref
@@ -404,6 +405,577 @@ def test_reentrant_leases_restore_even_on_exception(upstream, monkeypatch):
         g.install_pr2i_w24_streaming_eval_accel(torch.nn.Linear(3, 3))
 
 
+def test_concurrent_install_close_and_stats(upstream):
+    from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+    from threading import Barrier
+
+    model = tiny(upstream[1])
+
+    def together(barrier, fn, *args):
+        barrier.wait(timeout=10)
+        return fn(*args)
+
+    with ThreadPoolExecutor(4) as pool:
+        start = Barrier(2)
+        installs = [pool.submit(together, start, g.install_pr2i_w24_streaming_eval_accel, model)
+                    for _ in range(2)]
+        first, second = (f.result(timeout=15) for f in installs)
+        with second, first:
+            state = first.state
+            assert state is second.state and state.refs == 2
+            wrappers = list(state.slots)
+            assert wrappers
+            # Hold dispatch halfway through one replay. Neither close nor
+            # stats may publish the global count without its resolution row.
+            start = Barrier(5)
+            with state.lock:
+                row = state.by_resolution["64"]
+                state.counters["replays"] += 1
+                calls = [pool.submit(together, start, fn)
+                         for fn in (first.close, first.close, first.stats, second.stats)]
+                start.wait(timeout=10)
+                done, _ = wait(calls, timeout=0.1, return_when=FIRST_COMPLETED)
+                assert not done
+                row["replays"] += 1
+            _, _, a, b = (f.result(timeout=10) for f in calls)
+            assert first.closed and first.state is None
+            assert not second.closed and second.state is state and state.refs == 1
+            assert all(module.forward is wrapper for module, wrapper in wrappers)
+            for snapshot in (a, b, first.stats(), second.stats()):
+                assert snapshot["replays"] == snapshot["by_resolution"]["64"]["replays"] == 1
+                snapshot["by_resolution"]["64"].clear()
+            state._record(torch.empty(64, 64), replays=1)
+            assert first.stats()["by_resolution"]["64"]["replays"] == 1
+            assert second.stats()["by_resolution"]["64"]["replays"] == 2
+        assert state.refs == 0 and all("forward" not in vars(module) for module, _ in wrappers)
+
+
+def test_native_child_hook_stats_during_close(upstream, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from contextlib import nullcontext
+    from threading import Event
+
+    model = tiny(upstream[1])
+    model.child = torch.nn.Identity().eval()
+    monkeypatch.setattr(type(model), "forward", lambda mod, frames, prompt: mod.child(frames))
+    monkeypatch.setattr(g, "_cuda_eval", lambda frames: True)
+    monkeypatch.setattr(torch.cuda, "device", lambda device: nullcontext())
+    frames = torch.empty(1, 1, 3, 768, 768, device="meta")
+    prompt = torch.empty(1, 1, 768, 768, device="meta")
+    in_hook, closing, sampled = Event(), Event(), Event()
+
+    def hook(mod, args, output):
+        in_hook.set()
+        assert closing.wait(5)
+        assert second.stats()["replays"] == 0
+        sampled.set()
+
+    def forward():
+        with torch.inference_mode():
+            return model(frames, prompt)
+
+    def close():
+        assert in_hook.wait(5)
+        # Keep the install lock through sampling even if close finishes immediately.
+        with g._INSTALL_LOCK:
+            first.close()
+            assert sampled.wait(5), "hook stats waited for the install lock"
+
+    class WatchdogLock:
+        def __enter__(self):
+            # The hook is paused, so the next state lock request is from close.
+            if in_hook.is_set() and not closing.is_set():
+                self.available = lock.acquire(blocking=False)
+                closing.set()
+                if self.available:
+                    return
+            # Break a regressed cycle so executor shutdown cannot hang pytest.
+            assert lock.acquire(timeout=5), "close and child hook deadlocked"
+
+        def __exit__(self, *exc):
+            lock.release()
+
+    with (g.install_pr2i_w24_streaming_eval_accel(model) as first,
+          g.install_pr2i_w24_streaming_eval_accel(model) as second,
+          model.child.register_forward_hook(hook)):
+        state = first.state
+        assert state is second.state
+        monkeypatch.setattr(state, "eligible", lambda: True)
+        lock = state.lock
+        monkeypatch.setattr(state, "lock", WatchdogLock())
+        with ThreadPoolExecutor(2) as pool:
+            dispatch = pool.submit(forward)
+            teardown = pool.submit(close)
+            teardown.result(timeout=5)
+            assert dispatch.result(timeout=5) is frames
+        assert state.lock.available, "native child hook held the model lock"
+        assert first.closed and not second.closed and state.refs == 1
+
+
+@pytest.mark.parametrize("target", ["model", "stem", "during_eager", "graph_stem", "capture", "replay"])
+@pytest.mark.parametrize("pre", [False, True], ids=["forward", "pre"])
+@pytest.mark.parametrize("same_lease", [True, False], ids=["same", "cross"])
+def test_global_hook_concurrent_close(upstream, monkeypatch, target, pre, same_lease):
+    from concurrent.futures import ThreadPoolExecutor
+    from contextlib import nullcontext
+    from threading import Event
+    from types import SimpleNamespace
+
+    model = tiny(upstream[1])
+    module = model.stem if target == "stem" else model
+    module.child = torch.nn.Identity().eval()
+    monkeypatch.setattr(type(module), "forward", lambda mod, frames, prompt: mod.child(frames))
+    monkeypatch.setattr(g, "_cuda_eval", lambda frames: True)
+    monkeypatch.setattr(torch.cuda, "device", lambda device: nullcontext())
+    monkeypatch.setattr(torch.cuda, "get_sync_debug_mode", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda device: SimpleNamespace(cuda_stream=1))
+    frames = torch.empty(1, 1, 3, 768, 768)
+    prompt = torch.empty(1, 1, 768, 768)
+    in_hook, closing, reentering = Event(), Event(), Event()
+
+    def hook(mod, *args):
+        if mod is module.child:
+            in_hook.set()
+            assert closing.wait(5)
+            reentering.set()
+            (first if same_lease else second).close()
+
+    def close():
+        assert in_hook.wait(5)
+        first.close()
+
+    class WatchdogLock:
+        def __enter__(self):
+            if in_hook.is_set() and not closing.is_set():
+                # close owns both lifecycle locks and is about to take state.lock.
+                closing.set()
+                assert reentering.wait(5)
+            # Break a regression before executor shutdown can hang the suite.
+            assert lock.acquire(timeout=5), "global hook and close deadlocked"
+
+        def __exit__(self, *exc):
+            lock.release()
+
+    class ExecutionLock:
+        def __enter__(self):
+            assert execution.acquire(timeout=5), "close waited for execution"
+
+        def __exit__(self, *exc):
+            execution.release()
+
+    def forward():
+        with torch.inference_mode():
+            return module(frames, prompt)
+
+    register = (torch.nn.modules.module.register_module_forward_pre_hook if pre
+                else torch.nn.modules.module.register_module_forward_hook)
+    graph = target in ("graph_stem", "capture", "replay")
+    opts = dict(allow_cuda_graphs=graph, enable_g1_streaming=False)
+    with (g.install_pr2i_w24_streaming_eval_accel(model, **opts) as first,
+          g.install_pr2i_w24_streaming_eval_accel(model, **opts) as second):
+        state = first.state
+        lock, execution = state.lock, state._dispatch_lock
+        monkeypatch.setattr(state, "lock", WatchdogLock())
+        monkeypatch.setattr(state, "_dispatch_lock", ExecutionLock())
+        monkeypatch.setattr(state, "eligible", lambda: True)
+        monkeypatch.setattr(state, "_signature", lambda device: "sig")
+        monkeypatch.setattr(state, "_encode", lambda *a: pytest.fail("stem accelerated with global hook"))
+        # Exercise registration after eligibility too. _engines is entered
+        # immediately before the accelerated eager forward.
+        late = target == "during_eager"
+        monkeypatch.setattr(g, "_engines", lambda *a, **kw: register(hook) if late else nullcontext())
+        handle = None if late or graph else register(hook)
+        if graph:
+            # _signature runs only after the global/child hook check succeeded.
+            def signature(device):
+                nonlocal handle
+                handle = register(hook)
+                return "sig"
+
+            def stem(mod, x, pm):
+                return (module.child(x) if target == "graph_stem" else x), pm
+
+            def capture(inputs, *args):
+                if target == "capture":
+                    module.child(inputs["rgb"])
+                return SimpleNamespace(calls={}, replay=replay)
+
+            def replay(inputs):
+                x = inputs["rgb"]
+                return module.child(x) if target == "replay" else x
+
+            monkeypatch.setattr(state, "_signature", signature)
+            monkeypatch.setattr(type(model.stem), "forward", stem)
+            monkeypatch.setattr(state, "_capture", capture)
+        try:
+            with ThreadPoolExecutor(2) as pool:
+                dispatch = pool.submit(forward)
+                teardown = pool.submit(close)
+                teardown.result(timeout=5)
+                assert dispatch.result(timeout=5) is frames
+        finally:
+            if handle is not None:
+                handle.remove()
+        assert first.closed and second.closed == (not same_lease)
+        assert state.refs == int(same_lease)
+        assert state.counters["replays"] == int(graph)
+        assert not state._inflight_calls and not state._cleanup_pending
+        assert len(state.graphs) == int(graph and same_lease)
+        for lease in (first, second):
+            stats = lease.stats()
+            assert stats["captures"] == stats["encoded"] == 0
+            assert stats["replays"] == int(graph and not lease.closed)
+            assert stats["eager_fallback_calls"] == int(late)
+            assert stats["by_resolution"].get("768", {}).get("eager_fallback_calls", 0) == int(late)
+
+
+@pytest.mark.parametrize("concurrent", [False, True], ids=["reentrant", "other_thread"])
+@pytest.mark.parametrize("where", ["decoder", "before_output_hook"])
+@torch.inference_mode()
+def test_native_diagnostics_survive_close(upstream, concurrent, where):
+    from concurrent.futures import ThreadPoolExecutor
+
+    model = tiny(upstream[1])
+    mid = model.mid_corr_block
+    frames = torch.randn(1, 4, 3, 64, 64)
+    prompt = torch.rand(1, 1, 64, 64)
+
+    def run():
+        return model(frames, prompt, query_only_last_n=2, return_occ_diag=True)
+
+    ref = run()
+    assert {"pre_occ_logit", "pre_occ_logits"} <= ref.keys()
+    original_call = model._call_impl
+
+    def close(*args):
+        pending = mid._pre_occ_last
+        assert pending is not None
+        if concurrent:
+            pool.submit(lease.close).result(timeout=5)
+        else:
+            lease.close()
+        assert lease.closed and state.refs == 0
+        assert mid._pre_occ_last is pending
+
+    with ThreadPoolExecutor(1) as pool, g.install_pr2i_w24_streaming_eval_accel(model) as lease:
+        state = lease.state
+        handle = (model.decoder.register_forward_pre_hook(close) if where == "decoder"
+                  else model.register_forward_hook(close, prepend=True))
+        with handle:
+            out = run()
+        assert lease.closed and model._call_impl == original_call
+        assert state._inflight_calls == 0 and not state._cleanup_pending
+        assert mid._pre_occ_last is None
+        assert out.keys() == ref.keys()
+        torch.testing.assert_close(out, ref, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("direct", [True, False], ids=["forward", "module"])
+@pytest.mark.parametrize("where", ["after_output_hook", "before_output_hook", "decoder", "graph_hit"])
+@torch.inference_mode()
+def test_native_diagnostics_after_final_close(upstream, monkeypatch, direct, where):
+    from concurrent.futures import ThreadPoolExecutor
+    from contextlib import nullcontext
+    from threading import Event
+    from types import SimpleNamespace
+
+    model = tiny(upstream[1])
+    mid = model.mid_corr_block
+    original = model._call_impl
+    original_mid = type(mid)
+    frames = torch.randn(1, 4, 3, 64, 64)
+    prompt = torch.rand(1, 1, 64, 64)
+    paused, resume = Event(), Event()
+
+    @torch.inference_mode()
+    def second():
+        run = model.forward if direct else model
+        return run(frames, prompt, query_only_last_n=2, return_occ_diag=True)
+
+    def first():
+        if where == "graph_hit":
+            return model(rgb, pm, query_only_last_n=2, return_occ_diag=True)
+        return model(-frames, prompt, query_only_last_n=2, return_occ_diag=True)
+
+    if where == "graph_hit":
+        rgb = torch.randn(1, 2, 3, 768, 768)
+        pm = torch.rand(1, 1, 768, 768)
+    expected = first()
+    ref = second()
+    # Direct forward bypasses PR-2K's hook that publishes the plural key.
+    assert "pre_occ_logit" in ref and ("pre_occ_logits" in ref) == (not direct)
+    mid._pre_occ_last = None
+    future = pending = None
+
+    def pause(*args):
+        nonlocal pending
+        pending = mid._pre_occ_last
+        paused.set()
+        assert resume.wait(10)
+
+    def close_then_start(*args):
+        nonlocal future
+        handle.remove()
+        lease.close()
+        with model.decoder.register_forward_pre_hook(pause):
+            future = pool.submit(second)
+            assert paused.wait(10) and pending is not None
+
+    with (ThreadPoolExecutor(1) as pool,
+          g.install_pr2i_w24_streaming_eval_accel(model, allow_cuda_graphs=True) as lease):
+        state = lease.state
+        if where == "graph_hit":
+            # Populate the cache first, then pause between plan lookup and replay.
+            monkeypatch.setattr(g, "_cuda_eval", lambda x: x is rgb)
+            monkeypatch.setattr(torch.cuda, "device", lambda device: nullcontext())
+            monkeypatch.setattr(torch.cuda, "get_sync_debug_mode", lambda: 1)
+            monkeypatch.setattr(state, "eligible", lambda: True)
+            monkeypatch.setattr(state, "_signature", lambda device: ())
+            plan = SimpleNamespace(calls={}, replay=lambda inputs: dict(expected))
+            monkeypatch.setattr(state, "_capture", lambda *args: plan)
+            mid._pre_occ_last = torch.full((1,), float("nan"))
+            result = model.forward(rgb, pm, query_only_last_n=2, return_occ_diag=True)
+            _assert_identical_tree({k: v for k, v in expected.items() if k != "pre_occ_logits"}, result)
+            assert mid._pre_occ_last is expected["pre_occ_logits"]
+
+            def signature(device):
+                nonlocal handle
+                handle = model.stem.register_forward_pre_hook(close_then_start)
+                return ()
+
+            monkeypatch.setattr(state, "_signature", signature)
+            handle = nullcontext()
+        elif where == "decoder":
+            handle = model.decoder.register_forward_pre_hook(close_then_start)
+        else:
+            handle = model.register_forward_hook(close_then_start, prepend=where == "before_output_hook")
+        try:
+            with handle:
+                retiring = first()
+            assert lease.closed and not state._cleanup_pending
+            if where == "graph_hit":
+                assert state.counters["graph_hits"] == 1
+            assert retiring["pre_occ_logits"] is not pending
+            _assert_identical_tree(expected, retiring)
+            assert mid._pre_occ_last is pending
+        finally:
+            resume.set()
+        out = future.result(timeout=10)
+    _assert_identical_tree(ref, out)
+    assert mid._pre_occ_last is None and model._call_impl == original
+    assert type(mid) is original_mid
+    assert "forward" not in vars(model) and "forward" not in vars(model.stem)
+
+
+@pytest.mark.parametrize("direct", [True, False], ids=["forward", "module"])
+@torch.inference_mode()
+def test_nested_diagnostics_keep_parent_suffix(upstream, direct):
+    model = tiny(upstream[1])
+    mid = model.mid_corr_block
+    frames = torch.randn(1, 4, 3, 64, 64)
+    prompt = torch.rand(1, 1, 64, 64)
+
+    def inner():
+        run = model.forward if direct else model
+        return run(-frames, prompt, query_only_last_n=3, return_occ_diag=True)
+
+    def outer():
+        return model(frames, prompt, query_only_last_n=2, return_occ_diag=True)
+
+    expected_inner = inner()
+    expected_outer = outer()
+
+    def reenter(*args):
+        handle.remove()
+        pending = mid._pre_occ_last
+        assert pending.shape[1] == 2
+        _assert_identical_tree(expected_inner, inner())
+        assert mid._pre_occ_last is pending
+
+    with g.install_pr2i_w24_streaming_eval_accel(model):
+        _assert_identical_tree(expected_inner, inner())
+        if direct:
+            assert mid._pre_occ_last.shape[1] == 3
+        with model.register_forward_hook(reenter, prepend=True) as handle:
+            _assert_identical_tree(expected_outer, outer())
+        assert mid._pre_occ_last is None
+
+
+@torch.inference_mode()
+def test_deferred_cleanup_only_clears_owned_diagnostics(upstream):
+    model = tiny(upstream[1])
+    mid = model.mid_corr_block
+    later = torch.ones(1)
+
+    def replace(*args):
+        lease.close()
+        mid._pre_occ_last = later
+
+    with (g.install_pr2i_w24_streaming_eval_accel(model) as lease,
+          model.register_forward_hook(replace)):
+        model(torch.randn(1, 4, 3, 64, 64), torch.rand(1, 1, 64, 64), return_occ_diag=True)
+    assert mid._pre_occ_last is later
+
+
+@torch.inference_mode()
+def test_decoder_reinstall_preserves_output_diagnostics(upstream):
+    model = tiny(upstream[1])
+    frames = torch.randn(1, 4, 3, 64, 64)
+    prompt = torch.rand(1, 1, 64, 64)
+    original = model._call_impl
+
+    def run():
+        return model(frames, prompt, query_only_last_n=2, return_occ_diag=True)
+
+    ref = run()
+
+    def replace(*args):
+        pending = model.mid_corr_block._pre_occ_last
+        assert pending is not None
+        lease.close()
+        with g.install_pr2i_w24_streaming_eval_accel(model) as replacement:
+            assert replacement.state is not state
+        assert replacement.closed and model.mid_corr_block._pre_occ_last is pending
+        assert state._lifetime.pending_diag_clear
+
+    with (g.install_pr2i_w24_streaming_eval_accel(model) as lease,
+          model.decoder.register_forward_pre_hook(replace)):
+        state = lease.state
+        out = run()
+        assert lease.closed and model._call_impl == original
+        assert {"pre_occ_logit", "pre_occ_logits"} <= out.keys()
+        _assert_identical_tree(ref, out)
+        assert model.mid_corr_block._pre_occ_last is None
+        assert not state._lifetime.inflight and not state._lifetime.pending_diag_clear
+        assert all("forward" not in vars(m) for m in model.modules())
+
+
+def _cpu_eager_dispatch(monkeypatch, state):
+    # Exercise the production admission and eager paths, then run the pinned
+    # model on a small CPU crop in place of the full-resolution CUDA kernels.
+    from contextlib import nullcontext
+
+    run = state.run_model
+
+    def cropped(frames, prompt, counts, **kwargs):
+        return run(frames[..., :64, :64].contiguous(), prompt[..., :64, :64].contiguous(), counts, **kwargs)
+
+    monkeypatch.setattr(g, "_cuda_eval", lambda frames: frames.size(-1) == 768)
+    monkeypatch.setattr(torch.cuda, "device", lambda device: nullcontext())
+    monkeypatch.setattr(g, "_engines", lambda *args, **kw: nullcontext())
+    monkeypatch.setattr(state, "eligible", lambda: True)
+    monkeypatch.setattr(state, "_signature", lambda device: ())
+    monkeypatch.setattr(state, "run_model", cropped)
+
+
+@torch.inference_mode()
+def test_direct_forward_eager_concurrent_final_close(upstream, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    model = tiny(upstream[1])
+    frames = torch.randn(2, 3, 3, 768, 768)
+    pm = torch.rand(2, 1, 768, 768)
+    mid = model.mid_corr_block
+    decode = model.decoder.forward
+
+    def close_then_decode(*args, **kwargs):
+        pending = mid._pre_occ_last
+        assert pending is not None
+        pool.submit(lease.close).result(timeout=5)
+        assert lease.closed and mid._pre_occ_last is pending
+        assert state._lifetime.pending_diag_clear
+        return decode(*args, **kwargs)
+
+    def run():
+        return model.forward(frames, pm, query_only_last_n=1, return_occ_diag=True)
+
+    with (ThreadPoolExecutor(1) as pool,
+          g.install_pr2i_w24_streaming_eval_accel(model, allow_cuda_graphs=False,
+                                                   enable_g1_streaming=False) as lease):
+        state = lease.state
+        _cpu_eager_dispatch(monkeypatch, state)
+        ref = run()
+        assert "pre_occ_logit" in ref
+        mid._pre_occ_last = None
+        monkeypatch.setattr(model.decoder, "forward", close_then_decode)
+        out = run()
+        assert lease.closed and state.counters["eager_fallback_calls"] == 2
+        assert mid._pre_occ_last is None and not state._inflight_calls
+        _assert_identical_tree(ref, out)
+
+
+@pytest.mark.parametrize("replacement", ["none", "close_immediately", "keep_open"])
+@torch.inference_mode()
+def test_compic2_suffix_concurrent_close_before_decode(upstream, monkeypatch, replacement):
+    from concurrent.futures import ThreadPoolExecutor
+    from contextlib import ExitStack
+
+    model = tiny(upstream[1], "decoder_compic2")
+    model.decoder.iter_corr.ic2_causal_proto = True
+    modules = (model.decoder.iter_corr, model.decoder.objbank_dec)
+    original = [m.forward for m in modules]
+    original_call = model._call_impl
+    frames = torch.randn(1, 3, 3, 768, 768)
+    pm = torch.rand(1, 1, 768, 768)
+    opts = dict(enable_triton_objbank=True, enable_objbank_suffix=True, allow_cuda_graphs=False)
+    decode = model.decoder.forward
+
+    def close_then_decode(*args, **kwargs):
+        pool.submit(lease.close).result(timeout=5)
+        assert lease.closed
+        if replacement != "none":
+            new = stack.enter_context(g.install_pr2i_w24_streaming_eval_accel(model, **opts))
+            if replacement == "close_immediately":
+                new.close()
+        assert all(m.forward is fn for m, fn in zip(modules, patched))
+        return decode(*args, **kwargs)
+
+    def run():
+        out = model(frames, pm, query_only_last_n=1, return_occ_diag=True,
+                    update_objbank_state=True, objbank_update_last_n=1)
+        out["objbank_next_state"] = vars(out["objbank_next_state"])
+        return out
+
+    with (ThreadPoolExecutor(1) as pool, ExitStack() as stack,
+          g.install_pr2i_w24_streaming_eval_accel(model, **opts) as lease):
+        state = lease.state
+        patched = [m.forward for m in modules]
+        assert all(fn != old for fn, old in zip(patched, original))
+        _cpu_eager_dispatch(monkeypatch, state)
+        ref = run()
+        assert ref["objbank_aux"]["dec"]["writer_tok"].shape[:2] == (1, 1)
+        monkeypatch.setattr(model.decoder, "forward", close_then_decode)
+        out = run()
+        assert lease.closed and state.counters["objbank_suffix_calls"] == 2
+        _assert_identical_tree(ref, out)
+        assert not state._inflight_calls and not state._cleanup_pending
+        assert model.mid_corr_block._pre_occ_last is None
+        if replacement == "keep_open":
+            assert all(m.forward is fn for m, fn in zip(modules, patched))
+        else:
+            assert [m.forward for m in modules] == original
+    assert [m.forward for m in modules] == original and model._call_impl == original_call
+    assert "forward" not in vars(model.stem) and "forward" not in vars(model)
+
+
+@pytest.mark.parametrize("direct", [True, False], ids=["forward", "module"])
+@torch.inference_mode()
+def test_native_close_cleans_diagnostics_on_failure(upstream, direct):
+    model = tiny(upstream[1])
+
+    def fail(*args):
+        lease.close()
+        assert model.mid_corr_block._pre_occ_last is not None
+        raise RuntimeError("decoder failed")
+
+    with (g.install_pr2i_w24_streaming_eval_accel(model) as lease,
+          model.decoder.register_forward_pre_hook(fail),
+          pytest.raises(RuntimeError, match="decoder failed")):
+        run = model.forward if direct else model
+        run(torch.randn(1, 4, 3, 64, 64), torch.rand(1, 1, 64, 64), return_occ_diag=True)
+    assert model.mid_corr_block._pre_occ_last is None
+
+
 def test_reset_error_leaves_no_forward_patches(upstream, monkeypatch):
     _, models = upstream
     model = tiny(models)
@@ -453,6 +1025,23 @@ def test_compiled_stem_and_training_delegate(upstream):
         assert lease.stats()["retained_views"] == 0
 
 
+def test_compiled_full_model_fullgraph(upstream):
+    _, models = upstream
+    model = tiny(models).eval()
+    x = torch.randn(1, 2, 3, 64, 64)
+    pm = torch.ones(1, 1, 64, 64)
+    with torch.no_grad():
+        ref = model(x, pm)
+    with g.install_pr2i_w24_streaming_eval_accel(model):
+        torch._dynamo.reset()
+        compiled = torch.compile(model, backend="eager", fullgraph=True)
+        with torch.no_grad():
+            got = compiled(x, pm)
+        assert set(got) == set(ref)
+        for k in ("mask_logits", "occ_logits"):
+            assert torch.equal(got[k], ref[k])
+
+
 def test_reorder_and_collision_do_not_alias(upstream):
     _, models = upstream
     model = tiny(models)
@@ -480,9 +1069,9 @@ def test_reorder_and_collision_do_not_alias(upstream):
 
 @pytest.fixture(scope="module")
 def soup(upstream):
-    if not torch.cuda.is_available():
-        pytest.skip("GB300 integration")
-    assert torch.cuda.device_count() == 1 and torch.cuda.get_device_capability() == (10, 3)
+    if (os.environ.get("CUDA_VISIBLE_DEVICES") == "" or not torch.cuda.is_available()
+            or torch.cuda.device_count() != 1 or torch.cuda.get_device_capability() != (10, 3)):
+        pytest.skip("Requires one visible SM103 GPU")
     ev, model, meta = g._load()
     assert meta["which"] == "ema" and meta["ckpt_sha256"] == g._SOUP
     return ev, model
@@ -1748,11 +2337,12 @@ def test_objbank_suffix_cache_key(upstream, monkeypatch, mode):
             assert lease.stats()["graph_hits"] == 1
 
 
-def _emulate_capture(model, monkeypatch):
+def _emulate_capture(model, monkeypatch, state=None):
     from contextlib import nullcontext
     from types import SimpleNamespace
 
-    state = g._RGBWindows(model)
+    if state is None:
+        state = g._RGBWindows(model)
     state.stages.clear()
     state.capture_stream = SimpleNamespace(wait_stream=lambda _: None, synchronize=lambda: None)
     monkeypatch.setattr(torch.cuda, "CUDAGraph", object)
@@ -1763,6 +2353,103 @@ def _emulate_capture(model, monkeypatch):
     monkeypatch.setattr(torch, "autocast", lambda *args, **kw: nullcontext())
     monkeypatch.setattr(g, "_engines", lambda *args, **kw: nullcontext())
     return state
+
+
+@pytest.mark.parametrize("entry", ["reentrant", "other_thread", "stem"])
+@pytest.mark.parametrize("capture", [False, True], ids=["warmup", "capture"])
+@torch.inference_mode()
+def test_replacement_stem_during_capture(upstream, monkeypatch, entry, capture):
+    from concurrent.futures import ThreadPoolExecutor
+    from contextlib import ExitStack, nullcontext
+    from types import SimpleNamespace
+
+    model = tiny(upstream[1])
+    frames = torch.randn(1, 1, 3, 768, 768)
+    other = torch.randn_like(frames)
+    prompt = torch.rand(1, 1, 768, 768)
+    zeros = torch.zeros(1, 1)
+    original_call = model.stem._call_impl
+    stems = []
+    static_outputs = []
+    nested = False
+
+    def observe_stem(mod, args, out):
+        if args[0] is not frames and args[0] is not other and not nested:
+            static_outputs.append(out)
+
+    @torch.inference_mode()
+    def run_other():
+        with model.stem.register_forward_hook(lambda mod, args, out: stems.append(out)):
+            return model(other, prompt)["mask_logits"]
+
+    if entry == "stem":
+        native = model.stem(frames, prompt)
+        masked = model.stem(frames, prompt, valid_objects=zeros)
+        assert not torch.equal(native[1], masked[1])
+    else:
+        ref = run_other()
+    opts = dict(allow_cuda_graphs=True, enable_g1_streaming=False)
+
+    def replace(mod, args):
+        nonlocal nested
+        if state.capturing != capture or (entry == "stem" and args[0] is frames):
+            return
+        handle.remove()
+        lease.close()
+        replacement = stack.enter_context(g.install_pr2i_w24_streaming_eval_accel(model, **opts))
+        assert replacement.state is not state
+        if entry == "stem":
+            nested = True
+            try:
+                out = model.stem(*args, valid_objects=zeros)
+                torch.testing.assert_close(out, masked, rtol=0, atol=0)
+                # Even an identical argument list belongs to a different call.
+                same = model.stem(*args, valid_objects=None)
+                torch.testing.assert_close(same, native, rtol=0, atol=0)
+                stems.append(same)
+                direct = model.stem.forward(*args, valid_objects=None)
+                torch.testing.assert_close(direct, native, rtol=0, atol=0)
+                stems.append(direct)
+            finally:
+                nested = False
+            return
+        out = pool.submit(run_other).result(timeout=20) if entry == "other_thread" else run_other()
+        assert len(stems) == 2
+        torch.testing.assert_close(stems[1], stems[0], rtol=0, atol=0)
+        torch.testing.assert_close(out, ref, rtol=0, atol=0)
+
+    with (ThreadPoolExecutor(1) as pool, ExitStack() as stack,
+          g.install_pr2i_w24_streaming_eval_accel(model, **opts) as lease):
+        state = _emulate_capture(model, monkeypatch, lease.state)
+        monkeypatch.setattr(g, "_cuda_eval", lambda x: x is frames)
+        monkeypatch.setattr(torch.cuda, "device", lambda device: nullcontext())
+        monkeypatch.setattr(torch.cuda, "get_sync_debug_mode", lambda: 1)
+        monkeypatch.setattr(torch.cuda, "CUDAGraph", lambda: SimpleNamespace(replay=lambda: None))
+        monkeypatch.setattr(torch.cuda, "memory_allocated", lambda device: 0)
+        monkeypatch.setattr(torch.cuda, "memory_snapshot", lambda **kwargs: [])
+        monkeypatch.setattr(state, "eligible", lambda: True)
+        state.graph_signature = ()
+
+        def signature(device):
+            nonlocal handle
+            # Register after dispatch checks for child hooks.
+            target = model.stem if entry == "stem" else model.decoder
+            handle = stack.enter_context(target.register_forward_pre_hook(replace))
+            stack.enter_context(model.stem.register_forward_hook(observe_stem))
+            return ()
+
+        handle = None
+        monkeypatch.setattr(state, "_signature", signature)
+        model(frames, prompt)
+        assert lease.closed and state.counters["captures"] == state.counters["replays"] == 1
+        # Warmup and capture must both use A's exact static feature tensors.
+        assert len(static_outputs) == 2
+        assert all(a is b for a, b in zip(*static_outputs, strict=True))
+        if entry == "stem":
+            assert all(stem[1] is not static_outputs[0][1] for stem in stems)
+            torch.testing.assert_close(static_outputs[0], native, rtol=0, atol=0)
+    assert model.stem._call_impl == original_call
+    assert "forward" not in vars(model.stem) and "forward" not in vars(model)
 
 
 def _wave10_refs(table):
@@ -1977,7 +2664,19 @@ def _soup_suffix_teacher(soup, monkeypatch, mode):
     return model
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="GB300 integration")
+def _assert_identical_tree(expected, actual):
+    ref, spec = torch.utils._pytree.tree_flatten(expected)
+    got, got_spec = torch.utils._pytree.tree_flatten(actual)
+    assert spec == got_spec
+    for a, b in zip(ref, got, strict=True):
+        if torch.is_tensor(a):
+            assert a.dtype == b.dtype and a.shape == b.shape
+            assert torch.equal(a.contiguous().reshape(-1).view(torch.uint8),
+                               b.contiguous().reshape(-1).view(torch.uint8))
+        else:
+            assert a == b
+
+
 @pytest.mark.parametrize("mode", ["pos_drm_presence", "decoder_compic2"])
 def test_soup_suffix_wave10_cache_churn(soup, monkeypatch, mode):
     from second_opt.vos import hyena_nd as hyena
@@ -2007,16 +2706,7 @@ def test_soup_suffix_wave10_cache_churn(soup, monkeypatch, mode):
             assert lease.stats()["graph_hits"] == 1 and lease.stats()["objbank_suffix_calls"] == 2
             for out in (expected, actual):
                 out["objbank_next_state"] = vars(out["objbank_next_state"])
-            ref, spec = torch.utils._pytree.tree_flatten(expected)
-            got, got_spec = torch.utils._pytree.tree_flatten(actual)
-            assert spec == got_spec
-            for a, b in zip(ref, got, strict=True):
-                if torch.is_tensor(a):
-                    assert a.dtype == b.dtype and a.shape == b.shape
-                    assert torch.equal(a.contiguous().reshape(-1).view(torch.uint8),
-                                       b.contiguous().reshape(-1).view(torch.uint8))
-                else:
-                    assert a == b
+            _assert_identical_tree(expected, actual)
             lease.state._reset_graphs()
             assert all(ref() is None for ref in refs)
 
@@ -2136,3 +2826,227 @@ def test_unattached_sync_debug_bypasses_host_comparisons(upstream, monkeypatch):
     with g.install_pr2i_w24_streaming_eval_accel(model, enable_triton_objbank=True) as lease:
         monkeypatch.setattr(lease.state, "_ready", lambda frames: pytest.fail("host weight comparison"))
         assert model.stem(x, pm) == "uncached"
+
+
+def test_resolution_dispatch_and_closed_snapshots(upstream, monkeypatch):
+    """Exercise real admission, capture accounting, cache hits and eager dispatch on meta inputs."""
+    from contextlib import nullcontext
+    from second_opt.vos import object_bank_v1 as bank
+
+    model = tiny(upstream[1], "decoder_compic2")
+    model.decoder.iter_corr.ic2_causal_proto = True
+    monkeypatch.setattr(g, "_cuda_eval", lambda x: True)
+    monkeypatch.setattr(torch.cuda, "device", lambda device: nullcontext())
+    monkeypatch.setattr(torch.cuda, "Stream", lambda device: object())
+    monkeypatch.setattr(torch.cuda, "graph_pool_handle", object)
+    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda device: 0)
+    monkeypatch.setattr(torch.cuda, "memory_snapshot", lambda **kwargs: [])
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda device: None)
+    monkeypatch.setattr(g, "_engines", lambda *args, **kwargs: nullcontext())
+
+    def kernels(rgb):
+        fft = "g29_fft" if rgb.size(-1) == 1024 else "g28c_fft"
+        return {fft: 4, "fp8_sdpa": 4, "g26_qkv": 4, "objbank_suffix_calls": 1, "g1_streaming": 1}
+
+    class Plan:
+        def __init__(self, state, inputs, call, attached):
+            self.calls = kernels(inputs["rgb"])
+            self.causal = call.ic2_causal_proto
+            assert attached and "f2_rgb" in inputs
+
+        def replay(self, inputs):
+            return self.causal
+
+    def eager(frames, prompt, counts, **kw):
+        for name, value in kernels(frames).items():
+            counts[name] += value
+        return "eager"
+
+    monkeypatch.setattr(g, "_Replay", Plan)
+    with g.install_pr2i_w24_streaming_eval_accel(
+            model, enable_triton_objbank=True, mode="fp8_fast", max_graphs=8,
+            max_graph_vram_gib=128.) as lease, torch.inference_mode():
+        state = lease.state
+        monkeypatch.setattr(state, "eligible", lambda: True)
+        monkeypatch.setattr(state, "_signature", lambda device: ())
+        monkeypatch.setattr(state, "run_model", eager)
+        assert lease.stats()["by_resolution"] == {}
+        carry = bank.make_empty_object_bank_state(2, mode="decoder_compic2", device="meta")
+        for side in (1024, 1152):
+            x = torch.empty(2, 24, 3, side, side, device="meta")
+            pm = torch.empty(2, 1, side, side, device="meta")
+            kw = dict(query_only_last_n=4, update_objbank_state=True, objbank_state=carry)
+            # Stub the s2 computation while retaining the suffix graph signature.
+            monkeypatch.setattr(model.stem, "encode_s2_only", lambda frames: frames.flatten(0, 1))
+            assert model(x, pm, cached_rgb_stem={}, **kw)
+            assert model(x, pm, cached_rgb_stem={}, **kw)
+            for _ in range(2):
+                assert model(x[:, :8], pm, cached_rgb_stem={}, **kw) == "eager"
+        stats = lease.stats()
+        assert stats["g1_streaming"] == 8
+        for size in ("1024", "1152"):
+            assert stats["by_resolution"][size] == dict(
+                captures=1, replays=2, graph_hits=1, eager_fallback_calls=2, objbank_suffix_calls=4,
+                g29_fft=16 if size == "1024" else 0, g28c_fft=16 if size == "1152" else 0,
+                fp8_sdpa=16, g26_qkv=16)
+        state._record(torch.empty(1, 1, 3, 32, 48), eager_fallback_calls=1)
+        assert "32x48" not in stats["by_resolution"]
+        stats["by_resolution"]["1024"].clear()
+        snapshot = lease.stats()["by_resolution"]
+        assert snapshot["32x48"]["eager_fallback_calls"] == 1
+        assert snapshot["1024"]["captures"] == 1
+    final = lease.stats()
+    assert final["retained_graphs"] == 0
+    assert json.loads(json.dumps(final, allow_nan=False))["by_resolution"] == snapshot
+    for key in snapshot["1024"]:
+        assert final[key] == sum(row[key] for row in snapshot.values())
+    final["by_resolution"]["1152"].clear()
+    assert lease.stats()["by_resolution"] == snapshot
+
+
+def test_full_bank_graph_normalizes_unused_s2_and_keys_causal_policy(upstream, monkeypatch):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    model = tiny(upstream[1], "decoder_compic2")
+    monkeypatch.setattr(g, "_cuda_eval", lambda x: True)
+    monkeypatch.setattr(torch.cuda, "device", lambda device: nullcontext())
+
+    def capture(inputs, call, attached, signature):
+        frozen = call.ic2_causal_proto, "f2_rgb" in inputs
+        return SimpleNamespace(calls={}, replay=lambda inputs: frozen)
+
+    with g.install_pr2i_w24_streaming_eval_accel(model, enable_triton_objbank=True) as lease, torch.inference_mode():
+        monkeypatch.setattr(lease.state, "eligible", lambda: True)
+        monkeypatch.setattr(lease.state, "_signature", lambda device: ())
+        monkeypatch.setattr(lease.state, "_capture", capture)
+        x = torch.empty(1, 24, 3, 1152, 1152, device="meta")
+        pm = torch.empty(1, 1, 1152, 1152, device="meta")
+        cached = {"f2_rgb": x[:, -4:]}
+        model.decoder.iter_corr.ic2_causal_proto = True
+        assert model(x, pm, query_only_last_n=4, cached_rgb_stem=cached) == (True, False)
+        assert "f2_rgb" in cached
+        assert model(x, pm, query_only_last_n=4, cached_rgb_stem={}) == (True, False)
+        model.decoder.iter_corr.ic2_causal_proto = False
+        assert model(x, pm, query_only_last_n=4, cached_rgb_stem={}) == (False, False)
+        assert model(x, pm, query_only_last_n=4, cached_rgb_stem={"f2_rgb": x}) == (False, True)
+        assert lease.stats()["graph_hits"] == 1 and lease.stats()["retained_graphs"] == 3
+
+
+def _check_view_carry(ev, model, variant, batch, n, tta):
+    """Use PR-2K's actual per-view gather, bank writer, state slicing and fusion."""
+    from second_opt.vos import object_bank_v1 as bank
+    from second_opt.vos.graft_harness import clone_detached_tree
+
+    size = 1024 if tta else 1152
+    views = ("512", "512_hflip", "640", "640_hflip") if tta else ("512",)
+    cfg = ev.SlidingWindowConfig(window_size=24, img_size=size, ms_img_size=1152,
+                                 rgb_norm="minus1_1", tta="hflip_ms640" if tta else "none",
+                                 tta_fusion="hellinger", ms640_weight=.65, diag_occ_components=True)
+    frames, prompts = g._davis(size)
+    window = list(frames[:24].cuda())
+    tracks = [ev.SlidingWindowStreamingAdapter(model, cfg, device="cuda") for _ in range(batch)]
+    cache = ev._VideoRGBStemCache(pinned_indices=[0])
+    banked = variant != "stock"
+    for row, ad in enumerate(tracks):
+        ad.attach_video_caches(stem_cache=cache)
+        assert ad._objbank_persistent == banked
+        if banked:
+            for i, view in enumerate(views):
+                state = bank.make_empty_object_bank_state(1, mode=variant, device="cuda")
+                state.global_frame_step.fill_(100 * (i + 1) + row)
+                ad._objbank_by_view[view] = state
+
+    def run():
+        for ad in tracks:
+            ad._pending_objbank.clear()
+        diag = {}
+        out = tracks[0]._forward_windows_tta_batch(
+            [window] * batch, prompts[:batch], adapters=tracks, n_new=n, slice_to_n_new=True,
+            window_frame_ids_batch=[list(range(24))] * batch, diag_out=diag)
+        assert out[0].shape == (batch, n, size, size) and torch.isfinite(out[0]).all()
+        assert "occ_logit_final" in diag
+        for ad in tracks:
+            assert set(ad._pending_objbank) == (set(views) if banked else set())
+            for view, carry in ad._pending_objbank.items():
+                assert torch.equal(carry.global_frame_step, ad._objbank_by_view[view].global_frame_step + n)
+        return out, diag
+
+    # Seed realistic writer features, then repeat the same step with the
+    # same step-local f2 so stem miss batching cannot affect the comparison.
+    run()
+    for ad in tracks:
+        ad._objbank_by_view.update(ad._pending_objbank)
+    ref = run()
+    saved = [clone_detached_tree(ad._pending_objbank) for ad in tracks]
+    if banked and tta:
+        # Change only the first track of the first view. Its flip shares
+        # the same graph, while the high-resolution views use another.
+        tracks[0]._objbank_by_view[views[0]].global_frame_step.add_(1000)
+    actual = run()
+    if not (banked and tta):
+        _assert_identical_tree(ref, actual)
+    for row, ad in enumerate(tracks):
+        for view, carry in ad._pending_objbank.items():
+            before = saved[row][view]
+            if tta and row == 0 and view == views[0]:
+                assert torch.equal(carry.global_frame_step, before.global_frame_step + 1000)
+                continue
+            _assert_identical_tree(vars(before), vars(carry))
+
+
+@pytest.mark.parametrize("variant", ["stock", "pos_drm_presence", "decoder_compic2"])
+@pytest.mark.parametrize("mode", ["bf16_exact", "fp8_fast"])
+@pytest.mark.parametrize("tta", [False, True], ids=["1152", "1024-1152-four-view"])
+def test_soup_1152_graph_residency_and_view_carry(soup, monkeypatch, variant, mode, tta):
+    ev, model = soup
+    banked = variant != "stock"
+    if banked:
+        model = _soup_suffix_teacher(soup, monkeypatch, variant)
+    with g.install_pr2i_w24_streaming_eval_accel(
+            model, mode=mode, max_graphs=8, max_graph_batch=2, max_graph_vram_gib=128.,
+            enable_triton_objbank=banked) as lease, torch.inference_mode():
+        for batch in (1, 2):
+            for n in (1, 4):
+                _check_view_carry(ev, model, variant, batch, n, tta)
+        stats = lease.stats()
+        assert stats["retained_graphs"] == stats["captures"] == (8 if tta else 4)
+        assert stats["graph_invalidations"] == stats["graph_pressure_evictions"] == 0
+        assert stats["graph_cap_hits"] == stats["graph_oom_fallbacks"] == stats["eager_fallback_calls"] == 0
+        assert 0 < stats["peak_graph_vram_gib"] <= 128.
+        assert set(stats["by_resolution"]) == ({"1024", "1152"} if tta else {"1152"})
+        replays = 4 * 3 * (2 if tta else 1)
+        fast = mode == "fp8_fast"
+        for size, row in stats["by_resolution"].items():
+            assert row == dict(
+                captures=4, replays=replays, graph_hits=replays - 4, eager_fallback_calls=0,
+                objbank_suffix_calls=replays if fast and banked else 0,
+                g29_fft=4 * replays if fast and size == "1024" else 0,
+                g28c_fft=4 * replays if fast and size == "1152" else 0,
+                fp8_sdpa=4 * replays if fast else 0, g26_qkv=4 * replays)
+        assert stats.get("exact_fft72", 0) == (0 if fast else 4 * replays)
+    assert lease.stats()["retained_graphs"] == 0
+    assert lease.stats()["by_resolution"] == stats["by_resolution"]
+
+
+@pytest.mark.parametrize("variant", ["pos_drm_presence", "decoder_compic2"])
+@torch.inference_mode()
+def test_full_bank_decoder_ignores_suffix_only_s2(upstream, variant):
+    """Prove the graph input normalization against G1 and the pinned full decoder."""
+    model = tiny(upstream[1], variant)
+    model.decoder.iter_corr.ic2_causal_proto = True
+    frames = torch.randn(2, 6, 3, 64, 64)
+    pm = torch.ones(2, 1, 64, 64)
+    cache = model.encode_rgb_stem_2d(frames, include_f2=False)
+    kw = dict(query_only_last_n=4, update_objbank_state=True, objbank_update_last_n=4,
+              return_aux=False, return_occ_diag=True)
+    with g.install_pr2i_w24_streaming_eval_accel(model, enable_triton_objbank=True) as lease:
+        def run(payload):
+            out = lease.state.run_model(frames, pm, Counter(), cached_rgb_stem=payload, **kw)
+            out["objbank_next_state"] = vars(out["objbank_next_state"])
+            return out
+
+        ref = run(cache)
+        assert "objbank_aux" in ref and "mask_logits" in ref
+        unused = torch.full((2, 4, 16, 32, 32), float("nan"))
+        _assert_identical_tree(ref, run(dict(cache, f2_rgb=unused)))

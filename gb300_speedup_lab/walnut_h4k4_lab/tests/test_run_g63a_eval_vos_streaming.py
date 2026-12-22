@@ -99,7 +99,7 @@ def test_unknown_flags_help_and_invalid_mode(ev, capsys):
     assert exc.value.code == 0
     help_text = capsys.readouterr().out
     assert all(s in help_text for s in ("--shard", "--out-dir", "--g63a-mode", "--g63a-require-eligible",
-                                        "--g63a-max-graphs", "--g63a-no-graphs"))
+                                        "--g63a-max-graphs", "--g63a-no-graphs", "--g63a-tta-graphs"))
     with pytest.raises(SystemExit, match="2"):
         runner.main(["--g63a-mode", "fp16"])
     with pytest.raises(SystemExit, match="2"):
@@ -127,6 +127,7 @@ def test_real_merge_only_no_gpu(ev, monkeypatch, tmp_path):
     assert (tmp_path / "summary.json").read_bytes() == expected
     report = json.loads(stats.read_text())
     assert report["success"] and report["models_loaded"] == report["replays"] == 0 and report["leases"] == []
+    assert report["by_resolution"] == {} and report["tta_graphs"] is False
 
 
 @pytest.mark.parametrize("name", ["summary.json", "shard_0_of_2.objects.json", "per_frame.shard_1_of_2.jsonl"])
@@ -740,3 +741,97 @@ def test_objbank_suffix_cli_and_report(ev, loader, monkeypatch, tmp_path, mode, 
     assert report["objbank_suffix_calls"] == (3 if enabled else 0)
     assert report["accelerator"]["enable_objbank_suffix"] is enabled
     assert report["leases"][0]["enable_objbank_suffix"] is report["enable_objbank_suffix"] is enabled
+
+
+@pytest.mark.parametrize("flags,tta,limit,gib,policy", [
+    ([], "hflip_ms640", 4, 48., False),
+    (["--g63a-tta-graphs"], "none", 4, 48., "auto"),
+    (["--g63a-tta-graphs"], "hflip_ms640", 8, 128., "auto"),
+    (["--g63a-tta-graphs", "--g63a-max-graphs=3"], "hflip", 3, 128., "auto"),
+    (["--g63a-tta-graphs", "--g63a-max-graph-vram-gib=48"], "ms640", 8, 48., "auto"),
+    (["--g63a-tta-graphs", "--g63a-max-graphs=6", "--g63a-max-graph-vram-gib=72.5"],
+     "hflip_ms640", 6, 72.5, "auto"),
+    (["--g63a-tta-graphs", "--g63a-no-graphs"], "hflip_ms640", 8, 128., False),
+    (["--g63a-tta-graphs", "--g63a-max-graphs", "0"], "hflip_ms640", 0, 128., False),
+    (["--g63a-tta-graphs", "--g63a-max-graph-batch", "0"], "hflip_ms640", 8, 128., False),
+    (["--g63a-tta-graphs", "--g63a-max-graph-vram-gib", "0"], "hflip_ms640", 8, 0., False),
+])
+def test_strict_tta_graph_options(flags, tta, limit, gib, policy):
+    forwarded = ["--mode", "strict", "--tta", tta]
+    opts, rest = runner._parse_args([*flags, "--", *forwarded])
+    assert rest == forwarded
+    assert opts.g63a_tta_graphs == ("--g63a-tta-graphs" in flags)
+    assert (opts.g63a_max_graphs, opts.g63a_max_graph_vram_gib, opts.allow_cuda_graphs) == (limit, gib, policy)
+
+
+@pytest.mark.parametrize("shared", [True, False])
+def test_report_counts_each_accelerator_state_once(ev, monkeypatch, shared):
+    from gb300_speedup_lab.walnut_h4k4_lab import g63a_pr2i_w24_soup7_streaming_eval_accel_sm103 as g
+
+    first = SimpleNamespace(stem=object())
+    second = first if shared else SimpleNamespace(stem=object())
+    models = iter((first, second))
+    leases = []
+
+    def install(model, opts):
+        if not hasattr(model, "state"):
+            model.state = g._RGBWindows(model)
+            model.state._record(ev.torch.empty(64, 64), captures=1, replays=3, graph_hits=2)
+        lease = g._Lease(model.state)
+        leases.append(lease)
+        return lease
+
+    monkeypatch.setattr(ev, "load_streaming_model", lambda: (next(models), {}))
+    monkeypatch.setattr(runner, "_install", install)
+    opts, _ = runner._parse_args([])
+    report = dict(models_loaded=0)
+    with runner._hook_loader(ev, opts, report):
+        assert ev.load_streaming_model()[0] is first
+        assert ev.load_streaming_model()[0] is second
+    assert report["models_loaded"] == 2
+    assert all(lease.closed and lease.state is None for lease in leases)
+    assert report["leases"] == [lease.stats() for lease in leases]
+    count = 1 if shared else 2
+    for key, value in dict(captures=1, replays=3, graph_hits=2).items():
+        assert report[key] == report["by_resolution"]["64"][key] == count * value
+
+
+def test_tta_graph_report_aggregates_closed_leases(ev, loader, monkeypatch, tmp_path):
+    from gb300_speedup_lab.walnut_h4k4_lab import g63a_pr2i_w24_soup7_streaming_eval_accel_sm103 as g
+
+    leases = [
+        Lease(captures=2, replays=8, by_resolution={
+            "1024": dict(captures=1, replays=4, graph_hits=3, g29_fft=16),
+            "1152": dict(captures=1, replays=4, graph_hits=3, g28c_fft=16)}),
+        Lease(captures=1, replays=2, by_resolution={
+            "1152": dict(captures=1, replays=2, graph_hits=1, g28c_fft=8)}),
+    ]
+    pending = iter(leases)
+
+    def install(model, **kw):
+        assert model is loader and kw["allow_cuda_graphs"] == "auto"
+        assert (kw["max_graphs"], kw["max_graph_vram_gib"]) == (8, 128.)
+        return next(pending)
+
+    evaluate = ev.main
+    args = ["--mode", "chunk4", "--tta", "hflip_ms640", "--ms-img-size", "1152",
+            "--tta-fusion", "hellinger", "--ms640-weight", "0.65"]
+
+    def twice(argv):
+        assert argv == args
+        evaluate(argv)
+        evaluate(argv)
+
+    monkeypatch.setattr(g, "install_pr2i_w24_streaming_eval_accel", install)
+    monkeypatch.setattr(ev, "main", twice)
+    stats = tmp_path / "tta.json"
+    runner.main(["--g63a-tta-graphs", "--g63a-stats-json", str(stats), "--", *args])
+    report = _read(stats)
+    assert report["tta_graphs"] is True and report["success"]
+    assert report["max_graphs"] == 8 and report["max_graph_vram_gib"] == 128.
+    assert report["captures"] == 3 and report["replays"] == 10
+    assert all(lease.closed for lease in leases)
+    assert report["leases"] == [lease.stats() for lease in leases]
+    assert report["by_resolution"] == {
+        "1024": dict(captures=1, replays=4, graph_hits=3, g29_fft=16),
+        "1152": dict(captures=2, replays=6, graph_hits=4, g28c_fft=24)}

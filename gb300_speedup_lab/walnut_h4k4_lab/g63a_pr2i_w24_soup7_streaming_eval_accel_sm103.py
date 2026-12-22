@@ -32,6 +32,7 @@ from __future__ import annotations
 from bisect import bisect_left, bisect_right
 from collections import Counter, defaultdict
 from contextlib import ExitStack, nullcontext, contextmanager
+from copy import deepcopy
 from functools import wraps, cache
 from dataclasses import dataclass
 import argparse
@@ -46,6 +47,7 @@ import statistics
 import sys
 import threading
 import time
+import weakref
 from types import MethodType, SimpleNamespace
 from unittest.mock import patch
 
@@ -632,6 +634,11 @@ _MODES = {
     "fp8_fast": {"g26", "fft", "sdpa"},
 }
 _GRAPH_CAP = 4
+_RESOLUTION_COUNTERS = ("captures", "replays", "graph_hits", "eager_fallback_calls", "objbank_suffix_calls",
+                        "g29_fft", "g28c_fft", "fp8_sdpa", "g26_qkv")
+# Registry transitions may take the metadata lock, never the execution lock.
+_INSTALL_LOCK = threading.RLock()
+_MODEL_LIFETIMES = weakref.WeakValueDictionary()
 _CAPTURE_LOCK = threading.RLock()
 _REPO = _MODULE.parents[2]
 _PROVIDERS = {
@@ -1037,14 +1044,14 @@ class _Replay:
                 torch.autocast("cuda", dtype=torch.bfloat16, cache_enabled=False), \
                 _engines(model, size, state.stages, self.pins, calls,
                          spatial=state.spatial_filters), ExitStack() as stack:
+            local = state._lifetime.local
+            static_stem = None
             if attached:
                 payload = {k: t for k, t in self.inputs.items() if k not in ("rgb", "prompt") and not k.startswith("bank.")}
             else:
                 # Keep the direct PR-2K correlation path. Substituting an
                 # encoded triplet here changes the slot-zero convolution.
-                def stem(*args, **kw):
-                    return self.inputs["s2"], self.inputs["s4"]
-                stack.enter_context(patch.object(model.stem, "forward", stem))
+                static_stem = (self.inputs["rgb"], self.inputs["prompt"], (self.inputs["s2"], self.inputs["s4"]))
                 payload = None
 
             extra = call.kwargs(self.inputs)
@@ -1052,8 +1059,15 @@ class _Replay:
             def forward():
                 from second_opt.vos.pre_mem_vis import vis_pre_model_output_hook
 
-                out = state.run_model(self.inputs["rgb"], self.inputs["prompt"], calls,
-                                      cached_rgb_stem=payload, **extra)
+                # Arm each pass separately. run_model bypasses the public
+                # model entry points, which mask this slot on reentry.
+                previous = getattr(local, "static_stem", None)
+                local.static_stem = static_stem
+                try:
+                    out = state.run_model(self.inputs["rgb"], self.inputs["prompt"], calls,
+                                          cached_rgb_stem=payload, **extra)
+                finally:
+                    local.static_stem = previous
                 # Consume the model hook's transient field during capture.
                 # Replay must also return an owned pre_occ_logits on every call.
                 return vis_pre_model_output_hook(model, (), out)
@@ -1114,6 +1128,16 @@ def _stateless(model):
     return (model.id_bank is None and model.config.objbank_mode == "none"
             and all(getattr(x, "objbank_mode", "none") == "none"
                     for x in (model.decoder, model.mid_corr_block)))
+
+
+def _has_hooks(module, *, children_only=False, check_training=False):
+    registry = torch.nn.modules.module
+    if (registry._global_forward_hooks or registry._global_forward_pre_hooks
+            or registry._global_backward_hooks or registry._global_backward_pre_hooks):
+        return True
+    return any((check_training and m.training) or m._forward_hooks or m._forward_pre_hooks
+               or m._backward_hooks or m._backward_pre_hooks
+               for m in module.modules() if not children_only or m is not module)
 
 
 def _cuda_eval(x):
@@ -1282,6 +1306,269 @@ def belady_stem_cache(ev):
         yield
 
 
+def _module_dispatch():
+    # Distinguish nn.Module's call to forward from a direct forward inside
+    # a hook, including one that passes exactly the same arguments. CPython
+    # 3.12+ can check the caller without materializing a frame object.
+    if hasattr(sys, "_getframemodulename"):
+        return sys._getframemodulename(2) == torch.nn.modules.module.__name__
+    return sys._getframe(2).f_globals is vars(torch.nn.modules.module)
+
+
+class _ModelLifetime:
+    """Shared by overlapping generations, including retired calls still in hooks."""
+
+    def __init__(self, model):
+        self.model = model
+        self.lock = threading.RLock()
+        self.dispatch_lock = threading.RLock()
+        self.local = threading.local()
+        self.diag_slots = {}
+        self.diag_owner = None
+        self.diag_modules = []
+        self.pending_diag_owner = None
+        self.inflight = 0
+        self.pending_diag_clear = False
+        self.pending_diagnostics = ()
+        self.owner = None
+        self.users = 0
+        self.patches = ExitStack()
+        self.model_wrapper = self.stem_wrapper = None
+        self.suffix_installed = False
+
+    def _bind_diagnostics(self, mid):
+        # PR-2K reads, slices and clears this attribute inside unmodified
+        # forward bodies as well as in the model output hook. Route all those
+        # accesses through one invocation slot, without changing other models.
+        name = "_pre_occ_last"
+        original = type(mid)
+
+        def read(module):
+            if torch.compiler.is_compiling():
+                return module.__dict__.get(name)
+            slot = getattr(self.local, "diagnostics", None)
+            if slot is not None:
+                return slot.get(module)
+            # An observer outside forward can still inspect a paused call.
+            with self.lock:
+                for active in reversed(self.diag_slots.values()):
+                    if module in active:
+                        return active[module]
+                return vars(module).get(name)
+
+        def write(module, value):
+            if torch.compiler.is_compiling():
+                module.__dict__[name] = value
+                return
+            slot = getattr(self.local, "diagnostics", None)
+            if slot is not None:
+                slot[module] = value
+            else:
+                with self.lock:
+                    vars(module)[name] = value
+                    self.diag_owner = object() if value is not None else None
+
+        class ScopedMid(original):
+            __slots__ = ()
+            _pre_occ_last = property(read, write, lambda module: write(module, None))
+
+        def restore():
+            if type(mid) is ScopedMid:
+                object.__setattr__(mid, "__class__", original)
+
+        object.__setattr__(mid, "__class__", ScopedMid)
+        self.diag_modules.append(mid)
+        self.patches.callback(restore)
+
+    def _diagnostics(self):
+        # Live slots disappear with their invocation. Deferred cleanup
+        # targets only the idle field and its owner at retirement.
+        return [(module, name, vars(module).get(name) if name == "_pre_occ_last" else getattr(module, name, None))
+                for module, name in _teacher_diagnostics(self.model)]
+
+    def _flush_diagnostics(self):
+        same_owner = self.diag_owner is self.pending_diag_owner
+        for module, name, produced in self.pending_diagnostics:
+            if name == "_pre_occ_last" and not same_owner:
+                continue
+            if produced is not None and getattr(module, name, None) is produced:
+                setattr(module, name, None)
+        self.pending_diagnostics = ()
+        self.pending_diag_owner = None
+        self.pending_diag_clear = False
+
+    def clear_diagnostics(self):
+        with self.lock:
+            self.pending_diag_owner = self.diag_owner
+            self.pending_diagnostics = self._diagnostics()
+            self.pending_diag_clear = True
+            if not self.inflight:
+                self._flush_diagnostics()
+
+    @contextmanager
+    def call(self, state=None, *, forward=False, invocation=False):
+        with self.lock:
+            if state is None:
+                state = self.owner
+            if state is not None:
+                state._inflight_calls += 1
+            self.inflight += 1
+            if invocation:
+                parent = getattr(self.local, "diagnostics", None)
+                token = object()
+                previous_owner = self.diag_owner
+                self.local.diagnostics = self.diag_slots[token] = dict.fromkeys(self.diag_modules)
+        # A stem pre-hook can reenter even with the very same input objects.
+        saved = getattr(self.local, "static_stem", None)
+        if saved is not None:
+            self.local.static_stem = None
+        completed = False
+        try:
+            yield state
+            completed = True
+        finally:
+            if saved is not None:
+                self.local.static_stem = saved
+            with self.lock:
+                self.inflight -= 1
+                if state is not None:
+                    state._inflight_calls -= 1
+                cleanup = state is not None and not state._inflight_calls and state._cleanup_pending
+                if cleanup:
+                    state._cleanup_pending = False
+                if self.pending_diag_clear and forward:
+                    # Record late teacher taps before output hooks replace them.
+                    self.pending_diagnostics = self._diagnostics()
+                if invocation:
+                    slot = self.diag_slots.pop(token)
+                    self.local.diagnostics = parent
+                    # Commit only to the idle field we entered with. A later
+                    # direct forward or external write may already own it.
+                    if parent is None and (self.diag_owner is previous_owner or self.diag_owner is None):
+                        self.diag_owner = None
+                        for module, value in slot.items():
+                            if self.pending_diag_clear and (forward or not completed):
+                                value = None
+                            vars(module)["_pre_occ_last"] = value
+                            if value is not None:
+                                self.diag_owner = token
+                if self.pending_diag_clear and not self.inflight:
+                    self._flush_diagnostics()
+                detach = not self.inflight and not self.users and self.owner is None
+            if cleanup:
+                state._finish_restore()
+            if detach:
+                with _INSTALL_LOCK, self.lock:
+                    self._detach_if_idle()
+
+    def bind_model(self, state, g71c):
+        self.owner = state
+        if self.model_wrapper is not None:
+            return
+        model = self.model
+        for module, name in _teacher_diagnostics(model):
+            if name == "_pre_occ_last":
+                self._bind_diagnostics(module)
+        call_impl = model._call_impl
+        native = type(model).forward
+
+        # Keep tracking native calls through PR-2K's output hook even
+        # between final close and completion of a retiring generation.
+        @wraps(call_impl)
+        def call(*args, **kwargs):
+            if torch.compiler.is_compiling():
+                return call_impl(*args, **kwargs)
+            with self.call(invocation=True):
+                return call_impl(*args, **kwargs)
+
+        @wraps(native)
+        def forward(mod, frames_rgb, prompt_mask, **kw):
+            if torch.compiler.is_compiling():
+                return native(mod, frames_rgb, prompt_mask, **kw)
+            # Only nn.Module's dispatch shares the slot through its hooks.
+            # A direct forward from a pre/post hook starts a fresh invocation.
+            direct = getattr(self.local, "diagnostics", None) is None or not _module_dispatch()
+            with self.call(forward=True, invocation=direct) as active:
+                if active is None:
+                    return native(mod, frames_rgb, prompt_mask, **kw)
+                return active._evaluate(mod, frames_rgb, prompt_mask, kw)
+
+        self.patches.callback(g71c._restore_attr, model, "_call_impl", vars(model).get("_call_impl"), call)
+        model._call_impl = call
+        self.model_wrapper = MethodType(forward, model)
+        self.patches.callback(g71c._restore_attr, model, "forward", None, self.model_wrapper)
+        model.forward = self.model_wrapper
+
+    def stem_forward(self, frames, prompt_mask, **kwargs):
+        if not torch.compiler.is_compiling():
+            slot = getattr(self.local, "claimed_stem", None)
+            if slot is not None:
+                if (slot and frames is slot[0] and prompt_mask is slot[1]
+                        and (not kwargs or (len(kwargs) == 1 and kwargs.get("valid_objects", False) is None))
+                        and _module_dispatch()):
+                    self.local.claimed_stem = ()
+                    return slot[2]
+                stem = self.model.stem
+                return type(stem).forward(stem, frames, prompt_mask, **kwargs)
+        owner = self.owner
+        if owner is not None:
+            return owner.forward(frames, prompt_mask, **kwargs)
+        stem = self.model.stem
+        return type(stem).forward(stem, frames, prompt_mask, **kwargs)
+
+    def attach(self, state, g71c):
+        # Under _INSTALL_LOCK. Native calls can outlive the last user.
+        if self.stem_wrapper is None:
+            stem = self.model.stem
+            call_impl = stem._call_impl
+
+            @wraps(call_impl)
+            def call(*args, **kwargs):
+                if torch.compiler.is_compiling():
+                    return call_impl(*args, **kwargs)
+                local = self.local
+                slot = getattr(local, "static_stem", None)
+                parent = getattr(local, "claimed_stem", None)
+                if slot is None and parent is None:
+                    return call_impl(*args, **kwargs)
+                # Claim before pre-hooks. A nested stem masks the claim even
+                # if the hook passes the very same objects and keywords.
+                # The empty tuple forces native dispatch until the hook exits.
+                local.static_stem = None
+                local.claimed_stem = slot if slot is not None else ()
+                try:
+                    return call_impl(*args, **kwargs)
+                finally:
+                    local.claimed_stem = parent
+
+            self.patches.callback(g71c._restore_attr, stem, "_call_impl", vars(stem).get("_call_impl"), call)
+            stem._call_impl = call
+            self.stem_wrapper = self.stem_forward
+            self.patches.callback(g71c._restore_attr, stem, "forward", None, self.stem_wrapper)
+            stem.forward = self.stem_wrapper
+        self.users += 1
+        state.extensions.callback(self.release)
+        if state.enable_objbank_suffix and not self.suffix_installed:
+            # G71-C also wraps _call_impl. Unwind both wrappers in LIFO order.
+            with ExitStack() as decoder:
+                g71c._install_suffix_decoder(decoder, self.model)
+                self.patches.enter_context(decoder.pop_all())
+            self.suffix_installed = True
+
+    def _detach_if_idle(self):
+        if not self.users and not self.inflight and self.owner is None:
+            self.suffix_installed = False
+            self.model_wrapper = self.stem_wrapper = None
+            self.patches.close()
+            self.diag_modules.clear()
+            self.diag_owner = None
+
+    def release(self):
+        with _INSTALL_LOCK, self.lock:
+            self.users -= 1
+            self._detach_if_idle()
+
+
 class _RGBWindows:
     def __init__(self, model, mode="bf16_exact", *, max_graphs=_GRAPH_CAP, max_graph_vram_gib=48.0,
                  max_graph_batch=2, allow_cuda_graphs="auto", window=24):
@@ -1311,6 +1598,7 @@ class _RGBWindows:
         self.graphs = {}
         self.capture_stream = self.graph_pool = None
         self.graph_signature = None
+        self.by_resolution = defaultdict(lambda: dict.fromkeys(_RESOLUTION_COUNTERS, 0))
         self.counters = defaultdict(int, objbank_suffix_calls=0, captures=0, replays=0, graph_hits=0, graph_cap_hits=0,
                                     eager_fallback_calls=0, prefix_skips=0, graph_invalidations=0,
                                     batch_cap_skips=0, graph_oom_fallbacks=0, graph_pressure_evictions=0)
@@ -1319,7 +1607,15 @@ class _RGBWindows:
         self.views = []
         self.slots = []
         self.signature = self.weights = None
-        self.lock = threading.RLock()
+        with _INSTALL_LOCK:
+            self._lifetime = _MODEL_LIFETIMES.get(id(model))
+            if self._lifetime is None:
+                self._lifetime = _MODEL_LIFETIMES[id(model)] = _ModelLifetime(model)
+        self.lock = self._lifetime.lock
+        self._dispatch_lock = self._lifetime.dispatch_lock
+        self._inflight_calls = 0
+        self._cleanup_pending = False
+        self._restored = False
         self.refs = 0
         self.padded_frames = 0
         self.reused_frames = self.encoded_frames = self.layout_calls = self.visibility_calls = 0
@@ -1362,19 +1658,21 @@ class _RGBWindows:
             if (self.graphs or self.capture_stream is not None) and self.graph_device is not None:
                 torch.cuda.synchronize(self.graph_device)
         finally:
-            self.graph_signature = None
-            self.graphs.clear()
-            self.capture_stream = self.graph_pool = self.graph_device = None
-            self.graph_live_bytes = 0
-            self.graph_bytes = 0
-            self.max_captured_batch = 0
+            with self.lock:
+                graphs, self.graphs = self.graphs, {}
+                self.graph_signature = None
+                self.capture_stream = self.graph_pool = self.graph_device = None
+                self.graph_live_bytes = self.graph_bytes = self.max_captured_batch = 0
+            graphs.clear()
             self.eager_filters.clear()
             if self.spatial_filters is not None:
                 self.spatial_filters.clear()
             self.eager_signature = None
-            for module, name in _teacher_diagnostics(self.model):
-                if hasattr(module, name):
-                    setattr(module, name, None)
+            # Retirement scheduled its own cleanup before releasing the
+            # entry wrappers. Never schedule another one after teardown.
+            with self.lock:
+                if not self._restored:
+                    self._lifetime.clear_diagnostics()
             # Dropping the private filter caches queues dead kf IDs in G29.
             # Drain them now, preserving entries owned by other models.
             self._drain_g29()
@@ -1389,25 +1687,29 @@ class _RGBWindows:
         torch.cuda.empty_cache()
         if preserve_eager_sig:
             self.eager_signature = saved_sig
-        self.vram_cap_tripped = True
-        self.counters[counter_key] += 1
+        with self.lock:
+            self.vram_cap_tripped = True
+            self.counters[counter_key] += 1
 
     def _can_capture(self, inputs, *, update=False):
         """Called only on misses. A full cache remains replayable until close."""
         if self.allow_cuda_graphs is False or self.counters["graph_invalidations"] or self.vram_cap_tripped:
             return False
         if self.max_graph_batch == 0 or inputs["rgb"].size(0) > self.max_graph_batch:
-            self.counters["batch_cap_skips"] += 1
+            with self.lock:
+                self.counters["batch_cap_skips"] += 1
             return False
         # A batched initialization graph can occupy nearly the entire
         # pool. Reserve capped auto capture for the recurring carry shape.
         if (self.allow_cuda_graphs == "auto" and self.max_graph_vram_gib is not None
                 and self.enable_triton_objbank and update and inputs["rgb"].size(0) > 1
                 and "bank.global_frame_step" not in inputs):
-            self.counters["objbank_init_skips"] += 1
+            with self.lock:
+                self.counters["objbank_init_skips"] += 1
             return False
         if len(self.graphs) >= self.max_graphs:
-            self.counters["graph_cap_hits"] += 1
+            with self.lock:
+                self.counters["graph_cap_hits"] += 1
             return False
         if self.max_graph_vram_gib is not None:
             cur = self.graph_bytes
@@ -1421,10 +1723,12 @@ class _RGBWindows:
             else:
                 est_next = in_bytes
             if cur + est_next >= self.max_graph_vram_gib * 2**30:
-                self.counters["graph_cap_hits"] += 1
+                with self.lock:
+                    self.counters["graph_cap_hits"] += 1
                 return False
         if self.allow_cuda_graphs == "auto" and inputs["rgb"].size(1) < self.window:
-            self.counters["prefix_skips"] += 1
+            with self.lock:
+                self.counters["prefix_skips"] += 1
             return False
         return True
 
@@ -1435,8 +1739,17 @@ class _RGBWindows:
                                                _objbank_suffix=self.enable_objbank_suffix, _counts=counts, **kw)
         return type(self.model).forward(self.model, frames, prompt, **kw)
 
-    def _eager(self, frames, prompt, kw):
-        self.counters["eager_fallback_calls"] += 1
+    def _record(self, frames, **counts):
+        h, w = frames.size(-2), frames.size(-1)
+        with self.lock:
+            row = self.by_resolution[str(w) if h == w else f"{h}x{w}"]
+            for key, value in counts.items():
+                self.counters[key] += value
+                if key in row:
+                    row[key] += value
+
+    def _prepare_eager(self, frames):
+        self._record(frames, eager_fallback_calls=1)
         size = frames.size(-1)
         if frames.size(0) > self.max_graph_batch and self.graphs and frames.is_cuda:
             free_b = torch.cuda.mem_get_info(frames.device)[0]
@@ -1453,16 +1766,35 @@ class _RGBWindows:
             if eager_avail < need_b:
                 self._evict_for_vram(counter_key="graph_pressure_evictions", preserve_eager_sig=True)
 
+    def _eager(self, frames, prompt, kw):
+        with self._lifetime.call(self), self._dispatch_lock:
+            return self._run_eager(frames, prompt, kw)
+
+    def _run_eager(self, frames, prompt, kw):
+        size = frames.size(-1)
+        if not self._restored:
+            self._prepare_eager(frames)
+
         def _run_once():
             # Keep only the latest temporal length per resolution. G28c spectra
             # reference their filter keys, so discard both together on a T change.
-            cache = self.eager_filters.setdefault(size, {})
+            with self.lock:
+                cache = None if self._restored else self.eager_filters.setdefault(size, {})
+                spatial = self.spatial_filters
+            if cache is None:
+                return type(self.model).forward(self.model, frames, prompt, **kw)
             if cache.get("length") != frames.size(1):
                 cache.clear()
                 cache["length"] = frames.size(1)
-            with _engines(self.model, size, self.stages, [], self.counters, eager_cache=cache,
-                          spatial=self.spatial_filters):
-                return self.run_model(frames, prompt, self.counters, **kw)
+            # Cached spatial filters retain this counter object across calls.
+            calls = cache.setdefault("calls", defaultdict(int))
+            calls.clear()
+            try:
+                with _engines(self.model, size, self.stages, [], calls, eager_cache=cache,
+                              spatial=spatial):
+                    return self.run_model(frames, prompt, calls, **kw)
+            finally:
+                self._record(frames, **calls)
 
         oom = False
         try:
@@ -1473,7 +1805,8 @@ class _RGBWindows:
             oom = True
         if oom:
             # Outside except so CPython drops the failed traceback and activations before gc/retry.
-            self._evict_for_vram(counter_key="graph_oom_fallbacks", preserve_eager_sig=True)
+            if not self._restored:
+                self._evict_for_vram(counter_key="graph_oom_fallbacks", preserve_eager_sig=True)
             return _run_once()
 
     def _capture(self, inputs, call, attached, signature):
@@ -1504,15 +1837,17 @@ class _RGBWindows:
         pool_total = sum(s["total_size"] for s in segments)
         idle = sum(s["total_size"] - s["allocated_size"] for s in segments)
         new_total = max(new_live + idle, pool_total)
-        self.peak_graph_bytes = max(self.peak_graph_bytes, new_total)
+        with self.lock:
+            self.peak_graph_bytes = max(self.peak_graph_bytes, new_total)
         if self.max_graph_vram_gib is not None and new_total > self.max_graph_vram_gib * 2**30:
             del plan
             self._evict_for_vram(counter_key="graph_cap_hits")
             return None
-        self.graph_live_bytes = new_live
-        self.graph_bytes = new_total
-        self.max_captured_batch = max(self.max_captured_batch, inputs["rgb"].size(0))
-        self.counters["captures"] += 1
+        with self.lock:
+            self.graph_live_bytes = new_live
+            self.graph_bytes = new_total
+            self.max_captured_batch = max(self.max_captured_batch, inputs["rgb"].size(0))
+        self._record(inputs["rgb"], captures=1)
         return plan
 
     def _signature(self, device):
@@ -1537,11 +1872,13 @@ class _RGBWindows:
         if self.enable_triton_objbank:
             allowed.update(("objbank_state", "update_objbank_state", "objbank_update_last_n"))
 
-        @wraps(native)
-        def forward(mod, frames_rgb, prompt_mask, **kw):
+        fallback_native = object()
+        fallback_eager = object()
+
+        def evaluate(mod, frames_rgb, prompt_mask, kw):
             # PR-2K omits the suffix keyword when the entire window is requested.
             n = kw.get("query_only_last_n", frames_rgb.size(1) if frames_rgb.ndim == 5 else None)
-            if (torch.compiler.is_compiling() or not self.refs or mod is not model or mod.training
+            if (not self.refs or mod is not model or mod.training
                     or not torch.is_inference_mode_enabled() or not _cuda_eval(frames_rgb)
                     or (not self.enable_triton_objbank and not _stateless(mod))
                     or frames_rgb.dtype != torch.float32 or frames_rgb.ndim != 5
@@ -1552,130 +1889,152 @@ class _RGBWindows:
                     or type(n) is not int or not 1 <= n <= frames_rgb.size(1)
                     or kw.get("return_aux", False) or set(kw) - allowed):
                 return native(mod, frames_rgb, prompt_mask, **kw)
-            with self.lock, torch.cuda.device(frames_rgb.device):
-                if (not self.refs or not self.eligible()
-                        or any(m.training or m._forward_hooks or m._forward_pre_hooks
-                               for m in mod.modules() if m is not mod)):
+            with torch.cuda.device(frames_rgb.device):
+                with self._dispatch_lock:
+                    result = dispatch(mod, frames_rgb, prompt_mask, n, kw)
+                    if result is fallback_eager:
+                        return self._eager(frames_rgb, prompt_mask, kw)
+                # Native child hooks can reenter lease APIs. Run them after dispatch unlocks.
+                if result is fallback_native:
                     return native(mod, frames_rgb, prompt_mask, **kw)
-                signature = self._signature(frames_rgb.device)
-                if signature is None:
-                    return native(mod, frames_rgb, prompt_mask, **kw)
-                if self.capture_stream is not None and signature != self.graph_signature:
-                    # Never alternate capture pools on changing streams or
-                    # weights. A new lease is needed to capture again.
+                return result
+
+        def dispatch(mod, frames_rgb, prompt_mask, n, kw):
+            # Execution is serialized by _dispatch_lock. Even after _has_hooks
+            # succeeds, arbitrary hooks can appear on the next child call.
+            with self.lock:
+                active = bool(self.refs)
+            if (not active or not self.eligible()
+                    or _has_hooks(mod, children_only=True, check_training=True)):
+                return fallback_native
+            signature = self._signature(frames_rgb.device)
+            if signature is None:
+                return fallback_native
+            if self.capture_stream is not None and signature != self.graph_signature:
+                # Never alternate capture pools on changing streams or
+                # weights. A new lease is needed to capture again.
+                with self.lock:
                     self.counters["graph_invalidations"] += 1
-                    self._reset_graphs()
-                if self.eager_signature is not None and signature != self.eager_signature:
-                    # Startup filters can go stale before the first capture.
-                    self.eager_filters.clear()
-                    if self.spatial_filters is not None:
-                        self.spatial_filters.clear()
-                    self.eager_signature = None
-                inputs = dict(rgb=frames_rgb, prompt=prompt_mask)
-                incoming = kw.get("objbank_state")
-                meta = []
-                if incoming is not None:
-                    for name, value in vars(incoming).items():
-                        if isinstance(value, torch.Tensor):
-                            inputs["bank." + name] = value
-                        else:
-                            meta.append((name, value))
-                update = kw.get("update_objbank_state", False)
-                frontier = kw.get("objbank_update_last_n")
-                t = frames_rgb.size(1)
-                suffix = (self.enable_objbank_suffix and self.g1 is not None and self.g1._g1_available(mod)
-                          and self.g1._suffix_eligible(mod, t_frames=t, n_query=n, update_objbank_state=update,
-                                                       objbank_update_last_n=frontier))
-                call = _Call(n, kw.get("return_occ_diag", False), update, frontier, tuple(meta),
-                             objbank_suffix=suffix,
-                             # Replay freezes both the writer guard and IC2's prototype policy.
-                             carry_suppressed=bank.is_checkpoint_or_aux_replay_active(),
-                             ic2_causal_proto=(self.enable_objbank_suffix
-                                               and getattr(mod.decoder.iter_corr, "ic2_causal_proto", False)))
-                cached = kw.get("cached_rgb_stem")
-                if cached is not None:
-                    if set(cached) - {"f4_rgb", "x_rgb", "phi_in_n", "f2_rgb"}:
-                        return native(mod, frames_rgb, prompt_mask, **kw)
-                    if "f2_rgb" not in cached and (suffix or (_stateless(mod) and (
-                            n == t or g71c._query_suffix_eligible(mod, t_frames=t, n_query=n)))):
-                        # PR-2K drops this suffix feature between steps. Both
-                        # forms must hit one plan. Forward the synthesized
-                        # feature on overflow too, without mutating the caller.
-                        s2_oom = False
-                        f2 = None
-                        try:
-                            f2 = mod.stem.encode_s2_only(frames_rgb[:, -n:]).unflatten(
-                                0, (frames_rgb.size(0), n))
-                        except torch.cuda.OutOfMemoryError:
-                            if not (self.graphs or self.views):
-                                raise
-                            s2_oom = True
-                        if s2_oom:
-                            self._evict_for_vram(counter_key="graph_oom_fallbacks", preserve_eager_sig=True)
-                            f2 = mod.stem.encode_s2_only(frames_rgb[:, -n:]).unflatten(
-                                0, (frames_rgb.size(0), n))
-                        cached = kw["cached_rgb_stem"] = dict(cached, f2_rgb=f2)
-                    inputs.update(cached)
-                # Decide before running an unattached stem. Eager dispatch
-                # must never allocate static inputs or encode a window twice.
-                key = (call, cached is not None, tuple((k, t.shape, t.stride(), t.dtype)
-                                                   for k, t in sorted(inputs.items())))
-                plan = self.graphs.get(key)
-                if plan is None and not self._can_capture(inputs, update=call.update):
-                    inputs.clear()
-                    self.eager_signature = signature
-                    return self._eager(frames_rgb, prompt_mask, kw)
-                if cached is None:
-                    stem_oom = False
+                self._reset_graphs()
+            if self.eager_signature is not None and signature != self.eager_signature:
+                # Startup filters can go stale before the first capture.
+                self.eager_filters.clear()
+                if self.spatial_filters is not None:
+                    self.spatial_filters.clear()
+                self.eager_signature = None
+            inputs = dict(rgb=frames_rgb, prompt=prompt_mask)
+            incoming = kw.get("objbank_state")
+            meta = []
+            if incoming is not None:
+                for name, value in vars(incoming).items():
+                    if isinstance(value, torch.Tensor):
+                        inputs["bank." + name] = value
+                    else:
+                        meta.append((name, value))
+            update = kw.get("update_objbank_state", False)
+            frontier = kw.get("objbank_update_last_n")
+            t = frames_rgb.size(1)
+            suffix = (self.enable_objbank_suffix and self.g1 is not None and self.g1._g1_available(mod)
+                      and self.g1._suffix_eligible(mod, t_frames=t, n_query=n, update_objbank_state=update,
+                                                   objbank_update_last_n=frontier))
+            call = _Call(n, kw.get("return_occ_diag", False), update, frontier, tuple(meta),
+                         objbank_suffix=suffix,
+                         # Replay freezes both the writer guard and IC2's prototype policy.
+                         carry_suppressed=bank.is_checkpoint_or_aux_replay_active(),
+                         ic2_causal_proto=getattr(getattr(mod.decoder, "iter_corr", None),
+                                                  "ic2_causal_proto", False))
+            cached = kw.get("cached_rgb_stem")
+            if cached is not None:
+                if set(cached) - {"f4_rgb", "x_rgb", "phi_in_n", "f2_rgb"}:
+                    return fallback_native
+                if "f2_rgb" not in cached and (suffix or (_stateless(mod) and (
+                        n == t or g71c._query_suffix_eligible(mod, t_frames=t, n_query=n)))):
+                    # PR-2K drops this suffix feature between steps. Both
+                    # forms must hit one plan. Forward the synthesized
+                    # feature on overflow too, without mutating the caller.
+                    s2_oom = False
+                    f2 = None
                     try:
-                        inputs["s2"], inputs["s4"] = mod.stem(frames_rgb, prompt_mask)
+                        f2 = mod.stem.encode_s2_only(frames_rgb[:, -n:]).unflatten(
+                            0, (frames_rgb.size(0), n))
                     except torch.cuda.OutOfMemoryError:
                         if not (self.graphs or self.views):
                             raise
-                        stem_oom = True
-                    if stem_oom:
-                        del plan
-                        inputs.clear()
+                        s2_oom = True
+                    if s2_oom:
                         self._evict_for_vram(counter_key="graph_oom_fallbacks", preserve_eager_sig=True)
-                        self.eager_signature = signature
-                        return self._eager(frames_rgb, prompt_mask, kw)
-                was_hit = plan is not None
-                if plan is None:
-                    plan = self._capture(inputs, call, cached is not None, signature)
-                    if plan is None:
-                        inputs.clear()
-                        self.eager_signature = signature
-                        return self._eager(frames_rgb, prompt_mask, kw)
-                    self.graphs[key] = plan
-                # The outer PR-2K hook must see only this replay's owned logits.
-                if mod.mid_corr_block is not None:
-                    mod.mid_corr_block._pre_occ_last = None
-                replay_oom = False
-                out = None
+                        f2 = mod.stem.encode_s2_only(frames_rgb[:, -n:]).unflatten(
+                            0, (frames_rgb.size(0), n))
+                    cached = kw["cached_rgb_stem"] = dict(cached, f2_rgb=f2)
+                inputs.update(cached)
+                # Full-window bank decoding recomputes s2 when given only a
+                # suffix. Omit that unused static input so a later cache
+                # hit without step-local f2 can replay the very same plan.
+                if (not suffix and mod.config.objbank_mode != "none" and n < t
+                        and "f2_rgb" in cached and cached["f2_rgb"].size(1) == n):
+                    del inputs["f2_rgb"]
+            # Decide before running an unattached stem. Eager dispatch
+            # must never allocate static inputs or encode a window twice.
+            key = (call, cached is not None, tuple((k, t.shape, t.stride(), t.dtype)
+                                               for k, t in sorted(inputs.items())))
+            with self.lock:
+                plan = self.graphs.get(key)
+            if plan is None and not self._can_capture(inputs, update=call.update):
+                inputs.clear()
+                self.eager_signature = signature
+                return fallback_eager
+            if cached is None:
+                stem_oom = False
                 try:
-                    out = plan.replay(inputs)
+                    inputs["s2"], inputs["s4"] = mod.stem(frames_rgb, prompt_mask)
                 except torch.cuda.OutOfMemoryError:
-                    replay_oom = True
-                if replay_oom:
-                    del plan, out
+                    if not (self.graphs or self.views):
+                        raise
+                    stem_oom = True
+                if stem_oom:
+                    del plan
                     inputs.clear()
                     self._evict_for_vram(counter_key="graph_oom_fallbacks", preserve_eager_sig=True)
                     self.eager_signature = signature
-                    return self._eager(frames_rgb, prompt_mask, kw)
-                if was_hit:
-                    self.counters["graph_hits"] += 1
-                self.counters["replays"] += 1
-                for name, count in plan.calls.items():
-                    self.counters[name] += count
-                return out
+                    return fallback_eager
+            was_hit = plan is not None
+            if plan is None:
+                plan = self._capture(inputs, call, cached is not None, signature)
+                if plan is None:
+                    inputs.clear()
+                    self.eager_signature = signature
+                    return fallback_eager
+                with self.lock:
+                    self.graphs[key] = plan
+            replay_oom = False
+            out = None
+            try:
+                out = plan.replay(inputs)
+            except torch.cuda.OutOfMemoryError:
+                replay_oom = True
+            if replay_oom:
+                del plan, out
+                inputs.clear()
+                self._evict_for_vram(counter_key="graph_oom_fallbacks", preserve_eager_sig=True)
+                self.eager_signature = signature
+                return fallback_eager
+            # Undo capture's manual hook on the owned replay result. As in
+            # native forward, only the outer module hook publishes the plural
+            # key. Direct forward leaves it in this invocation's field.
+            if isinstance(out, dict) and "pre_occ_logits" in out and self._lifetime.diag_modules:
+                self._lifetime.local.diagnostics[self._lifetime.diag_modules[0]] = out.pop("pre_occ_logits")
+            self._record(frames_rgb, replays=1, graph_hits=int(was_hit), **plan.calls)
+            return out
 
-        self.patch(model, MethodType(forward, model))
+        self._evaluate = evaluate
+        with self.lock:
+            self._lifetime.bind_model(self, g71c)
 
     def _ready(self, frames):
         stem = self.stem
         if (self.model.training or (not self.enable_triton_objbank and not _stateless(self.model))
                 or stem._channels_last_input
-                or any(m.training or m._forward_hooks or m._forward_pre_hooks for m in stem.modules())):
+                or _has_hooks(stem, check_training=True)):
             return False
         params = list(stem.parameters())
         if any(p.dtype != torch.float32 or p.device != frames.device for p in params):
@@ -1702,11 +2061,11 @@ class _RGBWindows:
                 or prompt_mask.ndim != 4 or prompt_mask.shape[:2] != (frames.size(0), 1)
                 or any(v is not None for v in kwargs.values())):
             return native(stem, frames, prompt_mask, **kwargs)
-        with self.lock:
-            if not self.refs or not self._ready(frames):
-                self.clear()
-                return native(stem, frames, prompt_mask, **kwargs)
-            return self._encode(frames, prompt_mask, kwargs)
+        with self._lifetime.call(self), self._dispatch_lock:
+            if self.refs and self._ready(frames):
+                return self._encode(frames, prompt_mask, kwargs)
+            self.clear()
+        return native(stem, frames, prompt_mask, **kwargs)
 
     def _encode(self, frames, prompt_mask, kwargs):
         stem = self.stem
@@ -1718,7 +2077,10 @@ class _RGBWindows:
         b, t = frames.shape[:2]
         f2 = f4 = None
         count = 0
-        for view in reversed(self.views):
+        pad = 0
+        with self.lock:
+            views = tuple(self.views)
+        for view in reversed(views):
             if view.frames.shape != frames.shape:
                 continue
             hits = [view.index.get(tag) for tag in tags]
@@ -1740,18 +2102,22 @@ class _RGBWindows:
                 missing = len(new)
                 pad = max(0, min(t, (5 + b - 1) // b) - missing) if frames.is_cuda else 0
                 s2, s4 = stem.encode_rgb_2d(_rows(frames, new + [new[0]] * pad))
-                self.padded_frames += b * pad
                 f2, f4 = _merge(view.f2, s2[:, :missing], hits), _merge(view.f4, s4[:, :missing], hits)
-            self.views.remove(view)
             break
         if f2 is None:
             f2, f4 = stem.encode_rgb_2d(frames)
-        self.encoded_frames += b * (t - count)
-        self.reused_frames += b * count
-        if b <= 2:
-            if len(self.views) == 4:
-                self.views.pop(0)
-            self.views.append(_View(frames, tags, f2, f4))
+        new_view = _View(frames, tags, f2, f4) if b <= 2 else None
+        with self.lock:
+            if not self._restored:
+                if count:
+                    self.views.remove(view)
+                self.padded_frames += b * pad
+                self.encoded_frames += b * (t - count)
+                self.reused_frames += b * count
+                if b <= 2:
+                    if len(self.views) == 4:
+                        self.views.pop(0)
+                    self.views.append(new_view)
         return f2.flatten(0, 1), stem.add_prompt_to_f4(f4, prompt_mask, **kwargs)
 
     def patch_block(self, block):
@@ -1768,9 +2134,10 @@ class _RGBWindows:
                     or x.dtype != torch.bfloat16 or x.ndim != 4 or not x.is_contiguous()
                     or x.shape[1] not in (64, 128, 192) or x.shape[2] != x.shape[3]
                     or x.shape[2] not in (96, 128, 144, 192, 256, 288, 384, 512, 576)
-                    or any(m._forward_hooks or m._forward_pre_hooks for m in mod.modules())):
+                    or _has_hooks(mod)):
                 return native(mod, x)
-            self.layout_calls += 1
+            with self.lock:
+                self.layout_calls += 1
             return native(mod, x.contiguous(memory_format=torch.channels_last)).contiguous()
 
         self.patch(block, MethodType(forward, block))
@@ -1787,7 +2154,7 @@ class _RGBWindows:
                     or x.dtype not in (torch.bfloat16, torch.float32)
                     or type(mod.proj) is not torch.nn.Linear or mod.proj.bias is not None
                     or "forward" in vars(mod.proj) or mod.proj.in_features != 2048
-                    or any(m._forward_hooks or m._forward_pre_hooks for m in mod.modules())):
+                    or _has_hooks(mod)):
                 return native(mod, x, prompt_mask)
 
             # The pre-projection mask protects *gradients* in training. In
@@ -1796,7 +2163,8 @@ class _RGBWindows:
             # nonfinite, even for a zero weight. PR-2K thus applies the
             # identical invalid-frame mask and NaN output policy on the
             # narrow tensor. Keep all subsequent reductions unchanged.
-            self.visibility_calls += 1
+            with self.lock:
+                self.visibility_calls += 1
             projected = mod.proj(x.to(torch.bfloat16))
             tail = SimpleNamespace(proj=torch.nn.Identity(), proj_dim=mod.proj_dim,
                                    fc1=mod.fc1, fc2=mod.fc2)
@@ -1808,62 +2176,103 @@ class _RGBWindows:
         self.slots.append((module, wrapper))
         module.forward = wrapper
 
-    def restore(self):
-        def unpatch(module, wrapper):
+    def _retire(self):
+        # Called under _INSTALL_LOCK and the metadata lock. Detach only
+        # replaceable entry points. A running call still owns its extensions.
+        self._restored = True
+        if self._lifetime.owner is self:
+            self._lifetime.owner = None
+        for module, wrapper in reversed(self.slots):
             if vars(module).get("forward") is wrapper:
                 del module.forward
+        self.slots.clear()
+        self._cleanup_pending = bool(self._inflight_calls)
+        self._lifetime.clear_diagnostics()
+        self._lifetime._detach_if_idle()
+        return not self._cleanup_pending
 
-        # LIFO unwinds decoder extensions first, then every forward slot,
-        # even if another callback fails partway through teardown.
-        with self.lock, ExitStack() as cleanup:
+    def _finish_restore(self):
+        # Extension callbacks and device synchronization run without any
+        # lifecycle lock, including on the last call's exceptional exit.
+        self._evaluate = None  # Release the dispatch closure and its model references.
+        with ExitStack() as cleanup:
             cleanup.callback(self._reset_graphs)
             cleanup.callback(self.clear)
-            cleanup.callback(self.slots.clear)
-            for module, wrapper in self.slots:
-                cleanup.callback(unpatch, module, wrapper)
             cleanup.callback(self.extensions.close)
+
+    def restore(self):
+        with _INSTALL_LOCK, self.lock:
+            cleanup = not self._restored and self._retire()
+        if cleanup:
+            self._finish_restore()
 
 
 class _Lease:
     def __init__(self, state):
-        self.state = state
-        self.closed = False
-        state.refs += 1
+        self._lock = threading.Lock()
+        self._close_lock = threading.Lock()
+        self._closed_stats = None
+        with _INSTALL_LOCK, state.lock:
+            self.state = state
+            self.closed = False
+            state.refs += 1
 
-    def stats(self):
-        if self.closed:
-            return self._final.copy()
-        s = self.state
+    @staticmethod
+    def _retained(s):
+        return dict(retained_graphs=len(s.graphs), retained_views=len(s.views),
+                    current_graph_vram_gib=s.graph_bytes / 2**30)
+
+    @staticmethod
+    def _snapshot(s):
         return dict(mode=s.mode, revision=_REVISION, enable_g1_streaming=s.g1 is not None,
                     enable_triton_objbank=s.enable_triton_objbank, enable_objbank_suffix=s.enable_objbank_suffix,
-                    **s.counters,
-                    retained_graphs=len(s.graphs), encoded=s.encoded_frames,
+                    **s.counters, by_resolution={k: v.copy() for k, v in s.by_resolution.items()},
+                    **_Lease._retained(s), encoded=s.encoded_frames,
                     max_graphs=s.max_graphs, max_graph_batch=s.max_graph_batch,
                     allow_cuda_graphs=s.allow_cuda_graphs,
                     max_graph_vram_gib=s.max_graph_vram_gib,
-                    current_graph_vram_gib=s.graph_bytes / 2**30,
                     peak_graph_vram_gib=s.peak_graph_bytes / 2**30,
                     padded=s.padded_frames, reused=s.reused_frames,
-                    retained_views=len(s.views), layout_calls=s.layout_calls, visibility_calls=s.visibility_calls)
+                    layout_calls=s.layout_calls, visibility_calls=s.visibility_calls)
+
+    def stats(self):
+        # Never hold the publication lock while waiting for a metadata update.
+        with self._lock:
+            if self.closed:
+                return deepcopy(self._closed_stats)
+            state = self.state
+        with state.lock:
+            # Close may have frozen this lease while we waited for state.lock.
+            if self._closed_stats is not None:
+                return deepcopy(self._closed_stats)
+            return self._snapshot(state)
 
     def close(self):
-        if not self.closed:
+        with self._close_lock:
+            if self.closed:
+                return
             state = self.state
-            state.refs -= 1
-            try:
+            with _INSTALL_LOCK, state.lock:
+                self._closed_stats = self._snapshot(state)
+                state.refs -= 1
+                cleanup = False
                 if not state.refs:
-                    state.restore()
-            finally:
-                self._final = self.stats()
-                self.state = None
+                    cleanup = state._retire()
+                    # Retired resources belong only to calls already in flight.
+                    self._closed_stats.update(retained_graphs=0, retained_views=0, current_graph_vram_gib=0.)
+            with self._lock:
                 self.closed = True
+                self.state = None
+        if cleanup:
+            state._finish_restore()
 
     restore = uninstall = close
 
     def __enter__(self):
-        if self.closed:
-            raise RuntimeError("closed accelerator")
-        return self
+        with self._lock:
+            if self.closed:
+                raise RuntimeError("closed accelerator")
+            return self
 
     def __exit__(self, *exc):
         self.close()
@@ -1938,52 +2347,59 @@ def install_pr2i_w24_streaming_eval_accel(model=None, *, adapter=None, mode="bf1
         if (not enable_triton_objbank or model.id_bank is not None
                 or g71c.bank.normalize_objbank_mode(model.config.objbank_mode) not in g71c.WRITER_MODES):
             raise ValueError("G63A requires a stateless model or an enabled Triton object bank")
-    stem = model.stem
-    if "forward" in vars(stem):
-        owner = getattr(stem.forward, "__self__", None)
-        if isinstance(owner, _RGBWindows) and owner.model is model and owner.refs:
-            if (owner.enable_triton_objbank != enable_triton_objbank
-                    or owner.enable_objbank_suffix != enable_objbank_suffix
-                    or (owner.g1 is not None) != enable_g1_streaming):
-                raise ValueError("conflicting G71-C options on model")
-            if owner.mode != mode:
-                raise ValueError("conflicting accelerator mode on model")
-            if ((owner.max_graphs, owner.max_graph_vram_gib, owner.max_graph_batch, owner.allow_cuda_graphs) !=
-                    (max_graphs, max_graph_vram_gib, max_graph_batch, allow_cuda_graphs)
-                    or (window is not None and window != owner.window)):
-                raise ValueError("conflicting graph policy on model")
-            return _Lease(owner)
-        raise RuntimeError("stem.forward already overridden")
-    if "forward" in vars(model):
-        raise RuntimeError("model.forward already overridden")
-    if window is None:
-        window = getattr(getattr(target, "cfg", None), "window_size", 24)
-    state = _RGBWindows(model, mode, max_graphs=max_graphs, max_graph_vram_gib=max_graph_vram_gib,
-                        max_graph_batch=max_graph_batch,
-                        allow_cuda_graphs=allow_cuda_graphs, window=window)
-    try:
-        state.extensions.enter_context(g71c.install_g71c_ic2_causal_guard(model))
-        state.enable_objbank_suffix = enable_objbank_suffix
-        if enable_g1_streaming:
-            g71c._streaming_trunk(objbank_suffix=enable_objbank_suffix)
-            state.g1 = g71c
-        if enable_triton_objbank:
-            state.extensions.enter_context(g71c.install_g71c_objbank_triton())
-            state.enable_triton_objbank = True
-        state.patch(stem, state.forward)
-        state.patch_model()
-        head = getattr(model.mid_corr_block, "vis_pre_head", None)
-        if type(head) is PreMemVisHead and "forward" not in vars(head):
-            state.patch_visibility(head)
-        for mod in model.modules():
-            if type(mod) is ConvNeXtBlock2D and "forward" not in vars(mod):
-                state.patch_block(mod)
-        if enable_g1_streaming and enable_objbank_suffix:
-            g71c._install_suffix_decoder(state.extensions, model)
-    except BaseException:
-        state.restore()
-        raise
-    return _Lease(state)
+    if enable_g1_streaming:
+        g71c._streaming_trunk(objbank_suffix=enable_objbank_suffix)
+    blocks = [mod for mod in model.modules() if type(mod) is ConvNeXtBlock2D]
+    with ExitStack() as rollback, _INSTALL_LOCK:
+        stem = model.stem
+        life = _MODEL_LIFETIMES.get(id(model))
+        if life is not None and life.users:
+            owner = life.owner
+            if owner is not None:
+                if (owner.enable_triton_objbank != enable_triton_objbank
+                        or owner.enable_objbank_suffix != enable_objbank_suffix
+                        or (owner.g1 is not None) != enable_g1_streaming):
+                    raise ValueError("conflicting G71-C options on model")
+                if owner.mode != mode:
+                    raise ValueError("conflicting accelerator mode on model")
+                if ((owner.max_graphs, owner.max_graph_vram_gib, owner.max_graph_batch, owner.allow_cuda_graphs) !=
+                        (max_graphs, max_graph_vram_gib, max_graph_batch, allow_cuda_graphs)
+                        or (window is not None and window != owner.window)):
+                    raise ValueError("conflicting graph policy on model")
+                return _Lease(owner)
+        if "forward" in vars(stem) and (life is None or vars(stem)["forward"] is not life.stem_wrapper):
+            raise RuntimeError("stem.forward already overridden")
+        if "forward" in vars(model) and (life is None or vars(model)["forward"] is not life.model_wrapper):
+            raise RuntimeError("model.forward already overridden")
+        if window is None:
+            window = getattr(getattr(target, "cfg", None), "window_size", 24)
+        state = _RGBWindows(model, mode, max_graphs=max_graphs, max_graph_vram_gib=max_graph_vram_gib,
+                            max_graph_batch=max_graph_batch,
+                            allow_cuda_graphs=allow_cuda_graphs, window=window)
+        try:
+            state.extensions.enter_context(g71c.install_g71c_ic2_causal_guard(model))
+            state.enable_objbank_suffix = enable_objbank_suffix
+            if enable_g1_streaming:
+                state.g1 = g71c
+            if enable_triton_objbank:
+                state.extensions.enter_context(g71c.install_g71c_objbank_triton())
+                state.enable_triton_objbank = True
+            state._lifetime.attach(state, g71c)
+            state.patch_model()
+            head = getattr(model.mid_corr_block, "vis_pre_head", None)
+            if type(head) is PreMemVisHead and "forward" not in vars(head):
+                state.patch_visibility(head)
+            for mod in blocks:
+                if "forward" not in vars(mod):
+                    state.patch_block(mod)
+            return _Lease(state)
+        except BaseException:
+            # Unpublish a partial install before another thread can join it.
+            # Run the actual cleanup after releasing the registry lock.
+            with state.lock:
+                if state._retire():
+                    rollback.callback(state._finish_restore)
+            raise
 
 
 if __name__ == "__main__":

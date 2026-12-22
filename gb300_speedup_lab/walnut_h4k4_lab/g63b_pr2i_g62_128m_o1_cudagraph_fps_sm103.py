@@ -52,8 +52,10 @@ _SRC = _ROOT / "cache/walnut_pr2k_src/src"
 BENCH_JSON = _ROOT / "walnut_h4k4_runs/g63b_pr2i_g62_128m_o1_cudagraph_fps_gb300_bench.json"
 _PRESET = "corrgdn2_2h2g4a_asym_mfbank_fast2tap_v2_slimb_hprefp8_ic2_2048_l8"
 _SEED = 6362
+_MAX_POLICY_INT = 1 << 24  # FP32 represents every integer through this value.
 _LOGITS = ("mask_logits", "occ_logits", "qm_coarse_logits")
 _ABLATION_KEYS = ("qm_refiner.absent_null_sink", "blocks.5.mixer.occ_freeze_scale", "blocks.5.mixer.occ_freeze_bias")
+_ABLATION_ATTRS = tuple(name.rsplit(".", 1)[1] for name in _ABLATION_KEYS)
 _FACTORY_LOCK = threading.Lock()
 _EVAL_LOCK = threading.Lock()
 _EVAL_SEQ = count()
@@ -113,8 +115,8 @@ def files_sha256(checkpoint=SOUP7):
 def _dustbin_settings(scale_norm_dustbin, dustbin_ref_tokens):
     if type(scale_norm_dustbin) is not bool:
         raise ValueError("scale_norm_dustbin must be a bool")
-    if type(dustbin_ref_tokens) is not int or dustbin_ref_tokens < 1:
-        raise ValueError("dustbin_ref_tokens must be a positive integer")
+    if type(dustbin_ref_tokens) is not int or not 1 <= dustbin_ref_tokens <= _MAX_POLICY_INT:
+        raise ValueError(f"dustbin_ref_tokens must be a positive integer <= {_MAX_POLICY_INT}")
     return dict(scale_norm_dustbin=scale_norm_dustbin, dustbin_ref_tokens=dustbin_ref_tokens)
 
 
@@ -135,43 +137,52 @@ def _effective_dustbin_policy(student):
 _dustbin_policy = _effective_dustbin_policy
 
 
-def _validated_dustbin(policy):
+def _validated_policy(policy, label, fields, validate):
     """Copy the exact G65 schema, rejecting coercions and redundant overrides."""
-    fields = {"scale_norm_dustbin", "dustbin_ref_tokens"}
 
     def settings(value):
         if not isinstance(value, Mapping) or value.keys() != fields:
-            raise ValueError("invalid dustbin settings")
-        return _dustbin_settings(**value)
+            raise ValueError(f"invalid {label} settings")
+        return validate(**value)
 
     if not isinstance(policy, Mapping) or policy.keys() - fields - {"overrides"}:
-        raise ValueError("invalid checkpoint dustbin policy")
+        raise ValueError(f"invalid checkpoint {label} policy")
     base = settings({k: policy[k] for k in fields if k in policy})
     if "overrides" not in policy:
         return base
     overrides = policy["overrides"]
     if not isinstance(overrides, Mapping) or not overrides:
-        raise ValueError("invalid dustbin overrides")
+        raise ValueError(f"invalid {label} overrides")
     checked = {}
     for name, value in overrides.items():
         if not isinstance(name, str) or not name or (setting := settings(value)) == base:
-            raise ValueError("invalid dustbin override")
+            raise ValueError(f"invalid {label} override")
         checked[name] = setting
     return dict(base, overrides=checked)
 
 
-def _checkpoint_dustbin(payload, state):
+def _validated_dustbin(policy):
+    return _validated_policy(policy, "dustbin", {"scale_norm_dustbin", "dustbin_ref_tokens"}, _dustbin_settings)
+
+
+def _checkpoint_policy(payload, state, key, validate):
     """Read the selected state before the evaluator copies it to a plain dict."""
     metadata = getattr(state, "_metadata", {})
     if not isinstance(metadata, Mapping) or not isinstance(metadata.get("", {}), Mapping):
-        raise ValueError("invalid state_dict dustbin metadata")
+        raise ValueError(f"invalid state_dict {key} metadata")
     root = metadata.get("", {})
-    policy = _validated_dustbin(root["g65_dustbin"]) if "g65_dustbin" in root else None
-    if "dustbin_policy" in payload:
-        declared = _validated_dustbin(payload["dustbin_policy"])
+    tag, field = "g65_" + key, key + "_policy"
+    policy = validate(root[tag]) if tag in root else None
+    if field in payload:
+        declared = validate(payload[field])
         if policy is not None and declared != policy:
-            raise ValueError("conflicting checkpoint dustbin policy")
+            raise ValueError(f"conflicting checkpoint {key} policy")
         policy = declared
+    return policy
+
+
+def _checkpoint_dustbin(payload, state):
+    policy = _checkpoint_policy(payload, state, "dustbin", _validated_dustbin)
     config = payload.get("model_config")
     if config is not None:
         if not isinstance(config, Mapping):
@@ -200,6 +211,151 @@ def _restore_dustbin(model, policy):
         owner.scale_norm_dustbin = settings["scale_norm_dustbin"]
         owner.dustbin_ref_tokens = settings["dustbin_ref_tokens"]
     _check_dustbin(model, policy)
+
+
+def _u1_rope_settings(fov_norm_rope, rope_ref_hw):
+    if type(fov_norm_rope) is not bool:
+        raise ValueError("fov_norm_rope must be a bool")
+    if rope_ref_hw is not None:
+        if (type(rope_ref_hw) not in (tuple, list) or len(rope_ref_hw) != 2
+                or any(type(n) is not int or not 1 <= n <= _MAX_POLICY_INT for n in rope_ref_hw)):
+            raise ValueError(f"rope_ref_hw must be a pair of positive integers <= {_MAX_POLICY_INT} or None")
+        rope_ref_hw = list(rope_ref_hw)
+    return dict(fov_norm_rope=fov_norm_rope, rope_ref_hw=rope_ref_hw)
+
+
+def _matches_rope_ref(current, ref):
+    # Called only for mutable or rebound pairs. Check exact types before
+    # equality so bools, floats and tensors cannot pass as integers.
+    return (ref is not None and (type(current) is tuple or type(current) is list)
+            and len(current) == 2 and type(current[0]) is int and type(current[1]) is int
+            and current[0] == ref[0] and current[1] == ref[1])
+
+
+def _is_rope_mixer(mixer):
+    return (callable(getattr(mixer, "set_fov_norm_rope", None))
+            or (hasattr(mixer, "_fov_norm_rope") and hasattr(mixer, "_rope_ref_hw")))
+
+
+def _rope_mixers(model):
+    for name, mixer in model.named_modules():
+        if _is_rope_mixer(mixer):
+            yield name, mixer
+
+
+_MISSING = object()
+
+
+def _rope_flag(mixer, name):
+    flag = getattr(mixer, name, _MISSING)
+    if flag is not _MISSING and type(flag) is not bool:
+        raise ValueError(f"{name} must be a bool when present")
+    return flag
+
+
+def _policy_owners(student):
+    """Pin every link from the student to a graph-baked policy owner."""
+    links = {}
+    rope, dustbin = [], []
+    cfg = student.config
+    if hasattr(cfg, "scale_norm_dustbin"):
+        dustbin.append((cfg, cfg.scale_norm_dustbin, cfg.dustbin_ref_tokens))
+    for name, module in student.named_modules(remove_duplicate=False):
+        is_rope = _is_rope_mixer(module)
+        if is_rope:
+            ref = module._rope_ref_hw
+            rope.append((module, module._fov_norm_rope, None if ref is None else tuple(ref),
+                         _rope_flag(module, "use_3d_rope"), _rope_flag(module, "use_2d_rope")))
+        if hasattr(module, "scale_norm_dustbin"):
+            dustbin.append((module, module.scale_norm_dustbin, module.dustbin_ref_tokens))
+        elif not is_rope:
+            continue
+        # Keep ModuleList indices as registration keys. blocks[idx] would
+        # convert each index back to a string on every replay.
+        # The blocks container and its length are checked separately.
+        while name and name != "blocks" and name not in links:
+            path, _, attr = name.rpartition(".")
+            parent = student.get_submodule(path) if path else None
+            links[name] = (parent, attr, module, "u1_rope" if is_rope else "dustbin")
+            name, module = path, parent
+    return tuple(links.values()), tuple(rope), tuple(dustbin)
+
+
+def _effective_u1_rope_policy(model):
+    """Read live mixer state. The construction config does not track PR-2K setter calls."""
+    settings = {name: _u1_rope_settings(m._fov_norm_rope, m._rope_ref_hw)
+                for name, m in _rope_mixers(model)}
+    if not settings:
+        return None
+    # Prefer the most common settings (first in module order on ties). A
+    # serialized policy may designate a minority group as its base.
+    values = list(settings.values())
+    preferred = getattr(model, "_g63b_u1_base", None)
+    base = next((value for value in values if value == preferred), None)
+    if base is None:
+        base = max(values, key=values.count)
+    overrides = {name: value for name, value in settings.items() if value != base}
+    return dict(base, overrides=overrides) if overrides else base
+
+
+_u1_rope_policy = _effective_u1_rope_policy
+
+
+def _validated_u1_rope(policy):
+    return _validated_policy(policy, "u1_rope", {"fov_norm_rope", "rope_ref_hw"}, _u1_rope_settings)
+
+
+def _checkpoint_u1_rope(payload, state):
+    return _checkpoint_policy(payload, state, "u1_rope", _validated_u1_rope)
+
+
+def _check_u1_rope(model, policy):
+    if policy is not None and _effective_u1_rope_policy(model) != policy:
+        raise RuntimeError("model differs from serialized u1_rope policy")
+
+
+def _restore_u1_rope(model, policy):
+    if policy is None:
+        return
+    policy = _validated_u1_rope(policy)
+    modules = dict(_rope_mixers(model))
+    overrides = policy.get("overrides", {})
+    unknown = overrides.keys() - modules.keys()
+    if unknown:
+        raise ValueError(f"unknown u1_rope override: {sorted(unknown)}")
+    if not modules or len(overrides) == len(modules):
+        raise ValueError("no mixer uses the u1_rope base settings")
+    for name, mixer in modules.items():
+        settings = overrides.get(name, policy)
+        enabled, ref = settings["fov_norm_rope"], settings["rope_ref_hw"]
+        if ref is None:
+            # PR-2K interprets None as keep/infer. Refresh unscaled tables
+            # first, then restore the exact no-reference state.
+            mixer.set_fov_norm_rope(False, ref_hw=None)
+            mixer._rope_ref_hw = None
+            mixer._fov_norm_rope = enabled
+        else:
+            mixer.set_fov_norm_rope(enabled, ref_hw=tuple(ref))
+    if overrides:
+        model._g63b_u1_base = _u1_rope_settings(policy["fov_norm_rope"], policy["rope_ref_hw"])
+    _check_u1_rope(model, policy)
+
+
+def apply_u1_rope_and_dustbin_policy(model, *, u1_ref_hw=None, scale_norm_dustbin=None, dustbin_ref_tokens=None):
+    """Apply explicit model-wide overrides before packing or capturing a stream."""
+    rope = _u1_rope_settings(True, u1_ref_hw) if u1_ref_hw is not None else None
+    dustbin = None
+    if scale_norm_dustbin is not None or dustbin_ref_tokens is not None:
+        dustbin = _dustbin_settings(
+            True if scale_norm_dustbin is None else scale_norm_dustbin,
+            model.config.dustbin_ref_tokens if dustbin_ref_tokens is None else dustbin_ref_tokens)
+    if rope is not None:
+        from second_opt.vos.attention_3d import set_fov_norm_rope
+
+        set_fov_norm_rope(model, True, ref_hw=tuple(rope["rope_ref_hw"]))
+        _check_u1_rope(model, rope)
+    if dustbin is not None:
+        _restore_dustbin(model, dustbin)
 
 
 def _sink_attention(qm, queries, keys, values, coarse):
@@ -319,8 +475,7 @@ def _ablation_snapshot(model):
         raise RuntimeError("student changed, rebuild streamer")
     midpoint = (idx, type(idx), id(mid), id(getattr(mid, "mf_bank", None)))
     tensors = []
-    for name, owner in zip(_ABLATION_KEYS, (qm, mixer, mixer), strict=True):
-        attr = name.rsplit(".", 1)[1]
+    for name, attr, owner in zip(_ABLATION_KEYS, _ABLATION_ATTRS, (qm, mixer, mixer), strict=True):
         t = getattr(owner, attr, None)
         if t is not None:
             if not torch.is_tensor(t) or t.layout != torch.strided or t.is_inference():
@@ -411,7 +566,7 @@ def _load_native(ev, load, *args, **kwargs):
     from second_opt.vos import models
     from gb300_speedup_lab.walnut_h4k4_lab.run_g63b_certify_128m_ckpt import _state_siblings, _tensor_paths
 
-    policy = None
+    policy = rope_policy = None
     ablations = _checkpoint_ablations({})
     source = {}
     siblings = {}
@@ -419,7 +574,7 @@ def _load_native(ev, load, *args, **kwargs):
     handles = []
 
     def select(payload, which):
-        nonlocal policy, ablations, siblings
+        nonlocal policy, rope_policy, ablations, siblings
         siblings = _state_siblings(payload)
         for key, sibling in siblings.items():
             if not sibling:
@@ -437,6 +592,7 @@ def _load_native(ev, load, *args, **kwargs):
         tensors = ev.load_checkpoint_state_dict(payload, which=which)
         source.update((k, state[k]) for k in _ABLATION_KEYS if k in state)
         policy = _checkpoint_dustbin(payload, state)
+        rope_policy = _checkpoint_u1_rope(payload, state)
         ablations = _checkpoint_ablations(state)
         return tensors
 
@@ -467,9 +623,12 @@ def _load_native(ev, load, *args, **kwargs):
     if source:
         _check_ablation_weights(source, model, "native loader")
     _restore_dustbin(model, policy)
+    _restore_u1_rope(model, rope_policy)
     _check_ablations(model, ablations)
     if policy is not None:
         meta["g65_dustbin"] = policy
+    if rope_policy is not None:
+        meta["g65_u1_rope"] = rope_policy
     if any(ablations.values()):
         meta["g65_ablations"] = ablations
     return model, meta
@@ -536,12 +695,17 @@ def _certify_export(raw, clean, frames, prompt):
         raise RuntimeError("export ablations differ from checkpoint")
     _check_dustbin(raw, policy)
     _check_dustbin(clean, policy)
+    rope_policy = _checkpoint_u1_rope({}, state)
+    _check_u1_rope(raw, rope_policy)
+    _check_u1_rope(clean, rope_policy)
+    _restore_u1_rope(strict, rope_policy)
     _restore_dustbin(strict, policy)
     _restore_ablations(strict, ablations, state)
     strict.load_state_dict(state, strict=True)
     _check_ablations(strict, ablations)
     _check_ablation_weights(raw_state, strict, "strict")
     _check_dustbin(strict, policy)
+    _check_u1_rope(strict, rope_policy)
     _WORK.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=_WORK) as scratch:
         path = Path(scratch) / "student.pt"
@@ -550,6 +714,7 @@ def _certify_export(raw, clean, frames, prompt):
                         rgb_norm=g62.RGB_NORM, router_rev=g62.ROUTER_REV), path)
         loaded, meta = _load_eval(path, device)
     _check_dustbin(loaded, policy)
+    _check_u1_rope(loaded, rope_policy)
     _check_ablations(loaded, ablations)
     _check_ablation_weights(raw_state, loaded, "eval")
     with torch.no_grad(), torch.autocast(device.type, dtype=torch.bfloat16, enabled=device.type == "cuda"):
@@ -591,7 +756,7 @@ def _certify_export(raw, clean, frames, prompt):
                 fields=fields, tensors=len(state), parameters=sum(p.numel() for p in clean.parameters()),
                 build_vos_model_strict=True, eval_vos_streaming_strict=True, which=meta["which"],
                 checkpoint_sha256=meta["ckpt_sha256"], preset=meta["model_preset"],
-                dustbin=_dustbin_policy(clean), forward_shape=list(frames.shape))
+                dustbin=_dustbin_policy(clean), u1_rope_policy=_u1_rope_policy(clean), forward_shape=list(frames.shape))
 
 
 def _active_gates(student):
@@ -726,11 +891,11 @@ class PR2ICUDAGraph128MStreamer:
         if quality_mode is None:
             quality_mode = "occ_fg_conf" if kv_policy == "transformed_age_qual" else "fg_conf"
         self.dustbin = _dustbin_policy(student)
-        # These Python attributes are baked into graphs. Cache just their
-        # owners to avoid a model traversal on every replay.
-        self._dustbin_owners = tuple((obj, obj.scale_norm_dustbin, obj.dustbin_ref_tokens)
-                                     for obj in (cfg, *student.modules())
-                                     if hasattr(obj, "scale_norm_dustbin"))
+        self.u1_rope_policy = _u1_rope_policy(student)
+        self._blocks = student.blocks
+        self._n_blocks = len(self._blocks)
+        self._config = cfg
+        self._policy_links, self._rope_owners, self._dustbin_owners = _policy_owners(student)
         self._cross_attn = vars(student.qm_refiner).get("_cross_attn")
         self._ablation_sig = _ablation_snapshot(student)
         self._student = student.requires_grad_(False)
@@ -763,7 +928,7 @@ class PR2ICUDAGraph128MStreamer:
 
     def _cache_keys_now(self):
         # The signature tuple is immutable and reused by identity between resets.
-        return tuple((e._cache_gen, e._last_model_sig) for e in self._engines)
+        return tuple((e, e._cache_gen, e._last_model_sig) for e in self._engines)
 
     def _pointers_now(self):
         # Scan addresses only at capture/reset boundaries. G28 advances the
@@ -802,15 +967,41 @@ class PR2ICUDAGraph128MStreamer:
     def _check(self, frame):
         if self._engine is None:
             raise RuntimeError("streamer closed")
-        if (self._student.training or any(e._dirty_epoch for e in self._engines)
-                or self._cache_keys_now() != self._cache_keys
+        if getattr(self._student, "blocks", None) is not self._blocks or len(self._blocks) != self._n_blocks:
+            raise RuntimeError("student changed u1_rope policy, rebuild streamer")
+        if getattr(self._student, "config", None) is not self._config:
+            raise RuntimeError("student changed dustbin policy, rebuild streamer")
+        # Follow cached registration keys from the live student, without
+        # creating an iterator or resolving dotted paths during replay.
+        links = self._policy_links
+        i = 0
+        while i < len(links):
+            parent, attr, child, policy = links[i]
+            if parent is None:
+                parent = self._student
+            if parent._modules.get(attr) is not child:
+                raise RuntimeError(f"student changed {policy} policy, rebuild streamer")
+            i += 1
+        if (self._student.training
                 or vars(self._student.qm_refiner).get("_cross_attn") is not self._cross_attn
                 or _ablation_snapshot(self._student) != self._ablation_sig):
             raise RuntimeError("student changed, rebuild streamer")
-        for engine in self._engines:
+        # Avoid rebuilding signatures or allocating generators on replay.
+        for engine, generation, signature in self._cache_keys:
+            if engine._dirty_epoch or engine._cache_gen != generation or engine._last_model_sig is not signature:
+                raise RuntimeError("student changed, rebuild streamer")
             recent = engine.cfg.protect_recent
             if type(recent) is not int or recent != self._protect_recent:
                 raise RuntimeError("protect_recent changed, rebuild streamer")
+        # Native tuples pass by identity. Compare mutable lists and rebound
+        # pairs against the immutable snapshot without allocating on replay.
+        for mixer, enabled, ref, use_3d, use_2d in self._rope_owners:
+            current = getattr(mixer, "_rope_ref_hw", _MISSING)
+            if (getattr(mixer, "use_3d_rope", _MISSING) is not use_3d
+                    or getattr(mixer, "use_2d_rope", _MISSING) is not use_2d
+                    or getattr(mixer, "_fov_norm_rope", _MISSING) is not enabled
+                    or (current is not ref and not _matches_rope_ref(current, ref))):
+                raise RuntimeError("student changed u1_rope policy, rebuild streamer")
         for obj, enabled, ref in self._dustbin_owners:
             tokens = getattr(obj, "dustbin_ref_tokens", None)
             if (getattr(obj, "scale_norm_dustbin", None) is not enabled
@@ -971,7 +1162,8 @@ class PR2ICUDAGraph128MStreamer:
             self._student = self._cross_attn = None
             self._cache_keys = ()
             self._weights = ()
-            self._dustbin_owners = ()
+            self._blocks = self._config = None
+            self._policy_links = self._dustbin_owners = self._rope_owners = ()
             self._engine = self._owner = self._input = self._outputs = self._pointers = None
             self.step_idx = 0
 

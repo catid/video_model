@@ -36,7 +36,7 @@ def setup():
 
 @pytest.fixture(scope="module")
 def gpu():
-    if not torch.cuda.is_available():
+    if os.environ.get("CUDA_VISIBLE_DEVICES") == "" or not torch.cuda.is_available():
         pytest.skip("GB300 required")
     assert torch.cuda.device_count() == 1 and torch.cuda.get_device_capability() == (10, 3)
     return "cuda"
@@ -79,7 +79,8 @@ def _equal(ref, actual, *, atol=0):
     for key, expected in vars(ref).items():
         result = getattr(actual, key)
         if isinstance(expected, torch.Tensor):
-            torch.testing.assert_close(result, expected, rtol=0, atol=atol, equal_nan=True,
+            torch.testing.assert_close(result, expected, rtol=0, atol=atol if expected.is_floating_point() else 0,
+                                       equal_nan=True,
                                        msg=lambda diff: f"{key} {diff}")
         else:
             assert expected == result
@@ -113,6 +114,36 @@ def test_nested_writer_teardown():
     assert bank.update_object_bank_post_chunk is original
 
 
+@pytest.mark.parametrize("invalid", [0, 1, None, "true", 0.0])
+def test_writer_fast_scores_type(invalid):
+    with pytest.raises(TypeError, match="fast_scores"):
+        g.install_g71c_objbank_triton(fast_scores=invalid)
+    assert bank.update_object_bank_post_chunk is g._NATIVE_WRITER
+
+
+@pytest.mark.parametrize("fast_scores", [False, True])
+def test_writer_fast_scores_lease(fast_scores, monkeypatch):
+    install = g.install_g71c_objbank_triton
+    assert inspect.signature(install).parameters["fast_scores"].default is False
+    monkeypatch.setattr(g, "_dispatch", lambda kwargs, kernels, *, fast_scores=False: fast_scores)
+    with install(fast_scores=fast_scores) as first:
+        writer = bank.update_object_bank_post_chunk
+        assert inspect.signature(writer) == inspect.signature(g._NATIVE_WRITER)
+        with install(fast_scores=fast_scores):
+            with pytest.raises(RuntimeError, match="fast_scores"):
+                install(fast_scores=not fast_scores)
+            first.close()
+            assert bank.update_object_bank_post_chunk is writer
+            assert writer() is fast_scores
+            if fast_scores:
+                with pytest.raises(RuntimeError, match="fast_scores"):
+                    install()
+    assert bank.update_object_bank_post_chunk is g._NATIVE_WRITER
+    assert "writer" not in g._shared
+    with install():
+        assert bank.update_object_bank_post_chunk() is False
+
+
 def test_descriptor_fallback_is_batched(monkeypatch):
     tokens = torch.randint(-8, 8, (7, 35, 17)).float()
     weights = torch.randint(-8, 8, (7, 35, 2)).float()
@@ -128,6 +159,86 @@ def test_descriptor_fallback_is_batched(monkeypatch):
     fg, bg = g._pool_descriptors(weights[..., 0], tokens, [], weights[..., 1])
     assert calls == [(7, 1, 35)] * 2
     torch.testing.assert_close(torch.stack((fg, bg), 1), expected)
+
+
+@pytest.mark.parametrize("fast_scores", [False, True])
+@pytest.mark.parametrize("bk,n,slots", [(2, 3, 0), (0, 3, 4), (2, 0, 4)])
+def test_neg_anchor_sim_empty(bk, n, slots, fast_scores, monkeypatch):
+    monkeypatch.setattr(g, "_neg_anchor_sim_kernel", None)
+    neg = torch.empty(bk * n, 8, dtype=torch.float64)
+    anchor = neg.new_empty((bk, slots, 8))
+    valid = torch.zeros(bk, slots, dtype=torch.bool)
+    kernels = []
+    scores = g._neg_anchor_sim(neg, anchor, valid, n, fast_scores=fast_scores, kernels=kernels)
+    torch.testing.assert_close(scores, neg.new_full((bk, n), -torch.inf))
+    assert not kernels
+
+
+@pytest.mark.parametrize("proto_shape,n,expected", [
+    ((2, 0, 8), 3, (2, 3, 0)),
+    ((0, 4, 8), 3, (0, 3, 4)),
+    ((2, 4, 8), 0, (2, 0, 4)),
+    ((0, 8), 3, (0, 3)),
+    ((2, 8), 0, (2, 0)),
+])
+def test_paired_dots_empty(proto_shape, n, expected, monkeypatch):
+    monkeypatch.setattr(g, "_paired_dot_kernel", None)
+    candidates = torch.empty(0, 8, dtype=torch.float16)
+    protos = candidates.new_empty(proto_shape)
+    kernels = []
+    scores = g._paired_dots(candidates, protos, n, kernels)
+    torch.testing.assert_close(scores, torch.empty(expected, dtype=torch.float32))
+    assert not kernels
+
+
+def _check_fast_scores(device):
+    from types import SimpleNamespace
+
+    bk, n = 3, 5
+    gen = torch.Generator(device=device).manual_seed(78)
+
+    def unit(*shape):
+        return torch.nn.functional.normalize(torch.randn(*shape, generator=gen, device=device), dim=-1)
+
+    x = unit(bk * n, 128)
+    prompt = unit(bk, 1, 128)
+    for p in range(9):
+        parts = unit(bk, p, 128)
+        valid = torch.zeros(bk, p, dtype=torch.bool, device=device)
+        valid[1, 1::2] = True
+        valid[2] = True
+        state = SimpleNamespace(prompt_proto=prompt, immutable_part_protos=parts, part_valid=valid)
+        scores = g._anchor_scores(x, state, n, fast_scores=True).view(bk, n, -1)
+        assert scores.size(2) == 1 + p * (p + 1) // 2
+        neg = g._neg_anchor_sim(x, parts, valid, n, fast_scores=True)
+        for b, count in enumerate((0, p // 2, p)):
+            rows = x[b * n:(b + 1) * n]
+            torch.testing.assert_close(scores[b, :, 0], rows @ prompt[b, 0], atol=1e-6, rtol=0)
+            if count:
+                start = 1 + count * (count - 1) // 2
+                dots = rows @ parts[b, valid[b]].T
+                torch.testing.assert_close(scores[b, :, start:start + count], dots, atol=1e-6, rtol=0)
+                torch.testing.assert_close(neg[b], dots.amax(1), atol=1e-6, rtol=0)
+            else:
+                assert torch.isneginf(neg[b]).all()
+    for p, d in ((1, 48), (4, 128)):
+        candidates, protos = unit(bk, n, p, d), unit(bk, p, d)
+        actual = g._paired_dots(candidates.flatten(0, 2), protos, n, [])
+        torch.testing.assert_close(actual, (candidates * protos[:, None]).sum(-1), atol=1e-6, rtol=0)
+        if p == 1:
+            competitor = g._paired_dots(candidates.flatten(0, 2), protos[:, 0], n, [])
+            torch.testing.assert_close(competitor, actual[:, :, 0])
+
+
+def test_fast_scores_interpreter():
+    subprocess.run([sys.executable, "-c",
+                    "import runpy, sys, torch; torch.set_num_threads(2); "
+                    "runpy.run_path(sys.argv[1])['_check_fast_scores']('cpu')", __file__],
+                   env=dict(os.environ, TRITON_INTERPRET="1", CUDA_VISIBLE_DEVICES=""), check=True)
+
+
+def test_fast_scores_cuda(gpu):
+    _check_fast_scores(gpu)
 
 
 @pytest.mark.parametrize("hp", (48, 64, 72))
@@ -781,6 +892,67 @@ def test_v1_mass_boundary(gpu):
     _equal(ref, g.update_object_bank_post_chunk(**kw))
 
 
+def _training_case(device, mode, bk, n, hp):
+    comp = mode == "decoder_compic2"
+    kw = _case(device, mode, b=bk, t=n + 1, d=48 if comp else 128, hp=hp, scale=4 if comp else 16)
+    kw["objbank_update_last_n"] = n
+    mid = kw["mid_out"]
+    if comp:
+        kw.update(mid_out=None, dec_out=mid)
+    else:
+        kw.update(enable_pos_bank_part_ema=True, part_ema_rate=.03)
+        mid["live_part_valid"][:, 1] = False
+        mid["z_enc"] = torch.nn.functional.normalize(
+            mid["live_part_protos"][:, :1, None, None] + mid["writer_tok"] * .15, dim=-1)
+    return kw
+
+
+@pytest.mark.parametrize("mode,hp", [("pos_drm_presence", 64), ("decoder_compic2", 256),
+                                     ("decoder_compic2", 288)])
+@pytest.mark.parametrize("bk", [1, 2, 4])
+@pytest.mark.parametrize("n", [12, 15, 18, 23, 31])
+def test_fast_writer_carry(gpu, mode, hp, bk, n):
+    kw = _training_case(gpu, mode, bk, n, hp)
+    ref = actual = None
+    with g.install_g71c_objbank_triton(fast_scores=True):
+        for step in range(4):
+            # Increasing gaps at the tail exercise decay and counters across chunks.
+            if step:
+                kw["occ_logits"][:, -step:] = -10.
+                if mode == "decoder_compic2":
+                    kw["dec_out"]["s_pos_map"][:, -step:] = 0.
+            ref = g._NATIVE_WRITER(**dict(kw, incoming_state=ref))
+            actual = bank.update_object_bank_post_chunk(**dict(kw, incoming_state=actual))
+            _equal(ref, actual, atol=1e-6)
+            assert (actual.global_frame_step == (step + 1) * n).all()
+            if mode == "decoder_compic2":
+                assert actual.dec_comp_valid.any()
+            else:
+                assert actual.recent_valid.any() and actual.drm_valid.any()
+                assert not torch.equal(actual.slow_part_protos, actual.immutable_part_protos)
+
+
+@pytest.mark.parametrize("mode,hp", [("pos_drm_presence", 64), ("decoder_compic2", 288)])
+@pytest.mark.parametrize("fast_scores", [False, True])
+def test_writer_scores_no_sync(gpu, mode, hp, fast_scores):
+    kw = _training_case(gpu, mode, 2, 23, hp)
+    kw["incoming_state"] = g._NATIVE_WRITER(**kw)
+    kernels = []
+    with g.install_g71c_objbank_triton(fast_scores=fast_scores):
+        warm = g._dispatch(kw, kernels, fast_scores=fast_scores)
+        old = torch.cuda.get_sync_debug_mode()
+        try:
+            torch.cuda.set_sync_debug_mode("error")
+            actual = bank.update_object_bank_post_chunk(**kw)
+        finally:
+            torch.cuda.set_sync_debug_mode(old)
+    _equal(warm, actual)
+    expected = ["_paired_dot_kernel"]
+    if mode == "pos_drm_presence":
+        expected = ["_anchor_scores_kernel", "_neg_anchor_sim_kernel"] + expected
+    assert [k.name for k in kernels if k.name in expected] == (expected if fast_scores else [])
+
+
 @pytest.mark.parametrize("v11", (False, True))
 @pytest.mark.parametrize("mode", ("pos_bank", "pos_provisional_drm", "pos_drm_presence"))
 def test_writer(gpu, mode, v11):
@@ -908,6 +1080,34 @@ def _check_ic2_future(device, source, existing):
 
 
 _PTX_FLAGS = (("-O3",), ("-O3", "-lineinfo", "--regAllocOptLevel=2"), ("-O3", "--register-usage-level=2"))
+
+
+@pytest.mark.parametrize("kernel,pointers,constants,warps", [
+    *((g._anchor_scores_kernel, ["*fp32", "*fp32", "*fp32", "*u1", "*fp32"],
+       dict(D=128, WIDTH=128, P=p, P_BLOCK=g.triton.next_power_of_2(max(1, p))), 4)
+      for p in (0, 1, 4, 7, 8)),
+    *((g._neg_anchor_sim_kernel, ["*fp32", "*fp32", "*u1", "*fp32"],
+       dict(D=128, WIDTH=128, S=s, S_BLOCK=g.triton.next_power_of_2(max(1, s))), 4)
+      for s in (0, 1, 5, 9)),
+    *((g._paired_dot_kernel, ["*fp32"] * 3, dict(P=p, D=d, WIDTH=g.triton.next_power_of_2(d)), 2)
+      for p, d in ((1, 48), (4, 128), (8, 128))),
+])
+def test_offline_sm103a_fast_score_spills(kernel, pointers, constants, warps):
+    from triton.backends.compiler import GPUTarget
+    from triton.compiler import ASTSource
+
+    types = pointers + ["i32"] + ["constexpr"] * len(constants)
+    signature = dict(zip(kernel.arg_names, types, strict=True))
+    attrs = {(i,): [["tt.divisibility", 16]] for i in range(len(pointers))}
+    src = ASTSource(kernel, signature, constexprs=constants, attrs=attrs)
+    obj = g.triton.compile(src, target=GPUTarget("cuda", 103, 32),
+                           options={"num_warps": warps, "enable_fp_fusion": False})
+    ptx = obj.asm["ptx"]
+    assert ".target sm_103a" in ptx
+    assert not scan.scan(ptx)
+    regs, stack, stores, loads = scan.ptxas_stats(ptx, _PTX_FLAGS)
+    assert 0 < regs <= 255 and (stack, stores, loads) == (0, 0, 0)
+    print(obj.name, constants, regs, "regs", (stack, stores, loads), "B stack/spill stores/spill loads")
 
 
 @pytest.mark.parametrize("slots", [1, 2, 4, 8, 16])

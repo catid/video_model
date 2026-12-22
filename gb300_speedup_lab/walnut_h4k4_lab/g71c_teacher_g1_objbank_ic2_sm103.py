@@ -157,7 +157,7 @@ def _suffix_update(config, out, state, n):
         return models._update_objbank_output(config, out, state, n)
     token = _SUFFIX_WRITER_ACTIVE.set(mask)
     try:
-        if bank.update_object_bank_post_chunk is update_object_bank_post_chunk:
+        if bank.update_object_bank_post_chunk in (update_object_bank_post_chunk, _fast_writer):
             return models._update_objbank_output(config, out, state, n)
         # Standalone G1 can also be installed without the Triton writer.
         aux = out["objbank_aux"]
@@ -358,18 +358,20 @@ _PATCH_LOCK = threading.RLock()
 _shared = {}
 
 
-def _acquire(name, create):
+def _acquire(name, create, **options):
     """Share one patch across overlapping leases (including out-of-order close)."""
     with _PATCH_LOCK:
         if name not in _shared:
             stack = ExitStack()
             try:
-                create(stack)
+                create(stack, **options)
             except BaseException:
                 stack.close()
                 raise
-            _shared[name] = [stack, 0]
+            _shared[name] = [stack, 0, options]
         entry = _shared[name]
+        if entry[2] != options:
+            raise RuntimeError(f"active {name} lease uses {entry[2]}, requested {options}")
         entry[1] += 1
 
     def release():
@@ -1063,7 +1065,37 @@ def _parts_scan(Candidates, Keep, Rates, Slow, n,
         tl.store(Slow + dest, v, j < D)
 
 
-def _write_competitors(kw, state, n, acap, decay, kernels):
+@triton.jit
+def _paired_dot_kernel(Candidates, Protos, Scores, n, P: tl.constexpr, D: tl.constexpr, WIDTH: tl.constexpr):
+    # One candidate per frame and part. Decoder foreground has P=1.
+    idx = tl.program_id(0)
+    proto = (idx // P // n) * P + idx % P
+    d = tl.arange(0, WIDTH)
+    x = tl.load(Candidates + idx * D + d, d < D, 0.).to(tl.float32)
+    y = tl.load(Protos + proto * D + d, d < D, 0.).to(tl.float32)
+    tl.store(Scores + idx, tl.sum(x * y, 0))
+
+
+def _paired_dots(candidates, protos, n, kernels):
+    if protos.ndim == 2:
+        bk, d = protos.shape
+        parts = 1
+        shape = (bk, n)
+    else:
+        bk, parts, d = protos.shape
+        shape = (bk, n, parts)
+    if candidates.shape != (bk * n * parts, d):
+        raise ValueError("incompatible candidate and prototype geometry")
+    scores = candidates.new_empty(shape, dtype=torch.float32)
+    if not scores.numel():
+        return scores
+    kernels.append(_paired_dot_kernel[(scores.numel(),)](
+        candidates.contiguous(), protos.contiguous(), scores, n, parts, d, triton.next_power_of_2(d),
+        num_warps=2, enable_fp_fusion=False))
+    return scores
+
+
+def _write_competitors(kw, state, n, acap, decay, kernels, *, fast_scores=False):
     dec = kw["dec_out"]
     if dec is None or "writer_tok" not in dec:
         return state
@@ -1104,8 +1136,11 @@ def _write_competitors(kw, state, n, acap, decay, kernels):
     valid &= (mass.double() > 0.01) & bank._valid_descriptor(raw)
     valid &= state.dec_fg_valid.expand(bk, n).reshape(rows)
     if state.dec_fg_proto is not None:
-        sim = torch.stack([torch.dot(candidate[i * n + j], state.dec_fg_proto[i, 0])
-                           for i in range(bk) for j in range(n)]).view(bk, n)
+        if fast_scores:
+            sim = _paired_dots(candidate, state.dec_fg_proto, n, kernels)
+        else:
+            sim = torch.stack([torch.dot(candidate[i * n + j], state.dec_fg_proto[i, 0])
+                               for i in range(bk) for j in range(n)]).view(bk, n)
         valid &= ~(sim.flatten().double() > acap)
     kernels.append(_competitor_scan[(bk,)](
         candidate, valid, state.dec_comp_protos, state.dec_comp_valid, state.dec_comp_strength,
@@ -1114,17 +1149,17 @@ def _write_competitors(kw, state, n, acap, decay, kernels):
     return state
 
 
-def _write_parts(kw, state, n, kernels):
+def _write_parts(kw, state, n, kernels, *, fast_scores=False):
     state.global_frame_step += n
     rate = kw["part_ema_rate"]
     if rate <= 0 or not state.part_valid.size(1):
         return state
     z, _, soft, valid, occ, iou, _ = _frontier(kw, n, kw["mid_out"], "z_enc")
     quality = 0.5 * (occ.double() + iou.double())
-    return _update_parts(state, n, kernels, rate, z, soft, soft, quality, valid)
+    return _update_parts(state, n, kernels, rate, z, soft, soft, quality, valid, fast_scores=fast_scores)
 
 
-def _update_parts(state, n, kernels, rate, z, soft, pool, quality, valid):
+def _update_parts(state, n, kernels, rate, z, soft, pool, quality, valid, *, fast_scores=False):
     rows, cells, d = z.shape
     bk, parts, _ = state.immutable_part_protos.shape
     valid &= (quality >= 0.70) & (soft.flatten(1).sum(1).double() > 0.25)
@@ -1133,8 +1168,11 @@ def _update_parts(state, n, kernels, rate, z, soft, pool, quality, valid):
     weights = pool.view(rows, cells, 1) * torch.softmax(6. * scores, -1)
     raw, _ = _pool_descriptors(weights.transpose(1, 2), z, kernels)
     cand = bank._safe_l2_norm_fp32(raw).view(rows * parts, d)
-    sim = torch.stack([torch.dot(cand[(i * n + j) * parts + p], imm[i, p])
-                       for i in range(bk) for j in range(n) for p in range(parts)]).view(bk, n, parts)
+    if fast_scores:
+        sim = _paired_dots(cand, imm, n, kernels)
+    else:
+        sim = torch.stack([torch.dot(cand[(i * n + j) * parts + p], imm[i, p])
+                           for i in range(bk) for j in range(n) for p in range(parts)]).view(bk, n, parts)
     keep = valid[:, None] & (weights.sum(1).double() > 0.05)
     keep &= (state.part_valid[:, None] & (sim.double() >= 0.70)).view(rows, parts)
     kernels.append(_parts_scan[(bk,)](
@@ -1251,7 +1289,41 @@ def _check_carry(state, bk, device):
         raise ValueError("object-bank carry and logits must share a device")
 
 
-def _anchor_scores(pos, state, n):
+@triton.jit
+def _anchor_scores_kernel(Pos, Prompt, Parts, Valid, Scores, n,
+                          D: tl.constexpr, WIDTH: tl.constexpr, P: tl.constexpr, P_BLOCK: tl.constexpr):
+    row = tl.program_id(0)
+    b = row // n
+    d = tl.arange(0, WIDTH)
+    x = tl.load(Pos + row * D + d, d < D, 0.).to(tl.float32)
+    prompt = tl.load(Prompt + b * D + d, d < D, 0.).to(tl.float32)
+    out = Scores + row * (1 + P * (P + 1) // 2)
+    tl.store(out, tl.sum(x * prompt, 0))
+    if P > 0:
+        p = tl.arange(0, P_BLOCK)
+        valid = tl.load(Valid + b * P + p, p < P, False)
+        parts = _read_slots(Parts, b, p, d, P, D).to(tl.float32)
+        dots = tl.sum(parts * x[None, :], 1)
+        # Stable compaction into the only triangular slice _scan_kernel reads.
+        count = tl.sum(valid.to(tl.int32), 0)
+        rank = tl.cumsum(valid.to(tl.int32), 0) - 1
+        tl.store(out + 1 + count * (count - 1) // 2 + rank, dots, valid)
+
+
+@triton.jit
+def _neg_anchor_sim_kernel(Neg, Anchor, Valid, Scores, n,
+                           D: tl.constexpr, WIDTH: tl.constexpr, S: tl.constexpr, S_BLOCK: tl.constexpr):
+    row = tl.program_id(0)
+    b = row // n
+    d = tl.arange(0, WIDTH)
+    s = tl.arange(0, S_BLOCK)
+    x = tl.load(Neg + row * D + d, d < D, 0.).to(tl.float32)
+    slots = _read_slots(Anchor, b, s, d, S, D).to(tl.float32)
+    valid = tl.load(Valid + b * S + s, s < S, False)
+    tl.store(Scores + row, _valid_max(tl.sum(slots * x[None, :], 1), valid))
+
+
+def _anchor_scores(pos, state, n, *, fast_scores=False, kernels=None):
     """PR-2K evaluates the prompt dot and valid-part GEMV separately.
 
     A one-row GEMV rounds differently from both torch.dot and a multi-row
@@ -1263,6 +1335,16 @@ def _anchor_scores(pos, state, n):
     valid = state.part_valid
     bk, parts = valid.shape
     imm = state.immutable_part_protos
+    if fast_scores:
+        d = pos.size(-1)
+        scores = pos.new_empty(bk * n * (1 + parts * (parts + 1) // 2), dtype=torch.float32)
+        kernel = _anchor_scores_kernel[(bk * n,)](
+            pos.contiguous(), state.prompt_proto.contiguous(), imm.contiguous(), valid.contiguous(), scores,
+            n, d, triton.next_power_of_2(d), parts, triton.next_power_of_2(max(1, parts)),
+            num_warps=4, enable_fp_fusion=False)
+        if kernels is not None:
+            kernels.append(kernel)
+        return scores
     if parts:
         order = valid.argsort(dim=1, descending=True, stable=True)
         imm = imm.gather(1, order[..., None].expand_as(imm))
@@ -1276,9 +1358,21 @@ def _anchor_scores(pos, state, n):
     return torch.cat(scores)
 
 
-def _neg_anchor_sim(neg, anchor, valid, n):
+def _neg_anchor_sim(neg, anchor, valid, n, *, fast_scores=False, kernels=None):
     """Select PR-2K's exact compact GEMV size without CUDA boolean indexing."""
     bk, slots = valid.shape
+    if not slots or not bk or not n:
+        return torch.full((bk, n), -torch.inf, device=neg.device, dtype=neg.dtype)
+    if fast_scores:
+        d = neg.size(-1)
+        scores = neg.new_empty((bk, n), dtype=torch.float32)
+        kernel = _neg_anchor_sim_kernel[(bk * n,)](
+            neg.contiguous(), anchor.contiguous(), valid.contiguous(), scores,
+            n, d, triton.next_power_of_2(d), slots, triton.next_power_of_2(max(1, slots)),
+            num_warps=4, enable_fp_fusion=False)
+        if kernels is not None:
+            kernels.append(kernel)
+        return scores
     order = valid.argsort(dim=1, descending=True, stable=True)
     compact = anchor.gather(1, order[..., None].expand_as(anchor))
     scores = torch.cat([compact[b, :count] @ neg[b * n + i]
@@ -1290,7 +1384,7 @@ def _neg_anchor_sim(neg, anchor, valid, n):
     return selected.masked_fill((j >= count)[:, None], -torch.inf).amax(2)
 
 
-def _write(kw, kernels):
+def _write(kw, kernels, *, fast_scores=False):
     mode = bank.normalize_objbank_mode(kw["mode"])
     mask = kw["mask_logits"]
     if mask.ndim != 5:
@@ -1331,7 +1425,7 @@ def _write(kw, kernels):
         "objbank_v11_gates", "max_anchor_sim_cap", "max_pos_sim_cap", "cancel_reacq_sim")})
     decay = (0.90 if v11 else 0.96) if kw["drm_decay"] is None else float(kw["drm_decay"])
     if mode == "decoder_compic2":
-        return _write_competitors(kw, state, n, acap, decay, kernels)
+        return _write_competitors(kw, state, n, acap, decay, kernels, fast_scores=fast_scores)
     mid = kw["mid_out"]
     if mid is None:
         return state
@@ -1352,7 +1446,7 @@ def _write(kw, kernels):
         return state
 
     if mode == "prompt_parts":
-        return _write_parts(kw, state, n, kernels)
+        return _write_parts(kw, state, n, kernels, fast_scores=fast_scores)
     d = state.prompt_proto.size(-1)
     if mid["writer_tok"].shape[:2] != (bk, t) or mid["writer_tok"].size(-1) != d:
         raise ValueError("incompatible object-bank writer geometry")
@@ -1368,8 +1462,8 @@ def _write(kw, kernels):
     ema = (kw["enable_pos_bank_part_ema"] and kw["part_ema_rate"] > 0
            and state.part_valid.size(1) and isinstance(z, torch.Tensor))
     keep = torch.empty_like(flags, dtype=torch.bool) if ema else None
-    anchor_scores = _anchor_scores(pooled[0], state, n)
-    neg_anchor_sim = _neg_anchor_sim(pooled[1], anchor, av, n) if drm else None
+    anchor_scores = _anchor_scores(pooled[0], state, n, fast_scores=fast_scores, kernels=kernels)
+    neg_anchor_sim = _neg_anchor_sim(pooled[1], anchor, av, n, fast_scores=fast_scores, kernels=kernels) if drm else None
     kernels.append(_scan_kernel[(bk,)](
         *pooled, anchor, av, anchor_scores, neg_anchor_sim,
         state.recent_protos, state.recent_qual, state.recent_step, state.recent_valid,
@@ -1386,12 +1480,13 @@ def _write(kw, kernels):
     state.occ_streak = torch.where(eligible, state.absence_streak, state.occ_streak)
     if ema:
         tokens = z[:, -n:].float().reshape(bk * n, fg.size(1), d)
-        _update_parts(state, n, kernels, kw["part_ema_rate"], tokens, soft, fg, quality, keep)
+        _update_parts(state, n, kernels, kw["part_ema_rate"], tokens, soft, fg, quality, keep,
+                      fast_scores=fast_scores)
     return state
 
 
 @torch.no_grad()
-def _dispatch(kwargs, kernels):
+def _dispatch(kwargs, kernels, *, fast_scores=False):
     mask = kwargs["mask_logits"]
     if (not mask.is_cuda or bank.normalize_objbank_mode(kwargs["mode"]) not in WRITER_MODES
             or bank.is_checkpoint_or_aux_replay_active()
@@ -1402,7 +1497,7 @@ def _dispatch(kwargs, kernels):
     bound = _WRITER_SIGNATURE.bind(**kwargs)
     bound.apply_defaults()
     with torch.cuda.device(mask.device), torch.autocast("cuda", enabled=False):
-        return _write(bound.arguments, kernels)
+        return _write(bound.arguments, kernels, fast_scores=fast_scores)
 
 
 @wraps(_NATIVE_WRITER)
@@ -1410,20 +1505,33 @@ def update_object_bank_post_chunk(**kwargs):
     return _dispatch(kwargs, [])
 
 
-def _install_writer(stack):
+@wraps(_NATIVE_WRITER)
+def _fast_writer(**kwargs):
+    return _dispatch(kwargs, [], fast_scores=True)
+
+
+def _install_writer(stack, *, fast_scores):
     key = "update_object_bank_post_chunk"
     if getattr(bank, key) is not _NATIVE_WRITER:
         raise RuntimeError("ObjectBank writer already overridden")
-    stack.callback(_restore_attr, bank, key, _NATIVE_WRITER, update_object_bank_post_chunk)
-    setattr(bank, key, update_object_bank_post_chunk)
+    writer = _fast_writer if fast_scores else update_object_bank_post_chunk
+    stack.callback(_restore_attr, bank, key, _NATIVE_WRITER, writer)
+    setattr(bank, key, writer)
 
 
-def install_g71c_objbank_triton():
-    """Install the SM103 post-chunk writer until the last lease closes."""
+def install_g71c_objbank_triton(*, fast_scores: bool = False):
+    """Install the SM103 writer. Overlapping leases must agree on fast_scores.
+
+    Fused FP32 reductions can round differently at admission thresholds.
+    Keep the native dot and GEMV order by default for exact evaluation.
+    """
+    if type(fast_scores) is not bool:
+        raise TypeError("fast_scores must be bool")
+
     from gb300_speedup_lab.walnut_h4k4_lab import g63a_pr2i_w24_soup7_streaming_eval_accel_sm103 as g63a
 
     # Verify the whole tree and loaded origins even on nested acquisitions.
     hashes = g63a.verify_pr2i_hashes()
     if hashes["second_opt.vos.object_bank_v1"] != "7e9990943c0f488e36f5698ab2e8fb24542607c640f0021e4dcbf4d8a6e02b91":
         raise RuntimeError("PR-2K ObjectBank writer SHA-256 mismatch")
-    return _acquire("writer", _install_writer)
+    return _acquire("writer", _install_writer, fast_scores=fast_scores)

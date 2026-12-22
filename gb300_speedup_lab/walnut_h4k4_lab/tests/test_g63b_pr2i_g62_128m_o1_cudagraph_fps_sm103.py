@@ -1,6 +1,7 @@
 """G63B v3 release tests against the PR-2K patched sources."""
 from __future__ import annotations
 
+from copy import copy, deepcopy
 import hashlib
 import importlib.util
 import json
@@ -1111,3 +1112,278 @@ def test_g65_sink_metadata_on_external_student():
     sink = model.qm_refiner.absent_null_sink
     assert sink._muon_lr_scale == sink._lr_scale == model.qm_refiner._g65_absent_null_sink_lr_scale == 25.
     assert not g._provider()._model_has_any_hooks(model)
+
+
+@pytest.mark.parametrize("bad", [0, False, "64", (), (64,), [64, 64, 64], [True, 2], [2, False],
+                                 (0, 32), (32, -1), (32., 64), [64, "32"]])
+def test_u1_rope_settings_strict(bad):
+    with pytest.raises(ValueError, match="rope_ref_hw"):
+        g._u1_rope_settings(True, bad)
+
+
+def test_policy_integer_bounds():
+    limit = 1 << 24
+    assert g._dustbin_settings(True, limit)["dustbin_ref_tokens"] == limit
+    assert g._u1_rope_settings(True, (limit, limit))["rope_ref_hw"] == [limit, limit]
+    for oversized in (limit + 1, 10**400):
+        with pytest.raises(ValueError, match="dustbin_ref_tokens"):
+            g._dustbin_settings(True, oversized)
+        for dims in ((oversized, 32), [32, oversized]):
+            with pytest.raises(ValueError, match="rope_ref_hw"):
+                g._u1_rope_settings(True, dims)
+
+
+def test_u1_rope_schema_and_selected_checkpoint_state():
+    base = dict(fov_norm_rope=True, rope_ref_hw=[64, 32])
+    other = dict(fov_norm_rope=False, rope_ref_hw=None)
+    assert g._u1_rope_settings(True, (64, 32)) == base
+    assert g._u1_rope_settings(False, None) == other
+    for flag in (0, 1, None, "on", 1.):
+        with pytest.raises(ValueError, match="fov_norm_rope"):
+            g._u1_rope_settings(flag, None)
+    for invalid in (None, {}, {"fov_norm_rope": True}, dict(base, extra=True), dict(base, overrides={}),
+                    dict(base, overrides=[]), dict(base, overrides={"": other}), dict(base, overrides={1: other}),
+                    dict(base, overrides={"a": base}), dict(base, overrides={"a": dict(other, extra=1)})):
+        with pytest.raises(ValueError, match="u1_rope"):
+            g._validated_u1_rope(invalid)
+    state = torch.nn.Linear(1, 1).state_dict()
+    assert g._checkpoint_u1_rope({"model_config": base}, state) is None
+    payload = {"u1_rope_policy": dict(base, rope_ref_hw=(64, 32))}
+    assert g._checkpoint_u1_rope(payload, state) == base
+    state._metadata[""]["g65_u1_rope"] = base
+    assert g._checkpoint_u1_rope({}, state) == g._checkpoint_u1_rope(payload, state) == base
+    with pytest.raises(ValueError, match="conflicting"):
+        g._checkpoint_u1_rope({"u1_rope_policy": other}, state)
+    state._metadata[""] = None
+    with pytest.raises(ValueError, match="metadata"):
+        g._checkpoint_u1_rope({}, state)
+
+
+@torch.no_grad()
+def test_u1_rope_native_noop_restore_overrides_and_replay_guard():
+    model = g._student("cpu", 64).eval()
+    mixers = dict(g._rope_mixers(model))
+    assert list(mixers) == [f"blocks.{i}.mixer" for i in (1, 2, 3, 5, 6, 7)]
+    native = g._u1_rope_settings(True, (4, 4))
+    assert g._u1_rope_policy(model) == native
+    frames, prompt = g._video(64, 1, torch.float32, 1, "cpu", 78)
+    rgb = torch.stack(frames, 1)
+    before = model(rgb, prompt, return_aux=False)
+    caches = [m._get_rope((1, 4, 4), rgb.device) for m in mixers.values()]
+    versions = [t._version for t in model.buffers()]
+    g._restore_u1_rope(model, None)
+    g.apply_u1_rope_and_dustbin_policy(model)
+    assert g._effective_u1_rope_policy(model) == native
+    assert g._dustbin_policy(model) == g._dustbin_settings(False, 1024)
+    assert [t._version for t in model.buffers()] == versions
+    for mixer, cached in zip(mixers.values(), caches, strict=True):
+        assert mixer._get_rope((1, 4, 4), rgb.device) is cached
+    after = model(rgb, prompt, return_aux=False)
+    assert all(g._bitwise(before[k], after[k]) for k in g._LOGITS)
+    base = g._u1_rope_settings(True, (64, 64))
+    with pytest.raises(ValueError, match="unknown u1_rope"):
+        g._restore_u1_rope(model, dict(base, overrides={"missing": native}))
+    assert g._u1_rope_policy(model) == native
+    policy = dict(base, overrides={"blocks.1.mixer": g._u1_rope_settings(False, None),
+                                   "blocks.7.mixer": g._u1_rope_settings(True, (32, 48))})
+    g._restore_u1_rope(model, policy)
+    assert g._effective_u1_rope_policy(model) == policy
+    assert model.blocks[5].mixer._default_rope_ref_hw == (64, 64)
+    assert model.blocks[7].mixer._default_rope_ref_hw == (32, 48)
+    with g.PR2ICUDAGraph128MStreamer(model) as stream:
+        assert stream.u1_rope_policy == policy
+        stream.reset(frames[0], prompt)
+        for i in (5, 7):
+            mixer = model.blocks[i].mixer
+            original = mixer._rope_ref_hw
+            mixer.set_fov_norm_rope(True, ref_hw=(17, 19))
+            with pytest.raises(RuntimeError, match="u1_rope"):
+                stream.step(frames[1])
+            with pytest.raises(RuntimeError, match="serialized u1_rope"):
+                g._check_u1_rope(model, policy)
+            assert stream.step_idx == 1
+            mixer.set_fov_norm_rope(True, ref_hw=original)
+
+
+@torch.no_grad()
+def test_u1_rope_replay_checks_live_flags_without_tensor_ops_or_allocations():
+    from torch.utils._python_dispatch import TorchDispatchMode
+
+    class NoTensorOps(TorchDispatchMode):
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            pytest.fail(f"unexpected tensor operation during replay check: {func}")
+
+    model = g._student("cpu", 64).eval()
+    attn, gdn = model.blocks[2].mixer, model.blocks[5].mixer
+    assert attn.use_3d_rope is True and gdn.use_2d_rope is True
+    assert not hasattr(gdn, "use_3d_rope")
+    attn.use_2d_rope = False  # Exercise an explicitly disabled flag as well as missing flags.
+    frames, prompt = g._video(64, 1, torch.float32, 1, "cpu", 78)
+    with g.PR2ICUDAGraph128MStreamer(model) as stream:
+        stream.reset(frames[0], prompt)
+        frame = frames[1]
+        for _ in range(8):
+            stream._check(frame)
+        with NoTensorOps(), torch.autograd.profiler.profile(profile_memory=True, use_kineto=False) as prof:
+            for _ in range(64):
+                stream._check(frame)
+        assert sum(max(0, event.cpu_memory_usage) for event in prof.function_events) == 0
+
+        tensor = torch.tensor(True)
+        bank = model.mid_corr_block.mf_bank
+        for owner, name, policy, changes in (
+            (attn, "use_3d_rope", "u1_rope", (False, 1, tensor)),
+            (gdn, "use_2d_rope", "u1_rope", (False, 1, tensor)),
+            (attn, "use_2d_rope", "u1_rope", (True, 0)),
+            (attn, "_fov_norm_rope", "u1_rope", (False, tensor)),
+            (attn, "_rope_ref_hw", "u1_rope", ((tensor, 4),)),
+            (bank, "scale_norm_dustbin", "dustbin", (True, tensor)),
+            (bank, "dustbin_ref_tokens", "dustbin", (True, tensor)),
+        ):
+            original = getattr(owner, name)
+            for value in changes:
+                setattr(owner, name, value)
+                with NoTensorOps(), pytest.raises(RuntimeError, match=policy):
+                    stream.step(frame)
+            delattr(owner, name)
+            with NoTensorOps(), pytest.raises(RuntimeError, match=policy):
+                stream.step(frame)
+            setattr(owner, name, original)
+        for value in (False, None):
+            gdn.use_3d_rope = value
+            with NoTensorOps(), pytest.raises(RuntimeError, match="u1_rope"):
+                stream.step(frame)
+        del gdn.use_3d_rope
+        stream._check(frame)
+        assert stream.step_idx == 1 and stream.replays == 0
+
+    for mixer, flag in ((attn, "use_3d_rope"), (gdn, "use_2d_rope")):
+        for invalid in (1, None, tensor):
+            setattr(mixer, flag, invalid)
+            with NoTensorOps(), pytest.raises(ValueError, match=flag):
+                g._policy_owners(model)
+        setattr(mixer, flag, True)
+
+
+@torch.no_grad()
+def test_u1_rope_replay_rejects_in_place_list_mutation():
+    model = g._student("cpu", 64).eval()
+    ref = [32, 32]
+    model.blocks[2].mixer._rope_ref_hw = ref
+    frames, prompt = g._video(64, 1, torch.float32, 1, "cpu", 78)
+    with g.PR2ICUDAGraph128MStreamer(model) as stream:
+        stream.reset(frames[0], prompt)
+        ref[0] = 64
+        assert stream.u1_rope_policy["overrides"]["blocks.2.mixer"]["rope_ref_hw"] == [32, 32]
+        with pytest.raises(RuntimeError, match="u1_rope"):
+            stream.step(frames[1])
+        assert stream.step_idx == 1
+
+
+@torch.no_grad()
+def test_u1_rope_replay_rejects_replaced_mixer_with_same_policy():
+    model = g._student("cpu", 64).eval()
+    frames, prompt = g._video(64, 1, torch.float32, 1, "cpu", 78)
+    with g.PR2ICUDAGraph128MStreamer(model) as stream:
+        stream.reset(frames[0], prompt)
+        block = model.blocks[2]
+        block.mixer = copy(block.mixer)
+        assert g._u1_rope_policy(model) == stream.u1_rope_policy
+        with pytest.raises(RuntimeError, match="u1_rope"):
+            stream.step(frames[1])
+        assert stream.step_idx == 1
+
+
+@torch.no_grad()
+def test_u1_rope_replay_rejects_replaced_block():
+    student = g._student("cpu", 64).eval()
+    frames, prompt = g._video(64, 1, torch.float32, 1, "cpu", 78)
+    replacement = deepcopy(student.blocks[2])
+    replacement.mixer.set_fov_norm_rope(True, ref_hw=(17, 19))
+    with g.PR2ICUDAGraph128MStreamer(student) as stream:
+        stream.reset(frames[0], prompt)
+        student.blocks[2] = replacement
+        with pytest.raises(RuntimeError, match="u1_rope"):
+            stream.step(frames[1])
+        assert stream.step_idx == 1
+
+
+@torch.no_grad()
+def test_u1_rope_replay_rejects_changed_container_and_nonblock_owner():
+    student = g._student("cpu", 64).eval()
+    frames, prompt = g._video(64, 1, torch.float32, 1, "cpu", 78)
+    student.extra_rope = torch.nn.Identity().eval()
+    student.extra_rope._fov_norm_rope = True
+    student.extra_rope._rope_ref_hw = (4, 4)
+    with g.PR2ICUDAGraph128MStreamer(student) as stream:
+        stream.reset(frames[0], prompt)
+        blocks = student.blocks
+        student.blocks = torch.nn.ModuleList(blocks).eval()
+        with pytest.raises(RuntimeError, match="u1_rope"):
+            stream.step(frames[1])
+        student.blocks = blocks
+        blocks.append(torch.nn.Identity().eval())
+        with pytest.raises(RuntimeError, match="u1_rope"):
+            stream.step(frames[1])
+        del blocks[-1]
+        student.extra_rope = copy(student.extra_rope)
+        with pytest.raises(RuntimeError, match="u1_rope"):
+            stream.step(frames[1])
+        assert stream.step_idx == 1
+
+
+@torch.no_grad()
+@pytest.mark.parametrize("attr", ["anchor_cv_in", "mid_corr_block", "mid_corr_block.mf_bank"])
+def test_dustbin_replay_rejects_replaced_owner_with_same_policy(attr):
+    student = g._student("cpu", 64).eval()
+    frames, prompt = g._video(64, 1, torch.float32, 1, "cpu", 78)
+    path, _, leaf = attr.rpartition(".")
+    parent = student.get_submodule(path)
+    replacement = deepcopy(getattr(parent, leaf))
+    with g.PR2ICUDAGraph128MStreamer(student) as stream:
+        stream.reset(frames[0], prompt)
+        setattr(parent, leaf, replacement)
+        assert g._dustbin_policy(student) == stream.dustbin
+        with pytest.raises(RuntimeError, match="dustbin"):
+            stream.step(frames[1])
+        assert stream.step_idx == 1
+
+
+@torch.no_grad()
+def test_u1_rope_dustbin_dual_resolution_native_parity():
+    from second_opt.vos.models import CorrHyena4DV3
+    from gb300_speedup_lab.walnut_h4k4_lab.tests.test_g28_128m_o1_stream_sm103 import _check_native_dustbin
+
+    device = torch.device("cpu")
+    with torch.random.fork_rng(devices=[]):
+        torch.random.default_generator.manual_seed(78)
+        model = g._student(device, 512).eval()
+    assert isinstance(model, CorrHyena4DV3)
+    assert g._u1_rope_policy(model) == g._u1_rope_settings(True, (32, 32))
+    g.apply_u1_rope_and_dustbin_policy(model, u1_ref_hw=(64, 64), dustbin_ref_tokens=4096)
+    for size in (512, 1024):
+        h = size // model.config.patch_size
+        frames, prompt = g._video(size, 1, torch.float32, 1, device, 78)
+        native = model(torch.stack(frames, 1), prompt, return_aux=False)
+        with g.PR2ICUDAGraph128MStreamer(model) as stream:
+            assert stream.u1_rope_policy == g._u1_rope_settings(True, (64, 64))
+            assert stream.dustbin == g._dustbin_settings(True, 4096)
+            engine = stream._engine
+            for i, frame in enumerate(frames):
+                out = stream.step(frame) if i else stream.reset(frame, prompt)
+                # Full-window and T=1 FP32 reductions use different operation orders.
+                for key in g._LOGITS:
+                    torch.testing.assert_close(out[key], native[key][:, i:i+1], atol=1e-5, rtol=0.)
+            # Require bitwise parity for both policy-dependent computations,
+            # including the centered pooled keys used by the full controller.
+            for _, mixer in g._rope_mixers(model):
+                expected = mixer._get_rope((1, h, h), device)
+                if getattr(mixer, "use_2d_rope", False):
+                    actual = engine._get_gdn2_rope(mixer, h, h, device)
+                else:
+                    actual = engine._get_step_rope(mixer, h, h, True, device)
+                    pooled = mixer._get_asym_kv_rope((2, h, h), device, stride=mixer.asym_kv_stride)
+                    expected = (*expected, *(t[h*h:] for t in pooled))
+                assert all(g._bitwise(a, b) for a, b in zip(actual, expected, strict=True))
+        with g.PR2ICUDAGraph128MStreamer(model) as stream:
+            _check_native_dustbin(stream._engine, size, 4096)

@@ -48,13 +48,15 @@ with pytest.MonkeyPatch.context() as _imports:
 @pytest.fixture(autouse=True)
 def isolate(monkeypatch, tmp_path):
     monkeypatch.setattr(g, "_WORK", tmp_path)
+    monkeypatch.setattr(g, "_PTX", {})
     from second_opt.vos import attention_3d as a, models
     old = (a.FlashAttention3D._forward_from_qkv, a.FlashAttention3D.forward,
            a._kv_provenance_fresh, a._guard_causal_mask_tensor, models.DecoderIterCorr2Pass.forward)
     with torch.random.fork_rng(devices=[]):
         torch.random.default_generator.manual_seed(65)
         yield
-    assert not g.g62.g57._BRIDGES and not g.g59._bridges
+    assert not g.g62.g57._BRIDGES and not g.g59._bridges and not g._POLICY_LEASES
+    assert not g._PENDING_LOADS and not g._TRANSITIONING_STUDENTS
     assert not g.g62.g57._PENDING and g.g62.g57.g55._TRAINING is None
     assert old == (a.FlashAttention3D._forward_from_qkv, a.FlashAttention3D.forward,
                    a._kv_provenance_fresh, a._guard_causal_mask_tensor, models.DecoderIterCorr2Pass.forward)
@@ -1160,6 +1162,493 @@ def test_offline_sm103a_dense_kl_and_repair_spills(monkeypatch, tmp_path):
              dict(BLOCK=256))
 
 
+def test_offline_sm103a_rollout_spills(monkeypatch, tmp_path):
+    from triton.backends.compiler import GPUTarget
+    from triton.compiler import ASTSource
+
+    monkeypatch.setenv("TRITON_CACHE_DIR", str(tmp_path))
+    audit = g.g62._bind(g.g63b._audit_ptx, _WORK=tmp_path)
+    seen = set()
+
+    def assemble(fn, dtype, **constants):
+        types = dict(Owner="*i32", Rstd="*fp32", Partial="*fp32", eps="fp32")
+        if fn.__name__ in g._OUTER_KERNELS:
+            types["W"] = "*fp32"
+        types.update(dict.fromkeys(("C", "HW", "VB", "Heads", "T", "PD", "LD", "N"), "i32"))
+        types.update(dict.fromkeys(constants, "constexpr"))
+        sig = {key: types.get(key, dtype) for key in fn.arg_names}
+        attrs = {(i,): [["tt.divisibility", 16]] for i, arg in enumerate(sig.values()) if arg.startswith("*")}
+        src = ASTSource(fn, sig, constexprs=constants, attrs=attrs)
+        obj = g.triton.compile(src, target=GPUTarget("cuda", 103, 32),
+                               options=dict(num_warps=4, enable_fp_fusion=fn.__name__ in g._KV_KERNELS))
+        report = audit(obj.name, obj.asm["ptx"])
+        seen.add(report["kernel"])
+        assert set(report["by_mode"]) == {"O3", "RA2", "RUL2"}
+        for row in report["by_mode"].values():
+            assert row["stack_B"] == row["spill_stores_B"] == row["spill_loads_B"] == 0
+
+    for dt in ("*bf16", "*fp16", "*fp32"):
+        for flag in (True, False):
+            assemble(g._g65_short3_fwd_kernel, dt, HAS_BIAS=flag, BLOCK=512)
+            assemble(g._kv_pack_fwd_kernel, dt, HAS_BASE=flag, BLOCK=256)
+            assemble(g._kv_materialize_slots_kernel, dt, HAS_BASE=flag, BLOCK=256)
+            assemble(g._kv_pack_bwd_kernel, dt, NEED_PK=flag, NEED_PV=flag, BLOCK=256)
+        for mask in (31, 15, 28, 16, 7):
+            assemble(g._g65_short3_bwd_kernel, dt, NEED=mask, BLOCK=512)
+        for c in (1024, 2048):
+            assemble(g._g65_outer_fwd_kernel, dt, C=c)
+            assemble(g._g65_outer_bwd_kernel, dt, C=c, NEED_V=True, NEED_M=True)
+            assemble(g._g65_outer_dw_kernel, dt, C=c, TOKENS=64, CHANNELS=32)
+    assert seen == g._SHORT_KERNELS | g._OUTER_KERNELS | g._KV_KERNELS
+
+
+def _check_short3(device, b, c, h, w, dtype, bias, *, mask=31):
+    xs = [torch.randn(b, c, h, w, device=device, dtype=dtype, requires_grad=bool(mask & (1 << i)))
+          for i in range(3)]
+    weight = torch.randn((c, 1, 3, 1, 1) if bias else (c, 1, 3), device=device, requires_grad=bool(mask & 8))
+    offset = torch.randn(c, device=device, requires_grad=bool(mask & 16)) if bias else None
+    taps = weight.to(dtype).float().view(1, c, 3, 1, 1)
+    ref = sum(x.float() * taps[:, :, i] for i, x in enumerate(xs))
+    if bias:
+        ref = ref + offset.to(dtype).float().view(1, c, 1, 1)
+    ref = ref.to(dtype)
+    args = [x for x in (*xs, weight, offset) if x is not None and x.requires_grad]
+    dy = torch.randn_like(ref) / (b*h*w)
+    expected = torch.autograd.grad(ref, args, dy)
+    with g._CaptureDispatch():
+        y = g._G65ShortTConv3Fn.apply(*xs, weight, offset)
+        actual = torch.autograd.grad(y, args, dy)
+    torch.testing.assert_close(y, ref, rtol=0, atol=0)
+    for arg, a, e in zip(args, actual, expected, strict=True):
+        # Different FP32 reduction orders can straddle a rounding midpoint
+        # when parameter gradients pass back through the activation dtype.
+        if arg is weight or arg is offset:
+            rtol, atol = {torch.bfloat16: (1e-2, 2e-4), torch.float16: (1e-3, 1e-4),
+                          torch.float32: (0, 1e-5)}[dtype]
+        else:
+            rtol = atol = 0
+        torch.testing.assert_close(a, e, rtol=rtol, atol=atol)
+
+
+def _check_outer(device, b, c, h, w, dtype, *, mask=7):
+    from types import SimpleNamespace
+    from second_opt.vos.hyena_nd import HyenaND3D
+
+    v = torch.randn(b, 3*c, 1, h, w, dtype=dtype, device=device).chunk(3, 1)[2].requires_grad_(bool(mask & 1))
+    mixed = torch.randn(v.shape, dtype=dtype, device=device, requires_grad=bool(mask & 2))
+    weight = torch.randn(c, device=device, requires_grad=bool(mask & 4))
+    m = SimpleNamespace(_rmsnorm_cf_pytorch=HyenaND3D._rmsnorm_cf_pytorch,
+                        rms_norm_eps=1e-6, out_norm_w=weight, wo=None)
+    args = [t for t in (v, mixed, weight) if t.requires_grad]
+    ref = g._Rollout._hyena_outer_gate(m, v, mixed)
+    dy = torch.randn_like(ref) / math.sqrt(b*h*w)
+    expected = torch.autograd.grad(ref, args, dy)
+    with g._CaptureDispatch():
+        fn = g._G65HyenaOuterGateNormFn if weight.dtype == dtype else g._G65HyenaOuterGateFP32WeightFn
+        y = fn.apply(v, mixed, weight, m.rms_norm_eps)
+        actual = torch.autograd.grad(y, args, dy)
+    assert y.shape == (b, 1, h, w, c) and y.is_contiguous()
+    for a, e in zip((y, *actual), (ref, *expected), strict=True):
+        rtol = {torch.bfloat16: 8e-3, torch.float16: 1e-3, torch.float32: 1e-5}[a.dtype]
+        torch.testing.assert_close(a, e, rtol=rtol, atol=1e-5)
+
+
+@pytest.mark.skipif(not _GPU or not g._sm103(torch.device("cuda")), reason="SM103 required")
+@pytest.mark.parametrize("b", [1, 2, 4])
+@pytest.mark.parametrize("h", [32, 64])
+@pytest.mark.parametrize("bias", [True, False])
+def test_g65_short3_cuda(b, h, bias):
+    for dtype in (torch.bfloat16, torch.float16, torch.float32):
+        _check_short3("cuda", b, 3072, h, h, dtype, bias)
+
+
+@pytest.mark.skipif(not _GPU or not g._sm103(torch.device("cuda")), reason="SM103 required")
+@pytest.mark.parametrize("b", [1, 2, 4])
+@pytest.mark.parametrize("h", [32, 64])
+@pytest.mark.parametrize("c", [1024, 2048])
+def test_g65_outer_cuda(b, h, c):
+    for dtype in (torch.bfloat16, torch.float16, torch.float32):
+        _check_outer("cuda", b, c, h, h, dtype)
+
+
+@pytest.mark.skipif(not _GPU or not g._sm103(torch.device("cuda")), reason="SM103 required")
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
+def test_g65_rollout_cuda_gradient_masks(dtype):
+    for mask in range(1, 32):
+        _check_short3("cuda", 2, 192, 5, 11, dtype, True, mask=mask)
+    for mask in range(1, 8):
+        _check_outer("cuda", 2, 2048, 5, 11, dtype, mask=mask)
+
+
+@pytest.mark.parametrize("shape", [(0, 2, 2), (1, 0, 2), (1, 2, 0)])
+def test_g65_empty_rollout_geometry(shape):
+    b, h, w = shape
+    frames = torch.empty(b, 16, 3, h, w)
+    prompt = torch.empty(b, 1, h, w)
+    x = torch.empty(b, 3, h, w)
+    kv = torch.empty(b, 1, h, w)
+    chunk = g._KVChunk(None, None, kv, 1, 0)
+    with pytest.raises(ValueError, match="nonempty"):
+        g._prepare_chunk(frames, prompt)
+    with pytest.raises(ValueError, match="short3"):
+        g._G65ShortTConv3Fn.apply(x, x, x, torch.empty(3, 1, 3), None)
+    with pytest.raises(ValueError, match="nonempty"):
+        g._G65HyenaOuterGateNormFn.apply(x.unsqueeze(2), x.unsqueeze(2), torch.empty(3), 1e-6)
+    with pytest.raises(ValueError, match="nonempty"):
+        chunk.pack(kv, kv, kv, kv, torch.zeros(b, dtype=torch.long), 0, 1)
+
+
+def test_g65_outer_invalid_geometry():
+    x = torch.randn(2, 8, 1, 3, 3)
+    w = torch.ones(8)
+    for v, mixed, weight in (
+            (x, x.flatten()[:1], w), (x.squeeze(2), x.squeeze(2), w),
+            (x, x, w[:1]), (x, x, w[None]), (x, x, torch.ones(16)[::2]),
+            (x.transpose(-1, -2), x, w), (x, x.transpose(-1, -2), w),
+            (x, x.half(), w), (x, x, w.half()), (x, x, w.to("meta")),
+            (x.half(), x.half(), w), (x, x.to("meta"), w)):
+        with pytest.raises(ValueError, match="outer gate"):
+            g._G65HyenaOuterGateNormFn.apply(v, mixed, weight, 1e-6)
+    for c in (3, 4096):
+        v = torch.ones(1, c, 1, 1, 1)
+        with pytest.raises(ValueError, match="outer gate"):
+            g._G65HyenaOuterGateNormFn.apply(v, v, torch.ones(c), 1e-6)
+
+
+def test_g65_outer_kv_int64_offsets():
+    import ast
+    from types import SimpleNamespace
+
+    # Run the actual kernel address expressions with int32 launch arguments.
+    # Slicing the AST before memory operations avoids multi-GB allocations.
+    def offsets(kernel, grid, names, **values):
+        def i32(n):
+            return torch.tensor(n, dtype=torch.int32)
+
+        # Use one-element tensors so PyTorch does not narrow a 64-bit
+        # zero-dimensional scalar when adding it to a 32-bit vector.
+        tl = SimpleNamespace(int32=torch.int32, int64=torch.int64,
+                             program_id=lambda axis: i32(grid[axis]).view(1),
+                             arange=lambda a, b: torch.arange(a, b, dtype=torch.int32),
+                             cast=lambda x, dtype: x.to(dtype).view(1), cdiv=lambda x, n: (x + n - 1) // n)
+        tree = ast.parse(inspect.getsource(kernel.fn))
+        assignments = [node for node in ast.walk(tree) if isinstance(node, ast.Assign)
+                       and ast.unparse(node.targets[0]) in names]
+        env = dict(tl=tl, **{key: i32(value) for key, value in values.items()})
+        for node in sorted(assignments, key=lambda node: node.lineno):
+            exec(compile(ast.Module(body=[node], type_ignores=[]), "<kernel offset>", "exec"), env)
+        return env
+
+    hw = 1025 ** 2
+    expected = 2048 * hw - 1
+    assert expected > 2**31 - 1
+    for kernel in (g._g65_outer_fwd_kernel, g._g65_outer_bwd_kernel):
+        addr = offsets(kernel, (hw - 1,), {"t", "c", "j"}, HW=hw, C=2048)["j"]
+        assert addr.dtype == torch.int64 and addr[-1] == expected
+    addr = offsets(g._g65_outer_dw_kernel, ((hw - 1) // 64, 63, 0), {"p", "c", "j"},
+                   HW=hw, TOKENS=64, CHANNELS=32)["j"]
+    assert addr.dtype == torch.int64 and addr[-1, (hw - 1) % 64] == expected
+
+    pd, ld = 256, 1 << 28
+    for kernel, pitch, pos in ((g._kv_pack_fwd_kernel, "out", "dst"), (g._kv_pack_bwd_kernel, "src", "pos")):
+        env = offsets(kernel, (1 + 14 * (ld // 256), 1),
+                      {"(tile, bh)", "(PD, LD)", "prompt_tiles", "tiles", "s", "j", pitch, pos},
+                      PD=pd, LD=ld, BLOCK=256, N=15)
+        assert env[pitch].dtype == torch.int64 and env[pitch] == pd + 15 * ld
+        assert env[pos][0] == (pd + 15 * ld) + pd + 14 * ld
+
+
+def test_g65_kv_materialize_rejects_short_base():
+    x = torch.ones(1, 1, 2, 4)
+    base = torch.ones(1, 1, 14, 2, 4)
+    chunk = g._KVChunk(base, base, x, 1, 0)
+    with patch.object(torch.cuda, "device") as launch, pytest.raises(ValueError, match="KV pack geometry"):
+        chunk.materialize()
+    launch.assert_not_called()
+
+
+def test_g65_kv_invalid_geometry():
+    p, x = torch.ones(2, 2, 5, 4), torch.ones(2, 2, 3, 4)
+    base = torch.ones(2, 2, 15, 3, 4)
+    chunk = g._KVChunk(base, base, x, 2, 0)
+    chunk.k.zero_()
+    chunk.v.zero_()
+
+    def reject(pk=p, pv=p, kh=x, vh=x, u=0, n=1):
+        with pytest.raises(ValueError, match="KV"):
+            g._G65KVPackStepFn.apply(pk, pv, kh, vh, chunk.dep, chunk, u, n)
+
+    for n in (-1, 16):
+        reject(n=n)
+    for u in (-1, 2):
+        reject(u=u)
+    reject(pv=p.flatten()[:1])
+    reject(pk=p[:1], pv=p[:1])
+    reject(kh=x[:1])
+    reject(vh=x.half())
+    reject(pk=p.to("meta"))
+    reject(kh=x.transpose(0, 1))
+    for name, invalid in (("owner", chunk.owner.long()), ("owner", chunk.owner[:, :-1]),
+                          ("owner", chunk.owner.to("meta")), ("v", chunk.v[:1]),
+                          ("base", (base, base[:, :, :14].contiguous())),
+                          ("base", (base.transpose(0, 1), base))):
+        with patch.object(chunk, name, invalid):
+            reject()
+    assert not chunk.k.count_nonzero() and not chunk.v.count_nonzero()
+
+
+def test_g65_short3_malformed_parameters():
+    m = _tiny_hyena().blocks[1].mixer
+    conv = m.short_conv_t
+    c = 3*m.d_model
+    x = torch.empty(1, c, 2, 2)
+    assert g._Rollout._can_fuse_hyena(m)
+    for key, tensor in (("weight", torch.empty(c-1, 1, 3, 1, 1)), ("weight", torch.empty(c, 3, 1)),
+                        ("weight", torch.empty(c, 1, 6)[..., ::2]), ("bias", torch.empty(1)),
+                        ("bias", torch.empty(c, 1)), ("bias", torch.empty(c, device="meta"))):
+        with patch.object(conv, key, torch.nn.Parameter(tensor)):
+            assert not g._Rollout._can_fuse_hyena(m)
+            with pytest.raises(ValueError, match="short3"):
+                g._G65ShortTConv3Fn.apply(x, x, x, conv.weight, conv.bias)
+    for attr in ("in_channels", "out_channels", "groups"):
+        with patch.object(conv, attr, 2*c):
+            assert not g._Rollout._can_fuse_hyena(m)
+
+
+def _kv_problem(device, b, dtype, ticks, heads=2, lk=9, d=32):
+    def pair(l):
+        return tuple(torch.randn(b, heads, l, d, device=device, dtype=dtype, requires_grad=True)
+                     for _ in range(2))
+
+    prompt = pair(2*lk+1)
+    writes = [pair(lk) for _ in range(ticks)]
+    # Each row rejects different consecutive ticks. Accepted writes wrap
+    # across all 15 physical addresses, including the spare.
+    time = torch.arange(ticks, device=device)[:, None]
+    rows = torch.arange(b, device=device)
+    slots = torch.cat((torch.zeros_like(rows[None]), ((time[:-1]+rows) % 5 >= 2).long().cumsum(0))) % 15
+    grads = [tuple(x.detach() for x in pair(2*lk+1 + min(i+1, 15)*lk)) for i in range(ticks)]
+    return prompt, writes, slots, grads
+
+
+def _kv_run(problem, length, *, fast, repeat=False, first=0):
+    prompt, writes, slots, grads = problem
+    b, heads, lk, d = writes[0][0].shape
+    rows = torch.arange(b, device=prompt[0].device)
+    hs = torch.arange(heads, device=rows.device)
+    base = (None, None)
+    result = []
+    for start in range(0, len(writes), length):
+        stop = min(start + length, len(writes))
+        if fast:
+            chunk = g._KVChunk(*base, writes[start][0], stop-start+first, first)
+        elif start == 0:
+            base = tuple(t.new_zeros((b, heads, 15, lk, d)) for t in prompt)
+        outputs, upstream = [], []
+        for i in range(start, stop):
+            n = min(i+1, 15)
+            if fast:
+                packed = chunk.pack(*prompt, *writes[i], slots[i], i-start+first, n)
+            else:
+                idx = (rows[:, None], hs, slots[i, :, None])
+                base = tuple(x.index_put(idx, t) for x, t in zip(base, writes[i], strict=True))
+                packed = tuple(torch.cat((p, x[:, :, :n].flatten(2, 3)), 2)
+                               for p, x in zip(prompt, base, strict=True))
+            outputs.extend(packed)
+            upstream.extend(grads[i])
+        if fast:
+            base = chunk.materialize()
+            outputs.append(chunk.dep)
+            upstream.append(torch.zeros_like(chunk.dep))
+        result.extend(x.detach() for x in outputs[:2*(stop-start)])
+        base = tuple(x.detach() for x in base)
+        result.extend(base)
+        args = [t for pair in writes[start:stop] for t in pair]
+        if start == 0:
+            args = [*prompt, *args]
+        if repeat:
+            # A prefix-only loss starts backward before the last write.
+            previous = slice(2*(stop-start-2), 2*(stop-start-1))
+            partial = torch.autograd.grad(outputs[previous], args, upstream[previous],
+                                          retain_graph=True, allow_unused=True)
+            result.extend(x for x in partial if x is not None)
+        result.extend(torch.autograd.grad(outputs, args, upstream))
+        if fast:
+            assert not chunk.bwd_tasks
+        prompt = tuple(p.detach() for p in prompt)
+    return result
+
+
+def _assert_kv_equal(actual, expected):
+    for a, e in zip(actual, expected, strict=True):
+        torch.testing.assert_close(a, e, atol=0, rtol=0)
+
+
+@pytest.mark.skipif(not _GPU or not g._sm103(torch.device("cuda")), reason="SM103 required")
+@pytest.mark.parametrize("b", [1, 2, 4])
+def test_g65_kv_cuda_chunks_and_graph(b):
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        problem = _kv_problem("cuda", b, torch.bfloat16, 64)
+        expected = _kv_run(problem, 16, fast=False)
+        with g._CaptureDispatch():
+            warm = _kv_run(problem, 16, fast=True)
+        _assert_kv_equal(warm, expected)
+        assert {row["kernel"] for row in g.audit_sm103a()} == g._KV_KERNELS
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream), g._CaptureDispatch():
+            actual = _kv_run(problem, 16, fast=True)
+        prompt, writes, slots, grads = problem
+        for period in (None, 3, 7):
+            if period is not None:
+                with torch.no_grad():
+                    for tensor in (*prompt, *[x for pair in writes + grads for x in pair]):
+                        tensor.normal_()
+                    time = torch.arange(len(writes)-1, device=slots.device)[:, None]
+                    rows = torch.arange(b, device=slots.device)
+                    slots[1:].copy_(((time + rows) % period != 0).long().cumsum(0) % 15)
+                expected = _kv_run(problem, 16, fast=False)
+            graph.replay()
+            _assert_kv_equal(actual, expected)
+    torch.cuda.current_stream().wait_stream(stream)
+
+
+def _check_kv_rollout_boundary():
+    # Exercise dispatch and detach with CPU storage under the Triton interpreter.
+    stream = g._Rollout(tiny().train())
+    prompt, writes, slots, _ = _kv_problem("cpu", 2, torch.float32, 5, heads=1, lk=2, d=4)
+    stream.rows = torch.arange(2)
+    stream._kv_heads[1] = torch.arange(1)
+    stream.kv[0] = (*prompt, None, None)
+    expected = tuple(t.new_zeros(2, 1, 15, 2, 4) for t in prompt)
+    with patch.object(g, "_sm103", return_value=True):
+        for i, (kh, vh) in enumerate(writes):
+            stream.step_idx = i+1
+            stream._chunk_len, stream._chunk_tick = ((3, i+1) if i < 2 else (2, i-2))
+            if i == 4:
+                stream._chunk_len, stream._chunk_tick = 33, 0
+            stream.slot = slots[i]
+            with patch.object(torch.Tensor, "is_cuda", property(lambda t: t is kh)), torch.set_grad_enabled(i != 3):
+                packed = stream._pack_kv(0, kh, vh)
+            assert bool(stream._kv_chunks) == (i < 3)
+            for t, p, x, y in zip(expected, prompt, (kh, vh), packed, strict=True):
+                t[stream.rows, :, slots[i]] = x.detach()
+                assert torch.equal(y, torch.cat((p, t[:, :, :i+1].flatten(2, 3)), 2))
+            if i in (1, 3, 4):
+                stream.detach()
+                assert not stream._kv_chunks
+                assert all(not t.requires_grad for t in stream.kv[0])
+                _assert_kv_equal(stream.kv[0][2:], expected)
+    stream.close()
+
+
+def _check_kv_nested_and_pruned():
+    prompt, writes, _, _ = _kv_problem("cpu", 1, torch.float32, 2, heads=1, lk=2, d=4)
+    chunk = g._KVChunk(None, None, writes[0][0], 2, 0)
+    first = chunk.pack(*prompt, *writes[0], torch.tensor([0]), 0, 1)
+    last = chunk.pack(*prompt, *writes[1], torch.tensor([1]), 1, 2)
+    aux = 3 * first[0].sum() + 5 * first[1].sum()
+    loss = last[0].sum() + 2 * last[1].sum()
+    expected = tuple(torch.full_like(t, i+1) for i, t in enumerate(writes[1]))
+    _assert_kv_equal(torch.autograd.grad(loss, writes[1], retain_graph=True), expected)
+    assert not chunk.bwd_tasks
+
+    def abort(grads):
+        raise RuntimeError("aborted backward")
+
+    with first[0].grad_fn.register_prehook(abort), pytest.raises(RuntimeError, match="aborted backward"):
+        torch.autograd.grad(loss, writes[0], retain_graph=True)
+    assert not chunk.bwd_tasks
+    nested = []
+
+    def reenter(grads):
+        handle.remove()
+        outer = torch._C._current_graph_task_id()
+        assert set(chunk.bwd_tasks) == {outer}
+        nested.extend(torch.autograd.grad(aux, writes[0], retain_graph=True))
+        assert set(chunk.bwd_tasks) == {outer}
+
+    handle = first[0].grad_fn.register_prehook(reenter)
+    _assert_kv_equal(torch.autograd.grad(loss, writes[0]), expected)
+    _assert_kv_equal(nested, [torch.full_like(t, v) for t, v in zip(writes[0], (3, 5), strict=True)])
+    assert not chunk.bwd_tasks
+
+
+def _check_kv_grad_transition():
+    for evaluation, strided in ((True, False), (False, True), (True, True)):
+        stream = g._Rollout(tiny().train())
+        prompt, writes, _, _ = _kv_problem("cpu", 1, torch.float32, 2, heads=1, lk=2, d=4)
+        stream.kv[0] = (*prompt, None, None)
+        stream.step_idx, stream._chunk_len, stream._chunk_tick = 1, 2, 0
+        stream.slot = torch.tensor([0])
+        with patch.object(g, "_sm103", return_value=True), patch.object(torch.Tensor, "is_cuda", True):
+            stream._pack_kv(0, *writes[0])
+            stream.step_idx, stream._chunk_tick = 2, 1
+            stream.slot = torch.tensor([1])
+            stream.model.train(not evaluation)
+            with pytest.raises(RuntimeError, match="cannot switch KV"):
+                stream._pack_kv(0, *[x.double() for x in writes[1]])
+            if strided:
+                def view(x):
+                    return x.transpose(-1, -2).contiguous().transpose(-1, -2)
+                stream.kv[0] = (*map(view, prompt), None, None)
+                pair = tuple(map(view, writes[1]))
+            else:
+                pair = writes[1]
+            packed = stream._pack_kv(0, *pair)
+        ref = [torch.cat(parts, 2) for parts in zip(prompt, *writes, strict=True)]
+        _assert_kv_equal(packed, ref)
+        args = (*prompt, *writes[0], *writes[1])
+        upstream = [torch.randn_like(t) for t in packed]
+        _assert_kv_equal(torch.autograd.grad(packed, args, upstream), torch.autograd.grad(ref, args, upstream))
+        stream.close()
+
+
+def _check_kv_owner_bounds():
+    # Row 1 is a canary. An unguarded row-0 owner == T would read or
+    # accumulate gradients into row 1, still inside the test allocation.
+    x = torch.full((2, 1, 1, 4), 7., requires_grad=True)
+    base = torch.ones(2, 1, 15, 1, 4)
+    chunk = g._KVChunk(base, base, x, 1, 0)
+    chunk.owner[0, 0] = 1
+    k, v = chunk.pack(x.detach(), x.detach(), x, x, torch.ones(2, dtype=torch.long), 0, 2)
+    for packed, materialized in zip((k, v), chunk.materialize(), strict=True):
+        assert not packed[0, :, 1].count_nonzero() and not materialized[0, :, 0].count_nonzero()
+        assert packed[1, :, 1].eq(1).all() and materialized[1, :, 0].eq(1).all()
+    (k[:, :, 1].sum() + v[:, :, 1].sum()).backward()
+    assert x.grad is not None and not x.grad.count_nonzero()
+
+
+def test_g65_rollout_kernels_cpu_interpreter():
+    script = """
+from contextlib import nullcontext
+from gb300_speedup_lab.walnut_h4k4_lab.tests import test_g65_pr2i_g62_stage3_train_accel_sm103 as test
+g, torch = test.g, test.torch
+torch.random.default_generator.manual_seed(65)
+g._remember = lambda _: None
+torch.cuda.device = lambda _: nullcontext()
+for mask in range(1, 32):
+    test._check_short3("cpu", 2, 9, 5, 11, torch.float32, bool(mask & 16), mask=mask)
+for mask in range(1, 8):
+    test._check_outer("cpu", 2, 32, 3, 5, torch.float32, mask=mask)
+test._check_outer("cpu", 2, 32, 3, 5, torch.float16)
+problem = test._kv_problem("cpu", 2, torch.float32, 9, heads=1, lk=2, d=4)
+with g._CaptureDispatch():
+    actual = test._kv_run(problem, 5, fast=True, repeat=True, first=1)
+expected = test._kv_run(problem, 5, fast=False, repeat=True, first=1)
+test._assert_kv_equal(actual, expected)
+test._check_kv_rollout_boundary()
+test._check_kv_nested_and_pruned()
+test._check_kv_grad_transition()
+test._check_kv_owner_bounds()
+assert not torch.cuda.is_initialized()
+"""
+    subprocess.run([sys.executable, "-B", "-c", script], check=True, timeout=90,
+                   env=dict(os.environ, PYTHONPATH=os.pathsep.join([str(_SRC), *sys.path]),
+                            TRITON_INTERPRET="1", CUDA_VISIBLE_DEVICES="", G65_TEST_DEVICE="cpu"))
+
+
 def _offline_hring_audit():
     from triton.backends.compiler import GPUTarget
     from triton.compiler import ASTSource
@@ -1201,7 +1690,6 @@ def _offline_hring_audit():
 
 
 def test_g65_hring_tuple_tconv_parity_and_spills(monkeypatch, tmp_path):
-    monkeypatch.setattr(g, "_PTX", {})
     monkeypatch.setenv("TRITON_CACHE_DIR", str(tmp_path))
     device = torch.device("cuda" if _GPU else "cpu")
     c = 7
@@ -1630,6 +2118,64 @@ def _synthetic_section(world, path, limits):
     return dict(**binding, cases=cases, warmup=warmup, iters=iters, max_mbs=g._rollup(cases))
 
 
+def _kernel_audit(names):
+    stats = dict(registers=1, stack_B=0, spill_loads_B=0, spill_stores_B=0)
+    return [dict(kernel=k, atomics=0, div64=0, pred_barriers=0, target="sm_103a",
+                 by_mode=dict.fromkeys(("O3", "RA2", "RUL2"), stats)) for k in sorted(names)]
+
+
+def test_g65_rollout_exact_replica_sync():
+    from types import SimpleNamespace
+    model = torch.nn.Linear(2, 1, bias=False)
+    bridge = SimpleNamespace(trainable=model)
+    with patch.object(dist, "broadcast"), patch.object(dist, "all_reduce") as reduce:
+        assert g._sync_max_abs(bridge) == 0.
+        assert reduce.call_args.kwargs["op"] == dist.ReduceOp.MAX
+        for diff in (1e-8, math.inf, math.nan):
+            reduce.side_effect = lambda delta, op: delta.fill_(diff)
+            with pytest.raises(RuntimeError, match="replicas diverged"):
+                g._sync_max_abs(bridge)
+
+
+def test_g65_rollout_exact_gradient_sync():
+    model = torch.nn.Linear(2, 1)
+    model.weight.grad = torch.tensor([[3., 4.]])
+    remote = torch.tensor([3., 4.])
+    presence = torch.tensor([1, 0], dtype=torch.int32)
+
+    def reduce(value, op):
+        other = presence if value.dtype == torch.int32 else remote
+        combine = {dist.ReduceOp.MIN: torch.minimum, dist.ReduceOp.MAX: torch.maximum}[op]
+        value.copy_(combine(value, other))
+
+    with patch.object(dist, "all_reduce", side_effect=reduce):
+        assert g._grad_sync_max_abs(model) == 0.
+        presence[1] = 1
+        with pytest.raises(RuntimeError, match="presence"):
+            g._grad_sync_max_abs(model)
+        presence[1] = 0
+        remote = remote.flip(0)  # Equal norm, different gradient.
+        with pytest.raises(RuntimeError, match="gradients diverged"):
+            g._grad_sync_max_abs(model)
+        assert torch.equal(model.weight.grad, torch.tensor([[3., 4.]]))
+        for bad in (math.inf, math.nan):
+            model.weight.grad.fill_(bad)
+            remote.fill_(bad)
+            with pytest.raises(RuntimeError, match="gradients diverged"):
+                g._grad_sync_max_abs(model)
+
+
+def test_g65_rollout_kernel_evidence():
+    all_names = g._KL_KERNELS | g._ROLLOUT_KERNELS
+    assert g._valid_kernel_set(all_names | {"_g65_repair_counts"})
+    assert not g._valid_kernel_set(all_names | {"unexpected"})
+    assert g._valid_kernel_set(g._KL_KERNELS, rollout=False)
+    assert not g._valid_kernel_set(g._KL_KERNELS)
+    for missing in all_names:
+        with pytest.raises(RuntimeError, match="missing kernel audit"):
+            g._validate_kernel_audit(_kernel_audit(all_names - {missing}))
+
+
 def _rollout_section(binding, frames, *, ddp=True, samples=g._MIN_ITERS):
     warmup = (g._ddp_warmup_steps(frames//16) if ddp else g._SINGLE_WARMUP) + 1
     cases = {}
@@ -1643,10 +2189,10 @@ def _rollout_section(binding, frames, *, ddp=True, samples=g._MIN_ITERS):
             ranks.append(dict(**binding, hw=size, frames=frames, mbs=mbs, objects=2, warmup=warmup,
                 iters=samples, step_ms=[ms]*samples, ms_per_step=ms, peak_vram_gib=210., engines=engines,
                 options={"rollout_chunks": frames//16}, hard_gt_only=False, backend="nccl", world_size=2,
-                rank=rank, hostname=host, gpu_index=1, gpu="GB300",
+                rank=rank, hostname=host, gpu_index=1, gpu="GB300", sync_max_abs=0., grad_sync_max_abs=0.,
                 metrics=[dict(dict.fromkeys(g._FIELDS, 1.), step_vetoed=0) for _ in range(warmup+samples)]))
         cases[f"{size}:{frames}"] = dict(ranks=ranks) if ddp else ranks[0]
-    return dict(**binding, cases=cases)
+    return dict(**binding, cases=cases, audit_sm103a=_kernel_audit(g._KL_KERNELS | g._ROLLOUT_KERNELS))
 
 
 def test_rollout_metrics_require_exact_dict_without_reading_spoofed_class():
@@ -1700,6 +2246,13 @@ def test_rollout_rank_evidence(frames):
     for case in section["cases"].values():
         ranks = case["ranks"]
         row = ranks[1]
+        for field in ("sync_max_abs", "grad_sync_max_abs"):
+            with patch.dict(row), pytest.raises(RuntimeError, match="rollout"):
+                del row[field]
+                validate(section, frames, binding)
+            for delta in (None, False, 1e-12, float("nan"), float("inf")):
+                with patch.dict(row, {field: delta}), pytest.raises(RuntimeError, match="rollout"):
+                    validate(section, frames, binding)
         for name in ("train_captures", "stem_calls", "prefix_calls"):
             with patch.dict(row["engines"]), pytest.raises(RuntimeError, match="rollout"):
                 del row["engines"][name]
@@ -1740,6 +2293,7 @@ def test_rollout_ddp_cli_saves_both_ranks(frames):
         stub(g.g62, "load_pr2i_frozen_soup_teacher")
         stub(g, "_student_binding", return_value=binding)
         stub(g, "_rollout_benchmark", return_value=section["cases"])
+        stub(g, "audit_sm103a", return_value=section["audit_sm103a"])
         save = stub(g, "_save_section")
         g.main()
         save.assert_called_once_with(f"rollout_{frames}", section, hashes)
@@ -1776,9 +2330,7 @@ def test_validate_rejects_consistent_seven_byte_non_s2_report(tmp_path):
     smoke = dict(**binding, graph_breaks=0, accelerated=True, unique_graphs=len(g._REGIONS), steps=2,
                  engines=dict(stair_fallback=0), causality=dict(t7=probe, t15=probe),
                  export=dict(extra_tensors=0, bitwise_max_abs=0., build_vos_model_strict=True, eval_vos_streaming_strict=True))
-    stats = dict(registers=1, stack_B=0, spill_loads_B=0, spill_stores_B=0)
-    audit = [dict(kernel=k, atomics=0, div64=0, pred_barriers=0, target="sm_103a",
-                  by_mode=dict.fromkeys(("O3", "RA2", "RUL2"), stats)) for k in ("_g65_kl_fwd", "_g65_kl_bwd")]
+    audit = _kernel_audit(g._KL_KERNELS)
     bench = _synthetic_section(1, path, {})
     bench.update(gpu_index=1, capability=[10, 3], gpu="GB300", smoke=dict.fromkeys(g._MODES, smoke), audit_sm103a=audit,
                  compile_scope=dict(backend="inductor", mode="default", dynamic=False, fullgraph=True,
@@ -1796,6 +2348,8 @@ def test_validate_rejects_consistent_seven_byte_non_s2_report(tmp_path):
         # Prove the rest of the report passes when the fixture digest is the expected one.
         with patch.object(g, "_S2_STUDENT_SHA256", digest):
             assert g._validate(report) is report
+            with patch.dict(report["rollout_64"], audit_sm103a=audit), pytest.raises(RuntimeError, match="kernel audit"):
+                g._validate(report)
             with patch.dict(cases["512:64"]["ranks"][1]["metrics"][0], step_vetoed=1), pytest.raises(RuntimeError, match="rollout"):
                 g._validate(report)
         with pytest.raises(RuntimeError, match="unexpected S2 student_ckpt_sha256"):
@@ -2216,7 +2770,7 @@ def test_rollout_s2_ablation_gradients_and_export():
         assert restored._gdn2_accepts_occ_freeze and restored._gdn2_qkv_accepts_occ_freeze
         assert restored.mixer.occ_freeze_scale is scale
     assert not restored._gdn2_accepts_occ_freeze and not restored._gdn2_qkv_accepts_occ_freeze
-    g._restore_ablation(exported, exported.state_dict(), "")
+    exported.load_state_dict(exported.state_dict())
     assert restored._gdn2_accepts_occ_freeze and restored._gdn2_qkv_accepts_occ_freeze
 
 
@@ -2321,6 +2875,1041 @@ def test_q4_two_rank_sparse_global_denominators():
                 grads.append(grad(bridge.q4, valid[rank:rank+1]))
     assert torch.equal(torch.cat(grads) / 2, expected)
     assert torch.equal(expected[valid][:, 0][1:2], torch.tensor([-.03125]))
+
+
+@torch.no_grad()
+def test_u1_rope_dustbin_export_and_checkpoint_roundtrip(tmp_path):
+    raw = tiny()
+    native = raw.state_dict()
+    frames, prompt, _ = g.g62.procedural_batch(1, 64, 1, seed=78)
+    with g.build_g65_stage3_train_accel_bridge(
+            ProbeTeacher(), raw, u1_ref_hw=(64, 64), scale_norm_dustbin=True, dustbin_ref_tokens=4096) as bridge:
+        raw.blocks[0].mixer.set_fov_norm_rope(False, ref_hw=(32, 48))
+        raw.anchor_cv_in.dustbin_ref_tokens = 256
+        rope = dict(fov_norm_rope=True, rope_ref_hw=[64, 64], overrides={
+            "blocks.0.mixer": dict(fov_norm_rope=False, rope_ref_hw=[32, 48])})
+        dust = dict(scale_norm_dustbin=True, dustbin_ref_tokens=4096, overrides={
+            "anchor_cv_in": dict(scale_norm_dustbin=True, dustbin_ref_tokens=256)})
+        assert raw.state_dict()._metadata[""]["g65_u1_rope"] == rope
+        aux = bridge.state_dict_with_aux()
+        raw.blocks[0].mixer.set_fov_norm_rope(True, ref_hw=(64, 64))
+        bridge.load_state_dict_with_aux(aux)
+        assert g.g63b._u1_rope_policy(raw) == rope
+        bare = tiny()
+        g.g63b._restore_dustbin(bare, dust)
+        with pytest.raises(ValueError, match="u1_rope"):
+            bridge.export_clean_student(bare=bare)
+        expected = raw.eval()(frames, prompt, return_aux=False)["mask_logits"]
+        active = bridge.export_clean_student()
+    path = tmp_path / "policies.pt"
+    for clean in (active, bridge.export_clean_student()):
+        state = clean.state_dict()
+        assert state.keys() == native.keys()
+        assert g.g63b._checkpoint_u1_rope({}, state) == rope
+        assert g.g63b._checkpoint_dustbin({}, state) == dust
+        assert all(torch.equal(value, native[name]) for name, value in state.items())
+        assert torch.equal(clean(frames, prompt, return_aux=False)["mask_logits"], expected)
+    for payload in (state, dict(model_state_dict=dict(state), u1_rope_policy=rope, dustbin_policy=dust)):
+        torch.save(payload, path)
+        restored = g._load_student(tiny(), path)
+        assert g.g63b._u1_rope_policy(restored) == rope
+        assert g.g63b._dustbin_policy(restored) == dust
+        assert torch.equal(restored.eval()(frames, prompt, return_aux=False)["mask_logits"], expected)
+    for key, conflict in (("u1_rope", dict(rope, rope_ref_hw=[48, 48])),
+                          ("dustbin", dict(dust, dustbin_ref_tokens=1024))):
+        torch.save(dict(model_state_dict=state, **{key + "_policy": conflict}), path)
+        with pytest.raises(ValueError, match="conflicting checkpoint " + key):
+            g._load_student(tiny(), path)
+
+
+@torch.no_grad()
+def test_u1_rope_dustbin_lease_and_legacy_checkpoint(tmp_path):
+    raw = tiny()
+    raw.blocks[0].mixer._rope_ref_hw = None
+    raw.blocks[1].mixer.set_fov_norm_rope(True, ref_hw=(48, 32))
+    raw.anchor_cv_in.dustbin_ref_tokens = 256
+    rope, dust = g.g63b._u1_rope_policy(raw), g.g63b._dustbin_policy(raw)
+    frames, prompt, _ = g.g62.procedural_batch(1, 64, 1, seed=78)
+    expected = raw.eval()(frames, prompt, return_aux=False)["mask_logits"]
+    path = tmp_path / "legacy.pt"
+    torch.save(raw.state_dict(), path)
+    with patch.object(g.g63b, "apply_u1_rope_and_dustbin_policy") as apply, \
+            patch.object(g.g63b, "_restore_u1_rope") as restore, patch.object(g.g63b, "_restore_dustbin") as apply_dust:
+        g._load_student(raw, path)
+        with g.install_g65_stage3_train_accel(ProbeTeacher(), raw.train()):
+            pass
+        apply.assert_not_called()
+        restore.assert_not_called()
+        apply_dust.assert_not_called()
+    assert torch.equal(raw.eval()(frames, prompt, return_aux=False)["mask_logits"], expected)
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), raw.train(), u1_ref_hw=(64, 64), dustbin_ref_tokens=4096):
+        assert g.g63b._u1_rope_policy(raw) == dict(fov_norm_rope=True, rope_ref_hw=[64, 64])
+        assert g.g63b._dustbin_policy(raw) == dict(scale_norm_dustbin=True, dustbin_ref_tokens=4096)
+    assert g.g63b._u1_rope_policy(raw) == rope
+    assert raw.blocks[0].mixer._rope_ref_hw is None and not hasattr(raw, "_g63b_u1_base")
+    assert g.g63b._dustbin_policy(raw) == dust
+    assert torch.equal(raw.eval()(frames, prompt, return_aux=False)["mask_logits"], expected)
+
+
+def _policy_hooks(raw):
+    return tuple(tuple(registry) for registry in
+                 (raw._state_dict_hooks, raw._load_state_dict_pre_hooks, raw._load_state_dict_post_hooks))
+
+
+def _policies(raw):
+    return g.g63b._dustbin_policy(raw), g.g63b._u1_rope_policy(raw)
+
+
+@pytest.mark.parametrize("external", [False, True])
+def test_g65_aux_policy_default_resume_resave(external):
+    def student():
+        return g.g63b._student(torch.device("cpu"), 64) if external else tiny()
+
+    raw = student()
+    hooks = _policy_hooks(raw)
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), raw, u1_ref_hw=(64, 48),
+                                          dustbin_ref_tokens=4096) as bridge:
+        next(g.g63b._rope_mixers(raw))[1].set_fov_norm_rope(False, ref_hw=(48, 32))
+        raw.anchor_cv_in.dustbin_ref_tokens = 256
+        dust, rope = _policies(raw)
+        assert "overrides" in dust and "overrides" in rope
+        state = bridge.state_dict_with_aux()
+    assert _policy_hooks(raw) == hooks
+    for _ in range(2):
+        raw = student()
+        hooks = _policy_hooks(raw)
+        with g.install_g65_stage3_train_accel(ProbeTeacher(), raw) as resumed:
+            resumed.load_state_dict_with_aux(state)
+            assert _policies(raw) == (dust, rope)
+            state = resumed.state_dict_with_aux()
+            assert state._metadata["student"]["g65_dustbin"] == dust
+            assert state._metadata["student"]["g65_u1_rope"] == rope
+            resumed.load_state_dict_with_aux(dict(state))
+            assert _policies(raw) == (dust, rope)
+        assert _policy_hooks(raw) == hooks
+
+
+@pytest.mark.parametrize("first_closes_first", [False, True])
+@pytest.mark.parametrize("explicit", [False, True])
+def test_g65_policy_overlap(first_closes_first, explicit):
+    teacher, raw = ProbeTeacher(), tiny()
+    raw.blocks[1].mixer.set_fov_norm_rope(False, ref_hw=(48, 32))
+    raw.anchor_cv_in.dustbin_ref_tokens = 256
+    initial, hooks = _policies(raw), _policy_hooks(raw)
+    options = dict(u1_ref_hw=(64, 64), dustbin_ref_tokens=4096)
+    with ExitStack() as stack:
+        a = stack.enter_context(g.install_g65_stage3_train_accel(teacher, raw, **options))
+        active, installed = _policies(raw), _policy_hooks(raw)
+        load = raw.load_state_dict
+        for conflict in (dict(u1_ref_hw=(48, 48)), dict(dustbin_ref_tokens=2048), dict(scale_norm_dustbin=False)):
+            with patch.object(g, "_init_bridge") as init, pytest.raises(RuntimeError, match="conflicting active"):
+                g.install_g65_stage3_train_accel(teacher, raw, **conflict)
+            init.assert_not_called()
+            assert (_policies(raw), _policy_hooks(raw)) == (active, installed)
+        with patch.object(g.g63b, "apply_u1_rope_and_dustbin_policy") as apply:
+            b = stack.enter_context(g.install_g65_stage3_train_accel(teacher, raw, **(options if explicit else {})))
+            apply.assert_not_called()
+        assert _policy_hooks(raw) == installed
+        first, last = (a, b) if first_closes_first else (b, a)
+        first.close()
+        first.close()
+        assert last.active and (_policies(raw), _policy_hooks(raw)) == (active, installed)
+        assert raw.load_state_dict is load
+        assert last.state_dict_with_aux()._metadata["student"]["g65_u1_rope"] == active[1]
+    assert (_policies(raw), _policy_hooks(raw)) == (initial, hooks)
+    assert "load_state_dict" not in vars(raw) and "_g65_native_load" not in vars(raw)
+    assert not hasattr(raw, "_g63b_u1_base") and id(raw) not in g._POLICY_LEASES
+
+
+@pytest.mark.parametrize("aux", [False, True])
+def test_g65_policy_overlap_checkpoint_guard(aux):
+    teacher, raw = ProbeTeacher(), tiny()
+    with g.install_g65_stage3_train_accel(teacher, raw, u1_ref_hw=(64, 64), dustbin_ref_tokens=4096) as a:
+        lease = g._POLICY_LEASES[id(raw)]
+        active = _policies(raw)
+        assert lease.effective_policy == active
+        with g.install_g65_stage3_train_accel(teacher, raw) as b:
+            state = b.state_dict_with_aux() if aux else raw.state_dict()
+            metadata = state._metadata["student" if aux else ""]
+            load = b.load_state_dict_with_aux if aux else raw.load_state_dict
+            load(state)
+            for key, replacement in (("g65_u1_rope", dict(fov_norm_rope=True, rope_ref_hw=[48, 48])),
+                                     ("g65_dustbin", dict(scale_norm_dustbin=True, dustbin_ref_tokens=2048))):
+                with patch.dict(metadata, {key: replacement}), patch.object(g.g63b, "_restore_dustbin") as restore:
+                    with pytest.raises(RuntimeError, match="cannot change student policy via checkpoint load"):
+                        load(state)
+                    with pytest.raises(RuntimeError, match="policy- or ablation-changing load"):
+                        g._restore_ablation(raw, state, "student." if aux else "", metadata)
+                    restore.assert_not_called()
+                    assert _policies(raw) == lease.effective_policy == active
+        metadata.update(g65_u1_rope=dict(fov_norm_rope=True, rope_ref_hw=[48, 48]),
+                        g65_dustbin=dict(scale_norm_dustbin=True, dustbin_ref_tokens=2048))
+        (a.load_state_dict_with_aux if aux else raw.load_state_dict)(state)
+        assert _policies(raw) == lease.effective_policy == (metadata["g65_dustbin"], metadata["g65_u1_rope"])
+        with g.install_g65_stage3_train_accel(teacher, raw, u1_ref_hw=(48, 48), dustbin_ref_tokens=2048):
+            assert len(lease.owners) == 2
+
+
+@pytest.mark.parametrize("first_closes_first", [False, True])
+def test_g65_shared_mutations_close_order(first_closes_first):
+    teacher, raw = ProbeTeacher(), g._student(torch.device("cpu"), 64)
+    block, qm = raw.blocks[5], raw.qm_refiner
+    weights = [m.weight for m in raw.stem.modules() if isinstance(m, torch.nn.Conv2d)]
+
+    def layout():
+        return raw.stem._channels_last_input, [(w.stride(), w.data_ptr()) for w in weights]
+
+    native = layout()
+    flags = block._gdn2_accepts_occ_freeze, block._gdn2_qkv_accepts_occ_freeze
+    options = dict(qm_absent_null_sink=True, gdn2_l5_soft_occ_freeze=True, rollout_chunks=3, cuda_graph=False,
+                   gdn2_l5_occ_freeze_init_bias=2., qm_absent_null_sink_lr_scale=7.)
+    with ExitStack() as stack, patch.object(g, "_sm103", return_value=True) as sm103:
+        a = stack.enter_context(g.install_g65_stage3_train_accel(teacher, raw, **options))
+        installed = layout()
+        assert installed != native and installed[0]
+        assert all(w.is_contiguous(memory_format=torch.channels_last) for w in weights)
+        params = [raw.get_parameter(k) for k in g._ABLATION_KEYS]
+        attention = qm._cross_attn
+        for change in (dict(qm_absent_null_sink=False), dict(gdn2_l5_soft_occ_freeze=False),
+                       dict(gdn2_l5_occ_freeze_init_bias=3.), dict(qm_absent_null_sink_lr_scale=9.), {}):
+            sm103.return_value = bool(change)
+            with pytest.raises(RuntimeError, match="conflicting active"):
+                g.install_g65_stage3_train_accel(teacher, raw, **(options | change))
+            assert layout() == installed and qm._cross_attn is attention
+        sm103.return_value = True
+        b = stack.enter_context(g.install_g65_stage3_train_accel(teacher, raw, **options))
+        first, last = (a, b) if first_closes_first else (b, a)
+        first.close()
+        assert last.active and layout() == installed
+        assert qm._cross_attn is attention and attention.__func__ is g._sink_attention
+        assert block.mixer.use_occ_freeze and block._gdn2_accepts_occ_freeze and block._gdn2_qkv_accepts_occ_freeze
+        assert all(raw.get_parameter(k) is p for k, p in zip(g._ABLATION_KEYS, params, strict=True))
+        state = last.state_dict_with_aux()
+        assert all("student." + k in state for k in g._ABLATION_KEYS)
+    assert layout() == native
+    assert "_cross_attn" not in vars(qm) and not hasattr(qm, "absent_null_sink")
+    assert not block.mixer.use_occ_freeze and all(getattr(block.mixer, k) is None for k in g._FREEZE_NAMES)
+    assert (block._gdn2_accepts_occ_freeze, block._gdn2_qkv_accepts_occ_freeze) == flags
+    for bridge in (a, b):
+        state = bridge.state_dict_with_aux()
+        assert state._metadata["student"]["qm_absent_null_sink_lr_scale"] == 7.
+        assert all("student." + k in state for k in g._ABLATION_KEYS)
+
+
+@pytest.mark.parametrize("first_closes_first", [False, True])
+def test_g65_shared_ddp_hooks(first_closes_first, ablation_process_group):
+    teacher, raw = ProbeTeacher(), tiny()
+    student = g.DDP(raw)
+    initial = g._hook_snapshot((raw,))
+    with ExitStack() as stack:
+        def install():
+            return stack.enter_context(g.install_g65_stage3_train_accel(teacher, student, rollout_chunks=3))
+
+        a = install()
+        hooks = g._hook_snapshot((raw,))
+        assert hooks[2] != initial[2]
+        b = install()
+        assert g._hook_snapshot((raw,)) == hooks
+        first, last = (a, b) if first_closes_first else (b, a)
+        first.close()
+        assert g._hook_snapshot((raw,)) == hooks
+        assert not last._has_user_hooks()
+    assert g._hook_snapshot((raw,)) == initial
+
+
+@pytest.mark.parametrize("first_closes_first", [False, True])
+def test_g65_accelerated_ddp_logger_overlap(first_closes_first, ablation_process_group):
+    from gb300_speedup_lab.walnut_h4k4_lab import g29_128m_fp8_staircase_and_fast_teacher_v2_sm103 as g29
+
+    teacher, raw = ProbeTeacher(), tiny()
+    student = g.DDP(raw, static_graph=True)
+    native = student.logger
+    mixer = raw.blocks[0].mixer
+    attrs = [(getattr(raw, name), "forward") for name in g._DDP_REGIONS]
+    attrs.extend((mixer, name) for name in ("_inspect_causal_attn_mask", "_validate_v0_resid_layout"))
+    originals = [getattr(mod, name) for mod, name in attrs]
+    stream = object()
+    with ExitStack() as stack:
+        stack.enter_context(patch.object(g, "_sm103", return_value=True))
+        stack.enter_context(patch.object(g, "dist", wraps=dist)).get_backend.return_value = "nccl"
+        current = stack.enter_context(patch.object(torch.cuda, "current_stream", return_value=stream))
+        stack.enter_context(patch.object(torch.cuda, "default_stream", return_value=object()))
+        stack.enter_context(patch.object(g.g61, "install_pr2i_production_stack"))
+        install = stack.enter_context(patch.object(g29, "install_g29_student"))
+        stack.enter_context(patch.object(g.g63a, "_RGBWindows"))
+        compile_fn = stack.enter_context(patch.object(torch, "compile", side_effect=lambda f, **kw: f))
+        stack.enter_context(patch.object(g, "_capture_graph"))
+        a = stack.enter_context(g.install_g65_stage3_train_accel(teacher, student))
+        writer = a.writer_aux
+        assert isinstance(writer, g.DDP)
+        wrappers = student, writer
+        attrs.extend((wrapper, key) for wrapper in wrappers
+                     for key in ("logger", "_set_ddp_runtime_logging_sample_rate"))
+        installed = [vars(mod)[key] for mod, key in attrs]
+        assert all(isinstance(w.logger, g._GraphDDPLogger) for w in wrappers)
+        native_writer = writer.logger._logger
+        for change in (dict(compile_student=False), dict(cuda_graph=False), dict(use_fp8_staircase=True),
+                       dict(ddp_runtime_logging_sample_rate=37), {}):
+            current.return_value = stream if change else object()
+            with patch.object(g, "_init_bridge") as init, pytest.raises(RuntimeError, match="conflicting active"):
+                g.install_g65_stage3_train_accel(teacher, student, **change)
+            init.assert_not_called()
+        current.return_value = stream
+        student._set_ddp_runtime_logging_sample_rate(37)
+        with patch.object(g, "_init_bridge") as init, pytest.raises(RuntimeError, match="conflicting active"):
+            g.install_g65_stage3_train_accel(teacher, student)
+        init.assert_not_called()
+        student._set_ddp_runtime_logging_sample_rate(100)
+        b = stack.enter_context(g.install_g65_stage3_train_accel(teacher, student))
+        assert a.master is b.master and b.writer_aux is writer
+        assert install.call_count == 1 and compile_fn.call_count == len(g._DDP_REGIONS)
+        assert all(vars(mod)[key] is obj for (mod, key), obj in zip(attrs, installed, strict=True))
+        first, last = (a, b) if first_closes_first else (b, a)
+        first.close()
+        assert all(vars(mod)[key] is obj for (mod, key), obj in zip(attrs, installed, strict=True))
+        student._set_ddp_runtime_logging_sample_rate(37)
+        assert last.student.logger.sample_rate == 37 and last.writer_aux.logger.sample_rate == 100
+        with g._capture_training_graph(last, object()):
+            pass
+    assert student.logger is native and writer.logger is native_writer
+    assert all("_set_ddp_runtime_logging_sample_rate" not in vars(w) for w in wrappers)
+    for (mod, key), original in zip(attrs[:len(originals)], originals, strict=True):
+        assert key not in vars(mod) and getattr(mod, key) == original
+
+
+def test_g65_closed_policy_identity():
+    teacher, raw = ProbeTeacher(), tiny()
+
+    def check(bridge, expected):
+        meta = bridge.state_dict_with_aux()._metadata["student"]
+        assert (meta["g65_dustbin"], meta["g65_u1_rope"]) == expected
+        assert _policies(bridge.export_clean_student()) == expected
+
+    with g.install_g65_stage3_train_accel(teacher, raw) as a:
+        state = a.state_dict_with_aux()
+        state._metadata["student"].update(g65_dustbin=dict(scale_norm_dustbin=True, dustbin_ref_tokens=2048),
+                                          g65_u1_rope=dict(fov_norm_rope=True, rope_ref_hw=[48, 48]))
+        a.load_state_dict_with_aux(state)
+        resumed = _policies(raw)
+    with g.install_g65_stage3_train_accel(teacher, raw, u1_ref_hw=(64, 64), dustbin_ref_tokens=4096) as b:
+        explicit = _policies(raw)
+        assert resumed != explicit
+        with pytest.raises(RuntimeError, match="active G65 student lease owner"):
+            a.load_state_dict_with_aux(state)
+        assert _policies(raw) == g._POLICY_LEASES[id(raw)].effective_policy == explicit
+        check(a, resumed)
+        assert _policies(raw) == explicit
+    check(b, explicit)
+    assert _policies(raw) == resumed
+
+
+@pytest.mark.parametrize("aux", [False, True])
+def test_g65_policy_load_hook_serialization_deadlock(aux):
+    raw = tiny()
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), raw) as bridge, ThreadPoolExecutor(1) as pool:
+        locked = threading.Event()
+
+        def serialize():
+            with bridge._lease._lock:
+                locked.set()
+                return bridge.state_dict_with_aux()
+
+        def post_hook(*_):
+            other = pool.submit(serialize)
+            assert locked.wait(5), "loader held the bridge lock across a load hook"
+            # Bound the old lock cycle so a failure unwinds the loader before pool shutdown.
+            assert bridge._lease._lock.acquire(timeout=5), "checkpoint serialization deadlocked"
+            try:
+                local = bridge.state_dict_with_aux()
+            finally:
+                bridge._lease._lock.release()
+            assert local._metadata == other.result(timeout=5)._metadata
+
+        with raw.register_load_state_dict_post_hook(post_hook):
+            if aux:
+                bridge.load_state_dict_with_aux(bridge.state_dict_with_aux())
+            else:
+                raw.load_state_dict(raw.state_dict())
+
+
+def test_g65_sink_export_reg_hook_serialization_deadlock():
+    raw = g._student(torch.device("cpu"), 64)
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), raw, qm_absent_null_sink=True) as bridge, \
+            ThreadPoolExecutor(1) as pool:
+        locked = threading.Event()
+
+        def serialize():
+            with bridge._lease._lock:
+                locked.set()
+                return bridge.state_dict_with_aux()
+
+        def register(owner, name, param):
+            if name != "absent_null_sink":
+                return
+            other = pool.submit(serialize)
+            assert locked.wait(5), "export held the bridge lock during registration"
+            assert bridge._lease._lock.acquire(timeout=5), "registration and serialization deadlocked"
+            try:
+                local = bridge.state_dict_with_aux()
+            finally:
+                bridge._lease._lock.release()
+            assert local._metadata == other.result(timeout=5)._metadata
+
+        handle = torch.nn.modules.module.register_module_parameter_registration_hook(register)
+        try:
+            exported = bridge.export_clean_student()
+        finally:
+            handle.remove()
+        assert locked.is_set() and g.g63b._model_ablations(exported)["qm_absent_null_sink"]
+
+
+@pytest.mark.parametrize("rollback", [False, True])
+def test_g65_policy_rope_copy_reentrant_ownership(rollback):
+    teacher, raw = ProbeTeacher(), tiny()
+    with g.install_g65_stage3_train_accel(teacher, raw, u1_ref_hw=(32, 32)) as a:
+        lease = g._POLICY_LEASES[id(raw)]
+        before = _policies(raw)
+        state = raw.state_dict()
+        state._metadata[""]["g65_u1_rope"] = dict(fov_norm_rope=True, rope_ref_hw=[48, 48])
+        mixer = next(g.g63b._rope_mixers(raw))[1]
+        attempts = []
+
+        class Transition(torch.overrides.TorchFunctionMode):
+            def __torch_function__(self, func, types, args=(), kwargs=None):
+                if func is torch.Tensor.copy_ and args[0] is mixer._default_rope_cos:
+                    attempts.append(mixer._rope_ref_hw)
+                    error = "cannot transition student lease ownership during active policy commit/rollback"
+                    with pytest.raises(RuntimeError, match=error):
+                        a.close()
+                    with pytest.raises(RuntimeError, match=error):
+                        g.install_g65_stage3_train_accel(teacher, raw, u1_ref_hw=(64, 64))
+                return func(*args, **(kwargs or {}))
+
+        def fail():
+            raise RuntimeError("injected verification failure")
+
+        with Transition():
+            if rollback:
+                with pytest.raises(RuntimeError, match="injected verification failure"):
+                    g._load_with_policy(raw, "", state, True, verify=fail)
+            else:
+                raw.load_state_dict(state)
+        assert attempts == ([(48, 48), (32, 32)] if rollback else [(48, 48)])
+        expected = before if rollback else (before[0], state._metadata[""]["g65_u1_rope"])
+        assert a.active and lease.owners == {a}
+        assert _policies(raw) == lease.effective_policy == expected
+    with g.install_g65_stage3_train_accel(teacher, raw, u1_ref_hw=(64, 64)):
+        assert _policies(raw) == g._POLICY_LEASES[id(raw)].effective_policy
+        assert _policies(raw)[1] == dict(fov_norm_rope=True, rope_ref_hw=[64, 64])
+
+
+@pytest.mark.parametrize("table", ["_default_rope_cos", "_default_rope_sin"])
+@pytest.mark.parametrize("rollback", [False, True])
+def test_g65_rope_uncaught_transition_rollback(table, rollback):
+    raw = tiny()
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), raw, u1_ref_hw=(32, 32)) as bridge:
+        mixers = [m for _, m in g.g63b._rope_mixers(raw) if hasattr(m, table)]
+        before = [(m._default_rope_cos.clone(), m._default_rope_sin.clone(),
+                   m._default_rope_ref_hw, m._default_grid_thw) for m in mixers]
+        state = raw.state_dict()
+        state._metadata[""]["g65_u1_rope"] = dict(fov_norm_rope=True, rope_ref_hw=[48, 48])
+        target = getattr(mixers[-1], table)
+        attempts = []
+
+        class Reject(torch.overrides.TorchFunctionMode):
+            def __torch_function__(self, func, types, args=(), kwargs=None):
+                if func is torch.Tensor.copy_ and args[0] is target:
+                    attempts.append(mixers[-1]._rope_ref_hw)
+                    if len(attempts) == (2 if rollback else 1):
+                        bridge.close()
+                return func(*args, **(kwargs or {}))
+
+        def fail():
+            raise RuntimeError("verification failed")
+
+        with Reject(), pytest.raises(RuntimeError, match="cannot transition student lease ownership"):
+            g._load_with_policy(raw, "", state, True, verify=fail if rollback else None)
+        assert attempts == [(48, 48), (32, 32)]
+        assert bridge.active and _policies(raw) == g._POLICY_LEASES[id(raw)].effective_policy
+        for mixer, (cos, sin, ref, grid) in zip(mixers, before, strict=True):
+            assert torch.equal(mixer._default_rope_cos, cos)
+            assert torch.equal(mixer._default_rope_sin, sin)
+            assert (mixer._default_rope_ref_hw, mixer._default_grid_thw) == (ref, grid)
+
+
+def test_g65_policy_concurrent_serialization_during_commit_and_rollback():
+    raw = tiny()
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), raw, u1_ref_hw=(32, 32)) as bridge, \
+            ThreadPoolExecutor(1) as pool:
+        before = _policies(raw)
+        state = raw.state_dict()
+        state._metadata[""]["g65_u1_rope"] = dict(fov_norm_rope=True, rope_ref_hw=[48, 48])
+        mixers = [m for _, m in g.g63b._rope_mixers(raw) if hasattr(m, "_default_rope_cos")]
+        phases = []
+
+        class Serialize(torch.overrides.TorchFunctionMode):
+            def __torch_function__(self, func, types, args=(), kwargs=None):
+                if func is torch.Tensor.copy_ and any(args[0] is m._default_rope_cos for m in mixers):
+                    if mixers[0]._rope_ref_hw != mixers[-1]._rope_ref_hw:
+                        phases.append(mixers[0]._rope_ref_hw)
+                        for serialize in (bridge.state_dict_with_aux, bridge.export_clean_student):
+                            with pytest.raises(RuntimeError, match="cannot serialize student"):
+                                pool.submit(serialize).result(timeout=5)
+                return func(*args, **(kwargs or {}))
+
+        def fail():
+            assert phases
+            phases.clear()
+            raise RuntimeError("verification failed")
+
+        with Serialize(), pytest.raises(RuntimeError, match="verification failed"):
+            g._load_with_policy(raw, "", state, True, verify=fail)
+        assert phases
+        assert bridge.state_dict_with_aux()._metadata["student"]["g65_u1_rope"] == before[1]
+        assert _policies(bridge.export_clean_student()) == before
+
+
+def test_g65_retired_trainable_recursive_load():
+    teacher, raw = ProbeTeacher(), tiny()
+    with g.install_g65_stage3_train_accel(teacher, raw) as a:
+        outer = torch.nn.ModuleDict({"old": a.trainable})
+        state = outer.state_dict()
+        key = "old.student.stem.s2_in.conv.weight"
+        before = state[key].clone()
+        state[key] = before + 1
+    with g.install_g65_stage3_train_accel(teacher, raw) as b:
+        with pytest.raises(RuntimeError, match="cannot load state_dict through closed G65 bridge trainable root"):
+            outer.load_state_dict(state)
+        assert b.active and torch.equal(raw.stem.s2_in.conv.weight, before)
+
+
+@pytest.mark.parametrize("pre", [True, False])
+def test_g65_trainable_load_retired_by_hook(pre):
+    teacher, raw = ProbeTeacher(), tiny()
+    with g.install_g65_stage3_train_accel(teacher, raw) as a, g.install_g65_stage3_train_accel(teacher, raw) as b:
+        state = a.trainable.state_dict()
+        key = "student.stem.s2_in.conv.weight"
+        before = state[key].clone()
+        if pre:
+            state[key] = before + 1
+        register = a.trainable.register_load_state_dict_pre_hook if pre else a.trainable.register_load_state_dict_post_hook
+        with register(lambda *_: a.close()), pytest.raises(RuntimeError, match="active G65 student lease owner"):
+            a.trainable.load_state_dict(state)
+        assert b.active and not a.active and torch.equal(raw.stem.s2_in.conv.weight, before)
+
+
+def test_g65_retired_trainable_policy_load():
+    teacher, raw = ProbeTeacher(), tiny()
+    with g.install_g65_stage3_train_accel(teacher, raw, dustbin_ref_tokens=2048) as a:
+        state = a.trainable.state_dict()
+        saved = a.trainable.load_state_dict
+        state["writer_aux.extra"] = torch.zeros(1)
+    with g.install_g65_stage3_train_accel(teacher, raw, dustbin_ref_tokens=4096):
+        for load in (saved, a.trainable.load_state_dict):
+            with pytest.raises(RuntimeError, match="cannot load state_dict through closed G65 bridge trainable root"):
+                load(state)
+        assert _policies(raw) == g._POLICY_LEASES[id(raw)].effective_policy
+        assert _policies(raw)[0]["dustbin_ref_tokens"] == 4096
+
+
+@pytest.mark.parametrize("change", ["dustbin", "rope", "sink", "freeze"])
+def test_g65_outer_policy_load_missing_sibling(change):
+    raw = tiny()
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), raw, dustbin_ref_tokens=4096):
+        before = _policies(raw)
+        outer = torch.nn.ModuleDict({"student": raw, "sibling": torch.nn.Linear(2, 2)})
+        state = outer.state_dict()
+        del state["sibling.weight"]
+        meta = state._metadata["student"]
+        if change == "dustbin":
+            meta["g65_dustbin"]["dustbin_ref_tokens"] = 2048
+        elif change == "rope":
+            meta["g65_u1_rope"] = dict(fov_norm_rope=True, rope_ref_hw=[48, 48])
+        else:
+            for key in (g._ABLATION_KEYS[:1] if change == "sink" else g._ABLATION_KEYS[1:]):
+                state["student." + key] = torch.ones(())
+        with pytest.raises(RuntimeError, match="policy- or ablation-changing load"):
+            outer.load_state_dict(state)
+        assert _policies(raw) == g._POLICY_LEASES[id(raw)].effective_policy == before
+        assert before[0]["dustbin_ref_tokens"] == 4096
+
+
+def test_g65_outer_sink_scale_change():
+    raw = g._student(torch.device("cpu"), 64)
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), raw, qm_absent_null_sink=True):
+        outer = torch.nn.ModuleDict({"student": raw})
+        state = outer.state_dict()
+        state._metadata["student"]["qm_absent_null_sink_lr_scale"] = 25.
+        with pytest.raises(RuntimeError, match="policy- or ablation-changing load"):
+            outer.load_state_dict(state, strict=False)
+        assert g.g63b._sink_lr_scale(raw.qm_refiner) == g._POLICY_LEASES[id(raw)].sink_lr_scale == 1.
+
+
+def test_g65_outer_non_strict_native_keys():
+    raw = tiny()
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), raw):
+        outer = torch.nn.ModuleDict({"student": raw})
+        state = outer.state_dict()
+        key = "student.stem.s2_in.conv.weight"
+        del state[key]
+        state["student.extra"] = torch.ones(())
+        result = outer.load_state_dict(state, strict=False)
+        assert isinstance(result, torch.nn.modules.module._IncompatibleKeys)
+        assert result.missing_keys == [key] and result.unexpected_keys == ["student.extra"]
+        with pytest.raises(RuntimeError, match="Missing key"):
+            outer.load_state_dict(state, strict=True)
+
+
+def test_g65_ablation_verification_failure_rollback():
+    raw = g._student(torch.device("cpu"), 64)
+    qm, block, mixer = g.g63b._ablation_parts(raw)
+    mid = raw.mid_corr_block
+    initial = _policies(raw)
+    flags = g.g63b._model_ablations(raw)
+    slots = [(mod, dict(mod._parameters), dict(mod._buffers)) for mod in (qm, mixer)]
+    attrs = [(raw, "_g65_ablations"), (raw, "_g63b_u1_base"), (qm, "_cross_attn"),
+             (qm, "_g65_absent_null_sink_lr_scale"), (qm, "__getstate__"), (mid, "forward"),
+             (mid, "__getstate__"), (mixer, "use_occ_freeze"), (block, "_gdn2_accepts_occ_freeze"),
+             (block, "_gdn2_qkv_accepts_occ_freeze")]
+    missing = object()
+    before = [vars(obj).get(key, missing) for obj, key in attrs]
+    state = raw.state_dict()
+    state.update(zip(g._ABLATION_KEYS, (torch.ones(qm.d_q), torch.ones(()), torch.tensor(3.49)), strict=True))
+    state._metadata[""].update(qm_absent_null_sink_lr_scale=25.,
+                               g65_u1_rope=dict(fov_norm_rope=True, rope_ref_hw=[48, 48]),
+                               g65_dustbin=dict(scale_norm_dustbin=True, dustbin_ref_tokens=4096))
+
+    def changed(*_):
+        assert all(g.g63b._model_ablations(raw).values())
+        assert mixer.use_occ_freeze and qm.absent_null_sink._lr_scale == 25.
+        assert "forward" in vars(mid) and "_cross_attn" in vars(qm)
+        assert all("__getstate__" in vars(mod) for mod in (mid, qm))
+        return False
+
+    with patch.object(g, "_student_binding", return_value={}), patch.object(torch, "load", return_value=state), \
+            patch.object(os.path, "samestat", changed), pytest.raises(RuntimeError, match="student_ckpt changed"):
+        g._load_student(raw, g.__file__)
+    for mod, params, buffers in slots:
+        assert mod._parameters == params and mod._buffers == buffers
+    for (obj, key), old in zip(attrs, before, strict=True):
+        assert vars(obj).get(key, missing) is old, key
+    assert _policies(raw) == initial and g.g63b._model_ablations(raw) == flags
+    assert not any(key in raw.state_dict() for key in g._ABLATION_KEYS)
+
+
+def test_g65_existing_ablation_verification_failure_rollback():
+    raw = g._student(torch.device("cpu"), 64)
+    state = raw.state_dict()
+    state.update(zip(g._ABLATION_KEYS, (torch.ones(raw.qm_refiner.d_q), torch.ones(()), torch.tensor(3.49)),
+                     strict=True))
+    raw.load_state_dict(state)
+    params = {key: raw.get_parameter(key) for key in g._ABLATION_KEYS}
+    before = {key: p.detach().clone() for key, p in params.items()}
+    state = raw.state_dict()
+    state.update({key: torch.full_like(p, 9.) for key, p in params.items()})
+    state._metadata[""]["qm_absent_null_sink_lr_scale"] = 25.
+
+    def changed(*_):
+        assert all(torch.equal(p, state[key]) for key, p in params.items())
+        return False
+
+    with patch.object(g, "_student_binding", return_value={}), patch.object(torch, "load", return_value=state), \
+            patch.object(os.path, "samestat", changed), pytest.raises(RuntimeError, match="student_ckpt changed"):
+        g._load_student(raw, g.__file__)
+    assert g.g63b._sink_lr_scale(raw.qm_refiner) == 1.
+    for key, param in params.items():
+        assert raw.get_parameter(key) is param and torch.equal(param, before[key])
+
+
+def test_g65_outer_ablation_validation_and_partial_strict_false():
+    raw = g._student(torch.device("cpu"), 64)
+
+    def check(student, leased):
+        outer = torch.nn.ModuleDict({"student": student})
+        params = {key: student.get_parameter(key) for key in g._ABLATION_KEYS}
+        for key, param in params.items():
+            for value in (torch.full_like(param, float("nan")), torch.full_like(param, float("inf")),
+                          torch.ones_like(param, dtype=torch.long), param.detach().bfloat16()):
+                state = outer.state_dict()
+                state["student." + key] = value
+                with pytest.raises(ValueError):
+                    outer.load_state_dict(state, assign=value.dtype == torch.bfloat16)
+                assert student.get_parameter(key) is param and torch.isfinite(param).all()
+            partial = outer.state_dict()
+            del partial["student." + key]
+            if leased:
+                with pytest.raises(ValueError, match="ablation topology"):
+                    outer.load_state_dict(partial, strict=False)
+            else:
+                result = outer.load_state_dict(partial, strict=False)
+                assert result.missing_keys == ["student." + key] and not result.unexpected_keys
+                assert all(student.get_parameter(k) is p for k, p in params.items())
+
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), raw, qm_absent_null_sink=True,
+                                          gdn2_l5_soft_occ_freeze=True) as bridge:
+        check(raw, True)
+        exported = bridge.export_clean_student()
+    check(exported, False)
+
+
+@pytest.mark.parametrize("operation", ["close", "repeat", "install", "load"])
+def test_g65_concurrent_close(operation):
+    teacher, raw = ProbeTeacher(), tiny()
+    with ExitStack() as stack, ThreadPoolExecutor(2) as pool:
+        a = stack.enter_context(g.install_g65_stage3_train_accel(teacher, raw, dustbin_ref_tokens=4096))
+        b = stack.enter_context(g.install_g65_stage3_train_accel(teacher, raw))
+        lease = g._POLICY_LEASES[id(raw)]
+        state = b.state_dict_with_aux()
+        paused, resume, started = threading.Event(), threading.Event(), threading.Event()
+        drop = a._drop_graph
+
+        def pause():
+            paused.set()
+            assert resume.wait(10)
+            drop()
+
+        def concurrent():
+            started.set()
+            if operation == "repeat":
+                return a.close()
+            if operation == "install":
+                return g.install_g65_stage3_train_accel(teacher, raw)
+            if operation == "load":
+                return b.load_state_dict_with_aux(state)
+            return b.close()
+
+        with patch.object(a, "_drop_graph", pause):
+            first = pool.submit(a.close)
+            try:
+                assert paused.wait(5)
+                second = pool.submit(concurrent)
+                assert started.wait(5)
+                if operation == "repeat":
+                    second.result(timeout=5)
+                else:
+                    with pytest.raises(TimeoutError):
+                        second.result(timeout=.1)
+            finally:
+                resume.set()
+            first.result(timeout=5)
+            result = second.result(timeout=5)
+            if operation == "install":
+                result.close()
+        if operation != "close":
+            b.close()
+        assert not lease.owners and id(raw) not in g._POLICY_LEASES
+        assert _policies(raw)[0]["dustbin_ref_tokens"] == 1024
+
+
+def test_g65_policy_close_during_aux_load_deadlock():
+    teacher, raw = ProbeTeacher(), tiny()
+    with g.install_g65_stage3_train_accel(teacher, raw) as a, \
+            g.install_g65_stage3_train_accel(teacher, raw) as b, ThreadPoolExecutor(1) as pool:
+        state = a.state_dict_with_aux()
+
+        def close_caller(*_):
+            pool.submit(a.close).result(timeout=5)
+            assert a.state_dict_with_aux()._metadata == state._metadata
+
+        with raw.register_load_state_dict_post_hook(close_caller), pytest.raises(
+                RuntimeError, match="active G65 student lease owner"):
+            a.load_state_dict_with_aux(state)
+        # The surviving root remains transactional and the retired one is closed.
+        with pytest.raises(RuntimeError, match="closed G65 bridge trainable root"):
+            a.trainable.load_state_dict(state)
+        state._metadata["student"]["g65_dustbin"] = dict(scale_norm_dustbin=True, dustbin_ref_tokens=2048)
+        state["writer_aux.extra"] = torch.zeros(1)
+        before = _policies(raw)
+        with pytest.raises(RuntimeError, match="Unexpected key"):
+            b.trainable.load_state_dict(state)
+        assert _policies(raw) == g._POLICY_LEASES[id(raw)].effective_policy == before
+
+
+@pytest.mark.parametrize("root", ["aux", "trainable", "student"])
+@pytest.mark.parametrize("fail_hook", [False, True])
+def test_g65_policy_replacement_owner_during_load(root, fail_hook):
+    teacher, raw = ProbeTeacher(), tiny()
+    with ExitStack() as stack:
+        a = stack.enter_context(g.install_g65_stage3_train_accel(teacher, raw))
+        module = raw if root == "student" else a.trainable
+        state = module.state_dict()
+        state._metadata["" if root == "student" else "student"]["g65_dustbin"] = dict(
+            scale_norm_dustbin=True, dustbin_ref_tokens=2048)
+        load = a.load_state_dict_with_aux if root == "aux" else module.load_state_dict
+
+        def replace_owner(*_):
+            a.close()
+            stack.enter_context(g.install_g65_stage3_train_accel(teacher, raw, dustbin_ref_tokens=4096))
+            if fail_hook:
+                raise RuntimeError("writer failed")
+
+        hook = raw.blocks[-1] if root == "student" else a.writer_aux
+        with hook.register_load_state_dict_post_hook(replace_owner), pytest.raises(
+                RuntimeError, match="writer failed" if fail_hook else "lease changed"):
+            load(state)
+        assert not a.active
+        assert _policies(raw) == g._POLICY_LEASES[id(raw)].effective_policy
+        assert _policies(raw)[0]["dustbin_ref_tokens"] == 4096
+
+
+def test_g65_policy_owner_joins_during_load():
+    teacher, raw = ProbeTeacher(), tiny()
+    with ExitStack() as stack:
+        a = stack.enter_context(g.install_g65_stage3_train_accel(teacher, raw, dustbin_ref_tokens=4096))
+        state = a.state_dict_with_aux()
+        state._metadata["student"]["g65_dustbin"]["dustbin_ref_tokens"] = 2048
+
+        def join(*_):
+            stack.enter_context(g.install_g65_stage3_train_accel(teacher, raw))
+
+        with a.writer_aux.register_load_state_dict_post_hook(join), pytest.raises(RuntimeError, match="overlapping"):
+            a.load_state_dict_with_aux(state)
+        assert _policies(raw) == g._POLICY_LEASES[id(raw)].effective_policy
+        assert _policies(raw)[0]["dustbin_ref_tokens"] == 4096
+
+
+@pytest.mark.parametrize("outer", [False, True])
+@pytest.mark.parametrize("error", ["Missing key", "Unexpected key", "size mismatch", "meta tensor"])
+def test_g65_trainable_policy_failure_rollback(outer, error):
+    raw = tiny()
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), raw, dustbin_ref_tokens=4096) as bridge:
+        module = torch.nn.ModuleDict({"student": raw}) if outer else bridge.trainable
+        state = module.state_dict()
+        state._metadata["student"]["g65_dustbin"]["dustbin_ref_tokens"] = 2048
+        key = next(k for k in state if k.startswith("student.stem."))
+        if error == "Missing key":
+            del state[key]
+        elif error == "Unexpected key":
+            state["student.extra"] = torch.zeros(1)
+        elif error == "size mismatch":
+            state[key] = torch.empty(0)
+        else:
+            state[key] = state[key].to("meta")
+        with pytest.raises(RuntimeError, match="policy- or ablation-changing load" if outer else error):
+            module.load_state_dict(state)
+        assert _policies(raw) == g._POLICY_LEASES[id(raw)].effective_policy
+        assert _policies(raw)[0]["dustbin_ref_tokens"] == 4096
+
+
+def test_g65_exported_non_strict_ablation_reopen():
+    flags = dict(qm_absent_null_sink=True, gdn2_l5_soft_occ_freeze=True)
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), g._student(torch.device("cpu"), 64), **flags) as bridge:
+        exported = bridge.export_clean_student()
+    for omitted in (g._ABLATION_KEYS[1:], g._ABLATION_KEYS[:1]):
+        state = exported.state_dict()
+        for key in omitted:
+            del state[key]
+        result = exported.load_state_dict(state, strict=False)
+        assert set(result.missing_keys) == set(omitted)
+        assert exported._g65_ablations == flags
+        assert exported.blocks[5].mixer.use_occ_freeze
+        assert all(isinstance(exported.get_parameter(key), torch.nn.Parameter) for key in g._ABLATION_KEYS)
+        with g.install_g65_stage3_train_accel(ProbeTeacher(), exported.train()) as reopened:
+            assert reopened.qm_absent_null_sink and reopened.gdn2_l5_soft_occ_freeze
+
+
+@pytest.mark.parametrize("ablations", [False, True])
+def test_g65_exported_pickle_policy_transaction(ablations):
+    raw = g._student(torch.device("cpu"), 64) if ablations else tiny()
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), raw, dustbin_ref_tokens=4096,
+                                          qm_absent_null_sink=ablations, gdn2_l5_soft_occ_freeze=ablations) as bridge:
+        exported = bridge.export_clean_student()
+    buf = io.BytesIO()
+    torch.save(exported, buf)
+    buf.seek(0)
+    restored = torch.load(buf, weights_only=False)
+    if ablations:
+        assert restored.mid_corr_block.forward.__self__ is restored.mid_corr_block
+        assert g.g63b._model_ablations(restored) == exported._g65_ablations
+    state = restored.state_dict()
+    state._metadata[""]["g65_dustbin"]["dustbin_ref_tokens"] = 2048
+    state["extra"] = torch.zeros(1)
+    with pytest.raises(RuntimeError, match="Unexpected key"):
+        restored.load_state_dict(state)
+    assert _policies(restored)[0]["dustbin_ref_tokens"] == 4096
+    del state["extra"]
+    restored.load_state_dict(state)
+    assert _policies(restored)[0]["dustbin_ref_tokens"] == 2048
+    assert _policies(exported)[0]["dustbin_ref_tokens"] == 4096
+
+
+def test_g65_direct_strict_policy_preflight():
+    raw = tiny()
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), raw):
+        initial = _policies(raw)
+        for error in ("Unexpected key", "Missing key", "size mismatch"):
+            state = raw.state_dict()
+            state._metadata[""].update(g65_dustbin=dict(scale_norm_dustbin=True, dustbin_ref_tokens=2048),
+                                       g65_u1_rope=dict(fov_norm_rope=True, rope_ref_hw=[48, 48]))
+            if error == "Unexpected key":
+                state["extra"] = torch.empty(1)
+            elif error == "Missing key":
+                del state[next(iter(state))]
+            else:
+                state[next(iter(state))] = torch.empty(0)
+            with patch.object(g.g63b, "_restore_dustbin") as restore, pytest.raises(RuntimeError, match=error):
+                raw.load_state_dict(state, strict=True)
+            restore.assert_not_called()
+            assert _policies(raw) == g._POLICY_LEASES[id(raw)].effective_policy == initial
+
+
+def test_g65_failed_aux_restores_sink_metadata():
+    raw = g._student(torch.device("cpu"), 64)
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), raw, qm_absent_null_sink=True) as bridge:
+        qm, lease = raw.qm_refiner, g._POLICY_LEASES[id(raw)]
+        initial = _policies(raw)
+        state = bridge.state_dict_with_aux()
+        state._metadata["student"].update(qm_absent_null_sink_lr_scale=25.,
+                                          g65_u1_rope=dict(fov_norm_rope=True, rope_ref_hw=[48, 48]))
+        # A writer failure occurs after the entire student pre-hook succeeds.
+        state["writer_aux.unexpected"] = torch.empty(1)
+        with pytest.raises(RuntimeError, match="Unexpected key"):
+            bridge.load_state_dict_with_aux(state)
+        assert not hasattr(raw, "_g65_ablations")
+        assert _policies(raw) == lease.effective_policy == initial
+        assert qm._g65_absent_null_sink_lr_scale == lease.sink_lr_scale == 1.
+        assert qm.absent_null_sink._lr_scale == qm.absent_null_sink._muon_lr_scale == 1.
+
+
+@pytest.mark.parametrize("aux", [False, True])
+def test_g65_policy_copy_failure_rollback(aux):
+    raw = g._student(torch.device("cpu"), 64)
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), raw, qm_absent_null_sink=True,
+                                          gdn2_l5_soft_occ_freeze=True) as bridge:
+        lease, qm = g._POLICY_LEASES[id(raw)], raw.qm_refiner
+        initial = _policies(raw)
+        state = bridge.state_dict_with_aux() if aux else raw.state_dict()
+        state._metadata["student" if aux else ""].update(
+            g65_u1_rope=dict(fov_norm_rope=True, rope_ref_hw=[48, 48]),
+            g65_dustbin=dict(scale_norm_dustbin=True, dustbin_ref_tokens=2048),
+            qm_absent_null_sink_lr_scale=25.)
+        key = next(k for k in state if k.startswith("student.stem." if aux else "stem."))
+        state[key] = state[key].to("meta")
+        load = bridge.load_state_dict_with_aux if aux else raw.load_state_dict
+        with patch.object(g.g63b, "_restore_dustbin") as restore, pytest.raises(RuntimeError, match="meta tensor"):
+            load(state)
+        restore.assert_not_called()
+        assert _policies(raw) == lease.effective_policy == initial
+        assert not hasattr(raw, "_g65_ablations") and not hasattr(raw, "_g63b_u1_base")
+        assert qm._g65_absent_null_sink_lr_scale == lease.sink_lr_scale == 1.
+        assert qm.absent_null_sink._lr_scale == qm.absent_null_sink._muon_lr_scale == 1.
+
+
+@pytest.mark.parametrize("aux", [False, True])
+def test_g65_non_strict_policy_restore(aux):
+    raw = g._student(torch.device("cpu"), 64)
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), raw, qm_absent_null_sink=True) as bridge:
+        lease, qm = g._POLICY_LEASES[id(raw)], raw.qm_refiner
+        state = bridge.state_dict_with_aux() if aux else raw.state_dict()
+        prefix = "student." if aux else ""
+        meta = state._metadata[prefix.rstrip(".")]
+        meta.update(g65_u1_rope=dict(fov_norm_rope=True, rope_ref_hw=[48, 48]),
+                    g65_dustbin=dict(scale_norm_dustbin=True, dustbin_ref_tokens=2048),
+                    qm_absent_null_sink_lr_scale=25.)
+        missing = next(k for k in state if k.startswith(prefix + "stem."))
+        state[prefix + "extra"] = state.pop(missing)
+        load = bridge.load_state_dict_with_aux if aux else raw.load_state_dict
+        result = load(state, strict=False)
+        assert result.missing_keys == [missing] and result.unexpected_keys == [prefix + "extra"]
+        assert _policies(raw) == lease.effective_policy == (meta["g65_dustbin"], meta["g65_u1_rope"])
+        assert all(m._rope_ref_hw == (48, 48) for _, m in g.g63b._rope_mixers(raw))
+        assert qm._g65_absent_null_sink_lr_scale == lease.sink_lr_scale == 25.
+        assert qm.absent_null_sink._lr_scale == qm.absent_null_sink._muon_lr_scale == 25.
+        assert raw._g65_ablations == dict(qm_absent_null_sink=True, gdn2_l5_soft_occ_freeze=False)
+        del state[prefix + g._ABLATION_KEYS[0]]
+        with pytest.raises(ValueError, match="checkpoint ablation topology"):
+            load(state, strict=False)
+
+
+def test_g65_policy_partial_install_cleanup():
+    raw = tiny()
+    hooks, initial = _policy_hooks(raw), _policies(raw)
+    register = raw.register_state_dict_post_hook
+
+    def fail_second(hook):
+        if hook is g._save_u1_rope:
+            raise KeyboardInterrupt
+        return register(hook)
+
+    with ExitStack() as stack, patch.object(raw, "register_state_dict_post_hook", fail_second):
+        with pytest.raises(KeyboardInterrupt):
+            g._checkpoint_hooks(raw, stack)
+        assert _policy_hooks(raw) == hooks
+    with patch.object(g, "_make_bridge_q4", side_effect=KeyboardInterrupt), pytest.raises(KeyboardInterrupt):
+        g.install_g65_stage3_train_accel(ProbeTeacher(), raw, u1_ref_hw=(64, 48), dustbin_ref_tokens=4096)
+    assert (_policies(raw), _policy_hooks(raw)) == (initial, hooks)
+    assert id(raw) not in g._POLICY_LEASES
+
+
+def test_g65_policy_load_atomic(tmp_path):
+    raw = tiny()
+    raw.blocks[1].mixer.set_fov_norm_rope(False, ref_hw=(48, 32))
+    initial = _policies(raw)
+    dust = dict(scale_norm_dustbin=True, dustbin_ref_tokens=4096)
+    rope = dict(fov_norm_rope=True, rope_ref_hw=[64, 48])
+    bad_rope = dict(rope, overrides={"missing": dict(rope, rope_ref_hw=[1, 2])})
+    bad_dust = dict(dust, overrides={"missing": dict(dust, dustbin_ref_tokens=1)})
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), raw) as bridge:
+        for d, r in ((dust, None), (dust, bad_rope), (bad_dust, rope), (dict(dust, scale_norm_dustbin=1), rope)):
+            state = raw.state_dict()
+            state._metadata[""].update(g65_dustbin=d, g65_u1_rope=r)
+            with patch.object(g.g63b, "_restore_dustbin") as apply, pytest.raises(ValueError):
+                raw.load_state_dict(state)
+            apply.assert_not_called()
+            assert _policies(raw) == initial
+        state = bridge.state_dict_with_aux()
+        state._metadata["student"].update(g65_dustbin=dust, g65_u1_rope=rope)
+        state["student.unexpected"] = torch.empty(1)
+        with pytest.raises(RuntimeError, match="Unexpected key"):
+            bridge.load_state_dict_with_aux(state)
+        assert _policies(raw) == initial and not hasattr(raw, "_g63b_u1_base")
+        restore = g.g63b._restore_u1_rope
+
+        def fail_after_apply(model, policy):
+            restore(model, policy)
+            if policy == rope:
+                raise KeyboardInterrupt
+
+        del state["student.unexpected"]
+        with patch.object(g.g63b, "_restore_u1_rope", fail_after_apply), pytest.raises(KeyboardInterrupt):
+            bridge.load_state_dict_with_aux(state)
+        assert _policies(raw) == initial and not hasattr(raw, "_g63b_u1_base")
+    path = tmp_path / "invalid.pt"
+    hooks = _policy_hooks(raw)
+    for policy, extra in ((bad_rope, {}), (rope, {"unexpected": torch.empty(1)})):
+        torch.save(dict(model_state_dict={**raw.state_dict(), **extra}, dustbin_policy=dust,
+                        u1_rope_policy=policy), path)
+        with pytest.raises((ValueError, RuntimeError), match="unknown u1_rope|Unexpected key"):
+            g._load_student(raw, path)
+        assert _policies(raw) == initial and _policy_hooks(raw) == hooks and not hasattr(raw, "_g63b_u1_base")
+
+
+def test_u1_rope_dustbin_ddp_lease(ablation_process_group):
+    raw = tiny()
+    ddp = g.DDP(raw, static_graph=True)
+    params = tuple(map(id, ddp.parameters()))
+    rope, dust = g.g63b._u1_rope_policy(raw), g.g63b._dustbin_policy(raw)
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), ddp, u1_ref_hw=(64, 64), dustbin_ref_tokens=4096):
+        assert tuple(map(id, ddp.parameters())) == params
+        assert raw.blocks[0].mixer._rope_ref_hw == (64, 64)
+        assert raw.anchor_cv_in.dustbin_ref_tokens == 4096
+    assert tuple(map(id, ddp.parameters())) == params
+    assert g.g63b._u1_rope_policy(raw) == rope
+    assert g.g63b._dustbin_policy(raw) == dust
+
+
+@pytest.mark.parametrize("bad", [
+    dict(u1_ref_hw=(True, 64)), dict(u1_ref_hw=(0, 64)), dict(u1_ref_hw=(64,)),
+    dict(scale_norm_dustbin=1), dict(dustbin_ref_tokens=False), dict(dustbin_ref_tokens=0),
+    dict(dustbin_ref_tokens=4096.0),
+])
+def test_u1_rope_dustbin_validation_precedes_mutation(bad):
+    raw = tiny()
+    options = dict(u1_ref_hw=(64, 64), scale_norm_dustbin=True, dustbin_ref_tokens=4096)
+    with patch.object(g.g63b, "apply_u1_rope_and_dustbin_policy") as apply, \
+            pytest.raises(ValueError, match="rope_ref_hw|dustbin"):
+        g.install_g65_stage3_train_accel(ProbeTeacher(), raw, **(options | bad))
+    apply.assert_not_called()
 
 
 @torch.no_grad()
@@ -2952,7 +4541,7 @@ def test_rollout_invalid_prompt_state_cpu(projection):
     ref.close()
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA graph required")
+@pytest.mark.skipif(not _GPU, reason="CUDA graph required")
 def test_static_rollout_prompt_veto_and_recovery_gpu():
     device = torch.device("cuda")
     if not g._sm103(device):
@@ -3573,6 +5162,29 @@ def test_training_signature_tracks_policy_modules_and_storage():
         change(raw.qm_refiner, "active_loop_k", 2)
         change(raw.qm_refiner, "_g3_compile_mode", "reduce-overhead")
         assert key() in {key()}
+
+
+def test_training_signature_tracks_u1_rope_and_dustbin_without_cached_tables():
+    raw = tiny()
+    mixer = raw.blocks[0].mixer
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), raw) as bridge:
+        def signature():
+            assert not mixer._rope_tables and not mixer._asym_rope_tables
+            key = bridge._module_signature(for_capture=True)
+            assert key is not None
+            return key
+
+        keys = [signature()]
+        mixer.set_fov_norm_rope(False, ref_hw=(64, 64))
+        keys.append(signature())
+        mixer.set_fov_norm_rope(True, ref_hw=(64, 64))
+        keys.append(signature())
+        raw.anchor_cv_in.scale_norm_dustbin = True
+        keys.append(signature())
+        raw.anchor_cv_in.dustbin_ref_tokens = 4096
+        keys.append(signature())
+        assert len(set(keys)) == len(keys)
+        assert signature() == keys[-1]
 
 
 def test_training_signature_tracks_fov_rope_rebuild_and_cache_storage():
@@ -6115,6 +7727,111 @@ def test_rollout_ddp_graph_stream_and_loggers():
         dist.destroy_process_group()
 
 
+@pytest.mark.parametrize("count", [2, 3, 4])
+@pytest.mark.parametrize("sm103", [False, True])
+def test_rollout_512_cuda_stream_policy(count, sm103):
+    x = torch.zeros(1).expand(1, 48, 3, 1, 512)
+    p = torch.ones(1).expand(1, count, 1, 512)
+    batch = g._TrainBatch(x, p, p[:, None].expand(1, 48, count, 1, 512))
+    raw = tiny()
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), raw, rollout_chunks=3) as b, \
+            patch.object(raw, "qm_refiner", create=True), patch.object(torch.cuda, "Stream") as make, \
+            patch.object(torch.cuda, "current_stream", return_value=None), \
+            patch.object(b, "_window_targets", side_effect=StopIteration), \
+            patch.object(torch.Tensor, "is_cuda", property(lambda t: t is x)), \
+            patch.object(g._TrainBatch, "prepare", return_value=(x, p, None, torch.ones(1, 48, dtype=torch.bool))), \
+            patch.object(g, "_sm103", return_value=sm103):
+        assert not b._rollout_graph
+        mixer = raw.blocks[0].mixer
+        mixer.use_2d_rope = True
+        mixer._rope_ref_hw = [32, 32]
+        rope = ((id(mixer), True, getattr(mixer, "_fov_norm_rope", False), (32, 32)),)
+        b._warm_rollout_grids.add((x.shape[-2:], x.dtype, x.device, None, None, rope))
+        with pytest.raises(StopIteration):
+            b._rollout(batch)
+        assert make.call_count == len(b._object_streams) == (0 if sm103 else count)
+        stream = g._Rollout(raw)
+        stream.object_streams = b._object_streams
+        assert stream._batch_objects(x, count) is sm103
+        stream.close()
+
+
+def test_rollout_gdn2_list_rope_tick():
+    raw = tiny()
+    raw = type(raw)(replace(raw.config, layer_pattern=tuple("AGAA")))
+    mixer = raw.blocks[1].mixer
+    mixer.set_fov_norm_rope(True, ref_hw=(64, 64))
+    mixer._rope_ref_hw = [64, 64]
+    x, prompt, _ = g.g62.procedural_batch(1, 64, 1, seed=91)
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), raw, rollout_chunks=3), torch.no_grad():
+        assert mixer.use_2d_rope and mixer._fov_norm_rope and mixer._rope_ref_hw == (64, 64)
+        stream = g._Rollout(raw)
+        try:
+            mixer._rope_ref_hw = [64, 64]
+            stream._tick(x[:, :1], prompt)
+            assert stream.step_idx == 1 and mixer._rope_ref_hw == (64, 64)
+            assert any(key[4] == (64, 64) for key in mixer._rope_tables)
+        finally:
+            stream.close()
+
+
+def test_rollout_tick_zero_interrupt_invalidates_stream():
+    stream = g._Rollout(tiny())
+    x, p = torch.zeros(1, 3, 3, 1, 1), torch.ones(1, 1, 1, 1)
+
+    def interrupt(*args, **kwargs):
+        stream._kv_chunks[0] = object()
+        raise KeyboardInterrupt
+
+    with patch.object(stream, "_transition", interrupt), pytest.raises(KeyboardInterrupt):
+        stream(x, p)
+    assert stream.step_idx == 0 and stream._failed and not stream._kv_chunks
+    with pytest.raises(RuntimeError, match="invalidated"):
+        stream(x, p)
+    stream.close()
+
+
+def test_rollout_chunk_tick_reset_on_error():
+    stream = g._Rollout(tiny())
+    x = torch.zeros(1, 3, 3, 1, 1)
+
+    def fail(*args, **kwargs):
+        assert (stream._chunk_len, stream._chunk_tick) == (3, 0)
+        stream._kv_chunks[0] = object()
+        raise ValueError("test chunk failure")
+
+    with patch.object(stream, "_tick", fail), pytest.raises(ValueError, match="test chunk failure"):
+        stream(x, torch.ones(1, 1, 1, 1))
+    assert stream._chunk_len is stream._chunk_tick is None and not stream._kv_chunks
+    assert not stream._failed
+    with patch.object(stream, "_run_chunk", return_value="retried"):
+        assert stream(x, torch.ones(1, 1, 1, 1)) == "retried"
+    stream.close()
+
+
+@pytest.mark.parametrize("children", [False, True])
+def test_rollout_mid_chunk_failure_invalidates_stream(children):
+    stream = g._Rollout(tiny())
+    x, p = torch.zeros(1, 3, 3, 1, 1), torch.ones(1, 1, 1, 1)
+    engines = stream._objects(2) if children else [stream]
+
+    def fail(frame, prompt, **kwargs):
+        if engines[0].step_idx == 2:
+            raise KeyboardInterrupt
+        engines[0]._kv_chunks[0] = object()
+        engines[0].step_idx += 1
+
+    with patch.object(stream, "_tick", fail), pytest.raises(KeyboardInterrupt):
+        stream(x, p)
+    for engine in (stream, *engines):
+        assert engine._failed and not engine._kv_chunks
+        with pytest.raises(RuntimeError, match="invalidated"):
+            engine(x, p)
+        with pytest.raises(RuntimeError, match="invalidated"):
+            engine._tick(x[:, :1], p)
+    stream.close()
+
+
 @pytest.mark.parametrize("size,count,streams", [(512, 1, 0), (512, 4, 4), (512, 8, 0), (1024, 2, 0)])
 def test_rollout_object_stream_sizing(size, count, streams):
     x = torch.zeros(1).expand(count, 48, 3, 1, size)
@@ -6124,12 +7841,15 @@ def test_rollout_object_stream_sizing(size, count, streams):
     with g.install_g65_stage3_train_accel(ProbeTeacher(), raw, rollout_chunks=3) as b, \
             patch.object(raw, "qm_refiner", create=True), patch.object(torch.cuda, "Stream") as make, \
             patch.object(b, "_window_targets", side_effect=StopIteration):
-        b._rollout_graph = True
         with pytest.raises(StopIteration):
             b._rollout(batch)
         assert not b._warm_rollout_grids and not make.called
         b._warm_rollout_grids.add((x.shape[-2:], x.dtype, x.device, None, None, ()))
         with pytest.raises(StopIteration):
+            b._rollout(batch)
+        assert not make.called  # CPU is serial even with a matching warm grid.
+        with patch.object(torch.Tensor, "is_cuda", property(lambda t: t.ndim == 5)), \
+                patch.object(torch.cuda, "current_stream", return_value=None), pytest.raises(StopIteration):
             b._rollout(batch)
         assert make.call_count == len(b._object_streams) == streams
 
@@ -6146,6 +7866,7 @@ def test_rollout_cached_rgb_windows_and_override(chunks, window):
             assert query_only_last_n == 1
             rgb = cached_rgb_stem
             if rgb is None:
+                assert x.stride(0) != 0
                 rgb = self.encode_rgb_stem_2d(x)
             else:
                 assert torch.equal(rgb["f2_rgb"], x[:, -1:, :1])
@@ -6170,9 +7891,18 @@ def test_rollout_cached_rgb_windows_and_override(chunks, window):
     with g.install_g65_stage3_train_accel(teacher, tiny(), rollout_chunks=chunks, teacher_window=window,
                                          teacher_mode="fp8_fast") as b, \
             patch.object(b, "_rollout_fp8", return_value=True), patch.object(g.g63a, "_engines"):
-        with patch.object(teacher, "encode_rgb_stem_2d", wraps=teacher.encode_rgb_stem_2d) as stem:
+        with patch.object(teacher, "encode_rgb_stem_2d", wraps=teacher.encode_rgb_stem_2d) as stem, \
+                patch.object(teacher, "forward", wraps=teacher.forward) as calls:
             out = b(x, p, target_masks=y)
             assert len(stem.call_args_list) == chunks
+            assert len(calls.call_args_list) == 2*chunks
+            assert all(call.args[0].stride(0) == 0 for call in calls.call_args_list)
+            calls.reset_mock()
+            frames = torch.cat((x, -x))
+            cache = Teacher.encode_rgb_stem_2d(teacher, frames)
+            cache["f2_rgb"] = cache["f2_rgb"][:, 7::8]
+            b._window_targets(frames, p.repeat(2, 1, 1, 1), objects.repeat(2, 1), 16, rgb_cache=cache)
+            assert all(call.args[0].stride(0) != 0 for call in calls.call_args_list)
             assert torch.equal(torch.cat([c.args[0] for c in stem.call_args_list], 1), x)
             for key, values in zip(g._LOGITS, zip(*reference, strict=True), strict=True):
                 assert torch.equal(getattr(out, key), torch.stack(values, 1))
@@ -6601,8 +8331,8 @@ def test_rollout_cold_owner_before_object_streams_and_after_reset():
             patch.object(raw, "qm_refiner", create=True), patch.object(torch.cuda, "Stream"), \
             patch.object(torch.cuda, "use_mem_pool") as use_pool, patch.object(g._Rollout, "__call__", student), \
             patch.object(b, "_chunk_loss"), patch.object(g, "_loss_metrics", return_value=torch.zeros(5)), \
-            patch.object(g, "_backward"):
-        b._rollout_graph = True
+            patch.object(g, "_backward"), patch.object(torch.cuda, "current_stream", return_value=None), \
+            patch.object(torch.Tensor, "is_cuda", property(lambda t: t.ndim == 5)):
         b._rollout(batch, 1., pool=object())
         assert not use_pool.called
         b._rollout(batch, 1., pool=object())
@@ -6616,6 +8346,12 @@ def test_rollout_cold_owner_before_object_streams_and_after_reset():
         b._rollout(batch, 1.)
         b._rollout(batch, 1., pins=[])
         assert seen == [0]*3 + [2]*3 + [2]*3 + [0]*3 + [2]*3 + [0]*3 + [2]*3
+        for field, value in (("_fov_norm_rope", True), ("_rope_ref_hw", (32, 32)),
+                             ("_rope_ref_hw", (64, 64)), ("_fov_norm_rope", False)):
+            setattr(raw.rope_mixer, field, value)
+            b._rollout(batch, 1.)
+            b._rollout(batch, 1., pins=[])
+            assert seen[-6:] == [0]*3 + [2]*3
     assert not b._warm_rollout_grids
 
 
@@ -7471,7 +9207,7 @@ def test_ablation_restore_schema():
     for key, invalid in ((sink, torch.zeros(1)), (scale, torch.ones(2)), (bias, torch.tensor(1)),
                          (bias, torch.tensor(float("nan"))), (scale, torch.tensor(1e60, dtype=torch.float64))):
         with pytest.raises(ValueError):
-            g._restore_ablation(raw, {**tensors, key: invalid}, "")
+            raw.load_state_dict({**tensors, key: invalid}, strict=False)
     raw.load_state_dict({**raw.state_dict(), **tensors}, strict=True)
     for key, value in tensors.items():
         assert g.g63b._bitwise(value, raw.state_dict()[key])
@@ -8089,6 +9825,7 @@ def test_ablation_restored_ddp_trainability_and_cleanup(ablation_process_group):
     with g.install_g65_stage3_train_accel(ProbeTeacher(), wrapped, gdn2_l5_occ_freeze_init_bias=3.5,
                                           qm_absent_null_sink_lr_scale=7.):
         assert params[0]._lr_scale == 7. and params[-1].item() == pytest.approx(3.49)
+    assert g.g63b._sink_lr_scale(raw.qm_refiner) == params[0]._lr_scale == params[0]._muon_lr_scale == 25.
     assert not g.g63b._provider()._model_has_any_hooks(raw)
 
 
@@ -8206,7 +9943,9 @@ def test_ddp_load_after_bridge_installation(ablation_process_group):
             bridge.train_step(x, prompt, target_masks=y, optimizer=opt, hard_gt_only=True)
         del raw.qm_refiner.absent_null_sink
     assert tuple(raw._load_state_dict_pre_hooks) == hooks
-    ddp.load_state_dict(state, strict=True)
+    with pytest.raises(RuntimeError, match="policy- or ablation-changing load"):
+        ddp.load_state_dict(state, strict=True)
+    raw.load_state_dict({k.removeprefix("module."): v for k, v in state.items()}, strict=True)
     assert len(list(raw.parameters())) == 326
 
 
@@ -8376,7 +10115,7 @@ def test_native_sink_score_saturation_and_opposite_sign():
         assert out.item() == (-39904. if dtype == torch.float16 else qm.absent_null_sink.item())
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.skipif(not _GPU, reason="requires CUDA")
 def test_warm_g29_fft128_cold_cufft_plan_cache():
     """Cold cuFFT 2D plan cache must survive G29 build_kf_hat_general inside CUDA graph capture."""
     from types import SimpleNamespace

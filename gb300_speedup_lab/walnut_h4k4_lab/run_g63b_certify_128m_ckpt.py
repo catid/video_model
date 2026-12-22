@@ -33,7 +33,7 @@ _REPLAY_SCOPE = "g66b_saturated_replay"
 _FULL_WINDOW_ATOL = 5e-4
 _FULL_WINDOW_RTOL = 1e-4
 _G63B = "093578e32a61e36b69fd08a1290152e2763d9dd0"
-_G63B_SHA = "57c70dcd5f55061d9d1a665833d3ad17b6d282cd90580ea85bd02d96ddd1738a"
+_G63B_SHA = "36fb22eaa1a0adc92afd41ef20ebfb8d79d4618fdacc7feea40279bb00b5dbcf"
 _PR2I = "b920b5e87d2b0d5c9c77d8aea907c2b636063322"
 _MODULE = Path(__file__).resolve()
 _LAB = _MODULE.parent
@@ -225,6 +225,7 @@ def _build_student(g, ckpt, preset):
     config = _model_config(g, ckpt, preset)
     # Validate the serialized types before the model constructor can coerce them.
     policy = g._checkpoint_dustbin(ckpt.payload, ckpt.state)
+    rope_policy = g._checkpoint_u1_rope(ckpt.payload, ckpt.state)
     opts = {k: v for k, v in config.items() if k in models.VOSModelConfig.__dataclass_fields__
             and k not in ("preset_name", "hyena_backend", "grad_checkpoint")}
     if opts:
@@ -240,13 +241,15 @@ def _build_student(g, ckpt, preset):
     if model.qm_refiner.active_loop_k != 2 or not model.config.causal_temporal:
         raise ValueError("expected a causal QM-K2 student")
     g._restore_dustbin(model, policy)
+    g._restore_u1_rope(model, rope_policy)
     g._restore_ablations(model, g._checkpoint_ablations(ckpt.state), ckpt.state)
     return model.eval().requires_grad_(False)
 
 
-def _check_weights(g, model, state, policy=None, ablations=None):
+def _check_weights(g, model, state, policy=None, ablations=None, rope_policy=None):
     """Catch loader casts that lose information and any subsequent in-place updates."""
     g._check_dustbin(model, policy if policy is not None else g._checkpoint_dustbin({}, state))
+    g._check_u1_rope(model, rope_policy if rope_policy is not None else g._checkpoint_u1_rope({}, state))
     if hasattr(model, "blocks") or ablations is not None:
         g._check_ablations(model, ablations if ablations is not None else g._checkpoint_ablations(state))
     actual = model.state_dict()
@@ -289,8 +292,14 @@ def _load_eval(ev, ckpt, student, device):
                 or meta["model_preset"] != student.config.preset_name):
             raise RuntimeError("evaluator loaded a different checkpoint, preset or weight selection")
     policy = g._checkpoint_dustbin(ckpt.payload, ckpt.state)
+    rope_policy = g._checkpoint_u1_rope(ckpt.payload, ckpt.state)
     g._check_dustbin(student, policy)
+    g._check_u1_rope(student, rope_policy)
     g._restore_dustbin(model, policy)
+    if hasattr(ev, "load_checkpoint_state_dict"):
+        g._check_u1_rope(model, rope_policy)
+    else:
+        g._restore_u1_rope(model, rope_policy)
     return model.requires_grad_(False), meta, native
 
 
@@ -796,10 +805,10 @@ def _cpu_threads():
         torch.set_num_threads(threads)
 
 
-def _controller_provenance(g, recent):
+def _controller_provenance(g, recent, **policies):
     g._provider()._validate_protect_recent(recent, 14)
     controller = dict(g.FULL_CONTROLLER, protect_recent=recent)
-    config = dict(k_mem=16, controller=controller)
+    config = dict(k_mem=16, controller=controller, **policies)
     encoded = json.dumps(config, sort_keys=True, separators=(",", ":")).encode()
     return dict(config, config_hash=hashlib.sha256(encoded).hexdigest())
 
@@ -810,37 +819,57 @@ def certify(args):
     path = args.ckpt.expanduser().resolve(strict=True)
     src = _source(args.pr2i_root)
     with _release(src) as g, _cpu_threads():
-        provenance = _controller_provenance(g, args.g63b_protect_recent)
         hashes = files_sha256(g, src, path)
         ckpt = _Checkpoint.load(path, hashes["checkpoint"], args.which)
         cpu = _build_student(g, ckpt, args.preset)
-        policy = g._checkpoint_dustbin(ckpt.payload, ckpt.state) or g._module_dustbin(cpu.config)
-        ablations = g._checkpoint_ablations(ckpt.state)
         expected = cpu.state_dict()
         extras = ckpt.extra_tensor_paths(expected)
         missing = ckpt.missing_tensor_paths(expected)
+        # Report missing/extra tensors below, otherwise reject malformed
+        # siblings before inspecting runtime policies or loading weights.
+        if not extras and not missing:
+            for prefix, state in ckpt._state_mappings().items():
+                g._validate_state_schema(state, expected, ".".join(prefix) or "state_dict")
+        policy = g._checkpoint_dustbin(ckpt.payload, ckpt.state) or g._module_dustbin(cpu.config)
+        serialized_rope = g._checkpoint_u1_rope(ckpt.payload, ckpt.state)
+        rope_policy = g._effective_u1_rope_policy(cpu)
+        overrides = {key: value for key in ("u1_ref_hw", "dustbin_ref_tokens")
+                     if (value := getattr(args, key, None)) is not None}
+        # Audit the original checkpoint first. In particular, bare weights
+        # need their original config when wrapped for the native evaluator.
+        effective_rope = (g._u1_rope_settings(True, overrides["u1_ref_hw"])
+                          if "u1_ref_hw" in overrides else rope_policy)
+        effective_dustbin = (g._dustbin_settings(True, overrides["dustbin_ref_tokens"])
+                             if "dustbin_ref_tokens" in overrides else policy)
+        policies = dict(u1_rope_policy=effective_rope, dustbin_policy=effective_dustbin)
+        provenance = _controller_provenance(g, args.g63b_protect_recent,
+                                            **(policies if serialized_rope is not None or overrides else {}))
+        ablations = g._checkpoint_ablations(ckpt.state)
         checkpoint = dict(path=str(path), checkpoint_sha256=ckpt.sha256, which=ckpt.which,
                           requested_which=args.which, state_key=ckpt.key, preset=cpu.config.preset_name,
-                          dustbin=policy, ablations=ablations,
+                          dustbin=policy, ablations=ablations, u1_rope_policy=rope_policy,
                           tensors=len(ckpt.state), extra_tensors=len(extras), extra_tensor_paths=extras,
                           missing_tensor_paths=missing)
         report = dict(wave=_WAVE, version=_VERSION, stale_sections=[], files_sha256=hashes,
                       commit=_PR2I, g63b_base_commit=_G63B, g63b_version=g._VERSION, source=str(src),
                       allow_live_repo=True, seed=g._SEED, checkpoint=checkpoint, provenance=provenance,
-                      require_active_qm=args.require_active_qm, passed=False,
+                      require_active_qm=args.require_active_qm, passed=False, policy_overrides=overrides,
+                      **policies,
                       full_window_atol=args.full_window_atol, full_window_rtol=args.full_window_rtol)
         # Preserve the audit result even when strict loading would reject the
         # selected state itself. Never strip unexpected tensors to make it fit.
         if extras or missing:
             return report
-        for prefix, state in ckpt._state_mappings().items():
-            g._validate_state_schema(state, expected, ".".join(prefix) or "state_dict")
         cpu.load_state_dict(ckpt.state, strict=True)
-        _check_weights(g, cpu, ckpt.state, policy, ablations)
+        _check_weights(g, cpu, ckpt.state, policy, ablations, rope_policy)
         device, env = _environment()
         with _evaluator(g._eval_path(src)) as ev:
             student, meta, native = _load_eval(ev, ckpt, cpu, device)
-            _check_weights(g, student, ckpt.state, policy, ablations)
+            _check_weights(g, student, ckpt.state, policy, ablations, rope_policy)
+            if overrides:
+                for model in (cpu, student):
+                    g.apply_u1_rope_and_dustbin_policy(model, **overrides)
+                policy, rope_policy = effective_dustbin, effective_rope
             smoke = _infer_video(ev, student, meta)
         checkpoint.update(parameters=sum(p.numel() for p in student.parameters()),
                           build_vos_model_strict=True, eval_vos_streaming_strict=True,
@@ -848,7 +877,7 @@ def certify(args):
                           rgb_norm=meta["ckpt_rgb_norm"], tf32_mode=meta["tf32_mode"], infer_video=smoke)
         causal = {str(k): _causal_window(g, cpu, k, args.full_window_atol, args.full_window_rtol)
                   for k in (1, 2)}
-        _check_weights(g, cpu, ckpt.state, policy, ablations)
+        _check_weights(g, cpu, ckpt.state, policy, ablations, rope_policy)
         if not all(row["passed"] for row in causal.values()):
             return dict(report, environment=env, causal_window=causal)
         del cpu
@@ -875,7 +904,7 @@ def certify(args):
                 raise RuntimeError(f"missing occupancy freeze PTX for {sorted(missing)}")
         if ablations["qm_absent_null_sink"] and "_g28b2_qm_absent_sink_blend_kernel" not in names:
             raise RuntimeError("missing QM sink blend PTX")
-        _check_weights(g, student, ckpt.state, policy, ablations)
+        _check_weights(g, student, ckpt.state, policy, ablations, rope_policy)
         if files_sha256(g, src, path) != hashes:
             raise RuntimeError("source or checkpoint changed during certification")
         checkpoint["weights_unchanged"] = True
@@ -913,6 +942,11 @@ def _write_json(path, report):
 
 def _parser():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.ArgumentDefaultsHelpFormatter)
+    if __package__:
+        from .run_g63b_eval_vos_streaming import _add_policy_args
+    else:
+        from run_g63b_eval_vos_streaming import _add_policy_args
+    _add_policy_args(parser)
     parser.add_argument("--ckpt", required=True, type=Path)
     parser.add_argument("--out-json", required=True, type=Path)
     parser.add_argument("--which", choices=("auto", "ema", "raw"), default="auto", help="weight selection")

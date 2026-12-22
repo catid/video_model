@@ -906,6 +906,9 @@ def test_pinned_cpu_student_strict_load_smoke_and_frozen_qm_fails(tmp_path, monk
                      (512, torch.float32, 1, None), (1024, torch.bfloat16, 2, None)]
     report = json.loads(out.read_text())
     assert report["provenance"] == runner._controller_provenance(g, 2)
+    assert report["policy_overrides"] == {}
+    assert report["u1_rope_policy"] == report["checkpoint"]["u1_rope_policy"] == g._u1_rope_settings(True, (4, 4))
+    assert report["dustbin_policy"] == report["checkpoint"]["dustbin"]
     assert all(row["passed"] for row in report["bench"].values())
     assert report["require_active_qm"] and not report["qm_active"]
     assert not report["passed"] and report["version"] == "v6.2" and report["stale_sections"] == []
@@ -1447,3 +1450,75 @@ def test_g74_stale_commit_cannot_satisfy_certification(tmp_path, monkeypatch):
     args = runner._parser().parse_args(["--ckpt", str(path), "--out-json", "unused"])
     with pytest.raises(RuntimeError, match=commit):
         runner.certify(args)
+
+
+def test_cli_policy_integer_bounds():
+    parser = runner._parser()
+    base = ["--ckpt", "in.pt", "--out-json", "out.json"]
+    grid, tokens = "--u1-ref-hw", "--dustbin-ref-tokens"
+    limit = 1 << 24
+    args = parser.parse_args([*base, grid, str(limit), tokens, str(limit)])
+    assert args.u1_ref_hw == (limit, limit) and args.dustbin_ref_tokens == limit
+    for oversized in (limit + 1, 10**400):
+        for flag, value in ((grid, str(oversized)), (grid, f"32,{oversized}"), (tokens, str(oversized))):
+            with pytest.raises(SystemExit) as exc:
+                parser.parse_args([*base, flag, value])
+            assert exc.value.code == 2
+
+
+def test_u1_cli_and_invalid_policy_flags():
+    parser = runner._parser()
+    base = ["--ckpt", "in.pt", "--out-json", "out.json"]
+    args = parser.parse_args(base)
+    assert args.u1_ref_hw is args.dustbin_ref_tokens is None
+    args = parser.parse_args([*base, "--u1-ref-hw=32,64", "--dustbin-ref-tokens", "4096"])
+    assert args.u1_ref_hw == (32, 64) and args.dustbin_ref_tokens == 4096
+    for flags in (["--u1-ref-hw", "64,0"], ["--u1-ref-hw", "4.0"], ["--u1-ref-hw=32,32,32"],
+                  ["--u1-ref-hw=4", "--u1-ref-hw=8"], ["--dustbin-ref-tokens", "0"],
+                  ["--dustbin-ref-tokens=-1"], ["--dustbin-ref-tokens=4.0"]):
+        with pytest.raises(SystemExit):
+            parser.parse_args([*base, *flags])
+
+
+@torch.no_grad()
+def test_u1_checkpoint_and_effective_certification_policies(tmp_path, monkeypatch):
+    path, out = tmp_path / "student.pt", tmp_path / "out.json"
+    with runner._release(runner._source(None)) as g, runner._cpu_threads():
+        student = g._student("cpu", 64).eval()
+        native = g._u1_rope_policy(student)
+        state = student.state_dict()
+        base = g._u1_rope_settings(True, (32, 48))
+        policy = dict(base, overrides={"blocks.1.mixer": native})
+        payload = dict(model_config=student.config.to_dict(), model_preset=g._PRESET,
+                       g3_qm_cfg=student.qm_refiner.cfg.to_dict(), ema_state_dict=state,
+                       u1_rope_policy=policy, dustbin_policy=g._dustbin_policy(student))
+        torch.save(payload, path)
+        state._metadata[""]["g65_u1_rope"] = native
+        with pytest.raises(ValueError, match="conflicting"):
+            runner._build_student(g, SimpleNamespace(payload=payload, key="ema_state_dict", state=state), None)
+        del student, state, payload
+
+    def check(model):
+        assert g._u1_rope_policy(model) == rope and g._dustbin_policy(model) == dustbin
+        checks.append(True)
+
+    def stream_case(g, model, *args, **kwargs):
+        check(model)
+        return dict(passed=True, parity={"qm": {"graph": {"qm_active": True}}})
+
+    monkeypatch.setattr(runner, "_environment", lambda: (torch.device("cpu"), {}))
+    monkeypatch.setattr(runner, "_infer_video", lambda ev, model, meta: check(model))
+    monkeypatch.setattr(runner, "_causal_window", lambda g, model, *_: {"passed": check(model) is None})
+    monkeypatch.setattr(runner, "_stream_case", stream_case)
+    for flags, rope, dustbin in (
+            ([], policy, g._dustbin_settings(False, 1024)),
+            (["--u1-ref-hw", "64", "--dustbin-ref-tokens", "4096"],
+             g._u1_rope_settings(True, (64, 64)), g._dustbin_settings(True, 4096))):
+        checks = []
+        assert runner.main(["--ckpt", str(path), "--out-json", str(out), *flags]) == 0
+        report = json.loads(out.read_text())
+        assert report["passed"] and len(checks) == 9
+        assert report["checkpoint"]["u1_rope_policy"] == policy
+        assert report["u1_rope_policy"] == report["provenance"]["u1_rope_policy"] == rope
+        assert report["dustbin_policy"] == report["provenance"]["dustbin_policy"] == dustbin
+        assert report["provenance"]["config_hash"] != runner._controller_provenance(g, 0)["config_hash"]

@@ -159,6 +159,7 @@ class FakeStream:
         self.model = model
         self.graph = cuda_graph
         self.dustbin = dict(scale_norm_dustbin=True, dustbin_ref_tokens=model.config.dustbin_ref_tokens)
+        self.u1_rope_policy = runner._provider()._effective_u1_rope_policy(model)
         self._graphs = []
         self.replays = self.steps = self.closed = 0
         self.prompts = []
@@ -232,9 +233,9 @@ def fake(monkeypatch):
     def load(path, *, which="ema", **kwargs):
         return model, dict(which=which, ckpt_rgb_norm="minus1_1", ckpt_sha256="sha")
 
-    provider = SimpleNamespace(_PRESET="student", _load_native=runner._provider()._load_native,
-                               build_pr2i_128m_o1_cudagraph_streamer=build)
-    monkeypatch.setattr(runner, "_provider", lambda: provider)
+    provider = runner._provider()
+    monkeypatch.setattr(provider, "_PRESET", "student")
+    monkeypatch.setattr(provider, "build_pr2i_128m_o1_cudagraph_streamer", build)
     monkeypatch.setattr(ev, "load_streaming_model", load)
     return model, streams
 
@@ -777,11 +778,11 @@ def test_certification_cli(fake, davis, monkeypatch, tmp_path):
     benchmark = runner._benchmark_arm
     scratch = set()
 
-    def checked_arm(ev, root, argv, folder, mode, checkpoint_sha, controller):
+    def checked_arm(ev, root, argv, folder, mode, checkpoint_sha, controller, overrides):
         parent = folder.parent.resolve()
         assert parent.is_relative_to("/home") and parent.is_dir()
         scratch.add(parent)
-        return benchmark(ev, root, argv, folder, mode, checkpoint_sha, controller)
+        return benchmark(ev, root, argv, folder, mode, checkpoint_sha, controller, overrides)
 
     monkeypatch.setattr(runner, "_benchmark_arm", checked_arm)
     davis[davis.index("--device") + 1] = "auto"
@@ -1040,3 +1041,75 @@ def test_real_s2_g65_wrapped_checkpoint_preserves_mf_policy(tmp_path):
         cert._build_student(g, broken, None)
     with pytest.raises(ValueError, match="model_config conflicts"):
         runner._cert_student(ev, args, "cpu", "pytorch")
+
+
+def test_cli_policy_integer_bounds():
+    grid, tokens = "--g63b-u1-ref-hw", "--g63b-dustbin-ref-tokens"
+    limit = 1 << 24
+    opts, _ = runner._parse_args([grid, str(limit), tokens, str(limit)])
+    assert opts.g63b_u1_ref_hw == (limit, limit) and opts.g63b_dustbin_ref_tokens == limit
+    for oversized in (limit + 1, 10**400):
+        for flag, value in ((grid, str(oversized)), (grid, f"32,{oversized}"), (tokens, str(oversized))):
+            with pytest.raises(SystemExit) as exc:
+                runner._parse_args([flag, value])
+            assert exc.value.code == 2
+
+
+def test_u1_cli_and_invalid_policy_flags():
+    opts, _ = runner._parse_args([])
+    assert opts.g63b_u1_ref_hw is opts.g63b_dustbin_ref_tokens is None
+    grid, tokens = "--g63b-u1-ref-hw", "--g63b-dustbin-ref-tokens"
+    opts, forwarded = runner._parse_args([grid, "64", tokens, "4096", "--", "--img-size", "512"])
+    assert opts.g63b_u1_ref_hw == (64, 64) and opts.g63b_dustbin_ref_tokens == 4096
+    assert forwarded == ["--img-size", "512"]
+    for bad in ("", "0", "-2", "1.0", "a", "1_024", "+2", " 8"):
+        for flag in (grid, tokens):
+            with pytest.raises(SystemExit):
+                runner._parse_args([flag, bad])
+    for bad in ("1,0", "64,", "2,3,4", ",32", "64, 8"):
+        with pytest.raises(SystemExit):
+            runner._parse_args([grid, bad])
+    with pytest.raises(SystemExit):
+        runner._parse_args([grid, "64", grid, "32"])
+    with pytest.raises(ValueError, match="conflicts"):
+        runner.main([tokens, "4096", "--override-arch1", "off"])
+
+
+@torch.no_grad()
+def test_u1_native_checkpoint_and_cli_provenance(tmp_path, monkeypatch, pixels):
+    g = runner._provider()
+    model = g._student("cpu", 64).eval()
+    state = model.state_dict()
+    native = g._effective_u1_rope_policy(model)
+    path, stats = tmp_path / "model.pt", tmp_path / "stats.json"
+    payload = dict(model_config=model.config.to_dict(), model_preset=g._PRESET, model_state_dict=state,
+                   g3_qm_cfg=model.qm_refiner.cfg.to_dict())
+    torch.save(payload, path)
+    args = runner._cert_args(ev, ["--ckpt", str(path), "--which", "raw"])
+    legacy, meta = runner._cert_student(ev, args, "cpu", "pytorch")
+    assert "g65_u1_rope" not in meta and g._u1_rope_policy(legacy) == native
+    del legacy
+    policy = dict(g._u1_rope_settings(True, (64, 64)), overrides={"blocks.5.mixer": native})
+    state._metadata[""]["g65_u1_rope"] = policy
+    payload["dustbin_policy"] = g._dustbin_policy(model)
+    torch.save(payload, path)
+    del model, state, payload
+    loaded, meta = runner._cert_student(ev, args, "cpu", "pytorch")
+    assert g._u1_rope_policy(loaded) == meta["g65_u1_rope"] == policy
+    del loaded
+
+    def main(argv):
+        student, _ = ev.load_streaming_model(path, which="raw", device="cpu", hyena_backend="pytorch")
+        ev.apply_model_arch_overrides(student)
+        ev.infer_video(_video(3, (0,)), _factory(student, 64, dtype="float32"), img_size=64, io_workers=1)
+
+    monkeypatch.setattr(ev, "main", main)
+    for flags, rope, dustbin in (
+            ([], policy, g._dustbin_settings(False, 1024)),
+            (["--g63b-u1-ref-hw", "32,48", "--g63b-dustbin-ref-tokens", "4096"],
+             g._u1_rope_settings(True, (32, 48)), g._dustbin_settings(True, 4096))):
+        runner.main(["--g63b-mode", "eager", "--g63b-stats-json", str(stats), *flags])
+        report = json.loads(stats.read_text())
+        assert report["eligible"] and report["steps"] == 2
+        assert report["u1_rope_policy"] == report["accelerator"]["u1_rope_policy"] == rope
+        assert report["dustbin_policy"] == report["accelerator"]["dustbin_policy"] == dustbin

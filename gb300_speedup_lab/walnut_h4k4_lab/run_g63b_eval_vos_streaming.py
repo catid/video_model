@@ -49,10 +49,39 @@ _DEFAULT_ROOT = _REPO.parent / "cache/walnut_pr2k_src"
 _CERT_ROOT = _REPO.parent / "cache"
 _FIFO_REQUIRED = "G63B O(1) requires --window 16 --mem-policy recent_fifo"
 _BLOCK = 16
+_MAX_POLICY_INT = 1 << 24  # Match G63B before importing the selected checkout.
+
+
+def _add_policy_args(parser, prefix=""):
+    """Shared by the two standalone runners before selecting a PR-2K checkout."""
+    def positive(value):
+        number = int(value) if value.isascii() and value.isdecimal() else 0
+        if not 1 <= number <= _MAX_POLICY_INT:
+            raise argparse.ArgumentTypeError(f"expected a positive integer <= {_MAX_POLICY_INT}")
+        return number
+
+    def grid(value):
+        dims = tuple(positive(part) for part in value.split(","))
+        if len(dims) not in (1, 2):
+            raise argparse.ArgumentTypeError("expected N or H,W")
+        return dims * 2 if len(dims) == 1 else dims
+
+    class SetOnce(argparse.Action):
+        def __call__(self, parser, namespace, values, option_string=None):
+            previous = getattr(namespace, self.dest)
+            if previous is not None and previous != values:
+                parser.error(f"conflicting values for {option_string}")
+            setattr(namespace, self.dest, values)
+
+    parser.add_argument("--" + prefix + "u1-ref-hw", type=grid, action=SetOnce, metavar="H,W",
+                        help="enable FOV-normalized RoPE with reference grid N or H,W")
+    parser.add_argument("--" + prefix + "dustbin-ref-tokens", type=positive, action=SetOnce, metavar="N",
+                        help="enable scale-normalized dustbin with N reference tokens")
 
 
 def _parse_args(argv):
     parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    _add_policy_args(parser, "g63b-")
     parser.add_argument("--g63b-mode", choices=("cuda_graph", "eager", "off"), default="cuda_graph")
     parser.add_argument("--g63b-kv-policy", choices=("fifo", "spread", "transformed_age_qual"), default="fifo")
     parser.add_argument("--g63b-protect-recent", type=int, choices=range(14), default=0)
@@ -84,11 +113,12 @@ def _controller(opts):
         "ic2_dyn_decay", "ic2_slot_aligned", "mf_delayed_rel", "pool_kv", "zero_copy_kv")}
 
 
-def _provenance(policy, dustbin):
+def _provenance(policy, dustbin, u1_rope_policy):
     sources = dict(g63b=_MODULE.with_name("g63b_pr2i_g62_128m_o1_cudagraph_fps_sm103.py"),
                    g28=_MODULE.with_name("g28_128m_o1_stream_sm103.py"), g68a=_MODULE)
     return dict(name="G63B", revision="v3", runner="G68A", runner_revision=_VERSION,
                 source_sha256={k: _sha(v) for k, v in sources.items()}, dustbin=dustbin,
+                dustbin_policy=dustbin, u1_rope_policy=u1_rope_policy,
                 controller=dict(policy, k_mem=16, mf_num_mature=4 if policy["mf_delayed_rel"] else 0,
                                 asym_kv_mode="pool_t_gt_0" if policy["pool_kv"] else "match_causal_full"))
 
@@ -147,6 +177,7 @@ def _evaluator(root):
                     action.help = action.help.replace("0.000%", "0.000%%")
             parser.epilog = ("--pr2i-root PATH, --g63b-mode {cuda_graph,eager,off} (default cuda_graph), "
                              "--g63b-stats-json PATH, --g63b-require-eligible, --certify-out-json PATH. "
+                             "Optional --g63b-u1-ref-hw N or H,W and --g63b-dustbin-ref-tokens N. "
                              f"{_FIFO_REQUIRED}. Controller options include "
                              "--g63b-kv-policy {fifo,spread,transformed_age_qual}, "
                              "--g63b-protect-recent INT (0..13, default 0), "
@@ -389,12 +420,12 @@ def _infer_video(ev, video, factory, session, **kwargs):
         getattr(runner, "_pair_corr_cache", {}).clear()
 
 
-def _report(root, mode, controller=None):
+def _report(root, mode, controller=None, overrides=None):
     return dict(wave=_WAVE, version=_VERSION, commit=_COMMIT, pr2i_root=str(root),
                 allow_live_repo=True, mode=mode, models_loaded=0, streams=0, captures=0,
                 controller=controller or _controller(_parse_args([])[0]), gdn2_gluon_calls=0, gdn2_wave6_calls=0,
                 graphs=0, resets=0, steps=0, replays=0, replay_allocations=0, videos=0,
-                eligible=False, success=False, fallback=None)
+                policy_overrides=overrides or {}, eligible=False, success=False, fallback=None)
 
 
 def _supports_memory(window, policy):
@@ -410,7 +441,7 @@ def _hooks(ev, mode, required, report):
     sessions = {}
     loaded = None
     pending_config = None
-    serialized_policy = None
+    expected_dustbin = None
     graph = mode == "cuda_graph"
 
     def fallback(reason):
@@ -429,6 +460,8 @@ def _hooks(ev, mode, required, report):
                 # Reject before native main opens the per-frame file for writing.
                 fallback(_FIFO_REQUIRED)
             config["streaming_engine"] = "g63b_o1_stateful" if sessions else "sliding_window"
+            if report["policy_overrides"]:
+                config.update(u1_rope_policy=report["u1_rope_policy"], dustbin_policy=report["dustbin_policy"])
             if sessions:
                 config["accelerator"] = report["accelerator"]
             else:
@@ -437,14 +470,19 @@ def _hooks(ev, mode, required, report):
 
     @wraps(native_load)
     def load(*args, **kwargs):
-        nonlocal loaded, serialized_policy
+        nonlocal loaded, expected_dustbin
         if required and mode == "off":
             raise RuntimeError("--g63b-require-eligible conflicts with off mode")
         result = _provider()._load_native(ev, native_load, *args, **kwargs)
         if sessions and loaded is not result[0]:
             raise RuntimeError("Cannot replace the model of an active G63B shard")
         loaded, meta = result
-        serialized_policy = meta.get("g65_dustbin")
+        g = _provider()
+        overrides = report["policy_overrides"]
+        g.apply_u1_rope_and_dustbin_policy(loaded, **overrides)
+        report.update(u1_rope_policy=g._effective_u1_rope_policy(loaded),
+                      dustbin_policy=g._effective_dustbin_policy(loaded))
+        expected_dustbin = report["dustbin_policy"] if "dustbin_ref_tokens" in overrides else meta.get("g65_dustbin")
         report["models_loaded"] += 1
         report.update(ckpt_sha256=meta.get("ckpt_sha256"), which=meta.get("which"))
         if mode != "off":
@@ -459,8 +497,11 @@ def _hooks(ev, mode, required, report):
     @wraps(native_overrides)
     def apply_overrides(model, **kwargs):
         result = native_overrides(model, **kwargs)
-        if model is loaded and serialized_policy is not None:
-            _provider()._check_dustbin(model, serialized_policy)
+        if model is loaded:
+            g = _provider()
+            g._check_dustbin(model, expected_dustbin)
+            g._check_u1_rope(model, report["u1_rope_policy"])
+            report["dustbin_policy"] = g._effective_dustbin_policy(model)
         return result
 
     @wraps(native_iter)
@@ -487,7 +528,7 @@ def _hooks(ev, mode, required, report):
                 session = _Stream(stream, graph, report)
                 stack.callback(session.close)
                 sessions[key] = session
-                report["accelerator"] = _provenance(report["controller"], stream.dustbin)
+                report["accelerator"] = _provenance(report["controller"], stream.dustbin, stream.u1_rope_policy)
                 if pending_config is not None:
                     # Bind only a successfully built stream, before PR-2I writes the shard.
                     del pending_config["config_hash"]
@@ -651,10 +692,10 @@ def _causal_gate(ev, model, video, norm, controller=None):
                              qm_coarse_logits=float(diff[2])))
 
 
-def _benchmark_arm(ev, root, argv, folder, mode, checkpoint_sha, controller=None):
+def _benchmark_arm(ev, root, argv, folder, mode, checkpoint_sha, controller=None, overrides=None):
     ranks = []
     for rank in range(2):
-        stats = _report(root, mode, controller)
+        stats = _report(root, mode, controller, overrides)
         _run(ev, [*argv, "--shard", f"{rank}/2", "--out", str(folder)],
              mode, mode != "off", stats)
         if stats["ckpt_sha256"] != checkpoint_sha:
@@ -710,19 +751,25 @@ def _cert_args(ev, argv):
     return args
 
 
-def _cert_student(ev, args, device, backend):
+def _cert_student(ev, args, device, backend, overrides=None):
     g = _provider()
     model, meta = g._load_native(ev, ev.load_streaming_model, args.ckpt, which=args.which, device=device,
                                  hyena_backend=backend, g5_router_compat=bool(args.g5_router_compat))
+    overrides = overrides or {}
+    g.apply_u1_rope_and_dustbin_policy(model, **overrides)
     ev.apply_model_arch_overrides(model, override_arch1=args.override_arch1,
                                   override_arch2=args.override_arch2,
                                   override_causal_best=args.override_causal_best)
-    if "g65_dustbin" in meta:
-        g._check_dustbin(model, meta["g65_dustbin"])
+    if "dustbin_ref_tokens" in overrides:
+        g._check_dustbin(model, g._dustbin_settings(True, overrides["dustbin_ref_tokens"]))
+    else:
+        g._check_dustbin(model, meta.get("g65_dustbin"))
+    if "u1_ref_hw" not in overrides:
+        g._check_u1_rope(model, meta.get("g65_u1_rope"))
     return model.requires_grad_(False), meta
 
 
-def certify_runner(ev, root, argv, controller=None):
+def certify_runner(ev, root, argv, controller=None, overrides=None):
     """Run fresh end-to-end gates, including native J/F and HMM scoring."""
     from gb300_speedup_lab.walnut_h4k4_lab import run_g63b_certify_128m_ckpt as cert
 
@@ -751,14 +798,14 @@ def certify_runner(ev, root, argv, controller=None):
 
     files = hashes()
     with cert._cpu_threads():
-        cpu, meta = _cert_student(ev, args, "cpu", "pytorch")
+        cpu, meta = _cert_student(ev, args, "cpu", "pytorch", overrides)
         norm = args.rgb_norm
         if norm == "auto":
             norm = "minus1_1" if meta["ckpt_rgb_norm"] == "minus1_1" else "imagenet"
         video, _ = tasks[0].build_inputs()
         gate2 = _causal_gate(ev, cpu, video, norm if args.imagenet_norm else "none", controller)
         del cpu
-        student, _ = _cert_student(ev, args, device, "triton")
+        student, _ = _cert_student(ev, args, device, "triton", overrides)
         # Reuse G66B's 64-query raw mask/occ/QM comparison and cross-video reset probe.
         parity = cert._stream_case(g, student, args.img_size, getattr(ev.torch, args.dtype), controller=controller)
         del student
@@ -770,7 +817,7 @@ def certify_runner(ev, root, argv, controller=None):
             raise ValueError("G68A certification scratch must be under /home")
         cache.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=cache, prefix="tmp_g68a_cert_") as scratch:
-            arms = {mode: _benchmark_arm(ev, root, common, Path(scratch) / mode, mode, files["checkpoint"], controller)
+            arms = {mode: _benchmark_arm(ev, root, common, Path(scratch) / mode, mode, files["checkpoint"], controller, overrides)
                     for mode in ("off", "eager", "cuda_graph")}
     speedup, projection = _compare_arms(arms)
     if files != hashes():
@@ -790,18 +837,24 @@ def main(argv=None):
     opts, forwarded = _parse_args(argv)
     root = _discover_root(opts.pr2i_root)
     stats, certificate = opts.g63b_stats_json, opts.certify_out_json
-    report = _report(root, opts.g63b_mode, _controller(opts))
+    overrides = {key: value for key in ("u1_ref_hw", "dustbin_ref_tokens")
+                 if (value := getattr(opts, "g63b_" + key)) is not None}
+    report = _report(root, opts.g63b_mode, _controller(opts), overrides)
     start = time.perf_counter()
     with patch.object(sys, "dont_write_bytecode", True), _evaluator(root) as ev:
         # Parse the complete native CLI and validate all destinations before
         # enabling even failure reports. This also keeps --help side-effect free.
         args = _cert_args(ev, forwarded) if certificate else ev.build_arg_parser().parse_args(forwarded)
+        if "dustbin_ref_tokens" in overrides and args.override_arch1 == "off":
+            raise ValueError("--g63b-dustbin-ref-tokens conflicts with --override-arch1 off")
         _validate_outputs(ev, root, args, opts)
         try:
             if certificate:
-                result = certify_runner(ev, root, forwarded, report["controller"])
+                result = certify_runner(ev, root, forwarded, report["controller"], overrides)
                 _write_json(certificate, result)
-                report.update(success=result["passed"], mode="certify", certificate=str(certificate))
+                report.update(success=result["passed"], mode="certify", certificate=str(certificate),
+                              u1_rope_policy=result["accelerator"]["u1_rope_policy"],
+                              dustbin_policy=result["accelerator"]["dustbin_policy"])
                 return
             return _run(ev, forwarded, opts.g63b_mode, opts.g63b_require_eligible, report)
         except SystemExit:

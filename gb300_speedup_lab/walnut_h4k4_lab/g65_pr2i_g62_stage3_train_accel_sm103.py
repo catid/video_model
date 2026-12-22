@@ -23,6 +23,13 @@ the wrapper setter and restores the latest rate after capture.
         norm = b.finish_step(opt)
     clean = b.export_clean_student()
 
+The bridge leaves existing RoPE and dustbin settings alone by default.
+Pass u1_ref_hw=(64, 64) to enable FOV normalization. Passing
+dustbin_ref_tokens=4096 enables dustbin scaling unless scale_norm_dustbin
+is explicitly False. Overlapping bridges share compatible policies and
+checkpoint hooks. The last close restores the overridden settings. Each
+bridge retains its training policies for clean export.
+
 For a dense update, replace zero_grad through finish_step with
     metrics = b.train_step(frames, prompt, target_masks=masks, optimizer=opt)
 
@@ -64,9 +71,10 @@ when one object is empty and a sibling is visible. The sibling retains
 endpoint KD in _chunk_loss, matching G59 at T=16.
 Fixed-shape Soup7 rollouts on one device or static NCCL can capture the complete
 truncated forward and backward after warmup. S2 batches objects on SM103
-when they share one stream. Small batches below 1024 pixels can use independent
-CUDA streams during graph replay. For DDP, enable each trainable ablation
-in both prepare_g65_student_for_ddp and the bridge before training.
+on the owner stream. Other CUDA devices can use side streams for eager
+rollouts below 1024 pixels after warmup. CPU uses serial execution.
+For DDP, enable each trainable ablation in both prepare_g65_student_for_ddp
+and the bridge before training.
 
 The single-chunk student uses G28-A2 BF16 physical staircase attention by default.
 use_fp8_staircase=True enables G29 FP8 and device-side repair counters.
@@ -400,6 +408,206 @@ class _G65HRingTupleTConv(torch.autograd.Function):
         return (dk.unsqueeze(0).to(k_dtype) if need_k else None, dsc, *dh)
 
 
+_ROLLOUT_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
+
+
+@triton.jit
+def _g65_short3_fwd_kernel(X0, X1, X2, W, Bias, Y, C, HW, HAS_BIAS: tl.constexpr, BLOCK: tl.constexpr):
+    bc = tl.program_id(0)
+    c = bc % C
+    j = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    idx = bc.to(tl.int64) * HW + j
+    y = tl.load(X0 + idx, j < HW, 0.).to(tl.float32) * tl.load(W + 3*c).to(tl.float32)
+    y += tl.load(X1 + idx, j < HW, 0.).to(tl.float32) * tl.load(W + 3*c + 1).to(tl.float32)
+    y += tl.load(X2 + idx, j < HW, 0.).to(tl.float32) * tl.load(W + 3*c + 2).to(tl.float32)
+    if HAS_BIAS:
+        y += tl.load(Bias + c).to(tl.float32)
+    tl.store(Y + idx, y, j < HW)
+
+
+@triton.jit
+def _g65_short3_bwd_kernel(DY, W, X0, X1, X2, DX0, DX1, DX2, Partial, C, HW,
+                           NEED: tl.constexpr, BLOCK: tl.constexpr):
+    bc = tl.program_id(0)
+    c = bc % C
+    j = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    idx = bc.to(tl.int64) * HW + j
+    dy = tl.load(DY + idx, j < HW, 0.).to(tl.float32)
+    WIDTH: tl.constexpr = (3 if NEED & 8 else 0) + (1 if NEED & 16 else 0)
+    p = (tl.program_id(1) * tl.num_programs(0) + bc) * WIDTH
+    inputs = (X0, X1, X2)
+    grads = (DX0, DX1, DX2)
+    for k in tl.static_range(3):
+        if NEED & (1 << k):
+            tl.store(grads[k] + idx, dy * tl.load(W + 3*c + k).to(tl.float32), j < HW)
+        if NEED & 8:
+            x = tl.load(inputs[k] + idx, j < HW, 0.).to(tl.float32)
+            tl.store(Partial + p + k, tl.sum(dy * x, 0))
+    if NEED & 16:
+        tl.store(Partial + p + WIDTH - 1, tl.sum(dy, 0))
+
+
+def _short3_parameters(weight, bias, channels, device):
+    return (weight is not None and weight.shape in ((channels, 1, 3), (channels, 1, 3, 1, 1))
+            and (bias is None or bias.shape == (channels,))
+            and all(t is None or (t.device == device and t.dtype in _ROLLOUT_DTYPES and t.is_contiguous())
+                    for t in (weight, bias)))
+
+
+class _G65ShortTConv3Fn(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, prev2, prev1, cur, weight, bias):
+        b, c, h, w = cur.shape
+        if (min(b, c, h, w) <= 0 or c % 3 or cur.dtype not in _ROLLOUT_DTYPES
+                or not _short3_parameters(weight, bias, c, cur.device)
+                or not all(t.shape == cur.shape and t.device == cur.device and t.dtype == cur.dtype
+                           and t.is_contiguous() for t in (prev2, prev1, cur))):
+            raise ValueError("invalid short3 geometry or layout")
+        ctx.grid = (b*c, triton.cdiv(h*w, 512))
+        ctx.weight = weight.shape, weight.dtype
+        ctx.bias_dtype = bias.dtype if bias is not None else None
+        taps = weight.to(cur.dtype)
+        offset = bias.to(cur.dtype) if bias is not None else taps
+        ctx.save_for_backward(taps, *((prev2, prev1, cur) if ctx.needs_input_grad[3] else ()))
+        y = torch.empty_like(cur)
+        with torch.cuda.device(cur.device):
+            _remember(_g65_short3_fwd_kernel[ctx.grid](
+                prev2, prev1, cur, taps, offset, y, c, h*w, bias is not None, 512, enable_fp_fusion=False))
+        return y
+
+    @staticmethod
+    def backward(ctx, dy):
+        taps, *xs = ctx.saved_tensors
+        dy = dy.contiguous()
+        b, c, h, w = dy.shape
+        need = ctx.needs_input_grad
+        mask = sum(1 << i for i, req in enumerate(need) if req)
+        dx = [torch.empty_like(dy) if req else None for req in need[:3]]
+        dest = [d if d is not None else dy for d in dx]
+        width = 3*need[3] + need[4]
+        partial = dy.new_empty((ctx.grid[1]*b, c, width), dtype=torch.float32) if width else None
+        with torch.cuda.device(dy.device):
+            _remember(_g65_short3_bwd_kernel[ctx.grid](
+                dy, taps, *(xs or [dy]*3), *dest, partial if partial is not None else dy,
+                c, h*w, mask, 512, enable_fp_fusion=False))
+        dw = db = None
+        if partial is not None:
+            # Autograd reverses weight.to(activation_dtype).float() through
+            # the activation dtype even when the parameter is FP32.
+            total = partial.sum(0).to(dy.dtype)
+            if need[3]:
+                shape, dtype = ctx.weight
+                dw = total[:, :3].contiguous().view(shape).to(dtype)
+            if need[4]:
+                db = total[:, -1].contiguous().to(ctx.bias_dtype)
+        return *dx, dw, db
+
+
+@triton.jit
+def _g65_outer_fwd_kernel(V, Mixed, W, Y, Rstd, HW, VB, eps, C: tl.constexpr):
+    t = tl.program_id(0)
+    c = tl.arange(0, C).to(tl.int64)
+    j = c * HW + t % HW
+    b = (t // HW).to(tl.int64)
+    v = tl.load(V + b * VB + j).to(tl.float32)
+    mixed = tl.load(Mixed + b * C * HW + j).to(tl.float32)
+    g = tl.sigmoid(v) * mixed
+    r = tl.rsqrt(tl.sum(g * g, 0) / C + eps)
+    tl.store(Rstd + t, r)
+    tl.store(Y + t.to(tl.int64) * C + c, g * r * tl.load(W + c).to(tl.float32))
+
+
+@triton.jit
+def _g65_outer_bwd_kernel(DY, V, Mixed, W, Rstd, DV, DM, HW, VB, C: tl.constexpr,
+                          NEED_V: tl.constexpr, NEED_M: tl.constexpr):
+    t = tl.program_id(0)
+    c = tl.arange(0, C).to(tl.int64)
+    j = c * HW + t % HW
+    b = (t // HW).to(tl.int64)
+    idx = b * C * HW + j
+    s = tl.sigmoid(tl.load(V + b * VB + j).to(tl.float32))
+    mixed = tl.load(Mixed + idx).to(tl.float32)
+    g = s * mixed
+    r = tl.load(Rstd + t)
+    d = tl.load(DY + t.to(tl.int64) * C + c).to(tl.float32) * tl.load(W + c).to(tl.float32)
+    dr = tl.sum(d * g, 0)
+    dg = d * r - (dr * (r * r * r) / C) * g
+    if NEED_V:
+        tl.store(DV + idx, (dg * mixed) * (1. - s) * s)
+    if NEED_M:
+        tl.store(DM + idx, dg * s)
+
+
+@triton.jit
+def _g65_outer_dw_kernel(DY, V, Mixed, Rstd, Partial, HW, VB, C: tl.constexpr,
+                         TOKENS: tl.constexpr, CHANNELS: tl.constexpr):
+    b = tl.program_id(2).to(tl.int64)
+    p = tl.program_id(0).to(tl.int64) * TOKENS + tl.arange(0, TOKENS)
+    c = tl.program_id(1).to(tl.int64) * CHANNELS + tl.arange(0, CHANNELS)
+    j = c[:, None] * HW + p[None, :]
+    v = tl.load(V + b * VB + j, p[None, :] < HW, 0.).to(tl.float32)
+    mixed = tl.load(Mixed + b * C * HW + j, p[None, :] < HW, 0.).to(tl.float32)
+    t = b * HW + p
+    r = tl.load(Rstd + t, p < HW, 0.)
+    dy = tl.load(DY + t[None, :] * C + c[:, None], p[None, :] < HW, 0.).to(tl.float32)
+    total = tl.sum(dy * (tl.sigmoid(v) * mixed * r[None, :]), 1)
+    tl.store(Partial + (b * tl.num_programs(0) + tl.program_id(0)) * C + c, total)
+
+
+class _G65HyenaOuterGateNormFn(torch.autograd.Function):
+    weight_dtype = None
+
+    @classmethod
+    def forward(cls, ctx, v, mixed, weight, eps):
+        if v.ndim != 5 or v.shape != mixed.shape or not v.numel() or v.size(2) != 1:
+            raise ValueError("expected matching nonempty outer gate inputs [B,C,1,H,W]")
+        b, c, _, h, w = v.shape
+        # The gate can be a QKV slice, so only the batch stride is variable.
+        if (not 1 <= c <= 2048 or c & (c - 1) or weight.shape != (c,)
+                or v.dtype not in _ROLLOUT_DTYPES or mixed.dtype != v.dtype
+                or weight.dtype != (cls.weight_dtype or v.dtype)
+                or mixed.device != v.device or weight.device != v.device
+                or v.layout != torch.strided or not v[0].is_contiguous()
+                or not mixed.is_contiguous() or not weight.is_contiguous()):
+            raise ValueError("invalid outer gate channels, layout, device or dtype")
+        y = v.new_empty((b, 1, h, w, c))
+        r = v.new_empty(b*h*w, dtype=torch.float32)
+        with torch.cuda.device(v.device):
+            _remember(_g65_outer_fwd_kernel[(b*h*w,)](
+                v, mixed, weight, y, r, h*w, v.stride(0), eps, c, num_warps=4, enable_fp_fusion=False))
+        # Save the parameter by reference for dV/dMixed and version checking.
+        ctx.save_for_backward(v, mixed, r, weight)
+        return y
+
+    @staticmethod
+    def backward(ctx, dy):
+        v, mixed, r, weight = ctx.saved_tensors
+        b, c, _, h, w = v.shape
+        dy = dy.contiguous()
+        nv, nm, nw, _ = ctx.needs_input_grad
+        dv = torch.empty_like(mixed) if nv else None
+        dm = torch.empty_like(mixed) if nm else None
+        dw = None
+        with torch.cuda.device(v.device):
+            if nv or nm:
+                _remember(_g65_outer_bwd_kernel[(b*h*w,)](
+                    dy, v, mixed, weight, r, dv if nv else dy, dm if nm else dy, h*w, v.stride(0),
+                    c, nv, nm, num_warps=4, enable_fp_fusion=False))
+            if nw:
+                # Reduce over contiguous spatial tiles, avoiding a B*H*W*C scratch tensor.
+                tiles, channels = triton.cdiv(h*w, 64), min(c, 32)
+                partial = v.new_empty((b*tiles, c), dtype=torch.float32)
+                _remember(_g65_outer_dw_kernel[(tiles, c//channels, b)](
+                    dy, v, mixed, r, partial, h*w, v.stride(0), c, 64, channels, enable_fp_fusion=False))
+                dw = partial.sum(0).to(weight.dtype)
+        return dv, dm, dw, None
+
+
+class _G65HyenaOuterGateFP32WeightFn(_G65HyenaOuterGateNormFn):
+    # Autocast keeps the RMS weight in FP32. Never round it to the activation dtype.
+    weight_dtype = torch.float32
+
+
 def _cpu_bands(s, t, y, ignore, missing):
     missing = missing[..., None, None]
     valid = g59._valid_pixels(y.masked_fill(missing, 0), ignore)
@@ -585,19 +793,26 @@ def _endpoint_kd(mask, occ, tm, to, truth, *, group=None, valid_objects=None,
 
 _HRING_KERNELS = {"_g65_hring_tuple_fwd_kernel", "_g65_hring_tuple_bwd_dh_kernel",
                   "_g65_hring_tuple_bwd_dk_kernel"}
+_SHORT_KERNELS = {"_g65_short3_fwd_kernel", "_g65_short3_bwd_kernel"}
+_OUTER_KERNELS = {"_g65_outer_fwd_kernel", "_g65_outer_bwd_kernel", "_g65_outer_dw_kernel"}
+_KV_KERNELS = {"_kv_pack_fwd_kernel", "_kv_pack_bwd_kernel", "_kv_materialize_slots_kernel"}
+_ROLLOUT_KERNELS = _HRING_KERNELS | _SHORT_KERNELS | _OUTER_KERNELS | _KV_KERNELS
+_KL_KERNELS = {"_g65_kl_fwd", "_g65_kl_bwd"}
 
 
-def _valid_kernel_set(names):
-    required = {"_g65_kl_fwd", "_g65_kl_bwd"}
-    return required <= names <= required | _HRING_KERNELS | {"_g65_repair_counts"}
+def _valid_kernel_set(names, *, rollout=True):
+    required = _KL_KERNELS | (_ROLLOUT_KERNELS if rollout else set())
+    return required <= names <= required | {"_g65_repair_counts"}
 
 
 def audit_sm103a():
     """Assemble the actual G65 runtime specializations under all three policies."""
     audit = g62._bind(g63b._audit_ptx, _WORK=_WORK)
-    # A standalone temporal forward/backward can be audited without running KL.
-    # Full benchmark reports still require both KL kernels.
-    if set(_PTX) != _HRING_KERNELS and not _valid_kernel_set(set(_PTX)):
+    # Unit tests audit individual families. Benchmark sections separately
+    # enforce the required coverage for their own execution mode.
+    names = set(_PTX)
+    if (names not in (_HRING_KERNELS, _SHORT_KERNELS, _OUTER_KERNELS, _KV_KERNELS)
+            and not _valid_kernel_set(names, rollout=bool(names & _ROLLOUT_KERNELS))):
         raise RuntimeError("missing G65 kernel executions")
     rows = []
     for name, variants in sorted(_PTX.items()):
@@ -678,6 +893,8 @@ def _prepare_chunk(frames, prompt, valid_frame_mask=None, valid_objects=None, *,
     if frames.ndim != 5 or frames.shape[1:3] != (_rollout_length(rollout_chunks), 3):
         raise ValueError("expected frames [B,16*rollout_chunks,3,H,W]")
     b, t, _, h, w = frames.shape
+    if min(b, h, w) <= 0:
+        raise ValueError("expected nonempty rollout batch and spatial dimensions")
     if prompt.ndim != 4 or prompt.shape != (b, prompt.size(1), h, w) or not prompt.size(1):
         raise ValueError("expected prompt [B,K,H,W]")
     for flag in (valid_frame_mask, context_frame_mask, label_valid_mask):
@@ -804,12 +1021,33 @@ def _register_sink(raw, *, lr_scale=1.0):
     return qm
 
 
+class _PickledMethod:
+    """Rebuild a live MethodType from its function and the deserialized child."""
+
+    def __init__(self, method):
+        self.method = method
+
+    def __reduce__(self):
+        return self.method.__func__.__get__, (self.method.__self__,)
+
+
+def _ablation_getstate(module, name):
+    # The training/streaming providers check bound method identity. Only
+    # substitute its pickle representation in the child's copied state.
+    state = type(module).__getstate__(module)
+    method = state.get(name)
+    if isinstance(method, types.MethodType) and method.__self__ is module:
+        state[name] = _PickledMethod(method)
+    return state
+
+
 def _install_sink(raw, stack=None, *, lr_scale=1.0):
     from types import MethodType
     qm = _register_sink(raw, lr_scale=lr_scale)
     attention = MethodType(_sink_attention, qm)
     if stack is None:
         qm._cross_attn = attention
+        qm.__getstate__ = partial(_ablation_getstate, qm, "_cross_attn")
     else:
         stack.enter_context(patch.object(qm, "_cross_attn", attention))
 
@@ -925,6 +1163,7 @@ def _soft_freeze(raw, stack=None, *, tensors=None, init_bias=0.0):
         wrapped = types.MethodType(_mid_occ_reduce_forward, mid)
         if stack is None:
             mid.forward = wrapped
+            mid.__getstate__ = partial(_ablation_getstate, mid, "forward")
         else:
             stack.enter_context(patch.object(mid, "forward", wrapped))
     if not mixer.use_occ_freeze:
@@ -1015,6 +1254,202 @@ def _mf_tile_sum(x):
     return x
 
 
+@triton.jit
+def _kv_read_slot(BaseK, BaseV, ChunkK, ChunkV, Owner, bh, s, j, Heads, T, LD, HAS_BASE: tl.constexpr):
+    own = tl.load(Owner + (bh // Heads).to(tl.int64) * 15 + s)
+    if (own >= 0) & (own < T):
+        idx = (bh.to(tl.int64) * T + own) * LD + j
+        k = tl.load(ChunkK + idx, j < LD, 0.)
+        v = tl.load(ChunkV + idx, j < LD, 0.)
+    else:
+        idx = (bh.to(tl.int64) * 15 + s) * LD + j
+        limit = tl.where(own < 0, LD, 0)
+        k = tl.load(BaseK + idx, (j < limit) & HAS_BASE, 0.)
+        v = tl.load(BaseV + idx, (j < limit) & HAS_BASE, 0.)
+    return k, v
+
+
+@triton.jit
+def _kv_pack_fwd_kernel(PK, PV, BaseK, BaseV, ChunkK, ChunkV, Owner, K, V,
+                        Heads, T, PD, LD, N, HAS_BASE: tl.constexpr, BLOCK: tl.constexpr):
+    tile, bh = tl.program_id(0), tl.program_id(1)
+    # Tile counts fit the launch grid. Element pitches can exceed INT32_MAX.
+    PD, LD = tl.cast(PD, tl.int64), tl.cast(LD, tl.int64)
+    prompt_tiles = tl.cdiv(PD, BLOCK).to(tl.int32)
+    out = bh.to(tl.int64) * (PD + N * LD)
+    if tile < prompt_tiles:
+        j = tile.to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+        idx = bh.to(tl.int64) * PD + j
+        tl.store(K + out + j, tl.load(PK + idx, j < PD, 0.), j < PD)
+        tl.store(V + out + j, tl.load(PV + idx, j < PD, 0.), j < PD)
+    else:
+        tiles = tl.cdiv(LD, BLOCK).to(tl.int32)
+        s = (tile - prompt_tiles) // tiles
+        j = ((tile - prompt_tiles) % tiles).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+        k, v = _kv_read_slot(BaseK, BaseV, ChunkK, ChunkV, Owner, bh, s, j, Heads, T, LD, HAS_BASE)
+        dst = out + PD + s * LD + j
+        tl.store(K + dst, k, j < LD)
+        tl.store(V + dst, v, j < LD)
+
+
+@triton.jit
+def _kv_pack_bwd_kernel(DK, DV, Owner, DPK, DPV, DChunkK, DChunkV, Heads, T, PD, LD, N,
+                        NEED_PK: tl.constexpr, NEED_PV: tl.constexpr, BLOCK: tl.constexpr):
+    tile, bh = tl.program_id(0), tl.program_id(1)
+    # Tile counts fit the launch grid. Element pitches can exceed INT32_MAX.
+    PD, LD = tl.cast(PD, tl.int64), tl.cast(LD, tl.int64)
+    prompt_tiles = tl.cdiv(PD, BLOCK).to(tl.int32)
+    src = bh.to(tl.int64) * (PD + N * LD)
+    if tile < prompt_tiles:
+        j = tile.to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+        idx = bh.to(tl.int64) * PD + j
+        if NEED_PK:
+            tl.store(DPK + idx, tl.load(DK + src + j, j < PD, 0.), j < PD)
+        if NEED_PV:
+            tl.store(DPV + idx, tl.load(DV + src + j, j < PD, 0.), j < PD)
+    else:
+        tiles = tl.cdiv(LD, BLOCK).to(tl.int32)
+        s = (tile - prompt_tiles) // tiles
+        own = tl.load(Owner + (bh // Heads).to(tl.int64) * 15 + s)
+        # Each tick wrote exactly one slot per row. Live owners are unique,
+        # and the dependency edge serializes additions across ticks.
+        if (own >= 0) & (own < T):
+            j = ((tile - prompt_tiles) % tiles).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+            idx = (bh.to(tl.int64) * T + own) * LD + j
+            pos = src + PD + s * LD + j
+            dk = tl.load(DChunkK + idx, j < LD, 0.).to(tl.float32)
+            dv = tl.load(DChunkV + idx, j < LD, 0.).to(tl.float32)
+            tl.store(DChunkK + idx, dk + tl.load(DK + pos, j < LD, 0.).to(tl.float32), j < LD)
+            tl.store(DChunkV + idx, dv + tl.load(DV + pos, j < LD, 0.).to(tl.float32), j < LD)
+
+
+@triton.jit
+def _kv_materialize_slots_kernel(BaseK, BaseV, ChunkK, ChunkV, Owner, K, V,
+                                 Heads, T, LD, HAS_BASE: tl.constexpr, BLOCK: tl.constexpr):
+    bh, s = tl.program_id(1), tl.program_id(2)
+    j = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    k, v = _kv_read_slot(BaseK, BaseV, ChunkK, ChunkV, Owner, bh, s, j, Heads, T, LD, HAS_BASE)
+    idx = (bh.to(tl.int64) * 15 + s) * LD + j
+    tl.store(K + idx, k, j < LD)
+    tl.store(V + idx, v, j < LD)
+
+
+class _KVChunk:
+    """Append-only writes. Autograd retains only owner snapshots and per-task gradients."""
+
+    def __init__(self, base_k, base_v, kh, length, first):
+        b, heads, lk, d = kh.shape
+        shape = (b, heads, length, lk, d)
+        self.k, self.v = kh.new_empty(shape), kh.new_empty(shape)
+        if (base_k is None) != (base_v is None):
+            raise ValueError("expected paired KV base tensors")
+        self.has_base = base_k is not None
+        self.base = (base_k, base_v) if self.has_base else (self.k, self.v)
+        self.owner = kh.new_full((b, 15), -1, dtype=torch.int32)
+        self.dep = kh.new_zeros(1)
+        self.first = first
+        self.bwd_tasks: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+
+    def pack(self, pk, pv, kh, vh, slot, u, n):
+        previous = self.owner
+        self.owner = previous.scatter(1, slot[:, None], u)
+        try:
+            keys, values, self.dep = _G65KVPackStepFn.apply(pk, pv, kh, vh, self.dep, self, u, n)
+        except BaseException:
+            self.owner = previous
+            raise
+        return keys, values
+
+    def _validate_storage(self, *operands):
+        if self.k.ndim != 5 or not self.k.numel():
+            raise ValueError("expected nonempty KV chunk")
+        b, heads, _, lk, d = self.k.shape
+        base_shape = (b, heads, 15, lk, d) if self.has_base else self.k.shape
+        if (self.v.shape != self.k.shape or self.owner.shape != (b, 15) or self.owner.dtype != torch.int32
+                or self.owner.device != self.k.device or not self.owner.is_contiguous()
+                or len(self.base) != 2 or any(x is None or x.shape != base_shape for x in self.base)
+                or self.k.dtype not in _ROLLOUT_DTYPES
+                or any(x.device != self.k.device or x.dtype != self.k.dtype
+                       or x.layout != torch.strided or not x.is_contiguous()
+                       for x in (self.k, self.v, *self.base, *operands))):
+            raise ValueError("invalid KV pack geometry, layout, device or dtype")
+
+    def materialize(self):
+        self._validate_storage()
+        b, heads, length, lk, d = self.k.shape
+        shape = (b, heads, 15, lk, d)
+        sk, sv = self.k.new_empty(shape), self.v.new_empty(shape)
+        with torch.cuda.device(self.k.device):
+            _remember(_kv_materialize_slots_kernel[(triton.cdiv(lk*d, 256), b*heads, 15)](
+                *self.base, self.k, self.v, self.owner, sk, sv, heads, length, lk*d, self.has_base, 256))
+        return sk, sv
+
+
+class _G65KVPackStepFn(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, pk, pv, kh, vh, dep, chunk, u, n):
+        if (chunk.k.ndim != 5 or pk.ndim != 4 or not chunk.k.numel() or not pk.numel()
+                or type(n) is not int or not 0 <= n <= 15
+                or type(u) is not int or not 0 <= u < chunk.k.size(2)):
+            raise ValueError("expected nonempty KV inputs and valid slot and chunk indices")
+        b, heads, length, lk, d = chunk.k.shape
+        chunk._validate_storage(pk, pv, kh, vh, dep)
+        if (pk.shape != (b, heads, pk.size(2), d) or pv.shape != pk.shape
+                or kh.shape != (b, heads, lk, d) or vh.shape != kh.shape):
+            raise ValueError("invalid KV pack geometry, layout, device or dtype")
+        chunk.k[:, :, u].copy_(kh)
+        chunk.v[:, :, u].copy_(vh)
+        shape = (b, heads, pk.size(2) + n*lk, d)
+        keys, values = kh.new_empty(shape), vh.new_empty(shape)
+        pd, ld = pk.size(2)*d, lk*d
+        ctx.grid = (triton.cdiv(pd, 256) + n*triton.cdiv(ld, 256), b*heads)
+        ctx.args = heads, length, pd, ld, n
+        ctx.shapes = pk.shape, chunk.k.shape
+        ctx.dtype = kh.dtype
+        ctx.u, ctx.first, ctx.bwd_tasks = u, chunk.first, chunk.bwd_tasks
+        ctx.save_for_backward(chunk.owner)
+        ctx.set_materialize_grads(False)
+        with torch.cuda.device(kh.device):
+            _remember(_kv_pack_fwd_kernel[ctx.grid](
+                pk, pv, *chunk.base, chunk.k, chunk.v, chunk.owner, keys, values, *ctx.args, chunk.has_base, 256))
+        return keys, values, dep
+
+    @staticmethod
+    def backward(ctx, dk, dv, ddep):
+        owner, = ctx.saved_tensors
+        prompt_shape, shape = ctx.shapes
+        # Nested backward must leave the outer task's partial sums intact.
+        # Capture records both zero fills. The completion callback only drops
+        # Python references, including when pruning skips the first write.
+        task_id = torch._C._current_graph_task_id()
+        tasks = ctx.bwd_tasks
+        if task_id not in tasks:
+            retire = partial(tasks.pop, task_id, None)
+            # The engine discards queued callbacks on an exception. Also
+            # retire the scratch when that callback itself is discarded.
+            weakref.finalize(retire, tasks.pop, task_id, None)
+            torch.autograd.Variable._execution_engine.queue_callback(retire)
+            tasks[task_id] = (owner.new_zeros(shape, dtype=ctx.dtype), owner.new_zeros(shape, dtype=ctx.dtype))
+        ck, cv = tasks[task_id]
+        npk, npv, nk, nv, ndep = ctx.needs_input_grad[:5]
+        dpk = dpv = None
+        if dk is not None or dv is not None:
+            dk = dk.contiguous() if dk is not None else torch.zeros_like(dv, memory_format=torch.contiguous_format)
+            dv = dv.contiguous() if dv is not None else torch.zeros_like(dk)
+            dpk = dk.new_empty(prompt_shape) if npk else None
+            dpv = dv.new_empty(prompt_shape) if npv else None
+            with torch.cuda.device(dk.device):
+                _remember(_kv_pack_bwd_kernel[ctx.grid](
+                    dk, dv, owner, dpk if npk else dk, dpv if npv else dv, ck, cv, *ctx.args, npk, npv, 256))
+        if ctx.u == ctx.first:
+            tasks.pop(task_id)
+        if ndep and ddep is None:
+            ddep = owner.new_zeros(1, dtype=ctx.dtype)
+        # Earlier ticks cannot refer to this owner again.
+        return (dpk, dpv, ck[:, :, ctx.u] if nk else None, cv[:, :, ctx.u] if nv else None,
+                ddep if ndep else None, None, None, None)
+
+
 class _Rollout:
     """Per-clip G63B controller with differentiable T=1 transitions.
 
@@ -1035,12 +1470,15 @@ class _Rollout:
         self.cfg = g.G28B2StreamConfig(**controller, mf_num_mature=4,
             asym_kv_mode="pool_t_gt_0" if pool else "match_causal_full",
             compile_regions=False, cuda_graph=False)
+        self._failed = False
         self.step_idx = 0
         self.step_t = torch.zeros(1, device=next(raw.parameters()).device, dtype=torch.long)
         self.dec_state = g._DecoderState()
         self._engine_coord_cache, self._engine_yx_cache, self._engine_base_yx_cache = {}, {}, {}
         self.rope_q_table, self.rope_k_table = {}, {}
         self.kv, self.hyena, self.gdn = {}, {}, {}
+        self._kv_chunks = {}
+        self._chunk_len = self._chunk_tick = None
         self._kv_heads = {}
         self._prompt_ok = None
         self.qm_state = self.qm_seed = self.ic2_slots = self.bank = None
@@ -1220,7 +1658,9 @@ class _Rollout:
                 and stock(m.short_conv, torch.nn.Conv3d) and stock(m.short_conv_t, torch.nn.Conv3d)
                 and m.short_conv.kernel_size == (1, 3, 3) and m.short_conv_t.kernel_size == (3, 1, 1)
                 and m.short_conv.padding == (0, 1, 1) and m.short_conv_t.padding == (0, 0, 0)
-                and all(conv.groups == 3*m.d_model and conv.stride == conv.dilation == (1, 1, 1)
+                and _short3_parameters(m.short_conv_t.weight, m.short_conv_t.bias, 3*m.d_model, m.wq.weight.device)
+                and all(conv.in_channels == conv.out_channels == conv.groups == 3*m.d_model
+                        and conv.stride == conv.dilation == (1, 1, 1)
                         and conv.padding_mode == "zeros" for conv in (m.short_conv, m.short_conv_t)))
 
     @staticmethod
@@ -1373,6 +1813,8 @@ class _Rollout:
                                           prompt_mask=prompt_mask)
         temporal = m.short_conv_t
         h, w = x_t.shape[2:4]
+        if min(x_t.size(0), h, w) <= 0:
+            raise ValueError("expected nonempty Hyena input")
         c = m.d_model
         cur = self._hyena_short_spatial(m, x_t, step_idx)
         if state.short_hist is None:
@@ -1381,6 +1823,11 @@ class _Rollout:
             prev2, prev1 = state.short_hist
         if not cur.is_cuda and cur.dtype == torch.bfloat16:
             qkv = temporal(torch.stack((prev2, prev1, cur), 2)).squeeze(2)
+        elif (cur.is_cuda and _sm103(cur.device) and cur.dtype in _ROLLOUT_DTYPES
+              and all(t.dtype == cur.dtype and t.device == cur.device and t.shape == cur.shape
+                      and t.is_contiguous() for t in (prev2, prev1, cur))
+              and cur.size(1) == 3*c and _short3_parameters(temporal.weight, temporal.bias, 3*c, cur.device)):
+            qkv = _G65ShortTConv3Fn.apply(prev2, prev1, cur, temporal.weight, temporal.bias)
         else:
             wt = temporal.weight.to(cur.dtype).float().view(1, 3*c, 3, 1, 1)
             qkv = prev2.float() * wt[:, :, 0] + prev1.float() * wt[:, :, 1] + cur.float() * wt[:, :, 2]
@@ -1414,7 +1861,64 @@ class _Rollout:
             mixed = self._hyena_cpu_temporal(m, taps, ring, z_t.dtype)
         else:
             mixed = _G65HRingTupleTConv.apply(taps, m.temporal_kernel.shortcut_t, *ring)
-        return self._hyena_outer_gate(m, v, mixed.to(z_t.dtype))
+        mixed = mixed.to(z_t.dtype)
+        # v is the final channel slice of QKV, with a 3*C batch stride.
+        if (v.is_cuda and _sm103(v.device) and v.numel() and 0 < c <= 2048 and c & (c-1) == 0
+                and v.dtype in _ROLLOUT_DTYPES and v[0].is_contiguous()
+                and mixed.shape == v.shape and mixed.dtype == v.dtype and mixed.is_contiguous()
+                and m.out_norm_w.shape == (c,) and m.out_norm_w.is_contiguous()
+                and m.out_norm_w.dtype in (v.dtype, torch.float32) and m.out_norm_w.device == v.device):
+            fn = _G65HyenaOuterGateNormFn if m.out_norm_w.dtype == v.dtype else _G65HyenaOuterGateFP32WeightFn
+            y = fn.apply(v, mixed, m.out_norm_w, m.rms_norm_eps)
+            return m.wo(y) if m.wo is not None else y
+        return self._hyena_outer_gate(m, v, mixed)
+
+    def _pack_kv(self, i, kh, vh):
+        pk, pv, old_k, old_v = self.kv[i]
+        n = min(self.step_idx, 15)
+        chunk = self._kv_chunks.get(i)
+        grad = torch.is_grad_enabled()
+        if chunk is not None and grad:
+            # Keep the autograd chain even after eval() or a layout change.
+            b, heads, length, lk, d = chunk.k.shape
+            if (not kh.is_cuda or kh.shape != (b, heads, lk, d) or vh.shape != kh.shape
+                    or pk.ndim != 4 or pk.shape != (b, heads, pk.size(2), d) or pv.shape != pk.shape
+                    or self._chunk_len != length or self._chunk_tick is None or not 0 <= self._chunk_tick < length
+                    or any(x.device != chunk.k.device or x.dtype != chunk.k.dtype or x.layout != torch.strided
+                           for x in (kh, vh, pk, pv))):
+                raise RuntimeError("cannot switch KV packing mode mid-chunk while gradients are enabled")
+            return chunk.pack(pk.contiguous(), pv.contiguous(), kh.contiguous(), vh.contiguous(),
+                              self.slot, self._chunk_tick, n)
+
+        b, heads, lk, d = kh.shape
+        if (grad and kh.is_cuda and _sm103(kh.device) and self.model.training
+                and self._chunk_len is not None and self._chunk_len <= 32
+                and vh.shape == kh.shape and pk.ndim == 4 and pk.shape == (b, heads, pk.size(2), d)
+                and pv.shape == pk.shape and (old_k is None) == (old_v is None)
+                and all(t is None or (not t.requires_grad and t.shape == (b, heads, 15, lk, d))
+                        for t in (old_k, old_v))
+                and kh.dtype in _ROLLOUT_DTYPES and all(
+                    x is None or (x.dtype == kh.dtype and x.device == kh.device and x.is_contiguous())
+                    for x in (pk, pv, old_k, old_v, kh, vh))):
+            chunk = self._kv_chunks[i] = _KVChunk(old_k, old_v, kh, self._chunk_len, self._chunk_tick)
+            return chunk.pack(pk, pv, kh, vh, self.slot, self._chunk_tick, n)
+
+        if i in self._kv_chunks:
+            # A switch to no_grad must see writes made earlier in this chunk.
+            old_k, old_v = self._kv_chunks.pop(i).materialize()
+        # Keep the physical slot order (including the spare) used by
+        # zero-copy G63B. A rejected write is overwritten next tick.
+        indices = (self.rows[:, None], self._kv_heads[heads], self.slot[:, None])
+
+        def stage(old, value):
+            if old is None:
+                old = value.new_zeros((b, heads, 15, lk, d))
+            return old.index_put(indices, value)
+
+        sk, sv = stage(old_k, kh), stage(old_v, vh)
+        self.kv[i] = pk, pv, sk, sv
+        return (torch.cat((pk, sk[:, :, :n].view(b, heads, n*lk, d)), 2),
+                torch.cat((pv, sv[:, :, :n].view(b, heads, n*lk, d)), 2))
 
     def _attention(self, i, block, x, v0):
         m = block.mixer
@@ -1426,6 +1930,7 @@ class _Rollout:
         elif stride > 1:
             kv = F.avg_pool2d(x[:, 0].movedim(-1, 1), stride, stride, ceil_mode=True,
                               count_include_pad=False).flatten(2).transpose(1, 2)
+        _canonicalize_rope_ref(m)
         rope = self._get_step_rope(m, h, w, stride > 1, x.device) if m.use_3d_rope else (None,) * 4
 
         def project(linear, src, norm, angles, heads):
@@ -1458,28 +1963,11 @@ class _Rollout:
             self.kv[i] = (kh, vh, None, None)
             keys, values = kh, vh
         else:
-            pk, pv, old_k, old_v = self.kv[i]
-            # Keep the physical slot order (including the spare) used by
-            # zero-copy G63B. A rejected write is overwritten next tick.
-            indices = (self.rows[:, None], self._kv_heads[m.n_kv_heads], self.slot[:, None])
-
-            def stage(old, value):
-                if old is None:
-                    old = value.new_zeros((b, m.n_kv_heads, 15, *value.shape[2:]))
-                return old.index_put(indices, value)
-
-            sk, sv = stage(old_k, kh), stage(old_v, vh)
-            self.kv[i] = pk, pv, sk, sv
+            keys, values = self._pack_kv(i, kh, vh)
             # Bound the physical prefix by elapsed ticks, then mask rejected
             # slots separately per object entirely on device.
             n_slots, lk = min(self.step_idx, 15), kh.size(2)
 
-            def prefix(slots):
-                return slots[:, :, :n_slots].view(
-                    b, m.n_kv_heads, n_slots * lk, m.head_dim)
-
-            keys = torch.cat((pk, prefix(sk)), 2)
-            values = torch.cat((pv, prefix(sv)), 2)
             end = h*w + n_slots*lk
             lengths = h*w + self.staged_counts*lk
             mask = torch.arange(end, device=x.device) < lengths[:, None, None, None]
@@ -1741,6 +2229,8 @@ class _Rollout:
                 and hasattr(self.model, "qm_refiner"))
 
     def _tick(self, frame, prompt, *, stem_features=None):
+        if self._failed:
+            raise RuntimeError("rollout invalidated by a failed chunk")
         if self.step_idx:
             return self._transition(frame, prompt, stem_features=stem_features)
         try:
@@ -1766,6 +2256,10 @@ class _Rollout:
             raw, freeze = self.model, self.freeze
             self.close()
             self.__init__(raw, freeze)
+            raise
+        except BaseException:
+            # An interrupt can land after committing history but before _advance.
+            self._invalidate()
             raise
 
     def _transition(self, frame, prompt, *, stem_features=None):
@@ -1859,6 +2353,7 @@ class _Rollout:
             elif block.kind == "G":
                 old = self.gdn.setdefault(i, ss._GDN2BlockState())
                 state = copy.copy(old)
+                _canonicalize_rope_ref(block.mixer)
                 delta = ss._gdn2_step(block.mixer, z, state, step_idx=self.step_idx,
                                       occ_logit=self.mid_occ if self.freeze and i == 5 else None)
             else:
@@ -1944,10 +2439,37 @@ class _Rollout:
                 for k, v in vars(obj).items():
                     if torch.is_tensor(v):
                         setattr(obj, k, v.detach())
+        for i, chunk in self._kv_chunks.items():
+            self.kv[i] = (*self.kv[i][:2], *chunk.materialize())
+        self._kv_chunks.clear()
         self.kv = {i: tuple(x.detach() if x is not None else None for x in values)
                    for i, values in self.kv.items()}
 
+    def _invalidate(self):
+        self._failed = True
+        self._kv_chunks.clear()
+        for engine in getattr(self, "engines", ()):
+            engine._invalidate()
+
     def __call__(self, frames, prompt, **kwargs):
+        if self._failed:
+            raise RuntimeError("rollout invalidated by a failed chunk")
+        if not frames.numel() or not prompt.numel():
+            raise ValueError("expected nonempty rollout inputs")
+        self._chunk_len = frames.size(1)
+        try:
+            return self._run_chunk(frames, prompt)
+        except BaseException:
+            # A rejected prompt can reset at tick zero. Continuation ticks
+            # can mutate histories even before advancing the step counter.
+            if self.step_idx or any(e.step_idx or e._failed for e in getattr(self, "engines", ())):
+                self._invalidate()
+            raise
+        finally:
+            self._chunk_len = self._chunk_tick = None
+            self._kv_chunks.clear()
+
+    def _run_chunk(self, frames, prompt):
         b, k, h, w = prompt.shape
         t_chunk = frames.size(1)
         batched = self._batch_objects(frames, b*k)
@@ -1992,7 +2514,7 @@ class _Rollout:
             self._object_shape = (b, k)
             rows = []
             prompts = prompt.reshape(b*k, 1, h, w)
-            for frame in frames.split(1, 1):
+            for self._chunk_tick, frame in enumerate(frames.split(1, 1)):
                 shared = None
                 if batched and self.step_idx and k > 1:
                     if self._shared_stem is None:
@@ -2004,6 +2526,9 @@ class _Rollout:
         result = {key: torch.cat([row[key] for row in rows], 1).reshape(b, k, t_chunk, *rows[0][key].shape[3:])
                        .transpose(1, 2).contiguous() for key in ("mask_logits", "occ_logits")}
         result["features"] = torch.cat(features, 1)
+        for chunk in self._kv_chunks.values():
+            occ = result["occ_logits"]
+            result["occ_logits"] = occ + chunk.dep.sum().to(occ.dtype) * 0
         # Prompt-only weights participate on every DDP iteration, including
         # continuation chunks. Empty sums preserve the exact output values.
         for param in self.ddp_anchors:
@@ -2098,6 +2623,9 @@ class _Call:
         return self.targets[frames.shape[1] // 8 - 1]
 
     def _objective(self, batch):
+        for block in _raw(self.student).blocks:
+            if block.kind in ("A", "G"):
+                _canonicalize_rope_ref(block.mixer)
         target_masks = batch.target_masks
         x, p, objects, context = batch.prepare(self.bridge)
         labels = batch.label_valid_mask if batch.label_valid_mask is not None else batch.valid_frame_mask
@@ -2580,6 +3108,7 @@ class _GraphDDPLogger:
 
         stack.enter_context(patch.object(wrapper, "logger", proxy))
         stack.enter_context(patch.object(wrapper, "_set_ddp_runtime_logging_sample_rate", set_rate))
+        return wrapper, proxy, set_rate, sample_rate
 
     def set_runtime_stats_and_log(self):
         # Keep eager warmups and shape switches free of timing synchronizations.
@@ -3430,6 +3959,387 @@ def _forward_hook_key(module):
     )
 
 
+# Reserve a student under the registry lock, then run PyTorch callbacks unlocked.
+# Ordinary native tensor copies still permit a close or a new overlapping owner.
+_POLICY_LOCK = threading.RLock()
+_POLICY_LEASES = {}
+_PENDING_LOADS = {}
+_TRANSITIONING_STUDENTS = {}
+
+
+def _check_lease_transition(raw):
+    pending = _PENDING_LOADS.get(id(raw))
+    if pending is not None and pending.mutating:
+        raise RuntimeError("cannot transition student lease ownership during active policy commit/rollback")
+    transition = _TRANSITIONING_STUDENTS.get(id(raw))
+    if transition is not None and transition[0] == threading.get_ident():
+        raise RuntimeError("G65 student lease transition already in progress")
+
+
+def _wait_for_transition(raw):
+    # Called under _POLICY_LOCK. A different waiter may win after each wakeup.
+    while True:
+        _check_lease_transition(raw)
+        transition = _TRANSITIONING_STUDENTS.get(id(raw))
+        if transition is None:
+            return
+        transition[1].wait()
+
+
+@contextmanager
+def _lease_transition(raw):
+    with _POLICY_LOCK:
+        _wait_for_transition(raw)
+        done = threading.Condition(_POLICY_LOCK)
+        _TRANSITIONING_STUDENTS[id(raw)] = threading.get_ident(), done
+    try:
+        yield
+    finally:
+        with _POLICY_LOCK:
+            del _TRANSITIONING_STUDENTS[id(raw)]
+            done.notify_all()
+
+
+def _canonicalize_rope_ref(mixer):
+    # Serialized pairs are lists. PR-2K also uses the live pair as a dict key.
+    for name in ("_rope_ref_hw", "rope_ref_hw", "ref_hw"):
+        ref = vars(mixer).get(name)
+        if type(ref) is list:
+            validated = g63b._u1_rope_settings(getattr(mixer, "_fov_norm_rope", False), ref)
+            setattr(mixer, name, tuple(validated["rope_ref_hw"]))
+
+
+def _canonicalize_student_rope(raw):
+    for _, mixer in g63b._rope_mixers(raw):
+        _canonicalize_rope_ref(mixer)
+
+
+@torch.no_grad()
+def _restore_rope_table(table, saved):
+    try:
+        table.copy_(saved)
+    except BaseException:
+        # An intercepting mode can reject a transition even during undo.
+        # Finish this copy before ExitStack unwinds the remaining tables.
+        with torch._C.DisableTorchFunction():
+            table.copy_(saved)
+        raise
+
+
+def _restore_rope_cache(cache, saved):
+    cache.clear()
+    cache.update(saved)
+
+
+def _save_policy_undo(stack, raw, *, dustbin, rope):
+    if rope:
+        _save_attribute(stack, raw, "_g63b_u1_base")
+        # The setter clears both caches and updates the reference only after
+        # both copies. Its fast path cannot repair an interrupted refresh.
+        for _, mixer in g63b._rope_mixers(raw):
+            for name in ("_default_rope_cos", "_default_rope_sin"):
+                table = getattr(mixer, name, None)
+                if table is not None:
+                    stack.callback(_restore_rope_table, table, table.detach().clone())
+            for name in ("_rope_tables", "_asym_rope_tables"):
+                cache = getattr(mixer, name, None)
+                if cache is not None:
+                    stack.callback(_restore_rope_cache, cache, cache.copy())
+            for name in ("_default_rope_ref_hw", "_default_grid_thw", "_fov_norm_rope",
+                         "_rope_ref_hw", "fov_norm_rope", "rope_ref_hw", "ref_hw"):
+                _save_attribute(stack, mixer, name)
+    if dustbin:
+        stack.callback(g63b._restore_dustbin, raw, g63b._dustbin_policy(raw))
+
+
+def _student_policies(raw):
+    return g63b._dustbin_policy(raw), g63b._u1_rope_policy(raw)
+
+
+def _save_attribute(stack, obj, name):
+    if name in vars(obj):
+        stack.callback(setattr, obj, name, vars(obj)[name])
+    else:
+        stack.callback(vars(obj).pop, name, None)
+
+
+def _save_sink_scale(stack, qm):
+    _save_attribute(stack, qm, "_g65_absent_null_sink_lr_scale")
+    _save_attribute(stack, qm, "_g63b_sink_lr_scale")
+    token = getattr(qm, "absent_null_sink", None)
+    if token is not None:
+        _save_attribute(stack, token, "_lr_scale")
+        _save_attribute(stack, token, "_muon_lr_scale")
+
+
+@dataclass(frozen=True)
+class _StudentMutations:
+    freeze: bool
+    sink: bool
+    bias: float
+    channels_last: bool
+    ddp: bool
+    grad_layout: bool
+    anchor_aux: bool
+    wrapper_id: int
+    static_graph: bool
+    accelerated: bool
+    cuda_graph: bool
+    compile_student: bool
+    fp8: bool
+    stream: object
+    sample_rate: int | None
+
+    @property
+    def ablation_keys(self):
+        return (_ABLATION_KEYS[:1] if self.sink else ()) + (_ABLATION_KEYS[1:] if self.freeze else ())
+
+
+def _prepared_ablations(raw):
+    restored = getattr(raw, "_g65_ablations", {})
+    return (getattr(raw, "_g65_prepared_soft_freeze", False) and not restored.get("gdn2_l5_soft_occ_freeze"),
+            getattr(raw, "_g65_prepared_sink", False) and not restored.get("qm_absent_null_sink"))
+
+
+def _install_shared_mutations(stack, raw, config, scale):
+    qm, block, mixer = g63b._ablation_parts(raw)
+    prepared_freeze, prepared_sink = _prepared_ablations(raw)
+    if config.anchor_aux:
+        stack.enter_context(raw.register_forward_hook(_anchor_unused_aux))
+    if config.channels_last:
+        stack.enter_context(_channels_last(raw, config.ddp))
+    if config.grad_layout:
+        _rollout_grad_layout(stack, raw)
+    installed = []
+    if config.freeze:
+        anchor = vars(block).pop("_g65_freeze_anchor", None)
+        if anchor is not None:
+            anchor.remove()
+        if config.ddp and prepared_freeze:
+            stack.callback(_retain_prepared_soft_freeze, block)
+        elif prepared_freeze:
+            stack.callback(_restore_slots, mixer, raw._g65_freeze_slots)
+            for attr in ("_g65_prepared_soft_freeze", "_g65_prepared_occ_freeze_init_bias", "_g65_freeze_slots"):
+                stack.callback(vars(raw).pop, attr, None)
+        installed.extend(_soft_freeze(raw, stack, init_bias=config.bias))
+        _enable_ablation_grads(mixer, _FREEZE_NAMES, stack)
+    if config.sink:
+        anchor = vars(qm).pop("_g65_sink_anchor", None)
+        if anchor is not None:
+            anchor.remove()
+        if config.ddp and prepared_sink:
+            stack.callback(_retain_prepared_sink, qm)
+        elif prepared_sink:
+            stack.callback(_restore_slots, qm, raw._g65_sink_slots)
+            stack.callback(delattr, raw, "_g65_sink_slots")
+            stack.callback(delattr, raw, "_g65_prepared_sink")
+        elif qm._parameters.get("absent_null_sink") is None:
+            stack.callback(_restore_slots, qm, _ablation_slots(qm, ("absent_null_sink",)))
+        elif scale != g63b._sink_lr_scale(qm):
+            _save_sink_scale(stack, qm)
+        _install_sink(raw, stack, lr_scale=scale)
+        _enable_ablation_grads(qm, ("absent_null_sink",), stack)
+        installed.append(_ABLATION_KEYS[0])
+    return tuple(installed)
+
+
+class _StudentPolicyLease:
+    """Own all reversible student registrations until the last bridge closes."""
+
+    def __init__(self, student, rope, dustbin, config, scale):
+        raw = _raw(student)
+        self.owners = set()
+        self.runtime_owners = set()
+        self.policy_revision = 0
+        self.config = config
+        self.ablation_keys = config.ablation_keys
+        self.sink_lr_scale = scale
+        with ExitStack() as stack:
+            if rope is not None or dustbin is not None:
+                _save_policy_undo(stack, raw, dustbin=dustbin is not None, rope=rope is not None)
+                g63b.apply_u1_rope_and_dustbin_policy(
+                    raw, u1_ref_hw=None if rope is None else tuple(rope["rope_ref_hw"]), **(dustbin or {}))
+            _canonicalize_student_rope(raw)
+            self.effective_policy = _student_policies(raw)
+            before = _hook_snapshot((raw,)) if config.anchor_aux or config.grad_layout else None
+            self.installed = _install_shared_mutations(stack, raw, config, scale)
+            # Later owners see these shared DDP hooks in their initial snapshot.
+            self.hooks = (set(), set(), set()) if before is None else tuple(
+                after - prior for after, prior in zip(_hook_snapshot((raw,)), before, strict=True))
+            # Guard every active reducer before running any restoration hooks.
+            guard = stack.enter_context(raw.register_load_state_dict_pre_hook(self.guard_load))
+            raw._load_state_dict_pre_hooks.move_to_end(guard.id, last=False)
+            _checkpoint_hooks(raw, stack)
+            if config.ddp:
+                _wrap_student_load(student, stack, "module")
+            _save_attribute(stack, raw, "_g65_ablations")
+            self.stack = stack.pop_all()
+
+    def attach_runtime(self, stack, bridge, allow_live_repo):
+        # G54 shares the writer with the student. Detach these patches before
+        # the last underlying bridge releases that writer and its reducer.
+        writer = bridge.writer_aux if bridge._train_stream is not None else _raw(bridge.writer_aux)
+        if not self.runtime_owners:
+            with ExitStack() as runtime:
+                raw = _raw(bridge.student)
+                before = _hook_snapshot((raw,))
+                self.writer = writer
+                self.loggers = ()
+                if bridge._train_stream is not None:
+                    self.loggers = (
+                        _GraphDDPLogger.install(runtime, bridge.student, self.config.sample_rate),
+                        _GraphDDPLogger.install(runtime, writer),
+                    )
+                self.master = self.repair_counts = None
+                if bridge.accelerated:
+                    if self.config.fp8:
+                        self.repair_counts = torch.zeros(len(_REPAIR_STATS), device=bridge._device,
+                                                         dtype=torch.int64)
+                    self.master = _install_student(runtime, raw, allow_live_repo,
+                                                   use_fp8_staircase=self.config.fp8,
+                                                   repair_counts=self.repair_counts)
+                    for name in bridge.compiled_regions:
+                        mod = _raw(self.writer) if name == "writer_aux" else getattr(raw, name)
+                        forward = mod.forward
+                        if name == "decoder" and not self.config.ddp:
+                            forward = _decoder_region(forward)
+                        compiled = torch.compile(forward, backend="inductor", mode="default",
+                                                 fullgraph=True, dynamic=False)
+                        if self.config.ddp:
+                            # The reducer is already part of the training graph.
+                            compiled = torch._dynamo.config.patch(optimize_ddp=False)(compiled)
+                        runtime.enter_context(patch.object(mod, "forward", compiled))
+                for shared, prior, after in zip(self.hooks, before, _hook_snapshot((raw,)), strict=True):
+                    shared.update(after - prior)
+                self.runtime = runtime.pop_all()
+        elif writer is not self.writer:
+            raise RuntimeError("conflicting active G65 writer lease")
+        self.runtime_owners.add(bridge)
+        stack.callback(self.detach_runtime, bridge)
+        bridge.master, bridge._repair_counts = self.master, self.repair_counts
+
+    def detach_runtime(self, bridge):
+        self.runtime_owners.remove(bridge)
+        if not self.runtime_owners:
+            self.runtime.close()
+
+    def guard_load(self, raw, state, prefix, metadata, *args):
+        with _POLICY_LOCK:
+            if id(raw) not in _PENDING_LOADS:
+                # Nested loads check policy first in _restore_ablation.
+                return
+            owners = tuple(self.owners)
+        for bridge in owners:
+            bridge._guard_ablation_load(raw, state, prefix, metadata)
+
+    def release(self, raw, bridge):
+        with _POLICY_LOCK:
+            self.owners.remove(bridge)
+            if self.owners:
+                return
+            del _POLICY_LEASES[id(raw)]
+        self.stack.close()
+
+
+def _lease_student_policy(stack, student, bridge, compile_student, u1_ref_hw, scale_norm_dustbin, dustbin_ref_tokens,
+                          gdn2_l5_soft_occ_freeze, qm_absent_null_sink, gdn2_l5_occ_freeze_init_bias,
+                          qm_absent_null_sink_lr_scale):
+    raw, ddp = _raw(student), isinstance(student, DDP)
+    with _POLICY_LOCK:
+        lease = _POLICY_LEASES.get(id(raw))
+    restored = getattr(raw, "_g65_ablations", {})
+
+    def resolve(name, option):
+        if option is None:
+            return _cfg_bool(restored.get(name, False), name)
+        option = _cfg_bool(option, name)
+        if lease is None and name in restored and option != restored[name]:
+            raise ValueError(f"{name} conflicts with restored ablations")
+        return option
+
+    gdn2_l5_soft_occ_freeze = resolve("gdn2_l5_soft_occ_freeze", gdn2_l5_soft_occ_freeze)
+    qm_absent_null_sink = resolve("qm_absent_null_sink", qm_absent_null_sink)
+    bridge._gdn2_l5_soft_occ_freeze = gdn2_l5_soft_occ_freeze
+    bridge._qm_absent_null_sink = qm_absent_null_sink
+    qm, _, mixer = g63b._ablation_parts(raw)
+    registered_sink = qm is not None and isinstance(qm._parameters.get("absent_null_sink"), torch.nn.Parameter)
+    registered_freeze = mixer is not None and all(
+        isinstance(mixer._parameters.get(key), torch.nn.Parameter) for key in _FREEZE_NAMES)
+    if lease is not None and (lease.config.freeze != gdn2_l5_soft_occ_freeze
+                              or lease.config.sink != qm_absent_null_sink):
+        raise RuntimeError("conflicting active G65 student mutation lease")
+    if qm_absent_null_sink and ddp and not registered_sink:
+        raise ValueError("enable qm_absent_null_sink in prepare_g65_student_for_ddp before wrapping")
+    if not qm_absent_null_sink and registered_sink:
+        raise ValueError("student has registered absent_null_sink; pass qm_absent_null_sink=True")
+    if gdn2_l5_soft_occ_freeze and ddp and not registered_freeze:
+        raise ValueError("enable gdn2_l5_soft_occ_freeze in prepare_g65_student_for_ddp before wrapping")
+    if not gdn2_l5_soft_occ_freeze and registered_freeze:
+        raise ValueError("student has registered occ_freeze parameters; pass gdn2_l5_soft_occ_freeze=True")
+
+    prepared_freeze, prepared_sink = _prepared_ablations(raw)
+    prepared_bias = getattr(raw, "_g65_prepared_occ_freeze_init_bias", 0.)
+    prepared_scale = g63b._sink_lr_scale(qm) if registered_sink else 1.
+    bridge._optimizer_sink_lr_scale = None
+    bias, scale = _ablation_settings(
+        gdn2_l5_soft_occ_freeze, qm_absent_null_sink,
+        prepared_bias if gdn2_l5_occ_freeze_init_bias is None else gdn2_l5_occ_freeze_init_bias,
+        prepared_scale if qm_absent_null_sink_lr_scale is None else qm_absent_null_sink_lr_scale)
+    bridge._explicit_sink_lr_scale = scale if qm_absent_null_sink_lr_scale is not None else None
+    _validate_live_ablations(raw, gdn2_l5_soft_occ_freeze, qm_absent_null_sink, bias)
+    channels_last = bridge.accelerated or (bridge.rollout_chunks > 1 and _sm103(bridge._device)
+                                            and raw.config.d_model == 1024)
+    if (ddp and not student.static_graph and not student.find_unused_parameters
+            and getattr(raw.decoder, "aux_heads", None) is not None):
+        bridge._anchored_aux = raw.decoder.aux_heads
+    stream = bridge._train_stream
+    if bridge.accelerated and stream is None and bridge._device.type == "cuda":
+        stream = torch.cuda.current_stream(bridge._device)
+    rate = bridge.ddp_runtime_logging_sample_rate if bridge._train_stream is not None else None
+    config = _StudentMutations(
+        gdn2_l5_soft_occ_freeze, qm_absent_null_sink, bias, channels_last,
+        ddp, ddp and bridge.rollout_chunks > 1, bridge._anchored_aux is not None,
+        wrapper_id=id(student), static_graph=ddp and student.static_graph, accelerated=bridge.accelerated,
+        cuda_graph=bridge.cuda_graph, compile_student=compile_student, fp8=bridge.use_fp8_staircase,
+        stream=stream, sample_rate=rate)
+    if lease is not None and (lease.config != config or lease.sink_lr_scale != scale):
+        raise RuntimeError("conflicting active G65 student mutation lease")
+    if lease is not None and lease.runtime_owners:
+        for wrapper, proxy, setter, initial_rate in lease.loggers:
+            if (wrapper.logger is not proxy or wrapper._set_ddp_runtime_logging_sample_rate is not setter
+                    or proxy.sample_rate != initial_rate):
+                raise RuntimeError("conflicting active G65 DDP logger lease")
+    if prepared_sink and scale != prepared_scale:
+        raise ValueError("qm_absent_null_sink_lr_scale conflicts with prepared student")
+    if prepared_freeze and hasattr(raw, "_g65_prepared_occ_freeze_init_bias") and bias != prepared_bias:
+        raise ValueError("gdn2_l5_occ_freeze_init_bias conflicts with prepared student")
+
+    rope = g63b._u1_rope_settings(True, u1_ref_hw) if u1_ref_hw is not None else None
+    dustbin = None
+    if scale_norm_dustbin is not None or dustbin_ref_tokens is not None:
+        dustbin = g63b._dustbin_settings(
+            True if scale_norm_dustbin is None else scale_norm_dustbin,
+            raw.config.dustbin_ref_tokens if dustbin_ref_tokens is None else dustbin_ref_tokens)
+    # Query the reducer once, before changing any registrations.
+    bridge._ddp_ablations = None
+    if ddp:
+        keys = config.ablation_keys
+        bridge._ddp_ablations = _check_ddp_ablations(student, keys) if keys else {}
+    if lease is None:
+        lease = _StudentPolicyLease(student, rope, dustbin, config, scale)
+    elif (_student_policies(raw) != lease.effective_policy
+          or (rope is not None and lease.effective_policy[1] != rope)
+          or (dustbin is not None and lease.effective_policy[0] != dustbin)):
+        raise RuntimeError("conflicting active G65 student policy lease")
+    with _POLICY_LOCK:
+        _POLICY_LEASES[id(raw)] = lease
+        lease.owners.add(bridge)
+    stack.callback(lease.release, raw, bridge)
+    bridge._ablation_keys = lease.ablation_keys
+    bridge._installed_ablation_keys = lease.installed
+    return lease
+
+
 class Stage3TrainAccelBridge(g62.CausalEndpointStage3Bridge):
     """Opt-in G62 objective with independent prefix graphs and a reversible student stack."""
 
@@ -3445,7 +4355,9 @@ class Stage3TrainAccelBridge(g62.CausalEndpointStage3Bridge):
                  ema_callback=None, rollout_chunks: int = 1, teacher_window: int = 16,
                  gdn2_l5_soft_occ_freeze: bool | None = None, qm_absent_null_sink: bool | None = None,
                  gdn2_l5_occ_freeze_init_bias: float | None = None,
-                 qm_absent_null_sink_lr_scale: float | None = None):
+                 qm_absent_null_sink_lr_scale: float | None = None,
+                 u1_ref_hw: tuple[int, int] | None = None, scale_norm_dustbin: bool | None = None,
+                 dustbin_ref_tokens: int | None = None):
         rollout_chunks = _cfg_scalar(rollout_chunks, "rollout_chunks")
         _rollout_length(rollout_chunks)
         self._rollout_chunks = rollout_chunks
@@ -3461,18 +4373,6 @@ class Stage3TrainAccelBridge(g62.CausalEndpointStage3Bridge):
         self.absent_mask_kl_weight = absent_mask_kl_weight
         self.distractor_compete_weight = distractor_compete_weight
         self.teacher_window = teacher_window
-        restored = getattr(_raw(student), "_g65_ablations", {})
-        def resolve(name, option):
-            if option is None:
-                return _cfg_bool(restored.get(name, False), name)
-            option = _cfg_bool(option, name)
-            if name in restored and option != restored[name]:
-                raise ValueError(f"{name} conflicts with restored ablations")
-            return option
-        gdn2_l5_soft_occ_freeze = resolve("gdn2_l5_soft_occ_freeze", gdn2_l5_soft_occ_freeze)
-        qm_absent_null_sink = resolve("qm_absent_null_sink", qm_absent_null_sink)
-        self._gdn2_l5_soft_occ_freeze = gdn2_l5_soft_occ_freeze
-        self._qm_absent_null_sink = qm_absent_null_sink
         self._use_fp8_staircase = use_fp8_staircase = _cfg_bool(use_fp8_staircase, "use_fp8_staircase")
         self.unlabeled_kd_gate = unlabeled_kd_gate
         self.hard_gt_only = hard_gt_only
@@ -3486,6 +4386,7 @@ class Stage3TrainAccelBridge(g62.CausalEndpointStage3Bridge):
         self.checkpoint_large_blocks = checkpoint_large_blocks
         _verify(allow_live_repo)
         raw, teacher = _raw(student), _raw(teacher)
+        self._closed_policies = None
         device = next(raw.parameters()).device
         if next(teacher.parameters()).device != device:
             raise ValueError("student and teacher must share a device")
@@ -3496,42 +4397,6 @@ class Stage3TrainAccelBridge(g62.CausalEndpointStage3Bridge):
                                and getattr(teacher.config, "d_model", None) == 2048
                                and raw.config.d_model == 1024)
         ddp = isinstance(student, DDP)
-        qm, block, mixer = g63b._ablation_parts(raw)
-        registered_sink = qm is not None and isinstance(qm._parameters.get("absent_null_sink"), torch.nn.Parameter)
-        registered_freeze = mixer is not None and all(
-            isinstance(mixer._parameters.get(key), torch.nn.Parameter) for key in _FREEZE_NAMES)
-        if qm_absent_null_sink and ddp and not registered_sink:
-            raise ValueError("enable qm_absent_null_sink in prepare_g65_student_for_ddp before wrapping")
-        if not qm_absent_null_sink and registered_sink:
-            raise ValueError("student has registered absent_null_sink; pass qm_absent_null_sink=True")
-        if gdn2_l5_soft_occ_freeze and ddp and not registered_freeze:
-            raise ValueError("enable gdn2_l5_soft_occ_freeze in prepare_g65_student_for_ddp before wrapping")
-        if not gdn2_l5_soft_occ_freeze and registered_freeze:
-            raise ValueError("student has registered occ_freeze parameters; pass gdn2_l5_soft_occ_freeze=True")
-
-        self._ablation_keys = (_ABLATION_KEYS[:1] if qm_absent_null_sink else ()) + (
-            _ABLATION_KEYS[1:] if gdn2_l5_soft_occ_freeze else ())
-        # Query the reducer once. Rebuilding gradient buckets per step would allocate.
-        self._ddp_ablations = None
-        if ddp:
-            self._ddp_ablations = _check_ddp_ablations(student, self._ablation_keys) if self._ablation_keys else {}
-
-        prepared_freeze = (getattr(raw, "_g65_prepared_soft_freeze", False)
-                           and not restored.get("gdn2_l5_soft_occ_freeze"))
-        prepared_sink = getattr(raw, "_g65_prepared_sink", False) and not restored.get("qm_absent_null_sink")
-        prepared_bias = getattr(raw, "_g65_prepared_occ_freeze_init_bias", 0.)
-        prepared_scale = g63b._sink_lr_scale(qm) if registered_sink else 1.
-        self._optimizer_sink_lr_scale = None
-        bias, scale = _ablation_settings(
-            gdn2_l5_soft_occ_freeze, qm_absent_null_sink,
-            prepared_bias if gdn2_l5_occ_freeze_init_bias is None else gdn2_l5_occ_freeze_init_bias,
-            prepared_scale if qm_absent_null_sink_lr_scale is None else qm_absent_null_sink_lr_scale)
-        self._explicit_sink_lr_scale = scale if qm_absent_null_sink_lr_scale is not None else None
-        _validate_live_ablations(raw, gdn2_l5_soft_occ_freeze, qm_absent_null_sink, bias)
-        if prepared_sink and scale != prepared_scale:
-            raise ValueError("qm_absent_null_sink_lr_scale conflicts with prepared student")
-        if prepared_freeze and hasattr(raw, "_g65_prepared_occ_freeze_init_bias") and bias != prepared_bias:
-            raise ValueError("gdn2_l5_occ_freeze_init_bias conflicts with prepared student")
         self._train_stream = None
         if ddp and cuda_graph and (self.accelerated or self._rollout_graph):
             if (student.static_graph and dist.get_backend(student.process_group) == "nccl"
@@ -3540,13 +4405,6 @@ class Stage3TrainAccelBridge(g62.CausalEndpointStage3Bridge):
             self._rollout_graph = self._rollout_graph and self._train_stream is not None
         self.cuda_graph = cuda_graph and (self.accelerated or self._rollout_graph)
         self.stats = defaultdict(int, dict.fromkeys(_STAIR_STATS, 0))
-        self._repair_counts = (torch.zeros(len(_REPAIR_STATS), device=device, dtype=torch.int64)
-                               if use_fp8_staircase and self.accelerated else None)
-        # Keep FP8 counters device-resident even when clients inspect stats.
-        if self._repair_counts is not None:
-            self.stats.update(zip(_REPAIR_STATS, self._repair_counts.unbind(), strict=True))
-        else:
-            self.stats.update(dict.fromkeys(_REPAIR_STATS, 0))
         self._g29_stats = None
         self.compiled_regions = ()
         self._stack = self.master = self._training_key = None
@@ -3563,16 +4421,28 @@ class Stage3TrainAccelBridge(g62.CausalEndpointStage3Bridge):
         self._used_g29_rollout = False
         self._sync_ddp_denoms = ddp
         self._anchored_aux = None
-        with ExitStack() as stack:
+        with _lease_transition(raw), ExitStack() as stack:
             # G59 accepts only static DDP and G54 unconditionally builds a
             # static writer reducer. Acquire the bare lease for accumulation
             # and give the writer its own matching reducer exactly once.
             dynamic = ddp and not student.static_graph
             before_mod, before_meta, before_param = _hook_snapshot((raw, teacher))
+            policy_lease = _lease_student_policy(
+                stack, student, self, compile_student, u1_ref_hw, scale_norm_dustbin, dustbin_ref_tokens,
+                gdn2_l5_soft_occ_freeze, qm_absent_null_sink, gdn2_l5_occ_freeze_init_bias,
+                qm_absent_null_sink_lr_scale)
             self._initializing_q4 = True
             try:
                 _init_bridge(self, teacher, raw if dynamic else student, fast=False, allow_live_repo=allow_live_repo)
                 stack.callback(super().close)
+                # G54 shares the children. Give each owner a separately revocable root.
+                self.trainable = torch.nn.ModuleDict(self.trainable.items())
+                loader = _TransactionalLoadStateDict(self.trainable, "student", caller=self)
+                self.trainable.load_state_dict = loader
+                # Outer containers bypass the public loader. Keep this guard
+                # registered even after the bridge releases its shared children.
+                self.trainable._register_load_state_dict_pre_hook(loader.guard_trainable)
+                stack.callback(loader.retire)
                 # G54's tap belongs to the shared lease owner. Identify its
                 # exact registration, never a new hook with the same function.
                 norm = raw.mid_corr_block.mid_q_norm
@@ -3587,9 +4457,6 @@ class Stage3TrainAccelBridge(g62.CausalEndpointStage3Bridge):
                 del self._initializing_q4
             # G59 installs G39's function as an instance attribute.
             self._prepare_chunk = partial(_prepare_chunk, rollout_chunks=rollout_chunks)
-            if self._train_stream is not None:
-                _GraphDDPLogger.install(stack, self.student, self.ddp_runtime_logging_sample_rate)
-                _GraphDDPLogger.install(stack, self.writer_aux)
             self._closed_ablation = {}
             if dynamic:
                 self._group = student.process_group
@@ -3597,74 +4464,21 @@ class Stage3TrainAccelBridge(g62.CausalEndpointStage3Bridge):
                     raise ValueError("writer denominator reduction requires world-size DDP")
                 self.student = student
                 self.writer_aux = DDP(self.writer_aux, process_group=self._group, static_graph=False)
-                if not student.find_unused_parameters and getattr(raw.decoder, "aux_heads", None) is not None:
-                    self._anchored_aux = raw.decoder.aux_heads
-                    stack.enter_context(raw.register_forward_hook(_anchor_unused_aux))
-            if rollout_chunks > 1 and _sm103(device) and raw.config.d_model == 1024:
-                stack.enter_context(_channels_last(raw, ddp))
-            if ddp and rollout_chunks > 1:
-                _rollout_grad_layout(stack, raw)
-            # PyTorch load pre-hooks have no prepend argument. Move the guard
-            # ahead of every existing hook, including _restore_ablation.
-            guard = stack.enter_context(raw.register_load_state_dict_pre_hook(self._guard_ablation_load))
-            raw._load_state_dict_pre_hooks.move_to_end(guard.id, last=False)
-            if self._ablation_keys:
-                _checkpoint_hooks(raw, stack)
-            # The student's load hook may set ablation metadata during this lease.
-            if hasattr(raw, "_g65_ablations"):
-                stack.callback(setattr, raw, "_g65_ablations", raw._g65_ablations)
-            else:
-                stack.callback(vars(raw).pop, "_g65_ablations", None)
-            installed = []
-            if gdn2_l5_soft_occ_freeze:
-                anchor = vars(block).pop("_g65_freeze_anchor", None)
-                if anchor is not None:
-                    anchor.remove()
-                if ddp and prepared_freeze:
-                    stack.callback(_retain_prepared_soft_freeze, block)
-                elif prepared_freeze:
-                    stack.callback(_restore_slots, mixer, raw._g65_freeze_slots)
-                    for attr in ("_g65_prepared_soft_freeze", "_g65_prepared_occ_freeze_init_bias", "_g65_freeze_slots"):
-                        stack.callback(vars(raw).pop, attr, None)
-                installed.extend(_soft_freeze(raw, stack, init_bias=bias))
-                _enable_ablation_grads(mixer, _FREEZE_NAMES, stack)
-            if qm_absent_null_sink:
-                anchor = vars(qm).pop("_g65_sink_anchor", None)
-                if anchor is not None:
-                    anchor.remove()
-                if ddp and prepared_sink:
-                    stack.callback(_retain_prepared_sink, qm)
-                elif prepared_sink:
-                    stack.callback(_restore_slots, qm, raw._g65_sink_slots)
-                    stack.callback(delattr, raw, "_g65_sink_slots")
-                    stack.callback(delattr, raw, "_g65_prepared_sink")
-                elif not registered_sink:
-                    stack.callback(_restore_slots, qm, _ablation_slots(qm, ("absent_null_sink",)))
-                _install_sink(raw, stack, lr_scale=scale)
-                _enable_ablation_grads(qm, ("absent_null_sink",), stack)
-                installed.append(_ABLATION_KEYS[0])
-            self._installed_ablation_keys = tuple(installed)
             if self.accelerated:
                 self._window = g63a._RGBWindows(teacher, self.teacher_mode)
-                self.master = _install_student(stack, raw, allow_live_repo,
-                                               use_fp8_staircase=use_fp8_staircase,
-                                               repair_counts=self._repair_counts)
                 self._g29_stats = g63a._providers().g29.G29_STATS
-                stack.enter_context(_channels_last(raw, ddp))
                 if compile_student and (not ddp or self._train_stream is not None):
                     self.compiled_regions = _DDP_REGIONS if ddp else _REGIONS
-                    for name in self.compiled_regions:
-                        mod = _raw(self.writer_aux) if name == "writer_aux" else getattr(raw, name)
-                        forward = mod.forward
-                        if name == "decoder" and not ddp:
-                            forward = _decoder_region(forward)
-                        compiled = torch.compile(forward, backend="inductor", mode="default",
-                                                 fullgraph=True, dynamic=False)
-                        if ddp:
-                            # The reducer is already part of the training graph.
-                            # Avoid DDPOptimizer re-partitioning individual regions.
-                            compiled = torch._dynamo.config.patch(optimize_ddp=False)(compiled)
-                        stack.enter_context(patch.object(mod, "forward", compiled))
+            if self.accelerated or self._train_stream is not None:
+                policy_lease.attach_runtime(stack, self, allow_live_repo)
+            else:
+                self._repair_counts = None
+            # The shared FP8 kernels update one set of device-resident counters.
+            if self._repair_counts is not None:
+                self.stats.update(zip(_REPAIR_STATS, self._repair_counts.unbind(), strict=True))
+            else:
+                self.stats.update(dict.fromkeys(_REPAIR_STATS, 0))
+            shared_mod, shared_meta, shared_param = policy_lease.hooks
             from second_opt.vos.pre_mem_vis import vis_pre_model_output_hook
 
             after_mod, after_meta, after_param = _hook_snapshot((raw, teacher))
@@ -3674,11 +4488,11 @@ class Stage3TrainAccelBridge(g62.CausalEndpointStage3Bridge):
                 for key, hook in root._forward_hooks.items()
                 if hook is vis_pre_model_output_hook
             }
-            self._trusted_mod_hooks = frozenset(after_mod - before_mod) | vis_hooks | {
+            self._trusted_mod_hooks = frozenset(after_mod - before_mod) | shared_mod | vis_hooks | {
                 (self._writer_tap[0], "_forward_hooks", self._writer_tap[1], self._writer_tap[2])
             }
-            self._trusted_meta_hooks = frozenset(after_meta - before_meta)
-            self._trusted_param_hooks = frozenset(after_param - before_param)
+            self._trusted_meta_hooks = frozenset(after_meta - before_meta) | shared_meta
+            self._trusted_param_hooks = frozenset(after_param - before_param) | shared_param
             self._stack = stack.pop_all()
 
     distractor_compete_weight = _config_property("distractor_compete_weight", _loss_weight)
@@ -4036,21 +4850,28 @@ class Stage3TrainAccelBridge(g62.CausalEndpointStage3Bridge):
         self._training_key = key
 
     def close(self):
-        with self._lease._lock:
-            stack, self._stack = self._stack, None
-            if stack is not None:
-                try:
-                    self._drop_graph()
-                    # Preserve only the leased tensors for post-close export.
-                    if self._installed_ablation_keys:
-                        raw = _raw(self.student)
-                        state = raw.state_dict()
-                        if self.qm_absent_null_sink:
-                            self._closed_sink_lr_scale = g63b._sink_lr_scale(raw.qm_refiner)
-                        self._closed_ablation = {k: state[k].clone() for k in self._installed_ablation_keys
-                                                 if k in state}
-                finally:
-                    stack.close()
+        raw = _raw(self.student)
+        with _POLICY_LOCK:
+            _check_lease_transition(raw)
+            if self._stack is None:
+                return
+        with _lease_transition(raw):
+            with self._lease._lock:
+                stack, self._stack = self._stack, None
+            if stack is None:
+                return
+            try:
+                self._drop_graph()
+                policies = _student_policies(raw)
+                if _ABLATION_KEYS[0] in self._ablation_keys:
+                    self._closed_sink_lr_scale = g63b._sink_lr_scale(raw.qm_refiner)
+                self._closed_ablation = {k: raw.get_parameter(k).detach().clone()
+                                         for k in self._ablation_keys}
+                # Publish the complete snapshot before removing shared patches.
+                with _POLICY_LOCK:
+                    self._closed_policies = policies
+            finally:
+                stack.close()
 
     restore = uninstall = close
 
@@ -4194,7 +5015,11 @@ class Stage3TrainAccelBridge(g62.CausalEndpointStage3Bridge):
                         for key, v in rgb_cache.items()}
                 if rgb_cache is None:
                     self.stats["stem_calls"] += 1  # Native forward encodes the entire window.
-                result = self.teacher(_expand(window, k), pm, query_only_last_n=1, **kwargs)
+                # Cached stems consume RGB read-only. Flattening B,K for B>1
+                # still needs a copy to preserve clip-major order.
+                rgb = (window.expand(k, -1, -1, -1, -1)
+                       if rgb_cache is not None and window.size(0) == 1 and k > 1 else _expand(window, k))
+                result = self.teacher(rgb, pm, query_only_last_n=1, **kwargs)
                 rows.append((result["mask_logits"][:, -1].reshape(b, k, h, w).float().clone(),
                              result["occ_logits"][:, -1].reshape(b, k).float().clone()))
             else:
@@ -4327,13 +5152,20 @@ class Stage3TrainAccelBridge(g62.CausalEndpointStage3Bridge):
         del finite
         prompt_ok = None
         count = prompt.size(0) * prompt.size(1)
-        parallel = self._rollout_graph and 1 < count <= 4 and frames.size(-1) < 1024 and hasattr(raw, "qm_refiner")
+        # Graph capture is SM103-only. Other CUDA devices warm their tables
+        # on the owner stream before using the eager side-stream fallback.
+        parallel = (frames.is_cuda and not _sm103(frames.device) and 1 < count <= 4
+                    and frames.size(-1) < 1024 and hasattr(raw, "qm_refiner"))
         if parallel:
-            rope = tuple((id(m), bool(m.use_2d_rope)) for m in raw.modules() if hasattr(m, "use_2d_rope"))
+            def rope_key(m):
+                _canonicalize_rope_ref(m)
+                return (id(m), bool(m.use_2d_rope), getattr(m, "_fov_norm_rope", False),
+                        getattr(m, "_rope_ref_hw", None))
+
+            rope = tuple(rope_key(m) for m in raw.modules() if hasattr(m, "use_2d_rope"))
             grid = (frames.shape[-2:], frames.dtype, frames.device,
                     torch.get_autocast_dtype("cuda") if torch.is_autocast_enabled("cuda") else None,
-                    torch.cuda.current_stream(frames.device) if frames.is_cuda else None,
-                    rope)
+                    torch.cuda.current_stream(frames.device), rope)
             if not self._warm_student_tables <= self._cached_tables(raw):
                 self._warm_rollout_grids.clear()
         if parallel and grid in self._warm_rollout_grids:
@@ -5033,6 +5865,7 @@ class Stage3TrainAccelBridge(g62.CausalEndpointStage3Bridge):
         return (p for p in self.trainable.parameters() if p.requires_grad)
 
     def _guard_ablation_load(self, raw, state, prefix, metadata, *args):
+        _check_checkpoint_policy(raw, metadata)
         self._check_live_ddp_ablations()
         if metadata.get("assign_to_params_buffers"):
             raise ValueError("assign=True would replace parameters behind an active bridge")
@@ -5045,21 +5878,46 @@ class Stage3TrainAccelBridge(g62.CausalEndpointStage3Bridge):
             if self._optimizer_sink_lr_scale is not None and scale != self._optimizer_sink_lr_scale:
                 raise ValueError("changing sink lr_scale requires a fresh optimizer and bridge")
 
+    def _write_student_metadata(self, state, prefix):
+        raw = _raw(self.student)
+        meta = state._metadata[prefix.rstrip(".")]
+        if self._closed_policies is None:
+            dustbin, rope = _student_policies(raw)
+        else:
+            dustbin, rope = copy.deepcopy(self._closed_policies)
+            for key in _ABLATION_KEYS:
+                state.pop(prefix + key, None)
+            state.update((prefix + key, value) for key, value in self._closed_ablation.items())
+        meta["g65_dustbin"] = dustbin
+        if rope is None:
+            meta.pop("g65_u1_rope", None)
+        else:
+            meta["g65_u1_rope"] = rope
+        if _ABLATION_KEYS[0] in self._ablation_keys:
+            meta["qm_absent_null_sink_lr_scale"] = (g63b._sink_lr_scale(raw.qm_refiner)
+                                                   if self._closed_policies is None else self._closed_sink_lr_scale)
+        else:
+            meta.pop("qm_absent_null_sink_lr_scale", None)
+        return dustbin, rope
+
+    def _serialize_student(self, module, prefix):
+        # Keep state_dict hooks and live policy traversal outside the lock.
+        # Check both ends so even a complete commit during a hook is detected.
+        raw = _raw(self.student)
+        revision = _serialization_revision(raw)
+        state = module.state_dict()
+        policy = self._write_student_metadata(state, prefix)
+        if revision != _serialization_revision(raw):
+            raise RuntimeError("student policy changed during serialization")
+        return state, policy
+
     def state_dict_with_aux(self):
         """Return a standard shallow state dict independent of the DDP wrappers."""
-        state = self.trainable.state_dict()
-        if self.qm_absent_null_sink:
-            state._metadata["student"]["qm_absent_null_sink_lr_scale"] = g63b._sink_lr_scale(
-                _raw(self.student).qm_refiner)
-        return state
+        return self._serialize_student(self.trainable, "student.")[0]
 
     def load_state_dict_with_aux(self, state_dict, *, strict=True):
         """Copy both sets of weights in place, preserving optimizer and DDP references."""
-        with self._lease._lock:
-            metadata = getattr(state_dict, "_metadata", {}).get("student", {})
-            self._guard_ablation_load(_raw(self.student), state_dict, "student.", metadata)
-            self._drop_graph()
-            return self.trainable.load_state_dict(state_dict, strict=strict)
+        return _load_with_policy(self.trainable, "student", state_dict, strict, caller=self)
 
     def make_optimizer(self, lr=1e-4, **kwargs):
         kwargs.setdefault("fused", self.rollout_chunks > 1 or next(self.trainable.parameters()).is_cuda)
@@ -5188,11 +6046,13 @@ class Stage3TrainAccelBridge(g62.CausalEndpointStage3Bridge):
 
     def export_clean_student(self, *, bare=None):
         raw = _raw(self.student)
-        policy = g63b._dustbin_policy(raw)
+        state, (policy, u1_policy) = self._serialize_student(raw, "")
         if bare is raw:
             raise ValueError("bare student must be independent of the training lease")
         if bare is not None and g63b._dustbin_policy(bare) != policy:
             raise ValueError("bare student dustbin policy mismatch")
+        if bare is not None and g63b._u1_rope_policy(bare) != u1_policy:
+            raise ValueError("bare student u1_rope policy mismatch")
         if bare is None:
             bare = type(raw)(copy.deepcopy(raw.config))
             if hasattr(raw, "qm_refiner"):
@@ -5200,17 +6060,11 @@ class Stage3TrainAccelBridge(g62.CausalEndpointStage3Bridge):
                 qm.patch_walnut_h4k4_query_mask_k2(bare, copy.deepcopy(raw.qm_refiner.cfg),
                                                   strict_pattern=False, iter1_aux=False)
             bare.to(next(raw.parameters()).device)
-            _apply_dustbin(bare, policy)
         _checkpoint_hooks(bare)
-        state = raw.state_dict()
-        state.update(self._closed_ablation)
-        if self.qm_absent_null_sink:
-            scale = (self._closed_sink_lr_scale if self._closed_ablation
-                     else g63b._sink_lr_scale(raw.qm_refiner))
-            state._metadata[""]["qm_absent_null_sink_lr_scale"] = scale
         bare.load_state_dict(state, strict=True)
         if g63b._dustbin_policy(bare) != policy:
             raise RuntimeError("export changed dustbin policy")
+        g63b._check_u1_rope(bare, u1_policy)
         return bare.eval()
 
 
@@ -5226,31 +6080,279 @@ def _save_dustbin(raw, state, prefix, metadata):
         metadata["qm_absent_null_sink_lr_scale"] = g63b._sink_lr_scale(raw.qm_refiner)
 
 
-def _apply_dustbin(raw, policy):
-    overrides = policy.get("overrides", {})
-    modules = {name: mod for name, mod in raw.named_modules() if hasattr(mod, "scale_norm_dustbin")}
-    if not isinstance(overrides, dict) or overrides.keys() - modules.keys():
-        raise ValueError("unknown dustbin override")
-    base = g63b._dustbin_settings(policy["scale_norm_dustbin"], policy["dustbin_ref_tokens"])
-    settings = {name: g63b._dustbin_settings(**value) for name, value in overrides.items()}
-    for name, owner in (("", raw.config), *modules.items()):
-        for key, value in settings.get(name, base).items():
-            setattr(owner, key, value)
-    if g63b._dustbin_policy(raw) != policy:
-        raise ValueError("inconsistent dustbin policy")
+def _save_u1_rope(raw, state, prefix, metadata):
+    if (policy := g63b._u1_rope_policy(raw)) is not None:
+        metadata["g65_u1_rope"] = policy
 
 
-def _restore_ablation(raw, state, prefix, metadata=None, *args):
+def _preflight_policies(raw, metadata):
+    dustbin = rope = None
+    if "g65_dustbin" in metadata:
+        dustbin = g63b._validated_dustbin(metadata["g65_dustbin"])
+        names = {name for name, mod in raw.named_modules() if hasattr(mod, "scale_norm_dustbin")}
+        if dustbin.get("overrides", {}).keys() - names:
+            raise ValueError("unknown dustbin override")
+    if "g65_u1_rope" in metadata:
+        rope = g63b._validated_u1_rope(metadata["g65_u1_rope"])
+        mixers = dict(g63b._rope_mixers(raw))
+        overrides = rope.get("overrides", {})
+        if overrides.keys() - mixers.keys():
+            raise ValueError("unknown u1_rope override")
+        if len(overrides) == len(mixers):
+            raise ValueError("no mixer uses the u1_rope base settings")
+    return dustbin, rope
+
+
+def _check_checkpoint_policy(raw, metadata, *, new_owner=False):
+    dustbin, rope = _preflight_policies(raw, metadata)
+    lease = _POLICY_LEASES.get(id(raw))
+    if lease is not None and (len(lease.owners) > 1 or new_owner):
+        current_dustbin, current_rope = lease.effective_policy
+        if ((dustbin is not None and dustbin != current_dustbin)
+                or (rope is not None and rope != current_rope)):
+            raise RuntimeError("cannot change student policy via checkpoint load while overlapping G65 bridges are active")
+        if lease.config.sink and g63b._sink_lr_scale(raw.qm_refiner, metadata) != lease.sink_lr_scale:
+            raise RuntimeError("cannot change sink lr_scale while overlapping G65 bridges are active")
+    return dustbin, rope
+
+
+def _serialization_revision(raw):
+    with _POLICY_LOCK:
+        pending = _PENDING_LOADS.get(id(raw))
+        if pending is not None and pending.mutating:
+            raise RuntimeError("cannot serialize student while policy commit/rollback is in progress")
+        lease = _POLICY_LEASES.get(id(raw))
+        return lease, lease.policy_revision if lease is not None else None
+
+
+class _PendingLoad:
+    """One writer per student. Other threads can still serialize or close."""
+
+    def __init__(self, raw, caller):
+        self.thread = threading.get_ident()
+        self.lease = _POLICY_LEASES.get(id(raw))
+        self.owners = frozenset(self.lease.owners) if self.lease is not None else frozenset()
+        self.caller = caller
+        self.undo = ExitStack()
+        self.mutating = False
+        self.commit = None
+        self.check_owner(raw)
+
+    def begin_mutation(self, raw, *, rollback=False):
+        # Called under _POLICY_LOCK. Keep the reservation through undo.close().
+        if not self.mutating:
+            _wait_for_transition(raw)
+        if not rollback:
+            self.check_owner(raw)
+        if self.lease is not None:
+            self.lease.policy_revision += 1
+        self.mutating = True
+
+    def check_owner(self, raw):
+        if _POLICY_LEASES.get(id(raw)) is not self.lease:
+            raise RuntimeError("G65 student lease changed during checkpoint load")
+        if self.caller is not None:
+            if not self.caller.active or self.lease is None or self.caller not in self.lease.owners:
+                raise RuntimeError("checkpoint load requires an active G65 student lease owner")
+        elif self.lease is not None and not any(owner.active for owner in self.lease.owners):
+            raise RuntimeError("G65 student lease closed during checkpoint load")
+
+
+def _load_with_policy(module, root, state_dict, strict, assign=False, *, caller=None, verify=None):
+    raw = module.get_submodule(root)
+    metadata = getattr(state_dict, "_metadata", {}).get(root, {})
+    with _POLICY_LOCK:
+        _wait_for_transition(raw)
+        if id(raw) in _PENDING_LOADS:
+            raise RuntimeError("G65 student checkpoint load already in progress")
+        pending = _PendingLoad(raw, caller)
+        _PENDING_LOADS[id(raw)] = pending
+    try:
+        if caller is not None:
+            caller._guard_ablation_load(raw, state_dict, "student.", metadata)
+            with caller._lease._lock, _POLICY_LOCK:
+                pending.check_owner(raw)
+            caller._drop_graph()
+        elif len(pending.owners) > 1:
+            _check_checkpoint_policy(raw, metadata)
+        # Only the public root knows whether every sibling loaded successfully.
+        result = type(module).load_state_dict(module, state_dict, strict=strict, assign=assign)
+        with _POLICY_LOCK:
+            pending.begin_mutation(raw)
+            if pending.commit is None:
+                raise RuntimeError("G65 student checkpoint pre-hook did not run")
+            lease = pending.lease
+            joined = lease is not None and not lease.owners.issubset(pending.owners)
+        _check_checkpoint_policy(raw, pending.metadata, new_owner=joined)
+        pending.commit()
+        if verify is not None:
+            verify()
+        if lease is not None and len(lease.owners) == 1:
+            policy = _student_policies(raw)
+            scale = g63b._sink_lr_scale(raw.qm_refiner) if lease.config.sink else lease.sink_lr_scale
+            _save_attribute(pending.undo, lease, "effective_policy")
+            _save_attribute(pending.undo, lease, "sink_lr_scale")
+            lease.effective_policy, lease.sink_lr_scale = policy, scale
+    except BaseException:
+        with _POLICY_LOCK:
+            pending.begin_mutation(raw, rollback=True)
+        pending.undo.close()
+        raise
+    finally:
+        with _POLICY_LOCK:
+            del _PENDING_LOADS[id(raw)]
+    pending.undo.pop_all()
+    return result
+
+
+class _TransactionalLoadStateDict:
+    # A dynamically bound method unpickles by looking up its function name
+    # on the model class. This callable instead round-trips the module reference.
+    def __init__(self, module, root, *, caller=None):
+        self.module = module
+        self.root = root
+        self.caller = caller
+
+    def guard_trainable(self, *_):
+        caller = self.caller
+        if caller is None or not caller.active:
+            raise RuntimeError("cannot load state_dict through closed G65 bridge trainable root")
+
+    def retire(self):
+        # Invalidate saved references to the callable as well as the module entry.
+        self.module = None
+        self.caller = None
+
+    def __call__(self, state_dict, strict=True, assign=False):
+        caller, module = self.caller, self.module
+        if module is None:
+            raise RuntimeError("cannot load state_dict through closed G65 bridge trainable root")
+        return _load_with_policy(module, self.root, state_dict, strict, assign, caller=caller)
+
+
+def _wrap_student_load(module, stack, root=""):
+    if not isinstance(module.load_state_dict, _TransactionalLoadStateDict):
+        stack.enter_context(patch.object(module, "load_state_dict", _TransactionalLoadStateDict(module, root)))
+
+
+def _check_nested_policy(raw, state, prefix, metadata):
+    # Child hooks always see strict=True, even when the outer caller passed False.
+    # Leave ordinary key and shape diagnostics entirely to the native loader.
+    dustbin, rope = _preflight_policies(raw, metadata)
+    live = _registered_ablations(raw)
+    sink = live["qm_absent_null_sink"]
+    freeze = live["gdn2_l5_soft_occ_freeze"]
+    if ((dustbin is not None and dustbin != g63b._dustbin_policy(raw))
+            or (rope is not None and rope != g63b._u1_rope_policy(raw))
+            or any(prefix + key in state and not registered
+                   for key, registered in zip(_ABLATION_KEYS, (sink, freeze, freeze), strict=True))
+            or ("qm_absent_null_sink_lr_scale" in metadata and (
+                not sink or g63b._sink_lr_scale(raw.qm_refiner, metadata) != g63b._sink_lr_scale(raw.qm_refiner)))):
+        raise RuntimeError("policy- or ablation-changing load requires calling load_state_dict "
+                           "on the student or active G65 bridge directly")
+
+
+def _restore_ablation(raw, state, prefix, metadata=None, strict=False, *args):
+    metadata = {} if metadata is None else metadata
+    with _POLICY_LOCK:
+        pending = _PENDING_LOADS.get(id(raw))
+        if pending is not None:
+            if pending.thread != threading.get_ident() or pending.commit is not None or pending.mutating:
+                raise RuntimeError("G65 student checkpoint load already in progress")
+            pending.begin_mutation(raw)
+    if pending is None:
+        _check_nested_policy(raw, state, prefix, metadata)
+        with _POLICY_LOCK:
+            lease = _POLICY_LEASES.get(id(raw))
+            owners = tuple(lease.owners) if lease is not None else ()
+        for owner in owners:
+            owner._guard_ablation_load(raw, state, prefix, metadata)
+        _validate_student_state(raw, state, prefix, metadata)
+        return
+
+    dustbin, rope = _check_checkpoint_policy(raw, metadata)
+    tensors, scale = _validate_student_state(raw, state, prefix, metadata)
+    _save_ablation_parameters(pending.undo, raw, metadata.get("assign_to_params_buffers", False))
+    # A provisional registration must stay reserved until commit or rollback.
+    # With no new slots, owners may still join or leave during native copying.
+    promoted = False
+    for key, source in tensors.items():
+        path, attr = key.rsplit(".", 1)
+        owner = raw.get_submodule(path)
+        if owner._parameters.get(attr) is None:
+            promoted = True
+            if key == _ABLATION_KEYS[0]:
+                _save_attribute(pending.undo, owner, "_g65_absent_null_sink_lr_scale")
+            pending.undo.callback(_restore_slots, owner, _ablation_slots(owner, (attr,)))
+            device = (owner.base_queries if key == _ABLATION_KEYS[0] else owner.d_skip).device
+            if attr in owner._buffers:
+                delattr(owner, attr)
+            owner.register_parameter(attr, torch.nn.Parameter(torch.empty_like(source, device=device)))
+    # Recheck exactly the validated values even if a later hook edits metadata.
+    pending.metadata = {}
+    if dustbin is not None:
+        pending.metadata["g65_dustbin"] = dustbin
+    if rope is not None:
+        pending.metadata["g65_u1_rope"] = rope
+    if _ABLATION_KEYS[0] in tensors:
+        pending.metadata["qm_absent_null_sink_lr_scale"] = scale
+    pending.commit = partial(_restore_student_state, raw, tensors, scale, dustbin, rope, pending.undo)
+    with _POLICY_LOCK:
+        pending.mutating = promoted
+
+
+@torch.no_grad()
+def _restore_ablation_parameter(param, saved):
+    with torch._C.DisableTorchFunction():
+        param.copy_(saved)
+
+
+def _save_ablation_parameters(undo, raw, assign):
+    # Native copying happens after this pre-hook, before final verification.
+    qm, _, mixer = g63b._ablation_parts(raw)
+    for module, names in ((qm, ("absent_null_sink",)), (mixer, _FREEZE_NAMES)):
+        if module is None:
+            continue
+        for name in names:
+            param = module._parameters.get(name)
+            if param is not None:
+                undo.callback(_restore_ablation_parameter, param, param.detach().clone())
+                if assign:
+                    undo.callback(module._parameters.__setitem__, name, param)
+
+
+def _registered_ablations(raw):
+    qm, _, mixer = g63b._ablation_parts(raw)
+    sink = qm is not None and isinstance(qm._parameters.get("absent_null_sink"), torch.nn.Parameter)
+    freeze = [mixer is not None and isinstance(mixer._parameters.get(key), torch.nn.Parameter)
+              for key in _FREEZE_NAMES]
+    if any(freeze) != all(freeze):
+        raise ValueError("incomplete registered occ_freeze parameters")
+    return dict(qm_absent_null_sink=sink, gdn2_l5_soft_occ_freeze=all(freeze))
+
+
+def _validate_student_state(raw, state, prefix, metadata):
     # Validate every prospective registration before changing flags or slots.
     tensors = {k: state[prefix + k] for k in _ABLATION_KEYS if prefix + k in state}
     sink = _ABLATION_KEYS[0] in tensors
     freeze = _ABLATION_KEYS[1] in tensors
     qm = getattr(raw, "qm_refiner", None)
+    live = _registered_ablations(raw)
+    lease = _POLICY_LEASES.get(id(raw))
+    required = (dict(qm_absent_null_sink=lease.config.sink, gdn2_l5_soft_occ_freeze=lease.config.freeze)
+                if lease is not None else getattr(raw, "_g65_ablations", None))
+    if required is not None and live != required:
+        raise ValueError("registered ablation topology differs from student policy")
     scale = g63b._sink_lr_scale(qm, metadata) if sink else 1.
-    if not sink and metadata and "qm_absent_null_sink_lr_scale" in metadata:
+    if not sink and not live["qm_absent_null_sink"] and "qm_absent_null_sink_lr_scale" in metadata:
         raise ValueError("qm_absent_null_sink_lr_scale requires a sink tensor")
-    g63b._validate_ablation_state(tensors, qm.d_q if sink else 256)
-    _validate_live_ablations(raw, freeze, sink, 0.)
+    if live["gdn2_l5_soft_occ_freeze"]:
+        # A partial checkpoint may update either member of an existing pair.
+        for key, source in tensors.items():
+            g63b._validate_ablation_value(source, key, qm.d_q if sink else 256)
+    else:
+        g63b._validate_ablation_state(tensors, qm.d_q if sink else 256)
+    _validate_live_ablations(raw, freeze or live["gdn2_l5_soft_occ_freeze"], sink or live["qm_absent_null_sink"], 0.)
     for key, source in tensors.items():
         path, attr = key.rsplit(".", 1)
         owner = raw.get_submodule(path)
@@ -5261,26 +6363,51 @@ def _restore_ablation(raw, state, prefix, metadata=None, *args):
             device = (qm.base_queries if sink and owner is qm else owner.d_skip).device
             if source.device != device:
                 raise ValueError(f"checkpoint device differs from registered {key}")
-    if metadata and "g65_dustbin" in metadata:
-        _apply_dustbin(raw, metadata["g65_dustbin"])
+    return tensors, scale
+
+
+def _restore_student_state(raw, tensors, scale, dustbin, rope, undo):
+    # Record changes in application order on the provisional slots' stack.
+    # A late checkpoint identity failure must also undo the runtime methods.
+    _save_policy_undo(undo, raw, dustbin=dustbin is not None, rope=rope is not None)
+    if dustbin is not None:
+        g63b._restore_dustbin(raw, dustbin)
+    if rope is not None:
+        g63b._restore_u1_rope(raw, rope)
+        _canonicalize_student_rope(raw)
     if not tensors:
         return
-    if sink:
-        if getattr(qm, "absent_null_sink", None) is None:
-            token = torch.zeros_like(tensors[_ABLATION_KEYS[0]], device=qm.base_queries.device)
-            if "absent_null_sink" in qm._buffers:
-                del qm.absent_null_sink
-            qm.register_parameter("absent_null_sink", torch.nn.Parameter(token))
+    qm, block, mixer = g63b._ablation_parts(raw)
+    if _ABLATION_KEYS[0] in tensors:
+        _save_sink_scale(undo, qm)
+        for name in ("_no_weight_decay", "_g65_ablation_param"):
+            _save_attribute(undo, qm.absent_null_sink, name)
         if "_cross_attn" not in vars(qm):
+            _save_attribute(undo, qm, "_cross_attn")
+            _save_attribute(undo, qm, "__getstate__")
             _install_sink(raw, lr_scale=scale)
         else:
             _register_sink(raw, lr_scale=scale)
-    if freeze:
-        _soft_freeze(raw, tensors=tensors)
-    raw._g65_ablations = dict(qm_absent_null_sink=sink, gdn2_l5_soft_occ_freeze=freeze)
+    if _ABLATION_KEYS[1] in tensors and id(raw) not in _POLICY_LEASES:
+        for key in _FREEZE_NAMES:
+            for name in ("_no_weight_decay", "_g65_ablation_param"):
+                _save_attribute(undo, getattr(mixer, key), name)
+        for name in ("_gdn2_accepts_occ_freeze", "_gdn2_qkv_accepts_occ_freeze"):
+            _save_attribute(undo, block, name)
+        for name in ("forward", "__getstate__"):
+            _save_attribute(undo, raw.mid_corr_block, name)
+        _save_attribute(undo, mixer, "use_occ_freeze")
+        _soft_freeze(raw)
+    # Non-strict loads may omit an entire ablation without removing its parameters.
+    _save_attribute(undo, raw, "_g65_ablations")
+    raw._g65_ablations = _registered_ablations(raw)
 
 
 def _retag_ablations(raw, incompatible_keys):
+    with _POLICY_LOCK:
+        if id(raw) in _PENDING_LOADS:
+            # The commit retags the final parameters, including assign=True replacements.
+            return
     # assign=True replaces the Parameter objects after the pre-hook runs.
     qm, _, mixer = g63b._ablation_parts(raw)
     if isinstance(getattr(qm, "absent_null_sink", None), torch.nn.Parameter):
@@ -5293,16 +6420,19 @@ def _retag_ablations(raw, incompatible_keys):
 
 def _checkpoint_hooks(raw, stack=None):
     """Use the same checkpoint contract for native, external and exported students."""
-    handles = []
-    if _save_dustbin not in raw._state_dict_hooks.values():
-        handles.append(raw.register_state_dict_post_hook(_save_dustbin))
-    if not any(getattr(h, "hook", h) is _restore_ablation for h in raw._load_state_dict_pre_hooks.values()):
-        handles.append(raw.register_load_state_dict_pre_hook(_restore_ablation))
-    if _retag_ablations not in raw._load_state_dict_post_hooks.values():
-        handles.append(raw.register_load_state_dict_post_hook(_retag_ablations))
-    if stack is not None:
-        for handle in handles:
-            stack.enter_context(handle)
+    with ExitStack() as local:
+        _wrap_student_load(raw, local)
+        if _save_dustbin not in raw._state_dict_hooks.values():
+            local.enter_context(raw.register_state_dict_post_hook(_save_dustbin))
+        if _save_u1_rope not in raw._state_dict_hooks.values():
+            local.enter_context(raw.register_state_dict_post_hook(_save_u1_rope))
+        if not any(getattr(h, "hook", h) is _restore_ablation for h in raw._load_state_dict_pre_hooks.values()):
+            local.enter_context(raw.register_load_state_dict_pre_hook(_restore_ablation))
+        if _retag_ablations not in raw._load_state_dict_post_hooks.values():
+            local.enter_context(raw.register_load_state_dict_post_hook(_retag_ablations))
+        installed = local.pop_all()
+        if stack is not None:
+            stack.enter_context(installed)
 
 
 def _student(device, size):
@@ -5326,13 +6456,19 @@ def install_g65_stage3_train_accel(teacher, student, *, teacher_mode="bf16_exact
                                   gdn2_l5_soft_occ_freeze: bool | None = None, qm_absent_null_sink: bool | None = None,
                                   gdn2_l5_occ_freeze_init_bias: float | None = None,
                                   qm_absent_null_sink_lr_scale: float | None = None,
+                                  u1_ref_hw: tuple[int, int] | None = None, scale_norm_dustbin: bool | None = None,
+                                  dustbin_ref_tokens: int | None = None,
                                   max_graph_shapes: int = 2, ddp_runtime_logging_sample_rate: int = 100,
                                   absent_mask_kl_weight: float = 0.0, distractor_compete_weight: float = 0.0,
                                   q4_occ_weight: float | None = None, q4_empty_max_logit_weight: float | None = None,
                                   q4_joint_empty_weight: float | None = None,
                                   q4_occ_pos_weight: float | None = None, q4_empty_topk_pixels: int | None = None,
                                   **options):
+    with _POLICY_LOCK:
+        _check_lease_transition(_raw(student))
     return Stage3TrainAccelBridge(teacher, student, teacher_mode=teacher_mode, rollout_chunks=rollout_chunks,
+                                  u1_ref_hw=u1_ref_hw, scale_norm_dustbin=scale_norm_dustbin,
+                                  dustbin_ref_tokens=dustbin_ref_tokens,
                                   gdn2_l5_soft_occ_freeze=gdn2_l5_soft_occ_freeze,
                                   gdn2_l5_occ_freeze_init_bias=gdn2_l5_occ_freeze_init_bias,
                                   qm_absent_null_sink_lr_scale=qm_absent_null_sink_lr_scale,
@@ -5352,6 +6488,8 @@ def build_g65_stage3_train_accel_bridge(teacher=None, student=None, *, checkpoin
                                        gdn2_l5_soft_occ_freeze: bool | None = None, qm_absent_null_sink: bool | None = None,
                                        gdn2_l5_occ_freeze_init_bias: float | None = None,
                                        qm_absent_null_sink_lr_scale: float | None = None,
+                                       u1_ref_hw: tuple[int, int] | None = None, scale_norm_dustbin: bool | None = None,
+                                       dustbin_ref_tokens: int | None = None,
                                        **options):
     rollout_chunks = _cfg_scalar(rollout_chunks, "rollout_chunks")
     _rollout_length(rollout_chunks)
@@ -5365,6 +6503,8 @@ def build_g65_stage3_train_accel_bridge(teacher=None, student=None, *, checkpoin
         _verify(allow_live_repo)
         student = _student(next(teacher.parameters()).device, size)
     return install_g65_stage3_train_accel(teacher, student, teacher_mode=teacher_mode,
+                                          u1_ref_hw=u1_ref_hw, scale_norm_dustbin=scale_norm_dustbin,
+                                          dustbin_ref_tokens=dustbin_ref_tokens,
                                           rollout_chunks=rollout_chunks, gdn2_l5_soft_occ_freeze=gdn2_l5_soft_occ_freeze,
                                           gdn2_l5_occ_freeze_init_bias=gdn2_l5_occ_freeze_init_bias,
                                           qm_absent_null_sink_lr_scale=qm_absent_null_sink_lr_scale,
@@ -5500,29 +6640,35 @@ def _load_student(raw, student_ckpt):
         binding = _student_binding(path)
         checkpoint = torch.load(path, map_location="cpu", weights_only=True, mmap=True)
         state = checkpoint.get("model_state_dict", checkpoint)
-        policy = getattr(state, "_metadata", {}).get("", {}).get("g65_dustbin")
-        config = checkpoint.get("model_config", {})
-        declared = checkpoint.get("dustbin_policy")
-        if declared is not None:
-            if policy is not None and policy != declared:
-                raise ValueError("conflicting checkpoint dustbin policy")
-            policy = declared
-        if policy is not None:
-            if any(config[k] != policy[k] or type(config[k]) is not type(policy[k])
-                   for k in ("scale_norm_dustbin", "dustbin_ref_tokens") if k in config):
-                raise ValueError("model_config conflicts with dustbin policy")
-        elif "scale_norm_dustbin" in config or "dustbin_ref_tokens" in config:
+        policy = g63b._checkpoint_dustbin(checkpoint, state)
+        u1_policy = g63b._checkpoint_u1_rope(checkpoint, state)
+        config = checkpoint.get("model_config") or {}
+        if policy is None and ("scale_norm_dustbin" in config or "dustbin_ref_tokens" in config):
             policy = g63b._dustbin_settings(config.get("scale_norm_dustbin", False),
                                             config.get("dustbin_ref_tokens", 1024))
+        # Route external declarations through the same pre-hook as embedded
+        # metadata, without modifying the caller's state or loading twice.
+        metadata = dict(getattr(state, "_metadata", {}))
+        root = metadata[""] = dict(metadata.get("", {}))
         if policy is not None:
-            _apply_dustbin(raw, policy)
-        _checkpoint_hooks(raw)
-        raw.load_state_dict(state, strict=True)
-        if policy is not None and g63b._dustbin_policy(raw) != policy:
-            raise RuntimeError("checkpoint changed dustbin policy")
-        after = path.stat()
-        if not os.path.samestat(before, after) or before.st_ctime_ns != after.st_ctime_ns:
-            raise RuntimeError("student_ckpt changed while loading")
+            root["g65_dustbin"] = policy
+        if u1_policy is not None:
+            root["g65_u1_rope"] = u1_policy
+        _preflight_policies(raw, root)
+        state = OrderedDict(state)
+        state._metadata = metadata
+
+        def verify():
+            g63b._check_u1_rope(raw, u1_policy)
+            g63b._check_dustbin(raw, policy)
+            after = path.stat()
+            if not os.path.samestat(before, after) or before.st_ctime_ns != after.st_ctime_ns:
+                raise RuntimeError("student_ckpt changed while loading")
+
+        with ExitStack() as hooks:
+            _checkpoint_hooks(raw, hooks)
+            _load_with_policy(raw, "", state, strict=True, verify=verify)
+            hooks.pop_all()
         raw._g65_student_binding = binding
     return raw
 
@@ -5869,9 +7015,39 @@ def _sync_max_abs(bridge):
     flat = torch.cat([p.detach().reshape(-1) for p in bridge.trainable.parameters()])
     expected = flat.clone()
     dist.broadcast(expected, src=0)
-    delta = (expected - flat).abs().amax().item()
-    if delta != 0.:
+    delta = (expected - flat).abs().amax()
+    # All ranks must reject together before the next gather, even if only
+    # one replica differs or contains nonfinite parameters.
+    delta = torch.nan_to_num(delta, nan=math.inf, posinf=math.inf)
+    dist.all_reduce(delta, op=dist.ReduceOp.MAX)
+    delta = delta.item()
+    if not math.isfinite(delta) or delta != 0.:
         raise RuntimeError(f"DDP replicas diverged by {delta}")
+    return delta
+
+
+def _grad_sync_max_abs(raw):
+    """Check presence before reducing values so all ranks take the same collectives."""
+    params = list(raw.parameters())
+    present = torch.tensor([p.grad is not None for p in params], device=params[0].device, dtype=torch.int32)
+    minimum = present.clone()
+    dist.all_reduce(present, op=dist.ReduceOp.MAX)
+    dist.all_reduce(minimum, op=dist.ReduceOp.MIN)
+    if not torch.equal(present, minimum):
+        raise RuntimeError("DDP gradient presence differs across ranks")
+    grads = [p.grad.detach().reshape(-1) for p in params if p.grad is not None]
+    if not grads:
+        raise RuntimeError("DDP rollout has no gradients to certify")
+    high = torch.cat(grads)
+    # A rank-local NaN may disappear in a MIN/MAX reduction. Convert it to
+    # infinity so either the spread or the subtraction is always nonfinite.
+    high.nan_to_num_(nan=math.inf, posinf=math.inf, neginf=-math.inf)
+    low = high.clone()
+    dist.all_reduce(high, op=dist.ReduceOp.MAX)
+    dist.all_reduce(low, op=dist.ReduceOp.MIN)
+    delta = high.sub_(low).abs_().amax().item()
+    if not math.isfinite(delta) or delta != 0.:
+        raise RuntimeError(f"DDP gradients diverged by {delta}")
     return delta
 
 
@@ -6163,7 +7339,9 @@ def _validate_rollout(section, frames, binding, *, min_samples=_MIN_ITERS, max_g
         if not isinstance(ranks, list) or len(ranks) != 2:
             raise RuntimeError("rollout requires both participating ranks")
         for rank, row in enumerate(ranks):
-            if (row.get("rank") != rank or row.get("hostname") != _HOSTS[rank][0]
+            sync = (row.get("sync_max_abs"), row.get("grad_sync_max_abs"))
+            if (any(id(type(v)) not in _JSON_NUMBER_IDS or not math.isfinite(v) or v != 0. for v in sync)
+                    or row.get("rank") != rank or row.get("hostname") != _HOSTS[rank][0]
                     or row.get("backend") != "nccl" or row.get("world_size") != 2
                     or row.get("gpu_index") != 1 or "GB300" not in row.get("gpu", "")):
                 raise RuntimeError("invalid rollout rank")
@@ -6188,6 +7366,8 @@ def _benchmark_distractors(truth, rank):
 
 
 def _rollout_benchmark(teacher, warmup, iters, student_ckpt, hard_gt_only, distributed, options):
+    # Do not certify rollout kernels from an earlier benchmark in this process.
+    _PTX.clear()
     chunks = options.get("rollout_chunks", 1)
     device = next(teacher.parameters()).device
     rank = dist.get_rank() if distributed else 0
@@ -6200,6 +7380,7 @@ def _rollout_benchmark(teacher, warmup, iters, student_ckpt, hard_gt_only, distr
                    hard_gt_only=hard_gt_only, **options) as bridge:
             opt = bridge.make_optimizer()
             times, metrics = [], []
+            grad_sync_max_abs = 0.
             for i in range(warmup + iters):
                 clips = [g62.procedural_batch(mbs, size, 2, seed=_SEED+1000*rank+i*chunks+j,
                                               device=device) for j in range(chunks)]
@@ -6215,6 +7396,8 @@ def _rollout_benchmark(teacher, warmup, iters, student_ckpt, hard_gt_only, distr
                 elapsed = 1000 * (time.perf_counter() - start)
                 if i >= warmup:
                     times.append(elapsed)
+                if distributed:
+                    grad_sync_max_abs = max(grad_sync_max_abs, _grad_sync_max_abs(bridge.trainable))
                 metrics.append(_rollout_metrics(result))
             engines = {key: int(value) for key, value in bridge.stats.items()}
             _check_staircase(engines)
@@ -6224,8 +7407,10 @@ def _rollout_benchmark(teacher, warmup, iters, student_ckpt, hard_gt_only, distr
                        engines=engines, options=options, hard_gt_only=hard_gt_only)
             key = f"{size}:{16*chunks}"
             if distributed:
-                row.update(rank=rank, hostname=socket.gethostname(), backend=dist.get_backend(),
-                           world_size=dist.get_world_size(), gpu_index=1, gpu=torch.cuda.get_device_name())
+                row.update(sync_max_abs=_sync_max_abs(bridge), grad_sync_max_abs=grad_sync_max_abs,
+                           rank=rank, hostname=socket.gethostname(),
+                           backend=dist.get_backend(), world_size=dist.get_world_size(),
+                           gpu_index=1, gpu=torch.cuda.get_device_name())
                 cases[key] = dict(ranks=_gather(row))
             else:
                 cases[key] = row
@@ -6267,7 +7452,8 @@ def _ddp(rank, port, warmup, iters, *, hard_gt_only=False, student_ckpt=_S2_STUD
                     and set(options) == {"rollout_chunks"} and options["rollout_chunks"] in (3, 4)):
                 frames = 16 * options["rollout_chunks"]
                 binding = _student_binding(student_ckpt)
-                section = dict(**binding, cases=cases)
+                section = dict(**binding, cases=cases, audit_sm103a=audit_sm103a())
+                _validate_kernel_audit(section["audit_sm103a"])
                 _validate_rollout(section, frames, binding)
                 _save_section(f"rollout_{frames}", section, hashes)
             return cases
@@ -6464,10 +7650,12 @@ def benchmark(*, warmup=3, iters=_MIN_ITERS, hard_gt_only=False, student_ckpt=_S
         if (not hard_gt_only and student_ckpt == _S2_STUDENT and set(options) == {"rollout_chunks"}
                 and options["rollout_chunks"] in (3, 4)):
             frames = 16 * options["rollout_chunks"]
-            section = dict(**binding, cases=cases)
+            section = dict(**binding, cases=cases, audit_sm103a=audit_sm103a())
+            _validate_kernel_audit(section["audit_sm103a"])
             _validate_single_rollout(section, frames, binding)
             _save_section(f"single_rollout_{frames}", section, hashes)
         return cases
+    _PTX.clear()
     tables = {}
     smoke = {}
     with torch._dynamo.config.patch(recompile_limit=64, optimize_ddp=True):
@@ -6893,14 +8081,20 @@ def _validate(report):
                     or not 0 < check["endpoint_grad_max_abs"] < math.inf):
                 raise RuntimeError("future leakage")
     for frames in (48, 64):
+        for key in (f"single_rollout_{frames}", f"rollout_{frames}"):
+            _validate_kernel_audit(report[key].get("audit_sm103a", []))
         _validate_single_rollout(report[f"single_rollout_{frames}"], frames, binding)
         _validate_rollout(report[f"rollout_{frames}"], frames, binding)
     _validate_cases(bench, 1, binding)
     _validate_cases(ddp, 2, binding)
     if bench["speedups"] != _speedups(report):
         raise RuntimeError("mismatched speedups")
-    audit = bench["audit_sm103a"]
-    if not _valid_kernel_set({r["kernel"] for r in audit}):
+    _validate_kernel_audit(bench["audit_sm103a"], rollout=False)
+    return report
+
+
+def _validate_kernel_audit(audit, *, rollout=True):
+    if not _valid_kernel_set({r["kernel"] for r in audit}, rollout=rollout):
         raise RuntimeError("missing kernel audit")
     for row in audit:
         if row["atomics"] or row["div64"] or row["pred_barriers"] or row["target"] != "sm_103a":
@@ -6909,7 +8103,6 @@ def _validate(report):
             stats = row["by_mode"][policy]
             if stats["registers"] <= 0 or stats["stack_B"] or stats["spill_loads_B"] or stats["spill_stores_B"]:
                 raise RuntimeError("ptxas gate")
-    return report
 
 
 def validate_report():

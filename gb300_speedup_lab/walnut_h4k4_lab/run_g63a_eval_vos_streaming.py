@@ -2,7 +2,8 @@
 r"""Run PR-2K streaming VOS evaluation with an optional G63A lease per model.
 
     python -B run_g63a_eval_vos_streaming.py --pr2i-root /path/to/second \
-        --ckpt soup7.pt --window 24 --img-size 1024 --tta hflip_ms1152 \
+        --ckpt soup7.pt --window 24 --img-size 1024 --tta hflip_ms640 \
+        --ms-img-size 1152 --tta-fusion hellinger --ms640-weight 0.65 --g63a-tta-graphs \
         --shard 0/8 --out results --g63a-stats-json stats/rank0.json
     python -B run_g63a_eval_vos_streaming.py --merge-shards results
 
@@ -60,7 +61,8 @@ def _parse_args(argv):
     parser.add_argument("--g63a-require-eligible", action="store_true")
     parser.add_argument("--g63a-max-graphs", type=int)
     parser.add_argument("--g63a-max-graph-batch", type=int, default=2)
-    parser.add_argument("--g63a-max-graph-vram-gib", type=float, default=48.0)
+    parser.add_argument("--g63a-max-graph-vram-gib", type=float)
+    parser.add_argument("--g63a-tta-graphs", action="store_true")
     parser.add_argument("--g63a-no-graphs", action="store_true")
     parser.add_argument("--g63a-g1-streaming", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--g63a-objbank-suffix", action=argparse.BooleanOptionalAction, default=None)
@@ -74,8 +76,6 @@ def _parse_args(argv):
         parser.error("--g63a-max-graphs must be nonnegative")
     if opts.g63a_max_graph_batch < 0:
         parser.error("--g63a-max-graph-batch must be nonnegative")
-    if not math.isfinite(opts.g63a_max_graph_vram_gib) or opts.g63a_max_graph_vram_gib < 0:
-        parser.error("--g63a-max-graph-vram-gib must be finite and nonnegative")
     # Inspect PR-2K's options on either side of the separator without
     # consuming them. Defaults match the pinned streaming evaluator.
     context = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
@@ -92,13 +92,19 @@ def _parse_args(argv):
                                and opts.use_rgb_stem_cache and evaluation.mem_policy == "spread"
                                and evaluation.stream_spread_v2 and evaluation.replay_mem_jsonl is None)
     opts.window = evaluation.window
-    strict_tta = evaluation.mode == "strict" and evaluation.tta != "none"
+    tta = evaluation.tta != "none"
+    tta_graphs = opts.g63a_tta_graphs and tta
+    if opts.g63a_max_graph_vram_gib is None:
+        opts.g63a_max_graph_vram_gib = 128.0 if tta_graphs else 48.0
+    if not math.isfinite(opts.g63a_max_graph_vram_gib) or opts.g63a_max_graph_vram_gib < 0:
+        parser.error("--g63a-max-graph-vram-gib must be finite and nonnegative")
+    strict_default = evaluation.mode == "strict" and tta and not tta_graphs and opts.g63a_max_graphs is None
     disabled = (opts.g63a_no_graphs or opts.g63a_max_graphs == 0
                 or opts.g63a_max_graph_batch == 0 or opts.g63a_max_graph_vram_gib <= 0.0
-                or (strict_tta and opts.g63a_max_graphs is None))
+                or strict_default)
     opts.allow_cuda_graphs = False if disabled else "auto"
     if opts.g63a_max_graphs is None:
-        opts.g63a_max_graphs = 4
+        opts.g63a_max_graphs = 8 if tta_graphs else 4
     return opts, forwarded
 
 
@@ -150,7 +156,9 @@ def _evaluator(root):
                              "--[no-]g63a-belady-stem-cache (spread-v2 only, default off), "
                              "--g63a-max-graphs N (default 4, zero disables capture), "
                              "--g63a-max-graph-batch B (default 2), and --g63a-max-graph-vram-gib G "
-                             "(default 48.0). Strict TTA needs an explicit positive N to enable capture.")
+                             "(default 48.0). Strict TTA needs a positive N or --g63a-tta-graphs "
+                             "to enable capture. With TTA, --g63a-tta-graphs defaults to 8 graphs "
+                             "and 128 GiB. Zero limits or --g63a-no-graphs disable capture.")
             return parser
 
         with patch.object(ev, "build_arg_parser", build_parser):
@@ -214,7 +222,7 @@ def _hook_loader(ev, opts, report):
         if opts.g63a_mode != "off":
             lease = _install(result[0], opts)
             stack.callback(lease.close)
-            leases.append(lease)
+            leases.append((id(lease.state), lease))
             if opts.g63a_require_eligible and not lease.state.eligible():
                 raise RuntimeError("G63A ineligible model architecture")
             # The pinned _make_cfg_meta expands ckpt_meta before hashing
@@ -232,11 +240,24 @@ def _hook_loader(ev, opts, report):
             yield
     finally:
         # G63A retains final counters after close, with no retained graphs.
-        report["leases"] = [lease.stats() for lease in leases]
+        # Leases close in reverse order. The first lease for each state has
+        # the final cumulative counters, even if the loader reused a model.
+        report["leases"] = []
+        by_state = {}
+        for state_id, lease in leases:
+            snapshot = lease.stats()
+            report["leases"].append(snapshot)
+            by_state.setdefault(state_id, snapshot)
+        by_resolution = report["by_resolution"] = {}
+        for lease_stats in by_state.values():
+            for size, counts in lease_stats.get("by_resolution", {}).items():
+                totals = by_resolution.setdefault(size, {})
+                for name, count in counts.items():
+                    totals[name] = totals.get(name, 0) + count
         for key in ("captures", "replays", "graph_hits", "eager_fallback_calls",
                     "graph_cap_hits", "batch_cap_skips", "graph_oom_fallbacks",
                     "graph_pressure_evictions", "objbank_suffix_calls", "objbank_init_skips"):
-            report[key] = sum(row.get(key, 0) for row in report["leases"])
+            report[key] = sum(row.get(key, 0) for row in by_state.values())
         report["max_graph_batch"] = opts.g63a_max_graph_batch
         report["max_graph_vram_gib"] = opts.g63a_max_graph_vram_gib
         report["eligible"] = bool(leases) and all(
@@ -276,6 +297,7 @@ def main(argv=None):
         _check_sidecar(sidecar, root)
     report = dict(wave=_WAVE, version=_VERSION, commit=_COMMIT, pr2i_root=str(root),
                   allow_cuda_graphs=opts.allow_cuda_graphs, max_graphs=opts.g63a_max_graphs,
+                  tta_graphs=opts.g63a_tta_graphs, by_resolution={},
                   mode=opts.g63a_mode, models_loaded=0, success=False)
     start = time.perf_counter()
     try:
