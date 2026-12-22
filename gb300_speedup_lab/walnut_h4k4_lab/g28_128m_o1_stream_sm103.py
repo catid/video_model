@@ -729,21 +729,40 @@ def _valid_sink_attention(qm):
 
 
 def _g28b2_qm_sink_cross_attn(qm, queries, keys, values, coarse):
-    """Share projected queries and foreground probabilities across both reads."""
+    """Build the SDPA mask and reduce the sink deficit together on CUDA."""
     B, Q, C = queries.shape
     N, H, Dh = keys.shape[1], qm.num_heads, qm.head_dim
     q_proj = qm.ca_q(queries)
     q_h = q_proj.view(B, Q, H, Dh).transpose(1, 2)
     k_h = keys.view(B, N, H, Dh).transpose(1, 2)
     v_h = values.view(B, N, H, Dh).transpose(1, 2)
-    with torch.autocast(queries.device.type, enabled=False):
-        p_fg = torch.sigmoid(coarse.float())
-        bias_fg = torch.log(p_fg.clamp_min(1e-3)).expand(B, qm.n_fg, N)
-        bias_bg = torch.log((1. - p_fg).clamp_min(1e-3)).expand(B, qm.n_bg, N)
-        s_fg, s_bg = qm.mask_attn_bias_scale[0].float(), qm.mask_attn_bias_scale[1].float()
-        bias = torch.cat([s_fg * bias_fg, s_bg * bias_bg], dim=1).unsqueeze(1)
+    scale = qm.mask_attn_bias_scale
+    p_fg = absent = None
+    if (_HAS_TRITON and not torch.is_grad_enabled() and not torch.compiler.is_compiling()
+            and coarse.is_cuda and coarse.device == scale.device == q_h.device
+            and 0 < B < 2**31 and 0 < N < 2**31 and 0 < C <= 1024
+            and 0 < qm.n_fg < Q <= 32 and Q == qm.n_fg + qm.n_bg
+            and coarse.shape == (B, 1, N) and scale.shape == (2,)
+            and all(t.layout == torch.strided and t.dtype in (torch.bfloat16, torch.float16, torch.float32)
+                    for t in (coarse, scale, q_h, k_h, v_h, qm.absent_null_sink))):
+        with torch.cuda.device(coarse.device):
+            bias = q_h.new_empty((B, 1, Q, N))
+            absent = coarse.new_empty((B,), dtype=torch.float32)
+            _launch_g28b2(
+                _g28b2_qm_bias_and_absent_kernel, "_g28b2_qm_bias_and_absent_kernel", (B,),
+                _materialize_clean(coarse).contiguous(), _materialize_clean(scale).contiguous(), bias, absent, N,
+                Q=Q, N_FG=qm.n_fg, BLOCK_N=256, num_warps=4, enable_fp_fusion=False,
+            )
+    else:
+        with torch.autocast(queries.device.type, enabled=False):
+            p_fg = torch.sigmoid(coarse.float())
+            bias_fg = torch.log(p_fg.clamp_min(1e-3)).expand(B, qm.n_fg, N)
+            bias_bg = torch.log((1. - p_fg).clamp_min(1e-3)).expand(B, qm.n_bg, N)
+            bias = torch.cat([scale[0].float() * bias_fg, scale[1].float() * bias_bg], dim=1).unsqueeze(1)
     y = torch.nn.functional.scaled_dot_product_attention(q_h, k_h, v_h, attn_mask=bias.to(q_h.dtype))
     spatial = qm.ca_o(y.transpose(1, 2).reshape(B, Q, C))
+    if absent is not None:
+        return g28b2_qm_absent_sink_blend(q_proj, qm.absent_null_sink, None, spatial, absent=absent)
     return g28b2_qm_absent_sink_blend(q_proj, qm.absent_null_sink, p_fg, spatial)
 
 
@@ -925,43 +944,57 @@ def _finite_rows(x: torch.Tensor) -> torch.Tensor:
     return x.detach().abs().amax(tuple(range(1, x.ndim))) < float("inf")
 
 
-def g28b2_qm_absent_sink_blend(q_proj, token, p_fg, spatial):
-    """Blend the sink into a fresh spatial projection, in place on the CUDA fast path."""
+def g28b2_qm_absent_sink_blend(q_proj, token, p_fg, spatial, *, absent: torch.Tensor | None = None):
+    """Blend into a fresh spatial projection. FP32 absent [B] replaces p_fg when supplied."""
     if q_proj.ndim != 3 or spatial.shape != q_proj.shape:
         raise ValueError("q_proj and spatial must have matching [B, Q, D] shapes")
     B, Q, D = q_proj.shape
-    if token.shape != (D,) or p_fg.ndim != 3 or p_fg.shape[:2] != (B, 1):
-        raise ValueError("expected token [D] and p_fg [B, 1, N]")
-    N = p_fg.shape[-1]
+    if token.shape != (D,):
+        raise ValueError("expected token [D]")
+    if absent is None:
+        if p_fg is None or p_fg.ndim != 3 or p_fg.shape[:2] != (B, 1):
+            raise ValueError("expected p_fg [B, 1, N]")
+        probs, N = p_fg, p_fg.shape[-1]
+    else:
+        if absent.shape != (B,) or absent.dtype != torch.float32:
+            raise ValueError("expected FP32 absent [B]")
+        # Reuse the probability pointer slot. N is dead in this specialization.
+        probs, N = absent, 1
     if min(B, Q, D, N) <= 0:
         raise ValueError("sink blend dimensions must be positive")
-    if not (q_proj.device == token.device == p_fg.device == spatial.device):
+    if not (q_proj.device == token.device == probs.device == spatial.device):
         raise ValueError("sink blend inputs must share a device")
-    inputs = (q_proj, token, p_fg, spatial)
+    inputs = (q_proj, token, probs, spatial)
     if not all(t.is_floating_point() for t in inputs):
         raise ValueError("sink blend inputs must be floating tensors")
     if (_HAS_TRITON and spatial.is_cuda and not torch.is_grad_enabled()
-            and not torch.compiler.is_compiling() and D <= 1024 and B < 2**31
+            and not torch.compiler.is_compiling() and D <= 1024 and B < 2**31 and Q <= 65535
             and all(t.dtype in (torch.bfloat16, torch.float16, torch.float32) for t in inputs)):
         with torch.cuda.device(spatial.device):
             q, tok, fg, sp_out = (_materialize_clean(t).contiguous() for t in inputs)
             # A fresh projection can be consumed directly. Protect shared inputs
             # even if a read operand was separately materialized above.
-            if sp_out is spatial and (spatial.is_inference() or 0 in spatial.stride()
+            if sp_out is spatial and (spatial.requires_grad or spatial.is_inference() or spatial._is_view()
+                                      or 0 in spatial.stride()
                                       or any(torch._C._is_alias_of(spatial, t) for t in inputs[:3])):
                 sp_out = spatial.clone(memory_format=torch.contiguous_format)
             _launch_g28b2(
-                _g28b2_qm_absent_sink_blend_kernel, "_g28b2_qm_absent_sink_blend_kernel", (B,),
+                _g28b2_qm_absent_sink_blend_kernel, "_g28b2_qm_absent_sink_blend_kernel", (B, Q),
                 q, tok, fg, sp_out, N, Q=Q, D=D, BLOCK_D=triton.next_power_of_2(D), BLOCK_N=256,
-                SQRT_D=math.sqrt(D), num_warps=4, enable_fp_fusion=False,
+                SQRT_D=math.sqrt(D), HAS_ABSENT=absent is not None, num_warps=4, enable_fp_fusion=False,
             )
+            # A non-gradient tensor can still be saved for another input's backward.
+            if sp_out is spatial:
+                torch.autograd.graph.increment_version(sp_out)
         return sp_out
+    if absent is not None:
+        return _qm_sink_blend_from_absence(q_proj, token, absent[:, None, None], spatial)
     return _qm_absent_sink_blend_torch(q_proj, token, p_fg, spatial)
 
 
 def _qm_absent_sink_blend_torch(q_proj, token, p_fg, spatial):
-    # Match native G65's reduction order for bitwise export checks.
-    absent = 1.0 - p_fg.float().mean(-1, keepdim=True)
+    # Average per-token deficits before near-one rounding can erase them.
+    absent = (1.0 - p_fg.float()).mean(-1, keepdim=True)
     return _qm_sink_blend_from_absence(q_proj, token, absent, spatial)
 
 
@@ -981,7 +1014,7 @@ def _qm_sink_blend_from_absence(q_proj, token, absent, spatial):
     score = (q_proj.float() * token.float()).sum(-1, keepdim=True) / math.sqrt(q_proj.shape[-1])
     has_abs = absent > 0
     pos_inf = torch.isposinf(score)
-    finite_pos = has_abs & (score >= 0) & (~pos_inf)
+    finite_pos = (absent >= 0) & (score >= 0) & (~pos_inf)
     # Mask +inf / inactive scores before multiplying so backward never evaluates 0 * inf.
     safe_pos = torch.where(finite_pos, score, 0.)
     safe_abs = torch.where(finite_pos, absent, 0.)
@@ -994,13 +1027,20 @@ def _qm_sink_blend_from_absence(q_proj, token, absent, spatial):
     active = has_abs & (mass > 0)
     safe_tok = torch.where(active, tok_cast, spatial)
     safe_mass = torch.where(active, mass, 0.)
-    blended = spatial + safe_mass * (safe_tok - spatial)
+    # Preserve the ordinary rounding order. Mask overflow before multiplying
+    # so the inactive derivative cannot introduce 0 * inf in backward.
+    delta = safe_tok - spatial
+    finite = delta.isfinite()
+    ordinary = spatial + safe_mass * torch.where(finite, delta, 0.)
+    weight = safe_mass.float()
+    stable = spatial.float() * (1. - weight) + safe_tok.float() * weight
+    blended = torch.where(finite, ordinary, stable.to(spatial.dtype))
     out = torch.where(active, blended, spatial)
     if torch.is_grad_enabled():
         # Preserve zero-score right derivative and FP16/BF16 mass-underflow gradients via
         # overflow-safe FP32 intermediates without altering `out` (including -0.0).
         grad_only = finite_pos & (~active)
-        diff_f32 = (token.float() - spatial.float()).detach()
+        diff_f32 = (tok_cast.float() - spatial.float()).detach()
         diff_ok = grad_only & diff_f32.isfinite()
         bridge = (torch.where(diff_ok, mass_f32, 0.) * torch.where(diff_ok, diff_f32, 0.)).to(spatial.dtype)
         out = _KeepValueAddGrad.apply(out, bridge)
@@ -1035,6 +1075,7 @@ def _gdn2_occ_freeze_(a, sb, w, occ, scale, bias):
                 a, sb, w, ok, OCC_STRIDE=ol.stride(0), H=H, D=D,
                 BLOCK_D=triton.next_power_of_2(D), num_warps=4, enable_fp_fusion=False,
             )
+        torch.autograd.graph.increment_version(gates)
         return ok
     ol, sc, bi = ol.float(), scale.float().reshape(1), bias.float().reshape(1)
     ok = _finite_rows(ol) & _finite_rows(sc) & _finite_rows(bi)
@@ -1054,17 +1095,32 @@ def _commit_gdn2_state(S_buf, S_next, occ_ok):
     if occ_ok is not None and (occ_ok.ndim != 1 or occ_ok.shape != (B,)
                                or occ_ok.dtype != torch.bool or occ_ok.device != S_buf.device):
         raise ValueError("expected one device-local occupancy validity flag per row")
+    # Separate storage wrappers (including DLPack) may cover the same bytes.
+    # Only identical element mappings are safe for the tile-local read/write.
+    if torch.compiler.is_compiling():
+        # Symbolic storage addresses are unavailable while tracing the fallback.
+        S_next = S_next.clone()
+    else:
+        dst = _storage_byte_span(S_buf)
+        if (_spans_overlap(dst, _storage_byte_span(S_next))
+                and (S_next.data_ptr() != S_buf.data_ptr() or S_next.stride() != S_buf.stride()
+                     or S_next.element_size() != S_buf.element_size())):
+            S_next = S_next.clone()
+        if occ_ok is not None and _spans_overlap(dst, _storage_byte_span(occ_ok)):
+            occ_ok = occ_ok.clone()
     row = S_buf.numel() // B if B else 0
-    if (occ_ok is not None and S_next.is_cuda and _HAS_TRITON
+    if (S_next.is_cuda and _HAS_TRITON
             and not torch.is_grad_enabled() and not torch.compiler.is_compiling()
             and 0 < B < 2**31 and 0 < row <= 65535 * 256
             and all(t.is_contiguous() and not (t._is_zerotensor() or t.is_neg() or t.is_conj())
-                    for t in (S_next, S_buf, occ_ok))):
+                    for t in (S_next, S_buf, occ_ok) if t is not None)):
         with torch.cuda.device(S_buf.device):
             _launch_g28b2(
                 _g28b2_gdn2_occ_commit_kernel, "_g28b2_gdn2_occ_commit_kernel", (B, triton.cdiv(row, 256)),
-                S_next, S_buf, occ_ok, ROW=row, BLOCK=256, num_warps=4,
+                S_next, S_buf, occ_ok if occ_ok is not None else S_buf,
+                ROW=row, BLOCK=256, HAS_OK=occ_ok is not None, num_warps=4,
             )
+        torch.autograd.graph.increment_version(S_buf)
         return
     valid = S_next.abs() < float("inf")
     if occ_ok is not None:
@@ -1130,46 +1186,110 @@ def g28b2_frame_quality(
 # =============================================================================
 
 if _HAS_TRITON:
+    from triton.language.extra.cuda import libdevice
+
+    _TRITON_INTERPRET = tl.constexpr(triton.knobs.runtime.interpret)
+
+    @triton.jit
+    def _cast_rn(value, dtype: tl.constexpr):
+        if _TRITON_INTERPRET and dtype == tl.bfloat16:
+            # The interpreter truncates FP32 -> BF16. Match CUDA round-to-nearest-even.
+            bits = value.to(tl.uint32, bitcast=True)
+            rounded = (bits + 0x7fff + ((bits >> 16) & 1)) >> 16
+            return rounded.to(tl.uint16).to(tl.bfloat16, bitcast=True)
+        else:
+            return value.to(dtype)
+
+    @triton.jit
+    def _g28b2_qm_bias_and_absent_kernel(
+        coarse_ptr, scale_ptr, bias_out, absent_out, N,
+        Q: tl.constexpr, N_FG: tl.constexpr, BLOCK_N: tl.constexpr,
+    ):
+        b = tl.program_id(0).to(tl.int64)
+        s_fg = tl.load(scale_ptr).to(tl.float32)
+        s_bg = tl.load(scale_ptr + 1).to(tl.float32)
+        absent_sum = tl.zeros((), dtype=tl.float32)
+        for n0 in range(0, tl.cast(N, tl.int64), BLOCK_N):
+            offs = tl.cast(n0, tl.int64) + tl.arange(0, BLOCK_N).to(tl.int64)
+            n_mask = offs < N
+            z = tl.load(coarse_ptr + b * N + offs, mask=n_mask, other=0.0).to(tl.float32)
+            # Clamp before evaluating exp(-z), even on lanes that saturate to zero.
+            safe_z = tl.maximum(z, -88.72283, propagate_nan=tl.PropagateNan.ALL)
+            # Match eager CUDA sigmoid's expf and division. tl.sigmoid lowers
+            # to ex2.approx and div.full, which can change the FP32 reduction.
+            if _TRITON_INTERPRET:
+                exp_neg = tl.exp(-safe_z)
+            else:
+                exp_neg = libdevice.exp(-safe_z)
+            p = tl.where(z < -88.72283, 0.0, tl.div_rn(1.0, 1.0 + exp_neg))
+            absent_sum += tl.sum(tl.where(n_mask, 1.0 - p, 0.0), axis=0)
+            fg = tl.log(tl.maximum(p, 1e-3, propagate_nan=tl.PropagateNan.ALL))
+            bg = tl.log(tl.maximum(1.0 - p, 1e-3, propagate_nan=tl.PropagateNan.ALL))
+            b_fg = _cast_rn(s_fg * fg, bias_out.dtype.element_ty)
+            b_bg = _cast_rn(s_bg * bg, bias_out.dtype.element_ty)
+            for q in tl.static_range(Q):
+                tl.store(bias_out + (b * Q + q) * N + offs, b_fg if q < N_FG else b_bg, mask=n_mask)
+        # Match the standalone blend without rounding the mean back through 1.0.
+        deficit = tl.div_rn(absent_sum, tl.cast(N, tl.float32))
+        tl.store(absent_out + b, deficit)
 
     @triton.jit
     def _g28b2_qm_absent_sink_blend_kernel(
         q_ptr, tok_ptr, pfg_ptr, sp_ptr, N,
         Q: tl.constexpr, D: tl.constexpr, BLOCK_D: tl.constexpr, BLOCK_N: tl.constexpr,
-        SQRT_D: tl.constexpr,
+        SQRT_D: tl.constexpr, HAS_ABSENT: tl.constexpr = False,
     ):
         b = tl.program_id(0).to(tl.int64)
-        # Sum deficits directly so small late deficits survive near saturation.
-        absent_sum = tl.zeros((), dtype=tl.float32)
-        for n0 in range(0, tl.cast(N, tl.int64), BLOCK_N):
-            offs = tl.cast(n0, tl.int64) + tl.arange(0, BLOCK_N).to(tl.int64)
-            n_mask = offs < N
-            p = tl.load(pfg_ptr + b * N + offs, mask=n_mask, other=1.0).to(tl.float32)
-            absent_sum += tl.sum(tl.where(n_mask, 1.0 - p, 0.0), axis=0)
-        deficit = tl.div_rn(absent_sum, tl.cast(N, tl.float32))
-        mean_fg = tl.sub(1.0, deficit)
-        absent = tl.sub(1.0, mean_fg)
+        q = tl.program_id(1).to(tl.int64)
+        if HAS_ABSENT:
+            absent = tl.load(pfg_ptr + b)
+        else:
+            # Sum deficits directly so small late deficits survive near saturation.
+            absent_sum = tl.zeros((), dtype=tl.float32)
+            for n0 in range(0, tl.cast(N, tl.int64), BLOCK_N):
+                offs = tl.cast(n0, tl.int64) + tl.arange(0, BLOCK_N).to(tl.int64)
+                n_mask = offs < N
+                p = tl.load(pfg_ptr + b * N + offs, mask=n_mask, other=1.0).to(tl.float32)
+                absent_sum += tl.sum(tl.where(n_mask, 1.0 - p, 0.0), axis=0)
+            absent = tl.div_rn(absent_sum, tl.cast(N, tl.float32))
         d = tl.arange(0, BLOCK_D).to(tl.int64)
         mask = d < D
         tok_f = tl.load(tok_ptr + d, mask=mask, other=0.0).to(tl.float32)
         has_abs = absent > 0.0
-        for q in range(Q):
-            row_off = (b * Q + tl.cast(q, tl.int64)) * D + d
-            qp_f = tl.load(q_ptr + row_off, mask=mask, other=0.0).to(tl.float32)
-            score = tl.div_rn(tl.sum(qp_f * tok_f, axis=0), tl.full((), SQRT_D, tl.float32))
-            pos = tl.where(score >= 0.0, score, 0.0)
-            safe_pos = tl.where(has_abs, pos, 0.0)
-            odds = safe_pos * absent
-            is_inf = odds == float("inf")
-            safe_odds = tl.where(is_inf, 0.0, odds)
-            mass_f = tl.where(is_inf, 1.0, tl.div_rn(safe_odds, 1.0 + safe_odds))
-            sp = tl.load(sp_ptr + row_off, mask=mask, other=0.0)
-            mass = mass_f.to(sp.dtype)
-            use_sink = has_abs & (mass > 0)
-            tok_cast = tok_f.to(sp.dtype)
-            safe_tok = tl.where(use_sink, tok_cast, sp)
-            safe_mass = tl.where(use_sink, mass, tl.zeros_like(mass))
-            out = tl.where(use_sink, sp + safe_mass * (safe_tok - sp), sp)
-            tl.store(sp_ptr + row_off, out, mask=mask)
+        row_off = (b * Q + q) * D + d
+        qp_f = tl.load(q_ptr + row_off, mask=mask, other=0.0).to(tl.float32)
+        dot = tl.sum(qp_f * tok_f, axis=0)
+        if D == 256 and not HAS_ABSENT and sp_ptr.dtype.element_ty == tl.float32:
+            # Exact power-of-two reciprocal for the 128M refiner.
+            score = dot * 0.0625
+        else:
+            score = tl.div_rn(dot, tl.full((), SQRT_D, tl.float32))
+        pos = tl.where(score >= 0.0, score, 0.0)
+        safe_pos = tl.where(has_abs, pos, 0.0)
+        odds = safe_pos * absent
+        is_inf = odds == float("inf")
+        safe_odds = tl.where(is_inf, 0.0, odds)
+        mass_f = tl.where(is_inf, 1.0, tl.div_rn(safe_odds, 1.0 + safe_odds))
+        sp = tl.load(sp_ptr + row_off, mask=mask, other=0.0)
+        mass = _cast_rn(mass_f, sp.dtype)
+        use_sink = has_abs & (mass > 0)
+        tok_cast = _cast_rn(tok_f, sp.dtype)
+        safe_tok = tl.where(use_sink, tok_cast, sp)
+        safe_mass = tl.where(use_sink, mass, tl.zeros_like(mass))
+        if _TRITON_INTERPRET and sp.dtype == tl.bfloat16:
+            # Interpreter BF16 binary operations act on uint16 storage.
+            # Round each operation separately as in the non-fused CUDA arithmetic.
+            delta = _cast_rn(safe_tok.to(tl.float32) - sp.to(tl.float32), sp.dtype)
+            update = _cast_rn(safe_mass.to(tl.float32) * delta.to(tl.float32), sp.dtype)
+            blended = _cast_rn(sp.to(tl.float32) + update.to(tl.float32), sp.dtype)
+        else:
+            delta = safe_tok - sp
+            blended = sp + safe_mass * delta
+        weight = safe_mass.to(tl.float32)
+        stable = sp.to(tl.float32) * (1.0 - weight) + safe_tok.to(tl.float32) * weight
+        blended = tl.where(tl.abs(delta.to(tl.float32)) < float("inf"), blended, _cast_rn(stable, sp.dtype))
+        out = tl.where(use_sink, blended, sp)
+        tl.store(sp_ptr + row_off, out, mask=mask)
 
     @triton.jit
     def _g28b2_gdn2_occ_freeze_kernel(
@@ -1200,16 +1320,20 @@ if _HAS_TRITON:
         tl.store(w_ptr + offset, g_vis * w, d < D)
 
     @triton.jit
-    def _g28b2_gdn2_occ_commit_kernel(next_ptr, state_ptr, ok_ptr, ROW: tl.constexpr, BLOCK: tl.constexpr):
+    def _g28b2_gdn2_occ_commit_kernel(
+        next_ptr, state_ptr, ok_ptr, ROW: tl.constexpr, BLOCK: tl.constexpr, HAS_OK: tl.constexpr = True,
+    ):
         # Fuse both predicates into the existing post-scan commit. Invalid rows
         # issue no writes, even for the small update from the PR-2K sqrt floor.
         b = tl.program_id(0).to(tl.int64)
-        if tl.load(ok_ptr + b):
-            pid = tl.program_id(1).to(tl.int64)
-            i = pid * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
-            offset = b * ROW + i
-            value = tl.load(next_ptr + offset, i < ROW, 0.)
-            tl.store(state_ptr + offset, value, (i < ROW) & (tl.abs(value) < float("inf")))
+        if HAS_OK:
+            if not tl.load(ok_ptr + b):
+                return
+        pid = tl.program_id(1).to(tl.int64)
+        i = pid * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
+        offset = b * ROW + i
+        value = tl.load(next_ptr + offset, i < ROW, 0.)
+        tl.store(state_ptr + offset, value, (i < ROW) & (tl.abs(value) < float("inf")))
 
     @triton.jit(do_not_specialize=["M", "C"])
     def _g28b2_rmsnorm_fwd_kernel(
@@ -1749,19 +1873,10 @@ if _HAS_TRITON:
         val = tl.load(src_ptr + b64 * E64 + offs_e64, mask=mask)
         tl.store(dst_bank_ptr + (b64 * CAP64 + slot_safe) * E64 + offs_e64, val, mask=mask)
 
-    from triton.language.extra.cuda import libdevice
-
-    _MF_INTERPRET = tl.constexpr(triton.knobs.runtime.interpret)
-
     @triton.jit
     def _mf_weighted_mask(prev, best, wp, wb):
-        if _MF_INTERPRET:
-            # The interpreter truncates FP32 -> BF16. Reproduce CUDA's
-            # round-to-nearest-even for the final probability instead.
-            value = prev * wp + best * wb
-            bits = value.to(tl.uint32, bitcast=True)
-            rounded = (bits + 0x7fff + ((bits >> 16) & 1)) >> 16
-            return rounded.to(tl.uint16).to(tl.bfloat16, bitcast=True)
+        if _TRITON_INTERPRET:
+            return _cast_rn(prev * wp + best * wb, tl.bfloat16)
         else:
             # PR-2K applies two separate torch multiplies before the add.
             return (libdevice.mul_rn(prev, wp) + libdevice.mul_rn(best, wb)).to(tl.bfloat16)

@@ -44,7 +44,8 @@ with pytest.MonkeyPatch.context() as _imports:
 
 
 @pytest.fixture(autouse=True)
-def isolate():
+def isolate(monkeypatch, tmp_path):
+    monkeypatch.setattr(g, "_WORK", tmp_path)
     from second_opt.vos import attention_3d as a, models
     old = (a.FlashAttention3D._forward_from_qkv, a.FlashAttention3D.forward,
            a._kv_provenance_fresh, a._guard_causal_mask_tensor, models.DecoderIterCorr2Pass.forward)
@@ -196,7 +197,8 @@ def test_ddp_preparation_is_exclusive_to_g65(mode):
         else:
             baseline.assert_not_called()
             accelerated.assert_called_once_with(teacher.scale.device, 512)
-            prepare.assert_called_once_with(raw)
+            prepare.assert_called_once_with(raw, qm_absent_null_sink=False, gdn2_l5_soft_occ_freeze=False,
+                                            gdn2_l5_occ_freeze_init_bias=None, qm_absent_null_sink_lr_scale=None)
             g65.assert_called_once_with(teacher, ddp.return_value, size=512, teacher_mode=mode)
             assert bridge is g65.return_value
             # Simulate a CUDA device without initializing a CUDA runtime.
@@ -206,7 +208,10 @@ def test_ddp_preparation_is_exclusive_to_g65(mode):
                     patch.object(g, "g65_ddp_stream") as stream:
                 for chunks in (1, 3, 4):
                     g._make(teacher, 512, mode, distributed=True, rollout_chunks=chunks,
-                            qm_absent_null_sink=True, gdn2_l5_soft_occ_freeze=True)
+                            qm_absent_null_sink=True, gdn2_l5_soft_occ_freeze=True,
+                            gdn2_l5_occ_freeze_init_bias=3.5, qm_absent_null_sink_lr_scale=25.)
+                    prepare.assert_called_with(raw, qm_absent_null_sink=True, gdn2_l5_soft_occ_freeze=True,
+                                               gdn2_l5_occ_freeze_init_bias=3.5, qm_absent_null_sink_lr_scale=25.)
                     stream.assert_called_once_with(device)
                     stream.return_value.__enter__.assert_called_once()
                     stream.return_value.__exit__.assert_called_once()
@@ -1122,14 +1127,16 @@ for i in range(2):
     assert counters.tolist() == [4*(i+1), 1+2*(i+1), 2+2*(i+1), 3+168*(i+1)]
 """
     subprocess.run([sys.executable, "-B", "-c", script], check=True, timeout=60,
-                   env=dict(os.environ, CUDA_VISIBLE_DEVICES="", TRITON_INTERPRET="1"))
+                   env=dict(os.environ, PYTHONPATH=os.pathsep.join([str(_SRC), *sys.path]),
+                            CUDA_VISIBLE_DEVICES="", TRITON_INTERPRET="1"))
 
 
-def test_offline_sm103a_dense_kl_and_repair_spills():
+def test_offline_sm103a_dense_kl_and_repair_spills(monkeypatch, tmp_path):
     """Compile and assemble without opening a CUDA device."""
     from triton.backends.compiler import GPUTarget
     from triton.compiler import ASTSource
-    audit = g.g62._bind(g.g63b._audit_ptx, _WORK=Path(os.environ.get("TRITON_CACHE_DIR", g._WORK)))
+    monkeypatch.setenv("TRITON_CACHE_DIR", str(tmp_path))
+    audit = g.g62._bind(g.g63b._audit_ptx, _WORK=tmp_path)
 
     def assemble(kernel, signature, constants):
         args = dict(zip(kernel.arg_names, signature, strict=True))
@@ -1599,10 +1606,21 @@ def test_rollout_invalid_length(chunks):
         g.install_g65_stage3_train_accel(ProbeTeacher(), tiny(), rollout_chunks=chunks)
 
 
+def _init_single_rank_cpu_group():
+    # A real one-rank reducer can use in-memory collectives on socketless hosts.
+    try:
+        dist.init_process_group("gloo", store=dist.HashStore(), rank=0, world_size=1)
+    except RuntimeError as exc:
+        if "Cannot resolve 127.0.0.1" not in str(exc) and "Operation not permitted" not in str(exc):
+            raise
+        from torch.testing._internal.distributed import multi_threaded_pg  # noqa: F401 (registers backend)
+        dist.init_process_group("threaded", store=dist.HashStore(), rank=0, world_size=1)
+
+
 def test_ddp_mutation_keeps_native_q4_denominators():
     if dist.is_initialized():
         pytest.skip("requires a private reducer")
-    dist.init_process_group("gloo", store=dist.HashStore(), rank=0, world_size=1)
+    _init_single_rank_cpu_group()
     try:
         with g.install_g65_stage3_train_accel(ProbeTeacher(), g.DDP(tiny())) as b:
             criterion = b.q4
@@ -1622,7 +1640,7 @@ def test_ddp_mutation_keeps_native_q4_denominators():
 def test_rollout_static_ddp_accumulation():
     if dist.is_initialized():
         pytest.skip("requires a private reducer")
-    dist.init_process_group("gloo", store=dist.HashStore(), rank=0, world_size=1)
+    _init_single_rank_cpu_group()
     try:
         x, p, y = g.g62.procedural_batch(1, 64, 1, seed=23)
         x, y = (a.repeat(1, 3, 1, 1, 1) for a in (x, y))
@@ -1850,7 +1868,7 @@ def test_export_lease_cleanup_and_dustbin_roundtrip(tmp_path):
     x, p, _ = g.g62.procedural_batch(1, 64, 1, seed=7)
     native = set(raw.state_dict())
     with g.install_g65_stage3_train_accel(ProbeTeacher(), raw, rollout_chunks=3,
-            gdn2_l5_soft_occ_freeze=True, qm_absent_null_sink=True) as bridge:
+            gdn2_l5_soft_occ_freeze=True, qm_absent_null_sink=True, qm_absent_null_sink_lr_scale=25.) as bridge:
         raw.qm_refiner.absent_null_sink.fill_(1.)
         raw.blocks[5].mixer.occ_freeze_bias.fill_(.125)
         expected = raw.eval()(x, p, return_aux=False)["mask_logits"]
@@ -1870,6 +1888,7 @@ def test_export_lease_cleanup_and_dustbin_roundtrip(tmp_path):
     fresh = g._student(torch.device("cpu"), 64)
     restored = g._load_student(fresh, path).eval()
     assert restored._g65_ablations == clean._g65_ablations
+    assert restored.qm_refiner.absent_null_sink._lr_scale == 25.
     assert g.g63b._dustbin_policy(restored) == g.g63b._dustbin_policy(raw)
     for key in clean._g65_ablations:
         with pytest.raises(ValueError, match="conflicts"):
@@ -1878,6 +1897,7 @@ def test_export_lease_cleanup_and_dustbin_roundtrip(tmp_path):
         with g.install_g65_stage3_train_accel(ProbeTeacher(), restored.train(), rollout_chunks=3, **options) as resumed:
             assert resumed.gdn2_l5_soft_occ_freeze and resumed.qm_absent_null_sink
             assert restored.blocks[5].mixer.occ_freeze_bias == .125
+            assert restored.qm_refiner.absent_null_sink._lr_scale == 25.
             stream = g._Rollout(restored.eval(), resumed.gdn2_l5_soft_occ_freeze)
             stream._tick(x[:, :1], p)
             query = stream._tick(x[:, 1:2], p)["mask_logits"]
@@ -1951,7 +1971,8 @@ s.g._g28b2_age_plan_kernel[(2,)](bank.step, phys, bank.qual, s.step_t, torch.zer
 assert torch.equal(out, backing[:14].expand(2, -1))
 """
     subprocess.run([sys.executable, "-B", "-c", script], check=True, timeout=90,
-                   env=dict(os.environ, TRITON_INTERPRET="1", CUDA_VISIBLE_DEVICES=""))
+                   env=dict(os.environ, PYTHONPATH=os.pathsep.join([str(_SRC), *sys.path]),
+                            TRITON_INTERPRET="1", CUDA_VISIBLE_DEVICES=""))
 
 
 @pytest.mark.parametrize("length", [37, 64])
@@ -2490,7 +2511,7 @@ def test_q4_calibration_defaults_and_overrides():
 def test_ddp_zero_occupancy_hard_transitions(static, chunks):
     if dist.is_initialized():
         pytest.skip("requires a private reducer")
-    dist.init_process_group("gloo", store=dist.HashStore(), rank=0, world_size=1)
+    _init_single_rank_cpu_group()
     try:
         x, p, y = g.g62.procedural_batch(1, 64, 1, seed=39)
         x, y = (t.repeat(1, chunks, 1, 1, 1) for t in (x, y))
@@ -2863,7 +2884,7 @@ def test_rollout_warmup_shares_student_pool_with_teacher_windows():
 def test_native_q4_ddp_occupancy_participation(static, chunks, brier):
     if dist.is_initialized():
         pytest.skip("requires a private reducer")
-    dist.init_process_group("gloo", store=dist.HashStore(), rank=0, world_size=1)
+    _init_single_rank_cpu_group()
     try:
         x, p, y = g.g62.procedural_batch(1, 64, 1, seed=39)
         x, y = (t.repeat(1, chunks, 1, 1, 1) for t in (x, y))
@@ -3917,7 +3938,7 @@ def test_annealed_occupancy_matches_static_ddp(chunks):
             return result
 
     standalone = run(False)
-    dist.init_process_group("gloo", store=dist.HashStore(), rank=0, world_size=1)
+    _init_single_rank_cpu_group()
     try:
         assert run(True) == standalone == (None, 1, 0.)
     finally:
@@ -3927,7 +3948,7 @@ def test_annealed_occupancy_matches_static_ddp(chunks):
 def test_ddp_wrapper_parameter_and_global_hooks_block_capture():
     if dist.is_initialized():
         pytest.skip("requires a private reducer")
-    dist.init_process_group("gloo", store=dist.HashStore(), rank=0, world_size=1)
+    _init_single_rank_cpu_group()
     try:
         with g.install_g65_stage3_train_accel(ProbeTeacher(), g.DDP(tiny(), static_graph=True)) as b:
             assert b._q4_graph_eligible()
@@ -3957,7 +3978,7 @@ def test_ddp_wrapper_parameter_and_global_hooks_block_capture():
 def test_ddp_buffer_and_builtin_hooks_invalidate_plans(simulated_capture):
     if dist.is_initialized():
         pytest.skip("requires a private reducer")
-    dist.init_process_group("gloo", store=dist.HashStore(), rank=0, world_size=1)
+    _init_single_rank_cpu_group()
     try:
         student = g.DDP(tiny(), static_graph=True)
         with g.install_g65_stage3_train_accel(ProbeTeacher(), student) as b:
@@ -3992,7 +4013,7 @@ def test_ddp_comm_hooks_block_capture_and_preserve_anchor_gradients(static):
         future.set_result(bucket.buffer())
         return future
 
-    dist.init_process_group("gloo", store=dist.HashStore(), rank=0, world_size=1)
+    _init_single_rank_cpu_group()
     try:
         student = g.DDP(tiny(), static_graph=static)
         with g.install_g65_stage3_train_accel(ProbeTeacher(), student, q4_occ_weight=0.,
@@ -4026,7 +4047,7 @@ def test_ddp_comm_hooks_block_capture_and_preserve_anchor_gradients(static):
 def test_manual_aux_loss_survives_dynamic_ddp_commit():
     if dist.is_initialized():
         pytest.skip("requires a private reducer")
-    dist.init_process_group("gloo", store=dist.HashStore(), rank=0, world_size=1)
+    _init_single_rank_cpu_group()
     try:
         student = g.DDP(tiny(), static_graph=False)
         with g.install_g65_stage3_train_accel(ProbeTeacher(), student) as b:
@@ -4825,7 +4846,7 @@ def test_builtin_weakref_and_bound_method_attributes_stay_capture_eligible():
 
 
 def test_train_step_accumulated_regularizer_preserves_anchor_grads():
-    dist.init_process_group("gloo", store=dist.HashStore(), rank=0, world_size=1)
+    _init_single_rank_cpu_group()
     try:
         torch.manual_seed(0)
         raw = tiny()
@@ -4855,7 +4876,7 @@ def test_train_step_accumulated_regularizer_preserves_anchor_grads():
 
 
 def test_dynamic_rollout_ddp_clears_zero_diagnostic_anchors_and_preserves_real_grads():
-    dist.init_process_group("gloo", store=dist.HashStore(), rank=0, world_size=1)
+    _init_single_rank_cpu_group()
     try:
         torch.manual_seed(0)
         raw = tiny()
@@ -4908,7 +4929,7 @@ def test_dynamic_rollout_ddp_zero_reads_and_active_mid_occ_zero_grad():
             delta_num_anchors=0, mfbank_causal_best=True, ic2_causal_proto=True,
             hyena_backend="pytorch", grad_checkpoint=False).train()
 
-    dist.init_process_group("gloo", store=dist.HashStore(), rank=0, world_size=1)
+    _init_single_rank_cpu_group()
     try:
         x, p, y = g.g62.procedural_batch(1, 64, 1, seed=19)
         x3, y3 = x.repeat(1, 3, 1, 1, 1), y.repeat(1, 3, 1, 1, 1)
@@ -4937,12 +4958,15 @@ def test_dynamic_rollout_ddp_zero_reads_and_active_mid_occ_zero_grad():
             results = {}
             for mode in ("standalone", "static", "dynamic"):
                 raw = build_soft_freeze_student()
+                if freeze:
+                    g.prepare_g65_student_for_ddp(raw, gdn2_l5_soft_occ_freeze=True)
                 stu = raw if mode == "standalone" else g.DDP(
                     raw, static_graph=(mode == "static"), find_unused_parameters=False)
                 with g.install_g65_stage3_train_accel(
                         ProbeTeacher(), stu, rollout_chunks=3, gdn2_l5_soft_occ_freeze=freeze,
                         q4_occ_weight=0.0) as b:
                     opt = b.make_optimizer(lr=1e-3, weight_decay=0.01, fused=True)
+                    assert b._anchors_occupancy() == (freeze or mode != "standalone")
                     mid_p = raw.mid_corr_block.mf_bank.mid_occ_head.weight
                     r1 = b.train_step(x3, p, target_masks=y3, optimizer=opt, hard_gt_only=True)
                     assert not r1["step_vetoed"] and mid_p in opt.state
@@ -5148,7 +5172,7 @@ def test_ddp_rollout_reducer_warmup(chunks, steps):
 def test_rollout_ddp_graph_stream_and_loggers():
     if dist.is_initialized():
         pytest.skip("requires a private reducer")
-    dist.init_process_group("gloo", store=dist.HashStore(), rank=0, world_size=1)
+    _init_single_rank_cpu_group()
     try:
         default, side = object(), object()
         teacher = ProbeTeacher()
@@ -6193,7 +6217,8 @@ def test_soft_freeze_deepcopy_and_fullgraph():
                 assert not actual.count_nonzero()
 
 
-def test_prepared_sink_static_ddp_survives_close():
+@pytest.mark.parametrize("freeze", [False, True])
+def test_prepared_sink_static_ddp_survives_close(freeze):
     if dist.is_initialized():
         pytest.skip("requires a private reducer")
     # A real static reducer with single-rank, in-memory collectives.
@@ -6201,9 +6226,26 @@ def test_prepared_sink_static_ddp_survives_close():
     dist.init_process_group("threaded", store=dist.HashStore(), rank=0, world_size=1)
     try:
         raw = g._student(torch.device("cpu"), 64)
-        g.prepare_g65_student_for_ddp(raw, qm_absent_null_sink=True)
+        flags = dict(qm_absent_null_sink=True, gdn2_l5_soft_occ_freeze=freeze)
+        bias = 3.5 if freeze else 0.
+        g.prepare_g65_student_for_ddp(raw, **flags, gdn2_l5_occ_freeze_init_bias=bias,
+                                      qm_absent_null_sink_lr_scale=25.)
         student = g.DDP(raw, static_graph=True)
         sink = raw.qm_refiner.absent_null_sink
+        block = raw.blocks[5]
+        params = [sink]
+        if freeze:
+            params.extend([block.mixer.occ_freeze_scale, block.mixer.occ_freeze_bias])
+            with pytest.raises(ValueError, match="registered occ_freeze"):
+                g.install_g65_stage3_train_accel(ProbeTeacher(), student, qm_absent_null_sink=True)
+            with pytest.raises(ValueError, match="init_bias conflicts"):
+                g.install_g65_stage3_train_accel(ProbeTeacher(), student, **flags, gdn2_l5_occ_freeze_init_bias=2.)
+        else:
+            with pytest.raises(ValueError, match="prepare_g65_student_for_ddp"):
+                g.install_g65_stage3_train_accel(ProbeTeacher(), student, qm_absent_null_sink=True,
+                                                 gdn2_l5_soft_occ_freeze=True)
+        with pytest.raises(ValueError, match="lr_scale conflicts"):
+            g.install_g65_stage3_train_accel(ProbeTeacher(), student, **flags, qm_absent_null_sink_lr_scale=2.)
         x, prompt, _ = g.g62.procedural_batch(1, 64, 2, seed=74)
 
         def reject_disabled():
@@ -6224,22 +6266,29 @@ def test_prepared_sink_static_ddp_survives_close():
             student.zero_grad(set_to_none=True)
             result = student(x, prompt, return_aux=False)
             sum(v.sum() for v in result.values() if torch.is_tensor(v) and v.requires_grad).backward()
-            assert sink.grad is not None
-        with g.install_g65_stage3_train_accel(ProbeTeacher(), student, qm_absent_null_sink=True):
+            assert all(param.grad is not None for param in params)
+        with g.install_g65_stage3_train_accel(ProbeTeacher(), student, **flags):
+            assert sink._lr_scale == 25.
+            if freeze:
+                assert block.mixer.occ_freeze_bias is params[-1] and params[-1].item() == bias
             backward()
         assert raw._g65_prepared_sink and raw.qm_refiner.absent_null_sink is sink
         assert "_cross_attn" not in vars(raw.qm_refiner)
-        assert len(list(student.parameters())) == 324
+        assert len(list(student.parameters())) == 324 + 2 * freeze
         for _ in range(2):
             backward()
-            assert not sink.grad.count_nonzero()
+            assert all(not param.grad.count_nonzero() for param in params)
         reject_disabled()
-        with g.install_g65_stage3_train_accel(ProbeTeacher(), student, qm_absent_null_sink=True) as bridge:
+        with g.install_g65_stage3_train_accel(ProbeTeacher(), student, **flags, gdn2_l5_occ_freeze_init_bias=bias,
+                                              qm_absent_null_sink_lr_scale=25.) as bridge:
             assert not bridge._has_user_hooks()
             bridge.load_state_dict_with_aux(bridge.state_dict_with_aux())
             assert not hasattr(raw.qm_refiner, "_g65_sink_anchor")
             assert raw.qm_refiner.absent_null_sink is sink
         assert list(raw.qm_refiner._forward_hooks.values()).count(g._anchor_prepared_sink) == 1
+        if freeze:
+            assert list(block._forward_hooks.values()).count(g._anchor_prepared_soft_freeze) == 1
+            assert block.mixer.occ_freeze_scale is params[1] and block.mixer.occ_freeze_bias is params[2]
     finally:
         dist.destroy_process_group()
 
@@ -6724,3 +6773,467 @@ def test_muon_aux_zero_lr_state_only(muon, muon_device, fused, grad):
             else:
                 assert state["step"].item() == 2
             assert p._version == version and p.signbit().all() and not p.count_nonzero()
+
+
+@pytest.mark.parametrize("optimizer", ["adamw", "muon"])
+def test_trainable_freeze_warm_start_and_sink_growth(muon, optimizer):
+    raw = g._student(torch.device("cpu"), 64)
+    flags = dict(qm_absent_null_sink=True, gdn2_l5_soft_occ_freeze=True)
+    with g.build_g65_stage3_train_accel_bridge(
+            ProbeTeacher(), raw, **flags, gdn2_l5_occ_freeze_init_bias=3.5,
+            qm_absent_null_sink_lr_scale=25.) as bridge:
+        mixer = raw.blocks[5].mixer
+        scale, bias = mixer.occ_freeze_scale, mixer.occ_freeze_bias
+        qm = raw.qm_refiner
+        sink = qm.absent_null_sink
+        assert all(isinstance(p, torch.nn.Parameter) and p.requires_grad and p._no_weight_decay
+                   for p in (scale, bias, sink))
+        assert scale.item() == 1. and bias.item() == 3.5
+        assert sink._lr_scale == 25. and not sink.count_nonzero()
+        lr = 2.2e-5
+        if optimizer == "adamw":
+            opt = bridge.make_optimizer(lr=lr, weight_decay=.1)
+        else:
+            opt = muon.build_muon_optimizer(raw, lr=lr, weight_decay=.1)
+        groups = {id(p): group for group in opt.param_groups for p in group["params"]}
+        for p in (scale, bias, sink):
+            group = groups[id(p)]
+            assert not group.get("use_muon") and group["weight_decay"] == 0.
+            assert group["lr"] == group["base_lr"] == (25. * lr if p is sink else lr)
+
+        coeff = torch.ones(1, 5, 1, 1)
+        logits = torch.tensor([[-10., 0., 1., -5.1, -10.]])
+        _, _, write, _ = mixer._apply_occ_freeze(coeff, coeff, coeff, logits, 1, 5)
+        gate = write.flatten()
+        assert gate[0] == 1. and (gate[1:3] >= .97).all()
+        assert gate[3] < .17 and gate[4] < .002
+        queries = torch.randn(1, 16, qm.d_q)
+        kv = torch.randn(1, 32, qm.d_q)
+        coarse = torch.zeros(1, 1, 32)
+        native = type(qm)._cross_attn(qm, queries, kv, kv, coarse)
+        actual = qm._cross_attn(queries, kv, kv, coarse)
+        assert g.g63b._bitwise(actual, native)
+        (gate.sum() + actual.sum()).backward()
+        for param in (scale, bias, sink):
+            assert param.grad.isfinite().all() and param.grad.count_nonzero()
+        reference = torch.nn.Parameter(torch.zeros_like(sink))
+        reference.grad = sink.grad.clone()
+        torch.optim.AdamW([reference], lr=lr, weight_decay=0.).step()
+        opt.step()
+        torch.testing.assert_close(sink.norm(), reference.norm() * 25, rtol=1e-5, atol=0.)
+        assert scale.item() != 1. and bias.item() != 3.5
+    assert mixer.occ_freeze_scale is mixer.occ_freeze_bias is None
+    clean = bridge.export_clean_student()
+    for param, name in zip((sink, scale, bias), g._ABLATION_KEYS, strict=True):
+        assert torch.equal(clean.get_parameter(name), param)
+    assert clean.qm_refiner.absent_null_sink._lr_scale == 25.
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), clean.train(), gdn2_l5_occ_freeze_init_bias=3.5):
+        assert torch.equal(clean.blocks[5].mixer.occ_freeze_bias, bias)
+        assert clean.qm_refiner.absent_null_sink._lr_scale == 25.
+
+
+def test_legacy_freeze_buffer_promotion_and_restoration():
+    raw = g._student(torch.device("cpu"), 64)
+    mixer = raw.blocks[5].mixer
+    original = dict(occ_freeze_scale=torch.tensor([2.], dtype=torch.float64),
+                    occ_freeze_bias=torch.tensor(-.75))
+    for key, value in original.items():
+        delattr(mixer, key)
+        mixer.register_buffer(key, value)
+    with ExitStack() as stack:
+        g._soft_freeze(raw, stack, init_bias=3.5)
+        for key, value in original.items():
+            p = mixer.get_parameter(key)
+            assert p._no_weight_decay and p.requires_grad and g.g63b._bitwise(p, value)
+            with torch.no_grad():
+                p.add_(1.)
+    assert mixer.occ_freeze_bias.item() == -.75
+    assert all(mixer.get_buffer(key) is value for key, value in original.items())
+    g._register_soft_freeze(raw)
+    bias = mixer.occ_freeze_bias
+    g._register_soft_freeze(raw, tensors={g._ABLATION_KEYS[1]: torch.tensor([1.]),
+                                          g._ABLATION_KEYS[2]: torch.tensor(2.5)})
+    assert mixer.occ_freeze_bias is bias and bias.item() == 2.5
+
+
+def test_ablation_group_options():
+    ordinary, scaled, exempt = [torch.nn.Parameter(torch.ones(())) for _ in range(3)]
+    group = dict(params=[ordinary], lr=.02, base_lr=.04, weight_decay=.1,
+                 use_muon=False, betas=(.9, .95), eps=1e-7)
+    assert g.apply_g65_ablation_lr_scales([group])[0] is group
+    scaled._lr_scale = 2.
+    exempt._g65_ablation_param = exempt._no_weight_decay = True
+    split = g.apply_g65_ablation_lr_scales([dict(group, params=[ordinary, scaled, exempt])])
+    assert split == [group, dict(group, params=[scaled], lr=.04, base_lr=.08, _lr_scale_applied=True),
+                     dict(group, params=[exempt], weight_decay=0., _lr_scale_applied=True)]
+
+
+def test_ablation_config_validation():
+    raw = tiny()
+    for key in ("gdn2_l5_soft_occ_freeze", "qm_absent_null_sink"):
+        with pytest.raises(TypeError, match="bool"):
+            g.prepare_g65_student_for_ddp(raw, **{key: 1})
+    for key, invalid in (("gdn2_l5_occ_freeze_init_bias", [3.5]),
+                         ("qm_absent_null_sink_lr_scale", [25., 0., -1.])):
+        for value in [*invalid, float("inf"), float("nan"), True, "1"]:
+            with pytest.raises(ValueError, match=key):
+                g.prepare_g65_student_for_ddp(raw, **{key: value})
+            with pytest.raises(ValueError, match=key):
+                g.install_g65_stage3_train_accel(ProbeTeacher(), raw, **{key: value})
+
+
+def test_ablation_rollout_cli_and_ddp_consistency():
+    parser = g.argparse.ArgumentParser()
+    parser.set_defaults(bench=True)
+    g._rollout_arguments(parser)
+    assert g._rollout_options(parser, parser.parse_args([])) == {}
+    args = parser.parse_args(["--gdn2-l5-soft-occ-freeze", "--qm-absent-null-sink",
+                              "--gdn2-l5-occ-freeze-init-bias", "3.5", "--qm-absent-null-sink-lr-scale", "25"])
+    options = g._rollout_options(parser, args)
+    assert options == dict(gdn2_l5_soft_occ_freeze=True, qm_absent_null_sink=True,
+                           gdn2_l5_occ_freeze_init_bias=3.5, qm_absent_null_sink_lr_scale=25.)
+    for key in ("qm_absent_null_sink_lr_scale", "gdn2_l5_occ_freeze_init_bias"):
+        def drift(local):
+            peer = copy.deepcopy(local)
+            peer[3][key] += 1.
+            return [local, peer]
+
+        with patch.object(g, "_gather", drift), pytest.raises(RuntimeError, match="differ"):
+            g._verify_ddp_config({}, False, options, warmup=3, iters=1)
+
+
+@pytest.fixture
+def ablation_process_group():
+    if dist.is_initialized():
+        pytest.skip("requires a private reducer")
+    from torch.testing._internal.distributed import multi_threaded_pg  # noqa: F401
+    dist.init_process_group("threaded", store=dist.HashStore(), rank=0, world_size=1)
+    try:
+        yield
+    finally:
+        dist.destroy_process_group()
+
+
+def test_ablation_post_ddp_load_rejected(ablation_process_group):
+    raw = g._student(torch.device("cpu"), 64)
+    wrapped = g.DDP(raw, static_graph=True)
+    state = raw.state_dict()
+    state.update(zip(g._ABLATION_KEYS, (torch.ones(raw.qm_refiner.d_q), torch.ones(()), torch.tensor(3.49))))
+    raw.load_state_dict(state, strict=True)
+    owned = {id(p) for b in wrapped.reducer._get_zeros_like_grad_buckets() for p in b.parameters()}
+    assert len(owned) == 323 and len(list(raw.parameters())) == 326
+    assert all(id(raw.get_parameter(k)) not in owned for k in g._ABLATION_KEYS)
+    with pytest.raises(ValueError, match="DDP reducer.*before wrapping"):
+        g.install_g65_stage3_train_accel(ProbeTeacher(), wrapped)
+
+
+def test_ablation_restored_ddp_trainability_and_cleanup(ablation_process_group):
+    raw = g._student(torch.device("cpu"), 64)
+    flags = dict(qm_absent_null_sink=True, gdn2_l5_soft_occ_freeze=True)
+    g._install_sink(raw, lr_scale=25.)
+    g._soft_freeze(raw, init_bias=3.49)
+    raw.load_state_dict(raw.state_dict(), strict=True)
+    g.prepare_g65_student_for_ddp(raw)
+    assert raw.qm_refiner.absent_null_sink._lr_scale == 25.
+    params = [raw.get_parameter(k).requires_grad_(False) for k in g._ABLATION_KEYS]
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), raw, gdn2_l5_occ_freeze_init_bias=3.5):
+        assert all(p.requires_grad for p in params)
+    assert not any(p.requires_grad for p in params)
+    g.prepare_g65_student_for_ddp(raw, **flags, gdn2_l5_occ_freeze_init_bias=3.5)
+    assert all(p.requires_grad for p in params)
+    assert params[0]._lr_scale == 25. and params[-1].item() == pytest.approx(3.49)
+    assert not hasattr(raw, "_g65_prepared_soft_freeze") and not hasattr(raw, "_g65_prepared_sink")
+    wrapped = g.DDP(raw, static_graph=True)
+    for p in params:
+        p.requires_grad_(False)
+        with pytest.raises(ValueError, match="frozen"):
+            g.install_g65_stage3_train_accel(ProbeTeacher(), wrapped)
+        p.requires_grad_(True)
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), wrapped, gdn2_l5_occ_freeze_init_bias=3.5,
+                                          qm_absent_null_sink_lr_scale=7.):
+        assert params[0]._lr_scale == 7. and params[-1].item() == pytest.approx(3.49)
+    assert not g.g63b._provider()._model_has_any_hooks(raw)
+
+
+def test_ablation_stock_adamw_resume_and_prepared_cleanup():
+    raw = g._student(torch.device("cpu"), 64)
+    keys = set(raw.state_dict())
+    assert len(keys) == 323
+    assert len(g.build_g65_ablation_adamw_param_groups(raw, lr=.001)) == 1
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), raw) as bridge:
+        legacy = torch.optim.AdamW(bridge.trainable_parameters(), lr=.001)
+        opt = bridge.make_optimizer()
+        assert len(opt.param_groups) == 1
+        opt.load_state_dict(legacy.state_dict())
+        assert opt.param_groups[0]["lr"] == .001
+    flags = dict(qm_absent_null_sink=True, gdn2_l5_soft_occ_freeze=True)
+    g.prepare_g65_student_for_ddp(raw, **flags, qm_absent_null_sink_lr_scale=25.)
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), raw, **flags) as bridge:
+        stock, *groups = bridge.make_optimizer(lr=.001, weight_decay=.2).param_groups
+        assert len(stock["params"]) == 330 and stock["weight_decay"] == .2
+        assert len(groups) == 3 and all(group["weight_decay"] == 0. for group in groups)
+        assert {id(p): group["lr"] for group in groups for p in group["params"]} == {
+            id(raw.get_parameter(k)): (.025 if i == 0 else .001) for i, k in enumerate(g._ABLATION_KEYS)}
+    assert set(raw.state_dict()) == keys
+    assert g.g63b._model_ablations(raw) == g.g63b._checkpoint_ablations(raw.state_dict())
+    assert not any(key.startswith("_g65_prepared") or key.endswith("_slots") for key in vars(raw))
+    assert all(raw.blocks[5].mixer._parameters[k] is None for k in g._FREEZE_NAMES)
+
+
+@pytest.mark.parametrize("prepared", [False, True])
+def test_ablation_legacy_buffer_identity(prepared):
+    raw = g._student(torch.device("cpu"), 64)
+    qm, mixer = raw.qm_refiner, raw.blocks[5].mixer
+    sink = torch.ones(qm.d_q)
+    bias = torch.tensor(-.5)
+    qm.register_buffer("absent_null_sink", sink, persistent=prepared)
+    for key in g._FREEZE_NAMES:
+        delattr(mixer, key)
+    mixer.register_buffer("occ_freeze_bias", bias, persistent=False)
+    for owner in (qm, mixer):
+        owner.register_buffer("after_legacy", torch.ones(()))
+    order = [(tuple(m._parameters), tuple(m._buffers)) for m in (qm, mixer)]
+    flags = dict(qm_absent_null_sink=True, gdn2_l5_soft_occ_freeze=True)
+    if prepared:
+        g.prepare_g65_student_for_ddp(raw, **flags)
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), raw, **flags), torch.no_grad():
+        qm.absent_null_sink.add_(1.)
+        mixer.occ_freeze_bias.add_(1.)
+    assert order == [(tuple(m._parameters), tuple(m._buffers)) for m in (qm, mixer)]
+    assert qm._buffers["absent_null_sink"] is sink and torch.all(sink == 1.)
+    assert ("absent_null_sink" in qm.state_dict()) == prepared
+    assert mixer._buffers["occ_freeze_bias"] is bias and bias.item() == -.5
+    assert "occ_freeze_bias" not in mixer.state_dict() and not hasattr(mixer, "occ_freeze_scale")
+
+
+@pytest.mark.parametrize("dtype,value", [(torch.float32, 2e38), (torch.bfloat16, 2e38), (torch.float16, 40000.)])
+def test_ablation_anchors_large_finite(dtype, value):
+    class QM(torch.nn.Module):
+        def _cross_attn(self):
+            pass
+
+    qm = QM()
+    qm.absent_null_sink = torch.nn.Parameter(torch.full((3,), value, dtype=dtype))
+    block = torch.nn.Module()
+    block.mixer = torch.nn.Module()
+    block.mixer.use_occ_freeze = False
+    for key in g._FREEZE_NAMES:
+        setattr(block.mixer, key, torch.nn.Parameter(torch.tensor(value, dtype=dtype)))
+    x = torch.ones(1, dtype=dtype)
+    out, = g._anchor_prepared_sink(qm, (), (x,))
+    out = g._anchor_prepared_soft_freeze(block, (), out)
+    assert torch.equal(out, x)
+    out.sum().backward()
+    for p in (*qm.parameters(), *block.parameters()):
+        assert p.grad is not None and not p.grad.count_nonzero()
+
+
+def test_ablation_lambda_scheduler_names_and_muon_composition(muon):
+    model = torch.nn.Linear(32, 32)
+    model.bias._lr_scale = model.bias._muon_lr_scale = 25.
+    group = dict(params=list(model.parameters()), param_names=["weight", "bias"], lr=.001, initial_lr=.001)
+    groups = g.apply_g65_ablation_lr_scales([group])
+    assert [item["param_names"] for item in groups] == [["weight"], ["bias"]]
+    opt = torch.optim.AdamW(groups)
+    scheduler = torch.optim.lr_scheduler.LambdaLR(opt, lambda _: .5)
+    opt.step()
+    scheduler.step()
+    assert opt.param_groups[1]["lr"] == 25 * opt.param_groups[0]["lr"]
+    for source, expected in ((groups, .0125), (muon.build_muon_param_groups(model, lr=.001), .025)):
+        again = g.apply_g65_ablation_lr_scales(source)
+        assert len(again) == len(source)
+        assert next(group for group in again if group["params"][0] is model.bias)["lr"] == expected
+        assert all(a is b for a, b in zip(source, again, strict=True))
+
+
+def test_ddp_load_after_bridge_installation(ablation_process_group):
+    raw = g.prepare_g65_student_for_ddp(g._student(torch.device("cpu"), 64))
+    ddp = g.DDP(raw, static_graph=True)
+    hooks = tuple(raw._load_state_dict_pre_hooks)
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), ddp) as bridge:
+        state = ddp.state_dict()
+        state.update(zip(("module." + k for k in g._ABLATION_KEYS),
+                         (torch.full((256,), .01), torch.ones(()), torch.tensor(3.49)), strict=True))
+        with pytest.raises(ValueError, match="ablation topology"):
+            ddp.load_state_dict(state, strict=True)
+        assert len(list(raw.parameters())) == 323 and not any(g.g63b._model_ablations(raw).values())
+        assert not hasattr(raw, "_g65_ablations")
+        with pytest.raises(ValueError, match="assign=True"):
+            ddp.load_state_dict(ddp.state_dict(), assign=True)
+        x, prompt, y = g.g62.procedural_batch(1, 64, 2, seed=76)
+        opt = bridge.make_optimizer()
+        raw.qm_refiner.absent_null_sink = torch.nn.Parameter(torch.ones(256))
+        with pytest.raises(ValueError, match="DDP reducer"):
+            bridge.forward(x, prompt, target_masks=y)
+        with pytest.raises(ValueError, match="DDP reducer"):
+            bridge.train_step(x, prompt, target_masks=y, optimizer=opt, hard_gt_only=True)
+        del raw.qm_refiner.absent_null_sink
+    assert tuple(raw._load_state_dict_pre_hooks) == hooks
+    ddp.load_state_dict(state, strict=True)
+    assert len(list(raw.parameters())) == 326
+
+
+def test_ddp_ablation_replacement_rejected(ablation_process_group):
+    raw = g.prepare_g65_student_for_ddp(g._student(torch.device("cpu"), 64), qm_absent_null_sink=True)
+    ddp = g.DDP(raw, static_graph=True)
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), ddp, qm_absent_null_sink=True) as bridge:
+        ddp.load_state_dict(ddp.state_dict(), strict=True)
+        with patch.object(raw.qm_refiner, "absent_null_sink", torch.nn.Parameter(torch.ones(256))):
+            with pytest.raises(ValueError, match="DDP reducer"):
+                bridge._check_live_ddp_ablations()
+
+
+def test_ablation_reopen_preserves_muon_resume(muon):
+    raw = g._student(torch.device("cpu"), 64)
+    flags = dict(qm_absent_null_sink=True, gdn2_l5_soft_occ_freeze=True, qm_absent_null_sink_lr_scale=25.)
+    slots = tuple(raw.blocks[5].mixer._parameters)
+    for iteration in range(2):
+        g.prepare_g65_student_for_ddp(raw, **flags)
+        with g.install_g65_stage3_train_accel(ProbeTeacher(), raw, **flags):
+            opt = muon.build_muon_optimizer(raw, lr=.001, fused_adamw=False)
+            names = [name for name, _ in raw.named_parameters()]
+            assert [len(group["params"]) for group in opt.param_groups] == [75, 199, 51, 1]
+            assert opt.param_groups[-1]["lr"] == .025
+            if not iteration:
+                order = names
+                for key in g._ABLATION_KEYS:
+                    p = raw.get_parameter(key)
+                    p.grad = torch.ones_like(p)
+                opt.step()
+                checkpoint = raw.state_dict()
+                moments = opt.state_dict()
+                assert len(moments["state"]) == 3
+            else:
+                assert names == order
+                raw.load_state_dict(checkpoint, strict=True)
+                opt.load_state_dict(moments)
+                assert all(opt.state[raw.get_parameter(key)]["exp_avg"].count_nonzero() for key in g._ABLATION_KEYS)
+        assert tuple(raw.blocks[5].mixer._parameters) == slots
+
+
+@pytest.mark.parametrize("constructor", ["g65", "g63b", "export"])
+def test_sink_aux_metadata_all_students(constructor):
+    cpu = torch.device("cpu")
+    flags = dict(qm_absent_null_sink=True, gdn2_l5_soft_occ_freeze=True)
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), g._student(cpu, 64), **flags,
+                                          qm_absent_null_sink_lr_scale=25.) as source:
+        state = source.state_dict_with_aux()
+    raw = (g.g63b._student if constructor == "g63b" else g._student)(cpu, 64)
+    if constructor == "export":
+        with g.install_g65_stage3_train_accel(ProbeTeacher(), raw, **flags) as first:
+            raw = first.export_clean_student().train()
+        assert not g.g63b._provider()._model_has_any_hooks(raw)
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), raw, **flags) as bridge:
+        bridge.load_state_dict_with_aux(state)
+        sink = raw.qm_refiner.absent_null_sink
+        assert sink._lr_scale == sink._muon_lr_scale == 25.
+        assert bridge.state_dict_with_aux()._metadata["student"]["qm_absent_null_sink_lr_scale"] == 25.
+        opt = bridge.make_optimizer(lr=.001)
+        assert next(group["lr"] for group in opt.param_groups if group["params"][0] is sink) == .025
+
+
+def test_sink_assign_and_deepcopy_metadata():
+    cpu = torch.device("cpu")
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), g._student(cpu, 64), qm_absent_null_sink=True,
+                                          qm_absent_null_sink_lr_scale=25.) as source:
+        clean = source.export_clean_student()
+    clone = copy.deepcopy(clean)
+    state = clone.state_dict()
+    assert state._metadata[""]["qm_absent_null_sink_lr_scale"] == 25.
+    raw = g._student(cpu, 64)
+    raw.load_state_dict(state, strict=True, assign=True)
+    sink = raw.qm_refiner.absent_null_sink
+    assert sink._lr_scale == sink._muon_lr_scale == 25. and sink._no_weight_decay and sink._g65_ablation_param
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), clone.train()):
+        assert clone.qm_refiner.absent_null_sink._muon_lr_scale == 25.
+
+
+@pytest.mark.parametrize("override", [7., None])
+def test_sink_aux_conflict_is_atomic(override):
+    raw = g._student(torch.device("cpu"), 64)
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), raw, qm_absent_null_sink=True,
+                                          qm_absent_null_sink_lr_scale=override) as bridge:
+        opt = None if override else bridge.make_optimizer(lr=.001)
+        state = bridge.state_dict_with_aux()
+        state._metadata["student"]["qm_absent_null_sink_lr_scale"] = 25.
+        state["student." + g._ABLATION_KEYS[0]] = torch.ones(256)
+        with pytest.raises(ValueError, match="explicit" if override else "fresh optimizer"):
+            bridge.load_state_dict_with_aux(state)
+        sink = raw.qm_refiner.absent_null_sink
+        assert not sink.count_nonzero() and sink._lr_scale == sink._muon_lr_scale == (override or 1.)
+        if opt:
+            assert next(gr["lr"] for gr in opt.param_groups if gr["params"][0] is sink) == .001
+
+
+def test_invalid_ablation_metadata_preserves_stock():
+    raw = g._student(torch.device("cpu"), 64)
+    stock = tuple(raw.state_dict())
+    assert len(stock) == 323
+    state = raw.state_dict()
+    state.update(zip(g._ABLATION_KEYS, (torch.ones(256), torch.ones(()), torch.zeros(())), strict=True))
+    for bad in (0, -1, False, float("nan"), float("inf"), "25"):
+        state._metadata[""]["qm_absent_null_sink_lr_scale"] = bad
+        with pytest.raises(ValueError, match="lr_scale"):
+            raw.load_state_dict(state, strict=True)
+        assert tuple(raw.state_dict()) == stock and not hasattr(raw, "_g65_ablations")
+        assert not any(g.g63b._model_ablations(raw).values())
+
+
+def test_live_ablation_validation_before_promotion():
+    raw = g._student(torch.device("cpu"), 64)
+    flags = dict(qm_absent_null_sink=True, gdn2_l5_soft_occ_freeze=True)
+    with pytest.raises(ValueError, match="finite"):
+        g.install_g65_stage3_train_accel(ProbeTeacher(), raw, **flags, gdn2_l5_occ_freeze_init_bias=1e39)
+    with pytest.raises(ValueError, match="finite"):
+        g._register_soft_freeze(raw, init_bias=1e39)
+    assert len(raw.state_dict()) == 323
+    mixer = raw.blocks[5].mixer
+    del mixer.occ_freeze_bias
+    for bad in (torch.ones(2), torch.tensor(1), torch.tensor(float("inf")),
+                torch.tensor(1e39, dtype=torch.float64), torch.ones((), device="meta")):
+        mixer.register_buffer("occ_freeze_bias", bad)
+        with pytest.raises(ValueError):
+            g._register_soft_freeze(raw)
+        with pytest.raises(ValueError):
+            g.prepare_g65_student_for_ddp(raw, **flags)
+        assert mixer.occ_freeze_bias is bad and mixer.occ_freeze_scale is None
+        assert not hasattr(raw, "_g65_prepared_soft_freeze")
+    del mixer.occ_freeze_bias
+    raw.qm_refiner.register_buffer("absent_null_sink", torch.ones(255))
+    with pytest.raises(ValueError, match="absent_null_sink"):
+        g.install_g65_stage3_train_accel(ProbeTeacher(), raw, **flags)
+    assert mixer.occ_freeze_scale is None and not mixer.use_occ_freeze
+
+
+def test_native_sink_score_saturation_and_opposite_sign():
+    from second_opt.vos.sm103_speedups.query_mask_k2_sm103 import QueryMaskRefinerLoop
+
+    class QM:
+        _cross_attn = QueryMaskRefinerLoop._cross_attn
+        n_fg = n_bg = 8
+        num_heads, head_dim, d_q = 4, 64, 256
+        ca_q = ca_o = torch.nn.Identity()
+        mask_attn_bias_scale = torch.ones(2)
+        absent_null_sink = torch.full((256,), 1e17)
+
+    qm = QM()
+    q = torch.full((1, 16, 256), 2e20)
+    kv = torch.zeros(1, 4, 256)
+    for logit, expected in ((20., 0.), (0., 1e17)):
+        actual = g._sink_attention(qm, q, kv, kv, torch.full((1, 1, 4), logit))
+        assert (actual == expected).all()
+
+    class ScalarQM:
+        ca_q = torch.nn.Identity()
+
+        def _cross_attn(self, queries, keys, values, coarse):
+            return values
+
+    coarse = torch.full((1, 1, 4096), 20.)
+    coarse[..., :1025] = 16.
+    qm = ScalarQM()
+    for dtype, value in ((torch.float16, 40000.), (torch.float32, 2e38), (torch.bfloat16, 2e38)):
+        qm.absent_null_sink = torch.tensor([value], dtype=dtype)
+        spatial = -qm.absent_null_sink.view(1, 1, 1)
+        out = g._sink_attention(qm, torch.ones_like(spatial), None, spatial, coarse)
+        assert out.item() == (-39904. if dtype == torch.float16 else qm.absent_null_sink.item())

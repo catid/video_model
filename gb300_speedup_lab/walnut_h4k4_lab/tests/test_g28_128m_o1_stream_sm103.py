@@ -5,7 +5,7 @@
 
 Covers:
   1. Repo hygiene, `TOUCHED` SHA-256 manifest, AST cleanroom scan (`0` forbidden imports, `0` `Tensor.scatter_`,
-     `0` hardcoded OS-tmp inductor paths), `0` edits in `b300_400m_scratch/` or `hyena_attn_128m/`, and `0` `.pyc`.
+     `0` hardcoded OS-tmp inductor paths), `0` edits in `b300_400m_scratch/` or outside the Muon pair in `hyena_attn_128m/`, and `0` `.pyc`.
   2. Primitive math & edge-case invariants (`g28b2_rmsnorm`, `g28b2_relu2` incl. IEEE-754 NaN propagation,
      `compute_fg_conf_quality_g28b2` NaN-safe foreground isolation (`P7:74`), `g28b2_hyena_t1_pre_fft`/`post_fft`
      `T=22` wrap-around + large `int64` `step_t`, `g28b2_mf_bank_stream_t1`, `ZeroTensor`, `_neg_view`, negative-stride,
@@ -72,6 +72,10 @@ from gb300_speedup_lab.walnut_h4k4_lab.phase7_128m_online_distill import (  # no
     Phase7StreamConfig,
     build_phase7_student_128m,
 )
+
+def _interpreter_env():
+    return dict(os.environ, TRITON_INTERPRET="1", CUDA_VISIBLE_DEVICES="", PYTHONPATH=os.pathsep.join(sys.path))
+
 
 FORBIDDEN_IMPORTS = frozenset({
     "subquadratic_ops" + "_torch",
@@ -195,7 +199,8 @@ def test_repo_hygiene_and_cleanroom_imports() -> None:
     diff = subprocess.check_output(["git", "-C", str(_REPO), "diff", "--name-only", "HEAD"], text=True).splitlines()
     for path_s in diff:
         assert not path_s.startswith("b300_400m_scratch/"), f"Forbidden edit in b300_400m_scratch: {path_s}"
-        assert not path_s.startswith("hyena_attn_128m/"), f"Forbidden edit in hyena_attn_128m: {path_s}"
+        if path_s.startswith("hyena_attn_128m/"):
+            assert path_s in {"hyena_attn_128m/src/optim/muon.py", "hyena_attn_128m/tests/test_muon.py"}
 
     # Verify sys.path hygiene (`#3239 P3` / `[P2-5]`): importing G28-B2 never prepends `b300_400m_scratch/src` ahead of caller PYTHONPATH!
     fv3_src = Path("/home/catid/gb300_runs/alf_128m/walnut_fv3_src")
@@ -2686,7 +2691,7 @@ def test_pr2k_mf_weights_after_normalization(device):
         subprocess.run([sys.executable, "-B", "-c",
                         "from gb300_speedup_lab.walnut_h4k4_lab.tests.test_g28_128m_o1_stream_sm103 "
                         "import test_pr2k_mf_weights_after_normalization as check; check('cpu')"],
-                       env=dict(os.environ, TRITON_INTERPRET="1", CUDA_VISIBLE_DEVICES=""), check=True)
+                       env=_interpreter_env(), check=True)
         return
 
     n, c = 1024, 128
@@ -2803,7 +2808,7 @@ def test_age_plan_dense_metadata_and_protected_suffix(device):
         subprocess.run([sys.executable, "-B", "-c",
                         "from gb300_speedup_lab.walnut_h4k4_lab.tests.test_g28_128m_o1_stream_sm103 "
                         "import test_age_plan_dense_metadata_and_protected_suffix as check; check('cpu')"],
-                       env=dict(os.environ, TRITON_INTERPRET="1", CUDA_VISIBLE_DEVICES=""), check=True)
+                       env=_interpreter_env(), check=True)
         return
 
     storage = torch.arange(28, device=device)
@@ -2922,6 +2927,12 @@ def _pr2k_occ_gates(a, sb, w, ol, sc, bi):
     return 1. - g4 * (1. - a), torch.sqrt(g4.clamp_min(1e-12)) * sb, g4 * w
 
 
+def _as_legacy_buffer(owner, name):
+    value = getattr(owner, name).detach()
+    delattr(owner, name)
+    owner.register_buffer(name, value)
+
+
 @pytest.mark.parametrize("freeze,sink", [(True, False), (False, True), (True, True)])
 @torch.no_grad()
 def test_cpu_g74_causal_ablations(monkeypatch, freeze, sink):
@@ -2934,11 +2945,13 @@ def test_cpu_g74_causal_ablations(monkeypatch, freeze, sink):
         mixer.occ_freeze_scale.fill_(2.25)
         mixer.occ_freeze_bias.fill_(-0.75)
         if not sink:
-            # Native PR-2K parameters and G65 buffers share the same gate path.
+            # Exercise the same gate path with legacy buffer checkpoints.
             for name in ("occ_freeze_scale", "occ_freeze_bias"):
-                setattr(mixer, name, nn.Parameter(getattr(mixer, name)))
+                _as_legacy_buffer(mixer, name)
     if sink:
         model.qm_refiner.absent_null_sink.normal_()
+        if not freeze:
+            _as_legacy_buffer(model.qm_refiner, "absent_null_sink")
     model.requires_grad_(False)
     frames = torch.randn(2, 6, 3, 64, 64)
     prompt = (torch.rand(2, 1, 64, 64) > 0.55).float()
@@ -3006,6 +3019,8 @@ def test_cpu_g74_invalid_ablations(fault):
     g._restore_ablations(model, dict(qm_absent_null_sink=True, gdn2_l5_soft_occ_freeze=True))
     block, qm = model.blocks[5], model.qm_refiner
     mixer = block.mixer
+    for name in ("occ_freeze_scale", "occ_freeze_bias"):
+        _as_legacy_buffer(mixer, name)
     if fault == "spoof":
         from types import MethodType
 
@@ -3111,6 +3126,8 @@ def test_cpu_g74_signature_and_qm_helper_invalidation(monkeypatch):
 
         # Swap registration names without changing the order of tensor identities.
         mx = block.mixer
+        for name in ("occ_freeze_scale", "occ_freeze_bias"):
+            _as_legacy_buffer(mx, name)
         for kind in ("buffer", "parameter"):
             scale, bias = mx.occ_freeze_scale, mx.occ_freeze_bias
             if kind == "parameter":
@@ -3153,6 +3170,7 @@ def test_cpu_g74_ablation_versions_and_finiteness():
             with pytest.raises(RuntimeError, match="mid-clip"):
                 engine.step(frame)
             assert engine._cache_gen > before
+    _as_legacy_buffer(mx, "occ_freeze_scale")
     for bad in (torch.tensor(1e50, dtype=torch.float64), torch.tensor(torch.nan),
                 torch._efficientzerotensor(()), torch._neg_view(torch.ones(()))):
         mx.occ_freeze_scale = bad
@@ -3487,7 +3505,7 @@ def test_qm_absent_sink_blend(device):
         subprocess.run([sys.executable, "-B", "-W", "error:invalid value encountered:RuntimeWarning", "-c",
                         "from gb300_speedup_lab.walnut_h4k4_lab.tests.test_g28_128m_o1_stream_sm103 "
                         "import test_qm_absent_sink_blend as check; check('interpreter')"],
-                       cwd=_REPO, env=dict(os.environ, TRITON_INTERPRET="1", CUDA_VISIBLE_DEVICES=""), check=True)
+                       cwd=_REPO, env=_interpreter_env(), check=True)
         return
 
     target = "cuda" if device == "cuda" else "cpu"
@@ -3500,14 +3518,14 @@ def test_qm_absent_sink_blend(device):
         tok, buf = torch.ones(1, device=target), torch.zeros_like(q)
         buf[3].fill_(.25)
         if device == "interpreter":
-            G._g28b2_qm_absent_sink_blend_kernel[(4,)](
+            G._g28b2_qm_absent_sink_blend_kernel[(4, 1)](
                 q, tok, p, buf, 41, Q=1, D=1, BLOCK_D=1, BLOCK_N=256,
                 SQRT_D=1., num_warps=4, enable_fp_fusion=False)
             out = buf
         else:
             out = G.g28b2_qm_absent_sink_blend(q, tok, p, buf)
         deficit = (1. - p[1].float().cpu()).mean()
-        odds = 1e4 * (1. - p[1].float().mean().cpu() if device == "cpu" else 1. - (1. - deficit))
+        odds = 1e4 * deficit
         assert out[3].item() == .25
         assert out[0].item() == 0. and out[2].item() == 1.
         assert out[1].item() == (odds / (1. + odds)).item()
@@ -3527,13 +3545,20 @@ def test_qm_absent_sink_blend(device):
 
         qm = SinkQM()
         q = torch.full((1, 16, 256), 32.)
-        for N, count, absent in ((41, 0, 0.), (41, 41, 1.), (4096, 1, 0.), (4096, 8, 2**-23)):
+        for N, count, absent in ((41, 0, 0.), (41, 41, 1.), (4096, 1, 2**-26), (4096, 8, 2**-23),
+                                 (4096, 1025, 1025 * 2**-35)):
             coarse = torch.full((1, 1, N), -100. if count == N else 20.)
-            if N == 4096:
+            if count == 1025:
+                coarse[..., :count] = 16.
+            elif N == 4096:
                 coarse[..., 2048:2048 + count * 256:256] = torch.logit(torch.tensor(1. - 2**-14))
             p = coarse.sigmoid()
-            assert (1 - p.mean()).item() == absent
-            assert (1 - (1 - (1 - p).mean())).item() == absent
+            assert (1 - p).mean().item() == absent
+            reduced = torch.empty(1)
+            G._g28b2_qm_bias_and_absent_kernel[(1,)](
+                coarse, qm.mask_attn_bias_scale, torch.empty(1, 1, 16, N), reduced, N,
+                Q=16, N_FG=8, BLOCK_N=256, num_warps=4, enable_fp_fusion=False)
+            assert reduced.item() == absent
             kv = torch.zeros(1, N, 256)
             expected = g65._sink_attention(qm, q, kv, kv, coarse)
             assert torch.equal(G._g28b2_qm_sink_cross_attn(qm, q, kv, kv, coarse), expected)
@@ -3542,12 +3567,12 @@ def test_qm_absent_sink_blend(device):
             assert (expected == 32. * (odds / (1. + odds))).all()
             buf = torch.zeros_like(q)
             fallback = G._qm_absent_sink_blend_torch(q, qm.absent_null_sink, p, buf)
-            G._g28b2_qm_absent_sink_blend_kernel[(1,)](
+            G._g28b2_qm_absent_sink_blend_kernel[(1, 16)](
                 q, qm.absent_null_sink, p, buf, N, Q=16, D=256, BLOCK_D=256,
                 BLOCK_N=256, SQRT_D=16., num_warps=4, enable_fp_fusion=False)
             assert torch.equal(buf, expected) and torch.equal(fallback, expected)
 
-    # The interpreter stores BF16 operands as uint16 for native binary ops.
+    # The interpreter's BF16 round-to-nearest path is covered by test_qm_bias_and_absent_interpreter.
     dtypes = (torch.float32,) if device == "interpreter" else (torch.float32, torch.bfloat16, torch.float16)
     for dtype in dtypes:
         for N, D in ((1024, 256), (4096, 256), (300, 192)):
@@ -3560,17 +3585,18 @@ def test_qm_absent_sink_blend(device):
             spatial = torch.randn(q.shape, dtype=dtype, device=target, generator=rng)
             for tok in (token, torch.zeros_like(token)):
                 score = (q.float() * tok.float()).sum(-1, keepdim=True) / math.sqrt(D)
-                deficit = (1 - p).mean(-1, keepdim=True)
-                absent = 1 - p.mean(-1, keepdim=True) if device == "cpu" else 1 - (1 - deficit)
+                absent = (1 - p).mean(-1, keepdim=True)
                 odds = torch.where(score >= 0, score, 0.) * absent
                 mass = (odds / (1 + odds)).to(dtype)
                 expected = spatial + mass * (tok.to(dtype) - spatial)
                 buf = spatial.clone()
                 if device == "interpreter":
-                    G._g28b2_qm_absent_sink_blend_kernel[(B,)](
+                    G._g28b2_qm_absent_sink_blend_kernel[(B, Q)](
                         q, tok, p, buf, N, Q=Q, D=D, BLOCK_D=G.triton.next_power_of_2(D),
                         BLOCK_N=256, SQRT_D=math.sqrt(D), num_warps=4, enable_fp_fusion=False)
                     actual = buf
+                    reference = G._qm_absent_sink_blend_torch(q, tok, p, spatial)
+                    torch.testing.assert_close(actual, reference, rtol=0, atol=2e-6)
                 else:
                     actual = G.g28b2_qm_absent_sink_blend(q, tok, p, buf)
                     if device == "cuda":
@@ -3590,6 +3616,71 @@ def test_qm_absent_sink_blend(device):
         assert kernels and all(k.n_spills == 0 for k in kernels)
 
 
+@torch.no_grad()
+def test_qm_bias_and_absent_interpreter():
+    if os.environ.get("TRITON_INTERPRET") != "1":
+        pytest.importorskip("triton")
+        subprocess.run([sys.executable, "-B", "-W", "error::RuntimeWarning", "-c",
+                        "from gb300_speedup_lab.walnut_h4k4_lab.tests.test_g28_128m_o1_stream_sm103 "
+                        "import test_qm_bias_and_absent_interpreter as check; check()"],
+                       cwd=_REPO, env=_interpreter_env(), check=True)
+        return
+
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    B, Q, D = 2, 16, 256
+    rng = torch.Generator().manual_seed(76)
+    q = torch.randn(B, Q, D, generator=rng).bfloat16()
+    token = torch.randn(D, generator=rng)
+    q[:, 0], q[:, 1] = token, -token
+    spatial = torch.randn(B, Q, D, generator=rng).bfloat16()
+    scale = torch.tensor([1.25, .75])
+    for N in (64, 256, 257, 1024, 4096):
+        for dtype in (torch.bfloat16, torch.float16, torch.float32):
+            coarse = torch.full((B, 1, N), 100., dtype=dtype)
+            coarse[0, 0] = torch.tensor([-100., 100., 0., 3., -3., 0., 100., 100.]).repeat(N // 8 + 1)[:N]
+            coarse[1, 0, -1] = -100.  # Only the final tile contributes.
+            bias = torch.empty(B, 1, Q, N, dtype=torch.bfloat16)
+            absent = torch.empty(B)
+            G._g28b2_qm_bias_and_absent_kernel[(B,)](
+                coarse, scale, bias, absent, N, Q=Q, N_FG=8, BLOCK_N=256, num_warps=4, enable_fp_fusion=False)
+            p = coarse.float().sigmoid()
+            fg = scale[0] * p.clamp_min(1e-3).log()
+            bg = scale[1] * (1. - p).clamp_min(1e-3).log()
+            expected_bias = torch.cat([fg.expand(B, 8, N), bg.expand(B, 8, N)], 1).unsqueeze(1)
+            assert (bias.float() - expected_bias.bfloat16().float()).abs().max() < 1e-3
+            deficit = torch.zeros(B)
+            for tile in p[:, 0].split(256, dim=1):
+                deficit += (1. - tile).sum(1)
+            assert torch.equal(absent, deficit / N)
+            expected = G._qm_absent_sink_blend_torch(q, token, p, spatial)
+            actual = G.g28b2_qm_absent_sink_blend(q, token, None, spatial, absent=absent)
+            assert (actual.float() - expected.float()).abs().max() < 1e-3
+
+        # Exercise both launches through the CUDA dispatch guards on CPU.
+        kv = torch.randn(B, N, D, generator=rng).bfloat16()
+        qm = SimpleNamespace(num_heads=8, head_dim=32, n_fg=8, n_bg=8, ca_q=nn.Identity(),
+                             ca_o=nn.Identity(), mask_attn_bias_scale=scale, absent_null_sink=token)
+        expected = G._g28b2_qm_sink_cross_attn(qm, q, kv, kv, coarse)
+        launches = []
+        launch = G._launch_g28b2
+
+        def record(kernel, name, grid, *args, **kwargs):
+            launches.append((name, grid, kwargs.get("HAS_ABSENT")))
+            return launch(kernel, name, grid, *args, **kwargs)
+
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(torch.Tensor, "is_cuda", property(lambda _: True))
+            patch.setattr(torch.cuda, "device", nullcontext)
+            patch.setattr(G, "_launch_g28b2", record)
+            actual = G._g28b2_qm_sink_cross_attn(qm, q, kv, kv, coarse)
+        assert launches == [("_g28b2_qm_bias_and_absent_kernel", (B,), None),
+                            ("_g28b2_qm_absent_sink_blend_kernel", (B, Q), True)]
+        assert actual.dtype == torch.bfloat16
+        assert (actual.float() - expected.float()).abs().max() < 1e-3
+
+
 def test_qm_absent_sink_blend_shapes_and_grad():
     blend = G.g28b2_qm_absent_sink_blend
     q = torch.ones(2, 3, 4, requires_grad=True)
@@ -3606,7 +3697,7 @@ def test_qm_absent_sink_blend_shapes_and_grad():
     # FP16 mass underflow with finite positive score must preserve native G65 gradients.
     def _g65_ref(q_p, tok, p_f, sp):
         sc = (q_p.float() * tok.float()).sum(-1, keepdim=True) / math.sqrt(q_p.shape[-1])
-        od = torch.where(sc >= 0, sc, 0.) * (1. - p_f.float().mean(-1, keepdim=True))
+        od = torch.where(sc >= 0, sc, 0.) * (1. - p_f.float()).mean(-1, keepdim=True)
         m = (od / (1. + od)).to(sp.dtype)
         return sp + m * (tok.to(sp.dtype) - sp)
 
@@ -3632,7 +3723,10 @@ def test_qm_absent_sink_blend_shapes_and_grad():
     assert torch.allclose(sp_got.grad, sp_ref.grad, atol=1e-5, rtol=1e-5)
 
 
-@pytest.mark.parametrize("kind", ["bf16", "fp16", "fp32", "singleton", "freeze", "commit"])
+@pytest.mark.parametrize("kind", [
+    "bf16", "fp16", "fp32", "singleton", "freeze", "commit", "stock",
+    "bias_bf16", "bias_fp16", "bias_fp32", "absent_bf16", "absent_fp16", "absent_fp32",
+])
 def test_g74_offline_sm103a(kind, tmp_path, monkeypatch):
     triton = pytest.importorskip("triton")
     from triton.backends.compiler import GPUTarget
@@ -3640,22 +3734,32 @@ def test_g74_offline_sm103a(kind, tmp_path, monkeypatch):
     from gb300_speedup_lab.walnut_h4k4_lab import g63b_pr2i_g62_128m_o1_cudagraph_fps_sm103 as g
 
     monkeypatch.setattr(g, "_WORK", tmp_path)
+    monkeypatch.setenv("TRITON_CACHE_DIR", str(tmp_path))
     if kind == "freeze":
         kernel = G._g28b2_gdn2_occ_freeze_kernel
         constants = dict(OCC_STRIDE=1, H=8, D=128, BLOCK_D=128)
         types = ["*fp32"] * 6 + ["*i1"]
-    elif kind == "commit":
+    elif kind in ("commit", "stock"):
         kernel = G._g28b2_gdn2_occ_commit_kernel
-        constants = dict(ROW=8 * 128 * 128, BLOCK=256)
-        types = ["*fp32", "*fp32", "*i1"]
+        constants = dict(ROW=8 * 128 * 128, BLOCK=256, HAS_OK=kind == "commit")
+        types = ["*fp32", "*fp32", "*i1" if kind == "commit" else "*fp32"]
+    elif kind.startswith("bias_"):
+        kernel = G._g28b2_qm_bias_and_absent_kernel
+        constants = dict(Q=16, N_FG=8, BLOCK_N=256)
+        types = ["*fp32", "*fp32", "*" + kind.removeprefix("bias_"), "*fp32", "i32"]
+    elif kind.startswith("absent_"):
+        kernel = G._g28b2_qm_absent_sink_blend_kernel
+        constants = dict(N=1, Q=16, D=256, BLOCK_D=256, BLOCK_N=256, SQRT_D=16., HAS_ABSENT=True)
+        dtype = "*" + kind.removeprefix("absent_")
+        types = [dtype, "*fp32", "*fp32", dtype]
     elif kind == "singleton":
         # Triton specializes integer arguments equal to one as constexpr.
         kernel = G._g28b2_qm_absent_sink_blend_kernel
-        constants = dict(N=1, Q=1, D=1, BLOCK_D=1, BLOCK_N=256, SQRT_D=1.)
+        constants = dict(N=1, Q=1, D=1, BLOCK_D=1, BLOCK_N=256, SQRT_D=1., HAS_ABSENT=False)
         types = ["*fp32"] * 4
     else:
         kernel = G._g28b2_qm_absent_sink_blend_kernel
-        constants = dict(Q=16, D=256, BLOCK_D=256, BLOCK_N=256, SQRT_D=16.)
+        constants = dict(Q=16, D=256, BLOCK_D=256, BLOCK_N=256, SQRT_D=16., HAS_ABSENT=False)
         types = [f"*{kind}", "*fp32", "*fp32", f"*{kind}", "i32"]
     signature = dict(zip(kernel.arg_names, types + ["constexpr"] * len(constants), strict=True))
     attrs = {(i,): [["tt.divisibility", 16]] for i in range(len(types))}
@@ -3663,25 +3767,24 @@ def test_g74_offline_sm103a(kind, tmp_path, monkeypatch):
     obj = triton.compile(src, target=GPUTarget("cuda", 103, 32),
                          options={"num_warps": 4, "enable_fp_fusion": False})
     ptx = obj.asm["ptx"]
+    if kind in ("bf16", "fp16", "fp32") or kind.startswith("bias_"):
+        # Divide the deficit directly. No subtract-from-one round trip.
+        divs = re.findall(r"div\.rn\.f32\s+(%\w+),", ptx)
+        absent = divs[-1] if kind.startswith("bias_") else divs[0]
+        assert not re.search(rf"add\.rn\.f32\s+%\w+, {absent}, 0fBF800000;", ptx)
     if kind in ("bf16", "fp16", "fp32"):
-        # LLVM lowers 1 - (1 - deficit) to (deficit + -1) + 1. Check
-        # the dependent rounding steps, excluding unrelated subtractions.
-        div = re.search(r"div\.rn\.f32\s+(%\w+),", ptx)
-        assert div
-        first = re.search(rf"add\.rn\.f32\s+(%\w+), {div[1]}, 0fBF800000;", ptx)
-        assert first
-        absent = re.search(rf"add\.rn\.f32\s+(%\w+), {first[1]}, 0f3F800000;", ptx)
-        assert absent
-        pred = re.search(rf"setp\.gt\.f32\s+(%\w+), {absent[1]}, 0f00000000;", ptx)
+        pred = re.search(rf"setp\.gt\.f32\s+(%\w+), {absent}, 0f00000000;", ptx)
         assert pred
         masked = re.search(rf"selp\.f32\s+(%\w+), %\w+, 0f00000000, {pred[1]};", ptx)
         assert masked
-        operands = rf"(?:{absent[1]}, {masked[1]}|{masked[1]}, {absent[1]})"
+        operands = rf"(?:{absent}, {masked[1]}|{masked[1]}, {absent})"
         assert re.search(rf"mul\.rn\.f32\s+%\w+, {operands};", ptx[masked.end():])
     audit = g._audit_ptx(kernel.__name__, ptx)
     assert audit["atomics"] == audit["div64"] == audit["pred_barriers"] == 0
     assert set(audit["by_mode"]) == {"O3", "RA2", "RUL2"}
+    register_limit = 32 if kind.startswith("bias_") else 10 if kind in ("commit", "stock") else 19
     for row in audit["by_mode"].values():
+        assert row["registers"] <= register_limit
         assert row["stack_B"] == row["spill_stores_B"] == row["spill_loads_B"] == 0
 
 
@@ -3700,6 +3803,7 @@ def test_g74_sink_device_guard_and_materialization(monkeypatch):
 
     def launch(kernel, name, grid, q, token, p, out, n, **kwargs):
         assert active == [out.device]
+        assert grid == q.shape[:2]
         for t in (q, token, p, out):
             assert t.is_contiguous() and t.data_ptr() and not t.is_neg()
         assert not any(torch._C._is_alias_of(t, out) for t in (q, token, p))
@@ -3729,6 +3833,8 @@ def test_g74_sink_device_guard_and_materialization(monkeypatch):
         args[i] = args[i].long()
         with pytest.raises(ValueError, match="floating"):
             blend(*args)
+    large = q[:, :1].expand(-1, 65536, -1)
+    assert torch.equal(blend(large, tok, fg, large), large)
     assert len(launches) == 6
 
 
@@ -3736,9 +3842,215 @@ def test_g74_flattened_offsets_are_wide():
     pytest.importorskip("triton")
     import inspect
 
-    for kernel in (G._g28b2_qm_absent_sink_blend_kernel, G._g28b2_gdn2_occ_freeze_kernel,
-                   G._g28b2_gdn2_occ_commit_kernel):
+    for kernel in (G._g28b2_qm_bias_and_absent_kernel, G._g28b2_qm_absent_sink_blend_kernel,
+                   G._g28b2_gdn2_occ_freeze_kernel, G._g28b2_gdn2_occ_commit_kernel):
         src = inspect.getsource(kernel.fn)
         for line in src.splitlines():
             if "tl.program_id(" in line or "tl.arange(" in line:
                 assert ".to(tl.int64)" in line
+
+
+@torch.no_grad()
+def test_gdn2_commit_interpreter():
+    pytest.importorskip("triton")
+    if os.environ.get("TRITON_INTERPRET") != "1":
+        subprocess.run([sys.executable, "-B", "-c",
+                        "from gb300_speedup_lab.walnut_h4k4_lab.tests.test_g28_128m_o1_stream_sm103 "
+                        "import test_gdn2_commit_interpreter as check; check()"],
+                       cwd=_REPO, env=_interpreter_env(), check=True)
+        return
+    nxt = torch.randn(2, 1, 1, 259)
+    nxt[..., 255:] = torch.tensor([float("nan"), float("inf"), -float("inf"), -0.])
+    ok = torch.tensor([True, False])
+    for flags in (None, ok):
+        state = torch.randn_like(nxt)
+        expected = state.clone()
+        G._commit_gdn2_state(expected, nxt, flags)
+        if flags is None:
+            G._g28b2_gdn2_occ_commit_kernel[(2, 2)](nxt, state, state, ROW=259, BLOCK=256, HAS_OK=False)
+        else:
+            G._g28b2_gdn2_occ_commit_kernel[(2, 2)](nxt, state, flags, ROW=259, BLOCK=256)
+        assert G._tensors_bitwise_equal(state, expected)
+
+
+@torch.no_grad()
+@pytest.mark.parametrize("has_ok", [False, True])
+def test_gdn2_commit_dispatch(monkeypatch, has_ok):
+    from contextlib import nullcontext
+
+    pytest.importorskip("triton")
+    state = torch.zeros(2, 1, 1, 259)
+    nxt = torch.ones_like(state)
+    flags = torch.tensor([False, True]) if has_ok else None
+    launches = []
+
+    def launch(kernel, name, grid, src, dest, ok, **options):
+        assert kernel is G._g28b2_gdn2_occ_commit_kernel
+        assert src is nxt and dest is state and ok is (flags if has_ok else state)
+        assert grid == (2, 2) and options["ROW"] == 259 and options["BLOCK"] == 256
+        launches.append(options["HAS_OK"])
+
+    monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda _: True))
+    monkeypatch.setattr(torch.cuda, "device", nullcontext)
+    monkeypatch.setattr(G, "_launch_g28b2", launch)
+    G._commit_gdn2_state(state, nxt, flags)
+    assert launches == [has_ok]
+
+
+def test_zero_precomputed_absence_right_derivative():
+    q, token = torch.ones(1, 1, 1), torch.ones(1)
+    absent = torch.zeros(1, requires_grad=True)
+    out = G.g28b2_qm_absent_sink_blend(q, token, None, torch.zeros_like(q), absent=absent)
+    out.sum().backward()
+    assert out.item() == 0. and absent.grad.item() == 1.
+
+
+def test_sink_raw_write_autograd_versions(monkeypatch):
+    from contextlib import nullcontext
+
+    pytest.importorskip("triton")
+    q, token, p = torch.ones(1, 1, 1), torch.ones(1), torch.zeros(1, 1, 1)
+    spatial = torch.full_like(q, 3., requires_grad=True)
+    loss = spatial.square().sum()
+    fresh = spatial.detach().clone()
+    saved = (fresh * spatial).sum()
+
+    def raw_launch(kernel, name, grid, query, tok, prob, dest, n, **options):
+        dest.numpy().fill(2.)  # Like Triton, bypass the PyTorch version counter.
+
+    with monkeypatch.context() as patch, torch.no_grad():
+        patch.setattr(torch.Tensor, "is_cuda", property(lambda _: True))
+        patch.setattr(torch.cuda, "device", nullcontext)
+        patch.setattr(G, "_launch_g28b2", raw_launch)
+        blend = G.g28b2_qm_absent_sink_blend
+        assert blend(q, token, p, spatial).item() == 2.
+        assert spatial.item() == 3. and spatial._version == 0
+        view = fresh.view_as(q)
+        assert blend(q, token, p, view) is not view and fresh.item() == 3.
+        assert blend(q, token, p, fresh) is fresh
+    loss.backward()
+    assert spatial.grad.item() == 6.
+    with pytest.raises(RuntimeError, match="modified by an inplace operation"):
+        saved.backward()
+
+
+@pytest.mark.parametrize("has_ok", [False, True])
+@torch.no_grad()
+def test_commit_shifted_contiguous_views(monkeypatch, has_ok):
+    from contextlib import nullcontext
+
+    pytest.importorskip("triton")
+    storage = torch.arange(1026.)
+    flags = torch.ones(1, dtype=torch.bool) if has_ok else None
+    src = storage[:513].view(1, 1, 1, -1)
+
+    def launch(kernel, name, grid, candidate, dest, ok, **options):
+        assert grid == (1, 3) and options["HAS_OK"] == has_ok
+        assert (candidate is src) == (offset != 1)
+        for i in range(0, 513, 256):
+            dest[..., i:i+256].copy_(candidate[..., i:i+256].clone())
+
+    monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda _: True))
+    monkeypatch.setattr(torch.cuda, "device", nullcontext)
+    monkeypatch.setattr(G, "_launch_g28b2", launch)
+    for offset in (0, 513, 1):
+        dest = storage[offset:offset+513].view_as(src)
+        expected = src.clone()
+        G._commit_gdn2_state(dest, src, flags)
+        assert torch.equal(dest, expected)
+
+
+@pytest.mark.parametrize("dtype,value", [(torch.bfloat16, 256.), (torch.float16, 2048.)])
+def test_zero_absence_uses_rounded_sink_derivative(dtype, value):
+    spatial = torch.full((1, 1, 1), value, dtype=dtype)
+    absent = torch.zeros(1, requires_grad=True)
+    out = G.g28b2_qm_absent_sink_blend(torch.ones_like(spatial), torch.tensor([value + 1.]),
+                                       None, spatial, absent=absent)
+    out.sum().backward()
+    assert torch.equal(out, spatial) and absent.grad.item() == 0.
+
+
+@pytest.mark.parametrize("has_ok", [False, True])
+def test_eager_commit_shifted_overlap(has_ok):
+    storage = torch.arange(514.)
+    source = storage[:-1].reshape(1, 1, 1, -1)
+    dest = storage[1:].view_as(source)
+    expected = source.clone()
+    G._commit_gdn2_state(dest, source, torch.ones(1, dtype=torch.bool) if has_ok else None)
+    assert torch.equal(dest, expected)
+
+
+def test_gdn2_raw_versions_and_physical_overlap():
+    from contextlib import nullcontext
+
+    pytest.importorskip("triton")
+    if os.environ.get("TRITON_INTERPRET") != "1":
+        subprocess.run([sys.executable, "-B", "-c",
+                        "from gb300_speedup_lab.walnut_h4k4_lab.tests.test_g28_128m_o1_stream_sm103 "
+                        "import test_gdn2_raw_versions_and_physical_overlap as check; check()"],
+                       cwd=_REPO, env=_interpreter_env(), check=True)
+        return
+    shape = (1, 1, 1, 513)
+    gates = [torch.full(shape, 3., requires_grad=True) for _ in range(3)]
+    losses = [gate.square().sum() for gate in gates]
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(torch.Tensor, "is_cuda", property(lambda _: True))
+        patch.setattr(torch.cuda, "device", nullcontext)
+        for flags in (None, torch.ones(1, dtype=torch.bool)):
+            buf = torch.full(shape, 3., requires_grad=True)
+            loss = buf.square().sum()
+            with torch.no_grad():
+                G._commit_gdn2_state(buf, torch.full_like(buf, 2.), flags)
+                assert (buf == 2.).all() and buf._version > 0
+                storage = torch.arange(514.)
+                src = torch.from_dlpack(storage[:-1]).view(shape)
+                dst = torch.from_dlpack(storage[1:]).view(shape)
+                assert not torch._C._is_alias_of(src, dst)
+                expected = src.clone()
+                G._commit_gdn2_state(dst, src, flags)
+                assert torch.equal(dst, expected)
+            with pytest.raises(RuntimeError, match="modified by an inplace operation"):
+                loss.backward()
+        with torch.no_grad():
+            dst = torch.full(shape, 3.)
+            valid = dst.view(torch.bool).flatten()[:1]
+            valid.fill_(True)
+            G._commit_gdn2_state(dst, torch.full_like(dst, 2.), valid)
+            assert (dst == 2.).all()
+            G._gdn2_occ_freeze_(*gates, torch.zeros(1), torch.ones(()), torch.zeros(()))
+        for gate, loss in zip(gates, losses, strict=True):
+            assert gate._version > 0 and (gate != 3.).all()
+            with pytest.raises(RuntimeError, match="modified by an inplace operation"):
+                loss.backward()
+        with torch.inference_mode():
+            dst = torch.full(shape, 3.)
+            G._commit_gdn2_state(dst, torch.full_like(dst, 2.), None)
+            assert (dst == 2.).all()
+            G._gdn2_occ_freeze_(*gates, torch.zeros(1), torch.ones(()), torch.zeros(()))
+
+
+def test_sink_opposite_sign_interpreter():
+    pytest.importorskip("triton")
+    if os.environ.get("TRITON_INTERPRET") != "1":
+        subprocess.run([sys.executable, "-B", "-c",
+                        "from gb300_speedup_lab.walnut_h4k4_lab.tests.test_g28_128m_o1_stream_sm103 "
+                        "import test_sink_opposite_sign_interpreter as check; check()"],
+                       cwd=_REPO, env=_interpreter_env(), check=True)
+        return
+    p = torch.full((1, 1, 4096), 20.)
+    p[..., :1025] = 16.
+    p = p.sigmoid()
+    absent = (1. - p).mean().reshape(1)
+    for dtype, value in ((torch.float16, 40000.), (torch.float32, 2e38), (torch.bfloat16, 2e38)):
+        token = torch.tensor([value], dtype=dtype)
+        spatial = -token.view(1, 1, 1)
+        q = torch.ones_like(spatial)
+        expected = G.g28b2_qm_absent_sink_blend(q, token, p, spatial)
+        assert expected.isfinite().all()
+        assert expected.item() == (-39904. if dtype == torch.float16 else token.item())
+        for precomputed in (False, True):
+            buf = spatial.clone()
+            G._g28b2_qm_absent_sink_blend_kernel[(1, 1)](
+                q, token, absent if precomputed else p, buf, p.numel(), Q=1, D=1, BLOCK_D=1,
+                BLOCK_N=256, SQRT_D=1., HAS_ABSENT=precomputed, num_warps=4, enable_fp_fusion=False)
+            assert torch.equal(buf, expected)

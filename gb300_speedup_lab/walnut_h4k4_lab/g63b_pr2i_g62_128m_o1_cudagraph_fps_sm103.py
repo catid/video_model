@@ -25,6 +25,7 @@ import importlib.util
 from itertools import count
 import json
 import math
+from numbers import Real
 import os
 from pathlib import Path
 import re
@@ -212,19 +213,38 @@ def _register_sink_attention():
 _register_sink_attention()
 
 
+def _validate_ablation_value(t, name, d_q=256, *, device=None):
+    shapes = ((d_q,),) if name == _ABLATION_KEYS[0] else ((), (1,))
+    if (not torch.is_tensor(t) or t.layout != torch.strided or t.is_meta or not t.is_floating_point()
+            or t.shape not in shapes or (device is not None and t.device != device)):
+        raise ValueError(f"{name} must be a finite floating tensor with shape in {shapes} on the model device")
+    _provider()._validate_ablation_tensor(t, name)
+
+
 def _validate_ablation_state(state, d_q=256):
     sink, scale, bias = _ABLATION_KEYS
     if (scale in state) != (bias in state):
         raise ValueError(f"{scale} and {bias} must be supplied together")
     for name in _ABLATION_KEYS:
-        if name not in state:
-            continue
-        t = state[name]
-        shapes = ((d_q,),) if name == sink else ((), (1,))
-        if (not torch.is_tensor(t) or t.layout != torch.strided or not t.is_floating_point()
-                or t.shape not in shapes):
-            raise ValueError(f"{name} must be a finite floating tensor with shape in {shapes}")
-        _provider()._validate_ablation_tensor(t, name)
+        if name in state:
+            _validate_ablation_value(state[name], name, d_q)
+
+
+def _sink_lr_scale(qm, metadata=None):
+    token = getattr(qm, "absent_null_sink", None)
+    default = getattr(qm, "_g65_absent_null_sink_lr_scale", getattr(token, "_lr_scale", 1.))
+    scale = (metadata or {}).get("qm_absent_null_sink_lr_scale", default)
+    if isinstance(scale, bool) or not isinstance(scale, Real) or not math.isfinite(scale) or scale <= 0:
+        raise ValueError("qm_absent_null_sink_lr_scale must be finite and > 0")
+    return float(scale)
+
+
+def _tag_sink(qm, scale):
+    # Parameter attributes alone do not survive deepcopy or assign=True.
+    qm._g65_absent_null_sink_lr_scale = scale
+    token = qm.absent_null_sink
+    token._no_weight_decay = token._g65_ablation_param = True
+    token._lr_scale = token._muon_lr_scale = scale
 
 
 def _validate_state_schema(state, expected, label):
@@ -309,16 +329,43 @@ def _ablation_snapshot(model):
     return (tuple(tensors), tuple((type(f), f) for f in flags), midpoint, _provider()._attention_key(qm))
 
 
+def _mid_occ_reduce_forward(self, x, prompt_mask, *args, valid_objects=None, **kwargs):
+    # Match the PR-2K mem_quality reduction for multi-object GDN2 L5.
+    out = type(self).forward(self, x, prompt_mask, *args, valid_objects=valid_objects, **kwargs)
+    occ = out.get("occ_logit_mid")
+    if occ is not None and prompt_mask.ndim == 4 and prompt_mask.shape[1] > 1:
+        b, t = x.shape[0], x.shape[1]
+        k = int(prompt_mask.shape[1])
+        if occ.shape == (b, t, k):
+            occ_k = occ.float().transpose(1, 2)
+        elif occ.shape[0] == b * k and occ.numel() == b * k * t:
+            occ_k = occ.float().reshape(b, k, t)
+        else:
+            return out
+        if valid_objects is not None:
+            weights = valid_objects.to(occ_k).unsqueeze(-1)
+            reduced = (occ_k * weights).sum(1) / weights.sum(1).clamp_min(1.)
+        else:
+            reduced = occ_k.mean(1)
+        out = dict(out, occ_logit_mid=reduced)
+    return out
+
+
+_mid_occ_reduce_forward._g65_mid_occ_reduced = True
+
+
 def _restore_ablations(model, ablations, state=None):
     if state is not None and any(ablations.values()):
         _validate_ablation_state(state, model.qm_refiner.d_q if ablations["qm_absent_null_sink"] else 256)
     if ablations["qm_absent_null_sink"]:
         qm = model.qm_refiner
+        scale = _sink_lr_scale(qm, getattr(state, "_metadata", {}).get(""))
         if not hasattr(qm, "absent_null_sink"):
             token = qm.base_queries.new_zeros(qm.d_q)
             if state is not None:
                 token = token.to(state[_ABLATION_KEYS[0]].dtype)
             qm.register_parameter("absent_null_sink", torch.nn.Parameter(token))
+        _tag_sink(qm, scale)
         _register_sink_attention()
         qm._cross_attn = MethodType(_sink_attention, qm)
     if ablations["gdn2_l5_soft_occ_freeze"]:
@@ -329,17 +376,25 @@ def _restore_ablations(model, ablations, state=None):
         block._gdn2_accepts_occ_freeze = True
         block._gdn2_qkv_accepts_occ_freeze = True
         mixer = block.mixer
+        mid = model.mid_corr_block
+        if getattr(mid, "mem_quality", None) is None and not getattr(mid.forward, "_g65_mid_occ_reduced", False):
+            mid.forward = MethodType(_mid_occ_reduce_forward, mid)
         mixer.use_occ_freeze = True
         for name, default in (("occ_freeze_scale", 1.), ("occ_freeze_bias", 0.)):
-            if getattr(mixer, name, None) is None:
-                # Disabled PR-2K mixers reserve these names as None parameters.
-                if hasattr(mixer, name):
-                    delattr(mixer, name)
-                value = mixer.d_skip.new_tensor(default)
+            param = mixer._parameters.get(name)
+            if param is None:
+                value = mixer._buffers.get(name)
+                if value is None:
+                    value = mixer.d_skip.new_tensor(default)
                 if state is not None:
                     src = state[f"blocks.5.mixer.{name}"]
                     value = value.to(src.dtype).reshape(src.shape)
-                mixer.register_buffer(name, value)
+                if name in mixer._buffers:
+                    delattr(mixer, name)
+                param = torch.nn.Parameter(value)
+                mixer.register_parameter(name, param)
+            param._no_weight_decay = True
+            param._g65_ablation_param = True
     if any(ablations.values()):
         model._g65_ablations = dict(qm_absent_null_sink=bool(ablations["qm_absent_null_sink"]),
                                    gdn2_l5_soft_occ_freeze=bool(ablations["gdn2_l5_soft_occ_freeze"]))
@@ -657,8 +712,11 @@ class PR2ICUDAGraph128MStreamer:
             raise ValueError("CUDA graphs require CUDA weights")
         if self.dtype not in ((torch.bfloat16, torch.float32) if cuda else (torch.float32,)):
             raise ValueError("expected CUDA BF16 or FP32")
-        if any(p.device != self.device or p.dtype not in (self.dtype, torch.float32)
-               for p in student.parameters()):
+        # _model_ablations validated these scalar shapes and FP32 finiteness.
+        # The occupancy gate always converts its coefficients to FP32.
+        freeze_keys = _ABLATION_KEYS[1:] if self._ablations["gdn2_l5_soft_occ_freeze"] else ()
+        if any(p.device != self.device or (name not in freeze_keys and p.dtype not in (self.dtype, torch.float32))
+               for name, p in student.named_parameters()):
             raise ValueError("model parameters must match stream device and precision")
         g28._validate_protect_recent(protect_recent, k_mem - 2)
         self._protect_recent = protect_recent

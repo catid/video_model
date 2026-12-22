@@ -18,14 +18,16 @@ with pytest.MonkeyPatch.context() as _imports:
 
 
 @pytest.fixture(scope="module", autouse=True)
-def release():
+def release(tmp_path_factory):
     original = torch.get_num_threads()
     torch.set_num_threads(4)
     try:
         with torch.random.fork_rng(devices=[]):
             torch.random.default_generator.manual_seed(g._SEED)
             g._verify()
-            yield
+            with pytest.MonkeyPatch.context() as patches:
+                patches.setattr(g, "_WORK", tmp_path_factory.mktemp("g63b"))
+                yield
     finally:
         torch.set_num_threads(original)
 
@@ -602,15 +604,16 @@ def test_g74_ablation_contract(sink, freeze):
     if sink:
         qm = model.qm_refiner
         assert qm._cross_attn.__func__ is g._sink_attention
-        assert isinstance(qm.absent_null_sink, torch.nn.Parameter)
+        assert isinstance(qm.absent_null_sink, torch.nn.Parameter) and qm.absent_null_sink._no_weight_decay
         assert qm.absent_null_sink.shape == (qm.d_q,) and not qm.absent_null_sink.count_nonzero()
     if freeze:
         block = model.blocks[5]
         mixer = block.mixer
         assert block._gdn2_qkv_accepts_occ_freeze
-        assert mixer._buffers["occ_freeze_scale"].item() == 1.
-        assert mixer._buffers["occ_freeze_bias"].item() == 0.
-        mixer.occ_freeze_scale = torch.nn.Parameter(torch.tensor(2.))
+        assert mixer.occ_freeze_scale.item() == 1.
+        assert mixer.occ_freeze_bias.item() == 0.
+        for param in (mixer.occ_freeze_scale, mixer.occ_freeze_bias):
+            assert isinstance(param, torch.nn.Parameter) and param._no_weight_decay
         scale, bias = mixer.occ_freeze_scale, mixer.occ_freeze_bias
         g._restore_ablations(model, expected)
         assert mixer.occ_freeze_scale is scale and mixer.occ_freeze_bias is bias
@@ -619,8 +622,9 @@ def test_g74_ablation_contract(sink, freeze):
             g._restore_ablations(model, expected)
 
 
+@pytest.mark.parametrize("legacy", [False, True])
 @torch.no_grad()
-def test_g74_strict_native_roundtrip(tmp_path, monkeypatch):
+def test_g74_strict_native_roundtrip(tmp_path, monkeypatch, legacy):
     from second_opt.vos import models
 
     model = g._student("cpu", 64).eval()
@@ -631,6 +635,14 @@ def test_g74_strict_native_roundtrip(tmp_path, monkeypatch):
     model.qm_refiner.out_gate.fill_(0.1)
     model.blocks[5].mixer.occ_freeze_scale.fill_(1.5)
     model.blocks[5].mixer.occ_freeze_bias.fill_(-0.625)
+    if legacy:
+        mixer = model.blocks[5].mixer
+        for name in ("occ_freeze_scale", "occ_freeze_bias"):
+            value = getattr(mixer, name).detach().bfloat16()
+            delattr(mixer, name)
+            mixer.register_buffer(name, value)
+        assert g._model_ablations(model) == flags
+        assert len(g._ablation_snapshot(model)[0]) == 3
     state = model.state_dict()
     payload = dict(model_preset=g._PRESET, model_config=model.config.to_dict(),
                    g3_qm_cfg=model.qm_refiner.cfg.to_dict(), model_state_dict=state)
@@ -640,6 +652,11 @@ def test_g74_strict_native_roundtrip(tmp_path, monkeypatch):
     loaded, meta = g._load_eval(path, torch.device("cpu"))
     assert models.build_vos_model is build and not loaded._load_state_dict_pre_hooks
     assert loaded._g65_ablations == meta["g65_ablations"] == g._model_ablations(loaded) == flags
+    for name in g._ABLATION_KEYS:
+        assert loaded.get_parameter(name)._no_weight_decay
+    if legacy:
+        assert next(loaded.parameters()).dtype == torch.float32
+        assert all(loaded.get_parameter(k).dtype == torch.bfloat16 for k in g._ABLATION_KEYS[1:])
     actual = loaded.state_dict()
     assert actual.keys() == state.keys()
     assert all(g._bitwise(actual[k], v) for k, v in state.items())
@@ -648,6 +665,10 @@ def test_g74_strict_native_roundtrip(tmp_path, monkeypatch):
     out = loaded(frames, prompt, return_aux=False)
     assert all(g._bitwise(out[k], v) for k, v in full.items() if torch.is_tensor(v))
     cert = g._certify_export(model, loaded, frames, prompt)
+    if legacy:
+        g._restore_ablations(model, flags, state)
+        g._check_ablation_weights(state, model, "promoted")
+        assert all(model.get_parameter(key)._no_weight_decay for key in g._ABLATION_KEYS)
     assert cert["bitwise_max_abs"] == cert["extra_tensors"] == cert["future_frame_max_abs"] == 0
     with g.PR2ICUDAGraph128MStreamer(loaded, cuda_graph=False) as stream:
         stream.reset(frames[:, 0], prompt)
@@ -762,9 +783,9 @@ def test_g74_sink_matches_g65_with_one_projection(amp, device, monkeypatch):
     provider = g._provider()
     blend = provider.g28b2_qm_absent_sink_blend
 
-    def record(*args):
+    def record(*args, **kwargs):
         blends.append(args[-1].dtype)
-        return blend(*args)
+        return blend(*args, **kwargs)
 
     monkeypatch.setattr(provider, "g28b2_qm_absent_sink_blend", record)
     with torch.autocast(device, dtype=torch.bfloat16, enabled=amp):
@@ -843,7 +864,7 @@ def test_g74_versioned_ablations_and_flags():
     block._gdn2_qkv_accepts_occ_freeze = False
     assert g._model_ablations(model)["gdn2_l5_soft_occ_freeze"]
     with torch.inference_mode():
-        block.mixer.occ_freeze_scale = torch.ones(())
+        block.mixer.occ_freeze_scale = torch.nn.Parameter(torch.ones(()))
     with pytest.raises(ValueError, match="inference_mode"):
         g._model_ablations(model)
 
@@ -1050,3 +1071,43 @@ def test_g74_gpu_graph_against_native_pr2k_g65(exported):
         assert stream.graph_active and stream.replays == 15
     row = runner._window_metrics(torch.stack(errors), expected, runner._FULL_WINDOW_ATOL, runner._FULL_WINDOW_RTOL)
     assert row["passed"], row
+
+
+@torch.no_grad()
+def test_freeze_native_multi_object_forward():
+    model = g._student("cpu", 64).eval()
+    g._restore_ablations(model, dict(qm_absent_null_sink=False, gdn2_l5_soft_occ_freeze=True))
+    frames, prompt, _ = g.g62.procedural_batch(1, 64, 2, seed=g._SEED)
+    assert frames.shape[:2] == (1, 16) and prompt.shape[:2] == (1, 2)
+    out = model(frames, prompt, valid_objects=torch.tensor([[True, True]]), return_aux=False)
+    assert out["mask_logits"].numel() == 16 * 2 * 64 * 64
+    assert out["mask_logits"].isfinite().all()
+
+
+def test_freeze_midpoint_time_major_valid_objects():
+    class Mid(torch.nn.Module):
+        def forward(self, x, prompt_mask, *, valid_objects):
+            return {"occ_logit_mid": torch.arange(32.).reshape(1, 16, 2)}
+
+    out = g._mid_occ_reduce_forward(Mid(), torch.zeros(1, 16), torch.zeros(1, 2, 4, 4),
+                                    valid_objects=torch.tensor([[False, True]]))
+    assert torch.equal(out["occ_logit_mid"], torch.arange(1., 32., 2.).view(1, 16))
+
+
+def test_g65_sink_metadata_on_external_student():
+    model = g._student("cpu", 64)
+    state = model.state_dict()
+    state[g._ABLATION_KEYS[0]] = torch.ones(model.qm_refiner.d_q)
+    flags = g._checkpoint_ablations(state)
+    metadata = state._metadata[""]
+    for bad in (0, True, float("nan"), float("inf"), "25"):
+        metadata["qm_absent_null_sink_lr_scale"] = bad
+        with pytest.raises(ValueError, match="lr_scale"):
+            g._restore_ablations(model, flags, state)
+        assert not hasattr(model.qm_refiner, "absent_null_sink")
+    metadata["qm_absent_null_sink_lr_scale"] = 25.
+    g._restore_ablations(model, flags, state)
+    model.load_state_dict(state, strict=True)
+    sink = model.qm_refiner.absent_null_sink
+    assert sink._muon_lr_scale == sink._lr_scale == model.qm_refiner._g65_absent_null_sink_lr_scale == 25.
+    assert not g._provider()._model_has_any_hooks(model)
