@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections import Counter
+import gc
 import hashlib
 import importlib.util
 import json
@@ -283,7 +284,10 @@ def test_release_report_if_present(upstream):
         assert hashlib.sha256(raw).hexdigest() == "8565f4f4901dd3c1464ac0994e54a47cd4ada5795687098759b3800f3462aa08"
         archived = report["files_sha256"]
         assert archived.keys() == hashes.keys() - {"g71c"}
+        # G79 changed the shared provider after this archived v4 run.
+        assert hashes["g29"] == "37de1330953230b91106a544e6dcda15fb2b1737638cca0a60d0f8f100b8c54f"
         assert {k for k in archived if archived[k] != hashes[k]} == {
+            "g29",
             "module", "tests", "eval_vos_streaming", "second_opt.vos.attention_3d", "second_opt.vos.data",
             "second_opt.vos.ema_clip", "second_opt.vos.self_kd", "second_opt.vos.train_vos",
             "second_opt.vos.vos_aug_triton", "second_opt.vos.models", "second_opt.vos.object_bank_v1",
@@ -2452,6 +2456,81 @@ def test_replacement_stem_during_capture(upstream, monkeypatch, entry, capture):
     assert "forward" not in vars(model.stem) and "forward" not in vars(model)
 
 
+@torch.inference_mode()
+def test_replay_pins_runtime_tables_across_eager_guards(upstream, monkeypatch):
+    ev, models = upstream
+    model = tiny(models)
+    for block in model.blocks:
+        block.mixer.asym_kv_pool = True
+        block.mixer.asym_kv_min_hw = 1
+    state = _emulate_capture(model, monkeypatch)
+    state.graph_device = torch.device("cpu")
+    rgb = torch.randn(1, 4, 3, 64, 64)
+    inputs = dict(rgb=rgb, prompt=torch.ones(1, 1, 64, 64), **model.encode_rgb_stem_2d(rgb, include_f2=False))
+    call = g._Call(1, False, False, None)
+
+    def table_refs():
+        return [weakref.ref(t) for m in model.modules()
+                for name in ("_rope_tables", "_asym_rope_tables", "_coord_cache", "_grid_cache")
+                for t in g._leaves(getattr(m, name, None))]
+
+    with g._Lease(state) as lease:
+        with ev.eval_eager_guard(model):
+            state.graphs["test"] = g._Replay(state, inputs, call, True)
+            refs = table_refs()
+            assert len(refs) == 18
+        gc.collect()
+        assert not table_refs()
+        assert all(ref() is not None for ref in refs)
+        with ev.eval_eager_guard(model):
+            churn = [torch.empty_like(ref()).zero_() for ref in refs]
+            cold = g._Replay(state, inputs, call, True)
+            torch.testing.assert_close(state.graphs["test"].outputs, cold.outputs, rtol=0, atol=0)
+            assert len(churn) == len(table_refs())
+        del cold
+        gc.collect()
+        assert all(ref() is not None for ref in refs)
+        with g.patch.object(torch.cuda, "synchronize", side_effect=RuntimeError("sync failed")):
+            with pytest.raises(RuntimeError, match="sync failed"):
+                state._reset_graphs()
+        assert "test" in state.graphs and all(ref() is not None for ref in refs)
+        with g.patch.object(torch.cuda, "synchronize") as sync:
+            lease.close()
+            sync.assert_called_once_with(torch.device("cpu"))
+        gc.collect()
+        assert all(ref() is None for ref in refs)
+
+
+def test_replay_pins_nested_global_and_instance_caches(upstream, monkeypatch):
+    from second_opt.vos import corr_kernels
+
+    class Tables(dict):
+        pass
+
+    model = tiny(upstream[1])
+    state = _emulate_capture(model, monkeypatch)
+    model.stem._grid_cache = Tables()
+    monkeypatch.setattr(corr_kernels, "_COORD_CACHE", Tables())
+    refs = []
+
+    def run(*args, **kwargs):
+        grid, coords = torch.ones(2)
+        model.stem._grid_cache["grid"] = Tables(pair=([grid, grid],))
+        corr_kernels._COORD_CACHE["coords"] = Tables(coords=[coords])
+        refs.extend((weakref.ref(grid), weakref.ref(coords)))
+        return {}
+
+    monkeypatch.setattr(state, "run_model", run)
+    inputs = dict(rgb=torch.zeros(1, 1, 3, 64, 64), prompt=torch.zeros(1, 1, 64, 64))
+    with upstream[0].eval_eager_guard(model):
+        state.graphs["test"] = g._Replay(state, inputs, g._Call(1, False, False, None), True)
+    assert not corr_kernels._COORD_CACHE and not model.stem._grid_cache
+    ids = [id(t) for t in state.graphs["test"].pins]
+    assert len(refs) == 4 and all(ref() is not None and ids.count(id(ref())) == 1 for ref in refs)
+    state._reset_graphs()
+    assert all(ref() is None for ref in refs)
+
+
 def _wave10_refs(table):
     # Pack and unpack kernels in _w10_launch_toeplitz_fwd_from_khat.
     return [weakref.ref(table[k]) for k in ("Wr_re", "Wr_im", "IWr_re", "IWr_im")]
@@ -3050,3 +3129,931 @@ def test_full_bank_decoder_ignores_suffix_only_s2(upstream, variant):
         assert "objbank_aux" in ref and "mask_logits" in ref
         unused = torch.full((2, 4, 16, 32, 32), float("nan"))
         _assert_identical_tree(ref, run(dict(cache, f2_rgb=unused)))
+
+
+def _swap_model():
+    model = torch.nn.Module()
+    model.stem = torch.nn.Linear(4, 2, bias=False).half()
+    model.register_buffer("gain", torch.tensor(1.))
+    model.register_buffer("empty", torch.empty(0))
+    return model.eval()
+
+
+def _weights(model):
+    return {name: t.detach().clone() for name, t in (*model.named_parameters(), *model.named_buffers())}
+
+
+@pytest.mark.parametrize("bad", ["mapping", "missing", "extra", "shape", "dtype", "nan", "inf", "overflow",
+                                 "meta", "inference", "zero", "sparse", "alias", "dlpack", "numpy"])
+def test_swap_validation(upstream, bad):
+    model = _swap_model()
+    before = _weights(model)
+    new = _weights(model)
+    new["gain"].add_(1)
+    key = "stem.weight"
+    w = new[key]
+    if bad == "mapping":
+        new = list(new.items())
+    elif bad == "missing":
+        del new["empty"]
+    elif bad == "extra":
+        new["extra"] = w
+    elif bad == "inference":
+        with torch.inference_mode():
+            new[key] = w.clone()
+    elif bad in ("nan", "inf", "overflow"):
+        new[key] = w.float().fill_(1e10 if bad == "overflow" else float(bad))
+    else:
+        new[key] = {"shape": w.t, "dtype": w.long, "sparse": w.to_sparse, "meta": lambda: w.to("meta"),
+                    "zero": lambda: torch._efficientzerotensor(w.shape), "alias": model.stem.weight.detach,
+                    "dlpack": lambda: torch.from_dlpack(model.stem.weight.detach()),
+                    "numpy": lambda: torch.from_numpy(model.stem.weight.detach().numpy())}[bad]()
+    with g._Lease(g._RGBWindows(model)) as lease:
+        with pytest.raises((TypeError, ValueError)):
+            lease.swap_weights_inplace(new)
+        assert all(torch.equal(before[k], v) for k, v in _weights(model).items())
+
+
+@pytest.mark.parametrize("kind", ["dlpack", "numpy"])
+def test_swap_live_intervals_and_ties(upstream, kind):
+    a, b = _swap_model(), _swap_model()
+    storage = torch.arange(18, dtype=torch.float16)
+    a.stem.weight = torch.nn.Parameter(storage[2:10].view(2, 4))
+    a.tied = a.stem.weight
+    view = storage[9:17]
+    alias = torch.from_dlpack(view) if kind == "dlpack" else torch.from_numpy(view.numpy())
+    b.stem.weight = torch.nn.Parameter(alias.view(2, 4))
+    new = _weights(a)
+    new["tied"].add_(1)
+    with g._Lease(g._RGBWindows(a)) as lease:
+        with g._Lease(g._RGBWindows(b)):
+            with pytest.raises(RuntimeError, match="live"):
+                lease.swap_weights_inplace(new)
+        with pytest.raises(ValueError, match="tied"):
+            lease.swap_weights_inplace({**new, "stem.weight": new["tied"] + 1})
+        lease.swap_weights_inplace(new)
+        assert torch.equal(a.tied, new["tied"]) and a.tied is a.stem.weight
+        assert not g._intervals_overlap(g._weight_intervals([storage[:9]]), g._weight_intervals([view]))
+
+
+def test_swap_rejects_retiring_shared_storage_through_sync(upstream, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    a, b = _swap_model(), _swap_model()
+    b.stem.weight = a.stem.weight
+    before = a.stem.weight.detach().clone()
+    new = _weights(b)
+    new["stem.weight"].add_(1)
+    state = g._RGBWindows(a)
+    state.graphs[1] = object()
+    state.graph_device = torch.device("cpu")
+    started, finish, syncing, release = (Event() for _ in range(4))
+
+    def call():
+        with state._lifetime.call(state), state._dispatch_lock:
+            started.set()
+            assert finish.wait(10)
+            assert torch.equal(a.stem.weight, before)
+
+    def sync(device):
+        assert 1 in state.graphs
+        syncing.set()
+        assert release.wait(10)
+
+    monkeypatch.setattr(torch.cuda, "synchronize", sync)
+    with g._Lease(state) as first, g._Lease(g._RGBWindows(b)) as second, ThreadPoolExecutor(1) as pool:
+        task = pool.submit(call)
+        try:
+            assert started.wait(10)
+            first.close()
+            assert state._cleanup_pending and state in g._LIVE_STATES
+            with pytest.raises(RuntimeError, match="live"):
+                second.swap_weights_inplace(new)
+            finish.set()
+            assert syncing.wait(10)
+            with pytest.raises(RuntimeError, match="live"):
+                second.swap_weights_inplace(new)
+        finally:
+            finish.set()
+            release.set()
+        task.result(timeout=10)
+        assert state not in g._LIVE_STATES and not state.graphs
+        second.swap_weights_inplace(new)
+        assert torch.equal(a.stem.weight, new["stem.weight"])
+
+
+def _expert_model():
+    from second_opt.vos.gmoe.layers import RoutedExperts
+
+    model = _swap_model()
+    model.experts = RoutedExperts(2, 8, 16).eval()
+    with torch.no_grad():
+        model.experts.w1.fill_(1)
+        model.experts.w2.fill_(2)
+        model.experts.refresh_bf16_shadows_from_weights()
+    return model
+
+
+def test_swap_rejects_shadow_alias_in_both_directions(upstream):
+    a, b = _expert_model(), _swap_model()
+    b.stem.weight = torch.nn.Parameter(a.experts._w2_bf16_shadow.flatten()[1:9].view(2, 4))
+    with g._Lease(g._RGBWindows(a)) as first, g._Lease(g._RGBWindows(b)) as second:
+        for lease, model in ((first, a), (second, b)):
+            with pytest.raises(RuntimeError, match="live"):
+                lease.swap_weights_inplace(_weights(model))
+
+
+@pytest.mark.parametrize("invalid", ["loaded", "version", "missing_w1", "missing_w2", "dtype"])
+def test_swap_rollback_preserves_invalid_shadows(upstream, monkeypatch, invalid):
+    model = _expert_model()
+    m = model.experts
+    if invalid == "version":
+        with torch.no_grad():
+            m.w1.fill_(5)
+    else:
+        m.load_state_dict(dict(w1=torch.full_like(m.w1, 5), w2=m.w2.detach().clone()))
+        if invalid == "missing_w1":
+            m._w1_bf16_shadow = None
+        elif invalid == "missing_w2":
+            m._w2_bf16_shadow = None
+        elif invalid == "dtype":
+            m._w1_bf16_shadow = m._w1_bf16_shadow.half()
+    s1, s2 = m._w1_bf16_shadow, m._w2_bf16_shadow
+    a1, a2 = m.w1._gmoe_bf16_shadow, m.w2._gmoe_bf16_shadow
+    new = _weights(model)
+    new["experts.w1"].fill_(15)
+    copy = torch.Tensor.copy_
+
+    def fail(t, *args, **kwargs):
+        result = copy(t, *args, **kwargs)
+        if t is m.w1:
+            raise RuntimeError("partial expert copy")
+        return result
+
+    with g._Lease(g._RGBWindows(model)) as lease:
+        with g.patch.object(torch.Tensor, "copy_", fail), pytest.raises(RuntimeError, match="partial expert"):
+            lease.swap_weights_inplace(new)
+        assert torch.all(m.w1 == 5) and torch.all(a1 == 1)
+        assert m._w1_bf16_shadow is s1 and m._w2_bf16_shadow is s2
+        assert m.w1._gmoe_bf16_shadow is a1 and m.w2._gmoe_bf16_shadow is a2
+        assert not m._bf16_shadow_valid
+        assert m._get_valid_bf16_shadows(m.w1.device, torch.bfloat16) == (None, None)
+        lease.swap_weights_inplace(new)
+        assert torch.all(m.w1 == 15) and not m._bf16_shadow_valid
+        assert m._w1_bf16_shadow is s1 and m._w2_bf16_shadow is s2
+
+
+@pytest.mark.parametrize("restore_error", [None, "shadow_retry", "shadow", "weight"])
+def test_swap_rollback_reallocated_shadows_and_copy_errors(upstream, monkeypatch, restore_error):
+    from unittest.mock import Mock
+
+    model = _expert_model()
+    m = model.experts
+    s1, s2 = m._w1_bf16_shadow, m._w2_bf16_shadow
+    del m.w2._gmoe_bf16_shadow
+    before = _weights(model)
+    new = {k: v + 14 for k, v in before.items()}
+    refresh = m.refresh_bf16_shadows_from_weights
+
+    def reallocate():
+        m._w1_bf16_shadow = None
+        refresh()
+        assert m._w1_bf16_shadow is not s1 and torch.all(m._w1_bf16_shadow == 15)
+
+    monkeypatch.setattr(m, "refresh_bf16_shadows_from_weights", reallocate)
+    monkeypatch.setattr(g, "_refresh_graphs", Mock(side_effect=RuntimeError("late failure")))
+    monkeypatch.setattr(torch.cuda, "stream", lambda stream: g.nullcontext())
+    monkeypatch.setattr(torch.cuda, "synchronize", Mock())
+    monkeypatch.setattr(torch, "autocast", lambda *args, **kwargs: g.nullcontext())
+    copy = torch.ops.aten.copy_.default
+    target = {"shadow": s2, "shadow_retry": s2, "weight": model.gain}.get(restore_error)
+    seen = [0]
+
+    def restore(dst, old):
+        if dst is target:
+            seen[0] += 1
+            if restore_error != "shadow_retry" or seen[0] == 1:
+                raise RuntimeError("restore failed")
+        return copy(dst, old)
+
+    monkeypatch.setattr(torch.ops.aten.copy_, "default", restore)
+    with g._Lease(g._RGBWindows(model)) as lease:
+        state = lease.state
+        state.graph_device = torch.device("cpu")
+        state.capture_stream = Mock()
+        state.graphs[1] = g.SimpleNamespace(refresh=g._RefreshPlan())
+        state._signature = lambda device: tuple(p._version for p in model.parameters())
+        state.graph_signature = state._signature(None)
+        with pytest.raises(RuntimeError, match="late failure") as caught:
+            lease.swap_weights_inplace(new)
+        if restore_error in ("shadow", "weight"):
+            assert str(caught.value.__cause__) == "restore failed"
+            assert seen[0] == 2
+            assert not state.graphs and state.graph_signature is None
+            assert state._corrupt_weights and lease.stats()["graph_invalidations"] == 1
+        else:
+            assert caught.value.__cause__ is None
+            if restore_error == "shadow_retry":
+                assert seen[0] == 2
+            assert state.graphs and state.graph_signature == state._signature(None)
+            assert not state._corrupt_weights and lease.stats()["graph_invalidations"] == 0
+            assert all(torch.equal(before[k], v) for k, v in _weights(model).items())
+        assert m._w1_bf16_shadow is m.w1._gmoe_bf16_shadow is s1
+        assert m._w2_bf16_shadow is s2 and not hasattr(m.w2, "_gmoe_bf16_shadow")
+        assert torch.all(s1 == 1)
+        a, b = m._get_valid_bf16_shadows(m.w1.device, torch.bfloat16)
+        if restore_error == "shadow":
+            assert torch.all(s2 == 16)
+            assert a is b is None
+        else:
+            assert torch.all(s2 == 2)
+            assert a is s1 and b is s2
+
+
+def test_swap_guards_and_stem_reset(upstream):
+    ev, models = upstream
+    model = tiny(models)
+    state_dict = _weights(model)
+    with g.install_pr2i_w24_streaming_eval_accel(model) as lease:
+        state = lease.state
+        for part in (model, model.stem):
+            part.train()
+            with pytest.raises(RuntimeError, match="eval"):
+                lease.swap_weights_inplace(state_dict)
+            model.eval()
+            with part.register_forward_hook(lambda *args: None), pytest.raises(RuntimeError, match="hooks"):
+                lease.swap_weights_inplace(state_dict)
+        with state._lifetime.call(state), pytest.raises(RuntimeError, match="inflight"):
+            lease.swap_weights_inplace(state_dict)
+        with g.belady_stem_cache(ev):
+            video = g.SimpleNamespace(_use_device_frame_ring=False, _use_rgb_stem_cache=True,
+                                      _stem_cache=None, _stem_cache_capacity=64, _pinned_prompt_indices=(0,),
+                                      n_frames=30, chunk_n=1, replay_mem_map=None)
+            cfg = ev.SlidingWindowConfig(window_size=24, img_size=64, mem_policy="spread", stream_spread_v2=True)
+            ad = ev.SlidingWindowStreamingAdapter(model, cfg, device="cpu")
+            ev._StreamingVideoRunner._ensure_video_caches_for_adapter(video, ad)
+            cache = video._stem_cache
+            val = torch.ones(2)
+            cache.put_triplet("rgb", 0, val, val, val)
+            assert cache.has_frame("rgb", 0)
+            state.views.append(object())
+            state.signature = state.weights = state.eager_signature = object()
+            state.eager_filters[1] = state.spatial_filters[1] = object()
+            lease.swap_weights_inplace(state_dict)
+            assert not cache.has_frame("rgb", 0) and not cache.slabs
+            assert not state.views and not state.eager_filters and not state.spatial_filters
+            assert state.signature is state.weights is state.eager_signature is None
+    with pytest.raises(RuntimeError, match="closed"):
+        lease.swap_weights_inplace(state_dict)
+    with pytest.raises(RuntimeError, match="retired"):
+        state.swap_weights_inplace(state_dict)
+
+
+def test_swap_overlap_and_partial_copy_rollback(upstream, monkeypatch):
+    model = _swap_model()
+    model.register_buffer("overlap", torch.zeros(1).expand(3))
+    with g._Lease(g._RGBWindows(model)) as lease:
+        with pytest.raises(RuntimeError, match="overlap"):
+            lease.swap_weights_inplace(_weights(model))
+        del model.overlap
+        before = _weights(model)
+        new = {k: v + 1 for k, v in before.items()}
+        copy = torch.Tensor.copy_
+
+        def fail(t, *args, **kwargs):
+            result = copy(t, *args, **kwargs)
+            if t is model.gain:
+                raise RuntimeError("partial copy")
+            return result
+
+        monkeypatch.setattr(torch.Tensor, "copy_", fail)
+        with pytest.raises(RuntimeError, match="partial"):
+            lease.swap_weights_inplace(new)
+        assert all(torch.equal(before[k], v) for k, v in _weights(model).items())
+
+
+@torch.no_grad()
+def test_swap_refresh_shared_filters_and_rollback(upstream, monkeypatch):
+    from second_opt.vos.hyena_nd import HyenaND3D
+    import threading
+
+    from second_opt.vos.gmoe.layers import RoutedExperts
+
+    model = _swap_model()
+    model.experts = RoutedExperts(2, 8, 16).eval()
+    model.experts.refresh_bf16_shadows_from_weights()
+    shadow = model.experts._w1_bf16_shadow
+    mx = model.mx = HyenaND3D(64, film_mode="none", backend="pytorch",
+                              spatial_temporal_mode="2d_plus_1d_bidir").eval()
+    plans = [g._RefreshPlan(), g._RefreshPlan()]
+    spatial = {}
+    for plan in plans:
+        cache = g._SpatialFilters(mx, spatial, Counter(), plan)
+        with g.patch.object(mx, "_eval_filter_cache", cache):
+            mx(torch.randn(1, 4, 8, 8, 64))
+        assert plan.filters[0][1][:4] == ("2d1d", 4, 8, 8)
+    hw = plans[0].filters[0][2][0]
+    assert hw is plans[1].filters[0][2][0]
+    calls = Counter()
+
+    def khat(k, n):
+        calls["g28c"] += 1
+        return k + n, k - n
+
+    def tc(k, h, w, n):
+        calls["g29"] += 1
+        return k + h, k.sum(0)
+
+    kf = torch.zeros(1)
+    side = {id(kf): object()}
+    provider = g.SimpleNamespace(g28c=g.SimpleNamespace(compute_khat=khat),
+                                 g29=g.SimpleNamespace(build_kf_hat_general=tc, _LOCK=threading.Lock(),
+                                                       _EVAL_KF_TC_SIDE=side),
+                                 cudnn_fp8_sdpa_probe=None)
+    monkeypatch.setattr(g, "_providers", lambda: provider)
+    with torch.inference_mode():
+        g._scaled_linear(model.stem, [], Counter(), plans[0])
+        spectrum = torch.fft.rfft2(hw.float(), s=(144, 144))
+        packed = khat(hw, 144)
+        pair = tc(hw, 7, 7, 128)
+    calls.clear()
+    for plan in plans:
+        plan.exact[hw] = spectrum
+        plan.g28c.append((hw, 144, packed))
+        plan.g29.append((kf, hw, 7, 7, 128, pair))
+    with g._Lease(g._RGBWindows(model)) as lease:
+        state = lease.state
+        state.graphs = {i: g.SimpleNamespace(refresh=p) for i, p in enumerate(plans)}
+        new = _weights(model)
+        new["stem.weight"].mul_(2)
+        new["experts.w1"].mul_(2)
+        new["mx.kernel_gen.out_linear.weight"].mul_(2)
+        tensors = [shadow, *model.parameters(), *model.buffers(),
+                   *(t for p in plans for tree in p.destinations() for t in g._leaves(tree))]
+        ptrs = [t.data_ptr() for t in tensors]
+        before = [t.clone() for t in tensors]
+        with g.patch.object(provider.g29, "build_kf_hat_general", side_effect=RuntimeError("late failure")):
+            with pytest.raises(RuntimeError, match="late failure"):
+                lease.swap_weights_inplace(new)
+        assert all(torch.equal(t.float(), old.float()) if t.dtype == torch.float8_e4m3fn else torch.equal(t, old)
+                   for t, old in zip(tensors, before, strict=True))
+        calls.clear()
+        old_hw = hw.clone()
+        lease.swap_weights_inplace(new)
+        assert calls == {"g28c": 1, "g29": 1} and not side
+        assert model.experts._w1_bf16_shadow is shadow
+        assert torch.equal(shadow, new["experts.w1"].bfloat16())
+        assert not torch.equal(old_hw, hw)
+        assert torch.equal(spectrum, torch.fft.rfft2(hw.float(), s=(144, 144)))
+        assert torch.equal(packed[0], hw + 144) and torch.equal(packed[1], hw - 144)
+        assert torch.equal(pair[0], hw + 7) and torch.equal(pair[1], hw.sum(0))
+        assert all(torch.equal(a.float(), b.float()) for a, b in
+                   zip(plans[0].linear[0][1], g._pack_linear(model.stem), strict=True))
+        assert ptrs == [t.data_ptr() for t in tensors]
+
+
+@pytest.mark.parametrize("mode", ["bf16_exact", "fp8_fast"])
+@pytest.mark.parametrize("size,tta", [(1024, False), (1152, False), (1024, True), (768, False)])
+def test_soup_swap_matches_cold_graphs(soup, mode, size, tta):
+    ev, model = soup
+    g29 = g._providers().g29
+    existing = set(g29._EVAL_KF_TC_SIDE)
+    original = _weights(model)
+    new = dict(original)
+    for name, tensor in original.items():
+        if name.endswith(("kernel_gen.out_linear.weight", "temporal_kernel.out_linear.weight", "experts.w1")):
+            new[name] = tensor * 0.875
+    assert any(new[k] is not v for k, v in original.items())
+    runs = [g._window(ev, model, 8, size, n, tta)[1] for n in ((1, 4) if tta else (1,))]
+    install = g.install_pr2i_w24_streaming_eval_accel
+    try:
+        with install(model, mode=mode, window=8, max_graph_vram_gib=128.) as lease:
+            for run in runs:
+                run()
+            before = lease.stats()
+            assert before["captures"] == (4 if tta else 1)
+            lease.swap_weights_inplace(new)
+            actual = [run() for run in runs]
+            assert lease.stats()["captures"] == before["captures"]
+            assert lease.stats()["graph_invalidations"] == 0
+            assert set(g29._EVAL_KF_TC_SIDE) <= existing
+        with install(model, mode=mode, window=8, max_graph_vram_gib=128.) as cold:
+            for run, result in zip(runs, actual, strict=True):
+                ref = run()
+                g._parity(ref, result)
+                for a, b in zip(ref, result, strict=True):
+                    if a is not None:
+                        assert torch.equal(a.contiguous().view(torch.uint8), b.contiguous().view(torch.uint8))
+            assert cold.stats()["captures"] == before["captures"]
+    finally:
+        with torch.no_grad():
+            for name, dst in (*model.named_parameters(), *model.named_buffers()):
+                dst.copy_(original[name])
+            for module in model.modules():
+                if hasattr(module, "refresh_bf16_shadows_from_weights"):
+                    module.refresh_bf16_shadows_from_weights()
+    assert set(g29._EVAL_KF_TC_SIDE) <= existing
+
+
+@torch.no_grad()
+def test_swap_nvsubq_raw_bundle_and_stream_signature(upstream, monkeypatch):
+    from second_opt.vos.hyena_nd import HyenaND3D
+    from unittest.mock import Mock
+
+    model = _swap_model()
+    mx = model.mx = HyenaND3D(64, film_mode="none", backend="pytorch",
+                              spatial_temporal_mode="2d_plus_1d_bidir").eval()
+    key = ("2d1d", 4, 8, 8, False, False, True, 16, "cpu", None, torch.float32)
+    value = g._build_filter(mx, key, (None, None, ("nvsubq_kf",)))
+    hw, temporal, (_, _, (kf, shortcut, *_)) = value
+    assert shortcut.data_ptr() == mx.shortcut.data_ptr()
+    plan = g._RefreshPlan()
+    plan.filters.append((mx, key, value))
+    plan.record_g29(kf, hw.clone(), temporal.clone())
+    assert plan.g29.pop()[:5] == (kf, hw, 7, 7, 16)
+    monkeypatch.setattr(torch.cuda, "stream", lambda stream: g.nullcontext())
+    monkeypatch.setattr(torch.cuda, "synchronize", Mock())
+    monkeypatch.setattr(torch, "autocast", lambda *a, **kw: g.nullcontext())
+    with g._Lease(g._RGBWindows(model)) as lease:
+        state = lease.state
+        state.capture_stream = Mock()
+        state.graph_device = torch.device("cpu")
+        state._signature = lambda dev: tuple(p._version for p in model.parameters())
+        state.graph_signature = state._signature(None)
+        state.graphs[1] = g.SimpleNamespace(refresh=plan)
+        new = _weights(model)
+        new["mx.kernel_gen.out_linear.weight"].zero_()
+        new["mx.shortcut"].add_(1)
+        old = kf.clone()
+        prior_version = mx.shortcut._version
+        lease.swap_weights_inplace(new)
+        assert state.capture_stream.synchronize.call_count == 2
+        assert state.graph_signature == state._signature(None)
+        assert mx.shortcut._version == prior_version + 1
+        assert not torch.equal(kf, old)
+        assert all(torch.equal(a, b) for a, b in zip(g._leaves(value),
+                                                     g._leaves(g._build_filter(mx, key, value)), strict=True))
+
+
+@pytest.mark.parametrize("reason", ["invalidate_bf16", "invalidate_eval_cache"])
+def test_swap_refreshes_invalidated_shadows_with_resident_graphs(upstream, monkeypatch, reason):
+    from unittest.mock import Mock
+
+    model = _expert_model()
+    m = model.experts
+    s1, s2 = m._w1_bf16_shadow, m._w2_bf16_shadow
+    p1, p2 = s1.data_ptr(), s2.data_ptr()
+    before = _weights(model)
+    new = {k: v + 14 for k, v in before.items()}
+    monkeypatch.setattr(torch.cuda, "stream", lambda stream: g.nullcontext())
+    monkeypatch.setattr(torch.cuda, "synchronize", Mock())
+    monkeypatch.setattr(torch, "autocast", lambda *a, **kw: g.nullcontext())
+
+    with g._Lease(g._RGBWindows(model)) as lease:
+        state = lease.state
+        state.graph_device = torch.device("cpu")
+        state.capture_stream = Mock()
+        state.graphs[1] = g.SimpleNamespace(refresh=g._RefreshPlan())
+        state._signature = lambda dev: tuple(p._version for p in model.parameters())
+        state.graph_signature = state._signature(None)
+
+        if reason == "invalidate_bf16":
+            m.invalidate_bf16_shadows()
+        else:
+            m.invalidate_eval_filter_cache()
+
+        assert not m._bf16_shadow_valid
+        assert m._get_valid_bf16_shadows(m.w1.device, torch.bfloat16) == (None, None)
+
+        # Failed swap (reallocation OR in-place set_() storage swap) rolls back cleanly, restoring
+        # exact original storage address, original values, and invalid flag.
+        real_refresh = m.refresh_bf16_shadows_from_weights
+
+        def reallocate():
+            m._w1_bf16_shadow = None
+            real_refresh()
+
+        def swap_storage():
+            s1.set_(torch.empty_like(s1))
+            real_refresh()
+
+        for fault in (reallocate, swap_storage):
+            with g.patch.object(m, "refresh_bf16_shadows_from_weights", fault):
+                with pytest.raises(RuntimeError, match="shadow storage changed"):
+                    lease.swap_weights_inplace(new)
+            assert all(torch.equal(before[k], v) for k, v in _weights(model).items())
+            assert m._w1_bf16_shadow is s1 and m._w2_bf16_shadow is s2
+            assert s1.data_ptr() == p1 and s2.data_ptr() == p2
+            assert torch.all(s1 == 1) and torch.all(s2 == 2)
+            assert not m._bf16_shadow_valid and not state._corrupt_weights
+
+        # Successful swap refreshes resident captured shadow storage in place with zero invalidations.
+        lease.swap_weights_inplace(new)
+        assert lease.stats()["graph_invalidations"] == 0
+        assert state.graph_signature == state._signature(None)
+        assert m._w1_bf16_shadow is s1 and m._w2_bf16_shadow is s2
+        assert s1.data_ptr() == p1 and s2.data_ptr() == p2
+        assert torch.all(m.w1 == 15) and torch.all(m.w2 == 16)
+        assert torch.all(s1 == 15) and torch.all(s2 == 16)
+        assert m._get_valid_bf16_shadows(m.w1.device, torch.bfloat16) == (s1, s2)
+
+
+@pytest.mark.parametrize("with_graphs", [True, False])
+def test_incomplete_rollback_blocks_replay_until_recovery_swap(upstream, monkeypatch, with_graphs):
+    from unittest.mock import Mock
+
+    model = _expert_model()
+    m = model.experts
+    s1, s2 = m._w1_bf16_shadow, m._w2_bf16_shadow
+    before = _weights(model)
+    new = {k: v + 14 for k, v in before.items()}
+    monkeypatch.setattr(torch.cuda, "stream", lambda stream: g.nullcontext())
+    monkeypatch.setattr(torch.cuda, "synchronize", Mock())
+    monkeypatch.setattr(torch, "autocast", lambda *a, **kw: g.nullcontext())
+
+    copy = torch.ops.aten.copy_.default
+    target = s2 if with_graphs else model.gain
+
+    def fail_before_copy(dst, old):
+        if dst is target:
+            raise RuntimeError("hard restore failure")
+        return copy(dst, old)
+
+    with g._Lease(g._RGBWindows(model)) as lease:
+        state = lease.state
+        if with_graphs:
+            state.graph_device = torch.device("cpu")
+            state.capture_stream = Mock()
+            state.graphs[1] = g.SimpleNamespace(refresh=g._RefreshPlan())
+            state._signature = lambda dev: tuple(p._version for p in model.parameters())
+            state.graph_signature = state._signature(None)
+            fault_ctx = g.patch.object(g, "_refresh_graphs", Mock(side_effect=RuntimeError("late failure")))
+        else:
+            fault_ctx = g.patch.object(m, "refresh_bf16_shadows_from_weights",
+                                       Mock(side_effect=RuntimeError("late failure")))
+
+        with (fault_ctx,
+              g.patch.object(torch.ops.aten.copy_, "default", fail_before_copy),
+              pytest.raises(RuntimeError, match="late failure") as caught):
+            lease.swap_weights_inplace(new)
+        assert str(caught.value.__cause__) == "hard restore failure"
+        assert state._corrupt_weights
+        assert not state.graphs and state.graph_signature is None
+        assert lease.stats()["graph_invalidations"] == (1 if with_graphs else 0)
+        with pytest.raises(RuntimeError, match="corrupted"):
+            state.forward(torch.empty(1), torch.empty(1))
+
+        # A clean subsequent swap overwrites all parameters and clears the corruption flag.
+        lease.swap_weights_inplace(new)
+        assert not state._corrupt_weights
+        assert all(torch.equal(new[k], v) for k, v in _weights(model).items())
+
+
+@pytest.mark.parametrize("fault", ["stream_enter", "keyboard_interrupt", "resize_relocate"])
+def test_swap_rollback_interrupt_stream_and_resize_invalidate_graphs(upstream, monkeypatch, fault):
+    from unittest.mock import Mock
+
+    model = _expert_model()
+    m = model.experts
+    s1, s2 = m._w1_bf16_shadow, m._w2_bf16_shadow
+    p1 = s1.data_ptr()
+    before = _weights(model)
+    new = {k: v + 14 for k, v in before.items()}
+    monkeypatch.setattr(torch.cuda, "synchronize", Mock())
+    monkeypatch.setattr(torch, "autocast", lambda *a, **kw: g.nullcontext())
+
+    stream_calls = [0]
+
+    def guarded_stream(s):
+        stream_calls[0] += 1
+        if fault == "stream_enter" and stream_calls[0] == 3:
+            raise RuntimeError("stream enter failed during rollback")
+        return g.nullcontext()
+
+    monkeypatch.setattr(torch.cuda, "stream", guarded_stream)
+
+    with g._Lease(g._RGBWindows(model)) as lease:
+        state = lease.state
+        state.graph_device = torch.device("cpu")
+        state.capture_stream = Mock()
+        state.graphs[1] = g.SimpleNamespace(refresh=g._RefreshPlan())
+        state.graphs[2] = g.SimpleNamespace(refresh=g._RefreshPlan())
+        state._signature = lambda dev: tuple(p._version for p in model.parameters())
+        state.graph_signature = state._signature(None)
+
+        if fault == "stream_enter":
+            with (g.patch.object(g, "_refresh_graphs", Mock(side_effect=RuntimeError("late failure"))),
+                  pytest.raises(RuntimeError, match="stream enter failed")):
+                lease.swap_weights_inplace(new)
+        elif fault == "keyboard_interrupt":
+            copy = torch.ops.aten.copy_.default
+
+            def interrupt_copy(dst, old):
+                if dst is s2:
+                    raise KeyboardInterrupt("user interrupt")
+                return copy(dst, old)
+
+            with (g.patch.object(g, "_refresh_graphs", Mock(side_effect=RuntimeError("late failure"))),
+                  g.patch.object(torch.ops.aten.copy_, "default", interrupt_copy),
+                  pytest.raises(KeyboardInterrupt, match="user interrupt")):
+                lease.swap_weights_inplace(new)
+        else:
+            orig_shape = tuple(s1.shape)
+
+            def relocate_via_resize():
+                # Grow significantly so CPU allocator relocates the backing buffer, then shrink back.
+                s1.resize_((1 << 18,))
+                s1.resize_(orig_shape)
+                assert s1.data_ptr() != p1
+                s1.copy_(m.w1.data)
+                s2.copy_(m.w2.data)
+                m.mark_bf16_shadows_valid()
+
+            with (g.patch.object(m, "refresh_bf16_shadows_from_weights", relocate_via_resize),
+                  pytest.raises(RuntimeError, match="shadow storage changed") as caught):
+                lease.swap_weights_inplace(new)
+            assert "relocated" in str(caught.value.__cause__)
+
+        assert state._corrupt_weights
+        assert not state.graphs and state.graph_signature is None
+        assert lease.stats()["graph_invalidations"] == 1
+
+    # Corruption persists across lease close and reinstall until a clean recovery swap succeeds.
+    with g._Lease(g._RGBWindows(model)) as reopened:
+        assert reopened.state._corrupt_weights
+        with pytest.raises(RuntimeError, match="corrupted"):
+            reopened.state.forward(torch.empty(1), torch.empty(1))
+        # Recovery failure during _clear_weight_caches keeps corruption quarantined.
+        with (g.patch.object(reopened.state, "_clear_weight_caches", Mock(side_effect=RuntimeError("drain fail"))),
+              pytest.raises(RuntimeError, match="drain fail")):
+            reopened.swap_weights_inplace(new)
+        assert reopened.state._corrupt_weights
+        # Clean recovery swap clears the quarantine.
+        reopened.swap_weights_inplace(new)
+        assert not reopened.state._corrupt_weights
+        assert all(torch.equal(new[k], v) for k, v in _weights(model).items())
+
+
+def test_corrupt_quarantine_persists_across_install_reinstall_on_real_model(upstream, monkeypatch):
+    from unittest.mock import Mock
+
+    _, models = upstream
+    model = tiny(models).eval()
+    before = _weights(model)
+    new = {k: (v + 1 if v.is_floating_point() else v.clone()) for k, v in before.items()}
+    target = next(p for p in model.parameters() if p.is_floating_point() and p.numel())
+    copy = torch.ops.aten.copy_.default
+
+    def fail_before_copy(dst, old):
+        if dst is target:
+            raise RuntimeError("hard weight restore fail")
+        return copy(dst, old)
+
+    with g.install_pr2i_w24_streaming_eval_accel(model) as first:
+        with (g.patch.object(first.state, "_clear_weight_caches", Mock(side_effect=RuntimeError("late fail"))),
+              g.patch.object(torch.ops.aten.copy_, "default", fail_before_copy),
+              pytest.raises(RuntimeError, match="late fail")):
+            first.swap_weights_inplace(new)
+        assert first.state._corrupt_weights
+
+    # Reinstalling a fresh lease on the same model must still block model(...) (eager & compiled) until clean recovery swap.
+    frames = torch.randn(1, 2, 3, 64, 64)
+    pm = torch.ones(1, 1, 64, 64)
+    with g.install_pr2i_w24_streaming_eval_accel(model) as second:
+        assert second.state._corrupt_weights
+        with pytest.raises(RuntimeError, match="corrupted"):
+            model(frames, pm)
+        compiled = torch.compile(model, backend="eager", fullgraph=True)
+        with pytest.raises(RuntimeError, match="corrupted"):
+            compiled(frames, pm)
+        second.swap_weights_inplace(before)
+        assert not second.state._corrupt_weights
+        out = model(frames, pm)
+        assert "mask_logits" in out
+        out_c = compiled(frames, pm)
+        assert "mask_logits" in out_c
+        # Even a previously compiled fullgraph=True model is invalidated and blocked if corruption strikes later.
+        with (g.patch.object(second.state, "_clear_weight_caches", Mock(side_effect=RuntimeError("late fail 2"))),
+              g.patch.object(torch.ops.aten.copy_, "default", fail_before_copy),
+              pytest.raises(RuntimeError, match="late fail 2")):
+            second.swap_weights_inplace(new)
+        with pytest.raises(RuntimeError, match="corrupted"):
+            compiled(frames, pm)
+        second.swap_weights_inplace(before)
+        assert "mask_logits" in compiled(frames, pm)
+
+
+def test_swap_concurrent_lease_close_no_lock_inversion(upstream):
+    """Run 2-thread swap + lease.close() deadlock test in a subprocess with an enforceable timeout."""
+    import os
+    import subprocess
+    import sys
+
+    code = """
+import threading
+import torch
+from gb300_speedup_lab.walnut_h4k4_lab import g63a_pr2i_w24_soup7_streaming_eval_accel_sm103 as g
+
+model = torch.nn.Module()
+model.stem = torch.nn.Linear(4, 2, bias=False).half()
+model.register_buffer("gain", torch.tensor(1.))
+model.eval()
+before = {n: t.detach().clone() for n, t in (*model.named_parameters(), *model.named_buffers())}
+new = {k: v + 1 for k, v in before.items()}
+state = g._RGBWindows(model)
+entered_clear, close_holds_install = threading.Event(), threading.Event()
+real_clear = state._clear_weight_caches
+
+def slow_clear():
+    entered_clear.set()
+    assert close_holds_install.wait(5)
+    real_clear()
+
+state._clear_weight_caches = slow_clear
+errors = []
+with g._Lease(state) as l1, g._Lease(state) as l2:
+    def do_swap():
+        try:
+            l1.swap_weights_inplace(new)
+        except BaseException as exc:
+            errors.append(exc)
+
+    def do_close():
+        try:
+            assert entered_clear.wait(5)
+            with g._INSTALL_LOCK:
+                close_holds_install.set()
+                l2.close()
+        except BaseException as exc:
+            errors.append(exc)
+
+    t1 = threading.Thread(target=do_swap, daemon=True)
+    t2 = threading.Thread(target=do_close, daemon=True)
+    t1.start()
+    t2.start()
+    t1.join(5)
+    t2.join(5)
+    assert not t1.is_alive() and not t2.is_alive(), "deadlock detected"
+    assert not errors, errors
+    assert all(torch.equal(new[k], v) for k, v in (*model.named_parameters(), *model.named_buffers()))
+"""
+    env = dict(os.environ, CUDA_VISIBLE_DEVICES="", PYTHONDONTWRITEBYTECODE="1")
+    proc = subprocess.run([sys.executable, "-c", code], env=env, timeout=15, capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stderr or proc.stdout
+
+
+def test_corrupt_recovery_interrupt_cannot_clear_quarantine(upstream, monkeypatch):
+    """Write-ahead quarantine is active before first copy and stays set across any interrupt."""
+    from unittest.mock import Mock
+
+    model = _swap_model()
+    before = _weights(model)
+    new = {k: v + 2 for k, v in before.items()}
+    state = g._RGBWindows(model)
+    flag = g._corrupt_flag(model)
+    assert flag is state._lifetime._corrupt
+
+    # Verify WAL quarantine is already True before the very first weight copy runs.
+    seen_wal = []
+    real_copy = torch.Tensor.copy_
+
+    def check_wal(t, *args, **kwargs):
+        if t is model.stem.weight:
+            seen_wal.append(flag.corrupt)
+        return real_copy(t, *args, **kwargs)
+
+    with g._Lease(state) as lease:
+        with g.patch.object(torch.Tensor, "copy_", check_wal):
+            lease.swap_weights_inplace(new)
+        assert seen_wal == [True] and not flag.corrupt
+
+        # Interrupt inside _signature during rollback keeps quarantine True and drops graphs.
+        state.graph_device = torch.device("cpu")
+        state.capture_stream = Mock()
+        state.graphs[1] = g.SimpleNamespace(refresh=g._RefreshPlan())
+        sig_calls = [0]
+
+        def interrupt_sig(dev):
+            sig_calls[0] += 1
+            if sig_calls[0] == 2:
+                raise KeyboardInterrupt("sigint in signature")
+            return tuple(p._version for p in model.parameters())
+
+        state._signature = interrupt_sig
+        state.graph_signature = tuple(p._version for p in model.parameters())
+        monkeypatch.setattr(torch.cuda, "stream", lambda s: g.nullcontext())
+        monkeypatch.setattr(torch.cuda, "synchronize", Mock())
+        monkeypatch.setattr(torch, "autocast", lambda *a, **kw: g.nullcontext())
+        with (g.patch.object(g, "_refresh_graphs", Mock(side_effect=RuntimeError("late fail"))),
+              pytest.raises(KeyboardInterrupt, match="sigint in signature")):
+            lease.swap_weights_inplace(before)
+        assert state._corrupt_weights and state._lifetime.corrupt_weights
+        assert not state.graphs and state.graph_signature is None
+
+        # Interrupting a recovery swap inside try: must never release quarantine.
+        with (g.patch.object(state, "_clear_weight_caches", Mock(side_effect=KeyboardInterrupt("sigint"))),
+              pytest.raises(KeyboardInterrupt, match="sigint")):
+            lease.swap_weights_inplace(new)
+        assert state._corrupt_weights and state._lifetime.corrupt_weights
+        # Clean recovery swap clears the single shared flag in else:.
+        lease.swap_weights_inplace(new)
+        assert not state._corrupt_weights and not state._lifetime.corrupt_weights
+
+
+def test_corrupt_flag_handles_non_weakref_unhashable_and_gc(upstream):
+    import gc
+    from types import SimpleNamespace
+
+    # Non-weakrefable stub (like test_run_g63a_eval_vos_streaming's SimpleNamespace) works & shares flag.
+    stub = SimpleNamespace(stem=object())
+    s1 = g._RGBWindows(stub)
+    s2 = g._RGBWindows(stub)
+    assert s1._lifetime._corrupt is s2._lifetime._corrupt
+
+    # Unhashable nn.Module subclass works without invoking __hash__/__eq__ or mutating vars(model), and GCs cleanly.
+    class UnhashableModule(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.stem = torch.nn.Linear(2, 2, bias=False)
+
+        def __eq__(self, other):
+            raise AssertionError("__eq__ must not be called")
+
+        __hash__ = None
+
+    m = UnhashableModule().eval()
+    mid = id(m)
+    before_keys = set(vars(m))
+    f1 = g._corrupt_flag(m)
+    assert g._corrupt_flag(m) is f1
+    assert set(vars(m)) == before_keys
+    assert mid in g._CORRUPT_FLAGS
+    del f1, m
+    gc.collect()
+    assert mid not in g._CORRUPT_FLAGS
+
+
+@pytest.mark.parametrize("bad", ["missing_w1", "missing_w2", "dtype", "noncontig", "overlap", "plan_overlap"])
+def test_swap_rejects_corrupted_captured_shadows_before_mutation(upstream, monkeypatch, bad):
+    from unittest.mock import Mock
+
+    model = _expert_model()
+    m = model.experts
+    plan = g._RefreshPlan()
+    if bad == "plan_overlap":
+        plan.exact[torch.zeros(1)] = m._w1_bf16_shadow.view(-1)[:4]
+    else:
+        m.invalidate_bf16_shadows()
+    if bad == "missing_w1":
+        m._w1_bf16_shadow = None
+    elif bad == "missing_w2":
+        m._w2_bf16_shadow = None
+    elif bad == "dtype":
+        m._w1_bf16_shadow = m._w1_bf16_shadow.half()
+    elif bad == "noncontig":
+        m._w1_bf16_shadow = m._w1_bf16_shadow.transpose(-1, -2).contiguous().transpose(-1, -2)
+        assert not m._w1_bf16_shadow.is_contiguous()
+    elif bad == "overlap":
+        flat = torch.zeros(max(m.w1.numel(), m.w2.numel()), dtype=torch.bfloat16)
+        m._w1_bf16_shadow = flat[:m.w1.numel()].view_as(m.w1)
+        m._w2_bf16_shadow = flat[:m.w2.numel()].view_as(m.w2)
+    s1, s2 = m._w1_bf16_shadow, m._w2_bf16_shadow
+    before = _weights(model)
+    new = {k: v + 14 for k, v in before.items()}
+    monkeypatch.setattr(torch.cuda, "stream", lambda stream: g.nullcontext())
+    monkeypatch.setattr(torch.cuda, "synchronize", Mock())
+
+    with g._Lease(g._RGBWindows(model)) as lease:
+        state = lease.state
+        state.graph_device = torch.device("cpu")
+        state.capture_stream = Mock()
+        state.graphs[1] = g.SimpleNamespace(refresh=plan)
+        state._signature = lambda dev: tuple(p._version for p in model.parameters())
+        state.graph_signature = state._signature(None)
+        with pytest.raises(RuntimeError, match="shadow"):
+            lease.swap_weights_inplace(new)
+        assert all(torch.equal(before[k], v) for k, v in _weights(model).items())
+        assert m._w1_bf16_shadow is s1 and m._w2_bf16_shadow is s2
+        assert m._bf16_shadow_valid == (bad == "plan_overlap")
+
+
+def test_signature_and_pins_track_expert_shadows(upstream, monkeypatch):
+    model = _expert_model()
+    model.blocks = torch.nn.ModuleList()
+    m = model.experts
+    s1, s2 = m._w1_bf16_shadow, m._w2_bf16_shadow
+    pins = []
+    g._pin_runtime_caches(model, pins)
+    assert any(t is s1 for t in pins) and any(t is s2 for t in pins)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda dev: g.SimpleNamespace(cuda_stream=1))
+    state = g._RGBWindows(model)
+    sig0 = state._signature(torch.device("cpu"))
+    m.invalidate_bf16_shadows()
+    assert state._signature(torch.device("cpu")) == sig0
+    m._w1_bf16_shadow = None
+    assert state._signature(torch.device("cpu")) != sig0
+    m._w1_bf16_shadow = s1
+    assert state._signature(torch.device("cpu")) == sig0
+    m._w1_bf16_shadow = s1.half()
+    assert state._signature(torch.device("cpu")) != sig0

@@ -3006,6 +3006,15 @@ def _endpoint_suffix(model, lengths):
         yield eligible
 
 
+def _avg_hflip_endpoint(orig, flipped):
+    """Align only the spatial logits. Occlusion columns retain their object order."""
+    m0, o0 = orig
+    m1, o1 = flipped
+    mask_avg = ((m0.float() + m1.float().flip(-1)) * 0.5).to(dtype=m0.dtype).contiguous()
+    occ_avg = ((o0.float() + o1.float()) * 0.5).to(dtype=o0.dtype).contiguous()
+    return mask_avg, occ_avg
+
+
 def _pair(model, frames, prompt, objects):
     with _endpoint_suffix(model, (8, 16)) as suffix:
         return _prefix_pair(model, frames, prompt, objects, suffix)
@@ -4763,7 +4772,7 @@ class Stage3TrainAccelBridge(g62.CausalEndpointStage3Bridge):
                  q4_occ_weight: float | None = None, q4_empty_max_logit_weight: float | None = None,
                  q4_joint_empty_weight: float | None = None,
                  q4_occ_pos_weight: float | None = None, q4_empty_topk_pixels: int | None = None,
-                 hard_gt_only: bool = False, veto_norm_max: float = _MAX_GRAD_NORM,
+                 teacher_hflip_tta: bool = False, hard_gt_only: bool = False, veto_norm_max: float = _MAX_GRAD_NORM,
                  ema_callback=None, rollout_chunks: _RolloutChunks = 1, teacher_window: int = 16,
                  gdn2_l5_soft_occ_freeze: bool | None = None, qm_absent_null_sink: bool | None = None,
                  gdn2_l5_occ_freeze_init_bias: float | None = None,
@@ -4786,6 +4795,7 @@ class Stage3TrainAccelBridge(g62.CausalEndpointStage3Bridge):
         self.teacher_window = teacher_window
         self._use_fp8_staircase = use_fp8_staircase = _cfg_bool(use_fp8_staircase, "use_fp8_staircase")
         self.unlabeled_kd_gate = unlabeled_kd_gate
+        self.teacher_hflip_tta = _cfg_bool(teacher_hflip_tta, "teacher_hflip_tta")
         self.hard_gt_only = hard_gt_only
         self.veto_norm_max = veto_norm_max
         self.ema_callback = ema_callback
@@ -4916,6 +4926,17 @@ class Stage3TrainAccelBridge(g62.CausalEndpointStage3Bridge):
     hard_gt_only = _config_property("hard_gt_only", _cfg_bool)
     unlabeled_kd_gate = _config_property("unlabeled_kd_gate", _cfg_bool)
     cuda_graph = _config_property("cuda_graph", _cfg_bool)
+
+    @property
+    def teacher_hflip_tta(self):
+        return self._teacher_hflip_tta
+
+    @teacher_hflip_tta.setter
+    def teacher_hflip_tta(self, enabled):
+        # A static rollout records both views. Keep the policy fixed for its lifetime.
+        if hasattr(self, "_teacher_hflip_tta"):
+            raise AttributeError("teacher_hflip_tta is read-only")
+        self._teacher_hflip_tta = enabled
 
     @property
     def use_fp8_staircase(self):
@@ -5382,6 +5403,15 @@ class Stage3TrainAccelBridge(g62.CausalEndpointStage3Bridge):
     @_lease_locked
     @_preserve_teacher_diagnostics
     def _targets(self, frames, prompt, objects):
+        orig = self._targets_single(frames, prompt, objects)
+        if not self.teacher_hflip_tta:
+            return orig
+        # Each replay copies out both endpoints before the next view reuses the plan.
+        flipped = self._targets_single(frames.flip(-1).contiguous(), prompt.flip(-1).contiguous(), objects)
+        self.stats["teacher_hflip_tta_calls"] += 1
+        return tuple(_avg_hflip_endpoint(o, f) for o, f in zip(orig, flipped, strict=True))
+
+    def _targets_single(self, frames, prompt, objects):
         model = self.teacher
         if model.training:
             raise RuntimeError("frozen teacher must stay in eval mode")
@@ -5409,8 +5439,8 @@ class Stage3TrainAccelBridge(g62.CausalEndpointStage3Bridge):
         cap = _teacher_cap(size, frames.size(0))
         if graph and frames.size(0) > cap:
             chunk = math.gcd(cap, frames.size(0))
-            parts = [self._targets(frames[i:i+chunk], prompt[i:i+chunk],
-                                   None if objects is None else objects[i:i+chunk])
+            parts = [self._targets_single(frames[i:i+chunk], prompt[i:i+chunk],
+                                          None if objects is None else objects[i:i+chunk])
                      for i in range(0, frames.size(0), chunk)]
             return tuple(tuple(torch.cat([part[i][j] for part in parts]) for j in (0, 1)) for i in (0, 1))
         plan = None
@@ -5484,20 +5514,31 @@ class Stage3TrainAccelBridge(g62.CausalEndpointStage3Bridge):
         with ((torch.cuda.device(frames.device) if frames.is_cuda else nullcontext()), engines,
               _endpoint_suffix(self.teacher, (8, 16, self.teacher_window)) as suffix):
             cache = {}
-            for i, chunk in enumerate(frames.split(16, dim=1)):
-                # Copy into compact storage so a view of two f2 rows never
-                # retains the other fourteen, even while encoding the next chunk.
-                for key, value in self.teacher.encode_rgb_stem_2d(chunk).items():
-                    if suffix and key == "f2_rgb":
-                        value = value[:, 7::8]
-                    n = value.size(1)
-                    if i == 0:
-                        cache[key] = value.new_empty((value.size(0), n*chunks, *value.shape[2:]))
-                    cache[key][:, i*n:(i+1)*n].copy_(value)
-                    del value
-                self.stats["stem_calls"] += 1
-            targets = [self._window_targets(frames, prompt, objects, i*16, rgb_cache=cache, suffix=suffix)
-                       for i in range(chunks)]
+
+            def run_view(src_frames, src_prompt):
+                for i, chunk in enumerate(src_frames.split(16, dim=1)):
+                    # Copy into compact storage so a view of two f2 rows never
+                    # retains the other fourteen, even while encoding the next chunk.
+                    for key, value in self.teacher.encode_rgb_stem_2d(chunk).items():
+                        if suffix and key == "f2_rgb":
+                            value = value[:, 7::8]
+                        n = value.size(1)
+                        if key not in cache:
+                            cache[key] = value.new_empty((value.size(0), n*chunks, *value.shape[2:]))
+                        cache[key][:, i*n:(i+1)*n].copy_(value)
+                        del value
+                    self.stats["stem_calls"] += 1
+                return [self._window_targets(src_frames, src_prompt, objects, i*16, rgb_cache=cache, suffix=suffix)
+                        for i in range(chunks)]
+
+            # Each window owns its logits. Refill the same stem storage for view two.
+            targets = run_view(frames, prompt)
+            if self.teacher_hflip_tta:
+                flipped = run_view(frames.flip(-1).contiguous(), prompt.flip(-1).contiguous())
+                targets = [[_avg_hflip_endpoint(o, f) for o, f in zip(oc, fc, strict=True)]
+                           for oc, fc in zip(targets, flipped, strict=True)]
+                self.stats["teacher_hflip_tta_calls"] += 1
+            del cache
             self.stats["cached_rollout_steps"] += 1
             return targets
 
@@ -5507,11 +5548,15 @@ class Stage3TrainAccelBridge(g62.CausalEndpointStage3Bridge):
     def _window_targets(self, frames, prompt, objects, start, *, rgb_cache=None, suffix=None):
         if start == 0 and rgb_cache is None:
             return self._targets(frames[:, :16], prompt, objects)
-        if suffix is None:
-            lengths = (self.teacher_window,) if start else (8, 16)
-            with _endpoint_suffix(self.teacher, lengths) as suffix:
-                return self._window_rows(frames, prompt, objects, start, rgb_cache, suffix)
-        return self._window_rows(frames, prompt, objects, start, rgb_cache, suffix)
+        lengths = (self.teacher_window,) if start else (8, 16)
+        with (_endpoint_suffix(self.teacher, lengths) if suffix is None else nullcontext(suffix)) as suffix:
+            orig = self._window_rows(frames, prompt, objects, start, rgb_cache, suffix)
+            if rgb_cache is not None or not self.teacher_hflip_tta:
+                return orig
+            flipped = self._window_rows(frames.flip(-1).contiguous(), prompt.flip(-1).contiguous(),
+                                        objects, start, None, suffix)
+            self.stats["teacher_hflip_tta_calls"] += 1
+            return [_avg_hflip_endpoint(o, f) for o, f in zip(orig, flipped, strict=True)]
 
     def _window_rows(self, frames, prompt, objects, start, rgb_cache, suffix):
         rows = []
@@ -5643,7 +5688,7 @@ class Stage3TrainAccelBridge(g62.CausalEndpointStage3Bridge):
         kd = endpoints.loss
         return g59.Stage3Result(hard + g59.WRITER_WEIGHT * aux + kd, mask, occ, hard, aux, kd, endpoints, tm, to, mid)
 
-    def _rollout(self, batch, backward_scale=None, *, pool=None, pins=None):
+    def _rollout(self, batch, backward_scale=None, *, pool=None, pins=None, precomputed=None):
         if not self.active or self.teacher.training:
             raise RuntimeError("rollout requires an active bridge and frozen teacher")
         self._checked_q4()
@@ -5719,10 +5764,11 @@ class Stage3TrainAccelBridge(g62.CausalEndpointStage3Bridge):
                 self.stats["checkpoint_calls"] += 1
             stack.enter_context(patch.object(raw, "forward", stream))
             hard_only = batch.hard_only(self)
-            fp8 = (not hard_only and self._rollout_fp8(frames) and hasattr(self.teacher, "encode_rgb_stem_2d")
+            online = not hard_only and precomputed is None
+            fp8 = (online and self._rollout_fp8(frames) and hasattr(self.teacher, "encode_rgb_stem_2d")
                    and self._lease._teacher_single_object
                    and getattr(self._window_targets, "__func__", None) is Stage3TrainAccelBridge._window_targets)
-            if not hard_only and not fp8 and isinstance(self._rollout_chunks, tuple):
+            if online and not fp8 and isinstance(self._rollout_chunks, tuple):
                 # G63A already isolates FP8 spectra. Give native BF16 a per-plan
                 # cache too, so a full eight-entry LRU from prior evaluations
                 # cannot invalidate another shape. Install before _student_pool
@@ -5750,7 +5796,7 @@ class Stage3TrainAccelBridge(g62.CausalEndpointStage3Bridge):
             # owner-stream arenas never stack on top of later side-stream arenas.
             active_pool = None if (parallel and not stream.object_streams) else pool
             with self._student_pool(active_pool):
-                cached = self._cached_rollout_targets(frames, prompt, objects, pins) if fp8 else None
+                cached = self._cached_rollout_targets(frames, prompt, objects, pins) if fp8 else precomputed
                 for i in range(chunks):
                     chunk = batch.chunk(i)
                     targets = ()
@@ -5854,7 +5900,8 @@ class Stage3TrainAccelBridge(g62.CausalEndpointStage3Bridge):
         if not self._is_rollout_mode:
             out = _Call(self, targets)(batch)
         else:
-            out = self._rollout(batch)
+            # Precomputed rollouts use the same per-chunk endpoint pairs as the RGB cache.
+            out = self._rollout(batch, precomputed=targets)
         if torch.is_grad_enabled() and self.student.training:
             # A manual caller may issue several forwards before backward.
             # Fold in the previous metrics before replacing the snapshot.
@@ -7056,6 +7103,7 @@ def _student(device, size):
 
 
 def install_g65_stage3_train_accel(teacher, student, *, teacher_mode="bf16_exact",
+                                  teacher_hflip_tta: bool = False,
                                   use_fp8_staircase: bool = False, rollout_chunks: _RolloutChunks = 1,
                                   gdn2_l5_soft_occ_freeze: bool | None = None, qm_absent_null_sink: bool | None = None,
                                   gdn2_l5_occ_freeze_init_bias: float | None = None,
@@ -7071,6 +7119,7 @@ def install_g65_stage3_train_accel(teacher, student, *, teacher_mode="bf16_exact
     with _POLICY_LOCK:
         _check_lease_transition(_raw(student))
     return Stage3TrainAccelBridge(teacher, student, teacher_mode=teacher_mode, rollout_chunks=rollout_chunks,
+                                  teacher_hflip_tta=teacher_hflip_tta,
                                   u1_ref_hw=u1_ref_hw, scale_norm_dustbin=scale_norm_dustbin,
                                   dustbin_ref_tokens=dustbin_ref_tokens,
                                   gdn2_l5_soft_occ_freeze=gdn2_l5_soft_occ_freeze,
@@ -7166,6 +7215,7 @@ def _load_frozen_teacher(checkpoint, device, *, allow_live_repo):
 
 def build_g65_stage3_train_accel_bridge(teacher=None, student=None, *, checkpoint=None, device=None,
                                        size=512, teacher_mode="bf16_exact", use_fp8_staircase: bool = False,
+                                       teacher_hflip_tta: bool = False,
                                        allow_live_repo=True, rollout_chunks: _RolloutChunks = 1, distractor_compete_weight: float = 0.0,
                                        gdn2_l5_soft_occ_freeze: bool | None = None, qm_absent_null_sink: bool | None = None,
                                        gdn2_l5_occ_freeze_init_bias: float | None = None,
@@ -7184,6 +7234,7 @@ def build_g65_stage3_train_accel_bridge(teacher=None, student=None, *, checkpoin
         _verify(allow_live_repo)
         student = _student(next(teacher.parameters()).device, size)
     return install_g65_stage3_train_accel(teacher, student, teacher_mode=teacher_mode,
+                                          teacher_hflip_tta=teacher_hflip_tta,
                                           u1_ref_hw=u1_ref_hw, scale_norm_dustbin=scale_norm_dustbin,
                                           dustbin_ref_tokens=dustbin_ref_tokens,
                                           rollout_chunks=rollout_chunks, gdn2_l5_soft_occ_freeze=gdn2_l5_soft_occ_freeze,
@@ -8802,7 +8853,7 @@ def validate_report():
 _CALIBRATION_DEFAULTS = dict(absent_mask_kl_weight=0., distractor_compete_weight=0.,
                              q4_occ_weight=None, q4_empty_max_logit_weight=None,
                              q4_joint_empty_weight=None, q4_occ_pos_weight=None, q4_empty_topk_pixels=None)
-_ROLLOUT_DEFAULTS = dict(rollout_chunks=1, teacher_window=16,
+_ROLLOUT_DEFAULTS = dict(rollout_chunks=1, teacher_window=16, teacher_hflip_tta=False,
                          gdn2_l5_soft_occ_freeze=None, qm_absent_null_sink=None,
                          gdn2_l5_occ_freeze_init_bias=None, qm_absent_null_sink_lr_scale=None)
 
@@ -8816,6 +8867,8 @@ def _rollout_arguments(parser):
         parser.add_argument(*flags, dest=name, type=int if name == "q4_empty_topk_pixels" else float, default=default)
     parser.add_argument("--rollout-chunks", type=int, choices=(1, 3, 4), default=1)
     parser.add_argument("--teacher-window", type=int, choices=(16, 24), default=16)
+    parser.add_argument("--teacher-hflip-tta", action="store_true", default=False,
+                        help="average teacher logits over the original and horizontally flipped views")
     parser.add_argument("--gdn2-l5-soft-occ-freeze", action=argparse.BooleanOptionalAction, default=None)
     parser.add_argument("--qm-absent-null-sink", action=argparse.BooleanOptionalAction, default=None)
     parser.add_argument("--gdn2-l5-occ-freeze-init-bias", type=float)

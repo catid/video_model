@@ -4236,10 +4236,11 @@ def test_g79_auto_adapter(chunks, size, infer):
         bridge.stats.update(train_replays=2, train_captures=2, rollout_chunks=2*chunks,
                             prefix_calls=4*chunks, stem_calls=2*(2*chunks-1))
         before = dict(train_captures=2)
-        assert g._check_replays(bridge, before, 2)["teacher_chunks"] == chunks
-        bridge.stats["rollout_chunks"] += 1
-        with pytest.raises(RuntimeError, match="rollout"):
-            g._check_replays(bridge, before, 2)
+        with patch.dict(bridge._training_plans, {512: object(), 1024: object()}):
+            assert g._check_replays(bridge, before, 2)["teacher_chunks"] == chunks
+            bridge.stats["rollout_chunks"] += 1
+            with pytest.raises(RuntimeError, match="rollout"):
+                g._check_replays(bridge, before, 2)
 
 
 def test_g79_auto_adapter_requires_unambiguous_geometry():
@@ -4416,3 +4417,106 @@ def _g80_visibility():
     pf.multi_obj_k, pf.training, pf.augment = k, True, True
     pf._mark_vanished(batch, packed, b, t, 8, 16, sc)
     assert batch.target_vanished.nonzero().tolist() == [[0, 7]], batch.target_vanished.nonzero()
+
+
+def test_g81_g65_sha_and_bridge_options():
+    assert g._G65_SHA256 == g.g65._sha(Path(g.g65.__file__))
+    loader = dict(teacher_hflip_tta=True, rollout_chunks=3)
+    assert g._bridge_options(loader)["teacher_hflip_tta"] is True
+    assert loader == {"rollout_chunks": 3}
+
+
+@pytest.mark.parametrize("chunks", [1, 3])
+def test_g81_dual_resolution_replays_require_warmed_resident_plans(chunks):
+    plans = {size: SimpleNamespace(inputs=(torch.empty(1, size),)) for size in (512, 1024)}
+    before = dict(train_captures=2, train_replays=4, captures=2 if chunks == 1 else 0, replays=4)
+    stats = dict(before, train_replays=6, replays=6 if chunks == 1 else 4, stair_fallback=0,
+                 rollout_chunks=2*chunks, prefix_calls=4*chunks, stem_calls=2*(2*chunks-1))
+    bridge = SimpleNamespace(stats=stats, accelerated=True, rollout_chunks=chunks, _rollout_graph=True,
+                             hard_gt_only=False, _training_plan=plans[1024], _training_plans=plans,
+                             _max_graph_shapes=2)
+    assert g._check_replays(bridge, before, 2)["graph_replays"] == 2
+    with patch.dict(stats, train_captures=3), pytest.raises(RuntimeError, match="replays?"):
+        g._check_replays(bridge, before, 2)
+    with patch.dict(before, train_captures=0), patch.dict(stats, train_captures=0), pytest.raises(RuntimeError):
+        g._check_replays(bridge, before, 2)
+    if chunks == 1:
+        with patch.dict(stats, captures=3), pytest.raises(RuntimeError, match="static replay"):
+            g._check_replays(bridge, before, 2)
+    with patch.object(bridge, "_max_graph_shapes", 1), pytest.raises(RuntimeError):
+        g._check_replays(bridge, before, 2)
+    with patch.dict(plans, clear=True), pytest.raises(RuntimeError):
+        g._check_replays(bridge, before, 2)
+
+
+@pytest.mark.parametrize("size,batch,chunk", [(512, 3, 3), (1024, 2, 2), (1024, 4, 1), (512, 6, 2)])
+@pytest.mark.parametrize("enabled", [False, True])
+def test_g81_teacher_replays_and_shared_view_final_shard(size, batch, chunk, enabled):
+    # Only the width selects the teacher cap. Keep CPU fixtures one row high.
+    x = torch.arange(batch*size, dtype=torch.float32).view(batch, 1, 1, 1, size).expand(-1, 16, 3, -1, -1)
+    p = torch.zeros(batch, 1, 1, size)
+    p[1:, 0, 0, 0] = 1
+    view = g.Stage3View(x, p, torch.zeros(batch, 16, 1, 1, size))
+    before = dict(train_captures=1, captures=1, train_replays=1, replays=2)
+    shards = batch // chunk
+    expected = 2 * shards * (1 + enabled)
+    stats = dict(before, train_replays=3, replays=2+expected, stair_fallback=0)
+    bridge = SimpleNamespace(stats=stats, rollout_chunks=1, accelerated=True, teacher_hflip_tta=enabled,
+                             hard_gt_only=False, _training_plan=SimpleNamespace(inputs=view),
+                             _prepare_chunk=g.g65._prepare_chunk)
+    report = g._check_replays(bridge, before, 2)
+    assert report["teacher_chunks"] == shards and report["teacher_replays"] == expected
+    x, p, obj, _ = view.prepare(bridge)
+    if enabled:
+        x, p = x.flip(-1), p.flip(-1)
+    bridge._plan = SimpleNamespace(inputs=(x[-chunk:], p[-chunk:], obj[-chunk:]))
+    assert g._shared_view_delta(bridge, view) == 0
+    if shards > 1:
+        bridge._plan.inputs = (x[:chunk], p[:chunk], obj[:chunk])
+        with pytest.raises(RuntimeError, match="views differ"):
+            g._shared_view_delta(bridge, view)
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+@pytest.mark.parametrize("hard", [False, True])
+def test_g81_single_replays_and_last_view(enabled, hard):
+    x, p, y = g.g65.g62.procedural_batch(1, 64, 2)
+    view = g.Stage3View(x, p, y)
+    before = dict(train_captures=1, train_replays=2, replays=4)
+    steps = 3
+    expected = 0 if hard else steps*(1 + enabled)
+    stats = dict(before, train_replays=2+steps, captures=int(not hard), replays=4+expected, stair_fallback=0)
+    bridge = SimpleNamespace(stats=stats, rollout_chunks=1, accelerated=True, teacher_hflip_tta=enabled,
+                             hard_gt_only=hard, _training_plan=SimpleNamespace(inputs=view),
+                             _prepare_chunk=g.g65._prepare_chunk)
+    report = g._check_replays(bridge, before, steps)
+    assert report["teacher_replays"] == expected and report["graph_replays"] == steps
+    assert report["teacher_chunks"] == int(not hard)
+    with patch.dict(stats, replays=stats["replays"]+1), pytest.raises(RuntimeError, match="teacher replays"):
+        g._check_replays(bridge, before, steps)
+    x, p, obj, _ = view.prepare(bridge)
+    bridge._plan = SimpleNamespace(inputs=(x.flip(-1), p.flip(-1), obj) if enabled else (x, p, obj))
+    assert g._shared_view_delta(bridge, view) == 0
+    if not hard:
+        bridge._plan.inputs = (x, p, obj) if enabled else (x.flip(-1), p.flip(-1), obj)
+        with pytest.raises(RuntimeError, match="views differ"):
+            g._shared_view_delta(bridge, view)
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+@pytest.mark.parametrize("cached", [False, True])
+def test_g81_rollout_replays(enabled, cached):
+    steps, chunks = 2, 3
+    before = dict(train_captures=1, train_replays=3, stem_calls=15, prefix_calls=18, rollout_chunks=9)
+    views = steps*(1 + enabled)
+    stats = dict(before, train_replays=3+steps, rollout_chunks=9+steps*chunks, stair_fallback=0,
+                 stem_calls=15+(chunks if cached else 2*chunks-1)*views, prefix_calls=18+2*chunks*views)
+    plan = SimpleNamespace(chunks=chunks, counts={"cached_rollout_steps": int(cached)})
+    bridge = SimpleNamespace(stats=stats, rollout_chunks=chunks, teacher_hflip_tta=enabled, hard_gt_only=False,
+                             _rollout_graph=True, _training_plan=plan)
+    report = g._check_replays(bridge, before, steps)
+    assert report["graph_replays"] == steps and report["teacher_replays"] == chunks*views
+    assert report["teacher_chunks"] == chunks
+    for key in ("stem_calls", "prefix_calls"):
+        with patch.dict(stats, {key: stats[key]-1}), pytest.raises(RuntimeError, match="teacher calls"):
+            g._check_replays(bridge, before, steps)

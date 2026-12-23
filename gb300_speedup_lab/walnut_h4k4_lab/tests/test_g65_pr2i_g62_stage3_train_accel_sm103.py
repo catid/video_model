@@ -11496,3 +11496,288 @@ def test_g80_k3_dual_resolution_residency(policy, shapes, simulated_capture):
         b._select_graph(b._training_signature(third))
         assert b._lookup_graph(b._training_signature(layout(*shapes[0]))) is None
         assert b._lookup_graph(b._training_signature(layout(*shapes[1]))).training is plans[shapes[1]]
+
+
+class _G81Teacher(_RolloutTeacher):
+    """Left-edge RGB and prompt samples make both outputs orientation dependent."""
+
+    def encode_rgb_stem_2d(self, x):
+        return {"f2_rgb": x[:, :, :1], "rgb": x[:, :, 1:2, :1, :1]}
+
+    def forward(self, x, prompt, *, query_only_last_n, cached_rgb_stem=None):
+        assert not torch.is_grad_enabled() and query_only_last_n == 1
+        self.calls.append((x, prompt))
+        if cached_rgb_stem is not None:
+            assert torch.equal(cached_rgb_stem["f2_rgb"], x[:, -1:, :1])
+            assert torch.equal(cached_rgb_stem["rgb"], x[:, :, 1:2, :1, :1])
+        mask = x[:, -1:, :1] + prompt[:, None] * 3 + x[:, :1, 1:2, :, :1]
+        return dict(mask_logits=mask, occ_logits=mask[..., 0, 0])
+
+
+def _g81_average(orig, flipped):
+    return [((m + fm.flip(-1)) / 2, (o + fo) / 2)
+            for (m, o), (fm, fo) in zip(orig, flipped, strict=True)]
+
+
+def _g81_rows(bridge, x, p, valid):
+    return [row for chunk in bridge._cached_rollout_targets(x, p, valid, pins=None) for row in chunk]
+
+
+@pytest.mark.parametrize("bad", [1, "true", None])
+def test_g81_strict_config(bad):
+    with pytest.raises(TypeError, match="teacher_hflip_tta"):
+        g.build_g65_stage3_train_accel_bridge(ProbeTeacher(), tiny(), teacher_hflip_tta=bad)
+
+
+def test_g81_cli():
+    parser = g.argparse.ArgumentParser()
+    parser.set_defaults(bench=True)
+    g._rollout_arguments(parser)
+    args = parser.parse_args([])
+    assert args.teacher_hflip_tta is False and g._rollout_options(parser, args) == {}
+    args = parser.parse_args(["--teacher-hflip-tta"])
+    assert g._rollout_options(parser, args) == {"teacher_hflip_tta": True}
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+def test_g81_endpoint_dtype_and_layout(dtype):
+    # Half-precision addition before scaling would overflow.
+    m = torch.full((1, 3, 4, 5), 60000., dtype=dtype).transpose(-1, -2)
+    o = torch.tensor([[60000., -60000., 7.]], dtype=dtype)
+    fm = m.clone()
+    fm[..., 0] = 0
+    mask, occ = g._avg_hflip_endpoint((m, o), (fm, o))
+    assert mask.is_contiguous() and occ.is_contiguous()
+    torch.testing.assert_close(mask, ((m.float() + fm.float().flip(-1)) / 2).to(dtype), rtol=0, atol=0)
+    torch.testing.assert_close(occ, o, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("chunks,k", [(1, 1), (1, 2), (1, 3), (3, 2), (3, 3)])
+def test_g81_eager_hflip_parity(chunks, k):
+    x = torch.randn(1, 16*chunks, 3, 8, 12)
+    p = torch.rand(1, k, 8, 12)
+    valid = torch.tensor([[True, True, False]])[:, :k]
+    p[:, 2:] = 0
+    teacher = _G81Teacher()
+    with g.install_g65_stage3_train_accel(teacher, tiny(), rollout_chunks=chunks) as b:
+        assert b.teacher_hflip_tta is False
+        with pytest.raises(AttributeError, match="teacher_hflip_tta"):
+            b.teacher_hflip_tta = True
+        orig = _g81_rows(b, x, p, valid)
+        assert len(teacher.calls) == 2*chunks and "teacher_hflip_tta_calls" not in b.stats
+        flipped = _g81_rows(b, x.flip(-1), p.flip(-1), valid)
+    expected = _g81_average(orig, flipped)
+    for (m, o), (avg_m, avg_o) in zip(orig, expected, strict=True):
+        assert not torch.equal(m, avg_m) and not torch.equal(o, avg_o)
+    for enabled in (False, True):
+        teacher.calls.clear()
+        with g.build_g65_stage3_train_accel_bridge(teacher, tiny(), rollout_chunks=chunks,
+                                                   teacher_hflip_tta=enabled) as b:
+            actual = _g81_rows(b, x, p, valid)
+            torch.testing.assert_close(actual, expected if enabled else orig, atol=0, rtol=0)
+            assert len(teacher.calls) == b.stats["prefix_calls"] == 2*chunks*(1 + enabled)
+            assert b.stats["stem_calls"] == (2*chunks-1)*(1 + enabled)
+            assert b.stats["teacher_hflip_tta_calls"] == chunks*enabled
+
+
+@pytest.mark.parametrize("chunks", [1, 3])
+def test_g81_multi_object_teacher(chunks, g79_cpu_convolutions):
+    from second_opt.vos.models import CorrHyena4DV3
+
+    teacher = CorrHyena4DV3(replace(tiny(False).config, use_multi_obj_idbank=True, multi_obj_k_train=3,
+                                    num_registers=4, delta_num_anchors=4))
+    x = torch.randn(1, 16*chunks, 3, 64, 64)
+    p = torch.zeros(1, 3, 64, 64)
+    p[:, 0, 12:36, 16:40] = 1
+    p[:, 1, 32:48, 40:56] = 1
+    valid = torch.tensor([[True, True, False]])
+    with g.install_g65_stage3_train_accel(teacher, tiny(), rollout_chunks=chunks) as b:
+        assert not b._lease._teacher_single_object
+        expected = _g81_average(_g81_rows(b, x, p, valid), _g81_rows(b, x.flip(-1), p.flip(-1), valid))
+    with g.install_g65_stage3_train_accel(teacher, tiny(), rollout_chunks=chunks, teacher_hflip_tta=True) as b, \
+            patch.object(b, "_teacher_endpoint", wraps=b._teacher_endpoint) as endpoint:
+        actual = _g81_rows(b, x, p, valid)
+        torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+        assert endpoint.call_count == 4*chunks and b.stats["teacher_hflip_tta_calls"] == chunks
+        assert all(call.kwargs["valid_objects"] is valid for call in endpoint.call_args_list)
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_g81_fp8_cache_reused_across_views(enabled):
+    x = torch.randn(1, 48, 3, 8, 12)
+    p = torch.rand(1, 2, 8, 12)
+    valid = torch.ones(1, 2, dtype=torch.bool)
+    with g.install_g65_stage3_train_accel(_G81Teacher(), tiny(), rollout_chunks=3, teacher_window=24) as ref:
+        expected = _g81_rows(ref, x, p, valid)
+        if enabled:
+            expected = _g81_average(expected, _g81_rows(ref, x.flip(-1), p.flip(-1), valid))
+    with (g.install_g65_stage3_train_accel(_G81Teacher(), tiny(), teacher_mode="fp8_fast", rollout_chunks=3,
+                                           teacher_window=24, teacher_hflip_tta=enabled) as b,
+          patch.object(b, "_rollout_fp8", return_value=True),
+          patch.object(g.g63a, "_engines") as engines,
+          patch.object(g, "_endpoint_suffix", wraps=g._endpoint_suffix) as suffix):
+        buffers = []
+        window = b._window_targets
+
+        def record(*args, rgb_cache, **kwargs):
+            buffers.append(tuple(rgb_cache.values()))
+            return window(*args, rgb_cache=rgb_cache, **kwargs)
+
+        with patch.object(b, "_window_targets", record):
+            actual = _g81_rows(b, x, p, valid)
+        torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+        engines.assert_called_once()
+        suffix.assert_called_once()
+        assert b.stats["cached_rollout_steps"] == 1 and b.stats["teacher_hflip_tta_calls"] == int(enabled)
+        assert b.stats["stem_calls"] == len(buffers) == 3*(1 + enabled)
+        assert b.stats["prefix_calls"] == 6*(1 + enabled)
+        assert all(x is y for current in buffers for x, y in zip(current, buffers[0], strict=True))
+
+
+@pytest.mark.parametrize("chunks", [1, 3])
+@pytest.mark.parametrize("hard", [False, True])
+@torch.no_grad()
+def test_g81_teacher_bypass(chunks, hard):
+    x, p, y = _g79_batch(64, chunks, k=1)[:3]
+    teacher = _G81Teacher()
+    rows = [(torch.full_like(p.float(), i+1), torch.full(p.shape[:2], -1.-i)) for i in range(2*chunks)]
+    targets = rows if chunks == 1 else [rows[i:i+2] for i in range(0, len(rows), 2)]
+    with g.install_g65_stage3_train_accel(teacher, tiny(), rollout_chunks=chunks, hard_gt_only=hard,
+                                         teacher_hflip_tta=True) as b:
+        out = b(x, p, target_masks=y, targets=None if hard else targets)
+        assert not teacher.calls and not b.stats["stem_calls"] and not b.stats["teacher_hflip_tta_calls"]
+        assert torch.isfinite(out.loss)
+        if hard:
+            assert out.kd_loss == 0
+        else:
+            for name, values in zip(g._LOGITS, zip(*rows, strict=True), strict=True):
+                torch.testing.assert_close(getattr(out, name), torch.stack(values, 1), atol=0, rtol=0)
+
+
+def _sm103_available():
+    return (_GPU and os.environ.get("CUDA_VISIBLE_DEVICES") == "1"
+            and os.environ.get("CUDA_DEVICE_ORDER") == "PCI_BUS_ID" and g._sm103(torch.device("cuda", 0)))
+
+
+@torch.no_grad()
+def _g81_eager_gpu_view(bridge, x, p, valid):
+    """Match capture's convolution packing and FFT kernels without recording a graph."""
+    from collections import defaultdict
+
+    size = x.size(-1)
+    single = bridge.rollout_chunks == 1
+    teacher = bridge.teacher
+    if single:
+        teacher = g.g63b._pack_convolutions(g._private_plan_model(teacher))
+    pins, counts = [], defaultdict(int)
+    with ExitStack() as stack:
+        stack.callback(g._release_rollout_pins, pins)
+        stack.enter_context(g.g63a._preserve_teacher_diagnostics(teacher))
+        if bridge.teacher_mode == "bf16_exact":
+            stack.enter_context(g._native_teacher_fft())
+        if single or bridge.teacher_mode == "fp8_fast":
+            # eager_cache selects the same G29 consumer as capture at 1024.
+            stack.enter_context(g.g63a._engines(teacher, size, g.g63a._MODES[bridge.teacher_mode],
+                                               pins, counts, eager_cache={}))
+        if single:
+            rows = list(g._pair(teacher, x, p, valid))
+        elif bridge.teacher_mode == "fp8_fast":
+            cache = {}
+            for clip in x.split(16, dim=1):
+                for key, value in teacher.encode_rgb_stem_2d(clip).items():
+                    cache.setdefault(key, []).append(value[:, 7::8].clone() if key == "f2_rgb" else value)
+            cache = {key: torch.cat(parts, 1) for key, parts in cache.items()}
+            rows = [row for start in range(0, x.size(1), 16)
+                    for row in bridge._window_rows(x, p, valid, start, cache, True)]
+        else:
+            rows = list(g._pair(teacher, x[:, :16], p, valid))
+            for start in range(16, x.size(1), 16):
+                rows.extend(bridge._window_rows(x, p, valid, start, None, True))
+        if bridge.teacher_mode == "fp8_fast":
+            assert counts["g29_fft"] > 0
+        return rows
+
+
+@pytest.mark.skipif(not _sm103_available(), reason="guarded SM103 GPU1 required")
+@pytest.mark.parametrize("precision", ["bf16_exact", "fp8_fast"])
+@pytest.mark.parametrize("chunks", [1, 3])
+def test_g81_sm103_hflip_replay(precision, chunks):
+    device, _ = g._gpu1()
+    baseline = _g79_side()
+    size = 1024 if precision == "fp8_fast" else 512
+    teacher = g.g62.load_pr2i_frozen_soup_teacher(g.SOUP7, device)
+    batch = _g79_batch(size, chunks, device)
+    with g._make(teacher, size, precision, False, student_ckpt=g._S2_STUDENT,
+                 rollout_chunks=chunks, teacher_hflip_tta=True) as b:
+        x, p, valid, _ = batch.prepare(b)
+        with torch.autocast("cuda", dtype=torch.bfloat16, cache_enabled=False):
+            orig = _g81_eager_gpu_view(b, x, p, valid)
+            flipped = _g81_eager_gpu_view(b, x.flip(-1).contiguous(), p.flip(-1).contiguous(), valid)
+            expected = _g81_average(orig, flipped)
+        assert _g79_side() == baseline
+        if chunks == 1:
+            with torch.autocast("cuda", dtype=torch.bfloat16, cache_enabled=False):
+                b._targets(x.roll(1, -1), p, valid)
+                plan = b._manual.teacher
+                actual = list(b._targets(x, p, valid))
+            assert b._manual.teacher is plan and b.stats["captures"] == 1
+            assert b.stats["replays"] == 4 and b.stats["teacher_hflip_tta_calls"] == 2
+        else:
+            opt = b.make_optimizer()
+            actual = []
+            loss = b._chunk_loss
+
+            def observe(chunk, mask, occ, features, targets, *args, **kwargs):
+                if torch.cuda.is_current_stream_capturing():
+                    actual.extend(tuple(t.clone() for t in row) for row in targets)
+                return loss(chunk, mask, occ, features, targets, *args, **kwargs)
+
+            with patch.object(b, "_chunk_loss", observe):
+                shifted = x.roll(1, -1)
+                for _ in range(g._SINGLE_WARMUP + 1):
+                    b.train_step(shifted, p, target_masks=batch.target_masks, optimizer=opt)
+                plan = b._training_plan
+                row = b.train_step(x, p, target_masks=batch.target_masks, optimizer=opt)
+            assert not row["step_vetoed"] and isinstance(plan, g._StaticRollout)
+            assert b._training_plan is plan and b.stats["train_captures"] == 1 and b.stats["train_replays"] == 2
+            assert plan.counts["teacher_hflip_tta_calls"] == (1 if precision == "fp8_fast" else chunks)
+        if precision == "fp8_fast":
+            assert b.stats["g29_fft"] > 0 and _g79_side() - baseline
+        torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+    assert not plan.pins and _g79_side() == baseline
+
+
+def test_g81_split_batch_reuses_single_plan(simulated_capture):
+    # Force a cap of one on CPU. Return the same buffers on every replay so
+    # missing copy-outs and a second application of TTA inside recursion both fail.
+    x = torch.randn(2, 1, 1, 1, 512).expand(2, 16, 3, 512, 512)
+    p = torch.rand(2, 1, 512, 512)
+    valid = torch.ones(2, 1, dtype=torch.bool)
+    mask, occ = torch.empty_like(p[:1]), torch.empty(1, 1)
+
+    def replay(inputs):
+        rgb, prompt, objects = inputs
+        assert objects.shape == (1, 1)
+        mask.copy_(rgb[:, -1, :1] + prompt)
+        occ.copy_(mask[..., 0, 0])
+        return ((mask, occ), (mask, occ))
+
+    with (g.install_g65_stage3_train_accel(_G81Teacher(), tiny(), teacher_hflip_tta=True) as b,
+          patch.object(g, "_teacher_cap", return_value=1),
+          patch.object(g, "_teacher_engines_eligible", return_value=True),
+          patch.object(torch, "is_autocast_enabled", return_value=True),
+          patch.object(torch, "get_autocast_dtype", return_value=torch.bfloat16),
+          patch.object(torch.cuda, "device"), patch.object(b, "_module_signature", return_value=()),
+          patch.object(g.g63a._RGBWindows, "_signature", return_value=()),
+          patch.object(g, "_Plan") as plan):
+        b.accelerated = b.cuda_graph = True
+        b._window = None
+        plan.return_value.calls = {}
+        plan.return_value.replay.side_effect = replay
+        actual = b._targets(x, p, valid)
+        plan.assert_called_once()
+        assert b.stats["captures"] == b.stats["teacher_hflip_tta_calls"] == 1
+        assert b.stats["replays"] == plan.return_value.replay.call_count == 4
+        expected = x[:, -1, :1] + p
+        corners = (expected[..., 0, 0] + expected[..., 0, -1]) / 2
+        torch.testing.assert_close(actual, ((expected, corners),)*2, atol=0, rtol=0)

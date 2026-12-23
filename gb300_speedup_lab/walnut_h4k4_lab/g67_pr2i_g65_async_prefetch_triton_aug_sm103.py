@@ -72,7 +72,7 @@ _SRC = _ROOT / "cache/walnut_pr2k_src/src"
 BENCH_JSON = _ROOT / "walnut_h4k4_runs/g67_pr2i_g65_async_prefetch_triton_aug_gb300_bench.json"
 _WAVE = "G67-PR2I-G65-AsyncPrefetch-TritonAug-SM103"
 _VERSION = "v6"
-_G65_SHA256 = "f0211757a887703209fb12bb467e7413842f045e8da3012cb153143207cb2dd5"
+_G65_SHA256 = "462218dfeaed9a20d7935f8d9a5195291ac47806f76fa09497115b0337ed374b"
 _COMMIT = "b920b5e87d2b0d5c9c77d8aea907c2b636063322"
 _SEED = 6701
 _CASES = ((512, 12), (1024, 4))
@@ -2401,12 +2401,26 @@ def _step_metrics(bridge, row):
     return metrics
 
 
+def _stable_train_captures(bridge, before, stats):
+    # Capture counters are cumulative across all warmed graph shapes.
+    captures = stats.get("train_captures", 0)
+    plans = getattr(bridge, "_training_plans", None)
+    return (captures >= 1 and captures == before.get("train_captures")
+            and (plans is None or 1 <= len(plans) <= getattr(bridge, "_max_graph_shapes", len(plans))))
+
+
+def _teacher_chunk_size(size, batch):
+    cap = g65._teacher_cap(size, batch)
+    return math.gcd(cap, batch) if batch > cap else batch
+
+
 def _check_replays(bridge, before, count):
     stats = {key: int(value) for key, value in bridge.stats.items()}
     if hasattr(bridge, "staircase_stats"):
         stats.update(bridge.staircase_stats())
     if stats.get("vetoed_steps", 0) or getattr(bridge, "step_vetoed", False):
         raise RuntimeError("training update vetoed")
+    views = 2 if getattr(bridge, "teacher_hflip_tta", False) else 1
     expected = getattr(bridge, "rollout_chunks", 1)
     if expected != 1:
         # Each measured loader has a single length, even on a dual-length bridge.
@@ -2421,7 +2435,7 @@ def _check_replays(bridge, before, count):
         if total != count * chunks:
             raise RuntimeError("missing rollout steps")
         replays = stats.get("train_replays", 0) - before.get("train_replays", 0)
-        teacher_steps = 0 if bridge.hard_gt_only else count
+        teacher_steps = 0 if bridge.hard_gt_only else count * views
         prefixes = stats.get("prefix_calls", 0) - before.get("prefix_calls", 0)
         stems = stats.get("stem_calls", 0) - before.get("stem_calls", 0)
         if getattr(bridge, "_rollout_graph", False):
@@ -2435,9 +2449,7 @@ def _check_replays(bridge, before, count):
             else:
                 cached = getattr(bridge, "teacher_mode", getattr(bridge, "teacher_precision", None)) == "fp8_fast"
             expected_stems = (chunks if cached else 2*chunks-1) * teacher_steps
-            captures = before.get("train_captures", 0)
-            if (replays != count or captures < 1 or stats.get("train_captures") != captures
-                    or (not isinstance(expected, tuple) and captures != 1)
+            if (replays != count or not _stable_train_captures(bridge, before, stats)
                     or prefixes != 2*chunks*teacher_steps or stems != expected_stems):
                 raise RuntimeError("missing rollout graph replays or teacher calls")
         g65._check_staircase(stats)
@@ -2447,14 +2459,15 @@ def _check_replays(bridge, before, count):
     replays = stats["train_replays"] - before["train_replays"]
     hard_only = getattr(bridge, "hard_gt_only", False)
     teacher_replays = stats.get("replays", 0) - before.get("replays", 0)
-    if (not bridge.accelerated or bridge._training_plan is None or stats["train_captures"] != before["train_captures"]
-            or stats["train_captures"] != 1 or stats.get("captures", 0) != int(not hard_only) or replays != count):
+    teacher_captures = 0 if hard_only else before.get("captures", 1)
+    if (not bridge.accelerated or bridge._training_plan is None or not _stable_train_captures(bridge, before, stats)
+            or (not hard_only and teacher_captures < 1) or stats.get("captures", 0) != teacher_captures
+            or replays != count):
         raise RuntimeError(f"missing static replay {before} -> {dict(stats)}")
     x = bridge._training_plan.inputs[0]
-    cap = g65._teacher_cap(x.size(-1), x.size(0))
-    chunks = 0 if hard_only else x.size(0) // math.gcd(x.size(0), cap)
-    if teacher_replays != chunks * count:
-        raise RuntimeError(f"expected {chunks} frozen teacher replays per update, got {teacher_replays}/{count}")
+    chunks = 0 if hard_only else x.size(0) // _teacher_chunk_size(x.size(-1), x.size(0))
+    if teacher_replays != chunks * views * count:
+        raise RuntimeError(f"expected {chunks * views} frozen teacher replays per update, got {teacher_replays}/{count}")
     engines = stats
     g65._check_staircase(engines)
     return dict(graph_replays=replays, replay_fraction=replays / count, teacher_chunks=chunks,
@@ -2471,7 +2484,14 @@ def _shared_view_delta(bridge, view):
     if fixed.hard_only(bridge) or bridge.rollout_chunks != 1:
         return 0.
     x, p, obj, _ = fixed.prepare(bridge)
-    pair = zip((x, p, obj), bridge._plan.inputs, strict=True)
+    # G65 reuses the teacher plan for every shard of each view.
+    chunk = _teacher_chunk_size(x.size(-1), x.size(0))
+    x, p, obj = x[-chunk:], p[-chunk:], obj[-chunk:]
+    if getattr(bridge, "teacher_hflip_tta", False):
+        x, p = x.flip(-1), p.flip(-1)
+    pair = tuple(zip((x, p, obj), bridge._plan.inputs, strict=True))
+    if any(a.shape != b.shape for a, b in pair):
+        raise RuntimeError("teacher and student views differ in shape")
     delta = max((a.float() - b.float()).abs().amax().item() for a, b in pair)
     if delta != 0:
         raise RuntimeError("teacher and student views differ")
@@ -3073,7 +3093,7 @@ def _validate_replays(row, size, mbs, binding, *, ddp=False, frames=16):
                  and engines["rollout_chunks"] == chunks * (warmup + iters)
                  and 0 < row["peak_vram_gib"] <= 210, "invalid rollout counts or memory")
         return
-    chunks = mbs // math.gcd(mbs, g65._teacher_cap(size, mbs))
+    chunks = mbs // _teacher_chunk_size(size, mbs)
     # Warmup includes one training replay. The DDP parity reference in
     # _smoke also runs the teacher once without replaying the train graph.
     teacher_steps = warmup + iters + int(ddp)

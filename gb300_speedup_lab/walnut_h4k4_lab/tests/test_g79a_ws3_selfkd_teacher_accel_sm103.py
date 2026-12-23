@@ -416,8 +416,49 @@ def test_g80a_id_bank_eval_and_dependencies(k3_teacher, monkeypatch):
     assert g._dependency_signature(h) != baseline
 
 
-def _k3_input_views(batch):
-    return torch.empty(1).expand(batch, 24, 3, 1024, 1024), torch.empty(1).expand(batch, 3, 1024, 1024)
+def _k3_input_views(batch, t=24):
+    return torch.empty(1).expand(batch, t, 3, 1024, 1024), torch.empty(1).expand(batch, 3, 1024, 1024)
+
+
+@pytest.mark.parametrize("batch,t,graph,cap,step", [
+    (1, 32, False, "auto", 1),
+    (2, 24, False, "auto", 2), (2, 24, False, 1, 1),
+    (2, 24, True, "auto", 1), (2, 24, True, 1, 1),
+])
+@torch.no_grad()
+def test_g81a_k3_clips(k3_teacher, batch, t, graph, cap, step):
+    h, frames, prompt = k3_teacher
+    _tap(h, True)
+    valid = torch.tensor([[True, True, False], [True, False, True]])[:batch]
+    x, p = _k3_input_views(batch, t)
+    assert g._supported_inputs(x, p, valid)
+    assert g._batch_step(batch, x.size(-1), cap, graph) == step
+    # Exercise the full temporal extent and K on the small CPU teacher.
+    frames = frames[:batch].repeat(1, t // 2, 1, 1, 1)
+    prompt = prompt[:batch]
+    expected = h.forward_teacher(frames, prompt, valid_objects=valid, amp_ctx_factory=nullcontext)
+    signature = g._dependency_signature(h, frames.device)
+    assert signature.safe
+    packed = g._pack(h.model, compile_vision=False)
+    tap = _DecoderTapCapture(packed, require_grad_enabled=False)
+    seen = []
+
+    def run(chunk):
+        f, pm, v = chunk
+        assert f.shape[:2] == (step, t) and pm.shape[:2] == v.shape == (step, 3)
+        seen.append(v)
+        return g._forward(packed, chunk, tap)
+
+    try:
+        actual = g._chunked(run, (frames, prompt, valid), step)
+        assert len(seen) == batch // step and torch.equal(torch.cat(seen), valid)
+        torch.testing.assert_close(actual, expected, rtol=1e-4, atol=1e-4)
+        assert g._dependency_signature(h, frames.device) == signature
+        h.model.id_bank.e_mid.add_(1)
+        assert g._dependency_signature(h, frames.device) != signature
+    finally:
+        tap.close()
+        h.close()
 
 
 @pytest.mark.parametrize("batch", [1, 2])
@@ -585,6 +626,21 @@ def test_plan_ownership_and_side_table():
     assert not plan.pins and set(table) == {id(unrelated)}
 
 
+def test_release_pins_removes_live_spatial_filter_spectrum():
+    g29 = g.g63a._providers().g29
+    filters = g.g63a._SpatialFilters(nn.Identity(), None, Counter())
+    kf = torch.ones(1)
+    filters["spectrum"] = (None, [{"kf": kf}])
+    pins = [filters]
+    g29._register_eval_kf_side(kf, torch.ones(1), torch.ones(1), 128)
+    assert g29._EVAL_KF_TC_SIDE[id(kf)][0]() is kf
+
+    g._release_pins(g29, pins)
+
+    assert id(kf) not in g29._EVAL_KF_TC_SIDE
+    assert not filters and not pins
+
+
 def test_scoped_owner_cleanup_on_error():
     fake = SimpleNamespace(_TLS=threading.local(), _LOCK=threading.Lock(),
                            _G29_TEACHER_GMOE_OWNERS={}, _G29TeacherMoECache=dict,
@@ -630,8 +686,9 @@ def _amp():
     return torch.autocast("cuda", dtype=torch.bfloat16)
 
 
-def _clip(size, batch, k):
-    t = 16 if size == 512 else 24
+def _clip(size, batch, k, *, t=None):
+    if t is None:
+        t = 16 if size == 512 else 24
     generator = torch.Generator(device="cuda").manual_seed(7901)
     frames = torch.rand((batch, t, 3, size, size), device="cuda", generator=generator).mul_(2).sub_(1)
     prompt = torch.zeros((batch, k, size, size), device="cuda")
@@ -792,6 +849,49 @@ def test_g80a_k3_soup7_graph(soup7, multi_soup7, mode, compile_vision):
                     assert not h.teacher_tap_capture._active and h.teacher_tap_capture.holder == [None]
                     del out, feat, expected, ref_feat
             assert accel.stats["replays"] == 6 and accel.stats["graph_hits"] == 5
+        assert not accel.graph_count and _tables() == tables
+    finally:
+        h.close()
+
+
+@sm103
+@pytest.mark.parametrize("mode", ["bf16_exact", "fp8_fast"])
+@pytest.mark.parametrize("batch,t,graph", [(1, 32, False), (2, 24, True)])
+def test_g81a_k3_soup7_streams(soup7, multi_soup7, mode, batch, t, graph):
+    h = SelfKDTeacherHandle(replace(soup7.cfg), multi_soup7, dict(soup7.meta))
+    _tap(h, True)
+    frames, prompt, valid = _clip(1024, batch, 3, t=t)
+    if batch == 2:
+        valid[1, -1] = False
+    kwargs = dict(valid_objects=valid, amp_ctx_factory=_amp)
+    tables = _tables()
+    try:
+        expected, ref_feat = h.forward_teacher(frames, prompt, **kwargs)
+        signature = g._dependency_signature(h, frames.device)
+        caller = torch.cuda.current_stream(frames.device)
+        with install(h, mode=mode, cuda_graph=graph, compile_vision=True, batch_cap="auto") as accel:
+            out, feat = h.forward_teacher(frames, prompt, **kwargs)
+            assert accel._resources.device == frames.device and accel._signature == signature
+            assert not accel.stats["eager_fallbacks"] and not accel.stats["invalidations"]
+            if graph:
+                assert accel._stream is not None and accel._stream != caller
+                assert accel._eager_stream_id is None
+                assert accel.graph_count == accel.stats["captures"] == 1
+                assert accel.stats["replays"] == 2 and accel.stats["graph_hits"] == 1
+                assert next(iter(accel._graphs.values())).inputs[1].shape == (1, 3, 1024, 1024)
+            else:
+                assert accel._stream is None and accel._eager_stream_id == caller.cuda_stream
+                assert accel.stats["accelerated_eager"] == 1
+                assert accel.graph_count == accel.stats["captures"] == accel.stats["replays"] == 0
+            if mode == "fp8_fast":
+                assert accel.stats["g29_fft"] == 4
+            assert set(out) == set(expected) == {"mask_logits", "occ_logits"}
+            assert out["mask_logits"].shape == (batch, t, 3, 1024, 1024)
+            assert out["occ_logits"].shape == (batch, t, 3)
+            for name in expected:
+                _parity(out[name], expected[name], mode, scalar_head=(name == "occ_logits"))
+            _parity(feat, ref_feat, mode)
+        assert accel._stream is accel._resources.device is accel._eager_stream_id is None
         assert not accel.graph_count and _tables() == tables
     finally:
         h.close()
@@ -1218,15 +1318,21 @@ def _make_meta_model(**kwargs):
         return CorrHyena4DV3(cfg).eval()
 
 
-def test_g80a_k3_geometry():
+def test_g80a_k3_geometry(monkeypatch):
     model = _make_meta_model(use_multi_obj_idbank=True, multi_obj_k_train=3, objbank_mode="none")
     h = SelfKDTeacherHandle(SelfKDConfig(weight=1.), model, {"accepts_valid_objects": True})
     _tap(h, True)
     try:
         assert model.id_bank is not None and g._dependency_signature(h).safe
-        for batch in (1, 2):
-            frames = torch.empty(batch, 24, 3, 1024, 1024, device="meta")
+        monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: (10, 3))
+        monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+        monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda t: t.is_meta))
+        for batch, t in ((1, 24), (1, 32), (2, 24)):
+            frames = torch.empty(batch, t, 3, 1024, 1024, device="meta")
+            prompt = torch.empty(batch, 3, 1024, 1024, device="meta")
+            valid = torch.ones(batch, 3, dtype=torch.bool, device="meta")
             assert g._supported_model(model, frames)
+            assert g._eligible(model, frames, prompt, valid)
     finally:
         h.close()
 
@@ -1789,6 +1895,147 @@ def test_checkpoint_hook_does_not_retain_abandoned_accelerator(on_experts):
     assert h_ref() is accel_ref() is view_ref() is aux_ref() is None
     assert not finalizer.alive
     assert key not in g29._EVAL_KF_TC_SIDE
+
+
+@pytest.mark.parametrize("release", ["evict", "close"])
+def test_g81a_eager_caller_stream(monkeypatch, release):
+    g29 = g.g63a._providers().g29
+    before = _tables()
+    h = _handle()
+    h.cfg.teacher_dtype = "fp32"
+    h.model.decoder._rope_tables = {}
+    h.model.decoder._coord_cache = {}
+    view = g._private_view(h.model, {})
+    tables = (view.decoder._rope_tables, view.decoder._coord_cache)
+    frames, prompt = _k3_input_views(1, 32)
+    valid = torch.ones(1, 3, dtype=torch.bool)
+    signature = g._dependency_signature(h, frames.device)
+    caller = SimpleNamespace(cuda_stream=0)
+    syncs, spectra = [], []
+
+    def current(device):
+        assert device == frames.device
+        return caller
+
+    @contextmanager
+    def on_stream(stream):
+        assert stream is caller
+        yield
+
+    def synchronize(device):
+        # The previous spectrum and runtime tables must survive until work drains.
+        assert id(spectra[-1]) in g29._EVAL_KF_TC_SIDE
+        assert all(tables)
+        syncs.append(device)
+
+    monkeypatch.setattr(torch.cuda, "current_stream", current)
+    monkeypatch.setattr(torch.cuda, "stream", on_stream)
+    monkeypatch.setattr(torch.cuda, "synchronize", synchronize)
+    monkeypatch.setattr(torch.cuda, "Stream", lambda **kw: pytest.fail("allocated a side stream"))
+    monkeypatch.setattr(torch.Tensor, "record_stream", lambda *a: pytest.fail("recorded a stream"))
+    monkeypatch.setattr(torch, "autocast", lambda *a, **kw: nullcontext())
+    with install(h, mode="bf16_hyena", cuda_graph=False) as accel:
+        owner = accel._owner = g._Owner(view, accel._stages, g29)
+        accel._resources.pins = owner.pins
+
+        def run(inputs, *, want_tap):
+            assert accel._stream is None and accel._resources.device == frames.device
+            assert accel._eager_stream_id == caller.cuda_stream
+            if not owner.eager_cache:
+                assert not owner.eager_pins and _tables() == before
+                src = torch.ones(1)
+                spectra.append(src)  # Keep old tensors alive to detect stale side entries.
+                filters = owner.eager_cache[view.decoder] = {"spectrum": src}
+                owner.eager_pins.append(filters)
+                g29._register_eval_kf_side(src, torch.ones(1), torch.ones(1), 128)
+                for table in tables:
+                    assert not table
+                    table[caller.cuda_stream] = torch.ones(1)
+            return {"mask_logits": spectra[-1]}, None
+
+        monkeypatch.setattr(accel, "_run", run)
+        for sid in (0, 0, 17, 17):
+            caller = SimpleNamespace(cuda_stream=sid)
+            accel._accelerate(frames, prompt, valid, False, signature)
+            assert accel._signature is signature and accel._owner is owner
+            assert all(set(table) == {sid} for table in tables)
+            assert len(spectra) == (1 if sid == 0 else 2)
+            assert syncs == ([] if sid == 0 else [frames.device])
+        assert id(spectra[0]) not in g29._EVAL_KF_TC_SIDE
+        assert len(owner.eager_cache) == len(owner.eager_pins) == 1
+        if release == "evict":
+            accel.evict_graphs()
+        else:
+            accel.close()
+        assert owner._closed and not owner.eager_cache and not owner.eager_pins
+        assert accel._stream is accel._resources.device is accel._eager_stream_id is None
+        assert accel._signature is None and _tables() == before
+    assert syncs == [frames.device] * 2
+
+
+def test_g81a_eager_fallback_invalidates_on_resident_device(monkeypatch):
+    h = _handle()
+    resident = h.model.offset.device
+    frames = torch.empty(1, 32, 3, 1024, 1024, device="meta")
+    prompt = torch.empty(1, 3, 1024, 1024, device="meta")
+    valid = torch.ones(1, 3, dtype=torch.bool, device="meta")
+    syncs, checks = [], []
+    monkeypatch.setattr(torch.cuda, "synchronize", syncs.append)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    with install(h, cuda_graph=False) as accel:
+        accel._resources.device = resident
+        accel._eager_stream_id = 0
+        accel._signature = g._dependency_signature(h, resident)
+        check = accel._check_dependencies
+
+        def check_device(device):
+            checks.append(device)
+            return check(device)
+
+        monkeypatch.setattr(accel, "_check_dependencies", check_device)
+        monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda t: t is frames))
+        monkeypatch.setattr(accel, "_call_original", lambda *args: None)
+        for changed in (False, True):
+            if changed:
+                h.model.offset.add_(1)
+            h.forward_teacher(frames, prompt, valid_objects=valid, amp_ctx_factory=nullcontext)
+            assert accel._stream is None and accel.stats["invalidations"] == int(changed)
+            assert (accel._resources.device is None) == changed
+        assert accel.stats["eager_fallbacks"] == 2
+        assert checks == [resident, resident] and syncs == [resident]
+
+
+def test_g81a_graph_device_change(monkeypatch):
+    h = _handle()
+    h.cfg.teacher_dtype = "fp32"
+    waits, recorded, synced = [], [], []
+    caller = SimpleNamespace(wait_stream=lambda stream: waits.append((caller, stream)))
+
+    def side_stream(device):
+        side = SimpleNamespace(device=device, wait_stream=lambda stream: waits.append((side, stream)),
+                               synchronize=lambda: synced.append(device))
+        return side
+
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda device: caller)
+    monkeypatch.setattr(torch.cuda, "Stream", side_stream)
+    monkeypatch.setattr(torch.cuda, "stream", lambda stream: nullcontext())
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda *a: pytest.fail("graph device sync"))
+    monkeypatch.setattr(torch.Tensor, "record_stream", lambda self, stream: recorded.append(stream))
+    monkeypatch.setattr(torch, "autocast", lambda *a, **kw: nullcontext())
+    with install(h, cuda_graph=True) as accel:
+        monkeypatch.setattr(accel, "_run", lambda inputs, **kw: ({"mask_logits": inputs[0]}, None))
+        for device in (torch.device("cpu"), torch.device("meta")):
+            frames = torch.empty(1, 32, 3, 1, 1, device=device)
+            accel._accelerate(frames, None, None, False, device)
+            side = accel._stream
+            assert side is not caller and side.device == accel._resources.device == device
+            assert accel._signature == device and accel._eager_stream_id is None
+            assert waits[-2:] == [(side, caller), (caller, side)]
+            assert not accel.graph_count
+            accel._graphs[device] = g._Plan()
+        assert synced == [torch.device("cpu")] and recorded == [caller, caller]
+    assert synced == [torch.device("cpu"), torch.device("meta")]
+    assert accel._resources.device is accel._stream is None and not accel.graph_count
 
 
 @pytest.mark.parametrize("release", ["close", "evict", "invalidate", "abandon"])

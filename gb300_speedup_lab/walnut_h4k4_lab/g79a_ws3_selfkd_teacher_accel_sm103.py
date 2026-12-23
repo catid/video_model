@@ -467,13 +467,21 @@ class _Owner:
 def _release_pins(g29, pins):
     with g29._LOCK:
         for obj in pins:
-            if isinstance(obj, dict):
-                for t in torch.utils._pytree.tree_leaves(obj):
-                    if torch.is_tensor(t):
-                        entry = g29._EVAL_KF_TC_SIDE.get(id(t))
-                        if entry is not None and entry[0]() is t:
-                            g29._EVAL_KF_TC_SIDE.pop(id(t))
-                obj.clear()
+            if not isinstance(obj, dict):
+                continue
+            # PyTree treats dict subclasses such as _SpatialFilters as leaves.
+            stack = [obj]
+            while stack:
+                item = stack.pop()
+                if isinstance(item, dict):
+                    stack.extend(item.values())
+                elif isinstance(item, (tuple, list)):
+                    stack.extend(item)
+                elif torch.is_tensor(item):
+                    entry = g29._EVAL_KF_TC_SIDE.get(id(item))
+                    if entry is not None and entry[0]() is item:
+                        g29._EVAL_KF_TC_SIDE.pop(id(item))
+            obj.clear()
         pins.clear()
         g29._drain_dead_eval_kf_locked()
 
@@ -656,21 +664,24 @@ class _Resources:
     def __init__(self):
         self.graphs = OrderedDict()
         self.stream = self.pins = None
+        self.device = None
 
     def release(self):
-        if self.stream is None and not self.graphs and self.pins is None:
+        if self.device is None and self.stream is None and not self.graphs and self.pins is None:
             return
         g29 = g63a._providers().g29
         try:
             if self.stream is not None:
                 self.stream.synchronize()
+            elif self.device is not None:
+                torch.cuda.synchronize(self.device)
         finally:
             for plan in self.graphs.values():
                 plan.close(g29)
             self.graphs.clear()
             if self.pins is not None:
                 self.pins.close(g29)
-            self.pins = self.stream = None
+            self.pins = self.stream = self.device = None
             with g29._LOCK:
                 g29._drain_dead_eval_kf_locked()
             g29.drain_g29_gc()
@@ -881,6 +892,7 @@ class WS3SelfKDTeacherAccel:
         self._finalizer = weakref.finalize(self, self._resources.release)
         self._graphs = self._resources.graphs
         self._signature = None
+        self._eager_stream_id = None
         self.stats = Counter()
         with _INSTALL_LOCK:
             if handle.retired or handle.model is None:
@@ -952,6 +964,7 @@ class WS3SelfKDTeacherAccel:
         """Release all device state, including packed weights and cached experts."""
         with self._lock:
             self._signature = None
+            self._eager_stream_id = None
             try:
                 self._resources.release()
             finally:
@@ -1019,27 +1032,45 @@ class WS3SelfKDTeacherAccel:
         return result
 
     def _accelerate(self, frames, prompt, valid, want_tap, signature):
-        caller = torch.cuda.current_stream()
-        if self._stream is None:
-            self._resources.stream = torch.cuda.Stream(device=frames.device)
-            self._signature = signature
-        stream = self._stream
-        stream.wait_stream(caller)
+        caller = torch.cuda.current_stream(frames.device)
+        if self._resources.device is not None and self._resources.device != frames.device:
+            self.evict_graphs()
+        if self._graph:
+            if self._stream is None:
+                self._resources.stream = torch.cuda.Stream(device=frames.device)
+                self._resources.device = frames.device
+                self._signature = signature
+            stream = self._stream
+            stream.wait_stream(caller)
+        else:
+            # Rebuild spectra and runtime tables on the stream that will use and evict them.
+            stream = caller
+            if self._eager_stream_id is not None and caller.cuda_stream != self._eager_stream_id:
+                torch.cuda.synchronize(self._resources.device)
+                if self._owner is not None:
+                    self._owner.pins.clear_eager(g63a._providers().g29)
+                    self._owner.clear_tables()
+            self._eager_stream_id = caller.cuda_stream
+            self._resources.device = frames.device
+            if self._signature is None:
+                self._signature = signature
         try:
             with torch.cuda.stream(stream), torch.autocast("cuda", dtype=torch.bfloat16, cache_enabled=False):
                 if self._handle.cfg.teacher_dtype == "bf16":
                     frames, prompt = frames.bfloat16(), prompt.bfloat16()
                 step = _batch_step(frames.size(0), frames.size(-1), self._cap, self._graph)
                 result = _chunked(partial(self._run, want_tap=want_tap), (frames, prompt, valid), step)
-                for tensor in torch.utils._pytree.tree_leaves(result):
-                    if torch.is_tensor(tensor):
-                        tensor.record_stream(caller)
+                if self._graph:
+                    for tensor in torch.utils._pytree.tree_leaves(result):
+                        if torch.is_tensor(tensor):
+                            tensor.record_stream(caller)
                 return result
         except BaseException:
             self.evict_graphs()
             raise
         finally:
-            caller.wait_stream(stream)
+            if self._graph:
+                caller.wait_stream(stream)
 
     def _check_dependencies(self, device):
         signature = _dependency_signature(self._handle, device)
@@ -1101,7 +1132,8 @@ class WS3SelfKDTeacherAccel:
                 # Input-only misses must leave unrelated resident shapes intact.
                 if (self._signature is not None and _supported_inputs(frames, prompt_in, supplied_valid)
                         and frames.is_cuda and not torch.cuda.is_current_stream_capturing()):
-                    self._check_dependencies(self._stream.device)
+                    dep_dev = self._resources.device
+                    self._check_dependencies(dep_dev)
                 return fallback()
             with torch.no_grad(), torch.cuda.device(frames.device):
                 if torch.cuda.is_current_stream_capturing():

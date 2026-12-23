@@ -835,3 +835,545 @@ def test_tta_graph_report_aggregates_closed_leases(ev, loader, monkeypatch, tmp_
     assert report["by_resolution"] == {
         "1024": dict(captures=1, replays=4, graph_hits=3, g29_fft=16),
         "1152": dict(captures=2, replays=6, graph_hits=4, g28c_fft=24)}
+
+
+@pytest.fixture
+def list_davis(ev, tmp_path):
+    """Synthetic PR-2K validation split, including a locked subset and native PNG labels."""
+    import numpy as np
+    from PIL import Image
+
+    data = tmp_path / "davis2017/DAVIS"
+    split = data / "ImageSets/2017/val.txt"
+    split.parent.mkdir(parents=True)
+    split.write_text("first\nsecond\n")
+    entries = []
+    for name, count in (("first", 1), ("second", 2)):
+        jpeg = data / "JPEGImages/Full-Resolution" / name
+        png = data / "Annotations/Full-Resolution" / name
+        for directory in (jpeg, png):
+            directory.mkdir(parents=True)
+        labels = np.zeros((12, 23), np.uint8)
+        labels[1:10, 2:9] = 1
+        if count == 2:
+            labels[4:8, 12:18] = 3
+        for t in range(6):
+            image = np.random.default_rng(t).integers(0, 256, (12, 23, 3), dtype=np.uint8)
+            Image.fromarray(image).save(jpeg / f"{t:05d}.jpg")
+            Image.fromarray(np.roll(labels, t, axis=1)).save(png / f"{t:05d}.png")
+        entries.append(dict(recording_key=f"davis2017:{name}", n_objects=count, n_scored_frames=5*count))
+    (tmp_path / "meta.json").write_text(json.dumps(dict(clips=[dict(dataset="davis2017", **e) for e in entries])))
+    val = tmp_path / "val.json"
+    val.write_text(json.dumps(dict(shards=[dict(path=".")])))
+    val.with_suffix(".sha256").write_text(runner._sha(val))
+    subset = tmp_path / "subset.json"
+    subset.write_text(json.dumps(dict(videos=entries, source_val_manifest_sha256=runner._sha(val),
+                                      canonical_subset_sha256=ev.compute_subset_manifest_sha256(entries))))
+    return ["--which", "raw", "--datasets", "davis2017", "--data-root", str(tmp_path),
+            "--val-manifest", str(val), "--video-subset-manifest", str(subset), "--stream-hmm-v4",
+            "--window", "16", "--mem-policy", "recent_fifo", "--device", "cpu",
+            "--score-workers", "1", "--img-size", "16"]
+
+
+@pytest.mark.parametrize("flags", [["--ckpt=x"], ["--out", "dir"], ["--out-dir=x"], ["--merge-only=x"],
+                                   ["--merge-shards", "dir"], ["--self-test"]])
+def test_list_conflicts(flags):
+    with pytest.raises(SystemExit, match="2"):
+        runner.main(["--g63a-ckpt-list", "unused", "--", *flags])
+
+
+@pytest.mark.parametrize("value", ["-1", "inf", "nan"])
+def test_list_cache_budget(value):
+    with pytest.raises(SystemExit, match="2"):
+        runner._parse_args(["--g63a-frame-cache-gb", value])
+
+
+def test_list_preflight(ev, tmp_path, monkeypatch):
+    monkeypatch.setattr(ev, "main", _unexpected)
+    spec = tmp_path / "spec.json"
+    stats = tmp_path / "stats.json"
+    ckpt = tmp_path / "weights.pt"
+    ckpt.write_bytes(b"private")
+    first = dict(out=str(tmp_path / "first"), ckpt=str(ckpt))
+    second = dict(first, out=str(tmp_path / "second"))
+    args = ["--g63a-ckpt-list", str(spec), "--g63a-stats-json", str(stats)]
+    opts, rest = runner._parse_args(args)
+    assert not rest and opts.g63a_frame_cache_gb == 32 and opts.g63a_ckpt_list == spec
+    spec.write_text("[")
+    with pytest.raises(json.JSONDecodeError):
+        runner.main(args)
+    for bad in ([], {}, {"checkpoints": [first], "extra": 1}, [1], [{}], [dict(first, name=1)],
+                [dict(first, which="bad")], [dict(first, ckpt=" ")], [dict(first, typo=True)],
+                [dict(first, out_dir="other")], [first, dict(first, out=first["out"] + "/.")],
+                [first, dict(second, stats_json=str(spec))], [first, dict(second, stats_json=str(stats))],
+                [first, dict(second, stats_json=str(ckpt))]):
+        spec.write_text(json.dumps(bad))
+        with pytest.raises(ValueError):
+            runner.main(args)
+    spec.write_text(json.dumps([first, dict(second, ckpt=str(tmp_path / "missing"))]))
+    with pytest.raises(FileNotFoundError):
+        runner.main(args)
+    path = Path(second["out"]) / "per_frame.jsonl"
+    path.parent.mkdir()
+    path.write_text("preserve me")
+    spec.write_text(json.dumps([first, second]))
+    with pytest.raises(ValueError, match="non-JSON"):
+        runner.main(args)
+    assert not stats.exists() and not Path(first["out"]).exists()
+    assert path.read_text() == "preserve me"
+
+
+@pytest.mark.parametrize("protocol,folder", [("official", ""), ("both", "official"), ("both", "internal")])
+def test_list_reserves_png_trees_and_json_sidecars(ev, tmp_path, monkeypatch, protocol, folder):
+    monkeypatch.setattr(ev, "main", _unexpected)
+    spec = tmp_path / "spec.json"
+    ckpt = tmp_path / "weights.pt"
+    ckpt.write_bytes(b"private")
+    first = dict(out=str(tmp_path / "first"), ckpt=str(ckpt))
+    second = dict(first, out=str(tmp_path / "second"))
+    png = Path(first["out"]) / folder / "preds_png"
+    png.mkdir(parents=True)
+    flags = ["--g63a-ckpt-list", str(spec), "--save-png", "--protocol", protocol]
+    for destination in (png / "video/stats.json", tmp_path / "wrong.png"):
+        spec.write_text(json.dumps([dict(second, stats_json=str(destination)), first]))
+        with pytest.raises(ValueError, match="parent or child|[.]json suffix"):
+            runner.main(flags)
+        spec.write_text(json.dumps([first, second]))
+        with pytest.raises(ValueError, match="parent or child|[.]json suffix"):
+            runner.main([*flags, "--g63a-stats-json", str(destination)])
+        assert not destination.exists()
+    spec.write_text(json.dumps([first, dict(second, out=str(png / "nested"))]))
+    with pytest.raises(ValueError, match="parent or child"):
+        runner.main(flags)
+    assert not list(png.iterdir())
+    link = png / "stats.json"
+    link.symlink_to(tmp_path / "external.json")
+    spec.write_text(json.dumps([dict(second, stats_json=str(link)), first]))
+    with pytest.raises(ValueError, match="parent or child"):
+        runner.main(flags)
+    assert link.is_symlink()
+
+
+@pytest.mark.parametrize("writer", ["entry", "global", "native"])
+def test_list_protects_shard_metadata(ev, tmp_path, monkeypatch, writer):
+    monkeypatch.setattr(ev, "main", _unexpected)
+    root = tmp_path / "cache"
+    meta = root / "shard/meta.json"
+    meta.parent.mkdir(parents=True)
+    meta.write_text('{"clips":[]}')
+    val = tmp_path / "val.json"
+    val.write_text(json.dumps(dict(cache_root=str(root), shards=[dict(path="shard")])))
+    spec, ckpt, out = tmp_path / "spec.json", tmp_path / "teacher.pt", tmp_path / "out"
+    ckpt.touch()
+    job = dict(ckpt=str(ckpt), out=str(out))
+    args = ["--g63a-ckpt-list", str(spec), "--val-manifest", str(val)]
+    if writer == "native":
+        out.mkdir()
+        (out / "summary.json").hardlink_to(meta)
+    elif writer == "entry":
+        job["stats_json"] = str(meta)
+    else:
+        args += ["--g63a-stats-json", str(meta)]
+    spec.write_text(json.dumps([job]))
+    with pytest.raises(ValueError, match="separate paths"):
+        runner.main(args)
+    assert meta.read_text() == '{"clips":[]}'
+
+
+def test_list_cache_rechecks_firewall_inputs(ev, tmp_path, monkeypatch):
+    val = tmp_path / "val.json"
+    val.write_text(json.dumps(dict(shards=[dict(path=".")])))
+    meta = tmp_path / "meta.json"
+    meta.write_text('{"clips":[{"dataset":"sav","recording_key":"sav:a"}]}')
+    split = tmp_path / "sav/sav_test/sav_test.txt"
+    split.parent.mkdir(parents=True)
+    # Even a filesystem reporting identical stat fields must invalidate on content.
+    monkeypatch.setattr(runner, "_file_identity", lambda path: str(path))
+    with runner.ExitStack() as stack:
+        runner._cache_discovery(stack, ev)
+
+        def firewall():
+            return ev.discover_val_videos([], data_root=tmp_path, val_manifest_path=val,
+                                          val_blocklist_path=None)[1]
+
+        initial = firewall()
+        assert firewall() is initial
+        meta.write_text(meta.read_text().replace("sav:a", "sav:b"))
+        assert firewall().allowed_recording_keys == {"sav:b"}
+        split.write_text("a")
+        assert firewall().test_recording_keys == {"sav:a"}
+        split.write_text("b")
+        with pytest.raises(RuntimeError, match="Eval firewall violation"):
+            firewall()
+        split.unlink()
+        assert not firewall().test_recording_keys
+        for lock in (val.with_suffix(".sha256"), Path(f"{val}.sha256")):
+            lock.write_text("0" * 64)
+            with pytest.raises(RuntimeError, match="Manifest SHA-256 mismatch"):
+                firewall()
+            lock.write_text(runner._sha(val))
+            locked = firewall()
+            lock.unlink()
+            assert firewall() is not locked
+        meta.unlink()
+        with pytest.raises(FileNotFoundError):
+            firewall()
+
+
+def test_list_cache_rechecks_dataset_controls_and_prompt(ev, tmp_path, list_davis):
+    import numpy as np
+    from PIL import Image
+    root = tmp_path / "davis2017/DAVIS"
+    with runner.ExitStack() as stack:
+        runner._cache_discovery(stack, ev)
+
+        def discover():
+            return ev.discover_val_videos(["davis2017"], data_root=tmp_path,
+                                          val_manifest_path=tmp_path / "val.json", val_blocklist_path=None)[0]
+
+        assert len(discover()) == 2
+        (root / "ImageSets/2017/val.txt").write_text("first\n")
+        assert len(discover()) == 1
+        prompt = root / "Annotations/Full-Resolution/first/00000.png"
+        Image.fromarray(np.full((12, 23), 5, np.uint8)).save(prompt)
+        assert discover()[0].object_ids == (5,)
+        (root / "JPEGImages/Full-Resolution/first/00001.jpg").unlink()
+        with pytest.raises(RuntimeError, match="jpeg count"):
+            discover()
+
+
+def test_list_cache_rechecks_lvos_and_sav_discovery(ev, tmp_path):
+    from PIL import Image
+    val = tmp_path / "val.json"
+    val.write_text(json.dumps(dict(shards=[dict(path=str(tmp_path))])))
+    clips = [dict(dataset=ds, recording_key=f"{ds}:v") for ds in ("lvos_v2", "sav")]
+    (tmp_path / "meta.json").write_text(json.dumps(dict(clips=clips)))
+    lvos, sav = tmp_path / "lvos_v2/valid/valid", tmp_path / "sav/sav_val"
+    for images in (lvos / "JPEGImages/v", sav / "JPEGImages_24fps/v"):
+        images.mkdir(parents=True)
+        Image.new("RGB", (16, 16)).save(images / "000.jpg")
+    ann = sav / "Annotations_6fps/v/1"
+    ann.mkdir(parents=True)
+    Image.new("L", (16, 16), 1).save(ann / "000.png")
+    split, metadata = sav / "sav_val.txt", lvos / "meta.json"
+    split.write_text("v\n")
+    metadata.write_text('{"videos":{"v":{"objects":{"1":{"frame_range":{"start":"000"}}}}}}')
+    with runner.ExitStack() as stack:
+        runner._cache_discovery(stack, ev)
+
+        def discover():
+            return ev.discover_val_videos(["lvos_v2", "sav"], data_root=tmp_path,
+                                          val_manifest_path=val, val_blocklist_path=None)[0]
+
+        tasks = discover()
+        assert len(tasks) == 2 and discover()[0] is tasks[0]
+        metadata.write_text('{"videos":{}}')
+        assert [t.dataset for t in discover()] == ["sav"]
+        split.write_text("")
+        assert discover() == []
+
+
+def test_list_cache_invalidates_changed_files(ev, tmp_path, monkeypatch):
+    frame, val, block, subset = (tmp_path / name for name in ("frame", "val", "block", "subset"))
+    for path in (frame, val, block, subset):
+        path.write_text("1")
+
+    def decode(paths, size, **kwargs):
+        import torch
+        return [torch.tensor(int(path.read_text())) for path in paths]
+
+    def discover(datasets, **kwargs):
+        return [val.read_text() + block.read_text()], object()
+
+    def select(tasks, manifest_path, firewall):
+        return tasks, dict(version=manifest_path.read_text())
+
+    monkeypatch.setattr(ev, "preload_video_frames_u8", decode)
+    monkeypatch.setattr(ev, "discover_val_videos", discover)
+    monkeypatch.setattr(ev, "apply_video_subset_manifest", select)
+    stats = {}
+    with runner.ExitStack() as stack:
+        runner._cache_frames(stack, ev, 128, stats)
+        runner._cache_discovery(stack, ev)
+        read = ev.preload_video_frames_u8
+        assert read([frame], 1)[0] == read([frame], 1)[0] == 1
+        frame.write_text("22")
+        assert read([frame], 1)[0] == 22
+        replacement = tmp_path / "new"
+        replacement.write_text("33")
+        stamp = frame.stat().st_mtime_ns
+        runner.os.utime(replacement, ns=(stamp, stamp))
+        replacement.replace(frame)
+        assert read([frame], 1)[0] == 33
+        before = runner._file_identity(frame)
+        frame.write_text("44")
+        runner.os.utime(frame, ns=(stamp, stamp))
+        assert runner._file_identity(frame)[:-1] == before[:-1]
+        assert read([frame], 1)[0] == 44
+        assert stats["hits"] == 1 and stats["misses"] == 4
+
+        def versions():
+            tasks, firewall = ev.discover_val_videos(["davis"], val_manifest_path=val, val_blocklist_path=block)
+            return ev.apply_video_subset_manifest(tasks, subset, firewall=firewall)
+
+        assert versions() == (["11"], {"version": "1"})
+        val.write_text("22")
+        assert versions() == (["221"], {"version": "1"})
+        block.write_text("33")
+        assert versions() == (["2233"], {"version": "1"})
+        subset.write_text("44")
+        assert versions() == (["2233"], {"version": "44"})
+        monkeypatch.setattr(runner, "_file_identity", lambda path: str(path))
+        assert versions() == (["2233"], {"version": "44"})
+        for path, value, expected in ((val, "55", "5533"), (block, "66", "5566"), (subset, "77", "5566")):
+            stamp = path.stat().st_mtime_ns
+            path.write_text(value)
+            runner.os.utime(path, ns=(stamp, stamp))
+            assert versions() == ([expected], {"version": subset.read_text()})
+
+
+def test_list_frame_cache_lru_mutation_and_disable(ev, monkeypatch):
+    calls = []
+
+    def decode(paths, size, **kwargs):
+        import torch
+        calls.append(paths)
+        return [torch.ones(3, size, size, dtype=torch.uint8) for _ in paths]
+
+    monkeypatch.setattr(ev, "preload_video_frames_u8", decode)
+    stats = {}
+    with runner.ExitStack() as stack:
+        runner._cache_frames(stack, ev, 24, stats)
+        read = ev.preload_video_frames_u8
+        read(["a"], 2)[0].zero_()
+        read(["b"], 2)
+        read([Path("a")], 2, max_workers=1)[0].zero_()
+        read(["c"], 2)
+        assert read(["a"], 2)[0].min() == 1
+        read(["b"], 2)
+        read(["b"], 3)
+        read(["b"], 3)
+        assert stats == dict(budget_bytes=24, hits=2, misses=6, evictions=2, peak_bytes=24)
+        read(["b"], 2, use_inter_area=True)
+        read(["b"], 2, resize_policy="anisotropic_area")
+        assert stats["misses"] == 8
+    with runner.ExitStack() as stack:
+        runner._cache_frames(stack, ev, 0, stats)
+        assert ev.preload_video_frames_u8 is decode
+    assert len(calls) == 8
+
+
+def test_list_frame_cache_pair_keys_and_isolation(ev, tmp_path, monkeypatch):
+    from PIL import Image
+    from unittest.mock import Mock
+
+    path = tmp_path / "frame.png"
+    Image.new("RGB", (7, 6), (11, 22, 33)).save(path)
+    load = Mock(wraps=ev.load_rgb_image_u8)
+    monkeypatch.setattr(ev, "load_rgb_image_u8", load)
+    original = ev.preload_video_frames_u8_pair
+    stats = {}
+    with runner.ExitStack() as stack:
+        runner._cache_frames(stack, ev, 8 << 20, stats)
+        pair = ev.preload_video_frames_u8_pair
+        for kwargs in ({}, dict(native_hi_size=640, max_workers=1), {}):
+            result = pair(frame_paths=[path], img_size=3, **kwargs)
+            assert isinstance(result, tuple) and len(result) == 2
+            for frames, size in zip(result, (3, 640), strict=True):
+                assert isinstance(frames, list) and len(frames) == 1
+                assert frames[0].shape == (3, size, size)
+                assert frames[0][:, 0, 0].tolist() == [11, 22, 33]
+                frames[0].zero_()
+                frames.clear()
+        assert load.call_count == 1 and stats["hits"] == 2
+        pair([path], 4)
+        pair([path], 3, 5)
+        pair([path], 5, 3)
+        pair([path], 3, 5, resize_policy="anisotropic_area")
+        pair([path], 3, 5, use_inter_area=True)
+        pair([path], 3, native_hi_size=5, max_workers=2)
+        assert stats["misses"] == load.call_count == 6 and stats["hits"] == 3
+        Image.new("RGB", (10, 10), "white").save(path)
+        lo, hi = pair([path], 3, 5)
+        assert lo[0].min() == hi[0].min() == 255
+        assert stats["misses"] == load.call_count == 7
+    assert ev.preload_video_frames_u8_pair is original
+
+
+def test_list_frame_cache_pair_shares_single_lru(ev, tmp_path):
+    from PIL import Image
+
+    paths = [tmp_path / f"{i}.png" for i in range(2)]
+    for path in paths:
+        Image.new("RGB", (4, 4), "white").save(path)
+    single, pair = ev.preload_video_frames_u8, ev.preload_video_frames_u8_pair
+    stats = {}
+    with runner.ExitStack() as stack:
+        # One 12-byte single and one 15-byte pair fit exactly.
+        runner._cache_frames(stack, ev, 27, stats)
+        read, both = ev.preload_video_frames_u8, ev.preload_video_frames_u8_pair
+        both(paths[:1], 2, 1)
+        read(paths[:1], 2)
+        both(paths[:1], 2, 1)
+        read(paths[1:], 2)  # Evicts the older single.
+        both(paths[:1], 2, 1)
+        read(paths[:1], 2)
+        read(paths[1:], 2)  # Evicts the pair.
+        both(paths[:1], 2, 1)
+        assert stats == dict(budget_bytes=27, hits=2, misses=6, evictions=4, peak_bytes=27)
+        for _ in range(2):
+            both(paths, 2, 1)  # 30 bytes, bypass the LRU.
+        both(paths[:1], 2, 1)
+        assert stats == dict(budget_bytes=27, hits=3, misses=8, evictions=4, peak_bytes=27)
+    with runner.ExitStack() as stack:
+        runner._cache_frames(stack, ev, 0, stats)
+        assert ev.preload_video_frames_u8 is single and ev.preload_video_frames_u8_pair is pair
+
+
+@pytest.mark.parametrize("case", ["swap", "rebuild", "off", "sharded", "dtype", "fp8", "failure"])
+def test_list_native_output_parity(ev, tmp_path, list_davis, monkeypatch, case):
+    import torch
+    from second_opt.vos import models
+    from gb300_speedup_lab.walnut_h4k4_lab import g63a_pr2i_w24_soup7_streaming_eval_accel_sm103 as g
+
+    leases = []
+
+    class Teacher(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.stem = torch.nn.Identity()
+            self.gain = torch.nn.Parameter(torch.zeros(()))
+            self.register_buffer("axis", torch.ones(()), persistent=False)
+            self.config = SimpleNamespace(preset_name="teacher", img_size=16, t_len=8)
+            self.state = None
+
+        def forward(self, frames, prompt, return_aux=False):
+            if self.state is not None:
+                hit = int(self.state.counters["captures"] > 0)
+                self.state._record(frames, captures=1-hit, replays=1, graph_hits=hit)
+            return dict(mask_logits=frames[:, :, :1] + self.gain * self.axis,
+                        occ_logits=frames[:, :, 1, 0, 0, None])
+
+    def install(model, opts):
+        model.state = g._RGBWindows(model)
+        model.state.eligible = lambda: True
+        leases.append(g._Lease(model.state))
+        return leases[-1]
+
+    monkeypatch.setattr(models, "build_vos_model", lambda *a, **kw: Teacher())
+    monkeypatch.setattr(runner, "_install", install)
+    jobs = []
+    for i, which in enumerate(("raw", "ema", "model")):
+        ckpt = tmp_path / f"teacher{i}.pt"
+        norm = "imagenet" if case == "rebuild" and i else " minus1_1 "
+        dtype = torch.float16 if case == "dtype" and i else torch.float32
+        gain = float("nan") if i == 1 and case == "failure" else i - .9
+        torch.save(dict(model_config=dict(preset_name="teacher"), step=i, best_ema_decay=.91+i/100,
+                        training_config=dict(rgb_norm=norm, router_rev=f"r{i}"), meta={"tf32_mode": "FP32_STRICT"},
+                        model_state_dict=dict(gain=torch.tensor(i-1, dtype=dtype)),
+                        ema_state_dict=dict(gain=torch.tensor(gain, dtype=dtype))), ckpt)
+        jobs.append(dict(ckpt=str(ckpt), which=which, name=f"teacher{i}", out_dir=str(tmp_path / f"out{i}"),
+                         stats_json=str(tmp_path / f"stats{i}.json")))
+    spec, stats = tmp_path / "list.json", tmp_path / "report.json"
+    spec.write_text(json.dumps({"checkpoints": jobs}))
+    flags = [*list_davis, "--override-arch1", "on"]
+    if case == "sharded":
+        flags += ["--shard", "0/2"]
+    if case == "fp8":
+        flags += ["--g63a-mode", "fp8_fast", "--tta", "hflip", "--g63a-tta-graphs"]
+    if case == "off":
+        flags += ["--g63a-mode", "off", "--g63a-frame-cache-gb", "0"]
+    else:
+        flags += ["--g63a-require-eligible"]
+    command = [*flags, "--g63a-ckpt-list", str(spec), "--g63a-stats-json", str(stats)]
+    if case == "failure":
+        with pytest.raises(ValueError, match="nonfinite"):
+            runner.main(command)
+        report = json.loads(stats.read_text())
+        assert not report["success"] and report["weight_swaps"] == 0
+        assert len(leases) == 1 and leases[0].closed
+        assert not Path(jobs[2]["out_dir"]).exists()
+        return
+    with runner.patch.object(ev, "discover_val_videos", wraps=ev.discover_val_videos) as discover:
+        runner.main(command)
+        assert discover.call_count == 1
+    report = json.loads(stats.read_text())
+    rebuilds = {"off": 2, "rebuild": 1, "dtype": 1}.get(case, 0)
+    assert report["success"] and report["mode"] == "ckpt_list"
+    assert report["eligible"] == (case != "off")
+    assert report["weight_swaps"] == 2 - rebuilds and report["stream_rebuilds"] == rebuilds
+    assert report["models_loaded"] == 1 + rebuilds
+    if case != "off":
+        assert report["captures"] == len(leases) == 1 + rebuilds
+        assert report["replays"] == report["graph_hits"] + report["captures"]
+        assert report["frame_cache_hits"] == 2 * report["frame_cache_misses"] > 0
+    else:
+        assert not leases and report["frame_cache_hits"] == 0
+    assert all(lease.closed for lease in leases)
+    hashes = set()
+    for i, job in enumerate(jobs):
+        entry = report["entries"][i]
+        assert entry == json.loads(Path(job["stats_json"]).read_text())
+        assert entry["swapped"] == (i > rebuilds)
+        assert entry["rebuilt"] == (0 < i <= rebuilds)
+        assert entry["captures"] == int(case != "off" and i <= rebuilds)
+        assert entry["models_loaded"] == int(i <= rebuilds)
+        assert entry["graph_invalidations"] == 0
+        assert entry["replays"] == entry["graph_hits"] + entry["captures"]
+        assert entry["ckpt_sha256"] == _sha(Path(job["ckpt"]))
+        cold = tmp_path / f"cold{i}"
+        runner.main([*flags, "--ckpt", job["ckpt"], "--which", job["which"], "--out", str(cold)])
+        out = Path(job["out_dir"])
+        name = "shard_0_of_2.objects.json" if case == "sharded" else "summary.json"
+        left, right = [json.loads((path / name).read_text()) for path in (out, cold)]
+        for summary in (left, right):
+            summary["config"].pop("wall_s", None)
+        assert left["config"] == right["config"]
+        assert left["config"]["config_hash"] and left["config"]["ckpt_sha256"] == entry["ckpt_sha256"]
+        if case != "sharded":
+            assert left["datasets"] == right["datasets"]
+        name = "per_frame.shard_0_of_2.jsonl" if case == "sharded" else "per_frame.jsonl"
+        assert _sha(out / name) == _sha(cold / name)
+        hashes.add(_sha(out / name))
+    assert len(hashes) == 3
+
+
+@pytest.mark.parametrize("control", ["val.sha256", "val.json.sha256", "sav/sav_test/sav_test.txt",
+                                     "block.json", "subset.json", "replay.jsonl"])
+def test_list_input_aliases_before_writes(ev, tmp_path, monkeypatch, control):
+    monkeypatch.setattr(ev, "main", _unexpected)
+    ckpt, spec, stats = tmp_path / "teacher.pt", tmp_path / "jobs.json", tmp_path / "stats.json"
+    ckpt.touch()
+    val = tmp_path / "val.json"
+    val.write_text('{"shards":[]}')
+    source = tmp_path / control
+    source.parent.mkdir(parents=True, exist_ok=True)
+    source.write_text("{}")
+    out = tmp_path / "second"
+    out.mkdir()
+    (out / "summary.json").hardlink_to(source)
+    first = tmp_path / "first"
+    spec.write_text(json.dumps([dict(ckpt=str(ckpt), out=str(directory)) for directory in (first, out)]))
+    with pytest.raises(ValueError, match="separate paths"):
+        runner.main(["--g63a-ckpt-list", str(spec), "--g63a-stats-json", str(stats), "--data-root", str(tmp_path),
+                     "--val-manifest", str(val), "--val-blocklist", str(tmp_path / "block.json"),
+                     "--video-subset-manifest", str(tmp_path / "subset.json"),
+                     "--replay-mem-jsonl", str(tmp_path / "replay.jsonl")])
+    assert not first.exists() and not stats.exists() and source.read_text() == "{}"
+
+
+def test_list_png_links_cannot_redirect_native_writes(ev, tmp_path, monkeypatch):
+    monkeypatch.setattr(ev, "main", _unexpected)
+    ckpt, spec = tmp_path / "teacher.pt", tmp_path / "jobs.json"
+    ckpt.write_bytes(b"keep")
+    out = tmp_path / "out"
+    png = out / "preds_png" / "davis2017" / "first"
+    png.mkdir(parents=True)
+    spec.write_text(json.dumps([dict(ckpt=str(ckpt), out=str(out))]))
+    for link in ("hardlink_to", "symlink_to"):
+        frame = png / "00000.png"
+        getattr(frame, link)(ckpt)
+        with pytest.raises(ValueError, match="Linked PNG"):
+            runner.main(["--g63a-ckpt-list", str(spec), "--save-png"])
+        frame.unlink()
+    assert ckpt.read_bytes() == b"keep"

@@ -9,8 +9,8 @@ Stock Soup7 retains its training FP8 flag and uses BF16 in ordinary eval.
 The default bf16_exact retains PR-2K's FFT rounding. Opt into
 bf16_hyena for accelerated Hyena transforms with BF16 attention, or
 fp8_fast to also use FP8 SDPA. Both opt-in modes can change predictions.
-Use with a fixed eval model and a single inference stream. Close the
-lease before changing weights, configuration or the adapter's video.
+Use with a fixed eval model and a single inference stream. Use
+lease.swap_weights_inplace between videos for compatible checkpoints.
 Graphs share a bounded cache within the lease. Prefixes and overflow use
 the same kernels eagerly. Replays return owned outputs.
 PR-2K owns the device frame ring and per-video cache if attached. Without
@@ -31,6 +31,7 @@ from __future__ import annotations
 
 from bisect import bisect_left, bisect_right
 from collections import Counter, defaultdict
+from collections.abc import Mapping
 from contextlib import ExitStack, nullcontext, contextmanager
 from copy import deepcopy
 from functools import wraps, cache
@@ -637,8 +638,44 @@ _GRAPH_CAP = 4
 _RESOLUTION_COUNTERS = ("captures", "replays", "graph_hits", "eager_fallback_calls", "objbank_suffix_calls",
                         "g29_fft", "g28c_fft", "fp8_sdpa", "g26_qkv")
 # Registry transitions may take the metadata lock, never the execution lock.
+@dataclass
+class _CorruptFlag:
+    corrupt: bool = False
+
+
 _INSTALL_LOCK = threading.RLock()
+_LIVE_STATES = weakref.WeakSet()
 _MODEL_LIFETIMES = weakref.WeakValueDictionary()
+_CORRUPT_LOCK = threading.RLock()
+_CORRUPT_FLAGS: dict[int, tuple[weakref.ref, _CorruptFlag]] = {}
+
+
+def _corrupt_flag(model):
+    key = id(model)
+    with _CORRUPT_LOCK:
+        entry = _CORRUPT_FLAGS.get(key)
+        if entry is not None and entry[0]() is model:
+            return entry[1]
+        try:
+            def _cleanup(_ref, k=key):
+                with _CORRUPT_LOCK:
+                    cur = _CORRUPT_FLAGS.get(k)
+                    if cur is not None and cur[0] is _ref:
+                        del _CORRUPT_FLAGS[k]
+
+            ref = weakref.ref(model, _cleanup)
+        except TypeError:
+            try:
+                attrs = vars(model)
+            except TypeError:
+                return _CorruptFlag(False)
+            flag = attrs.get("_g63a_corrupt_flag")
+            if not isinstance(flag, _CorruptFlag):
+                flag = attrs["_g63a_corrupt_flag"] = _CorruptFlag(False)
+            return flag
+        flag = _CorruptFlag(False)
+        _CORRUPT_FLAGS[key] = (ref, flag)
+        return flag
 _CAPTURE_LOCK = threading.RLock()
 _REPO = _MODULE.parents[2]
 _PROVIDERS = {
@@ -691,12 +728,19 @@ def _g26_qkv(block, x_base, pending_res, *, thw, n_prefix_tokens, return_y,
     return total, None, q.view(b, -1, 2048), k.view(b, -1, 2048), v.view(b, -1, 2048), True
 
 
-def _scaled_linear(layer, pins, counts):
+def _pack_linear(layer):
+    scale = layer.weight.abs().amax().float().clamp_min(1e-12) / 448
+    weight = (layer.weight.float() / scale).clamp(-448, 448).to(torch.float8_e4m3fn).t()
+    return scale, weight
+
+
+def _scaled_linear(layer, pins, counts, refresh=None):
     # Pilot only. Dynamic input scales belong to this invocation, never to a
     # previous frame or object. Weights can be packed once for a frozen graph.
     probe = _providers().cudnn_fp8_sdpa_probe
-    scale = layer.weight.abs().amax().float().clamp_min(1e-12) / 448
-    weight = (layer.weight.float() / scale).clamp(-448, 448).to(torch.float8_e4m3fn).t()
+    scale, weight = _pack_linear(layer)
+    if refresh is not None:
+        refresh.linear.append((layer, (scale, weight)))
     pins.extend((scale, weight))
 
     def linear(x):
@@ -736,7 +780,8 @@ def _spatial_signature(mx):
 class _SpatialFilters(dict):
     """Share only the spatial part of PR-2K's joint filter across temporal lengths."""
 
-    def __init__(self, mixer, spatial, counts):
+    def __init__(self, mixer, spatial, counts, refresh=None):
+        self.refresh = refresh
         super().__init__()
         self.mixer = mixer
         self.spatial = spatial
@@ -747,7 +792,7 @@ class _SpatialFilters(dict):
         return (*_spatial_signature(self.mixer), 2 * h, 2 * w, *options)
 
     def get(self, key, default=None):
-        if key[0] != "2d1d":
+        if self.spatial is None or key[0] != "2d1d":
             return super().get(key, default)
         spatial_key = self._key(key)
         joint_key = (key[1], spatial_key)
@@ -761,12 +806,16 @@ class _SpatialFilters(dict):
             temporal = self.mixer.temporal_kernel(
                 key[1], conditioning=None, causal=key[4], out_dtype=key[-1]).contiguous()
         value = hw, temporal, spec
+        if self.refresh is not None:
+            self.refresh.filters.append((self.mixer, key, value))
         super().__setitem__(joint_key, value)
         self.counts["spatial_hits"] += 1
         return value
 
     def __setitem__(self, key, value):
-        if key[0] == "2d1d":
+        if self.refresh is not None:
+            self.refresh.filters.append((self.mixer, key, value))
+        if self.spatial is not None and key[0] == "2d1d":
             hw, _, spec = value
             spatial_key = self._key(key)
             self.spatial[spatial_key] = hw, spec
@@ -775,7 +824,7 @@ class _SpatialFilters(dict):
         super().__setitem__(key, value)
 
 
-def _exact_fft72(hyena, x, k, shortcut, crop_h, crop_w, spatial=None):
+def _exact_fft72(hyena, x, k, shortcut, crop_h, crop_w, spatial=None, refresh=None):
     """Bound the 1152 view's FP32 cuFFT workspace without changing spatial transforms."""
     # The pinned PR-2K fallback transforms each (channel, frame) independently.
     # Keep whole kernel groups together. The crop and shortcut use PR-2K's
@@ -787,6 +836,8 @@ def _exact_fft72(hyena, x, k, shortcut, crop_h, crop_w, spatial=None):
         if spectrum is None:
             spectrum = torch.fft.rfft2(k.float(), s=(144, 144))
             spatial[key] = spectrum
+        if refresh is not None:
+            refresh.exact[k] = spectrum
 
     def part(features, kernels, skip, cached):
         b, c, t, h, w = features.shape
@@ -814,7 +865,7 @@ def _exact_fft72(hyena, x, k, shortcut, crop_h, crop_w, spatial=None):
 
 
 @contextmanager
-def _engines(model, size, stages, pins, counts, *, eager_cache=None, spatial=None):
+def _engines(model, size, stages, pins, counts, *, eager_cache=None, spatial=None, refresh=None):
     """Scope the same kernel routes to eager calls or graph warmup and capture."""
     from second_opt.vos import hyena_nd
 
@@ -842,14 +893,14 @@ def _engines(model, size, stages, pins, counts, *, eager_cache=None, spatial=Non
                     stack.enter_context(patch.object(mx, "_run_sdpa", sdpa))
             if "linear" in stages and hasattr(block.mlp, "w1"):
                 for layer in (block.mlp.w1, block.mlp.w2):
-                    stack.enter_context(patch.object(layer, "forward", _scaled_linear(layer, pins, counts)))
+                    stack.enter_context(patch.object(layer, "forward", _scaled_linear(layer, pins, counts, refresh)))
             if block.kind == "H":
                 # Private cached kernels prevent a bare prewarm from silently
                 # bypassing G29 or retaining spectra for the whole prefix ramp.
                 filters = eager_cache.get(mx) if eager_cache is not None else None
                 if filters is None:
-                    filters = (_SpatialFilters(mx, spatial, counts)
-                               if spatial is not None and size in (1024, 1152) else {})
+                    shared = spatial if size in (1024, 1152) else None
+                    filters = _SpatialFilters(mx, shared, counts, refresh)
                     if eager_cache is not None:
                         eager_cache[mx] = filters
                 pins.append(filters)
@@ -873,6 +924,8 @@ def _engines(model, size, stages, pins, counts, *, eager_cache=None, spatial=Non
                         # spectra. Pin them even on runtimes without capture IDs.
                         kfh, sg = side[:2]
                         if eager_cache is not None or torch.cuda.is_current_stream_capturing():
+                            if refresh is not None:
+                                refresh.record_g29(bundle[0], kfh, sg)
                             pins.extend((kfh, sg))
                             counts["g29_fft"] += 1
                             return g29.g29_hyena_tc_fft_eval_fwd_op(x, kfh, sg, bundle[1], 128)
@@ -890,7 +943,7 @@ def _engines(model, size, stages, pins, counts, *, eager_cache=None, spatial=Non
                         or (crop_h, crop_w) != (71, 71)):
                     return original(x, k, shortcut, crop_h, crop_w)
                 counts["exact_fft72"] += 1
-                return _exact_fft72(hyena_nd, x, k, shortcut, crop_h, crop_w, spatial)
+                return _exact_fft72(hyena_nd, x, k, shortcut, crop_h, crop_w, spatial, refresh)
 
             stack.enter_context(patch.object(hyena_nd, "_hyena640_fftconv2d_fwd_op", exact72))
 
@@ -906,6 +959,8 @@ def _engines(model, size, stages, pins, counts, *, eager_cache=None, spatial=Non
                 n = g28c.alias_free_fft_len(x.size(-1), k.size(-1), crop_w)
                 if k not in spectra:
                     spectra[k] = g28c.compute_khat(k, n)
+                    if refresh is not None:
+                        refresh.g28c.append((k, n, spectra[k]))
                 counts["g28c_fft"] += 1
                 return g28c.hyena72_conv_khat(x, *spectra[k], shortcut, crop_h, crop_w, n)
 
@@ -1019,7 +1074,7 @@ def _pin_hyena_tables(stack, state, pins):
                 raise RuntimeError(f"missing warmup for {name}{key}")
             table = getter(*args, **kwargs).copy()
             tables[key] = table
-            pins.extend(t for t in torch.utils._pytree.tree_leaves(table) if torch.is_tensor(t))
+            pins.extend(_leaves(table))
         return tables[key]
 
     # PR-2K's cached Toeplitz path looks up a separate KW=1 table even
@@ -1028,11 +1083,172 @@ def _pin_hyena_tables(stack, state, pins):
     stack.enter_context(_hyena_table_hooks(names, lookup))
 
 
+def _build_filter(mx, key, captured):
+    """Mirror pinned HyenaND3D._forward_from_qkv for captured teacher geometries."""
+    from second_opt.vos import hyena_nd as hyena
+
+    mode, t, h, w, causal, triton = key[:6]
+    shape = (t if mode == "3d" else 1, h, w)
+    if mx._can_use_fused_siren3_mask(None, triton):
+        kernel = mx._run_fused_siren3_mask_bhl(shape, out_is_bf16=False)
+    else:
+        blh, coords = mx.kernel_gen(shape, conditioning=None, use_triton=triton)
+        kernel = mx.mask.apply_and_to_bhl(blh, coords, use_triton=triton)
+    if mode == "3d":
+        if causal:
+            kernel = kernel[:, :, t - 1:]
+        return kernel.contiguous(), 0 if causal else t - 1, h - 1, w - 1
+
+    hw = kernel.squeeze(2).contiguous()
+    dtype = key[-1]
+    temporal = mx.temporal_kernel(t, conditioning=None, causal=causal, out_dtype=dtype).contiguous()
+    # Use the route selected at capture. Eligibility may have been patched by G29.
+    spec = captured[2]
+    if spec is not None:
+        if spec[0] == "nvsubq_kf":
+            bundle = hyena.nvsubq_build_eval_kf(hw, mx.shortcut, h - 1, w - 1, key[7], dtype)
+            spec = ("nvsubq_kf", key[7], bundle)
+        elif spec[0] == "toep_w10":
+            fw = spec[1]
+            table = hyena._w10_get_1d_dft_tables(w, hw.size(-1), fw, w - 1, hw.device)
+            spec = ("toep_w10", fw, *hyena._w10_launch_rfft1d_k(hw, fw, table, hyena._dot_prec_for_dtype(dtype)))
+        else:
+            raise RuntimeError(f"unsupported captured Hyena spectrum {spec[0]}")
+    return hw, temporal, spec
+
+
+class _RefreshPlan:
+    """References into warmup storage, independent of subsequent cache eviction."""
+
+    def __init__(self):
+        self.linear = []
+        self.filters = []
+        self.exact = {}
+        self.g28c = []
+        self.g29 = []
+
+    def record_g29(self, kf, kfh, sg):
+        for _, key, value in self.filters:
+            if key[0] != "2d1d":
+                continue
+            hw, _, spec = value
+            if spec is not None and spec[0] == "nvsubq_kf" and spec[2][0] is kf:
+                self.g29.append((kf, hw, key[2] - 1, key[3] - 1, key[7], (kfh, sg)))
+                return
+        raise RuntimeError("G29 spectrum has no captured Hyena filter")
+
+    def destinations(self):
+        for _, dst in self.linear:
+            yield dst
+        for _, _, dst in self.filters:
+            yield dst
+        yield from self.exact.values()
+        for *_, dst in self.g28c:
+            yield dst
+        for *_, dst in self.g29:
+            yield dst
+
+
+def _leaves(tree):
+    if isinstance(tree, torch.Tensor):
+        yield tree
+    elif isinstance(tree, dict):
+        for item in tree.values():
+            yield from _leaves(item)
+    elif isinstance(tree, (list, tuple)):
+        for item in tree:
+            yield from _leaves(item)
+
+
+def _refresh_graphs(plans):
+    # One write per physical buffer across views, query counts and temporal lengths.
+    written = set()
+
+    def update(dst, make):
+        leaves = list(_leaves(dst))
+        if all(t.data_ptr() in written for t in leaves):
+            return
+        for old, new in zip(leaves, _leaves(make()), strict=True):
+            if old.shape != new.shape or old.dtype != new.dtype:
+                raise RuntimeError("captured buffer shape or dtype changed")
+            ptr = old.data_ptr()
+            if ptr not in written and ptr != new.data_ptr():
+                # Some spectra and packed weights were allocated in inference mode.
+                with torch.inference_mode() if old.is_inference() else nullcontext():
+                    old.copy_(new)
+            written.add(ptr)
+
+    filters = defaultdict(list)
+    for plan in plans:
+        for layer, dst in plan.linear:
+            update(dst, lambda: _pack_linear(layer))
+        for mx, key, dst in plan.filters:
+            filters[mx, key].append(dst)
+    for (mx, key), destinations in filters.items():
+        # Keep at most one fresh filter tuple live across all query shapes.
+        fresh = _build_filter(mx, key, destinations[0])
+        for dst in destinations:
+            update(dst, lambda: fresh)
+        del fresh
+    for plan in plans:
+        for hw, dst in plan.exact.items():
+            update(dst, lambda: torch.fft.rfft2(hw.float(), s=(144, 144)))
+        for hw, n, dst in plan.g28c:
+            update(dst, lambda: _providers().g28c.compute_khat(hw, n))
+        for kf, hw, h, w, n, dst in plan.g29:
+            provider = _providers().g29
+            # The original version-bound lookup is stale. Replays own the
+            # pinned pair directly and refresh never registers another side entry.
+            with provider._LOCK:
+                provider._EVAL_KF_TC_SIDE.pop(id(kf), None)
+            update(dst, lambda: provider.build_kf_hat_general(hw.detach(), h, w, n))
+
+
+_POOL_CACHES = {
+    "second_opt.vos.corr_kernels": ("_COORD_CACHE",),
+    "second_opt.vos.hyena_nd": ("_DFT_CACHE", "_SPATIAL_2D_DFT_CACHE", "_CONV1D_T_DIAG_CACHE",
+                                "_W10_DFT1D_TABLE_CACHE", "_W10_PHASE_TABLE_CACHE", "_W10_BWD_PHASE_CACHE"),
+    "second_opt.vos.attention_3d": ("_CUDNN_CONST_SCALARS_CACHE", "_CUDNN_DEV_SCRATCH_CACHE"),
+    "gb300_speedup_lab.fp8_trunk.cudnn_fp8_sdpa_probe": ("_CONST_SCALARS_CACHE",),
+    "gb300_speedup_lab.walnut_h4k4_lab.g29_128m_fp8_staircase_and_fast_teacher_v2_sm103": ("_DFT_MATS_CACHE",),
+    "second_opt.vos.sm103_speedups.gluon_nvfp4_hyena_sm103": (
+        "_GLUON_HYENA_DFT_CACHE", "_GLUON_EMPTY_SENTINELS", "_GLUON_Q64_DESC_CACHE"),
+    "second_opt.vos.nvfp4_mlp": ("_RHT16_MAT_CACHE", "_RHT64_BF16_CACHE", "_GPU_SR_SEED_BUFS"),
+    "second_opt.vos.nvfp4_qkv": ("_EMPTY_SENTINELS",),
+    "second_opt.vos.metrics": ("_DISK_KERNEL_CACHE", "_DISK_KERNEL_TORCH_CACHE"),
+    "second_opt.vos.data": ("_SPATIAL_COORD_CACHE",),
+    "second_opt.vos.loss_kernels_q4": ("_DUMMY_CACHE", "_ONES_CACHE", "_SCRATCH_CACHE"),
+}
+
+
+def _pin_runtime_caches(model, pins):
+    # eval_eager_guard restores dicts in place between checkpoints. Keep the
+    # leaves themselves, including values in dict subclasses opaque to PyTree.
+    from second_opt.vos.regional_compile import _INSTANCE_CACHE_ATTRS
+
+    seen = {id(t) for t in pins}
+
+    def pin(owner, names):
+        for name in names:
+            for tensor in _leaves(getattr(owner, name, None)):
+                if id(tensor) not in seen:
+                    pins.append(tensor)
+                    seen.add(id(tensor))
+
+    names = (*_INSTANCE_CACHE_ATTRS, "_cached_rope", "_w1_bf16_shadow", "_w2_bf16_shadow")
+    for module in model.modules():
+        pin(module, names)
+    for path, names in _POOL_CACHES.items():
+        if (module := sys.modules.get(path)) is not None:
+            pin(module, names)
+
+
 class _Replay:
     """One immutable model signature and one static view geometry per captured graph."""
 
     def __init__(self, state, inputs, call, attached):
         self.pins = []
+        self.refresh = _RefreshPlan()
         self.inputs = {k: t.clone() for k, t in inputs.items()}
         self.graph = torch.cuda.CUDAGraph()
         self.stream = state.capture_stream
@@ -1043,7 +1259,7 @@ class _Replay:
         with _preserve_teacher_diagnostics(model), torch.cuda.stream(self.stream), \
                 torch.autocast("cuda", dtype=torch.bfloat16, cache_enabled=False), \
                 _engines(model, size, state.stages, self.pins, calls,
-                         spatial=state.spatial_filters), ExitStack() as stack:
+                         spatial=state.spatial_filters, refresh=self.refresh), ExitStack() as stack:
             local = state._lifetime.local
             static_stem = None
             if attached:
@@ -1074,6 +1290,7 @@ class _Replay:
 
             _pin_hyena_tables(stack, state, self.pins)
             forward()
+            _pin_runtime_caches(model, self.pins)
             self.stream.synchronize()
             torch.cuda.empty_cache()
             calls.clear()
@@ -1083,6 +1300,7 @@ class _Replay:
                     self.outputs = forward()
             finally:
                 state.capturing = False
+            _pin_runtime_caches(model, self.pins)
         self.calls = dict(calls)
         patch_size = model.config.patch_size
         thw = (inputs["rgb"].size(1), size // patch_size, size // patch_size)
@@ -1301,6 +1519,10 @@ def belady_stem_cache(ev):
             uses = _spread_uses(ev._evenly_spread_indices, video.n_frames, prompts,
                                 ad.cfg.window_size, video.chunk_n)
             video._stem_cache = Cache(capacity=cache.capacity, pinned_indices=cache.pinned, uses=uses)
+            with _INSTALL_LOCK:
+                for state in _LIVE_STATES:
+                    if state.model is getattr(ad, "model", None):
+                        state.belady_caches.add(video._stem_cache)
 
     with ExitStack() as stack, patch.object(runner, "_ensure_video_caches_for_adapter", create):
         yield
@@ -1335,6 +1557,11 @@ class _ModelLifetime:
         self.patches = ExitStack()
         self.model_wrapper = self.stem_wrapper = None
         self.suffix_installed = False
+        self._corrupt = _corrupt_flag(model)
+
+    @property
+    def corrupt_weights(self):
+        return self._corrupt.corrupt
 
     def _bind_diagnostics(self, mid):
         # PR-2K reads, slices and clears this attribute inside unmodified
@@ -1483,6 +1710,8 @@ class _ModelLifetime:
 
         @wraps(native)
         def forward(mod, frames_rgb, prompt_mask, **kw):
+            if self._corrupt.corrupt:
+                raise RuntimeError("G63A weights are corrupted after an incomplete swap rollback")
             if torch.compiler.is_compiling():
                 return native(mod, frames_rgb, prompt_mask, **kw)
             # Only nn.Module's dispatch shares the slot through its hooks.
@@ -1500,6 +1729,8 @@ class _ModelLifetime:
         model.forward = self.model_wrapper
 
     def stem_forward(self, frames, prompt_mask, **kwargs):
+        if self._corrupt.corrupt:
+            raise RuntimeError("G63A weights are corrupted after an incomplete swap rollback")
         if not torch.compiler.is_compiling():
             slot = getattr(self.local, "claimed_stem", None)
             if slot is not None:
@@ -1569,6 +1800,201 @@ class _ModelLifetime:
             self._detach_if_idle()
 
 
+def _tensor_byte_interval(t):
+    lo = hi = 0
+    for stride, size in zip(t.stride(), t.shape):
+        if size > 1:
+            delta = (size - 1) * stride
+            if delta < 0:
+                lo += delta
+            else:
+                hi += delta
+    base = t.data_ptr()
+    step = t.element_size()
+    return str(t.device), base + lo * step, base + (hi + 1) * step
+
+
+def _weight_intervals(weights):
+    raw = sorted(_tensor_byte_interval(t) for t in weights
+                 if t.layout == torch.strided and t.numel() and not t.is_meta and not t._is_zerotensor())
+    merged = []
+    for device, start, end in raw:
+        if merged and merged[-1][0] == device and start <= merged[-1][2]:
+            prev_dev, prev_start, prev_end = merged[-1]
+            if end > prev_end:
+                merged[-1] = (prev_dev, prev_start, end)
+        else:
+            merged.append((device, start, end))
+    return tuple(merged)
+
+
+def _intervals_overlap(a, b):
+    i = j = 0
+    while i < len(a) and j < len(b):
+        da, la, ha = a[i]
+        db, lb, hb = b[j]
+        if da < db or (da == db and ha <= lb):
+            i += 1
+        elif db < da or hb <= la:
+            j += 1
+        else:
+            return True
+    return False
+
+
+def _expert_shadows(model):
+    for module in model.modules():
+        for name in ("_w1_bf16_shadow", "_w2_bf16_shadow"):
+            shadow = getattr(module, name, None)
+            if isinstance(shadow, torch.Tensor):
+                yield shadow
+
+
+def _model_intervals(model):
+    return _weight_intervals((*model.parameters(), *model.buffers(), *_expert_shadows(model)))
+
+
+_MISSING_SHADOW = object()
+
+
+def _shadow_meta(t):
+    if not isinstance(t, torch.Tensor) or t.layout != torch.strided or t.is_meta or t._is_zerotensor():
+        return None
+    return (t.data_ptr(), t.untyped_storage(), t.storage_offset(), tuple(t.shape), tuple(t.stride()))
+
+
+@dataclass
+class _ExpertSnapshot:
+    module: torch.nn.Module
+    s1: torch.Tensor | None
+    s2: torch.Tensor | None
+    was_valid: bool
+    weight_attrs: tuple
+    meta: tuple
+
+    @classmethod
+    def capture(cls, module):
+        s1 = getattr(module, "_w1_bf16_shadow", None)
+        s2 = getattr(module, "_w2_bf16_shadow", None)
+        valid = s1 is not None and s2 is not None and getattr(module, "_bf16_shadow_valid", True)
+        if valid and hasattr(module, "_get_valid_bf16_shadows"):
+            a, b = module._get_valid_bf16_shadows(module.w1.device, torch.bfloat16)
+            valid = a is s1 and b is s2
+        attrs = tuple(getattr(w, "_gmoe_bf16_shadow", _MISSING_SHADOW) for w in (module.w1, module.w2))
+        return cls(module, s1, s2, valid, attrs, (_shadow_meta(s1), _shadow_meta(s2)))
+
+    def has_shadows(self):
+        return self.s1 is not None or self.s2 is not None
+
+    def can_refresh_inplace(self):
+        m = self.module
+        return all(
+            isinstance(s, torch.Tensor) and s.shape == w.shape and s.device == w.device
+            and s.dtype == torch.bfloat16 and s.layout == torch.strided and s.is_contiguous()
+            and not s.is_meta and not s.is_inference() and not s._is_zerotensor()
+            and not s.is_neg() and not s.is_conj()
+            for s, w in ((self.s1, m.w1), (self.s2, m.w2))
+        )
+
+    def restore_storage(self):
+        for s, meta in ((self.s1, self.meta[0]), (self.s2, self.meta[1])):
+            if s is not None and meta is not None:
+                ptr, storage, offset, shape, stride = meta
+                if (s.data_ptr() != ptr or s.storage_offset() != offset
+                        or tuple(s.shape) != shape or tuple(s.stride()) != stride):
+                    s.set_(storage, offset, shape, stride)
+
+    def storage_matches(self):
+        m = self.module
+        return (
+            m._w1_bf16_shadow is self.s1
+            and m._w2_bf16_shadow is self.s2
+            and self.meta[0] is not None
+            and self.meta[1] is not None
+            and m._w1_bf16_shadow.data_ptr() == self.meta[0][0]
+            and m._w2_bf16_shadow.data_ptr() == self.meta[1][0]
+            and m._w1_bf16_shadow.storage_offset() == self.meta[0][2]
+            and m._w2_bf16_shadow.storage_offset() == self.meta[1][2]
+            and tuple(m._w1_bf16_shadow.shape) == self.meta[0][3]
+            and tuple(m._w2_bf16_shadow.shape) == self.meta[1][3]
+            and tuple(m._w1_bf16_shadow.stride()) == self.meta[0][4]
+            and tuple(m._w2_bf16_shadow.stride()) == self.meta[1][4]
+        )
+
+    def restore(self, failed):
+        m = self.module
+        m._w1_bf16_shadow, m._w2_bf16_shadow = self.s1, self.s2
+        for weight, attr in zip((m.w1, m.w2), self.weight_attrs, strict=True):
+            if attr is _MISSING_SHADOW:
+                vars(weight).pop("_gmoe_bf16_shadow", None)
+            else:
+                weight._gmoe_bf16_shadow = attr
+        if self.was_valid and not any(id(t) in failed for t in (m.w1, m.w2, self.s1, self.s2)):
+            m.mark_bf16_shadows_valid()
+        else:
+            m.invalidate_bf16_shadows()
+
+
+def _validate_swap_destinations(model):
+    # Include nonpersistent buffers and repeated registrations. Detached state_dict
+    # entries alone cannot tell us whether the registered tensors are leaves.
+    intervals = []
+    seen = set()
+    for tensors in (model.named_parameters(remove_duplicate=False),
+                    model.named_buffers(remove_duplicate=False)):
+        for name, dst in tensors:
+            if id(dst) in seen:
+                continue
+            seen.add(id(dst))
+            if (dst.layout != torch.strided or dst.is_meta or not dst.is_leaf or dst.is_inference()
+                    or dst._is_zerotensor() or dst.is_neg() or dst.is_conj()):
+                raise RuntimeError(f"destination {name} is not writable for in-place swap")
+            if not dst.numel():
+                continue
+            span = 1
+            for stride, size in sorted((s, n) for s, n in zip(dst.stride(), dst.shape) if n > 1):
+                if stride < span:
+                    raise RuntimeError(f"destination {name} has internally overlapping or invalid strides")
+                span += (size - 1) * stride
+            # Absolute half-open byte intervals also catch distinct storage wrappers.
+            start = dst.data_ptr()
+            intervals.append((str(dst.device), start, start + span * dst.element_size()))
+    intervals.sort()
+    for (device, _, end), (other, start, _) in zip(intervals, intervals[1:]):
+        if device == other and start < end:
+            raise RuntimeError("destination parameters share overlapping storage; cannot swap weights in place")
+    return tuple(intervals)
+
+
+def _swap_pairs(model, state_dict):
+    if not isinstance(state_dict, Mapping):
+        raise TypeError("swap_weights_inplace requires a state dict mapping")
+    expected = dict(model.named_parameters(remove_duplicate=False))
+    expected.update(model.named_buffers(remove_duplicate=False))
+    if state_dict.keys() != expected.keys():
+        # A caller iterating named_parameters/buffers sees only the first name of each tie.
+        expected = dict(model.named_parameters())
+        expected.update(model.named_buffers())
+        if state_dict.keys() != expected.keys():
+            raise ValueError("swap_weights_inplace keys differ from named parameters and buffers")
+    pairs = {}
+    for name, dst in expected.items():
+        src = state_dict[name]
+        if (not isinstance(src, torch.Tensor) or src.layout != torch.strided or src.is_meta
+                or src._is_zerotensor() or src.is_inference() or src.is_quantized):
+            raise ValueError(f"{name} must be a materialized non-inference tensor")
+        if (src.shape != dst.shape or src.is_floating_point() != dst.is_floating_point()
+                or (not src.is_floating_point() and src.dtype != dst.dtype)):
+            raise ValueError(f"{name} incompatible shape or dtype family")
+        if src.is_floating_point() or src.is_complex():
+            if not src.isfinite().all() or (src.dtype != dst.dtype and not src.to(dst.dtype).isfinite().all()):
+                raise ValueError(f"nonfinite checkpoint weight at {name}")
+        if id(dst) in pairs and not torch.equal(src, pairs[id(dst)][1]):
+            raise ValueError(f"conflicting values for tied weight {name}")
+        pairs[id(dst)] = dst, src
+    return list(pairs.values())
+
+
 class _RGBWindows:
     def __init__(self, model, mode="bf16_exact", *, max_graphs=_GRAPH_CAP, max_graph_vram_gib=48.0,
                  max_graph_batch=2, allow_cuda_graphs="auto", window=24):
@@ -1604,10 +2030,17 @@ class _RGBWindows:
                                     batch_cap_skips=0, graph_oom_fallbacks=0, graph_pressure_evictions=0)
         self.model = model
         self.stem = model.stem
+        self.belady_caches = weakref.WeakSet()
         self.views = []
         self.slots = []
         self.signature = self.weights = None
+        self._swap_intervals = ()
         with _INSTALL_LOCK:
+            # A swap releases the registry lock before any device work.
+            for other in _LIVE_STATES:
+                if other._swap_intervals and _intervals_overlap(other._swap_intervals, _model_intervals(model)):
+                    raise RuntimeError("another live G63A state is swapping shared weight storage")
+            _LIVE_STATES.add(self)
             self._lifetime = _MODEL_LIFETIMES.get(id(model))
             if self._lifetime is None:
                 self._lifetime = _MODEL_LIFETIMES[id(model)] = _ModelLifetime(model)
@@ -1620,9 +2053,241 @@ class _RGBWindows:
         self.padded_frames = 0
         self.reused_frames = self.encoded_frames = self.layout_calls = self.visibility_calls = 0
 
+    @property
+    def _corrupt_weights(self):
+        return self._lifetime._corrupt.corrupt
+
     def clear(self):
         self.views.clear()
         self.signature = self.weights = None
+
+    def swap_weights_inplace(self, state_dict):
+        """Replace a frozen checkpoint between calls, retaining all graph addresses."""
+        # Never wait for a dispatch that may itself be entering a lease API.
+        if not self._dispatch_lock.acquire(blocking=False):
+            raise RuntimeError("swap during active dispatch")
+        with ExitStack() as stack, torch.inference_mode(False), torch.no_grad():
+            stack.callback(self._dispatch_lock.release)
+            with _INSTALL_LOCK:
+                stack.enter_context(self.lock)
+                intervals = self._reserve_swap()
+            try:
+                self._swap_locked(state_dict, intervals)
+            finally:
+                self._swap_intervals = ()
+
+    def _reserve_swap(self):
+        if self._restored:
+            raise RuntimeError("cannot swap weights on a retired state")
+        if self._inflight_calls or self._lifetime.inflight or self.capturing:
+            raise RuntimeError("cannot swap with active inflight calls")
+        from second_opt.vos.pre_mem_vis import vis_pre_model_output_hook
+
+        model = self.model
+        if (model.training or _has_hooks(model, children_only=True, check_training=True)
+                or model._forward_pre_hooks or model._backward_hooks or model._backward_pre_hooks
+                or tuple(model._forward_hooks.values()) not in ((), (vis_pre_model_output_hook,))):
+            raise RuntimeError("swap requires eval mode without user hooks")
+        intervals = _validate_swap_destinations(model)
+        shadows = _weight_intervals(_expert_shadows(model))
+        if _intervals_overlap(intervals, shadows):
+            raise RuntimeError("expert shadows overlap weight storage")
+        intervals = tuple(sorted((*intervals, *shadows)))
+        for other in _LIVE_STATES:
+            if other is not self and _intervals_overlap(intervals, other._swap_intervals or _model_intervals(other.model)):
+                raise RuntimeError("another live G63A state shares weight storage")
+        self._swap_intervals = intervals
+        return intervals
+
+    def _swap_locked(self, state_dict, intervals):
+        model = self.model
+        if self.graphs and self.graph_signature != self._signature(self.graph_device):
+            raise RuntimeError("captured model signature changed before swap")
+        pairs = _swap_pairs(model, state_dict)
+        sources = _weight_intervals(state_dict.values())
+        if _intervals_overlap(intervals, sources):
+            raise ValueError("source aliases destination weight storage")
+        devices = {dst.device for dst, _ in pairs if dst.is_cuda}
+        if self.graph_device is not None:
+            devices.add(self.graph_device)
+
+        def synchronize():
+            for device in devices:
+                torch.cuda.synchronize(device)
+            if self.capture_stream is not None:
+                self.capture_stream.synchronize()
+
+        synchronize()
+        plans = [graph.refresh for graph in self.graphs.values()]
+        buffers = {(dst.device, dst.data_ptr()): dst for dst, _ in pairs if dst.numel()}
+        plan_dests = []
+        for plan in plans:
+            for tree in plan.destinations():
+                for dst in _leaves(tree):
+                    if dst.numel():
+                        plan_dests.append(dst)
+                    buffers.setdefault((dst.device, dst.data_ptr()), dst)
+        if plan_dests and _intervals_overlap(_weight_intervals(plan_dests), _weight_intervals(_expert_shadows(model))):
+            raise RuntimeError("captured refresh buffer overlaps expert shadow storage")
+        # PR-2K's CUDA loader materializes RoutedExperts shadows as plain
+        # attributes. Captured expert kernels can read these addresses directly.
+        experts = [_ExpertSnapshot.capture(m) for m in model.modules()
+                   if callable(getattr(m, "refresh_bf16_shadows_from_weights", None))]
+        refresh_experts = set()
+        for expert in experts:
+            if plans and expert.has_shadows():
+                if not expert.can_refresh_inplace():
+                    raise RuntimeError("captured expert shadow storage cannot be refreshed in place")
+                refresh_experts.add(id(expert))
+            elif expert.was_valid:
+                refresh_experts.add(id(expert))
+        if refresh_experts:
+            shadow_intervals = sorted(
+                _tensor_byte_interval(dst)
+                for expert in experts if id(expert) in refresh_experts
+                for dst in (expert.s1, expert.s2)
+                if isinstance(dst, torch.Tensor) and dst.numel()
+            )
+            for (device, _, end), (other, start, _) in zip(shadow_intervals, shadow_intervals[1:]):
+                if device == other and start < end:
+                    raise RuntimeError("expert shadows share overlapping storage; cannot refresh in place")
+        for expert in experts:
+            # Share the transaction's backups and restore each address once.
+            for dst in (expert.s1, expert.s2):
+                if isinstance(dst, torch.Tensor) and dst.numel():
+                    buffers.setdefault((dst.device, dst.data_ptr()), dst)
+
+        if _intervals_overlap(_weight_intervals(buffers.values()), sources):
+            raise ValueError("source aliases captured buffer storage")
+
+        def stream():
+            return torch.cuda.stream(self.capture_stream) if self.capture_stream is not None else nullcontext()
+
+        with stream():
+            backups = [(dst, dst.clone()) for dst in buffers.values()]
+        flag = self._lifetime._corrupt
+        was_corrupt = flag.corrupt
+        # Write-ahead quarantine before the first mutation: any interrupt or
+        # incomplete rollback stays fail-closed until a verified commit/restore.
+        flag.corrupt = True
+        try:
+            with stream():
+                for dst, src in pairs:
+                    dst.copy_(src, non_blocking=dst.is_cuda)
+                for expert in experts:
+                    if id(expert) in refresh_experts:
+                        expert.module.refresh_bf16_shadows_from_weights()
+                    else:
+                        expert.module.invalidate_bf16_shadows()
+                if plans:
+                    with torch.autocast("cuda", dtype=torch.bfloat16, cache_enabled=False,
+                                        enabled=self.capture_stream is not None):
+                        _refresh_graphs(plans)
+                    for expert in experts:
+                        if id(expert) in refresh_experts and not expert.storage_matches():
+                            raise RuntimeError("captured expert shadow storage changed during swap")
+                synchronize()
+            self._clear_weight_caches()
+        except BaseException as failure:
+            rollback_error = None
+            rollback_ok = False
+            failed = set()
+            try:
+                with stream():
+                    for expert in experts:
+                        try:
+                            expert.restore_storage()
+                        except Exception as exc:
+                            for s in (expert.s1, expert.s2):
+                                if s is not None:
+                                    failed.add(id(s))
+                            if rollback_error is None:
+                                rollback_error = exc
+                with stream(), torch.inference_mode():
+                    pending = list(reversed(backups))
+                    for attempt in range(2):
+                        next_pending = []
+                        for dst, old in pending:
+                            try:
+                                torch.ops.aten.copy_.default(dst, old)
+                            except Exception as exc:
+                                next_pending.append((dst, old, exc))
+                        if not next_pending:
+                            break
+                        pending = [(dst, old) for dst, old, _ in next_pending]
+                        if attempt == 1:
+                            for dst, _, exc in next_pending:
+                                failed.add(id(dst))
+                                if rollback_error is None:
+                                    rollback_error = exc
+                    for expert in experts:
+                        try:
+                            expert.restore(failed)
+                        except Exception as exc:
+                            if rollback_error is None:
+                                rollback_error = exc
+                if plans:
+                    for expert in experts:
+                        if id(expert) in refresh_experts and not expert.storage_matches():
+                            if rollback_error is None:
+                                rollback_error = RuntimeError("captured expert shadow storage relocated during rollback")
+                            expert.module.invalidate_bf16_shadows()
+                rollback_ok = rollback_error is None
+            finally:
+                sync_ok = False
+                try:
+                    synchronize()
+                    sync_ok = True
+                finally:
+                    if rollback_ok and sync_ok and not was_corrupt:
+                        # Rollback advances version counters. Snapshot the caller's stream.
+                        try:
+                            if self.capture_stream is not None:
+                                self.graph_signature = self._signature(self.graph_device)
+                        except BaseException:
+                            self._drop_graphs_after_corrupt_rollback()
+                            raise
+                        else:
+                            flag.corrupt = False
+                    else:
+                        self._drop_graphs_after_corrupt_rollback()
+            if rollback_error is not None:
+                raise failure from rollback_error
+            raise
+        else:
+            flag.corrupt = False
+
+    def _drop_graphs_after_corrupt_rollback(self):
+        if self.graphs or self.capture_stream is not None:
+            self.counters["graph_invalidations"] += 1
+        with self.lock:
+            graphs, self.graphs = self.graphs, {}
+            self.graph_signature = None
+            self.capture_stream = self.graph_pool = self.graph_device = None
+            self.graph_live_bytes = self.graph_bytes = self.max_captured_batch = 0
+        graphs.clear()
+        try:
+            self._clear_weight_caches()
+        except BaseException:
+            pass
+        with self.lock:
+            if not self._restored:
+                self._lifetime.clear_diagnostics()
+
+    def _clear_weight_caches(self):
+        self.clear()
+        self.eager_filters.clear()
+        self.eager_signature = None
+        if self.spatial_filters is not None:
+            self.spatial_filters.clear()
+        for cache in self.belady_caches:
+            cache.clear()
+        for module in self.model.modules():
+            if hasattr(module, "_eval_filter_cache"):
+                module._eval_filter_cache.clear()
+        self._drain_g29()
+        if self.capture_stream is not None:
+            self.graph_signature = self._signature(self.graph_device)
 
     def eligible(self):
         from second_opt.vos.attention_3d import FlashAttention3D
@@ -1654,28 +2319,26 @@ class _RGBWindows:
                 g29._drain_dead_eval_kf_locked()
 
     def _reset_graphs(self):
-        try:
-            if (self.graphs or self.capture_stream is not None) and self.graph_device is not None:
-                torch.cuda.synchronize(self.graph_device)
-        finally:
-            with self.lock:
-                graphs, self.graphs = self.graphs, {}
-                self.graph_signature = None
-                self.capture_stream = self.graph_pool = self.graph_device = None
-                self.graph_live_bytes = self.graph_bytes = self.max_captured_batch = 0
-            graphs.clear()
-            self.eager_filters.clear()
-            if self.spatial_filters is not None:
-                self.spatial_filters.clear()
-            self.eager_signature = None
-            # Retirement scheduled its own cleanup before releasing the
-            # entry wrappers. Never schedule another one after teardown.
-            with self.lock:
-                if not self._restored:
-                    self._lifetime.clear_diagnostics()
-            # Dropping the private filter caches queues dead kf IDs in G29.
-            # Drain them now, preserving entries owned by other models.
-            self._drain_g29()
+        if (self.graphs or self.capture_stream is not None) and self.graph_device is not None:
+            torch.cuda.synchronize(self.graph_device)
+        with self.lock:
+            graphs, self.graphs = self.graphs, {}
+            self.graph_signature = None
+            self.capture_stream = self.graph_pool = self.graph_device = None
+            self.graph_live_bytes = self.graph_bytes = self.max_captured_batch = 0
+        graphs.clear()
+        self.eager_filters.clear()
+        if self.spatial_filters is not None:
+            self.spatial_filters.clear()
+        self.eager_signature = None
+        # Retirement scheduled its own cleanup before releasing the
+        # entry wrappers. Never schedule another one after teardown.
+        with self.lock:
+            if not self._restored:
+                self._lifetime.clear_diagnostics()
+        # Dropping the private filter caches queues dead kf IDs in G29.
+        # Drain them now, preserving entries owned by other models.
+        self._drain_g29()
 
     def _evict_for_vram(self, *, counter_key: str, preserve_eager_sig: bool = False):
         """Must be called outside any active except block so failed frames are freed."""
@@ -1854,7 +2517,14 @@ class _RGBWindows:
         tensors = (*self.model.parameters(), *self.model.buffers())
         if any(t.is_inference() or t.device != device for t in tensors):
             return None
+        shadows = tuple(
+            (id(s), s.data_ptr(), str(s.device), s.dtype, s.shape, s.stride())
+            if isinstance(s, torch.Tensor) else (type(s), id(s))
+            for m in self.model.modules() if callable(getattr(m, "refresh_bf16_shadows_from_weights", None))
+            for s in (getattr(m, "_w1_bf16_shadow", None), getattr(m, "_w2_bf16_shadow", None))
+        )
         return (tuple((id(t), t.data_ptr(), t._version, t.dtype, t.shape, t.stride()) for t in tensors),
+                shadows,
                 tuple(_spatial_config(b.mixer) for b in self.model.blocks if b.kind == "H"),
                 tuple((b.mixer.asym_kv_min_hw, bool(getattr(b.mixer, "_frozen_teacher_fp8_eval", False)))
                       for b in self.model.blocks if b.kind == "A"),
@@ -1876,6 +2546,8 @@ class _RGBWindows:
         fallback_eager = object()
 
         def evaluate(mod, frames_rgb, prompt_mask, kw):
+            if self._lifetime._corrupt.corrupt:
+                raise RuntimeError("G63A weights are corrupted after an incomplete swap rollback")
             # PR-2K omits the suffix keyword when the entire window is requested.
             n = kw.get("query_only_last_n", frames_rgb.size(1) if frames_rgb.ndim == 5 else None)
             if (not self.refs or mod is not model or mod.training
@@ -2051,6 +2723,8 @@ class _RGBWindows:
         return True
 
     def forward(self, frames, prompt_mask, **kwargs):
+        if self._lifetime._corrupt.corrupt:
+            raise RuntimeError("G63A weights are corrupted after an incomplete swap rollback")
         stem = self.stem
         native = type(stem).forward
         if (torch.compiler.is_compiling() or not self.refs or not _cuda_eval(frames)
@@ -2196,9 +2870,15 @@ class _RGBWindows:
         # lifecycle lock, including on the last call's exceptional exit.
         self._evaluate = None  # Release the dispatch closure and its model references.
         with ExitStack() as cleanup:
-            cleanup.callback(self._reset_graphs)
+            cleanup.callback(self._release_graphs)
             cleanup.callback(self.clear)
             cleanup.callback(self.extensions.close)
+
+    def _release_graphs(self):
+        # Retired calls and their queued kernels still read shared storage.
+        self._reset_graphs()
+        with _INSTALL_LOCK:
+            _LIVE_STATES.discard(self)
 
     def restore(self):
         with _INSTALL_LOCK, self.lock:
@@ -2246,6 +2926,13 @@ class _Lease:
             if self._closed_stats is not None:
                 return deepcopy(self._closed_stats)
             return self._snapshot(state)
+
+    def swap_weights_inplace(self, state_dict):
+        """Pass independent tensors for every named parameter and buffer, including nonpersistent buffers."""
+        with self._close_lock:
+            if self.closed:
+                raise RuntimeError("cannot swap weights on a closed lease")
+            self.state.swap_weights_inplace(state_dict)
 
     def close(self):
         with self._close_lock:
