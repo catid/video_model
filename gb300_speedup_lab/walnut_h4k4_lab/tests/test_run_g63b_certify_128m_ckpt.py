@@ -136,33 +136,193 @@ def test_clean_dual_checkpoint_passes(checkpoint_cli, monkeypatch, request_kind,
     assert cert["missing_tensor_paths"] == []
 
 
-@pytest.mark.parametrize("fifo,full", [(True, True), (False, True), (True, False)])
-def test_certify_requires_active_qm_in_both_512_graphs(tmp_path, monkeypatch, fifo, full):
+@pytest.fixture
+def tiny_certification(tmp_path, monkeypatch):
     path = tmp_path / "student.pt"
     student = _tiny_student()
     torch.save(dict(model_state_dict=student.state_dict()), path)
     meta = dict(ckpt_sha256=runner._sha(path), ckpt_rgb_norm="imagenet", tf32_mode="fp32_strict")
-    monkeypatch.setattr(runner, "_build_student", lambda *_: student)
+    monkeypatch.setattr(runner, "_build_student", _tiny_student)
     monkeypatch.setattr(runner, "_environment", lambda: (torch.device("cpu"), {}))
     monkeypatch.setattr(runner, "_evaluator", lambda _: nullcontext())
     monkeypatch.setattr(runner, "_load_eval", lambda *_: (student, meta, True))
     monkeypatch.setattr(runner, "_infer_video", lambda *_: {})
     monkeypatch.setattr(runner, "_causal_window", lambda *_: {"passed": True})
+    return ["--ckpt", str(path), "--out-json", str(tmp_path / "out.json")]
 
+
+@pytest.mark.parametrize("fifo,full", [(True, True), (False, True), (True, False)])
+@pytest.mark.parametrize("vis_gate", [True, False])
+def test_certify_requires_active_qm_in_both_512_graphs(tiny_certification, monkeypatch, fifo, full, vis_gate):
     def stream_case(g, model, size, dtype, *, controller=None, **kwargs):
         if controller is None:
             return {}
-        assert kwargs["rgb_norm"] == "imagenet" and controller["qm_vis_gate"]
+        assert kwargs["rgb_norm"] == "imagenet"
+        assert controller["qm_vis_gate"] is (controller["kv_policy"] == "fifo" or vis_gate)
         active = size == 512 and {"fifo": fifo, "transformed_age_qual": full}[controller["kv_policy"]]
         return dict(passed=True, parity={"qm": {"graph": {"qm_active": active}}})
 
     monkeypatch.setattr(runner, "_stream_case", stream_case)
-    args = runner._parser().parse_args(["--ckpt", str(path), "--out-json", "unused", "--require-active-qm"])
+    flags = [] if vis_gate else ["--no-g63b-qm-vis-gate"]
+    args = runner._parser().parse_args([*tiny_certification, "--require-active-qm", *flags])
     report = runner.certify(args)
     assert report["bench"]["512"]["parity"]["qm"]["graph"]["qm_active"] is fifo
     assert report["full_controller"]["512"]["parity"]["qm"]["graph"]["qm_active"] is full
     assert report["qm_active"] is (fifo and full)
     assert report["passed"] is (fifo and full)
+
+
+@pytest.mark.parametrize("limit", [None, 10., 150.])
+def test_certify_default_and_explicit_rms_provenance(tiny_certification, monkeypatch, limit):
+    from gb300_speedup_lab.walnut_h4k4_lab import g63b_pr2i_g62_128m_o1_cudagraph_fps_sm103 as g
+
+    calls = []
+
+    def stream_case(g, model, size, dtype, *, controller=None, **kwargs):
+        if controller is not None:
+            calls.append(kwargs["max_qm_rms"])
+        return dict(passed=True, parity={"qm": {"graph": {"qm_active": True}}})
+
+    monkeypatch.setattr(runner, "_stream_case", stream_case)
+    flags = [] if limit is None else ["--max-qm-state-rms", str(limit)]
+    args = runner._parser().parse_args([*tiny_certification, *flags])
+    assert args.max_qm_state_rms == limit and runner._controller_overrides(args) == {}
+    report = runner.certify(args)
+    assert report["passed"] and "deployment_policy_overrides" not in report
+    assert "translated poses for the full controller" in report["timing"]
+    assert calls == [10. if limit is None else limit] * 4
+    config = dict(k_mem=16, controller=g.FULL_CONTROLLER)
+    if limit is None:
+        assert "max_qm_state_rms" not in report
+        # Pin the pre-deployment CLI hash for a checkpoint without serialized policies.
+        digest = "caccf812d3c5f0b6c6e3c55649e33df97ec48dc946286feb77ae7ea9c445be97"
+        assert runner._controller_provenance(g, 0, controller_overrides={}) == runner._controller_provenance(g, 0)
+    else:
+        assert report["max_qm_state_rms"] == limit
+        config.update(max_qm_state_rms=limit, u1_rope_policy=report["u1_rope_policy"],
+                      dustbin_policy=report["dustbin_policy"])
+        digest = hashlib.sha256(json.dumps(config, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    assert report["provenance"] == dict(config, config_hash=digest)
+
+
+@pytest.mark.parametrize("flags", [[], ["--g63b-qm-prompt-alpha", "0.0"], ["--max-qm-state-rms", "10"]])
+def test_serialized_dustbin_hash_without_serialized_rope(tiny_certification, monkeypatch, flags):
+    args = runner._parser().parse_args([*tiny_certification, *flags])
+    state = _tiny_student().state_dict()
+
+    def build(g, ckpt, preset):
+        model = _tiny_student()
+        vars(model.config).update(ckpt.payload["dustbin_policy"])
+        return model
+
+    def load(ev, ckpt, cpu, device):
+        return cpu, dict(ckpt_sha256=ckpt.sha256, ckpt_rgb_norm="imagenet", tf32_mode="fp32_strict"), True
+
+    monkeypatch.setattr(runner, "_build_student", build)
+    monkeypatch.setattr(runner, "_load_eval", load)
+    monkeypatch.setattr(runner, "_stream_case", lambda *a, **k: dict(
+        passed=True, parity={"qm": {"graph": {"qm_active": True}}}))
+    hashes = set()
+    for tokens in (1024, 4096):
+        policy = dict(scale_norm_dustbin=True, dustbin_ref_tokens=tokens)
+        torch.save(dict(model_state_dict=state, dustbin_policy=policy), args.ckpt)
+        report = runner.certify(args)
+        assert report["passed"] and report["checkpoint"]["dustbin"] == policy
+        provenance = report["provenance"]
+        if flags:
+            assert provenance["dustbin_policy"] == policy
+            assert provenance["u1_rope_policy"] == report["u1_rope_policy"]
+        hashes.add(provenance["config_hash"])
+    if flags:
+        assert len(hashes) == 2
+    else:
+        assert hashes == {"caccf812d3c5f0b6c6e3c55649e33df97ec48dc946286feb77ae7ea9c445be97"}
+
+
+def test_programmatic_deployment_floats_have_canonical_json_and_hash(tiny_certification, monkeypatch):
+    from gb300_speedup_lab.walnut_h4k4_lab import g63b_pr2i_g62_128m_o1_cudagraph_fps_sm103 as g
+
+    monkeypatch.setattr(runner, "_stream_case", lambda *a, **k: dict(
+        passed=True, parity={"qm": {"graph": {"qm_active": True}}}))
+    args = runner._parser().parse_args(tiny_certification)
+    hashes = set()
+    for zero in (0, 0.0, -0.0):
+        overrides = dict(min_commit_qual=zero, qm_prompt_alpha=zero, ic2_dyn_decay=zero)
+        for key, value in overrides.items():
+            setattr(args, "g63b_" + key, value)
+        for limit in (10, 10.0):
+            args.max_qm_state_rms = limit
+            report = runner.certify(args)
+            assert report["passed"] and json.dumps(report["max_qm_state_rms"]) == "10.0"
+            direct = runner._controller_provenance(
+                g, 0, controller_overrides=overrides, max_qm_state_rms=limit,
+                u1_rope_policy=report["u1_rope_policy"], dustbin_policy=report["dustbin_policy"])
+            for key in overrides:
+                assert json.dumps(report["deployment_policy_overrides"][key]) == "0.0"
+                assert json.dumps(direct["controller"][key]) == "0.0"
+            assert direct == report["provenance"]
+            hashes.add(direct["config_hash"])
+    assert len(hashes) == 1
+
+
+@pytest.mark.parametrize("policy", ["fifo", "spread"])
+def test_certify_unpooled_copy_policy(tiny_certification, monkeypatch, policy):
+    args = runner._parser().parse_args([
+        *tiny_certification, "--g63b-kv-policy", policy, "--g63b-protect-recent", "2",
+        "--no-g63b-pool-kv", "--no-g63b-zero-copy-kv", "--max-qm-state-rms", "150"])
+
+    def stream_case(g, model, size, dtype, *, controller=None, **kwargs):
+        return dict(controller=controller, passed=True, parity={"qm": {"graph": {"qm_active": True}}})
+
+    monkeypatch.setattr(runner, "_stream_case", stream_case)
+    report = runner.certify(args)
+    assert report["passed"] and "translated poses" not in report["timing"]
+    assert report["provenance"]["max_qm_state_rms"] == report["max_qm_state_rms"] == 150.
+    overrides = dict(kv_policy=policy, pool_kv=False, zero_copy_kv=False)
+    assert report["deployment_policy_overrides"] == overrides
+    for size in ("512", "1024"):
+        controller = report["full_controller"][size]["controller"]
+        assert controller["protect_recent"] == 2 and overrides.items() <= controller.items()
+
+
+def test_certify_walnut_wr_deployment(tiny_certification, monkeypatch):
+    from gb300_speedup_lab.walnut_h4k4_lab import g63b_pr2i_g62_128m_o1_cudagraph_fps_sm103 as g
+
+    args = runner._parser().parse_args([
+        *tiny_certification, "--g63b-protect-recent", "2", "--g63b-min-commit-qual", "0.12",
+        "--g63b-qm-prompt-alpha", "0.0", "--g63b-ic2-dyn-decay", "1.0", "--no-g63b-ic2-slot-aligned",
+        "--no-g63b-mf-delayed-rel", "--g63b-zero-copy-kv", "--g63b-u1-ref-hw", "64,64",
+        "--g63b-dustbin-ref-tokens", "4096"])
+    overrides = dict(min_commit_qual=.12, qm_prompt_alpha=0., ic2_dyn_decay=1.,
+                     ic2_slot_aligned=False, mf_delayed_rel=False, zero_copy_kv=True)
+    expected = dict(protect_recent=2, kv_policy="transformed_age_qual", quality_mode="occ_fg_conf",
+                    qm_vis_gate=True, pool_kv=True, **overrides)
+    fifo = dict(protect_recent=0, kv_policy="fifo", quality_mode="occ_fg_conf",
+                qm_vis_gate=True, qm_prompt_alpha=.0625)
+    policies = dict(u1_ref_hw=(64, 64), dustbin_ref_tokens=4096)
+    applied, calls = [], []
+
+    def apply(model, **kwargs):
+        assert kwargs == policies
+        applied.append(model)
+        model._fov_norm_rope, model._rope_ref_hw = True, kwargs["u1_ref_hw"]
+        model.config.scale_norm_dustbin, model.config.dustbin_ref_tokens = True, kwargs["dustbin_ref_tokens"]
+
+    def stream_case(g, model, size, dtype, *, controller=None, **kwargs):
+        if controller is not None:
+            assert dtype == torch.bfloat16 and kwargs["max_qm_rms"] == 10.
+            calls.append((size, kwargs["target"], controller))
+        return dict(passed=True, parity={"qm": {"graph": {"qm_active": True}}})
+
+    monkeypatch.setattr(g, "apply_u1_rope_and_dustbin_policy", apply)
+    monkeypatch.setattr(runner, "_stream_case", stream_case)
+    report = runner.certify(args)
+    assert report["passed"] and len(applied) == 2 and applied[0] is not applied[1]
+    assert calls == [(512, 250., fifo), (1024, 100., fifo), (512, 250., expected), (1024, 100., expected)]
+    assert report["provenance"]["controller"] == expected
+    assert report["deployment_policy_overrides"] == overrides
+    assert report["policy_overrides"] == policies
+    assert "max_qm_state_rms" not in report and "max_qm_state_rms" not in report["provenance"]
 
 
 @pytest.mark.parametrize("case,paths", [
@@ -332,6 +492,19 @@ def _scaled_logits(g):
         return 10 * torch.stack([v[v.abs().argmax()] for v in heads])
 
 
+class _StubStream(SimpleNamespace):
+    def reset(self, frame, mask):
+        self.step_idx = 1
+        return self.output()
+
+    def step(self, frame):
+        self.step_idx += 1
+        return self.output()
+
+    def output(self):
+        return None
+
+
 @pytest.mark.parametrize("drift,passed", [(2.6e-4, True), (1e-2, False)])
 def test_trained_scale_window_gate(tmp_path, monkeypatch, drift, passed):
     """Exercise the CLI gate and all 15 causal cuts with a controlled FP32 drift."""
@@ -345,10 +518,10 @@ def test_trained_scale_window_gate(tmp_path, monkeypatch, drift, passed):
             return {k: logits[i].expand(x.size(0), 16, 1) for i, k in enumerate(g._LOGITS)}
 
         def stream(model, *, cuda_graph):
-            def query(frame, *args):
+            def query():
                 return {k: (logits[i] + (drift if i == 1 else 0.)).expand(1, 1, model.objects)
                         for i, k in enumerate(g._LOGITS)}
-            return nullcontext(SimpleNamespace(reset=query, step=query))
+            return nullcontext(_StubStream(output=query))
 
         def probe(stream, frame, prompt, queries):
             student.objects = prompt.shape[1]
@@ -423,8 +596,10 @@ def test_error_closes_every_constructed_stream(failure):
         def fail(*args):
             raise RuntimeError(failure)
 
-        return SimpleNamespace(close=lambda: closed.append(cuda_graph),
-                               reset=fail if failure == "reset" else lambda *_: None, step=fail)
+        stream = _StubStream(close=lambda: closed.append(cuda_graph), step=fail)
+        if failure == "reset":
+            stream.reset = fail
+        return stream
 
     g = SimpleNamespace(_SEED=1, _video=lambda *_: ((1, 2), 0),
                         build_pr2i_128m_o1_cudagraph_streamer=build)
@@ -552,6 +727,7 @@ def test_parity_clip_keeps_seeded_noise_between_motion_bursts(gap):
 
 @pytest.mark.parametrize("controller,target", [
     (None, None), ({"qm_vis_gate": True}, None), ({"kv_policy": "fifo"}, 100.),
+    ({"kv_policy": "spread", "zero_copy_kv": False, "pool_kv": False}, 100.),
 ])
 def test_stream_case_prompt_and_seeded_queries(monkeypatch, controller, target):
     from gb300_speedup_lab.walnut_h4k4_lab import g63b_pr2i_g62_128m_o1_cudagraph_fps_sm103 as g
@@ -561,9 +737,8 @@ def test_stream_case_prompt_and_seeded_queries(monkeypatch, controller, target):
     seen = {}
 
     def stream(*args, **kwargs):
-        return SimpleNamespace(_engine=SimpleNamespace(cfg=SimpleNamespace(mem_min_gap=gap)),
-                               reset=lambda *_: None, step=lambda *_: None, close=lambda: None,
-                               state_breakdown=lambda: state)
+        return _StubStream(_engine=SimpleNamespace(cfg=SimpleNamespace(mem_min_gap=gap)),
+                           close=lambda: None, state_breakdown=lambda: state)
 
     def parity(eager, graph, frames, mask):
         seen["parity"] = frames, mask
@@ -575,12 +750,16 @@ def test_stream_case_prompt_and_seeded_queries(monkeypatch, controller, target):
         assert (warmup, iters) == (14, 32)
         return {}
 
+    def long_parity(*args, max_qm_rms, **kwargs):
+        seen["max_qm_rms"] = max_qm_rms
+        return {}
+
     monkeypatch.setattr(g, "build_pr2i_128m_o1_cudagraph_streamer", stream)
     monkeypatch.setattr(g, "_parity", SimpleNamespace(__wrapped__=parity))
-    monkeypatch.setattr(runner, "_long_parity", lambda *a, **kw: {})
+    monkeypatch.setattr(runner, "_long_parity", long_parity)
     monkeypatch.setattr(runner, "_paired", paired)
     monkeypatch.setattr(runner, "_dispatch", lambda *_: {})
-    options = {} if target is None else dict(warmup=14, iters=32, rgb_norm="imagenet")
+    options = {} if target is None else dict(warmup=14, iters=32, rgb_norm="imagenet", max_qm_rms=150.)
     runner._stream_case(g, _tiny_student(), size, dtype, controller=controller, target=target, **options)
 
     seed = g._SEED if target is None else g._SEED + size
@@ -592,6 +771,7 @@ def test_stream_case_prompt_and_seeded_queries(monkeypatch, controller, target):
     frames, mask = seen["parity"]
     assert torch.equal(mask, prompt_mask) and torch.equal(torch.stack(frames), torch.stack(expected))
     if target is not None:
+        assert seen["max_qm_rms"] == 150.
         frames, mask = seen["timing"]
         prompt, prompt_mask = runner._visible_prompt(g, size, dtype, 1, "cpu", 1234, "imagenet")
         original, _ = g._video(size, 14 + 32, dtype, 1, "cpu", 1234)
@@ -628,24 +808,25 @@ def test_absent_student_warmup_and_protected_replacements(monkeypatch):
             self.motion_poses = [frame.roll(dx, -1) for dx in range(-2, 3)]
             self.admit_poses = [frame.roll(2, -1)]
             self.tick, self.commits, self.noise = 0, [], []
+            self.step_idx = 1
             for bank in self._engine.kv_banks.values():
                 bank.reset_inplace()
 
         def step(self, frame):
             self.tick += 1
+            self.step_idx += 1
             self.replays += 1
             in_motion = any(torch.equal(frame, pose) for pose in self.motion_poses)
             visible = any(torch.equal(frame, pose) for pose in self.admit_poses)
             engine = self._engine
             cfg = engine.cfg
-            engine._last_q = torch.tensor([.75 if visible else .01])
-            # Also require a strict gap, even after the prompt.
+            # Model a low score inside the strict gap, even after the prompt.
             last = self.commits[-1] if self.commits else 0
+            engine._last_q = torch.tensor([.75 if visible and self.tick - last > cfg.mem_min_gap else .01])
             plan = engine.kv_banks[0].plan_commit(
                 engine._last_q, torch.tensor([self.tick]), policy=cfg.kv_policy,
                 min_gap=cfg.mem_min_gap, num_key=cfg.num_key, min_commit_qual=cfg.min_commit_qual,
-                zero_copy=cfg.zero_copy_kv, protect_recent=cfg.protect_recent,
-                admissible=torch.tensor([self.tick - last > cfg.mem_min_gap]))
+                zero_copy=cfg.zero_copy_kv, protect_recent=cfg.protect_recent)
             for bank in engine.kv_banks.values():
                 bank.pending = True
                 bank.apply_commit_inplace(plan)
@@ -743,12 +924,14 @@ def qm_stream(monkeypatch):
 
         def reset(self, frame, mask):
             self.foreground = mask[0, 0].bool()
+            self.step_idx = 1
             self._engine.step_t = 1
             self._engine.qm_state.fill_(frame.flatten()[0])
             return self.output()
 
         def step(self, frame):
             self.replays += int(bool(self._graphs))
+            self.step_idx += 1
             self._engine.step_t += 1
             if self.vis_gate:
                 # A small shift retains foreground contrast, unlike rolled white noise.
@@ -926,6 +1109,7 @@ def test_pinned_cpu_student_strict_load_smoke_and_frozen_qm_fails(tmp_path, monk
 
 
 def test_certify_base_commit_and_g63b_sha():
+    assert runner._G63B_SHA == "57111aa2899c052a32cdd0f919cafe5c4aad55795abb7e1a4a4cf8cb7a0b4a70"
     assert runner._G63B_SHA == runner._sha(runner._LAB / "g63b_pr2i_g62_128m_o1_cudagraph_fps_sm103.py")
     assert runner._G63B.startswith("093578e")
 
@@ -990,6 +1174,351 @@ def test_dispatch_rejects_one_bad_arm(arm, gluon, wave):
         runner._dispatch(**streams)
 
 
+class _ParityStream:
+    """Small CPU payloads with G28's real staging, admission and in-place commit."""
+
+    def __init__(self, g, policy="fifo", zero_copy=False, protect_recent=0, aligned=False):
+        self.g = g
+        self.cfg = g._provider().G28B2StreamConfig(
+            kv_policy=policy, zero_copy_kv=zero_copy, protect_recent=protect_recent,
+            quality_mode="occ_fg_conf", ic2_slot_aligned=aligned)
+
+    def reset(self, frame, mask):
+        self.replays = 0
+        self.step_idx = 1
+        provider = self.g._provider()
+        banks = {i: provider._G28B2KVBankBHLD(cap_dyn=14) for i in range(4)}
+        prompt = torch.ones(1, 2, 4, 2)
+        for bank in banks.values():
+            bank.stage_t0(prompt, prompt)
+            bank.ensure_allocated(1, 2, 2, 2, prompt.device, prompt.dtype)
+        self.fifo_step = banks[0].step
+        mf = SimpleNamespace(conf_bank=torch.ones(1, 3), step_bank=torch.tensor([[0, 1, -1]]),
+                             best_conf=torch.ones(1), best_score=torch.ones(1),
+                             k_bank=torch.ones(1, 4, 2, 3), m_bank=torch.ones(1, 4, 2, 2))
+        dec = SimpleNamespace(ic2_fg_dyn_num=torch.ones(1, 2), ic2_fg_dyn_den=torch.ones(1, 1),
+                              ic2_bg_dyn_num=torch.ones(1, 2), ic2_bg_dyn_den=torch.ones(1, 1),
+                              ic2_phi_prev=torch.ones(1, 2, 2, 2), ic2_p1_prev_s8=torch.ones(1, 1, 1, 2, 2))
+        self._engine = SimpleNamespace(
+            kv_banks=banks, cfg=self.cfg, qm_state=torch.ones(1, 1, 1), _last_q=torch.ones(1),
+            ic2_slots=torch.zeros(1, 14, 6) if self.cfg.ic2_slot_aligned else None,
+            mf_state=mf, dec_state=dec)
+        self.logits = dict.fromkeys(self.g._LOGITS, torch.zeros(1))
+
+    def step(self, frame):
+        self.replays += 1
+        self.step_idx += 1
+        engine, cfg = self._engine, self.cfg
+        first = engine.kv_banks[0]
+        # Include initial and saturated rejections under transformed_age_qual.
+        engine._last_q.fill_(((self.replays * 7) % 17) / 16 if self.replays > 2 else 0.)
+        slot = int(first.staging_slot(cfg.zero_copy_kv)[0])
+        self.plan = first.plan_commit(
+            engine._last_q, torch.tensor([self.replays]), policy=cfg.kv_policy,
+            min_gap=cfg.mem_min_gap, num_key=cfg.num_key, min_commit_qual=cfg.min_commit_qual,
+            zero_copy=cfg.zero_copy_kv, protect_recent=cfg.protect_recent)
+        for bank in engine.kv_banks.values():
+            bank.next_stage_offset()
+            start = bank.L0 + slot * bank.L
+            bank.buf_k[:, :, start:start + bank.L].fill_(self.replays)
+            bank.buf_v[:, :, start:start + bank.L].fill_(-self.replays)
+            bank.apply_commit_inplace(self.plan)
+        return self.logits
+
+
+@pytest.mark.parametrize("policy", ["fifo", "spread", "transformed_age_qual"])
+@pytest.mark.parametrize("zero_copy", [False, True])
+def test_long_parity_clean_policies_ignore_unused_storage(policy, zero_copy):
+    from gb300_speedup_lab.walnut_h4k4_lab import g63b_pr2i_g62_128m_o1_cudagraph_fps_sm103 as g
+
+    class ScratchStream(_ParityStream):
+        def step(self, frame):
+            out = super().step(frame)
+            if self.replays in (1, 2048):
+                mf = self._engine.mf_state
+                mf.k_bank[:, 2].fill_(torch.nan)
+                mf.m_bank[:, 2].fill_(torch.nan)
+                bank = self._engine.kv_banks[3]
+                slot = int(bank.staging_slot(zero_copy)[0])
+                assert not ((bank.phys == slot) & bank.valid).any()
+                start = bank.L0 + slot * bank.L
+                bank.buf_k[:, :, start:start + bank.L].fill_(torch.nan)
+                bank.buf_v[:, :, start:start + bank.L].fill_(torch.nan)
+            return out
+
+    eager = _ParityStream(g, policy, zero_copy, protect_recent=2)
+    graph = ScratchStream(g, policy, zero_copy, protect_recent=2)
+    rows = runner._long_parity(g, eager, graph, [None] * 2049, None, protect_recent=2)
+    assert rows["2048"]["protected_replacements"] > 0
+    assert rows["2048"]["kv_slots_stored"] == 15
+    assert rows["2048"]["max_abs"]["slot_mismatch"] == 0.
+
+
+@pytest.mark.parametrize("fault", [
+    "best_conf", "best_score", "k_bank", "m_bank", "ic2_fg_dyn_num", "buf_v", "copy_slot", "stale_fifo",
+])
+def test_long_parity_rejects_final_tick_corruption(fault):
+    from gb300_speedup_lab.walnut_h4k4_lab import g63b_pr2i_g62_128m_o1_cudagraph_fps_sm103 as g
+
+    class FaultStream(_ParityStream):
+        def step(self, frame):
+            out = super().step(frame)
+            if self.replays != 2048:
+                return out
+            engine = self._engine
+            if fault in ("best_conf", "best_score"):
+                getattr(engine.mf_state, fault).fill_(torch.nan)
+            elif fault in ("k_bank", "m_bank"):
+                getattr(engine.mf_state, fault)[0, 1, -1, -1] = torch.nan
+            elif fault == "ic2_fg_dyn_num":
+                assert engine.ic2_slots is None
+                engine.dec_state.ic2_fg_dyn_num[0, 0] = torch.nan
+            elif fault == "buf_v":
+                bank = engine.kv_banks[3]
+                slot = int(bank.phys[0, -1])
+                bank.buf_v[0, -1, bank.L0 + (slot + 1) * bank.L - 1, -1] = torch.nan
+            elif fault == "copy_slot":
+                for bank in engine.kv_banks.values():
+                    bank.phys[0, -1] = 14
+            elif fault == "stale_fifo":
+                for bank in engine.kv_banks.values():
+                    bank.step.sub_(1)
+            return out
+
+    eager = FaultStream(g) if fault in ("copy_slot", "stale_fifo") else _ParityStream(g)
+    with pytest.raises(RuntimeError, match="long-horizon parity failed at 2048:"):
+        runner._long_parity(g, eager, FaultStream(g), [None] * 2049, None)
+
+
+_PROMPT_ANCHORS = ("phi0_in", "m0_2ch_in", "phi0_mid", "m0_2ch_mid", "_prompt_area_t", "_prompt_mask_t0")
+_DECODER_ANCHORS = ("fg_proto_s4", "bg_proto_s4", "s8_phi0", "s8_m0", "ic2_m0_s4",
+                    "ic2_e_fg0", "ic2_e_bg0", "ic2_has_fg0", "ic2_has_bg0", "lda_w", "lda_all_p", "lda_valid")
+
+
+class _RecurrentStream(_ParityStream):
+    def reset(self, frame, mask):
+        super().reset(frame, mask)
+        engine = self._engine
+        engine.step_t = torch.ones(1, dtype=torch.long)
+        engine.gdn2_states = {k: torch.ones(2, 2) for k in (1, 5)}
+        engine.hyena_states = {k: SimpleNamespace(hist_ring=torch.ones(2, 3), h_ring_blc=torch.ones(4, 2))
+                               for k in (0, 4)}
+        engine.motion_state = SimpleNamespace(has_t0=torch.ones(1, dtype=torch.bool),
+                                              c_vis=torch.ones(1, 2), v_prev=torch.zeros(1, 2))
+        for name in ("phi_prev_in", "phi_prev_mid", "qm_seed", "mf_reliability", *_PROMPT_ANCHORS):
+            setattr(engine, name, torch.ones(1, 2))
+        for name in _DECODER_ANCHORS:
+            dtype = torch.bool if name in ("ic2_has_fg0", "ic2_has_bg0", "lda_valid") else torch.float32
+            setattr(engine.dec_state, name, torch.ones(1, 2, dtype=dtype))
+
+    def step(self, frame):
+        out = super().step(frame)
+        self._engine.step_t.add_(1)
+        return out
+
+
+@pytest.mark.parametrize("arm", ["eager", "graph"])
+@pytest.mark.parametrize("bad_idx", [0, 2, True, 1.0])
+def test_long_parity_rejects_bad_step_idx_after_reset(arm, bad_idx):
+    from gb300_speedup_lab.walnut_h4k4_lab import g63b_pr2i_g62_128m_o1_cudagraph_fps_sm103 as g
+
+    class FaultStream(_RecurrentStream):
+        def reset(self, frame, mask):
+            super().reset(frame, mask)
+            self.step_idx = bad_idx
+
+    eager = FaultStream(g) if arm == "eager" else _RecurrentStream(g)
+    graph = FaultStream(g) if arm == "graph" else _RecurrentStream(g)
+    with pytest.raises(RuntimeError, match="step_idx.*after reset"):
+        runner._long_parity(g, eager, graph, [None] * 2049, None)
+    assert eager.replays == graph.replays == 0
+
+
+@pytest.mark.parametrize("arm,tick,bad_idx,checkpoint", [
+    ("graph", 2048, 0, 2048), ("eager", 2048, 0, 2048),
+    ("graph", 2048, 2049.0, 2048), ("eager", 2048, 2049.0, 2048),
+    ("both", 2048, 2048, 2048), ("graph", 100, 0, 512),
+])
+def test_long_parity_rejects_bad_step_idx_after_query(arm, tick, bad_idx, checkpoint):
+    from gb300_speedup_lab.walnut_h4k4_lab import g63b_pr2i_g62_128m_o1_cudagraph_fps_sm103 as g
+
+    class FaultStream(_RecurrentStream):
+        def step(self, frame):
+            if self.replays == tick:
+                self.step_idx = tick + 1  # Repair before the next query.
+            out = super().step(frame)
+            if self.replays == tick:
+                self.step_idx = bad_idx
+            return out
+
+    eager = FaultStream(g) if arm in ("eager", "both") else _RecurrentStream(g)
+    graph = FaultStream(g) if arm in ("graph", "both") else _RecurrentStream(g)
+    with pytest.raises(RuntimeError, match=rf"long-horizon parity failed at {checkpoint}: .*1\.0\]$"):
+        runner._long_parity(g, eager, graph, [None] * 2049, None)
+    assert eager.replays == graph.replays == checkpoint
+    if tick < checkpoint:
+        assert eager.step_idx == graph.step_idx == checkpoint + 1
+
+
+@pytest.mark.parametrize("fault", [
+    "gdn2_states", "hist_ring", "h_ring_blc", "phi_prev_in", "phi_prev_mid", "qm_seed",
+    "mf_reliability", "motion_state", "_last_q", "step_t", "prompt_step",
+    *_PROMPT_ANCHORS, *_DECODER_ANCHORS,
+])
+def test_long_parity_rejects_final_recurrent_corruption(fault):
+    from gb300_speedup_lab.walnut_h4k4_lab import g63b_pr2i_g62_128m_o1_cudagraph_fps_sm103 as g
+
+    class FaultStream(_RecurrentStream):
+        def step(self, frame):
+            out = super().step(frame)
+            if self.replays != 2048:
+                return out
+            engine = self._engine
+            if fault == "gdn2_states":
+                # R3-P0-02 leaves the final logits untouched until the next tick.
+                engine.gdn2_states[5].zero_()
+            elif fault in ("hist_ring", "h_ring_blc"):
+                getattr(engine.hyena_states[0], fault)[-1, -1] += 1.
+            elif fault == "motion_state":
+                engine.motion_state.v_prev[0, -1] = torch.nan
+            elif fault == "step_t":
+                engine.step_t.sub_(1)
+            elif fault == "prompt_step":
+                engine.kv_banks[3].prompt_step.fill_(1)
+            elif fault in _PROMPT_ANCHORS:
+                getattr(engine, fault).zero_()
+            elif fault in _DECODER_ANCHORS:
+                getattr(engine.dec_state, fault).zero_()
+            else:
+                getattr(engine, fault).mul_(.5)
+            return out
+
+    eager = FaultStream(g) if fault in ("step_t", "prompt_step") else _RecurrentStream(g)
+    with pytest.raises(RuntimeError, match="long-horizon parity failed at 2048:"):
+        runner._long_parity(g, eager, FaultStream(g), [None] * 2049, None)
+
+
+def test_recurrent_mismatch_checks_presence_layers_and_matching_nonfinite_values():
+    from gb300_speedup_lab.walnut_h4k4_lab import g63b_pr2i_g62_128m_o1_cudagraph_fps_sm103 as g
+
+    arms = _RecurrentStream(g), _RecurrentStream(g)
+    for stream in arms:
+        stream.reset(None, None)
+    a, b = (stream._engine for stream in arms)
+    assert not runner._recurrent_mismatch(a, b, expected_step=1)
+    for name in ("gdn2_states", "hyena_states"):
+        layers = getattr(b, name)
+        key = next(iter(layers))
+        layers[99] = layers.pop(key)
+        with pytest.raises(RuntimeError, match=f"{name} layers"):
+            runner._recurrent_mismatch(a, b)
+        layers[key] = layers.pop(99)
+
+    for obj, name in ((a, "gdn2_states"), (b, "hyena_states"), (b, "motion_state"),
+                      (a.motion_state, "c_vis"), (b.hyena_states[0], "h_ring_blc"), (a, "qm_seed"),
+                      (b, "_prompt_mask_t0"), (a.dec_state, "ic2_has_bg0"), (b.dec_state, "ic2_e_fg0")):
+        saved = getattr(obj, name)
+        setattr(obj, name, None)
+        with pytest.raises(RuntimeError, match=f"{name} presence"):
+            runner._recurrent_mismatch(a, b)
+        setattr(obj, name, saved)
+
+    def tensors(engine):
+        return (engine.gdn2_states[5], engine.hyena_states[0].hist_ring, engine.hyena_states[4].h_ring_blc,
+                engine.phi_prev_in, engine.phi_prev_mid, engine.qm_seed, engine.mf_reliability,
+                engine.motion_state.c_vis, engine._prompt_area_t, engine.phi0_mid, engine.dec_state.ic2_e_bg0)
+
+    for left, right in zip(tensors(a), tensors(b), strict=True):
+        left.fill_(torch.inf)
+        right.fill_(torch.inf)
+        assert runner._recurrent_mismatch(a, b)
+        left.fill_(1.)
+        right.fill_(1.)
+        assert not runner._recurrent_mismatch(a, b)
+
+
+def test_recurrent_mismatch_dynamic_fields_and_no_scalar_reads(monkeypatch):
+    from gb300_speedup_lab.walnut_h4k4_lab import g63b_pr2i_g62_128m_o1_cudagraph_fps_sm103 as g
+
+    arms = _RecurrentStream(g), _RecurrentStream(g)
+    for stream in arms:
+        stream.reset(None, None)
+        engine = stream._engine
+        engine.dec_state.optional = None
+        engine.dec_state.enabled = True
+        engine.q_bhld_bufs = {3: torch.ones(2)}
+        for obj, names in ((engine, ("extra_anchor",)), (engine.dec_state, ("extra_proto",)),
+                           (engine.hyena_states[0], ("qk_scratch", "v_scratch", "z_scratch", "y_scratch")),
+                           (engine.mf_state, ("scale_buf", "zdust_buf", "dense_out_buf"))):
+            for name in names:
+                setattr(obj, name, torch.ones(2))
+    a, b = (stream._engine for stream in arms)
+    del b.dec_state.optional
+    with pytest.raises(RuntimeError, match="optional presence"):
+        runner._recurrent_mismatch(a, b)
+    b.dec_state.optional = None
+    b.dec_state.enabled = False
+    assert runner._recurrent_mismatch(a, b)
+    b.dec_state.enabled = True
+    with monkeypatch.context() as patch:
+        for name in ("item", "tolist", "__bool__", "__int__", "__float__"):
+            patch.setattr(torch.Tensor, name, lambda *_: pytest.fail("host scalar read in recurrent check"))
+        clean = runner._recurrent_mismatch(a, b, expected_step=1)
+    assert not clean
+    for tensor in (b.extra_anchor, b.dec_state.extra_proto, b.q_bhld_bufs[3],
+                   b.hyena_states[0].qk_scratch, b.hyena_states[0].v_scratch,
+                   b.hyena_states[0].z_scratch, b.hyena_states[0].y_scratch,
+                   b.mf_state.scale_buf, b.mf_state.zdust_buf, b.mf_state.dense_out_buf):
+        tensor.zero_()
+        assert runner._recurrent_mismatch(a, b)
+        tensor.fill_(1.)
+        assert not runner._recurrent_mismatch(a, b)
+
+
+@torch.no_grad()
+def test_real_cpu_g28_recurrent_parity_through_saturation():
+    with runner._release(runner._source(None)) as g, runner._cpu_threads(), torch.random.fork_rng(devices=[]):
+        torch.random.default_generator.manual_seed(66)
+        student = g._student("cpu", 64).eval().requires_grad_(False)
+        frames, mask = g._video(64, 4, torch.float32, 1, "cpu", 1234)
+        fifo = dict(kv_policy="fifo", zero_copy_kv=False, qm_prompt_alpha=.0625)
+        wr = dict(g.FULL_CONTROLLER, protect_recent=2, qm_prompt_alpha=0., ic2_dyn_decay=1.,
+                  ic2_slot_aligned=False, mf_delayed_rel=False)
+        for controller in (fifo, wr):
+            with (g.PR2ICUDAGraph128MStreamer(student, cuda_graph=False, **controller) as eager,
+                  g.PR2ICUDAGraph128MStreamer(student, cuda_graph=False, **controller) as replay):
+                for stream in (eager, replay):
+                    stream.reset(frames[0], mask)
+                    assert stream._engine.step_t.item() == 1
+                    assert (stream._engine.qm_seed is not None) == bool(controller["qm_prompt_alpha"])
+                for i in range(1, 17):
+                    frame = frames[(i - 1) % 4]
+                    assert (g._delta(eager.step(frame), replay.step(frame)) == 0).all()
+                    assert not runner._recurrent_mismatch(eager._engine, replay._engine, expected_step=i + 1)
+                assert (eager.fifo_step > 0).all()
+                # Keep the real saturated banks and run the final transition at
+                # device tick 2048. The lightweight streams exercise the full prefix.
+                for stream in (eager, replay):
+                    stream._engine.step_t.fill_(2048)
+                    stream.step_idx = 2048
+                assert (g._delta(eager.step(frames[3]), replay.step(frames[3])) == 0).all()
+                a, b = eager._engine, replay._engine
+                assert not runner._recurrent_mismatch(a, b, expected_step=2049)
+                if controller is wr:
+                    for obj, names in ((b, _PROMPT_ANCHORS), (b.dec_state, _DECODER_ANCHORS)):
+                        for name in names:
+                            value = getattr(obj, name)
+                            if name in ("s8_phi0", "s8_m0", "lda_w", "lda_all_p", "lda_valid") and value is None:
+                                continue
+                            saved = value.clone()
+                            value.zero_()
+                            assert runner._recurrent_mismatch(a, b, expected_step=2049), name
+                            value.copy_(saved)
+                            assert not runner._recurrent_mismatch(a, b, expected_step=2049), name
+                replay._engine.gdn2_states[5].zero_()
+                assert runner._recurrent_mismatch(a, b, expected_step=2049)
+
+
 @pytest.mark.parametrize("fault,reason", [
     ("rms", "qm_state RMS"), ("quality", "nonfinite quality"), ("empty", "empty dynamic"),
     ("drop_early", "empty dynamic KV history through 64"),
@@ -1000,29 +1529,84 @@ def test_dispatch_rejects_one_bad_arm(arm, gluon, wave):
 def test_long_parity_rejects_matching_unhealthy_streams(fault, reason):
     from gb300_speedup_lab.walnut_h4k4_lab import g63b_pr2i_g62_128m_o1_cudagraph_fps_sm103 as g
 
-    class Stream:
-        def reset(self, frame, mask):
-            self.replays = 0
-            banks = {i: SimpleNamespace(step=torch.ones(1, 1, dtype=torch.long),
-                                        valid=torch.ones(1, 1, dtype=torch.bool)) for i in range(4)}
-            self.fifo_step = banks[0].step
-            self._engine = SimpleNamespace(kv_banks=banks, cfg=SimpleNamespace(quality_mode="occ_fg_conf"),
-                                           qm_state=torch.ones(1, 1, 1), _last_q=torch.ones(1))
-
+    class Stream(_ParityStream):
         def step(self, frame):
-            self.replays += 1
+            super().step(frame)
             bad = self.replays == 4
-            self._engine.qm_state.fill_(1e6 if bad and fault == "rms" else 1.)
-            self._engine._last_q.fill_(float("nan") if bad and fault == "quality" else 1.)
+            self._engine.qm_state.fill_(10.5 if bad and fault == "rms" else 1.)
+            if bad and fault == "quality":
+                self._engine._last_q.fill_(torch.nan)
             drop_at = {"drop_early": 4, "drop_middle": 65, "drop_late": 2047}.get(fault)
-            empty = fault == "empty" or self.replays == drop_at
-            for i, bank in self._engine.kv_banks.items():
-                bank.step.fill_(-1 if empty else 1 + int(bad and i == 3 and fault == "timestamp"))
-                bank.valid.fill_(not empty)
+            if fault == "empty" or self.replays == drop_at:
+                for bank in self._engine.kv_banks.values():
+                    bank.reset_inplace()
+            if bad and fault == "timestamp":
+                self._engine.kv_banks[3].step[0, -1] += 1
             return {k: torch.tensor([float("inf") if bad and k == fault else 0.]) for k in g._LOGITS}
 
     with pytest.raises(RuntimeError, match=reason):
-        runner._long_parity(g, Stream(), Stream(), [None] * 2049, None)
+        runner._long_parity(g, Stream(g), Stream(g), [None] * 2049, None)
+    if fault == "rms":
+        rows = runner._long_parity(g, Stream(g), Stream(g), [None] * 2049, None, max_qm_rms=10.5)
+        assert [rows[str(i)]["qm_state_rms_max"] for i in (64, 512, 2048)] == [10.5] * 3
+
+
+@pytest.mark.parametrize("fault,tick", [
+    ("duplicate_phys", 2048), ("nan_qual", 2048), ("phys_mismatch", 2048), ("qual_mismatch", 2048),
+    ("negative_phys", 63), ("large_phys", 63), ("negative_qual", 63), ("large_qual", 63),
+    ("empty_qual", 63), ("unordered", 63), ("hole", 63),
+    ("ic2_mismatch", 63), ("ic2_inf", 63), ("mf_conf_mismatch", 63), ("mf_conf_inf", 63),
+    ("mf_step_mismatch", 63),
+])
+def test_long_parity_rejects_recurrent_faults(fault, tick):
+    from gb300_speedup_lab.walnut_h4k4_lab import g63b_pr2i_g62_128m_o1_cudagraph_fps_sm103 as g
+
+    class Stream(_ParityStream):
+        def __init__(self, graph):
+            super().__init__(g, aligned=True)
+            self.graph = graph
+
+        def step(self, frame):
+            engine = self._engine
+            # Restore transient faults before the first report to exercise accumulation.
+            if self.replays == tick:
+                for bank in engine.kv_banks.values():
+                    for name in ("step", "valid", "phys", "qual"):
+                        getattr(bank, name).copy_(self.plan[name])
+                engine.ic2_slots.zero_()
+                engine.mf_state.conf_bank.fill_(1.)
+                engine.mf_state.step_bank[0, 0] = 0
+            out = super().step(frame)
+            if self.replays == tick and (self.graph or not fault.endswith("_mismatch")):
+                if fault.startswith("ic2_"):
+                    engine.ic2_slots[0, -1, 0] = float("inf") if fault == "ic2_inf" else 1.
+                elif fault.startswith("mf_conf_"):
+                    engine.mf_state.conf_bank[0, 0] = float("inf") if fault == "mf_conf_inf" else .5
+                elif fault == "mf_step_mismatch":
+                    engine.mf_state.step_bank[0, 0] = 1
+                else:
+                    # Shared corruption must fail even when all eight banks agree.
+                    for bank in engine.kv_banks.values():
+                        if fault == "duplicate_phys":
+                            bank.phys[0, -1] = bank.phys[0, -2]
+                        elif fault == "phys_mismatch":
+                            bank.phys[0, -2:] = bank.phys[0, -2:].flip(0)
+                        elif fault in ("negative_phys", "large_phys"):
+                            bank.phys[0, -1] = -1 if fault == "negative_phys" else 15
+                        elif fault == "empty_qual":
+                            bank.step[0, 0], bank.valid[0, 0], bank.qual[0, 0] = -1, False, 0.
+                        elif fault == "unordered":
+                            bank.step[0, -2] = bank.step[0, -1]
+                        elif fault == "hole":
+                            bank.step[0, -1], bank.valid[0, -1], bank.qual[0, -1] = -1, False, -1.
+                        else:
+                            bank.qual[0, -1] = {"nan_qual": float("nan"), "qual_mismatch": .75,
+                                                "negative_qual": -.1, "large_qual": 1.1}[fault]
+            return out
+
+    horizon = 64 if tick == 63 else 2048
+    with pytest.raises(RuntimeError, match=f"long-horizon parity failed at {horizon}:"):
+        runner._long_parity(g, Stream(False), Stream(True), [None] * 2049, None)
 
 
 @pytest.mark.parametrize("fault", [None, "simultaneous", "interleaved_aba", "staggered_prompt"])
@@ -1077,8 +1661,7 @@ def test_stream_case_requires_cold_eager_isolation(monkeypatch):
     calls = []
 
     def build(model, *, cuda_graph, **kwargs):
-        return SimpleNamespace(captured=cuda_graph, reset=lambda *_: None, step=lambda *_: None,
-                               close=lambda: None, state_breakdown=lambda: state)
+        return _StubStream(captured=cuda_graph, close=lambda: None, state_breakdown=lambda: state)
 
     def isolation(g, pair, reference, shared, frames, mask):
         assert pair.captured == reference.captured == shared.captured
@@ -1145,6 +1728,87 @@ def test_age_ptx_requires_both_protection_specializations():
     with pytest.raises(RuntimeError, match="missing protect_recent"):
         runner._check_age_ptx(rows[:1], expected)
     assert [r["protect_recent"] for r in runner._check_age_ptx(rows, expected)] == [0, 2]
+
+
+@pytest.mark.parametrize("key,value", [
+    ("kv_policy", "spread"), ("quality_mode", "fg_conf"), ("min_commit_qual", 1.),
+    ("qm_prompt_alpha", 0.), ("ic2_dyn_decay", 1.), ("qm_vis_gate", False),
+    ("ic2_slot_aligned", False), ("mf_delayed_rel", False), ("pool_kv", False), ("zero_copy_kv", False),
+])
+def test_deployment_flag_changes_controller_hash(key, value):
+    from gb300_speedup_lab.walnut_h4k4_lab import g63b_pr2i_g62_128m_o1_cudagraph_fps_sm103 as g
+
+    parser = runner._parser()
+    required = ["--ckpt", "in", "--out-json", "out"]
+    flag = "g63b-" + key.replace("_", "-")
+    if value is False:
+        positive = parser.parse_args([*required, "--" + flag])
+        assert runner._controller_overrides(positive) == {key: True}
+        flags = ["--no-" + flag]
+    else:
+        flags = ["--" + flag, str(value)]
+    args = parser.parse_args([*required, *flags])
+    overrides = runner._controller_overrides(args)
+    assert overrides == {key: value}
+    baseline = runner._controller_provenance(g, 0)
+    changed = runner._controller_provenance(g, 0, controller_overrides=overrides)
+    assert changed["controller"] == dict(baseline["controller"], **overrides)
+    assert changed["config_hash"] != baseline["config_hash"]
+    assert changed == runner._controller_provenance(g, 0, controller_overrides=overrides)
+    assert g.FULL_CONTROLLER == baseline["controller"]
+
+
+@pytest.mark.parametrize("flag,invalid", [
+    (flag, value)
+    for flag in ("--g63b-min-commit-qual", "--g63b-qm-prompt-alpha", "--g63b-ic2-dyn-decay", "--max-qm-state-rms")
+    for value in ("-0.1", "nan", "inf", "0" if flag == "--max-qm-state-rms" else "1.1")
+])
+def test_deployment_numeric_validation_before_checkpoint(monkeypatch, capsys, flag, invalid):
+    argv = ["--ckpt", "missing.pt", "--out-json", "unused", flag, invalid]
+    with pytest.raises(ValueError, match=flag):
+        runner.certify(runner._parser().parse_args(argv))
+    monkeypatch.setattr(runner, "certify", lambda _: pytest.fail("main passed invalid deployment option"))
+    with pytest.raises(SystemExit) as exc:
+        runner.main(argv)
+    assert exc.value.code == 2 and flag in capsys.readouterr().err
+
+
+def test_deployment_direct_caller_validation():
+    from gb300_speedup_lab.walnut_h4k4_lab import g63b_pr2i_g62_128m_o1_cudagraph_fps_sm103 as g
+
+    assert runner._controller_overrides(SimpleNamespace()) == {}
+    assert runner._max_qm_state_rms(SimpleNamespace()) == 10.
+    for key, value in dict(kv_policy="invalid", quality_mode="invalid", min_commit_qual=True,
+                           qm_prompt_alpha=False, ic2_dyn_decay="1", qm_vis_gate=1, ic2_slot_aligned=0,
+                           mf_delayed_rel="true", pool_kv=1, zero_copy_kv=0).items():
+        with pytest.raises(ValueError, match=key.replace("_", "-")):
+            runner.certify(SimpleNamespace(**{"g63b_" + key: value}))
+        with pytest.raises(ValueError, match=key.replace("_", "-")):
+            runner._controller_provenance(g, 2, controller_overrides={key: value})
+    with pytest.raises(ValueError, match="max-qm-state-rms"):
+        runner.certify(SimpleNamespace(max_qm_state_rms=True))
+    for policy in ("fifo", "spread", "transformed_age_qual"):
+        args = runner._parser().parse_args(["--ckpt", "in", "--out-json", "out",
+                                            "--g63b-kv-policy", policy, "--g63b-protect-recent", "2"])
+        config = runner._controller_provenance(g, args.g63b_protect_recent,
+                                               controller_overrides=runner._controller_overrides(args))
+        assert config["controller"] == dict(g.FULL_CONTROLLER, kv_policy=policy, protect_recent=2)
+
+
+@pytest.mark.parametrize("name,value,conflict", [
+    ("u1-ref-hw", "64,64", "32,32"), ("dustbin-ref-tokens", "4096", "1024"),
+])
+def test_deployment_policy_aliases_share_set_once(capsys, name, value, conflict):
+    parser = runner._parser()
+    base = ["--ckpt", "in", "--out-json", "out"]
+    original, alias = "--" + name, "--g63b-" + name
+    expected = parser.parse_args([*base, original, value])
+    assert parser.parse_args([*base, alias, value]) == expected
+    for first, second in ((original, alias), (alias, original)):
+        assert parser.parse_args([*base, first, value, second, value]) == expected
+        with pytest.raises(SystemExit) as exc:
+            parser.parse_args([*base, first, value, second, conflict])
+        assert exc.value.code == 2 and "conflicting values" in capsys.readouterr().err
 
 
 def test_protected_controller_parser_and_provenance():

@@ -1,5 +1,5 @@
 """Integration, graph and input safety tests for G67."""
-from contextlib import ExitStack
+from contextlib import closing, ExitStack
 import gc
 import importlib.util
 import json
@@ -13,6 +13,7 @@ import tempfile
 from types import SimpleNamespace
 from unittest.mock import patch
 import weakref
+import zlib
 
 import pytest
 import torch
@@ -4296,17 +4297,21 @@ def _g80_host_batch(loader):
         obj_valid_buf=slot.obj_valid.numpy(), distractor_buf=slot.distractor_p.numpy(),
         has_distractor_out=has_dist, long_window_prob=0.)
     assert has_ignore
+    return _decode_k3_host_slot(slot, w, has_dist[0]), slot.masks_p
+
+
+def _decode_k3_host_slot(slot, w, has_dist):
     unpack = g.data.unpack_bitmasks_torch
     masks = unpack(slot.masks_p, w).transpose(1, 2).bool()
     present = slot.present.transpose(1, 2).bool()
     ignore = unpack(slot.ignore_p, w).bool().unsqueeze(2)
-    dist = unpack(slot.distractor_p, w).bool().unsqueeze(2) if has_dist[0] else torch.zeros_like(ignore)
+    dist = unpack(slot.distractor_p, w).bool().unsqueeze(2) if has_dist else torch.zeros_like(ignore)
     rgb = slot.rgb.permute(0, 1, 4, 2, 3).float() / 127.5 - 1
     batch = g.data.VOSBatch(
         rgb, masks[:, 0, :1], masks[:, :, :1], slot.valid.bool(), present[:, :, 0], ignore,
         slot.weights, slot.ds_ids, distractor_mask=dist, prompt_masks_k=masks[:, 0].float(),
         target_masks_k=masks, valid_objects=slot.obj_valid.bool(), present_masks_k=present)
-    return batch, slot.masks_p
+    return batch
 
 
 @pytest.mark.parametrize("chunks", [1, 3, 4])
@@ -4520,3 +4525,776 @@ def test_g81_rollout_replays(enabled, cached):
     for key in ("stem_calls", "prefix_calls"):
         with patch.dict(stats, {key: stats[key]-1}), pytest.raises(RuntimeError, match="teacher calls"):
             g._check_replays(bridge, before, steps)
+
+
+def _g82_loader(root, tracks=3, *, sidecar="native", void=False, workers=1, k=3, chunks=1):
+    """Put targets, eligible neighbors and ignore in a single little-endian byte."""
+    np = g.np
+    n, t = 2 * tracks, 16 * chunks
+    path = g._fixture(root, 32, n, objects=tracks, rollout_chunks=chunks)
+    folder = root / "shard_0000"
+    masks = np.zeros((n, t, 32, 4), np.uint8)
+    for row in range(n):
+        masks[row, :, 0, 0] = 1 << (2 * (row % tracks))
+    masks.tofile(folder / "masks.bin")
+    ignore = np.zeros_like(masks[0])
+    ignore[:, 0, 0] = 0x80
+    ignore.tofile(folder / "ignore_masks.bin")
+    valid = np.ones((n, t), np.uint8)
+    valid[0, 3] = 0
+    valid.tofile(folder / "valid.bin")
+    if void:
+        meta = json.loads(path.read_text())
+        meta["shards"][0]["clips"][1]["unknown_void_frames"] = [5]
+        path.write_text(json.dumps(meta))
+    if sidecar != "missing":
+        native = np.zeros_like(masks)
+        if sidecar == "covered":
+            native[:, :, 0, 0] = 0x95  # targets 0, 2, 4 and ignore 7
+            native[:, [3, 5], 0, 0] = 0xff
+        else:
+            native[:, :, 0, 0] = 0xbf  # reserve bit 6 exclusively for the fourth sibling
+            native[:, :, 1, 0] = np.arange(1, n+1)[:, None]
+            native[:, :, 1, 1] = np.arange(1, t+1)
+        idx = np.arange(n, dtype=np.int32)
+        if sidecar == "negative":
+            idx.fill(-1)
+        idx.tofile(folder / "distractor_idx.bin")
+        native.tofile(folder / "distractor_masks.bin")
+    ds = g.data.VOSMemmapDataset(path, load_siblings=True, eager_open_mmaps=False)
+    loader = g.data.DistributedVOSLoader(ds, n if workers > 1 else 1, multi_obj_k=k,
+                                         num_threads=workers, shuffle=False, long_window_prob=0.)
+    ds.dataset_ids.fill(17)
+    return loader
+
+
+def _g82_fill(loader, fill, positions=None, *, load_dist=True, sampler=None):
+    np = g.np
+    b, k = loader.batch_size, loader.multi_obj_k
+    t = loader.dataset.t_len if positions is None else len(positions)
+    slot = g.data._HostSlot(b, t, 32, 32, pin=False, multi_obj_k=k, load_distractors=load_dist)
+    inputs = (slot.rgb, slot.masks_p, slot.valid, slot.present, slot.ignore_p, slot.weights, slot.ds_ids)
+    # Replay the same PR-2K draw. For index 0 this selects [2, 1, 0] with three
+    # tracks (including identity stride), and [2, 1, 0, 3] with four tracks.
+    loader._stride_rng = np.random.default_rng(70)
+    flags = []
+    with patch.object(g.data, "sample_monotonic_frame_indices", return_value=positions) as sample:
+        slot.has_ignore = fill(
+            np.arange(b), *(v.numpy() for v in inputs), target_t_len=t, multi_obj_k=k,
+            obj_valid_buf=None if k == 1 else slot.obj_valid.numpy(),
+            distractor_buf=slot.distractor_p.numpy() if load_dist else None,
+            has_distractor_out=flags, long_window_prob=float(sampler is not None), long_window_sampler=sampler,
+            long_span_stride_prob=float(positions is not None))
+        assert sample.call_count == (0 if positions is None or sampler is not None else b)
+    slot.has_distractor, = flags
+    return slot
+
+
+def _g82_same_draw(a, b):
+    assert (a.has_ignore, a.has_distractor) == (b.has_ignore, b.has_distractor)
+    for key in ("rgb", "masks_p", "valid", "present", "obj_valid", "ignore_p", "distractor_p", "weights", "ds_ids"):
+        left, right = getattr(a, key), getattr(b, key)
+        if left is not None:
+            assert left.numpy().tobytes() == right.numpy().tobytes(), key
+
+
+@pytest.mark.parametrize("bad", [1, "yes", g.np.bool_(True)])
+def test_g82_restore_requires_bool(bad):
+    for cls, args in ((g.G67Stage3AsyncPrefetchAugAdapter, (None, "cpu")),
+                      (g._GuardedPrefetcher, (None, "cpu")), (g._ResolvedReads, (None, None, 1))):
+        with pytest.raises(TypeError, match="^restore_native_distractors_k_gt_1 must be bool$"):
+            cls(*args, restore_native_distractors_k_gt_1=bad)
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_g82_adapter_forwards_only_to_guarded_prefetcher(tmp_path, enabled):
+    def host_init(pf, loader, device, **kwargs):
+        assert "restore_native_distractors_k_gt_1" not in kwargs
+        pf.loader, pf.is_cuda, pf._long_window_dataset = loader, False, None
+        pf.get_aug_probs = pf.get_long_window_config = dict
+
+    options = dict(restore_native_distractors_k_gt_1=True) if enabled else {}
+    with closing(_g82_loader(tmp_path)) as loader, patch.object(g, "_verify"), \
+            patch.object(g.data.AsyncVOSBatchPrefetcher, "__init__", autospec=True, side_effect=host_init):
+        adapter = g.wrap_g65_with_async_prefetch_augs(
+            SimpleNamespace(rollout_chunks=1), loader, device="cuda", target_hw=32, lookahead=0, **options)
+        pf = adapter.prefetcher
+        assert adapter.restore_native_distractors_k_gt_1 is enabled
+        assert pf._restore_native_distractors_k_gt_1 is enabled
+        assert pf._reads.restore_native_distractors_k_gt_1 is enabled
+        slot = _g82_fill(loader, pf._reads.fill)
+        assert slot.has_distractor is enabled
+        assert slot.ds_ids.tolist() == [17]
+        batch = SimpleNamespace(frames=slot.rgb, dataset_ids=slot.ds_ids)
+        assert pf._finish_batch(batch) is batch and batch.dataset_ids.tolist() == [17]
+
+
+@pytest.mark.parametrize("k", [1, 3])
+@pytest.mark.parametrize("strided", [False, True])
+def test_g82_native_byte_parity(tmp_path, k, strided):
+    positions = g.np.arange(0, 16, 2) if strided else None
+    with closing(_g82_loader(tmp_path, k=k)) as loader:
+        native = _g82_fill(loader, loader.fill_host_buffers, positions)
+        assert native.has_distractor is (k == 1)
+        assert bool(native.distractor_p.any()) is (k == 1)
+        for options in ({}, dict(restore_native_distractors_k_gt_1=(k == 1))):
+            reads = g._ResolvedReads(loader, g._ReadAhead(0), 1, **options)
+            _g82_same_draw(native, _g82_fill(loader, reads.fill, positions))
+            assert not vars(reads._dist_scratch)
+
+
+@pytest.mark.parametrize("tracks", [1, 2, 3, 4])
+def test_g82_packed_union_and_padding(tmp_path, tracks):
+    with closing(_g82_loader(tmp_path, tracks)) as loader:
+        reads = g._ResolvedReads(loader, g._ReadAhead(0), 1, restore_native_distractors_k_gt_1=True)
+        slot = _g82_fill(loader, reads.fill)
+        assert slot.has_ignore is True and slot.has_distractor is True
+        assert slot.ds_ids.tolist() == [17]
+        assert slot.valid[0].nonzero().flatten().tolist() == [i for i in range(16) if i != 3]
+        n = min(tracks, 3)
+        assert slot.obj_valid.tolist() == [[1]*n + [0]*(3-n)]
+        assert not slot.masks_p[:, n:].any() and not slot.present[:, n:].any()
+        # Slot zero's unique bit identifies the sidecar row independently of G67.
+        first = int(slot.masks_p[0, 0, 0, 0, 0]).bit_length() // 2
+        if tracks >= 3:
+            assert slot.masks_p[0, :, 0, 0, 0].tolist() == [16, 4, 1]
+        expected = torch.zeros_like(slot.distractor_p)
+        expected[0, :, 0, 0] = {1: 0x3e, 2: 0x3a, 3: 0x2a, 4: 0x6a}[tracks]
+        expected[0, :, 1, 0] = first + 1
+        expected[0, :, 1, 1] = torch.arange(1, 17)
+        expected[:, 3] = 0
+        assert torch.equal(slot.distractor_p, expected)
+        assert not (slot.distractor_p[:, None] & slot.masks_p).any()
+        assert not (slot.distractor_p & slot.ignore_p).any()
+
+
+@pytest.mark.parametrize("covered", [False, True])
+def test_g82_strided_void_tail_and_seeded_permutation(tmp_path, covered):
+    with closing(_g82_loader(tmp_path, sidecar="covered" if covered else "native", void=True)) as loader:
+        reads = g._ResolvedReads(loader, g._ReadAhead(0), 1, restore_native_distractors_k_gt_1=True)
+        full = _g82_fill(loader, reads.fill)
+        assert full.masks_p[0, :, 0, 0, 0].tolist() == [16, 4, 1]
+        assert full.has_distractor is (not covered)
+        assert full.ds_ids.item() == 17 | (1 << 37)
+        assert (full.valid == 0).nonzero().tolist() == [[0, 3], [0, 5]]
+        assert not full.distractor_p[0, [3, 5]].any()
+        if covered:
+            assert not full.distractor_p.any()
+        else:
+            assert full.distractor_p[0, 0, 1, 0] == 3
+        _g82_same_draw(full, _g82_fill(loader, reads.fill))
+        _g82_same_draw(full, _g82_fill(loader, reads.fill, g.np.arange(16)))
+        for pos in (g.np.array([0, 3, 5, 8, 15]), g.np.array([0, 3, 5, 8, 15, 15, 15])):
+            sub = _g82_fill(loader, reads.fill, pos)
+            assert sub.has_distractor is (not covered)
+            assert sub.ds_ids.item() == 17 | (1 << 34)
+            assert torch.equal(sub.masks_p, full.masks_p[:, :, pos])
+            assert torch.equal(sub.present, full.present[:, :, pos])
+            for key in ("rgb", "ignore_p", "valid", "distractor_p"):
+                expected = getattr(full, key)[:, pos]
+                if key in ("valid", "distractor_p"):
+                    expected[:, 5:] = 0
+                assert torch.equal(getattr(sub, key), expected), key
+
+
+def test_g82_overlay_follows_rollout_void_recording(tmp_path):
+    with closing(_g82_loader(tmp_path, void=True, chunks=3)) as loader:
+        reads = g._ResolvedReads(loader, g._ReadAhead(0), 1, rollout_aug=True,
+                                 restore_native_distractors_k_gt_1=True)
+        read = loader.dataset.read_multi_object_into
+
+        def overwrite_valid(index, k, rgb, masks, valid, *args, **kwargs):
+            result = read(index, k, rgb, masks, valid, *args, **kwargs)
+            valid[5] = 1  # Only G67's post-read record() can veto this frame.
+            return result
+
+        with patch.object(loader.dataset, "read_multi_object_into", overwrite_valid):
+            slot = _g82_fill(loader, reads.fill)
+        assert reads._resolve(slot.ds_ids >> 32).item() == 1 << 5
+        assert not slot.valid[0, 5] and not slot.distractor_p[0, 5].any()
+        assert slot.distractor_p[0, [4, 6, 47], 0, 0].tolist() == [0x2a]*3
+
+
+@pytest.mark.parametrize("sidecar", ["negative", "missing"])
+@pytest.mark.parametrize("tracks", [3, 4])
+def test_g82_missing_native_sidecar(tmp_path, sidecar, tracks):
+    with closing(_g82_loader(tmp_path, tracks, sidecar=sidecar)) as loader:
+        reads = g._ResolvedReads(loader, g._ReadAhead(0), 1, restore_native_distractors_k_gt_1=True)
+        assert not _g82_fill(loader, reads.fill, load_dist=False).has_distractor
+        assert not vars(reads._dist_scratch)
+        for positions in (None, g.np.array([0, 3, 9, 15])):
+            slot = _g82_fill(loader, reads.fill, positions)
+            assert slot.has_distractor is (tracks == 4)
+            expected = torch.zeros_like(slot.distractor_p)
+            if tracks == 4:
+                expected[0, :, 0, 0] = slot.valid[0] * 0x40
+            assert torch.equal(slot.distractor_p, expected)
+
+
+@pytest.mark.parametrize("permute", [None, True, False])
+def test_g82_slot_zero_without_rng(tmp_path, permute):
+    # Exercise the dataset defaults that DistributedVOSLoader normally supplies explicitly.
+    class Loader:
+        _shared_quota_pool = None
+
+        def fill_host_buffers(self, indices, rgb, masks, valid, present, ignore, weights, ids, **options):
+            kwargs = {} if permute is None else dict(permute_slot0=permute, rng=None)
+            has_ign, has_dist, weights[0], ids[0] = self.dataset.read_multi_object_into(
+                0, 3, rgb[0], masks[0], valid[0], present[0], options["obj_valid_buf"][0], ignore[0],
+                distractor_out=options["distractor_buf"][0], **kwargs)
+            options["has_distractor_out"].append(has_dist)
+            return has_ign
+
+    with closing(_g82_loader(tmp_path)) as loader:
+        source = Loader()
+        source.dataset = loader.dataset
+        reads = g._ResolvedReads(source, g._ReadAhead(0), 1, restore_native_distractors_k_gt_1=True)
+        default_rng = g.np.random.default_rng
+        random = SimpleNamespace(default_rng=lambda seed=3: default_rng(seed))
+        with patch.object(g, "np", g._Overlay(g.np, random=random)):
+            slot = _g82_fill(loader, reads.fill)
+        first = 0 if permute is False else 2
+        assert slot.masks_p[0, 0, 0, 0, 0] == 1 << (2 * first)
+        assert slot.distractor_p[0, 0, 1, 0] == first + 1
+
+
+def test_g82_parallel_scratch_reuse(tmp_path):
+    with closing(_g82_loader(tmp_path, workers=2)) as loader:
+        reads = g._ResolvedReads(loader, g._ReadAhead(0), loader.batch_size, restore_native_distractors_k_gt_1=True)
+        shard = loader.dataset.shards[0]
+        read = shard.read_native_distractor_into
+        barrier = g.threading.Barrier(2, timeout=5)
+        seen = {}
+
+        def synchronized_read(local, buf):
+            got = read(local, buf)
+            pair = reads._dist_scratch.buffers[(buf.shape, buf.dtype)]
+            assert pair[0] is buf
+            seen.setdefault(g.threading.get_ident(), []).append(pair)
+            # Both workers have populated their buffers before either consumes one.
+            barrier.wait()
+            return got
+
+        with patch.object(shard, "read_native_distractor_into", synchronized_read):
+            for _ in range(2):
+                slot = _g82_fill(loader, reads.fill)
+                assert slot.has_distractor
+                for i, row in enumerate(slot.distractor_p):
+                    first = int(slot.masks_p[i, 0, 0, 0, 0]).bit_length() // 2
+                    expected = torch.zeros_like(row)
+                    expected[:, 0, 0] = 0x2a
+                    expected[:, 1, 0] = 3 * (i // 3) + first + 1
+                    expected[:, 1, 1] = torch.arange(1, 17)
+                    if i < 3:
+                        expected[3] = 0
+                    assert torch.equal(row, expected)
+        assert len(seen) == 2
+        assert len({id(buf) for calls in seen.values() for pair in calls for buf in pair}) == 4
+        for calls in seen.values():
+            assert len(calls) == loader.batch_size and all(pair is calls[0] for pair in calls)
+
+
+@pytest.mark.parametrize("custom", [False, True])
+@pytest.mark.parametrize("strided", [False, True])
+def test_g82_slot_zero_draws_once_on_original_generator(tmp_path, custom, strided):
+    np = g.np
+
+    class Reverse(np.random.Generator):
+        calls = 0
+
+        def permutation(self, n):
+            self.calls += 1
+            return np.arange(n)[::-1]
+
+    generator = Reverse if custom else np.random.Generator
+    rng, ref = generator(np.random.PCG64(1)), generator(np.random.PCG64(1))
+    positions = np.arange(0, 16, 2) if strided else None
+    # Supply the actual per-row generator while retaining native loader logic.
+    generators = iter((ref, rng))
+    random = g._Overlay(np.random, default_rng=lambda seed: next(generators))
+    with closing(_g82_loader(tmp_path)) as loader, patch.object(g.data, "np", g._Overlay(np, random=random)):
+        native = _g82_fill(loader, loader.fill_host_buffers, positions)
+        reads = g._ResolvedReads(loader, g._ReadAhead(0), 1, restore_native_distractors_k_gt_1=True)
+        slot = _g82_fill(loader, reads.fill, positions)
+    assert torch.equal(slot.masks_p, native.masks_p)
+    first = [1, 4, 16].index(slot.masks_p[0, 0, 0, 0, 0].item())
+    assert slot.distractor_p[0, 0, 1, 0] == first + 1
+    if custom:
+        assert first == 2 and rng.calls == ref.calls == 1
+    assert rng.bit_generator.state == ref.bit_generator.state
+
+
+def test_g82_replay_permutation_is_once_and_copied():
+    rng = g.np.random.default_rng(3)
+    order = rng.permutation(3)
+    replay = g._ReplayPermutationRNG(rng, order)
+    with pytest.raises(AssertionError):
+        replay.permutation(2)
+    first = replay.permutation(3)
+    assert g.np.array_equal(first, order) and not g.np.shares_memory(first, order)
+    ref = g.np.random.default_rng(3)
+    ref.permutation(3)
+    assert g.np.array_equal(replay.permutation(5), ref.permutation(5))
+    assert replay.random() == ref.random()
+
+
+@pytest.mark.parametrize("rollout_aug", [False, True])
+def test_g82_negative_strided_unknown_void(tmp_path, rollout_aug):
+    with closing(_g82_loader(tmp_path)) as loader:
+        loader.dataset._unknown_void_local = [frozenset({15})] + [frozenset()] * 5
+        reads = g._ResolvedReads(loader, g._ReadAhead(0), 1, rollout_aug=rollout_aug,
+                                 restore_native_distractors_k_gt_1=True)
+        slot = _g82_fill(loader, reads.fill, g.np.array([0, 14, -1]))
+        assert slot.valid.tolist() == [[1, 1, 0]]
+        assert slot.ds_ids.item() == 17 | (1 << 34)
+        assert not slot.distractor_p[0, 2].any()
+
+
+@pytest.mark.parametrize("survivor", [False, True])
+def test_g82_long_window_void_sidecar(tmp_path, survivor):
+    from dataclasses import replace
+
+    np = g.np
+    path = g._fixture(tmp_path, 32, 6, objects=3, native_distractor_sidecar=True)
+    native = np.zeros((6, 16, 32, 4), np.uint8)
+    native[0, 5, 30, 0] = 0x7f
+    native[3, 15, 30, 0] = 0x7f
+    if survivor:
+        native[0, 6, 30, 0] = 0x40
+    native.tofile(tmp_path / "shard_0000" / "distractor_masks.bin")
+    ds = g.data.VOSMemmapDataset(path, load_siblings=True)
+    sampler = g.data.LongRecordingWindowSampler(ds, t_out=16)
+    entry = next(e for e in sampler.entries if e.track_id == "0")
+    assert entry.length == 32
+    entry = replace(entry, unknown_void_local=frozenset({5, 31}))
+    pos = np.arange(16)
+    pos[-1] = -1  # stitched source length differs from the dataset's T
+    with closing(g.data.DistributedVOSLoader(ds, 1, multi_obj_k=3, num_threads=1)) as loader, \
+            patch.object(sampler, "sample_window", return_value=(entry, pos, {})):
+        raw = _g82_fill(loader, loader.fill_host_buffers, sampler=sampler)
+        assert raw.has_distractor and raw.distractor_p[0, 5, 30, 0] == 0x7f
+        reads = g._ResolvedReads(loader, g._ReadAhead(0), 1, restore_native_distractors_k_gt_1=True)
+        slot = _g82_fill(loader, reads.fill, sampler=sampler)
+        assert not slot.valid[0, 5] and not slot.distractor_p[0, 5].any()
+        assert slot.has_distractor is survivor
+        assert slot.distractor_p.sum() == (0x40 if survivor else 0)
+        assert slot.ds_ids.item() >> 32 == (1 << 5) | (1 << 15)
+
+
+@pytest.mark.parametrize("rollout_aug", [False, True])
+def test_g82_stitched_negative_void_matches_positive(tmp_path, rollout_aug):
+    from dataclasses import replace
+
+    path = g._fixture(tmp_path, 32, 6, objects=3, native_distractor_sidecar=True)
+    native = g.np.zeros((6, 16, 32, 4), g.np.uint8)
+    native[3, 15, 30, 0] = 0x7f
+    native.tofile(tmp_path / "shard_0000" / "distractor_masks.bin")
+    ds = g.data.VOSMemmapDataset(path, load_siblings=True)
+    sampler = g.data.LongRecordingWindowSampler(ds, t_out=3)
+    entry = next(e for e in sampler.entries if e.track_id == "0")
+    assert entry.length == 32 and entry.frame_sources[31] == (3, 15)
+    entry = replace(entry, unknown_void_local=frozenset({31}))
+    with closing(g.data.DistributedVOSLoader(ds, 1, multi_obj_k=3, num_threads=1)) as loader:
+        reads = g._ResolvedReads(loader, g._ReadAhead(0), 1, rollout_aug=rollout_aug,
+                                 restore_native_distractors_k_gt_1=True)
+        draws = []
+        for end in (31, -1):
+            pos = g.np.array([0, 1, end])
+            with patch.object(sampler, "sample_window", return_value=(entry, pos, {})):
+                slot = _g82_fill(loader, reads.fill, pos, sampler=sampler)
+            assert pos[-1] == end
+            assert slot.valid.tolist() == [[1, 1, 0]]
+            assert not slot.masks_p[0, :, 2].any() and not slot.present[0, :, 2].any()
+            assert not slot.distractor_p.any() and not slot.has_distractor
+            assert slot.ds_ids.item() >> 32 == 1 << 2
+            draws.append(slot)
+        _g82_same_draw(*draws)
+
+
+def test_g82_k1_strict_factory_unchanged():
+    loader = SimpleNamespace(batch_size=1, multi_obj_k=1, dataset=SimpleNamespace(t_len=16, height=32, width=32))
+    default = {}
+
+    def strict_factory(source, device, **kwargs):
+        if not default:
+            default.update(kwargs)
+        assert kwargs == default
+        assert "restore_native_distractors_k_gt_1" not in kwargs
+        return SimpleNamespace(is_cuda=False, get_aug_probs=dict, get_long_window_config=dict)
+
+    with patch.object(g, "_verify"):
+        g.G67Stage3AsyncPrefetchAugAdapter(loader, "cpu", _factory=strict_factory)
+        g.G67Stage3AsyncPrefetchAugAdapter(loader, "cpu", _factory=strict_factory,
+                                         restore_native_distractors_k_gt_1=True)
+
+
+@pytest.mark.parametrize("legacy", [True, False])
+def test_g82_rollout_causality_uses_bridge_controller(legacy):
+    controller = None if legacy else g.g65._normalize_rollout_controller(dict(kv_policy="fifo", mf_num_mature=2))
+    view = g.Stage3View(torch.ones(1, 48), None, torch.ones(1, 48, dtype=torch.bool),
+                        supervise_frame_mask=torch.ones(1, 48, dtype=torch.bool))
+
+    def loss(part, mask, *args, **kwargs):
+        return mask[part.supervise_frame_mask].sum()
+
+    bridge = SimpleNamespace(student=torch.nn.Linear(1, 1), _rollout_controller=controller,
+                             rollout_controller=g.g65._normalize_rollout_controller(controller),
+                             gdn2_l5_soft_occ_freeze=True, _chunk_loss=loss)
+    with patch.object(g, "wrap_g65_with_async_prefetch_augs") as wrap, \
+            patch.object(g.g65, "_Rollout") as rollout, patch.object(g.g65, "_checkpoint_large_blocks"), \
+            patch.object(torch.random, "fork_rng"), patch.object(torch, "autocast"):
+        wrap.return_value.__enter__.return_value = iter([view])
+        rollout.return_value.side_effect = lambda x, prompt: dict(mask_logits=x, occ_logits=x, features=x)
+        report = g._rollout_causality(bridge, None, dict(rollout_aug=True, rollout_chunks=3, multi_obj_k=3))
+    assert wrap.call_args.kwargs["multi_obj_k"] == 3
+    assert rollout.call_count == 12
+    for call in rollout.call_args_list:
+        assert call.args == (bridge.student, True) and call.kwargs["controller"] is controller
+    assert report["rollout_controller"] == bridge.rollout_controller
+    assert report["legacy_default_controller"] is legacy
+    assert report["47"]["max_abs"]["rgb_grad"] == 0
+
+
+@pytest.mark.parametrize("mode", ["--bench", "--ddp"])
+def test_g82_native_k3_cli(tmp_path, mode):
+    args = ["g67", mode, "--rank", "0", "--multi-obj-k", "3", "--restore-native-distractors-k-gt-1"]
+    with patch.object(sys, "argv", args), patch.object(g, "_WORK", tmp_path), \
+            patch.object(g, "files_sha256", return_value={}), patch.object(g, "_save") as save, \
+            patch.object(g, "benchmark" if mode == "--bench" else "_ddp", return_value={"ranks": [{}]}) as run:
+        g.main()
+    assert run.call_args.kwargs["multi_obj_k"] == 3
+    assert run.call_args.kwargs["restore_native_distractors_k_gt_1"] is True
+    save.assert_not_called()
+
+
+def test_g82_stats_snapshot_is_independent_and_serializable():
+    counters = torch.tensor([4, 7])
+    bridge = SimpleNamespace(stats=dict(kd=counters[0], repair=counters[1], train_replays=2))
+    before = g._snapshot_stats(bridge)
+    counters.add_(1)
+    assert json.loads(json.dumps(before)) == dict(kd=4, repair=7, train_replays=2)
+
+
+@pytest.mark.parametrize("k", [2, 3, 4])
+@pytest.mark.parametrize("arm", [*g._ARMS, "ddp"])
+def test_g82_native_reaches_warmup_and_measured_loaders(arm, k):
+    options = dict(multi_obj_k=k, restore_native_distractors_k_gt_1=True)
+    teacher = ProbeTeacher()
+    with patch.object(torch.cuda, "reset_peak_memory_stats"), patch.object(torch.cuda, "empty_cache"), \
+            patch.object(torch.cuda, "stream"), patch.object(g.g65, "_make") as make, \
+            patch.object(g.g65, "_loaded_student"), patch.object(g, "_step_metrics"), \
+            patch.object(g, "build_g67_stage3_prefetch_aug_loader") as build:
+        bridge = make.return_value.__enter__.return_value
+        bridge.trainable, bridge.stats = teacher, {}
+        # DDP shares one loader across warmup and measurement. Each sweep
+        # replaces its warmup loader with a fresh source for the timed arm.
+        stop = RuntimeError("measured loader reached")
+        build.side_effect = [stop] if arm == "ddp" else [build.return_value, stop]
+        with pytest.raises(RuntimeError, match="measured loader reached"):
+            if arm == "ddp":
+                g._smoke(teacher, None, 0, **options)
+            else:
+                g._sweep(teacher, None, 512, 2, arm, 67, 3, **options)
+    assert build.call_count == (1 if arm == "ddp" else 2)
+    for call in build.call_args_list:
+        assert options.items() <= call.kwargs.items()
+
+
+@pytest.mark.parametrize("k,restore,expected", [(2, False, False), (2, True, True), (3, False, True), (4, True, True)])
+def test_g82_ddp_native_sidecar(tmp_path, k, restore, expected):
+    with patch.object(g, "_WORK", tmp_path), patch.object(g.g65, "_gpu1", return_value=("cpu", "probe")), \
+            patch.object(g.socket, "gethostname", return_value=g.g65._HOSTS[0][0]), patch.object(g.socket, "socket"), \
+            patch.object(g.dist, "init_process_group"), patch.object(g.dist, "destroy_process_group"), \
+            patch.object(g.g65, "_gather", side_effect=lambda value: [value, value]), \
+            patch.object(g.g65.g62, "load_pr2i_frozen_soup_teacher"), patch.object(torch.cuda, "empty_cache"), \
+            patch.object(g, "_fixture", side_effect=RuntimeError("fixture reached")) as fixture:
+        with pytest.raises(RuntimeError, match="fixture reached"):
+            g._ddp(0, 29500, {"student_ckpt": "test"}, multi_obj_k=k, rollout_chunks=4,
+                   restore_native_distractors_k_gt_1=restore)
+    assert fixture.call_args.kwargs == dict(objects=k, rollout_chunks=4, native_distractor_sidecar=expected)
+
+
+@pytest.mark.parametrize("k", [1, 3])
+def test_g82_native_fingerprint_only_when_tracing(tmp_path, k):
+    with closing(_g82_loader(tmp_path, k=k)) as loader:
+        reads = g._ResolvedReads(loader, g._ReadAhead(0), 1)
+        with patch.object(g, "_non_distractor_row_fingerprint", side_effect=AssertionError("unexpected trace")):
+            _g82_fill(loader, reads.fill)
+        reads.trace_draws = True
+        trace = SimpleNamespace()
+        slot = _g82_fill(loader, lambda *args, **kw: reads.fill(*args, host_slot=trace, **kw))
+
+    def crc(buf):
+        return zlib.crc32(buf[0].numpy().tobytes())
+
+    assert trace.resolved_draws == [
+        (0, k, crc(slot.masks_p), crc(slot.valid), crc(slot.present), crc(slot.ignore_p),
+         None if k == 1 else crc(slot.obj_valid), slot.weights.item(), slot.ds_ids.item(), crc(slot.rgb),
+         slot.has_ignore, None, None, None, None)]
+
+
+@pytest.mark.parametrize("rollout_aug", [False, True])
+@pytest.mark.parametrize("mismatch", [None, "permutation", "has_ignore", "is_long_window_buf", "orig_ar_buf",
+                                      "nan_payload", "long_window_meta_out", "draw_receipt"])
+def test_g82_trace_draws_preserves_zero_lookahead_native_bypass(tmp_path, rollout_aug, mismatch):
+    np = g.np
+    with closing(_g82_loader(tmp_path, chunks=4)) as loader:
+        ds = loader.dataset
+        assert ds._unknown_void_local is None
+        native_fill = type(loader).fill_host_buffers
+
+        def draw(restore):
+            reads = g._ResolvedReads(loader, g._ReadAhead(0), 1, rollout_aug=rollout_aug,
+                                     restore_native_distractors_k_gt_1=restore)
+            reads.trace_draws = True
+            trace = SimpleNamespace()
+
+            def traced_fill(*args, **kw):
+                # _g82_fill resets the generator before each arm.
+                if restore and mismatch == "permutation":
+                    loader._stride_rng.integers(2**31 - 1)
+                return reads.fill(*args, host_slot=trace, is_long_window_buf=np.empty(1, np.uint8),
+                                  orig_ar_buf=np.empty(1, np.float32), long_window_meta_out=[],
+                                  draw_receipt=[None], **kw)
+
+            def inject(receiver, *args, **kw):
+                has_ignore = native_fill(receiver, *args, **kw)
+                # Change only the final output of the on arm. Equal NaNs must pair,
+                # while distinct NaN payloads and opposite signed zeros must not.
+                bits = kw["orig_ar_buf"].view(np.uint32)
+                bits[0] = 0 if mismatch == "orig_ar_buf" else 0x7fc00001
+                kw["draw_receipt"][0] = (object(), 1, -1, True, (object(), "domain", 2, 3), 4, None, False)
+                if restore:
+                    if mismatch == "has_ignore":
+                        return not has_ignore
+                    if mismatch == "is_long_window_buf":
+                        kw["is_long_window_buf"][0] = 1
+                    if mismatch == "orig_ar_buf":
+                        bits[0] = 0x80000000
+                    if mismatch == "nan_payload":
+                        bits[0] = 0x7fc00002
+                    if mismatch == "long_window_meta_out":
+                        kw["long_window_meta_out"][0] = {"query_idx": 63}
+                    if mismatch == "draw_receipt":
+                        kw["draw_receipt"][0] = None
+                return has_ignore
+
+            with patch.object(type(loader), "fill_host_buffers", autospec=True, side_effect=inject) as fill:
+                slot = _g82_fill(loader, traced_fill)
+            fill.assert_called_once()
+            # Only restoration and recording IDs require an overlaid loader.
+            receiver = fill.call_args.args[0]
+            assert (receiver is loader) == (not restore and not rollout_aug)
+            assert (receiver.dataset is ds) == (not restore and not rollout_aug)
+            slot.resolved_draws = trace.resolved_draws
+            return slot
+
+        off, on = draw(False), draw(True)
+    assert off.masks_p[0, :, 0, 0, 0].tolist() == [16, 4, 1]
+    assert on.masks_p[0, :, 0, 0, 0].tolist() == ([4, 16, 1] if mismatch == "permutation" else [16, 4, 1])
+    assert not off.has_distractor and on.has_distractor
+    pair = {arm: dict(seed=70, aug_seed=71, draw_indices=[0], resolved_draws=slot.resolved_draws,
+                      ms_per_step=100., recaptures=0, peak_vram_gib=1.)
+            for arm, slot in (("off", off), ("on", on))}
+    json.dumps(pair, allow_nan=False)
+    audit = dict(probe_peak_vram_gib=1., recovery_rate=1., target_overlap_pixels=0,
+                 ignore_overlap_pixels=0, invalid_frame_pixels=0, padded_slot_grad_max=0.)
+    if mismatch:
+        assert off.resolved_draws != on.resolved_draws
+        with pytest.raises(RuntimeError, match="unpaired restoration resolved_draws"):
+            g._native_overlay_summary({"forward": pair}, audit)
+    else:
+        assert off.resolved_draws == on.resolved_draws
+        assert torch.equal(off.masks_p, on.masks_p) and torch.equal(off.rgb, on.rgb)
+        if rollout_aug:
+            assert off.resolved_draws[0][:2] == ((2, 1, 0), None)
+        assert g._native_overlay_summary({"forward": pair}, audit)["overhead_pct"] == 0.
+
+
+@pytest.mark.parametrize("k", [2, 3, 4])
+@pytest.mark.parametrize("clips", [20, 40, 240])
+def test_g82_native_overlay_benchmark_probe_draws(tmp_path, clips, k):
+    path = g._fixture(tmp_path, 16, clips, objects=k, rollout_chunks=4 if clips == 20 else 1,
+                      native_distractor_sidecar=True, mixed_tracks=True)
+    off, raw = g._native_overlay_draw(path, False, multi_obj_k=k)
+    on, native = g._native_overlay_draw(path, True, multi_obj_k=k)
+    assert off.resolved_draws == on.resolved_draws
+    assert [draw[1] for draw in on.resolved_draws] == [k, k]
+    full, partial = on.obj_valid.sum(1).tolist()
+    assert 0 < partial < full == k
+    assert torch.equal(off.masks_p, on.masks_p) and torch.equal(off.obj_valid, on.obj_valid)
+    assert torch.equal(raw, native) and torch.equal(off.rgb, on.rgb)
+    assert not off.has_distractor and on.has_distractor
+
+
+@pytest.mark.parametrize("k,chunks", [(2, 1), (3, 1), (4, 1), (3, 4)])
+def test_g82_native_overlay_paired_recovery_and_backward(tmp_path, k, chunks):
+    path = g._fixture(tmp_path, 64, 20, objects=k, rollout_chunks=chunks,
+                      native_distractor_sidecar=True, mixed_tracks=True)
+    ds = g.data.VOSMemmapDataset(path, load_siblings=True, eager_open_mmaps=False)
+    shard = {2: [2] * 8 + [1] * 2, 3: [3] * 6 + [2] * 4, 4: [4] * 8 + [1] * 2}
+    assert ds.sibling_group_sizes().tolist() == shard[k] * 2
+
+    def snapshot():
+        return {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()}
+
+    original = snapshot()
+    off, raw = g._native_overlay_draw(path, False, multi_obj_k=k)
+    assert snapshot() == original
+    on, native = g._native_overlay_draw(path, True, multi_obj_k=k)
+    assert snapshot() == original
+    assert torch.equal(raw, native)
+    assert not off.has_distractor and not off.distractor_p.any() and on.has_distractor
+    for field in ("rgb", "masks_p", "obj_valid", "ignore_p", "valid", "present", "ds_ids"):
+        assert torch.equal(getattr(off, field), getattr(on, field)), field
+    assert (native & on.masks_p[:, 0]).any() and (native & on.ignore_p).any()
+    assert native[:, 3].any() and not on.distractor_p[:, 3].any()
+
+    # Run the PR-2K CPU warp on unpacked channels with the same deterministic
+    # flip as the Triton audit. No synthetic logits or pre-masked gradients.
+    batch = _decode_k3_host_slot(on, 64, True)
+    frames, masks, valid, ignore, dist = g.data.gpu_vos_augment(
+        on.rgb.permute(0, 1, 4, 2, 3).float() / 255., batch.target_masks_k.float(),
+        batch.valid_frame_mask, batch.ignore_pixel_mask.float(), pre_converted=True,
+        distractor_bool=batch.distractor_mask.float(), return_distractor=True,
+        dtype=torch.float32, rgb_norm=g.g65.g62.RGB_NORM, generator=torch.Generator().manual_seed(82),
+        hflip_prob=1., affine_prob=0., temporal_reverse_prob=0., color_jitter_prob=0.)
+    batch.frames, batch.target_masks_k, batch.prompt_masks_k = frames, masks, masks[:, 0]
+    batch.valid_frame_mask, batch.ignore_pixel_mask, batch.distractor_mask = valid, ignore, dist
+    view = g.stage3_view(batch, rollout_chunks=chunks)
+    events, logits = [], []
+
+    def before_chunk(module, inputs):
+        assert module.forward.recompute
+        assert not logits or logits[-1]() is None
+        events.append("forward")
+
+    def after_chunk(module, inputs, out):
+        mask = out["mask_logits"]
+        assert mask.shape == (1, 16, k, 64, 64)
+        logits.append(weakref.ref(mask))
+        mask.register_hook(lambda grad: events.append("backward"))
+
+    with g.g65.install_g65_stage3_train_accel(ProbeTeacher(), tiny(), rollout_chunks=chunks,
+                                              checkpoint_large_blocks=chunks > 1, distractor_compete_weight=.15) as bridge, \
+            patch.object(g.Stage3View, "forward", autospec=True, side_effect=g.Stage3View.forward) as forward, \
+            patch.object(bridge, "_rollout", wraps=bridge._rollout) as rollout, \
+            patch.object(g, "wrap_g65_with_async_prefetch_augs") as wrap, ExitStack() as stack:
+        raw = g.g65._raw(bridge.student)
+        if chunks > 1:
+            stack.enter_context(raw.register_forward_pre_hook(before_chunk))
+            stack.enter_context(raw.register_forward_hook(after_chunk))
+        hooks = tuple(raw._forward_hooks)
+        counts = bridge.kd_gate_counts()
+        wrap.return_value.__enter__.return_value = iter([view])
+        audit = g._native_overlay_audit(bridge, path, chunks, False, multi_obj_k=k)
+        assert tuple(raw._forward_hooks) == hooks
+        assert all(p.grad is None for p in bridge.trainable.parameters())
+        assert bridge.kd_gate_counts() == counts and not bridge._pending_kd_gate_counts.any()
+        assert bridge._pending_metrics is None and bridge._pending_veto is None
+        if chunks > 1:
+            forward.assert_not_called()
+            rollout.assert_called_once()
+            assert rollout.call_args.kwargs == dict(backward_scale=1.0)
+            assert torch.equal(rollout.call_args.args[0].valid_objects, view.valid_objects[1:])
+            assert events == ["forward", "backward"] * chunks
+            assert logits[-1]() is None and bridge.stats["checkpoint_calls"] == 1
+        else:
+            rollout.assert_not_called()
+            assert forward.call_args.args[0] is view
+    assert wrap.call_args.kwargs["multi_obj_k"] == k
+    assert audit.pop("active_slot_grad_max") > 0
+    # Two primaries, one invalid frame per clip, one 8x8 residual per valid frame.
+    pixels = 2 * (16 * chunks - 1) * 8**2
+    assert audit == dict(eligible_residual_pixels=pixels, recovered_residual_pixels=pixels, recovery_rate=1.,
+                         target_overlap_pixels=0, ignore_overlap_pixels=0, invalid_frame_pixels=0,
+                         padded_slot_grad_max=0.)
+
+
+@pytest.mark.parametrize("k", [2, 3, 4])
+@pytest.mark.parametrize("chunks", [1, 4])
+def test_g82_native_overlay_benchmark_pairs_one_fixture(tmp_path, k, chunks):
+    calls = []
+    expected_size, expected_batch = (1024, 1) if chunks > 1 else g._CASES[0]
+
+    def sweep(teacher, path, size, mbs, arm, seed, iters, **options):
+        restore = options.pop("restore_native_distractors_k_gt_1")
+        assert options["paired"] and arm == "async_aug"
+        assert (size, mbs, options["multi_obj_k"], options["rollout_chunks"]) == (
+            expected_size, expected_batch, k, chunks)
+        calls.append((path, seed, restore, options))
+        return dict(seed=seed, aug_seed=seed+1, draw_indices=[1, 4], resolved_draws=[(1, 2, 0), (4, 5, 3)],
+                    ms_per_step=105 if restore else 100,
+                    recaptures=0, peak_vram_gib=160.)
+
+    audit = dict(eligible_residual_pixels=100, recovered_residual_pixels=95, recovery_rate=.95,
+                 target_overlap_pixels=0, ignore_overlap_pixels=0, invalid_frame_pixels=0, padded_slot_grad_max=0.)
+    with patch.object(g, "_WORK", tmp_path), patch.object(g.g65, "_sha", return_value="fixture"), \
+            patch.object(g.g65, "_gpu1", return_value=("cpu", "probe")), \
+            patch.object(g.g65.g62, "load_pr2i_frozen_soup_teacher"), patch.object(g.g65, "_make") as make, \
+            patch.object(torch.cuda, "reset_peak_memory_stats"), patch.object(torch.cuda, "max_memory_allocated", return_value=2**30), \
+            patch.object(g.g65, "_student_binding", return_value={}), patch.object(g.g65, "_check_student"), \
+            patch.object(g, "_fixture", return_value=tmp_path / "fixture") as fixture, \
+            patch.object(g, "_sweep", side_effect=sweep), \
+            patch.object(g, "_native_overlay_audit", return_value=audit) as probe:
+        report = g.benchmark(rollout_chunks=chunks, multi_obj_k=k, restore_native_distractors_k_gt_1=True)
+    assert fixture.call_count == 1 and fixture.call_args.args[1:] == (expected_size, 20 * expected_batch)
+    assert fixture.call_args.kwargs == dict(rollout_chunks=chunks, objects=k, native_distractor_sidecar=True,
+                                            mixed_tracks=True)
+    probe.assert_called_once_with(make.return_value.__enter__.return_value, fixture.return_value, chunks, False,
+                                  multi_obj_k=k)
+    assert (report["size"], report["batch_size"], report["multi_obj_k"], report["rollout_chunks"]) == (
+        expected_size, expected_batch, k, chunks)
+    assert report["workload"] == f"{expected_size}:{16 * chunks} m{expected_batch} K={k} rc={chunks}"
+    assert make.call_args.kwargs["distractor_compete_weight"] == .15
+    assert len({row[0] for row in calls}) == 1
+    assert [row[2] for row in calls] == [False, True, True, False]
+    for left, right in (calls[:2], calls[2:]):
+        assert left[1] == right[1] and left[3] == right[3]
+    assert report["summary"]["overhead_pct"] == pytest.approx(5.)
+    orders = report["orders"]
+    with patch.dict(audit, probe_peak_vram_gib=161.), pytest.raises(RuntimeError):
+        g._native_overlay_summary(orders, audit)
+    for key in ("target_overlap_pixels", "ignore_overlap_pixels", "invalid_frame_pixels",
+                "padded_slot_grad_max", "recovery_rate"):
+        with patch.dict(audit, {key: .94 if key == "recovery_rate" else 1}), pytest.raises(RuntimeError):
+            g._native_overlay_summary(orders, audit)
+    for key, value in dict(seed=0, aug_seed=0, draw_indices=[4, 1], resolved_draws=[(2, 1, 0), (4, 5, 3)], recaptures=1,
+                           ms_per_step=110, peak_vram_gib=161.).items():
+        with patch.dict(orders["forward"]["on"], {key: value}), pytest.raises(RuntimeError):
+            g._native_overlay_summary(orders, audit)
+
+
+@pytest.mark.parametrize("clips,tail_tracks", [(20, 1), (40, 2)])
+def test_g82_native_k3_benchmark_fixture_adapter(tmp_path, clips, tail_tracks):
+    path = g._fixture(tmp_path, 32, clips, objects=3, native_distractor_sidecar=True)
+    meta = json.loads(path.read_text())
+    assert meta["num_clips"] == clips == sum(len(s["clips"]) for s in meta["shards"])
+    for shard in meta["shards"]:
+        folder = tmp_path / shard["path"]
+        n = shard["num_clips"]
+        assert g.np.fromfile(folder / "distractor_idx.bin", g.np.int32).tolist() == list(range(n))
+        assert (folder / "distractor_masks.bin").stat().st_size == n * 16 * 32 * 4
+
+    def host_init(pf, loader, device, **kwargs):
+        pf.loader, pf.is_cuda, pf._long_window_dataset = loader, False, None
+        pf.get_aug_probs = pf.get_long_window_config = dict
+
+    with patch.object(g, "_verify"), \
+            patch.object(g.data.AsyncVOSBatchPrefetcher, "__init__", autospec=True, side_effect=host_init):
+        adapter = g.build_g67_stage3_prefetch_aug_loader(
+            path, "cuda", batch_size=clips, multi_obj_k=3, restore_native_distractors_k_gt_1=True,
+            num_threads=1, shuffle=False, lookahead=0, long_window_prob=0.)
+    pf = adapter.prefetcher
+    with closing(pf.loader) as loader:
+        slot = _g82_fill(loader, pf._reads.fill)
+        assert slot.has_distractor and slot.distractor_p.flatten(2).any(-1).all()
+        assert slot.obj_valid.sum(1).tolist() == [3] * (clips - 2*tail_tracks) + [tail_tracks] * (2*tail_tracks)
+        assert not (slot.distractor_p[:, None] & slot.masks_p).any()
+        assert not (slot.distractor_p & slot.ignore_p).any()
+        # Decode on CPU in place of PR-2K's CUDA writer, then consume a real Stage3View.
+        pf.next_batch = lambda: _decode_k3_host_slot(slot, loader.dataset.width, slot.has_distractor)
+        view = next(adapter)
+        assert torch.equal(view.valid_objects, slot.obj_valid.bool())
+        assert (view.distractor_mask.sum((2, 3, 4)) == 16).all()
+        assert not (view.distractor_mask & view.target_masks).any()

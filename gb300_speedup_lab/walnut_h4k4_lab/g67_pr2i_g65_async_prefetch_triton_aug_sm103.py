@@ -32,6 +32,11 @@ CLI forward this flag independently of teacher mode. Both load the clean
 S2 student by default. Override the path with --student-ckpt. For a manifest, pass
 worker_cpus as a CPU list or rank-to-list mapping. lookahead=0 disables
 advice. K=1 skips sibling tracks unless load_siblings=True.
+For a three-track benchmark or DDP run with packed native distractors, use
+--multi-obj-k 3 --restore-native-distractors-k-gt-1. The benchmark flag
+selects a paired K=3 async_aug comparison at 512px with a separate flip
+and backward probe on the same fixture. Custom runs print their results
+separately from the default K=2 release report.
 """
 from __future__ import annotations
 
@@ -57,6 +62,7 @@ import tempfile
 import threading
 import time
 import weakref
+import zlib
 
 import numpy as np
 import torch
@@ -72,7 +78,7 @@ _SRC = _ROOT / "cache/walnut_pr2k_src/src"
 BENCH_JSON = _ROOT / "walnut_h4k4_runs/g67_pr2i_g65_async_prefetch_triton_aug_gb300_bench.json"
 _WAVE = "G67-PR2I-G65-AsyncPrefetch-TritonAug-SM103"
 _VERSION = "v6"
-_G65_SHA256 = "462218dfeaed9a20d7935f8d9a5195291ac47806f76fa09497115b0337ed374b"
+_G65_SHA256 = "b14d727cd2acf4e2e33c85476e31109d6734d113b86762f088598ad0b0b25dca"
 _COMMIT = "b920b5e87d2b0d5c9c77d8aea907c2b636063322"
 _SEED = 6701
 _CASES = ((512, 12), (1024, 4))
@@ -189,6 +195,11 @@ def _check_rollout_backend(rollout_aug, t, loader, device, config, k):
             config["gpu_aug_backend"] = "triton"
         if _effective_gpu_backend(loader, device, config, k) != "triton":
             raise ValueError("CUDA rollout_aug requires gpu_aug_backend='triton'")
+
+
+def _check_restore_native_distractors(restore_native_distractors_k_gt_1):
+    if type(restore_native_distractors_k_gt_1) is not bool:
+        raise TypeError("restore_native_distractors_k_gt_1 must be bool")
 
 
 def _object_count(k):
@@ -443,10 +454,66 @@ class _StagedState(dict):
     """PR-2K carries the last slot state through H2D, then merges via dict(state)."""
 
 
+class _ReplayPermutationRNG:
+    """Replay the slot order once, then use the caller's generator normally."""
+
+    def __init__(self, rng, order):
+        self._rng = rng
+        self._order = order
+
+    def permutation(self, n, *args, **kwargs):
+        if self._order is None:
+            return self._rng.permutation(n, *args, **kwargs)
+        assert n == len(self._order)
+        order, self._order = self._order, None
+        return order.copy()
+
+    def __getattr__(self, name):
+        return getattr(self._rng, name)
+
+
+def _non_distractor_row_fingerprint(b, indices, multi_obj_k, rgb, masks, valid, present, ignore, weights, ids, obj_valid):
+    def crc(buf):
+        return zlib.crc32(np.ascontiguousarray(buf[b]))
+
+    return (int(indices[b]), int(multi_obj_k), crc(masks), crc(valid), crc(present), crc(ignore),
+            None if obj_valid is None else crc(obj_valid), float(weights[b]), int(ids[b]), crc(rgb))
+
+
+def _draw_metadata(b, has_ignore, options):
+    is_long = options.get("is_long_window_buf")
+    orig_ar = options.get("orig_ar_buf")
+    meta = options.get("long_window_meta_out")
+    receipts = options.get("draw_receipt")
+    # Indexing a tracked PR-2K receipt normally disarms its automatic refund.
+    receipt = list.__getitem__(receipts, b) if receipts is not None and b < len(receipts) else None
+    if receipt is not None:
+        # Compare quota and window data without retaining arm-local pool/sampler objects.
+        pool, domain, row, used_cap, window, *rest = receipt
+        if window is not None:
+            window = (window[0] is not None, *window[1:])
+        receipt = (pool is not None, domain, row, used_cap, window, *rest)
+    return (bool(has_ignore), None if is_long is None else int(is_long[b]),
+            None if orig_ar is None else np.asarray(orig_ar[b]).tobytes().hex(),
+            None if meta is None else json.dumps(meta[b], sort_keys=True), receipt)
+
+
+def _non_distractor_draws(indices, multi_obj_k, rgb, masks, valid, present, ignore, weights, ids, has_ignore, options):
+    # Native reads can permute siblings and sample frames after choosing the input index.
+    return [_non_distractor_row_fingerprint(b, indices, multi_obj_k, rgb, masks, valid, present, ignore,
+                                            weights, ids, options.get("obj_valid_buf"))
+            + _draw_metadata(b, has_ignore, options) for b in range(len(indices))]
+
+
 class _ResolvedReads:
     """Observe the exact indices chosen by native sampling before each memmap read."""
 
-    def __init__(self, loader, advice, capacity, *, rollout_aug: bool = False):
+    def __init__(self, loader, advice, capacity, *, rollout_aug: bool = False,
+                 restore_native_distractors_k_gt_1: bool = False):
+        _check_restore_native_distractors(restore_native_distractors_k_gt_1)
+        self.restore_native_distractors_k_gt_1 = restore_native_distractors_k_gt_1
+        self._dist_scratch = threading.local()
+        self.trace_draws = False
         self.loader, self.advice = loader, advice
         self.rollout_aug = rollout_aug
         # One entry per in-flight row, independent of clip diversity.
@@ -540,14 +607,60 @@ class _ResolvedReads:
         self.dirty = 0
         return self.device_patterns
 
+    def _overlay_distractors(self, ds, members, positions, k, buffers, dist_out, result):
+        """Merge slot zero's packed sidecar with PR-2K's overflow siblings."""
+        cache = getattr(self._dist_scratch, "buffers", None)
+        if cache is None:
+            cache = self._dist_scratch.buffers = {}
+        key = (dist_out.shape, dist_out.dtype)
+        if key not in cache:
+            cache[key] = np.empty_like(dist_out), np.empty_like(dist_out)
+        native_buf, scratch_buf = cache[key]
+
+        s0_idx = members[0]
+        shard = ds.shards[int(ds.shard_ids[s0_idx])]
+        local = int(ds.local_ids[s0_idx])
+        if positions is None:
+            got = shard.read_native_distractor_into(local, native_buf)
+        else:
+            got = shard.read_native_distractor_strided_into(local, positions, native_buf)
+        has_ign, has_dist, weight, ds_id = result
+        if got is True:
+            np.bitwise_or(dist_out, native_buf, out=dist_out)
+        elif not has_dist:
+            return result
+
+        # Each byte holds eight independent pixels. Only whole invalid frames
+        # may be cleared without masking individual bits.
+        masks_k_out, valid_out, ignore_out = buffers[1], buffers[2], buffers[5]
+        for j in range(min(int(k), len(members))):
+            np.bitwise_not(masks_k_out[j], out=scratch_buf)
+            np.bitwise_and(dist_out, scratch_buf, out=dist_out)
+        if has_ign:
+            np.bitwise_not(ignore_out, out=scratch_buf)
+            np.bitwise_and(dist_out, scratch_buf, out=dist_out)
+        if not valid_out.all():
+            dist_out[valid_out == 0] = 0
+        return has_ign, bool(dist_out.any()), weight, ds_id
+
     def fill(self, indices, rgb, masks, valid, present, ignore, weights, ids, *, host_slot=None, **options):
         loader, ds = self.loader, self.loader.dataset
         sampler = options["long_window_sampler"]
         uses_table = _uses_table(rgb.shape[1], self.rollout_aug)
         rec_ids = [0] * len(indices) if uses_table and self.rollout_aug else None
-        if rec_ids is None and not self.advice.depth and ds._unknown_void_local is None and (
-                sampler is None or sampler.source_dataset._unknown_void_local is None):
-            return loader.fill_host_buffers(indices, rgb, masks, valid, present, ignore, weights, ids, **options)
+        multi_obj_k = int(options.get("multi_obj_k", 1) or 1)
+        restore = self.restore_native_distractors_k_gt_1 and multi_obj_k > 1
+        native_eligible = (rec_ids is None and not self.advice.depth and ds._unknown_void_local is None
+                           and (sampler is None or sampler.source_dataset._unknown_void_local is None))
+        if native_eligible and not restore:
+            result = loader.fill_host_buffers(indices, rgb, masks, valid, present, ignore, weights, ids, **options)
+            if self.trace_draws:
+                host_slot.resolved_draws = _non_distractor_draws(
+                    indices, multi_obj_k, rgb, masks, valid, present, ignore, weights, ids, result, options)
+            return result
+        trace_rows = self.trace_draws and not native_eligible
+        if trace_rows:
+            host_slot.resolved_draws = [None] * len(indices)
         void = [0] * len(indices)
         self.advice.begin_batch()
         # Independent windows refund replaced base draws only after successful
@@ -560,7 +673,7 @@ class _ResolvedReads:
 
         def plan_once(*, filled=False):
             nonlocal pending
-            if deferred and not filled:
+            if not pending or (deferred and not filled):
                 return
             with planning:
                 if pending:
@@ -569,17 +682,27 @@ class _ResolvedReads:
                                         options["long_span_stride_prob"], rgb.shape[1])
                     pending = False
 
-        def record(row, positions, unknown, key):
-            b = (row.ctypes.data - valid.ctypes.data) // valid.strides[0]
+        def row_index(row):
+            return (row.ctypes.data - valid.ctypes.data) // valid.strides[0]
+
+        def record(row, positions, unknown, key, source_t, window_buffers=None):
+            b = row_index(row)
             if rec_ids is not None and key:
                 # IDs only need to compare equal within this prefetcher.
                 rec_ids[b] = hash(key) or 1
             if unknown:
                 # Native reads populate valid, so clear void slots after the read.
                 for i, pos in enumerate(positions):
-                    if int(pos) in unknown:
+                    p = int(pos)
+                    if p < 0 and source_t > 0:
+                        p += source_t
+                    if p in unknown:
                         void[b] |= 1 << i
-                        if self.rollout_aug and rgb.shape[1] > 16:
+                        if window_buffers is not None:
+                            row[i] = 0
+                            window_buffers[3][i] = 0
+                            window_buffers[1][i] = 0
+                        elif self.rollout_aug and rgb.shape[1] > 16:
                             row[i] = 0
 
         def read(fn, index, positions, k, buffers, kwargs):
@@ -587,20 +710,34 @@ class _ResolvedReads:
             members = [index]
             if k > 1:
                 members.extend(_siblings(ds, index))
-                if len(members) > 1 and kwargs.get("permute_slot0"):
-                    order = copy.deepcopy(kwargs["rng"]).permutation(len(members))
-                    members = [members[j] for j in order]
+                # Match PR-2K's default True for restoration. Legacy readers
+                # may omit both keywords and accept only positional arguments.
+                if len(members) > 1 and kwargs.get("permute_slot0", self.restore_native_distractors_k_gt_1):
+                    # Draw on the original generator to honor subclass overrides.
+                    rng = kwargs.get("rng")
+                    if rng is None:
+                        rng = np.random.default_rng()
+                    order = rng.permutation(len(members))
+                    members = [members[int(j)] for j in order]
+                    kwargs["rng"] = _ReplayPermutationRNG(rng, order)
             self.advice.clip(ds, members[0])
             args = () if positions is None else (positions,)
             if k > 1:
                 args += (k,)
             result = fn(index, *args, *buffers, **kwargs)
+            if trace_rows:
+                host_slot.resolved_draws[row_index(buffers[2])] = (
+                    tuple(map(int, members[:k])), None if positions is None else tuple(map(int, positions)))
             if ds._unknown_void_local is not None or rec_ids is not None:
                 unknown = (frozenset().union(*(ds._unknown_void_local[j] for j in members[:k]))
                            if ds._unknown_void_local is not None else None)
                 keys = getattr(ds, "recording_keys", None)
                 record(buffers[2], range(rgb.shape[1]) if positions is None else positions, unknown,
-                       keys[members[0]] if keys is not None else None)
+                       keys[members[0]] if keys is not None else None, int(getattr(ds, "t_len", 0)))
+            if self.restore_native_distractors_k_gt_1 and k > 1:
+                dist_out = kwargs.get("distractor_out")
+                if dist_out is not None:
+                    return self._overlay_distractors(ds, members, positions, k, buffers, dist_out, result)
             return result
 
         dataset = _Overlay(ds,
@@ -612,9 +749,35 @@ class _ResolvedReads:
         if sampler is not None:
             def window(entry, positions, *buffers, **kwargs):
                 plan_once()
+                source_t = getattr(entry, "length", 0) or getattr(entry, "t_len", 0)
+                if not source_t:
+                    source_t = (len(getattr(entry, "frame_sources", ())) if restore
+                                else getattr(sampler.source_dataset, "t_len", 0))
+                source_t = int(source_t)
+                if restore and source_t:
+                    # Stitched reads index frame_sources with Python semantics,
+                    # but the native void lookup uses the literal position.
+                    positions = np.asarray(positions, dtype=np.int64)
+                    negative = positions < 0
+                    if negative.any():
+                        if positions.min() < -source_t:
+                            raise IndexError("position outside recording")
+                        positions = positions.copy()
+                        positions[negative] += source_t
                 self.advice.window(sampler, entry, positions)
                 result = sampler.read_entry_window_into(entry, positions, *buffers, **kwargs)
-                record(buffers[2], positions, entry.unknown_void_local, getattr(entry, "recording_key", None))
+                valid_out = buffers[2]
+                if trace_rows:
+                    host_slot.resolved_draws[row_index(valid_out)] = (
+                        entry.recording_key, entry.track_id, tuple(map(int, positions)))
+                record(valid_out, positions, entry.unknown_void_local, getattr(entry, "recording_key", None),
+                       source_t, buffers if restore else None)
+                dist_out = kwargs.get("distractor_out")
+                if restore and dist_out is not None:
+                    # Long-window substitutions bypass the multi-object overlay.
+                    dist_out[valid_out == 0] = 0
+                    has_ign, _, weight, ds_id = result
+                    return has_ign, bool(dist_out.any()), weight, ds_id
                 return result
 
             options["long_window_sampler"] = _Overlay(sampler, read_entry_window_into=window)
@@ -628,6 +791,14 @@ class _ResolvedReads:
             if host_slot is not None:
                 host_slot.metadata_rows = void
         ids |= np.asarray(void, dtype=np.int64) << 32
+        if native_eligible and self.trace_draws:
+            host_slot.resolved_draws = _non_distractor_draws(
+                indices, multi_obj_k, rgb, masks, valid, present, ignore, weights, ids, result, options)
+        elif trace_rows:
+            # PR-2K publishes batch flags and row metadata after the read callbacks.
+            for b, draw in enumerate(host_slot.resolved_draws):
+                if draw is not None:
+                    host_slot.resolved_draws[b] = draw + _draw_metadata(b, result, options)
         return result
 
 
@@ -1490,7 +1661,9 @@ def _with_occ_min_frames(run, minimum):
 
 class _GuardedPrefetcher(data.AsyncVOSBatchPrefetcher):
     def __init__(self, loader, device, *, fadvise_lookahead=_LOOKAHEAD, use_posix_fadvise=True,
-                 rollout_aug: bool = False, **kwargs):
+                 rollout_aug: bool = False, restore_native_distractors_k_gt_1: bool = False, **kwargs):
+        _check_restore_native_distractors(restore_native_distractors_k_gt_1)
+        self._restore_native_distractors_k_gt_1 = restore_native_distractors_k_gt_1
         if type(rollout_aug) is not bool:
             raise TypeError("rollout_aug must be bool")
         self._rollout_aug = rollout_aug
@@ -1521,7 +1694,8 @@ class _GuardedPrefetcher(data.AsyncVOSBatchPrefetcher):
                    int(kwargs.get("max_batch_size") or 0))
         depth = max(2, kwargs.get("n_slots", 12)) + max(1, kwargs.get("gpu_queue_depth", 3)) + 2
         self._pattern_depth = depth
-        self._reads = _ResolvedReads(loader, self._advice, rows * depth, rollout_aug=rollout_aug)
+        self._reads = _ResolvedReads(loader, self._advice, rows * depth, rollout_aug=rollout_aug,
+                                     restore_native_distractors_k_gt_1=restore_native_distractors_k_gt_1)
         super().__init__(loader, device, fadvise_lookahead=fadvise_lookahead,
                          use_posix_fadvise=use_posix_fadvise, **kwargs)
         # Native code clamps this to >=1 even when advice is disabled.
@@ -2003,7 +2177,10 @@ class G67Stage3AsyncPrefetchAugAdapter:
     def __init__(self, loader, device, *, bridge=None, n_slots=6, gpu_queue_depth=2,
                  target_hw=None, multi_obj_k=None, dtype=torch.bfloat16, _factory=_GuardedPrefetcher,
                  allow_live_repo: bool = True, hard_gt_only: bool = False, clean_occ_pan: bool = True,
-                 lookahead=None, worker_cpus=None, rollout_chunks=None, rollout_aug: bool = False, **settings):
+                 lookahead=None, worker_cpus=None, rollout_chunks=None, rollout_aug: bool = False,
+                 restore_native_distractors_k_gt_1: bool = False, **settings):
+        _check_restore_native_distractors(restore_native_distractors_k_gt_1)
+        self.restore_native_distractors_k_gt_1 = restore_native_distractors_k_gt_1
         if type(rollout_aug) is not bool:
             raise TypeError("rollout_aug must be bool")
         self.rollout_aug = rollout_aug
@@ -2063,6 +2240,9 @@ class G67Stage3AsyncPrefetchAugAdapter:
             fadvise_lookahead=_LOOKAHEAD, use_posix_fadvise=True, double_buffer=True,
             target_t_len=t, target_hw=target_hw, multi_obj_k=k, load_distractors=True,
             n_slots=n_slots, gpu_queue_depth=gpu_queue_depth, worker_cpus=worker_cpus)
+        # Legacy factories may forward their kwargs directly to PR-2K.
+        if restore_native_distractors_k_gt_1 and k > 1:
+            config["restore_native_distractors_k_gt_1"] = restore_native_distractors_k_gt_1
         # PR-2K gives explicit keyword arguments precedence over aug_kwargs.
         defaults = {**_AUG, **_ROLLOUT_AUG} if t > 16 and rollout_aug else _AUG
         config.update({k: v for k, v in defaults.items() if k not in aug_kwargs})
@@ -2237,7 +2417,8 @@ def wrap_g65_with_async_prefetch_augs(bridge, loader, *, device=None, **options)
     return build_g67_stage3_prefetch_aug_loader(loader, device, bridge=bridge, **options)
 
 
-def _fixture(root, size, clips, *, width=None, rollout_chunks=1, objects: int = 2):
+def _fixture(root, size, clips, *, width=None, rollout_chunks=1, objects: int = 2,
+             native_distractor_sidecar: bool = False, mixed_tracks: bool = False):
     """Write PR-2K v1 memmap shards with one clip row per track per window.
 
     Each synthetic recording has two adjacent windows. Exercise PR-2K's
@@ -2248,8 +2429,14 @@ def _fixture(root, size, clips, *, width=None, rollout_chunks=1, objects: int = 
     objects = _object_count(objects)
     recording = 2 * objects
     shard_size = 16 // recording * recording
+    if mixed_tracks:
+        # Each shard ends with two partial windows after the full recordings.
+        # K=2,3,4 give 4+4+2, 6+4 and 8+2 rows respectively.
+        shard_size = 10
+        if objects < 2 or clips % shard_size:
+            raise ValueError("mixed fixture requires K >= 2 and complete 10-row shards")
     palette = ((232, 154, 43), (36, 201, 229), (203, 62, 152), (81, 225, 79))
-    if width % 8 or clips % recording:
+    if width % 8 or (objects <= 2 and not mixed_tracks and not native_distractor_sidecar and clips % recording):
         raise ValueError("expected width divisible by 8 and complete recordings")
     rng = np.random.default_rng(_SEED)
     shards = []
@@ -2258,15 +2445,26 @@ def _fixture(root, size, clips, *, width=None, rollout_chunks=1, objects: int = 
         folder = root / f"shard_{base:04}"
         folder.mkdir()
         rows = []
-        with (folder / "rgb.bin").open("wb") as colors, (folder / "masks.bin").open("wb") as labels:
+        with ExitStack() as stack:
+            colors = stack.enter_context((folder / "rgb.bin").open("wb"))
+            labels = stack.enter_context((folder / "masks.bin").open("wb"))
+            if native_distractor_sidecar:
+                np.arange(n, dtype=np.int32).tofile(folder / "distractor_idx.bin")
+                sidecar = stack.enter_context((folder / "distractor_masks.bin").open("wb"))
             for i in range(base, base + n, recording):
-                video = f"scene_{i // recording}"
+                video = f"scene_{i if mixed_tracks else i // recording}"
+                # Split a partial recording across its two windows so the
+                # remaining tracks can still form long-window samples.
+                remaining = min(recording, base + n - i)
                 for start in (0, length):
+                    tracks = remaining // 2 if start else (remaining + 1) // 2
+                    if not tracks:
+                        break
                     rgb = rng.integers(8, 112, (length, size, width, 3), dtype=np.uint8)
-                    masks = np.zeros((objects, length, size, width), np.uint8)
+                    masks = np.zeros((tracks, length, size, width), np.uint8)
                     for t in range(length):
                         s = t + start
-                        for k, color in enumerate(palette[:objects]):
+                        for k, color in enumerate(palette[:tracks]):
                             # Keep the original two-track draw byte-for-byte. More
                             # tracks move within disjoint horizontal lanes.
                             if objects <= 2:
@@ -2278,15 +2476,30 @@ def _fixture(root, size, clips, *, width=None, rollout_chunks=1, objects: int = 
                             area = np.s_[top:top + size//4, left:left + width//5]
                             masks[k, t][area] = 1
                             rgb[t][area] = color
+                    if native_distractor_sidecar:
+                        # Track-specific distractors below all target lanes,
+                        # visible in the shared RGB even when all K slots fill.
+                        for k in range(tracks):
+                            # Deliberately include active foreground and the
+                            # ignored border alongside the pure residual.
+                            native = masks[k].copy()
+                            native[:, :size//16] = 1
+                            left = k * width // objects
+                            area = np.s_[:, 13*size//16:15*size//16, left:left + width//8]
+                            rgb[area] = palette[k]
+                            native[area] = 1
+                            data.pack_bitmasks(native).tofile(sidecar)
                     # PR-2K groups exact-window siblings by the shared clip
                     # base after stripping the :trN track suffix.
-                    for k in range(objects):
+                    for k in range(tracks):
                         rgb.tofile(colors)
                         data.pack_bitmasks(masks[k]).tofile(labels)
                         rows.append(dict(dataset="ovis", video=video, recording_key=f"ovis:{video}",
                                          track_id=str(k), clip_id=f"{video}_{start}:tr{k}",
                                          frame_indices=list(range(start, start+length)), weight=1.))
         flags = np.ones((n, length), np.uint8)
+        if mixed_tracks:
+            flags[:, 3] = 0
         flags.tofile(folder / "valid.bin")
         flags.tofile(folder / "present.bin")
         np.zeros(n, np.int32).tofile(folder / "ignore_idx.bin")
@@ -2354,6 +2567,10 @@ class _TimedPrefetcher(_GuardedPrefetcher):
         result = super()._pop_ready_item(block=block)
         if block:
             self.stall_ms += (time.perf_counter() - start) * 1000
+        if result is not None and self._reads.trace_draws:
+            slot = self._slots[result]
+            self.draw_indices.extend(slot.drawn_indices)
+            self.resolved_draws.extend(slot.resolved_draws)
         return result
 
     def _run_gpu_aug_from_tensors(self, *args, **kwargs):
@@ -2414,8 +2631,13 @@ def _teacher_chunk_size(size, batch):
     return math.gcd(cap, batch) if batch > cap else batch
 
 
+def _snapshot_stats(bridge):
+    # Some counters are views into mutable device tensors.
+    return {key: int(value) for key, value in bridge.stats.items()}
+
+
 def _check_replays(bridge, before, count):
-    stats = {key: int(value) for key, value in bridge.stats.items()}
+    stats = _snapshot_stats(bridge)
     if hasattr(bridge, "staircase_stats"):
         stats.update(bridge.staircase_stats())
     if stats.get("vetoed_steps", 0) or getattr(bridge, "step_vetoed", False):
@@ -2555,7 +2777,7 @@ def _certify_eval_export(raw, clean, view):
         native = clean(*args, return_aux=False)
         reload_channels_last = not live_channels_last or live_accel
         if reload_channels_last:
-            g65.prepare_g65_student_for_ddp(reference)
+            g65.prepare_g65_student_for_ddp(reference, **ablations)
         with g65._channels_last(clean, ddp=False):
             matched = clean(*args, return_aux=False)
             channels_last = reference(*args, return_aux=False) if reload_channels_last else source
@@ -2592,8 +2814,9 @@ class _ChangeFutureAnnotation(_GuardedPrefetcher):
 def _rollout_causality(bridge, manifest, loader_options):
     # Independent prefetchers give the two counterfactuals identical
     # sampler and augmentation RNG states.
-    options = dict(loader_options, batch_size=1, multi_obj_k=2, long_window_prob=0.,
+    options = dict(loader_options, batch_size=1, long_window_prob=0.,
                    seed=35, shuffle=False, n_slots=3, gpu_queue_depth=1)
+    options.setdefault("multi_obj_k", 2)
     raw = g65._raw(bridge.student)
     device = next(raw.parameters()).device
 
@@ -2603,7 +2826,7 @@ def _rollout_causality(bridge, manifest, loader_options):
 
     def probe(view, cut):
         x = view.frames.detach().float().requires_grad_()
-        stream = g65._Rollout(raw, bridge.gdn2_l5_soft_occ_freeze)
+        stream = g65._Rollout(raw, bridge.gdn2_l5_soft_occ_freeze, controller=bridge._rollout_controller)
         with ExitStack() as stack, torch.random.fork_rng(devices=[device]):
             stack.callback(stream.close)
             stream.recompute = True
@@ -2632,7 +2855,8 @@ def _rollout_causality(bridge, manifest, loader_options):
 
     previous = torch.get_deterministic_debug_mode()
     fields = ("rgb", "targets", "mask_logits", "occ_logits", "q4_loss", "rgb_grad")
-    checks = {}
+    checks = dict(rollout_controller=bridge.rollout_controller,
+                  legacy_default_controller=bridge._rollout_controller is None)
     try:
         torch.use_deterministic_algorithms(True)
         baseline = draw(_GuardedPrefetcher)
@@ -2679,6 +2903,8 @@ def _smoke(teacher, manifest, rank, *, size=512, student_ckpt=g65._S2_STUDENT, h
     rollout = loader_options.get("rollout_chunks", 1) > 1
     mbs = 2 if size == 512 else 1
     warmup, iters = _ddp_counts(loader_options)
+    k = loader_options.setdefault("multi_obj_k", 2)
+    restore = loader_options.get("restore_native_distractors_k_gt_1", False)
     times = []
     device = next(teacher.parameters()).device
     steps = []
@@ -2692,10 +2918,10 @@ def _smoke(teacher, manifest, rank, *, size=512, student_ckpt=g65._S2_STUDENT, h
         opt = bridge.make_optimizer()
         if not bridge.student.static_graph or not bridge.writer_aux.static_graph:
             raise RuntimeError("static DDP required on both reducers")
-        with wrap_g65_with_async_prefetch_augs(bridge, manifest, batch_size=mbs, multi_obj_k=2, **loader_options) as adapter:
+        with wrap_g65_with_async_prefetch_augs(bridge, manifest, batch_size=mbs, **loader_options) as adapter:
             for i in range(warmup + iters):
                 if i == warmup:
-                    counts = dict(bridge.stats)
+                    counts = _snapshot_stats(bridge)
                     adapter.set_aug_probs(occluder_sweep_prob=.7, scale_jitter_prob=.8)
                 if rollout and i >= warmup:
                     dist.barrier()
@@ -2722,8 +2948,10 @@ def _smoke(teacher, manifest, rank, *, size=512, student_ckpt=g65._S2_STUDENT, h
                 print("rank", rank, "step", i+1, steps[-1], flush=True)
             result = _check_replays(bridge, counts, iters)
             if rollout:
-                result.update(objects=2, step_ms=times, ms_per_step=statistics.median(times),
+                result.update(objects=k, step_ms=times, ms_per_step=statistics.median(times),
                               options=dict(rollout_chunks=adapter.rollout_chunks))
+            if k != 2 or restore:
+                result.update(objects=k, restore_native_distractors_k_gt_1=restore)
             if bridge._training_plan is not None:
                 result["shared_view_max_abs"] = _shared_view_delta(bridge, view)
             result["sync_max_abs"] = g65._sync_max_abs(bridge)
@@ -2754,7 +2982,7 @@ def _smoke(teacher, manifest, rank, *, size=512, student_ckpt=g65._S2_STUDENT, h
     return result
 
 
-def _ddp(rank, port, hashes, *, hard_gt_only=False, **config):
+def _ddp(rank, port, hashes, *, hard_gt_only=False, native_distractor_sidecar=None, **config):
     device, _ = g65._gpu1()
     host, address = g65._HOSTS[rank]
     if socket.gethostname() != host:
@@ -2769,6 +2997,13 @@ def _ddp(rank, port, hashes, *, hard_gt_only=False, **config):
         vals = g65._gather(bool(config.get("rollout_aug", False)))
         if len(set(vals)) != 1:
             raise RuntimeError(f"DDP ranks disagree on rollout_aug: {vals}")
+        k = _object_count(config.get("multi_obj_k", 2))
+        restore = config.get("restore_native_distractors_k_gt_1", False)
+        _check_restore_native_distractors(restore)
+        native_distractor_sidecar = k >= 3 or (k > 1 and restore) or bool(native_distractor_sidecar)
+        workloads = g65._gather((k, restore, native_distractor_sidecar))
+        if len(set(workloads)) != 1:
+            raise RuntimeError(f"DDP ranks disagree on object count or native distractors: {workloads}")
         teacher = g65.g62.load_pr2i_frozen_soup_teacher(g65.SOUP7, device)
         # Redirect native stderr to a scratch fd for the measured lifetime
         # including reducer construction, teardown and clean export.
@@ -2781,7 +3016,8 @@ def _ddp(rank, port, hashes, *, hard_gt_only=False, **config):
             gc.collect()
             torch.cuda.empty_cache()
             with contextmanager(audit_fn)() as audit, tempfile.TemporaryDirectory(dir=_WORK) as scratch:
-                manifest = _fixture(Path(scratch), size, 80 if size == 512 else 40, rollout_chunks=chunks)
+                manifest = _fixture(Path(scratch), size, 80 if size == 512 else 40, rollout_chunks=chunks,
+                                    objects=k, native_distractor_sidecar=native_distractor_sidecar)
                 row = _smoke(teacher, manifest, rank, size=size, hard_gt_only=hard_gt_only, **config)
             row.update(audit)
             ranks = g65._gather(row)
@@ -2810,11 +3046,12 @@ def _source(manifest, mbs, device, arm, seed, *, multi_obj_k=2, **loader_options
 
 
 def _sweep(teacher, manifest, size, mbs, arm, seed, iters, *, student_ckpt=g65._S2_STUDENT, hard_gt_only=False,
-           use_fp8_staircase: bool = False, **loader_options):
+           use_fp8_staircase: bool = False, paired=False, **loader_options):
     """Independent, identically initialized leases. No warmup draw enters the timed queues."""
     async_io = arm == "async_aug"
     augmented = arm != "sync_noaug"
     warmup = g65._SINGLE_WARMUP + 1
+    loader_options.setdefault("multi_obj_k", 2)
     device = next(teacher.parameters()).device
     gc.collect()
     torch.cuda.empty_cache()
@@ -2829,17 +3066,20 @@ def _sweep(teacher, manifest, size, mbs, arm, seed, iters, *, student_ckpt=g65._
         opt = bridge.make_optimizer()
         # Warm the exact student, both teacher prefixes and both variants of
         # the augmentation planner before evicting the file-backed dataset.
-        with wrap_g65_with_async_prefetch_augs(bridge, manifest, batch_size=mbs, multi_obj_k=2,
+        with wrap_g65_with_async_prefetch_augs(bridge, manifest, batch_size=mbs,
                                               augment=augmented, seed=seed+100, long_window_prob=0.,
                                               **loader_options) as warm:
             for i in range(warmup):
                 if i == 1:
                     warm.set_aug_probs(long_window_prob=1.)
                 _step_metrics(bridge, warm.train_step(opt))
-        before = dict(bridge.stats)
+        before = _snapshot_stats(bridge)
         rows = []
         with _source(manifest, mbs, device, arm, seed, **loader_options) as source:
             pf = source.prefetcher
+            if paired:
+                pf.draw_indices, pf.resolved_draws = [], []
+                pf._reads.trace_draws = True
             # PR-2K builds the complete index in the prefetcher constructor.
             # At this point neither the gated worker nor the caller has drawn.
             if not pf._lw_sampler or pf._draw_order_seq or pf.gpu_aug_backend != "triton":
@@ -2884,6 +3124,14 @@ def _sweep(teacher, manifest, size, mbs, arm, seed, iters, *, student_ckpt=g65._
         if cold["read_bytes"] <= 0 or bool(depth) != (cold["advisory_fd_lookups"] > 0):
             raise RuntimeError(f"expected cold I/O for {arm}, observed {cold}")
         replay = _check_replays(bridge, before, iters)
+        if paired:
+            # Ignore speculative draws beyond the measured prefix.
+            indices = pf.draw_indices[:mbs * iters]
+            resolved = pf.resolved_draws[:mbs * iters]
+            _require(len(indices) == len(resolved) == mbs * iters and None not in resolved, "missing paired draws")
+            recaptures = sum(replay["engines"].get(key, 0) - before.get(key, 0)
+                             for key in ("train_captures", "captures"))
+            replay.update(draw_indices=indices, resolved_draws=resolved, recaptures=recaptures)
         opt.zero_grad(set_to_none=True)
         graphs = g65._check_graphs(breaks)
     ms = statistics.fmean(r["step_ms"] for r in rows)
@@ -2909,11 +3157,215 @@ def _summary(orders, mbs):
     return summary
 
 
+# For 20, 40 and 240 rows this draws from the first full recording
+# and the last (partial) recording of mixed shards for every K in 2..4.
+_OVERLAY_SEED = 7487
+
+
+def _native_overlay_draw(manifest, restore, *, multi_obj_k):
+    """Read the probe pair and independently identify the permuted primary by its mask."""
+    ds = data.VOSMemmapDataset(manifest, load_siblings=True, eager_open_mmaps=False)
+    loader = data.DistributedVOSLoader(ds, 2, multi_obj_k=multi_obj_k, seed=_OVERLAY_SEED, num_threads=1)
+    try:
+        indices = loader.next_indices()
+        slot = data._HostSlot(2, ds.t_len, ds.height, ds.width, pin=False, multi_obj_k=multi_obj_k, load_distractors=True)
+        inputs = (slot.rgb, slot.masks_p, slot.valid, slot.present, slot.ignore_p, slot.weights, slot.ds_ids)
+        reads = _ResolvedReads(loader, _ReadAhead(0), 2, restore_native_distractors_k_gt_1=restore)
+        reads.trace_draws = True
+        flags = []
+        slot.has_ignore = reads.fill(
+            indices, *(x.numpy() for x in inputs), host_slot=slot, multi_obj_k=multi_obj_k,
+            obj_valid_buf=slot.obj_valid.numpy(),
+            distractor_buf=slot.distractor_p.numpy(), has_distractor_out=flags, long_window_sampler=None,
+            long_window_prob=0.)
+        slot.has_distractor, = flags
+        native = torch.empty_like(slot.distractor_p)
+        for b, index in enumerate(indices):
+            for member in [index, *_siblings(ds, index)]:
+                shard = ds.shards[int(ds.shard_ids[member])]
+                local = int(ds.local_ids[member])
+                if np.array_equal(shard.read_masks_row(local), slot.masks_p[b, 0].numpy()):
+                    _require(shard.read_native_distractor_into(local, native[b].numpy()), "missing native sidecar")
+                    break
+            else:
+                raise RuntimeError("unknown primary track")
+        return slot, native
+    finally:
+        loader.close()
+
+
+def _native_overlay_gradients(view, bridge):
+    """Keep only per-object gradient maxima across the probe's backward passes."""
+    mask_maxima, occ_maxima = [], []
+
+    def record_mask(grad):
+        mask_maxima.append(grad.detach().abs().amax((1, 3, 4)))
+
+    def record_occ(grad):
+        occ_maxima.append(grad.detach().abs().amax(1))
+
+    def observe_chunk(module, inputs, out):
+        out["mask_logits"].register_hook(record_mask)
+        if out["occ_logits"].requires_grad:
+            out["occ_logits"].register_hook(record_occ)
+
+    amp = torch.autocast("cuda", dtype=torch.bfloat16, enabled=view.frames.is_cuda, cache_enabled=False)
+    try:
+        if bridge._is_rollout_mode:
+            # G65 checkpoints large blocks and frees each graph during the rollout.
+            with amp, g65._raw(bridge.student).register_forward_hook(observe_chunk):
+                loss = bridge._rollout(view, backward_scale=1.0)[0]
+        else:
+            with amp:
+                out = view.forward(bridge)
+            loss = out.loss.detach()
+            mask, occ = torch.autograd.grad(out.loss, (out.mask_logits, out.occ_logits))
+            record_mask(mask)
+            record_occ(occ)
+    finally:
+        bridge.zero_grad()
+
+    _require(len(mask_maxima) == view.rollout_chunks, "missing probe mask gradient")
+    padded = ~view.valid_objects
+    active = view.valid_objects & padded.any(1, keepdim=True)
+    masks = torch.stack(mask_maxima).amax(0)
+    active_max = masks.masked_fill(~active, 0).amax()
+    combined = torch.maximum(masks, torch.stack(occ_maxima).amax(0)) if occ_maxima else masks
+    padded_max = combined.masked_fill(~padded, 0).amax()
+    _require(torch.isfinite(loss) & torch.isfinite(active_max) & (active_max > 0),
+             "no finite active-slot gradient in the partially filled clip")
+    return float(active_max), float(padded_max)
+
+
+def _native_overlay_metrics(slot, native, view, bridge):
+    """Score a lossless horizontal flip against raw sidecar pixels before any sanitization."""
+    width = slot.rgb.size(3)
+
+    def unpack(packed):
+        return data.unpack_bitmasks_torch(packed, width).bool()
+
+    objects = slot.obj_valid.bool()
+    valid = slot.valid.bool()[..., None, None]
+    targets = unpack(slot.masks_p).transpose(1, 2) & objects[:, None, :, None, None]
+    foreground = targets.any(2)
+    ignore = unpack(slot.ignore_p)
+    eligible = unpack(native) & ~foreground & ~ignore & valid
+    denominator = int(eligible.sum())
+    counts = objects.sum(1).tolist()
+    partial, full = sorted(counts)
+    _require(denominator > 0 and 0 < partial < full == objects.size(1), "missing full or padded probe")
+    _require(torch.equal(view.valid_objects.cpu(), objects) and
+             torch.equal(view.target_masks.cpu().flip(-1), targets & valid.unsqueeze(2)),
+             "probe changed draw, object permutation or warp")
+    restored = unpack(slot.distractor_p)
+    delivered = view.distractor_mask[:, :, 0].cpu().flip(-1)
+    recovered = int((eligible & restored & delivered).sum())
+    # Check both boundaries so Stage3View's defensive masking cannot hide bad host bytes.
+    observed = restored | delivered
+    if bridge._is_rollout_mode:
+        # Score both draws above, but keep the full-rollout backward at m1.
+        # Only the partially filled clip can expose a padded-slot gradient.
+        row = counts.index(partial)
+        view = view._replace(**{name: value[row:row+1] for name, value in view._asdict().items()
+                                if torch.is_tensor(value)})
+    active_max, padded_max = _native_overlay_gradients(view, bridge)
+    return dict(eligible_residual_pixels=denominator, recovered_residual_pixels=recovered,
+                recovery_rate=recovered / denominator, target_overlap_pixels=int((observed & foreground).sum()),
+                ignore_overlap_pixels=int((observed & ignore).sum()), invalid_frame_pixels=int((observed & ~valid).sum()),
+                active_slot_grad_max=active_max, padded_slot_grad_max=padded_max)
+
+
+def _native_overlay_audit(bridge, manifest, chunks, rollout_aug, *, multi_obj_k):
+    off, native = _native_overlay_draw(manifest, False, multi_obj_k=multi_obj_k)
+    on, restored_native = _native_overlay_draw(manifest, True, multi_obj_k=multi_obj_k)
+    _require(not off.has_distractor and on.has_distractor and off.resolved_draws == on.resolved_draws
+             and torch.equal(native, restored_native) and all(torch.equal(getattr(off, key), getattr(on, key))
+                 for key in ("rgb", "masks_p", "valid", "obj_valid", "ignore_p")), "unpaired native probe")
+    # Exercise the real Triton writer outside the timer. A flip preserves the
+    # exact eligible area and cannot paste objects into padded slots.
+    with wrap_g65_with_async_prefetch_augs(
+            bridge, manifest, batch_size=2, seed=_OVERLAY_SEED, multi_obj_k=multi_obj_k, long_window_prob=0.,
+            rollout_chunks=chunks, rollout_aug=rollout_aug, restore_native_distractors_k_gt_1=True,
+            hard_gt_only=bridge.hard_gt_only, gpu_queue_depth=1, n_slots=3,
+            aug_kwargs=dict(hflip_prob=1., affine_prob=0., color_jitter_prob=0.),
+            camera_affine_prob=0., scale_jitter_prob=0., frame_photo_drift_prob=0., frame_blur_prob=0.,
+            **_BASE_TRITON) as adapter:
+        return _native_overlay_metrics(on, native, next(adapter), bridge)
+
+
+def _native_overlay_summary(orders, audit):
+    for pair in orders.values():
+        for key in ("seed", "aug_seed", "draw_indices", "resolved_draws"):
+            _require(pair["off"][key] == pair["on"][key], f"unpaired restoration {key}")
+    ms_off, ms_on = (statistics.fmean(pair[arm]["ms_per_step"] for pair in orders.values())
+                     for arm in ("off", "on"))
+    rows = [row for pair in orders.values() for row in pair.values()]
+    stats = dict(audit, ms_off=ms_off, ms_on=ms_on, overhead_pct=100. * (ms_on - ms_off) / ms_off,
+                 recaptures=sum(row["recaptures"] for row in rows),
+                 peak_vram_gib=max(audit["probe_peak_vram_gib"], *(row["peak_vram_gib"] for row in rows)))
+    # Compare times directly so exactly 105/100 passes despite ratio roundoff.
+    _require(0. < ms_on <= ms_off * 1.05 and .95 <= stats["recovery_rate"] <= 1.
+             and stats["peak_vram_gib"] <= 160. and all(stats[key] == 0 for key in (
+                 "target_overlap_pixels", "ignore_overlap_pixels", "invalid_frame_pixels",
+                 "padded_slot_grad_max", "recaptures")), f"native overlay acceptance failed {stats}")
+    return stats
+
+
+def benchmark_native_distractor_overlay(teacher, binding, iters, *, student_ckpt, hard_gt_only,
+                                        use_fp8_staircase, multi_obj_k, **loader_options):
+    k = _object_count(multi_obj_k)
+    chunks = loader_options.get("rollout_chunks", 1)
+    frames = g65._rollout_length(chunks)
+    size, mbs = (1024, 1) if chunks > 1 else _CASES[0]
+    clips = 20 * mbs
+    orders = {}
+    with tempfile.TemporaryDirectory(dir=_WORK) as folder:
+        path = _fixture(Path(folder), size, clips, rollout_chunks=chunks, objects=k,
+                        native_distractor_sidecar=True, mixed_tracks=True)
+        fixture = dict(manifest_sha256=g65._sha(path), clips=clips, native_distractor_sidecar=True)
+        for order, arms in (("forward", ("off", "on")), ("reverse", ("on", "off"))):
+            pair = orders[order] = {}
+            seed = _SEED + int(order == "reverse")
+            for arm in arms:
+                row = _sweep(teacher, path, size, mbs, "async_aug", seed, iters, paired=True,
+                             student_ckpt=student_ckpt, hard_gt_only=hard_gt_only, use_fp8_staircase=use_fp8_staircase,
+                             multi_obj_k=k, restore_native_distractors_k_gt_1=arm == "on", **loader_options)
+                g65._check_student(row, binding)
+                pair[arm] = row
+        # Exercise distractor supervision in the separate backward probe even
+        # when the timed training configuration leaves its weight at zero.
+        probe_options = _bridge_options(loader_options.copy())
+        weight = probe_options.get("distractor_compete_weight") or .15
+        probe_options["distractor_compete_weight"] = weight
+        torch.cuda.reset_peak_memory_stats()
+        with g65._make(teacher, size, _MODE, False, student_ckpt=student_ckpt, hard_gt_only=hard_gt_only,
+                       use_fp8_staircase=use_fp8_staircase, **probe_options) as bridge:
+            audit = _native_overlay_audit(bridge, path, chunks, loader_options.get("rollout_aug", False),
+                                          multi_obj_k=k)
+            audit.update(probe_peak_vram_gib=torch.cuda.max_memory_allocated() / 2**30,
+                         probe_distractor_compete_weight=weight, probe_seed=_OVERLAY_SEED)
+        summary = _native_overlay_summary(orders, audit)
+    return dict(size=size, batch_size=mbs, multi_obj_k=k, rollout_chunks=chunks,
+                workload=f"{size}:{frames} m{mbs} K={k} rc={chunks}",
+                hw=size, mbs=mbs, objects=k, frames=frames, fixture=fixture, orders=orders, summary=summary)
+
+
 def benchmark(iters=6, *, student_ckpt=g65._S2_STUDENT, hard_gt_only=False,
-              use_fp8_staircase: bool = False, **loader_options):
+              use_fp8_staircase: bool = False, multi_obj_k: int = 2,
+              restore_native_distractors_k_gt_1: bool = False, native_distractor_sidecar: bool = False, **loader_options):
+    k = _object_count(multi_obj_k)
+    _check_restore_native_distractors(restore_native_distractors_k_gt_1)
     device, name = g65._gpu1()
     teacher = g65.g62.load_pr2i_frozen_soup_teacher(g65.SOUP7, device)
     binding = g65._student_binding(student_ckpt)
+    if restore_native_distractors_k_gt_1 and k > 1:
+        result = benchmark_native_distractor_overlay(
+            teacher, binding, iters, student_ckpt=student_ckpt, hard_gt_only=hard_gt_only,
+            use_fp8_staircase=use_fp8_staircase, multi_obj_k=k, **loader_options)
+        return dict(**binding, gpu=name, gpu_index=1, hostname=socket.gethostname(),
+                    baseline="off", candidate="on", loader_options=loader_options, **result)
+    if k != 2:
+        loader_options.update(multi_obj_k=k, restore_native_distractors_k_gt_1=restore_native_distractors_k_gt_1)
     cases = {}
     chunks = loader_options.get("rollout_chunks", 1)
     t = g65._rollout_length(chunks)
@@ -2922,7 +3374,8 @@ def benchmark(iters=6, *, student_ckpt=g65._S2_STUDENT, hard_gt_only=False,
         key = f"{size}:{t}_mbs{mbs}"
         clips = 20 * mbs
         with tempfile.TemporaryDirectory(dir=_WORK) as folder:
-            path = _fixture(Path(folder), size, clips, rollout_chunks=chunks)
+            path = _fixture(Path(folder), size, clips, rollout_chunks=chunks, objects=k,
+                            native_distractor_sidecar=native_distractor_sidecar)
             fixture = dict(shards=len(json.loads(path.read_text())["shards"]), clips=clips,
                            manifest_sha256=g65._sha(path), bytes=sum(p.stat().st_size for p in path.parent.rglob("*.bin")))
             orders = {}
@@ -2938,7 +3391,7 @@ def benchmark(iters=6, *, student_ckpt=g65._S2_STUDENT, hard_gt_only=False,
                     print(key, order, arm, row["ms_per_step"], row["io_stall_ms"], row["aug_ms"],
                           row["peak_vram_gib"], row["cold_io"], flush=True)
         fixture["removed"] = not Path(folder).exists()
-        cases[key] = dict(hw=size, mbs=mbs, frames=t, objects=2, fixture=fixture,
+        cases[key] = dict(hw=size, mbs=mbs, frames=t, objects=k, fixture=fixture,
                           orders=orders, summary=_summary(orders, mbs))
     return dict(**binding, gpu=name, gpu_index=1, hostname=socket.gethostname(), cases=cases,
                 loss_backend=None if hard_gt_only else _LOSS_BACKEND,
@@ -3280,6 +3733,8 @@ def main():
                         help="train on Q4 plus optional distractor_compete_weight supervision and print separate results")
     g65._rollout_arguments(parser)
     parser.add_argument("--rollout-aug", action=argparse.BooleanOptionalAction, default=False)
+    parser.add_argument("--multi-obj-k", type=int, choices=range(1, 5), default=2)
+    parser.add_argument("--restore-native-distractors-k-gt-1", action=argparse.BooleanOptionalAction, default=False)
     parser.add_argument("--student-ckpt", type=Path, default=g65._S2_STUDENT)
     parser.add_argument("--use-fp8-staircase", action=argparse.BooleanOptionalAction, default=False)
     for name in ("prompt-jitter-prob", "prompt-part-drop-prob", "aspect-crop-prob"):
@@ -3298,13 +3753,19 @@ def main():
         if getattr(args, name) is not None}
     rollout = g65._rollout_options(parser, args)
     config.update(rollout)
+    custom_objects = args.multi_obj_k != 2 or args.restore_native_distractors_k_gt_1
+    if custom_objects:
+        if not (args.bench or args.ddp):
+            parser.error("object count and native distractor options require --bench or --ddp")
+        config.update(multi_obj_k=args.multi_obj_k,
+                      restore_native_distractors_k_gt_1=args.restore_native_distractors_k_gt_1)
     _check_probs(config)
     if args.lookahead < 0:
         parser.error("--lookahead must be nonnegative")
     # Default-policy T48 and T64 runs have separate release sections.
     frames = 16 * rollout.get("rollout_chunks", 1)
-    custom = (args.rollout_aug or bool(rollout.keys() - {"rollout_chunks"}) or args.student_ckpt != g65._S2_STUDENT
-              or args.use_fp8_staircase or not args.clean_occ_pan
+    custom = (custom_objects or args.rollout_aug or bool(rollout.keys() - {"rollout_chunks"})
+              or args.student_ckpt != g65._S2_STUDENT or args.use_fp8_staircase or not args.clean_occ_pan
               or args.eager_open_mmaps or args.lookahead != _LOOKAHEAD or args.load_siblings is not None or args.worker_cpus
               or any(key.endswith("_prob") for key in config))
     if args.hard_gt_only and not (args.bench or args.ddp):

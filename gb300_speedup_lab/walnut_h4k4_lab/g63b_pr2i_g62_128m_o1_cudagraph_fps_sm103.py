@@ -17,8 +17,9 @@ all CUDA graphs including the short prefixes. State is bounded at 16 slots.
 from __future__ import annotations
 
 import argparse
+from collections import OrderedDict
 from collections.abc import Mapping
-from copy import copy
+from copy import copy, deepcopy
 from functools import wraps
 import gc
 import hashlib
@@ -405,6 +406,41 @@ def _tag_sink(qm, scale):
     token._lr_scale = token._muon_lr_scale = scale
 
 
+def _validate_freeze_lr_scale_value(scale):
+    if isinstance(scale, bool) or not isinstance(scale, Real) or not math.isfinite(scale) or scale <= 0:
+        raise ValueError("gdn2_l5_occ_freeze_lr_scale must be finite and > 0")
+    return float(scale)
+
+
+def _freeze_lr_scale(mixer, metadata=None, *, default=None):
+    if metadata is not None and "gdn2_l5_occ_freeze_lr_scale" in metadata:
+        return _validate_freeze_lr_scale_value(metadata["gdn2_l5_occ_freeze_lr_scale"])
+    if default is not None:
+        return _validate_freeze_lr_scale_value(default)
+    seen = []
+    if mixer is not None and hasattr(mixer, "_g65_occ_freeze_lr_scale"):
+        seen.append(_validate_freeze_lr_scale_value(mixer._g65_occ_freeze_lr_scale))
+    for name in _ABLATION_ATTRS[1:]:
+        param = getattr(mixer, name, None)
+        if param is not None:
+            for attr in ("_lr_scale", "_muon_lr_scale"):
+                if hasattr(param, attr):
+                    seen.append(_validate_freeze_lr_scale_value(getattr(param, attr)))
+    if seen and any(v != seen[0] for v in seen[1:]):
+        raise ValueError("inconsistent gdn2_l5_occ_freeze_lr_scale across occ_freeze tags")
+    return seen[0] if seen else 1.
+
+
+def _tag_freeze(mixer, scale):
+    scale = _validate_freeze_lr_scale_value(scale)
+    # Parameter attributes alone do not survive deepcopy or assign=True.
+    mixer._g65_occ_freeze_lr_scale = scale
+    for name in _ABLATION_ATTRS[1:]:
+        param = getattr(mixer, name)
+        param._no_weight_decay = param._g65_ablation_param = True
+        param._lr_scale = param._muon_lr_scale = scale
+
+
 def _validate_state_schema(state, expected, label):
     """Check source weights before strict loading can cast or reshape them."""
     if state.keys() != expected.keys():
@@ -537,6 +573,8 @@ def _restore_ablations(model, ablations, state=None):
         if getattr(mid, "mem_quality", None) is None and not getattr(mid.forward, "_g65_mid_occ_reduced", False):
             mid.forward = MethodType(_mid_occ_reduce_forward, mid)
         mixer.use_occ_freeze = True
+        scale = _freeze_lr_scale(mixer, getattr(state, "_metadata", {}).get(""),
+                                 default=1. if state is not None else None)
         for name, default in (("occ_freeze_scale", 1.), ("occ_freeze_bias", 0.)):
             param = mixer._parameters.get(name)
             if param is None:
@@ -550,8 +588,7 @@ def _restore_ablations(model, ablations, state=None):
                     delattr(mixer, name)
                 param = torch.nn.Parameter(value)
                 mixer.register_parameter(name, param)
-            param._no_weight_decay = True
-            param._g65_ablation_param = True
+        _tag_freeze(mixer, scale)
     if any(ablations.values()):
         model._g65_ablations = dict(qm_absent_null_sink=bool(ablations["qm_absent_null_sink"]),
                                    gdn2_l5_soft_occ_freeze=bool(ablations["gdn2_l5_soft_occ_freeze"]))
@@ -584,6 +621,17 @@ def _select_native(ev, payload, which):
         if sibling.keys() != state.keys():
             raise ValueError(f"{key} keys differ from selected checkpoint state")
     tensors = ev.load_checkpoint_state_dict(payload, which=which)
+    meta = getattr(state, "_metadata", None)
+    if meta is not None:
+        root_meta = meta.get("") if isinstance(meta, Mapping) else None
+        if isinstance(root_meta, Mapping):
+            if "qm_absent_null_sink_lr_scale" in root_meta:
+                _sink_lr_scale(None, root_meta)
+            if "gdn2_l5_occ_freeze_lr_scale" in root_meta:
+                _validate_freeze_lr_scale_value(root_meta["gdn2_l5_occ_freeze_lr_scale"])
+        if not isinstance(tensors, OrderedDict):
+            tensors = OrderedDict(tensors)
+        tensors._metadata = deepcopy(meta)
     return tensors, siblings, _checkpoint_dustbin(payload, state), _checkpoint_u1_rope(payload, state)
 
 

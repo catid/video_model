@@ -1746,3 +1746,77 @@ def test_swap_rejects_cross_student_byte_interval_aliasing(alias_kind):
         sb.close()
         sa.swap_weights_inplace(state_zero)
         assert not a.state_dict()[q].count_nonzero()
+
+
+def test_g82_restore_ablations_preserves_freeze_lr_scale_and_detects_drift():
+    student = g._student("cpu", 64).eval()
+    flags = dict(qm_absent_null_sink=False, gdn2_l5_soft_occ_freeze=True)
+    g._restore_ablations(student, flags)
+    mixer = student.blocks[5].mixer
+    g._tag_freeze(mixer, 5.0)
+    assert g._freeze_lr_scale(mixer) == 5.0
+    assert mixer.occ_freeze_scale._lr_scale == 5.0
+    assert mixer.occ_freeze_scale._muon_lr_scale == 5.0
+    assert mixer.occ_freeze_bias._lr_scale == 5.0
+    assert mixer.occ_freeze_bias._muon_lr_scale == 5.0
+
+    # Drift between mixer metadata and any parameter LR tag must fail closed.
+    mixer.occ_freeze_bias._lr_scale = 2.0
+    with pytest.raises(ValueError, match="inconsistent gdn2_l5_occ_freeze_lr_scale"):
+        g._freeze_lr_scale(mixer)
+    g._tag_freeze(mixer, 5.0)
+
+    # Restoring from a state with freeze-scale metadata preserves scale 5.0.
+    state = student.state_dict()
+    state._metadata[""]["gdn2_l5_occ_freeze_lr_scale"] = 5.0
+    restored = g._student("cpu", 64).eval()
+    g._restore_ablations(restored, flags, state)
+    assert g._freeze_lr_scale(restored.blocks[5].mixer) == 5.0
+
+    # Restoring a legacy state without freeze-scale metadata onto a scale-5 destination resets to 1.0.
+    legacy = student.state_dict()
+    legacy._metadata[""].pop("gdn2_l5_occ_freeze_lr_scale", None)
+    g._restore_ablations(restored, flags, legacy)
+    assert g._freeze_lr_scale(restored.blocks[5].mixer) == 1.0
+
+
+def test_g82_native_evaluator_preserves_both_ablation_lr_scales(tmp_path):
+    from gb300_speedup_lab.walnut_h4k4_lab import g65_pr2i_g62_stage3_train_accel_sm103 as g65
+    from gb300_speedup_lab.walnut_h4k4_lab import run_g63b_certify_128m_ckpt as cert
+
+    student = g._student("cpu", 64).eval()
+    g65.prepare_g65_student_for_ddp(
+        student,
+        qm_absent_null_sink=True,
+        gdn2_l5_soft_occ_freeze=True,
+        qm_absent_null_sink_lr_scale=3.5,
+        gdn2_l5_occ_freeze_lr_scale=5.0,
+    )
+    sd = student.state_dict()
+    assert sd._metadata[""]["qm_absent_null_sink_lr_scale"] == 3.5
+    assert sd._metadata[""]["gdn2_l5_occ_freeze_lr_scale"] == 5.0
+    ckpt = tmp_path / "both_scales.pt"
+    torch.save(
+        dict(
+            model_preset=g._PRESET,
+            model_config=student.config.to_dict(),
+            g3_qm_cfg=student.qm_refiner.cfg.to_dict(),
+            rgb_norm=g.g62.RGB_NORM,
+            ema_state_dict=sd,
+        ),
+        ckpt,
+    )
+    with cert._evaluator(g._eval_path(g.g62.g57._source())) as ev:
+        loaded, _meta = g._load_native(
+            ev, ev.load_streaming_model, str(ckpt), which="ema", device=torch.device("cpu")
+        )
+    assert g._sink_lr_scale(loaded.qm_refiner) == 3.5
+    assert g._freeze_lr_scale(loaded.blocks[5].mixer) == 5.0
+    assert loaded.blocks[5].mixer.occ_freeze_scale._lr_scale == 5.0
+    assert loaded.blocks[5].mixer.occ_freeze_bias._muon_lr_scale == 5.0
+    teacher = g._student("cpu", 64).eval()
+    teacher.config.causal_temporal = False
+    with g65.install_g65_stage3_train_accel(teacher, loaded.train(), compile_student=False, cuda_graph=False) as bridge:
+        exported = bridge.state_dict_with_aux()
+        assert exported._metadata["student"]["qm_absent_null_sink_lr_scale"] == 3.5
+        assert exported._metadata["student"]["gdn2_l5_occ_freeze_lr_scale"] == 5.0

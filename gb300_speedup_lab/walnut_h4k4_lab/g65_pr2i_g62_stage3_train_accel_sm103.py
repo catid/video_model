@@ -63,6 +63,12 @@ train_step backpropagates the mean loss one chunk at a time. The manual
 forward retains every chunk graph for logit inspection. Both truncate
 recurrence at 16 frames and start each draw with an empty stream. Use
 teacher_window=16 (default) or 24 for prompt-pinned sliding endpoints.
+teacher_window_policy="spread_v2" samples history across the causal prefix.
+rollout_controller overrides individual G28 settings on the student.
+bridge.kd_gate_counts() reads rank-local committed-step KD gate counts
+at a logging boundary. Vetoed updates and diagnostic probes are excluded.
+Mask counts split visible and clean-empty endpoints. Occupancy counts
+split visible and absent endpoints, including accepted pseudo-labels.
 The default bf16_exact uses the original per-window teacher computation.
 Only fp8_fast under supported CUDA BF16 autocast shares RGB features across
 windows. Both modes warm the teacher and student in the same scratch pool.
@@ -78,7 +84,8 @@ alternating lengths. Presence and CompIC2 teachers run without carry. S2 batches
 on the owner stream. Other CUDA devices can use side streams for eager
 rollouts below 1024 pixels after warmup. CPU uses serial execution.
 For DDP, enable each trainable ablation in both prepare_g65_student_for_ddp
-and the bridge before training.
+and the bridge before training. Set gdn2_l5_occ_freeze_lr_scale to
+scale the learning rate of both freeze parameters without weight decay.
 
 The single-chunk student uses G28-A2 BF16 physical staircase attention by default.
 use_fp8_staircase=True enables G29 FP8 and device-side repair counters.
@@ -100,8 +107,8 @@ from __future__ import annotations
 import argparse
 import array
 import copy
-from collections import OrderedDict, defaultdict, deque
-from collections.abc import Mapping
+from collections import Counter, OrderedDict, defaultdict, deque
+from collections.abc import Iterable, Mapping, Sequence, Sized
 from contextlib import ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import Field, _FIELD, dataclass
@@ -110,10 +117,13 @@ from enum import Enum
 from fractions import Fraction
 from numbers import Real
 from functools import partial, wraps
-from typing import NamedTuple
+from typing import Any, NamedTuple
 import gc
+import hashlib
+import heapq
 import inspect
 import importlib.util
+import itertools
 import json
 import math
 import os
@@ -121,6 +131,7 @@ from pathlib import Path
 import re
 import socket
 import statistics
+import struct
 import sys
 import tempfile
 import threading
@@ -136,6 +147,7 @@ import torch.nn.functional as F
 import triton
 import triton.language as tl
 from torch.nn.parallel import DistributedDataParallel as DDP
+from torch.utils.weak import WeakIdRef
 
 _WAVE = "G65-PR2I-G62-Stage3-Train-Accel-SM103"
 _VERSION = "v6"
@@ -827,11 +839,15 @@ class _MaskKL(torch.autograd.Function):
         return (ds,) + (None,) * (len(ctx.needs_input_grad) - 1)
 
 
+_KD_GATE_STATS = ("kd_visible_accepted", "kd_clean_empty_accepted",
+                  "kd_occ_visible_accepted", "kd_occ_absent_accepted")
+
+
 def _endpoint_kd(mask, occ, tm, to, truth, *, group=None, valid_objects=None,
                  valid_frame_mask=None, supervise_frame_mask=None, ignore_pixel_mask=None,
                  unknown_void_frames=None, target_vanished=None, sample_weights=None, context_frame_mask=None,
                  label_valid_mask=None, unlabeled_kd_gate=False, hard_gt_only=False,
-                 absent_mask_kl_weight: float = 0.0):
+                 absent_mask_kl_weight: float = 0.0, gate_counts_out: torch.Tensor | None = None):
     """Pool labeled and opt-in missing-label rows once, independently by head and endpoint."""
     if hard_gt_only:
         empty = torch.zeros_like(to, dtype=torch.bool)
@@ -895,7 +911,13 @@ def _endpoint_kd(mask, occ, tm, to, truth, *, group=None, valid_objects=None,
             visible |= pseudo
             mg |= pseudo & (nr + nb > 0)
             ramp = torch.where(pseudo, 1., ramp)
-        og = (visible | (absent & (o.detach() > logits))) & o.isfinite()
+        occ_absent = absent & (o.detach() > logits)
+        finite_occ = o.isfinite()
+        og = (visible | occ_absent) & finite_occ
+        if gate_counts_out is not None:
+            empty_mask = clean_empty if use_absent else torch.zeros_like(mg)
+            gate_counts_out.add_(torch.stack((mg.sum(), empty_mask.sum(), (visible & finite_occ).sum(),
+                                              (occ_absent & finite_occ).sum())))
         bce = torch.nn.functional.binary_cross_entropy_with_logits(
             torch.where(og, o, 0.), torch.where(og, prob, 0.), reduction="none")
         # KL already includes sample weight. Use the same effective weights in
@@ -1022,6 +1044,69 @@ _RolloutChunks = int | str | tuple[int, ...] | list[int]
 _CHUNK_ERROR = "rollout_chunks must be 1, 3, 4, 'auto', or a subset of (3, 4)"
 
 
+def _normalize_rollout_controller(controller: Mapping[str, Any] | None) -> dict[str, Any]:
+    ctrl = dict(g63b.FULL_CONTROLLER, mf_num_mature=4)
+    if controller is None:
+        return ctrl
+    if not isinstance(controller, Mapping):
+        raise TypeError("rollout_controller must be a mapping")
+    for key, value in controller.items():
+        if key not in ctrl:
+            raise ValueError(f"unknown rollout_controller key {key!r}")
+        if key in ("kv_policy", "quality_mode"):
+            choices = (("fifo", "spread", "transformed_age_qual") if key == "kv_policy"
+                       else ("fg_conf", "occ_fg_conf"))
+            if type(value) is not str or value not in choices:
+                raise ValueError(f"{key} must be one of {choices}")
+        elif key == "protect_recent":
+            if type(value) is not int:
+                raise ValueError("protect_recent must be an integer")
+            g63b._provider()._validate_protect_recent(value, 14)
+        elif key == "mf_num_mature":
+            if type(value) is not int or value < 0:
+                raise ValueError("mf_num_mature must be a nonnegative integer")
+        elif key in ("min_commit_qual", "qm_prompt_alpha", "ic2_dyn_decay"):
+            value = _ablation_scalar(value, key)
+            if not 0. <= value <= 1.:
+                raise ValueError(f"{key} must be in [0, 1]")
+        elif type(value) is not bool:
+            raise TypeError(f"{key} must be bool")
+        ctrl[key] = value
+    if "mf_num_mature" not in controller:
+        ctrl["mf_num_mature"] = 4 if ctrl["mf_delayed_rel"] else 0
+    return ctrl
+
+
+def _teacher_window_policy(policy):
+    if not isinstance(policy, str) or policy not in ("recent", "spread_v2"):
+        raise ValueError("teacher_window_policy must be 'recent' or 'spread_v2'")
+    return str(policy)
+
+
+def teacher_window_indices(end: int, window: int, policy: str = "recent") -> tuple[int, ...]:
+    """Return prompt-pinned frame indices for the exclusive causal endpoint."""
+    if type(end) is not int or end < 1 or type(window) is not int or window < 2:
+        raise ValueError("expected integer end >= 1 and window >= 2")
+    policy = _teacher_window_policy(policy)
+    if end <= window:
+        return tuple(range(end))
+    if policy == "recent":
+        return (0, *range(end - window + 1, end))
+    e, cap = end - 1, window - 2
+    if not cap:
+        return (0, e)
+    span = float(e - 2)
+    raw = [1 + int(round((1.0 - ((cap - 1 - i) / float(cap)) ** 1.6) * span)) for i in range(cap)]
+    raw = [max(1, min(e - 1, j)) for j in raw]
+    raw[-1] = e - 1
+    # Resolve rounded duplicates toward the past, then reserve room for the prompt.
+    for i in range(cap - 2, -1, -1):
+        raw[i] = min(raw[i], raw[i + 1] - 1)
+    for i in range(cap):
+        raw[i] = max(raw[i], 1 + i)
+    return (0, *raw, e)
+
+
 def _normalize_rollout_chunks(value):
     if type(value) is str:
         if value == "auto":
@@ -1115,14 +1200,17 @@ def _ablation_scalar(value, name, *, positive=False):
     return value
 
 
-def _ablation_settings(freeze, sink, bias, scale):
+def _ablation_settings(freeze, sink, bias, sink_scale, freeze_scale=1.0):
     bias = _ablation_scalar(bias, "gdn2_l5_occ_freeze_init_bias")
-    scale = _ablation_scalar(scale, "qm_absent_null_sink_lr_scale", positive=True)
+    sink_scale = _ablation_scalar(sink_scale, "qm_absent_null_sink_lr_scale", positive=True)
+    freeze_scale = _ablation_scalar(freeze_scale, "gdn2_l5_occ_freeze_lr_scale", positive=True)
+    if not freeze and freeze_scale != 1.:
+        raise ValueError("gdn2_l5_occ_freeze_lr_scale requires gdn2_l5_soft_occ_freeze")
     if not freeze and bias != 0.:
         raise ValueError("gdn2_l5_occ_freeze_init_bias requires gdn2_l5_soft_occ_freeze")
-    if not sink and scale != 1.:
+    if not sink and sink_scale != 1.:
         raise ValueError("qm_absent_null_sink_lr_scale requires qm_absent_null_sink")
-    return bias, scale
+    return bias, sink_scale, freeze_scale
 
 
 def _ablation_slots(module, names):
@@ -1141,6 +1229,8 @@ def _restore_slots(module, slots):
     for name, (kind, original, persistent) in registrations.items():
         if name == "absent_null_sink":
             vars(module).pop("_g65_absent_null_sink_lr_scale", None)
+        elif name in _FREEZE_NAMES:
+            vars(module).pop("_g65_occ_freeze_lr_scale", None)
         if kind == "param_none":
             # Optimizer checkpoints are positional, including across leases.
             module._parameters[name] = None
@@ -1230,6 +1320,20 @@ _mid_occ_reduce_forward = g63b._mid_occ_reduce_forward
 _FREEZE_NAMES = ("occ_freeze_scale", "occ_freeze_bias")
 
 
+_freeze_lr_scale = g63b._freeze_lr_scale
+_tag_freeze = g63b._tag_freeze
+_ABLATION_TAGS = ("_lr_scale", "_muon_lr_scale", "_no_weight_decay", "_g65_ablation_param")
+
+
+def _sink_lr_scale(qm):
+    scale = g63b._sink_lr_scale(qm)
+    token = getattr(qm, "absent_null_sink", None)
+    for name in ("_lr_scale", "_muon_lr_scale"):
+        if _ablation_scalar(getattr(token, name, scale), name, positive=True) != scale:
+            raise ValueError("inconsistent qm_absent_null_sink_lr_scale across sink tags")
+    return scale
+
+
 def _freeze_block(raw):
     _, block, _ = g63b._ablation_parts(raw)
     if (getattr(block, "kind", None) != "G"
@@ -1257,7 +1361,8 @@ def _validate_live_ablations(raw, freeze, sink, bias):
                 raise ValueError("gdn2_l5_occ_freeze_init_bias must be finite in the parameter dtype and FP32")
 
 
-def _register_soft_freeze(raw, *, init_bias=0.0, tensors=None):
+def _register_soft_freeze(raw, *, init_bias=0.0, lr_scale=1.0, tensors=None):
+    lr_scale = _ablation_scalar(lr_scale, "gdn2_l5_occ_freeze_lr_scale", positive=True)
     mixer = _freeze_block(raw).mixer
     bias = _ablation_scalar(init_bias, "gdn2_l5_occ_freeze_init_bias")
     _validate_live_ablations(raw, freeze=True, sink=False, bias=bias)
@@ -1276,11 +1381,10 @@ def _register_soft_freeze(raw, *, init_bias=0.0, tensors=None):
                 delattr(mixer, key)
             param = torch.nn.Parameter(value)
             mixer.register_parameter(key, param)
-        param._g65_ablation_param = True
-        param._no_weight_decay = True
         if source is not None:
             with torch.no_grad():
                 param.copy_(source.reshape_as(param))
+    _tag_freeze(mixer, lr_scale)
 
 
 def _anchor_prepared_soft_freeze(block, args, out):
@@ -1297,7 +1401,7 @@ def _retain_prepared_soft_freeze(block):
     block._g65_freeze_anchor = block.register_forward_hook(_anchor_prepared_soft_freeze)
 
 
-def _soft_freeze(raw, stack=None, *, tensors=None, init_bias=0.0):
+def _soft_freeze(raw, stack=None, *, tensors=None, init_bias=0.0, lr_scale=1.0):
     block = _freeze_block(raw)
     mixer, mid = block.mixer, raw.mid_corr_block
     # Track the weights of a newly enabled gate even when DDP already owns them.
@@ -1307,8 +1411,28 @@ def _soft_freeze(raw, stack=None, *, tensors=None, init_bias=0.0):
         if not mixer.use_occ_freeze or not existing:
             installed.append(f"blocks.5.mixer.{key}")
     if stack is not None:
-        stack.callback(_restore_slots, mixer, _ablation_slots(mixer, _FREEZE_NAMES))
-    _register_soft_freeze(raw, init_bias=init_bias, tensors=tensors)
+        slots = _ablation_slots(mixer, _FREEZE_NAMES)
+        if slots[0] or lr_scale != _freeze_lr_scale(mixer):
+            _save_freeze_scale(stack, mixer)
+        else:
+            # Non-LR hints are borrowed even if a load commits a new scale.
+            temporary = ExitStack()
+            _save_attribute(temporary, mixer, "_g65_occ_freeze_lr_scale")
+            for key in _FREEZE_NAMES:
+                param = getattr(mixer, key)
+                for attr in ("_no_weight_decay", "_g65_ablation_param"):
+                    _save_attribute(stack, param, attr)
+                for attr in ("_lr_scale", "_muon_lr_scale"):
+                    _save_attribute(temporary, param, attr)
+
+            def restore_tags():
+                if getattr(mixer, "_g65_occ_freeze_lr_scale", lr_scale) == lr_scale:
+                    temporary.close()
+
+            stack.callback(restore_tags)
+        if slots[0]:
+            stack.callback(_restore_slots, mixer, slots)
+    _register_soft_freeze(raw, init_bias=init_bias, lr_scale=lr_scale, tensors=tensors)
     # A restored mixer may still have stale dispatch flags on its block.
     flags = ["_gdn2_accepts_occ_freeze"]
     if "occ_logit" in inspect.signature(mixer._forward_from_qkv).parameters:
@@ -1619,15 +1743,16 @@ class _Rollout:
     the bridge between draws.
     """
 
-    def __init__(self, raw, freeze=False):
+    def __init__(self, raw, freeze=False, controller=None):
         from gb300_speedup_lab.walnut_h4k4_lab import stateful_streaming_128m as ss
         self.ss = ss
         self.g = g = g63b._provider()
         self.model = raw
         self.freeze = freeze
-        controller = dict(g63b.FULL_CONTROLLER)
-        pool = controller.pop("pool_kv")
-        self.cfg = g.G28B2StreamConfig(**controller, mf_num_mature=4,
+        self._controller = None if controller is None else dict(controller)
+        ctrl = _normalize_rollout_controller(controller)
+        pool = ctrl.pop("pool_kv")
+        self.cfg = g.G28B2StreamConfig(**ctrl,
             asym_kv_mode="pool_t_gt_0" if pool else "match_causal_full",
             compile_regions=False, cuda_graph=False)
         self._failed = False
@@ -1765,10 +1890,11 @@ class _Rollout:
             return torch.cat((pw, features * inv, margin, score, pd, pmid[..., None]), -1).to(q.dtype)
 
     def _read_bank(self, q, keys, masks, prev, best, wp, wb, scale, dust, pmid, *, out_buf, **kwargs):
-        # The delayed reliability write follows this read. Give it new
-        # storage so gather backward sees the original confidence vector.
+        # G28 writes both confidences in place after attention. Preserve
+        # the storage saved by gather and square without detaching history.
         st = self.mf_state
         st.conf_bank = st.conf_bank.clone()
+        st.best_conf = st.best_conf.clone()
         # G63B's CPU FP32 oracle uses G28's native FP32 reduction order.
         # Keep that transition bitwise for discrete admission. BF16 and
         # CUDA use the separate normalized reductions below.
@@ -2051,7 +2177,7 @@ class _Rollout:
                               self.slot, self._chunk_tick, n)
 
         b, heads, lk, d = kh.shape
-        if (grad and kh.is_cuda and _sm103(kh.device) and self.model.training
+        if (grad and self.cfg.zero_copy_kv and kh.is_cuda and _sm103(kh.device) and self.model.training
                 and self._chunk_len is not None and self._chunk_len <= 32
                 and vh.shape == kh.shape and pk.ndim == 4 and pk.shape == (b, heads, pk.size(2), d)
                 and pv.shape == pk.shape and (old_k is None) == (old_v is None)
@@ -2142,9 +2268,15 @@ class _Rollout:
         quality = g.g28b2_frame_quality(mask, occ, mode=self.cfg.quality_mode, prompt_area=self._prompt_area_t)
         if finite is not None:
             quality = torch.where(finite, quality, 0.)
+        q_occ = quality
+        if (self.cfg.qm_vis_gate or self.cfg.mf_delayed_rel) and self.cfg.quality_mode != "occ_fg_conf":
+            q_occ = g.g28b2_frame_quality(mask, occ, mode="occ_fg_conf", prompt_area=self._prompt_area_t)
+            if finite is not None:
+                q_occ = torch.where(finite, q_occ, 0.)
         if not self.step_idx:
             quality = torch.ones_like(quality)
-            self.mf_reliability = quality
+            if self.cfg.mf_delayed_rel:
+                self.mf_reliability = quality
             if q is not None:
                 self.qm_state = torch.where(g._finite_rows(q)[:, None, None], q, 0.)
                 self.qm_seed = self.qm_state
@@ -2155,30 +2287,50 @@ class _Rollout:
                     ok &= finite
                 prev = self.qm_state
                 q = torch.where(ok[:, None, None], q, prev)
-                vis = (occ.sigmoid() * quality[:, None, None]).nan_to_num().clamp(0, 1)
-                carry = torch.lerp(prev.float(), q.float(), vis)
-                if self.step_idx > 15:
+                carry = q.float()
+                if self.cfg.qm_vis_gate:
+                    vis = (occ.sigmoid() * q_occ[:, None, None]).nan_to_num().clamp(0, 1)
+                    carry = torch.lerp(prev.float(), carry, vis)
+                if self.cfg.qm_prompt_alpha and self.step_idx > 15:
                     carry = torch.lerp(carry, self.qm_seed.float(), self.cfg.qm_prompt_alpha)
+                if self._controller is not None:
+                    carry = carry.to(prev.dtype)
+                    ok = ok & g._finite_rows(carry)
                 self.qm_state = torch.where(ok[:, None, None], carry.to(prev.dtype), prev)
-            if self.mf_state is not None:
+            if self.mf_state is not None and self.cfg.mf_delayed_rel:
                 a = anchor[..., 0].float().flatten(1)
                 p = F.interpolate(mask[:, 0].float().sigmoid(), size=anchor.shape[2:4], mode="area").flatten(1)
                 dice = 2 * (a * p).sum(1) / (a + p).sum(1).clamp_min(1e-6)
-                self.mf_reliability = (quality * dice).nan_to_num().clamp(0, 1)
+                self.mf_reliability = (q_occ * dice).nan_to_num().clamp(0, 1)
                 mf = self.mf_state
                 mf.conf_bank = torch.where(mf.step_bank == self.step_t, self.mf_reliability[:, None], mf.conf_bank)
             bank.phys = bank.phys.contiguous()
-            plan = bank.plan_commit(quality, self.step_t, policy=self.cfg.kv_policy,
-                                    min_gap=self.cfg.mem_min_gap, num_key=self.cfg.num_key,
-                                    min_commit_qual=self.cfg.min_commit_qual, zero_copy=True, admissible=finite)
-            if self.ic2_slots is not None:
+            plan = bank.plan_commit(
+                quality, self.step_t, policy=self.cfg.kv_policy, protect_recent=self.cfg.protect_recent,
+                min_gap=self.cfg.mem_min_gap, num_key=self.cfg.num_key,
+                min_commit_qual=self.cfg.min_commit_qual, zero_copy=self.cfg.zero_copy_kv, admissible=finite)
+            if not self.cfg.zero_copy_kv and not plan.get("noop"):
+                # G28 copies the spare into the evicted slot only at saturation.
+                # Keep prior attention inputs intact for backward. A -1 hits no slot.
+                grid = torch.arange(14, device=quality.device, dtype=torch.int64).view(1, 1, 14, 1, 1)
+                hit = grid == plan["p"].view(-1, 1, 1, 1, 1)
+
+                def commit(t):
+                    spare = t[:, :, 14:15]
+                    return torch.cat((torch.where(hit, spare, t[:, :, :14]), spare), 2)
+
+                for i, (pk, pv, sk, sv) in list(self.kv.items()):
+                    if sk is not None:
+                        self.kv[i] = pk, pv, commit(sk), commit(sv)
+            if self.ic2_slots is not None and self.cfg.ic2_slot_aligned and not plan.get("noop"):
                 ds = self.dec_state
                 obs = torch.cat((ds.ic2_fg_dyn_num, ds.ic2_fg_dyn_den, ds.ic2_bg_dyn_num, ds.ic2_bg_dyn_den), 1)
                 slots = self.ic2_slots
                 kept = slots.gather(1, plan["keep"][:, :, None].expand(-1, -1, slots.size(2)))
                 self.ic2_slots = torch.where(plan["accept"][:, :, None], torch.cat((kept, obs[:, None]), 1), slots)
-            for name in ("phys", "valid", "step", "qual"):
-                setattr(bank, name, plan[name])
+            if not plan.get("noop"):
+                for name in ("phys", "valid", "step", "qual"):
+                    setattr(bank, name, plan[name])
         self.last_quality = quality
         self.step_idx += 1
         self.step_t = self.step_t + 1
@@ -2348,7 +2500,7 @@ class _Rollout:
 
     def _objects(self, count):
         if not self.step_idx:
-            self.engines = [_Rollout(self.model, self.freeze) for _ in range(count)]
+            self.engines = [_Rollout(self.model, self.freeze, self._controller) for _ in range(count)]
             for i, engine in enumerate(self.engines):
                 engine.recompute = self.recompute
                 if self._prompt_ok is not None:
@@ -2413,9 +2565,9 @@ class _Rollout:
         except Exception:
             # A rejected reset must not leave partially seeded histories
             # available to a retry on the same stream.
-            raw, freeze = self.model, self.freeze
+            raw, freeze, controller = self.model, self.freeze, self._controller
             self.close()
-            self.__init__(raw, freeze)
+            self.__init__(raw, freeze, controller)
             raise
         except BaseException:
             # An interrupt can land after committing history but before _advance.
@@ -2471,7 +2623,7 @@ class _Rollout:
             self.stem = self.g._StatelessStemPropagate(m.stem, m.patch_embed, m.corr_enc)
         else:
             prompt = None
-            self.slot = self.bank.staging_slot(True)
+            self.slot = self.bank.staging_slot(self.cfg.zero_copy_kv)
             self.staged_counts = 1 + self.bank.valid.sum(1, dtype=torch.int32)
             if stem_features is None:
                 stem_features = self._propagate_stem(self.stem, frame[:, 0])
@@ -2770,7 +2922,8 @@ def _distractor_compete(mask, truth, distractor, context, queries, ignore, objec
 class _Call:
     """Keep prepared endpoints local to this invocation of the G62 objective."""
 
-    def __init__(self, bridge, targets=None):
+    def __init__(self, bridge, targets=None, *, fwd_kd=None):
+        self.fwd_kd = fwd_kd
         self.targets = targets
         self.bridge = bridge
         self._lease, self._group = bridge._lease, bridge._group
@@ -2813,6 +2966,7 @@ class _Call:
         kd = partial(_endpoint_kd, context_frame_mask=context, label_valid_mask=labels,
                      target_vanished=batch.target_vanished,
                      absent_mask_kl_weight=self.bridge.absent_mask_kl_weight,
+                     gate_counts_out=self.bridge._last_kd_gate_counts,
                      unlabeled_kd_gate=self.bridge.unlabeled_kd_gate, hard_gt_only=hard_only)
         w_dc = self.bridge.distractor_compete_weight
         distractor = _distractor_mask(batch.distractor_mask, target_masks)
@@ -2849,7 +3003,7 @@ class _Call:
         frames = batch.frames
         # Decide from the original clip batch, before expansion over objects
         # or teacher chunking. This scope includes static step recording.
-        with self._lease._lock, self.bridge._count_stairs(), ExitStack() as stack:
+        with self._lease._lock, self.bridge._count_stairs(), self.bridge._count_kd_gates(self.fwd_kd), ExitStack() as stack:
             if self.bridge.accelerated and _use_checkpoint(
                     self.bridge.checkpoint_large_blocks, frames.size(-1), frames.size(0)):
                 _checkpoint_large_blocks(stack, _raw(self.student),
@@ -3048,6 +3202,10 @@ def _prefix_pair(model, frames, prompt, objects, suffix):
 def _capture_graph(graph, **kwargs):
     # Cyclic collection can finalize an old Inductor Triton kernel, whose
     # CUDA module unload invalidates an in-progress stream capture.
+    # Thread-local mode keeps strict capture validation on the capturing thread
+    # while allowing background host prefetchers (e.g. G67's worker waiting on
+    # copy_done_event) to run without invalidating a multi-chunk capture.
+    kwargs.setdefault("capture_error_mode", "thread_local")
     enabled = gc.isenabled()
     try:
         gc.disable()
@@ -3185,10 +3343,28 @@ class _Plan:
         return self.outputs
 
 
+_ABLAT_GROUP_SEQ = itertools.count(1)
+
+
+def _snapshot_rate(rate):
+    return rate.detach().clone() if torch.is_tensor(rate) else rate
+
+
+def _check_scaled_rate(checks, group, name, source):
+    scaled = checks.rate(group[name], name)
+    if source > 0 and scaled == 0:
+        raise ValueError(f"scaled {name} underflowed to zero from positive source rate")
+
+
 def apply_g65_ablation_lr_scales(param_groups):
     """Split tagged parameters before optimizer construction, preserving group options."""
+    checks = _OptimizerChecks()
     groups = []
     for group in param_groups:
+        sources = {name: checks.rate(group[name], name) for name in ("lr", "base_lr", "initial_lr")
+                   if name in group}
+        if "lr" in sources:
+            sources.setdefault("base_lr", sources["lr"])
         if group.get("_lr_scale_applied"):
             groups.append(group)
             continue
@@ -3208,33 +3384,995 @@ def apply_g65_ablation_lr_scales(param_groups):
                 ordinary.append(i)
                 continue
             single = dict(group, params=[param], lr=group["lr"] * scale,
-                          base_lr=group.get("base_lr", group["lr"]) * scale, _lr_scale_applied=True)
+                          base_lr=group.get("base_lr", group["lr"]) * scale, _lr_scale_applied=True,
+                          _g65_parent_lr_ratio=scale)
             if names is not None:
                 single["param_names"] = [names[i]]
             if "initial_lr" in group:
                 single["initial_lr"] = group["initial_lr"] * scale
             if managed:
-                single["weight_decay"] = 0.
+                # Without names, only the sink is a vector of query width.
+                sink = names[i].rsplit(".", 1)[-1] == "absent_null_sink" if named_ablation else param.numel() > 1
+                single.update(weight_decay=0., _g65_ablation_lr_scale=scale,
+                              _g65_ablation_kind="sink" if sink else "freeze")
+            for name, source in sources.items():
+                _check_scaled_rate(checks, single, name, source)
             tagged.append(single)
-        if not tagged and isinstance(group["params"], (list, tuple)):
-            groups.append(group)
-        elif ordinary:
-            stock = dict(group, params=[params[i] for i in ordinary])
-            if names is not None:
+        if tagged:
+            # Keep source identity even when there is no ordinary parent left.
+            token = f"g65_src_{next(_ABLAT_GROUP_SEQ)}"
+            for single in tagged:
+                single["_g65_source_group_id"] = token
+        if ordinary or not tagged:
+            stock = group
+            if tagged or not isinstance(group["params"], (list, tuple)):
+                stock = dict(group, params=[params[i] for i in ordinary])
+            if tagged and names is not None:
                 stock["param_names"] = [names[i] for i in ordinary]
+            if "lr" in stock and "base_lr" not in stock:
+                stock = dict(stock, base_lr=_snapshot_rate(stock["lr"]))
+            if tagged:
+                stock["_g65_source_group_id"] = token
             groups.append(stock)
+        else:
+            # A scheduler may add initial_lr later and mutate lr in place.
+            for single in tagged:
+                if "_g65_ablation_kind" in single:
+                    single["_g65_standalone_ablation"] = True
+                single["_g65_parent_rates"] = dict(
+                    base_lr=_snapshot_rate(group.get("base_lr", group["lr"])),
+                    initial_lr=_snapshot_rate(group.get("initial_lr", group["lr"])))
         groups.extend(tagged)
     return groups
 
 
+def _sync_ablation_tags_from_model(model):
+    # Parameter deepcopy drops custom attributes. Validate both owners
+    # before restoring any missing tags from surviving module metadata.
+    model = _raw(model)
+    raw = _raw(getattr(model, "student", model))
+    qm, _, mixer = g63b._ablation_parts(raw)
+    live = _registered_ablations(raw)
+    sink = _sink_lr_scale(qm) if live["qm_absent_null_sink"] else None
+    freeze = _freeze_lr_scale(mixer) if live["gdn2_l5_soft_occ_freeze"] else None
+    if sink is not None:
+        g63b._tag_sink(qm, sink)
+    if freeze is not None:
+        _tag_freeze(mixer, freeze)
+
+
 def build_g65_ablation_adamw_param_groups(model, *, lr, weight_decay=0.0):
     """Build AdamW groups for the trainable parameters of a student or bridge."""
+    _OptimizerChecks().rate(lr, "lr")
+    if isinstance(model, Stage3TrainAccelBridge):
+        model = model.trainable
+    _sync_ablation_tags_from_model(model)
     trainable = {name: p for name, p in model.named_parameters() if p.requires_grad}
     groups = apply_g65_ablation_lr_scales([dict(params=list(trainable.values()), param_names=list(trainable),
                                               lr=lr, weight_decay=weight_decay)])
     for group in groups:
         del group["param_names"]
     return groups
+
+
+_NATIVE_MUON_MODULE = None
+_NATIVE_MUON_LOCK = threading.Lock()
+_MUON_STAMP = ContextVar("g65_muon_stamp", default=None)
+_MUON_LEDGER_LOCK = threading.Lock()
+_MUON_ROLE_KEYS = ("use_muon", "is_new_module", "is_backbone", "is_projector")
+
+
+class _MuonBuildLedger(weakref.WeakKeyDictionary):
+    # Stock weakref equality invokes Tensor.__eq__, which is elementwise.
+    def setdefault(self, key, default=None):
+        return self.data.setdefault(WeakIdRef(key, self._remove), default)
+
+    def get(self, key, default=None):
+        return self.data.get(WeakIdRef(key), default)
+
+
+_MUON_BUILD_LEDGER = _MuonBuildLedger()
+_MUON_BUILD_SUMMARY = _MuonBuildLedger()
+_AMBIGUOUS_FAMILY = object()
+_UNREADABLE_PEAK = object()
+
+
+def _is_cuda_capturing():
+    return torch.cuda.is_initialized() and torch.cuda.is_current_stream_capturing()
+
+
+def _muon_role_signature(buckets):
+    return frozenset((ref, b[1]) for b in buckets for ref in b[0])
+
+
+def _peaks_close(a, b):
+    if a is _UNREADABLE_PEAK or b is _UNREADABLE_PEAK:
+        return False
+    if a == b:
+        return True
+    return (isinstance(a, Real) and isinstance(b, Real) and not isinstance(a, bool) and not isinstance(b, bool)
+            and a > 0 and b > 0 and math.isclose(a, b, rel_tol=1e-6, abs_tol=0.))
+
+
+class _MuonBuildSummary:
+    """Retain membership and conflicting peaks after detailed builds age out."""
+
+    def __init__(self):
+        self.built_param_sets = set()
+        self.overflow_built = False
+        self.role_signatures = set()
+        self.family_peaks = {}
+        self.overflow_ambiguous = False
+
+    def record_prebuilt(self, membership, signature, profiles):
+        if not self.overflow_built:
+            if len(self.built_param_sets) >= 16 and membership not in self.built_param_sets:
+                self.built_param_sets = {entry for entry in self.built_param_sets
+                                         if all(r() is not None for r in entry[0])}
+            if len(self.built_param_sets) >= 64 and membership not in self.built_param_sets:
+                self.overflow_built = True
+            else:
+                self.built_param_sets.add(membership)
+        if self.overflow_ambiguous:
+            return
+        if len(self.role_signatures) >= 4096 and signature not in self.role_signatures:
+            self.overflow_ambiguous = True
+            return
+        self.role_signatures.add(signature)
+        for matrix, profile in profiles:
+            key = signature, matrix
+            prior = self.family_peaks.setdefault(key, profile)
+            if prior is not _AMBIGUOUS_FAMILY and prior != profile:
+                self.family_peaks[key] = _AMBIGUOUS_FAMILY
+
+    def record(self, buckets, refs):
+        built_set = frozenset(refs)
+        aux_set = frozenset(ref for b in buckets if not b[1][0] for ref in b[0])
+        bucket_sets = frozenset(b[0] for b in buckets if len(b[0]) > 1)
+        signature = _muon_role_signature(buckets)
+        profiles = tuple(
+            (matrix, profile) for matrix in (False, True)
+            if (profile := frozenset((ref, b[2]) for b in buckets if b[1][0] is matrix and b[2] is not None
+                                     for ref in b[0])))
+        self.record_prebuilt((built_set, aux_set, bucket_sets), signature, profiles)
+
+
+def _has_muon_build_history(groups):
+    if not all(isinstance(g, dict) and isinstance(g.get("params"), (list, tuple))
+               and all(torch.is_tensor(p) for p in g["params"]) for g in groups):
+        return False
+    refs = frozenset(WeakIdRef(p) for group in groups for p in group["params"])
+    if not refs:
+        return False
+    with _MUON_LEDGER_LOCK:
+        for ref in refs:
+            summary = _MUON_BUILD_SUMMARY.get(ref())
+            if summary is None:
+                continue
+            if summary.overflow_built or any(
+                    len(refs & built) * 2 >= len(built)
+                    or (len(aux) >= 4 and len(refs & aux) * 2 >= len(aux))
+                    or any(b <= refs or (len(b) >= 8 and len(refs & b) * 2 >= len(b)) for b in buckets)
+                    for built, aux, buckets in summary.built_param_sets):
+                return True
+        return False
+
+
+def _muon_roles(group):
+    return tuple(group.get(k) for k in _MUON_ROLE_KEYS)
+
+
+def _group_build_fingerprint(group):
+    return (frozenset(WeakIdRef(p) for p in group["params"]), _muon_roles(group),
+            _initial_base_lr(group, allow_device=not _is_cuda_capturing()),
+            group.get("_g65_backbone_lr_scale"), group.get("_g65_respect_param_lr_scale"),
+            group.get("new_module_lr_scale") if group.get("is_new_module") else None,
+            group.get("_g65_ablation_lr_scale"))
+
+
+def _record_muon_build(groups, meta, *, buckets=None):
+    anchor = next((p for g in groups for p in g["params"]), None)
+    if anchor is None:
+        return
+    if buckets is None:
+        buckets = tuple(map(_group_build_fingerprint, groups))
+    param_to_bucket = {ref: idx for idx, bucket in enumerate(buckets) for ref in bucket[0]}
+    built_set = frozenset(param_to_bucket)
+    aux_set = frozenset(ref for b in buckets if not b[1][0] for ref in b[0])
+    bucket_sets = frozenset(b[0] for b in buckets if len(b[0]) > 1)
+    membership = built_set, aux_set, bucket_sets
+    signature = _muon_role_signature(buckets)
+    # A decay-only split or permutation preserves every parameter's peak.
+    profiles = tuple(
+        (matrix, profile) for matrix in (False, True)
+        if (profile := frozenset((ref, b[2]) for b in buckets if b[1][0] is matrix and b[2] is not None
+                                 for ref in b[0])))
+    entry = meta[:3], buckets, param_to_bucket
+    with _MUON_LEDGER_LOCK:
+        for ref in built_set:
+            if (param := ref()) is not None:
+                _MUON_BUILD_SUMMARY.setdefault(param, _MuonBuildSummary()).record_prebuilt(
+                    membership, signature, profiles)
+        history = _MUON_BUILD_LEDGER.setdefault(anchor, [])
+        history[:] = [old for old in history if old != entry and all(ref() is not None for ref in old[2])][-1023:]
+        history.append(entry)
+
+
+def _match_muon_build_ledger(groups):
+    """Accept permutations and splits, never a merge across original buckets."""
+    unmatched = None, frozenset()
+    if not all(isinstance(g, dict) and isinstance(g.get("params"), (list, tuple)) and g["params"]
+               and all(type(g.get(k)) in (type(None), bool) for k in _MUON_ROLE_KEYS)
+               and all(torch.is_tensor(p) for p in g["params"]) for g in groups):
+        return unmatched
+    candidates = tuple(map(_group_build_fingerprint, groups))
+    if any(isinstance(value, (torch.Tensor, np.ndarray)) for bucket in candidates for value in bucket[3:]):
+        return unmatched
+    refs = {ref for bucket in candidates for ref in bucket[0]}
+    if len(refs) != sum(len(g["params"]) for g in groups):
+        return unmatched
+    # The original anchor may now be in any fragment or position.
+    signature = _muon_role_signature(candidates)
+    profiles = {False: set(), True: set()}
+    with _MUON_LEDGER_LOCK:
+        history = [entry for ref in refs for entry in _MUON_BUILD_LEDGER.get(ref(), ())]
+        for ref in refs:
+            summary = _MUON_BUILD_SUMMARY.get(ref())
+            if summary is None:
+                continue
+            for matrix in profiles:
+                profile = (_AMBIGUOUS_FAMILY if summary.overflow_ambiguous else
+                           summary.family_peaks.get((signature, matrix)))
+                if profile is not None:
+                    profiles[matrix].add(profile)
+    matches = []
+    for meta, buckets, lookup in history:
+        if len(refs) != len(lookup) or not refs.issubset(lookup) or any(ref() is None for ref in lookup):
+            continue
+        for members, roles, rate, bb, respect, new, ab in candidates:
+            idx = lookup[next(iter(members))]
+            saved = buckets[idx]
+            if roles != saved[1] or any(lookup[ref] != idx for ref in members):
+                break
+            # A first public bind can materialize the builder's implicit new scale.
+            if (not _peaks_close(rate, saved[2]) or (bb, respect, ab) != (saved[3], saved[4], saved[6])
+                    or (new != saved[5] and not (saved[5] is None and roles[1] and new == meta[2]))):
+                break
+        else:
+            matches.append(meta)
+    if not matches:
+        return unmatched
+    matched = tuple(field[0] if len(set(field)) == 1 else None for field in zip(*matches, strict=True))
+    return matched, frozenset(matrix for matrix, peaks in profiles.items()
+                              if _AMBIGUOUS_FAMILY in peaks or len(peaks) > 1)
+
+
+def _check_matched_build(origin, bb, respect, new_scale):
+    matched = origin.get("matched_build")
+    if matched is None:
+        return
+    m_bb, m_respect, m_new = matched
+    if m_bb is not None and bb is not None and not math.isclose(bb, m_bb, rel_tol=1e-6):
+        raise ValueError("conflicting optimizer backbone_lr_scale")
+    if m_respect is not None and respect is not None and respect is not m_respect:
+        raise ValueError("conflicting optimizer respect_param_lr_scale")
+    if m_new is not None and new_scale is not None and not math.isclose(new_scale, m_new, rel_tol=1e-6):
+        raise ValueError("conflicting optimizer new_module_lr_scale")
+
+
+class _MuonParamList(list):
+    __slots__ = ("_g65_build_meta",)
+
+    def __init__(self, params, meta):
+        super().__init__(params)
+        self._g65_build_meta = meta
+
+    def copy(self):
+        return type(self)(self, self._g65_build_meta)
+
+    __copy__ = copy
+
+    def __reduce__(self):
+        return list, (list(self),)
+
+
+class _MuonGroupDict(dict):
+    __slots__ = ("_g65_build_meta",)
+
+    def __init__(self, group, meta):
+        super().__init__(group)
+        self._g65_build_meta = meta
+
+    def copy(self):
+        return type(self)(self, self._g65_build_meta)
+
+    __copy__ = copy
+
+    def __reduce__(self):
+        return dict, (dict(self),)
+
+
+def _muon_build_provenance(groups):
+    """A plain split loses metadata. A contradicted build record invalidates the whole optimizer."""
+    build = None
+    missing = invalidated = False
+    for group in groups:
+        if isinstance(group, _MuonGroupDict):
+            meta, rate, refs, orig_roles = group._g65_build_meta
+            params = group.get("params")
+            if isinstance(params, _MuonParamList) and params._g65_build_meta is not group._g65_build_meta:
+                invalidated = True
+        elif isinstance(group, dict) and isinstance(group.get("params"), _MuonParamList):
+            params = group["params"]
+            meta, rate, refs, orig_roles = params._g65_build_meta
+        else:
+            missing = True
+            continue
+        if not isinstance(params, (tuple, list)) or not Counter(map(id, params)) <= Counter(
+                id(p) for ref in refs if (p := ref()) is not None):
+            invalidated = True
+        elif len(params) < len(refs):
+            missing = True
+        if (any(type(group.get(k)) is not bool for k in _MUON_ROLE_KEYS if k in group)
+                or _muon_roles(group) != orig_roles
+                or not _peaks_close(_initial_base_lr(group, allow_device=not _is_cuda_capturing()), rate)
+                or (build is not None and meta[3] is not build[3])
+                or group.get("_g65_respect_param_lr_scale", meta[1]) is not meta[1]):
+            invalidated = True
+        for key, expected in (("_g65_backbone_lr_scale", meta[0]), ("new_module_lr_scale", meta[2])):
+            if key == "new_module_lr_scale" and not group.get("is_new_module"):
+                continue
+            value = group.get(key, expected)
+            if isinstance(value, bool) or not isinstance(value, Real) or value != expected:
+                invalidated = True
+        build = meta
+    if invalidated or missing or build is None:
+        return None, invalidated
+    return build[:3], False
+
+
+def _muon_build_meta(groups):
+    return _muon_build_provenance(groups)[0]
+
+
+def _verified_muon_split(groups):
+    """Recover a wrapped build only if all groups partition the original buckets without alteration."""
+    if not all(isinstance(g, dict) for g in groups):
+        return None
+    build = None
+    for group in groups:
+        if isinstance(group, _MuonGroupDict):
+            rec = group._g65_build_meta
+        elif isinstance(group.get("params"), _MuonParamList):
+            rec = group["params"]._g65_build_meta
+        else:
+            continue
+        meta = rec[0]
+        if build is not None and meta[3] is not build[3]:
+            return None
+        build = meta
+    if build is None or not isinstance(build[4], tuple):
+        return None
+    orig_buckets = build[4]
+    orig_param_to_bucket = {}
+    for bi, bucket in enumerate(orig_buckets):
+        for ref in bucket[0]:
+            p = ref()
+            if p is None:
+                return None
+            orig_param_to_bucket[id(p)] = bi
+    seen = set()
+    for group in groups:
+        params = group.get("params")
+        if (not isinstance(params, (list, tuple)) or not params
+                or not all(type(group.get(k)) in (type(None), bool) for k in _MUON_ROLE_KEYS)):
+            return None
+        fingerprint = _group_build_fingerprint(group)[1:]
+        if any(isinstance(v, (torch.Tensor, np.ndarray)) for v in fingerprint[2:]):
+            return None
+        bucket_idx = None
+        for p in params:
+            pid = id(p)
+            bi = orig_param_to_bucket.get(pid)
+            if bi is None or pid in seen or (bucket_idx is not None and bi != bucket_idx):
+                return None
+            seen.add(pid)
+            bucket_idx = bi
+        expected = orig_buckets[bucket_idx][1:]
+        if expected[0][1] and expected[4] is None and fingerprint[4] == build[2]:
+            expected = (*expected[:4], build[2], expected[5])
+        if (not _peaks_close(expected[1], fingerprint[1])
+                or (expected[0], *expected[2:]) != (fingerprint[0], *fingerprint[2:])):
+            return None
+    return build[:3] if len(seen) == len(orig_param_to_bucket) else None
+
+
+def _muon_origin_provenance(groups):
+    # Fingerprinting and origin capture must observe the same rate and device value.
+    # Preserve the caller's wrappers and leave the live schedule untouched.
+    captured_base = {}
+    groups = list(groups)
+    allow_device = not _is_cuda_capturing()
+    for i, group in enumerate(groups):
+        if isinstance(group, dict) and ("base_lr" in group or "lr" in group):
+            rate = _initial_base_lr(group, allow_device=allow_device)
+            captured_base[i] = rate
+            if torch.is_tensor(group.get("base_lr")) or torch.is_tensor(group.get("lr")):
+                groups[i] = group.copy()
+                groups[i]["base_lr" if "base_lr" in group else "lr"] = rate
+    meta, invalidated = _muon_build_provenance(groups)
+    matched, ambiguous = None, ()
+    has_any_wrapper = any(
+        isinstance(g, _MuonGroupDict) or (isinstance(g, dict) and isinstance(g.get("params"), _MuonParamList))
+        for g in groups)
+    if meta is None and not invalidated:
+        if has_any_wrapper:
+            meta = _verified_muon_split(groups)
+            if meta is None:
+                invalidated = True
+        else:
+            matched, ambiguous = _match_muon_build_ledger(groups)
+    role_keys = ("is_new_module", "is_backbone", "_lr_scale_applied",
+                 "_g65_backbone_lr_scale", "_g65_respect_param_lr_scale")
+    raw_role_keys = any(isinstance(g, dict) and any(k in g for k in role_keys) for g in groups)
+    return dict(build_meta=meta, matched_build=matched, invalidated=invalidated, ambiguous_families=ambiguous,
+                captured_base=captured_base,
+                has_role_keys=raw_role_keys or meta is not None or matched is not None or _has_muon_build_history(groups))
+
+
+def _instrument_muon(module):
+    cls = module.MuonWithAuxAdamW
+    build = module.build_muon_param_groups
+    if not getattr(build, "_g65_instrumented", False):
+        @wraps(build)
+        def build_groups(*args, **kwargs):
+            groups = build(*args, **kwargs)
+            stamp = _MUON_STAMP.get()
+            if stamp is not None:
+                _stamp_muon_groups(groups, **stamp)
+            buckets = tuple(map(_group_build_fingerprint, groups))
+            meta = (float(kwargs.get("backbone_lr_scale", 1.)), bool(kwargs.get("respect_param_lr_scale", False)),
+                    float(kwargs.get("new_module_lr_scale", 1.)), object(), buckets)
+            _record_muon_build(groups, meta, buckets=buckets)
+            wrapped = []
+            for group in groups:
+                record = (meta, _initial_base_lr(group), tuple(weakref.ref(p) for p in group["params"]),
+                          _muon_roles(group))
+                group["params"] = _MuonParamList(group["params"], record)
+                wrapped.append(_MuonGroupDict(group, record))
+            return wrapped
+
+        build_groups._g65_instrumented = True
+        module.build_muon_param_groups = build_groups
+
+    init, load = cls.__init__, cls.load_state_dict
+    if getattr(init, "_g65_instrumented", False):
+        return
+
+    @wraps(init)
+    def initialize(self, params, *args, **kwargs):
+        # Optimizer.add_param_group replaces each group's params with a plain list.
+        provenance = {}
+        saved = []
+        missing_base = ()
+        if not isinstance(params, (torch.Tensor, set)):
+            params = list(params)
+            missing_base = tuple(i for i, g in enumerate(params)
+                                 if isinstance(g, dict) and "base_lr" not in g and "lr" in g)
+            provenance = _muon_origin_provenance(params)
+            saved = [(group, group["params"]._g65_build_meta) for group in params
+                     if isinstance(group, dict) and isinstance(group.get("params"), _MuonParamList)]
+        init(self, params, *args, **kwargs)
+        for group, param_meta in saved:
+            if isinstance(group.get("params"), list) and not isinstance(group["params"], _MuonParamList):
+                group["params"] = _MuonParamList(group["params"], param_meta)
+        if missing_base and (provenance.get("build_meta") is not None or provenance.get("matched_build") is not None):
+            captured = provenance.get("captured_base", {})
+            for i in missing_base:
+                if i < len(self.param_groups) and isinstance(captured.get(i), float):
+                    self.param_groups[i]["base_lr"] = captured[i]
+        _capture_muon_origin(self, **provenance)
+
+    @wraps(load)
+    def restore(self, *args, **kwargs):
+        if not hasattr(self, "_g65_origin"):
+            _capture_muon_origin(self, recovering=True, **_muon_origin_provenance(self.param_groups))
+        _maybe_adopt_paused_schedule(self, self.param_groups, _initial_snapshots(self))
+        self._g65_loaded_state_dict = True
+
+        # Observe the effective checkpoint after user hooks and before native
+        # loading fills omissions and normalizes use_muon to bool.
+        invalid_role = False
+
+        def inspect_roles(opt, checkpoint):
+            nonlocal invalid_role
+            expected = getattr(opt, "_g65_origin", {}).get("roles", ())
+            groups = checkpoint.get("param_groups") if isinstance(checkpoint, Mapping) else None
+            if (not isinstance(groups, Sized) or not isinstance(groups, Iterable)
+                    or isinstance(groups, (str, bytes, bytearray, Mapping))):
+                return
+            materialized = groups if isinstance(groups, Sequence) else list(groups)
+            if len(materialized) == len(expected):
+                invalid_role = any(
+                    isinstance(group, Mapping) and (key in group or role[index] is not None)
+                    and type(group.get(key)) is not bool
+                    for group, role in zip(materialized, expected, strict=True)
+                    for index, key in ((0, "use_muon"), (3, "is_projector")))
+            if materialized is not groups:
+                return {**checkpoint, "param_groups": materialized}
+
+        # Plain native optimizers keep their temporary load hooks scoped to the load.
+        refresh = (nullcontext() if getattr(self, "_g65_fused_scalars_hooked", False)
+                   else self.register_load_state_dict_post_hook(_refresh_fused_scalars))
+        with self.register_load_state_dict_pre_hook(inspect_roles), refresh:
+            result = load(self, *args, **kwargs)
+        self._g65_missing_muon_role = invalid_role
+        return result
+
+    initialize._g65_instrumented = True
+    cls.__init__, cls.load_state_dict = initialize, restore
+
+
+def _load_native_muon():
+    """Resolve native Muon without putting a second src package on sys.path."""
+    global _NATIVE_MUON_MODULE
+    with _NATIVE_MUON_LOCK:
+        muon = _NATIVE_MUON_MODULE
+        if muon is None:
+            try:
+                from src.optim import muon
+            except ImportError:
+                muon = None
+            if not (hasattr(muon, "build_muon_optimizer") and hasattr(muon, "MuonWithAuxAdamW")):
+                path = Path(__file__).resolve().parents[2] / "hyena_attn_128m/src/optim/muon.py"
+                if not path.is_file():
+                    raise ImportError(f"cannot find native Muon at {path}")
+                name = "_g65_native_muon"
+                muon = sys.modules.get(name)
+                if muon is None:
+                    spec = importlib.util.spec_from_file_location(name, path)
+                    module = importlib.util.module_from_spec(spec)
+                    spec.loader.exec_module(module)
+                    muon = sys.modules.setdefault(name, module)
+            _NATIVE_MUON_MODULE = muon
+        for module in (muon, sys.modules.get("src.optim.muon"), sys.modules.get("_g65_native_muon")):
+            if hasattr(module, "MuonWithAuxAdamW") and hasattr(module, "build_muon_param_groups"):
+                _instrument_muon(module)
+        return muon
+
+
+def _optimizer_structure(groups):
+    # Tokens change across processes. Only the equivalence classes must survive a resume.
+    sources, partition, roles = {}, [], []
+    for index, group in enumerate(groups):
+        token = group.get("_g65_source_group_id")
+        source = None if token is None else sources.setdefault(token, index)
+        partition.append((source, group.get("_g65_standalone_ablation") is True,
+                          group.get("_g65_ablation_kind")))
+        roles.append(tuple(None if key not in group else bool(group[key]) for key in _MUON_ROLE_KEYS)
+                     + (tuple(id(p) for p in group["params"]),))
+    return tuple(partition), tuple(roles)
+
+
+def _initial_key_lr(group, key, *, allow_device=True):
+    value = group.get(key)
+    if value is None:
+        return None
+    if torch.is_tensor(value):
+        if (value.numel() != 1 or value.layout != torch.strided or value.is_meta or torch.is_complex(value)
+                or value.dtype == torch.bool or isinstance(value, torch._subclasses.FakeTensor)):
+            return _UNREADABLE_PEAK
+        if (value.is_cuda or value.device.type != "cpu") and (
+                not allow_device or _is_cuda_capturing() or value.device.type not in ("cpu", "cuda")):
+            return _UNREADABLE_PEAK
+        value = value.detach().item()
+    if isinstance(value, Real) and not isinstance(value, bool):
+        value = float(value)
+        if math.isfinite(value):
+            return value
+    return _UNREADABLE_PEAK
+
+
+def _initial_base_lr(group, *, allow_device=True):
+    if "base_lr" not in group:
+        return _initial_key_lr(group, "lr", allow_device=allow_device)
+    base = _initial_key_lr(group, "base_lr", allow_device=allow_device)
+    if base == 0. and "lr" in group:
+        live = _initial_key_lr(group, "lr", allow_device=allow_device)
+        if live is _UNREADABLE_PEAK or (live or 0.) != 0:
+            return _UNREADABLE_PEAK
+    return base
+
+
+def _initial_schedule_lr(group, *, allow_device=True):
+    return _initial_key_lr(group, "initial_lr", allow_device=allow_device)
+
+
+def _initial_weight_decay(group, *, allow_device=True):
+    if "weight_decay" not in group:
+        return 0.
+    return _initial_key_lr(group, "weight_decay", allow_device=allow_device)
+
+
+def _construction_rates(groups, *, allow_device, captured_base=None):
+    return (tuple(captured_base[i] if captured_base and i in captured_base else
+                  _initial_base_lr(g, allow_device=allow_device) for i, g in enumerate(groups)),
+            tuple(_initial_schedule_lr(g, allow_device=allow_device) for g in groups))
+
+
+def _initial_snapshots(optimizer):
+    origin = getattr(optimizer, "_g65_origin", {})
+    return (getattr(optimizer, "_g65_bound_initial_base_lrs", origin.get("initial_base_lrs")),
+            getattr(optimizer, "_g65_bound_initial_schedule_lrs", origin.get("initial_schedule_lrs")))
+
+
+def _maybe_adopt_paused_schedule(optimizer, groups, snapshots, *, commit=True):
+    """Only a pristine paused destination can supply a scheduler peak after construction."""
+    base, schedule = snapshots
+    if (getattr(optimizer, "_g65_loaded_state_dict", False) or base is None or getattr(optimizer, "state", None)
+            or any(v is _UNREADABLE_PEAK or (v or 0.) > 0 for v in base)
+            or (schedule is not None and any(v is not None for v in schedule))
+            or not any("initial_lr" in g for g in groups)):
+        return snapshots
+    allow_device = not _is_cuda_capturing()
+    if any((_initial_key_lr(g, k, allow_device=allow_device) or 0.) != 0
+           for g in groups for k in ("lr", "base_lr") if k in g):
+        return snapshots
+    schedule = tuple(_initial_schedule_lr(g, allow_device=allow_device) for g in groups)
+    if commit:
+        optimizer._g65_bound_initial_schedule_lrs = schedule
+    return base, schedule
+
+
+_G65_BOUND_ATTRS = (
+    "_g65_bound_partition",
+    "_g65_bound_roles",
+    "_g65_bound_respect_param_lr_scale",
+    "_g65_bound_backbone_lr_scale",
+    "_g65_bound_new_module_lr_scale",
+    "_g65_bound_initial_base_lrs",
+    "_g65_bound_initial_schedule_lrs",
+    "_g65_bound_initial_weight_decays",
+)
+_MISSING_ATTR = object()
+
+
+def _snapshot_bound_attrs(optimizer):
+    if optimizer is None:
+        return None
+    return {attr: getattr(optimizer, attr, _MISSING_ATTR) for attr in _G65_BOUND_ATTRS}
+
+
+def _restore_bound_attrs(optimizer, snapshot):
+    if optimizer is None or snapshot is None:
+        return
+    for attr, value in snapshot.items():
+        if value is _MISSING_ATTR:
+            if hasattr(optimizer, attr):
+                delattr(optimizer, attr)
+        else:
+            setattr(optimizer, attr, value)
+
+
+def _rollback_bound_attrs(optimizer, checks):
+    if checks is None:
+        return
+    _restore_bound_attrs(optimizer, checks.rollback_bound)
+    if optimizer is not None and checks.rollback_cache is not None:
+        if checks.rollback_cache is _MISSING_ATTR:
+            if hasattr(optimizer, "_g65_fused_scalars"):
+                delattr(optimizer, "_g65_fused_scalars")
+        else:
+            optimizer._g65_fused_scalars = checks.rollback_cache
+    checks.rollback_bound = None
+    checks.rollback_cache = None
+    checks.adopted_schedule = None
+
+
+def _commit_adopted_schedule(optimizer, checks):
+    if checks is None:
+        return
+    if checks.adopted_schedule is not None:
+        optimizer._g65_bound_initial_schedule_lrs = checks.adopted_schedule
+        checks.adopted_schedule = None
+    checks.rollback_bound = None
+    checks.rollback_cache = None
+
+
+def _canonical_scale(value, *candidates, rel_tol=1e-6):
+    if value is None:
+        return None
+    for candidate in candidates:
+        if (candidate is not None and not torch.is_tensor(candidate)
+                and not isinstance(candidate, bool)
+                and isinstance(candidate, (int, float, np.integer, np.floating))):
+            cand = float(candidate)
+            if math.isfinite(cand) and math.isclose(value, cand, rel_tol=rel_tol):
+                return cand
+    return float(value)
+
+
+def _unreadable_snapshot(snapshots):
+    return any(v is _UNREADABLE_PEAK for rates in snapshots if rates is not None for v in rates)
+
+
+def _resolved_initial_lrs(snapshots) -> tuple[tuple | None, bool]:
+    """Use scheduler peaks for a paused build, never splice two different schedules."""
+    if _unreadable_snapshot(snapshots):
+        return None, True
+    base, schedule = snapshots
+    base_positive = base and any((r or 0.) > 0 for r in base)
+    if base_positive and schedule is not None:
+        for b, s in zip(base, schedule, strict=True):
+            if s is None:
+                continue
+            if b is None or (b > 0) != (s > 0) or (b > 0 and not math.isclose(b, s, rel_tol=1e-6)):
+                return None, True
+    if not base_positive and schedule and any((r or 0.) > 0 for r in schedule):
+        return schedule, False
+    return base if base is not None else schedule, False
+
+
+def _infer_across_snapshots(snapshots, fn, error_msg, *, structural=False):
+    if _unreadable_snapshot(snapshots):
+        raise ValueError(error_msg)
+    inferred = None
+    for index, rates in enumerate(snapshots):
+        if not (structural and index == 0) and not (rates and any((r or 0.) > 0 for r in rates)):
+            continue
+        value = fn(rates)
+        if value is None:
+            continue
+        if inferred is not None and (value is not inferred if isinstance(value, bool)
+                                     else not math.isclose(value, inferred, rel_tol=1e-6)):
+            raise ValueError(error_msg)
+        inferred = value
+    return inferred
+
+
+def _muon_stamp(groups, name):
+    values = []
+    for group in groups:
+        if "use_muon" not in group:
+            continue
+        value = group.get("_g65_" + name)
+        if value is not None:
+            if name == "respect_param_lr_scale":
+                if type(value) is not bool:
+                    raise ValueError("invalid optimizer respect_param_lr_scale")
+            else:
+                value = _ablation_scalar(value, name, positive=True)
+        if values and values[0] != value:
+            raise ValueError(f"inconsistent optimizer {name}")
+        values.append(value)
+    return values[0] if values else None
+
+
+def _stamp_precision(raw):
+    if torch.is_tensor(raw):
+        if raw.is_floating_point():
+            return -math.log2(torch.finfo(raw.dtype).eps)
+        if raw.dtype != torch.bool and not raw.is_complex():
+            return float(torch.iinfo(raw.dtype).bits)
+        return -1.
+    if isinstance(raw, np.floating):
+        return -math.log2(float(np.finfo(raw.dtype).eps))
+    if isinstance(raw, (int, float, np.integer)) and not isinstance(raw, bool):
+        return 52.
+    return -1.
+
+
+def _initial_group_scale(groups, key, *, allow_device):
+    if not groups or any(key not in g for g in groups):
+        return None
+    pairs = [(g[key], _initial_key_lr(g, key, allow_device=allow_device)) for g in groups]
+    if any(v in (None, _UNREADABLE_PEAK) or v <= 0 for _, v in pairs):
+        return None
+    _, canonical = max(pairs, key=lambda item: _stamp_precision(item[0]))
+    for raw, val in pairs:
+        expected = _canonical_replay_scalar(raw, canonical)
+        if expected is None or val != expected:
+            return None
+    return canonical
+
+
+def _capture_muon_origin(optimizer, *, build_meta=None, matched_build=None, ambiguous_families=(),
+                         invalidated=False, recovering=False, has_role_keys=False, captured_base=None):
+    groups = optimizer.param_groups
+    partition, roles = _optimizer_structure(groups)
+    bb, respect, native_new = build_meta or (None, None, None)
+    stamped_bb = any("_g65_backbone_lr_scale" in g for g in groups)
+    stamped_respect = any("_g65_respect_param_lr_scale" in g for g in groups)
+    new_groups = [g for g in groups if g.get("is_new_module") and "new_module_lr_scale" in g]
+    trusted_stamps = (not invalidated) and (build_meta is not None or matched_build is not None)
+    new = native_new if stamped_bb or stamped_respect else None
+    if new_groups and trusted_stamps:
+        new = _ablation_scalar(new_groups[0]["new_module_lr_scale"], "new_module_lr_scale", positive=True)
+    # Without a construction snapshot, absence of a stamp at restore time
+    # cannot establish that the original destination allowed omission.
+    stamped_new = bool(new_groups) or (recovering and any(g.get("is_new_module") for g in groups))
+    allow_device = not _is_cuda_capturing()
+    base, schedule = _construction_rates(groups, allow_device=allow_device, captured_base=captured_base)
+    base = tuple(
+        _UNREADABLE_PEAK if b == 0. and "lr" in g and (
+            (live := _initial_key_lr(g, "lr", allow_device=allow_device)) is _UNREADABLE_PEAK
+            or (live or 0.) != 0)
+        else b
+        for b, g in zip(base, groups, strict=True))
+    initial_new = _initial_group_scale(
+        [g for g in groups if g.get("is_new_module")], "new_module_lr_scale", allow_device=allow_device)
+    initial_bb = _initial_group_scale(
+        [g for g in groups if "use_muon" in g], "_g65_backbone_lr_scale", allow_device=allow_device)
+    optimizer._g65_origin = types.MappingProxyType(dict(
+        invalidated=bool(invalidated), partition=partition, roles=roles,
+        matched_build=matched_build, ambiguous_families=frozenset(ambiguous_families),
+        has_role_keys=bool(has_role_keys or _has_muon_build_history(groups)),
+        initial_schedule_lrs=schedule, initial_base_lrs=base,
+        initial_weight_decays=tuple(_initial_weight_decay(g, allow_device=allow_device) for g in groups),
+        initial_new_module_lr_scale=initial_new, initial_backbone_lr_scale=initial_bb,
+        backbone_lr_scale=_muon_stamp(groups, "backbone_lr_scale") if stamped_bb and trusted_stamps else bb,
+        respect_param_lr_scale=(_muon_stamp(groups, "respect_param_lr_scale")
+                                if stamped_respect and trusted_stamps else respect),
+        stamped_respect=stamped_respect, stamped_backbone=stamped_bb, stamped_new=stamped_new,
+        g65_new_module_lr_scale=new, native_new_module_lr_scale=native_new))
+    optimizer._g65_require_respect_stamp = stamped_respect
+    optimizer._g65_require_backbone_stamp = stamped_bb
+    optimizer._g65_require_new_stamp = stamped_new
+    if allow_device:
+        _setup_fused_scalars(optimizer, refresh=True)
+
+
+try:
+    _load_native_muon()
+except ImportError:
+    pass
+
+
+def _optimizer_config(optimizer, name):
+    value = getattr(optimizer, "_g65_bound_" + name, None)
+    if value is None:
+        key = "g65_new_module_lr_scale" if name == "new_module_lr_scale" else name
+        value = getattr(optimizer, "_g65_origin", {}).get(key)
+    return value
+
+
+def bind_g65_ablation_optimizer(optimizer, *, new_module_lr_scale: float | None = None,
+                                respect_param_lr_scale: bool | None = None, backbone_lr_scale: float | None = None):
+    """Bind native optimizer configuration independently of loadable parameter groups."""
+    scale = (None if new_module_lr_scale is None else
+             _ablation_scalar(new_module_lr_scale, "new_module_lr_scale", positive=True))
+    if respect_param_lr_scale is not None and type(respect_param_lr_scale) is not bool:
+        raise TypeError("respect_param_lr_scale must be bool")
+    groups = optimizer.param_groups
+    bb = None if backbone_lr_scale is None else _ablation_scalar(backbone_lr_scale, "backbone_lr_scale", positive=True)
+    bound = hasattr(optimizer, "_g65_bound_partition")
+    origin = getattr(optimizer, "_g65_origin", {})
+
+    def resolve(name, requested):
+        expected = _optimizer_config(optimizer, name)
+        if not bound and not origin and name != "new_module_lr_scale":
+            expected = _muon_stamp(groups, name)
+        if expected is not None and requested is not None and requested != expected:
+            raise ValueError(f"conflicting optimizer {name}")
+        return expected if requested is None else requested
+
+    bb = resolve("backbone_lr_scale", bb)
+    respect = resolve("respect_param_lr_scale", respect_param_lr_scale)
+    new = resolve("new_module_lr_scale", scale)
+    _check_matched_build(origin, bb, respect, new)
+    native_new = origin.get("native_new_module_lr_scale")
+    if scale is not None and native_new is not None and scale != native_new:
+        raise ValueError("conflicting optimizer new_module_lr_scale")
+    snapshots = _initial_snapshots(optimizer)
+    if not bound and not origin:
+        snapshots = _construction_rates(groups, allow_device=not _is_cuda_capturing())
+    snapshots = _maybe_adopt_paused_schedule(optimizer, groups, snapshots)
+    # A disagreement between readable snapshots belongs to collective preflight.
+    _, conflict = _resolved_initial_lrs(snapshots)
+    if (scale is not None and native_new is None and not origin.get("invalidated")
+            and (not conflict or _unreadable_snapshot(snapshots))):
+        ablation_ids = {id(p) for group in groups for p in group["params"]
+                        if getattr(p, "_g65_ablation_param", False)}
+        # A requested hint policy is not independent evidence for the multiplier.
+        inferred = _infer_across_snapshots(
+            snapshots, lambda rates: _infer_new_scale(
+                groups, rates, ablation_ids, None, origin.get("respect_param_lr_scale"), bb),
+            "conflicting optimizer new_module_lr_scale")
+        if inferred is not None and not math.isclose(inferred, scale, rel_tol=1e-6):
+            raise ValueError("conflicting optimizer new_module_lr_scale")
+    if not bound:
+        if origin:
+            partition, roles = origin["partition"], origin["roles"]
+        else:
+            partition, roles = _optimizer_structure(groups)
+        optimizer._g65_bound_partition, optimizer._g65_bound_roles = partition, roles
+        optimizer._g65_bound_initial_base_lrs, optimizer._g65_bound_initial_schedule_lrs = snapshots
+        optimizer._g65_bound_initial_weight_decays = (origin["initial_weight_decays"] if origin else tuple(
+            _initial_weight_decay(g, allow_device=not _is_cuda_capturing()) for g in groups))
+        optimizer._g65_require_respect_stamp = origin.get("stamped_respect", respect is not None)
+        optimizer._g65_require_backbone_stamp = origin.get("stamped_backbone", False)
+        optimizer._g65_require_new_stamp = origin.get("stamped_new", False)
+        if scale is not None:
+            for group in groups:
+                if group.get("is_new_module"):
+                    group.setdefault("new_module_lr_scale", scale)
+    optimizer._g65_bound_backbone_lr_scale = bb
+    optimizer._g65_bound_new_module_lr_scale = new
+    optimizer._g65_bound_respect_param_lr_scale = respect
+    _setup_fused_scalars(optimizer, refresh=True)
+    return optimizer
+
+
+def _validate_muon_builder_rates(lr, muon_lr, projector_lr_scale):
+    proj_scale = _ablation_scalar(projector_lr_scale, "projector_lr_scale")
+    if proj_scale < 0:
+        raise ValueError("projector_lr_scale must be nonnegative")
+    checks = _OptimizerChecks()
+    src_lr = checks.rate(lr, "lr")
+    return src_lr, src_lr if muon_lr is None else checks.rate(muon_lr, "muon_lr"), proj_scale
+
+
+def _stamp_muon_groups(groups, new_module_lr_scale, respect_param_lr_scale, backbone_lr_scale=1.,
+                       *, src_lr, src_muon_lr, projector_lr_scale):
+    checks = _OptimizerChecks()
+    for group in groups:
+        if group.get("is_projector"):
+            source = 0. if projector_lr_scale == 0. else src_lr
+        else:
+            source = src_muon_lr if group.get("use_muon") else src_lr
+        for name in ("lr", "base_lr", "initial_lr"):
+            if name in group:
+                _check_scaled_rate(checks, group, name, source)
+        group["_g65_backbone_lr_scale"] = float(backbone_lr_scale)
+        group["_g65_respect_param_lr_scale"] = bool(respect_param_lr_scale)
+        if group["is_new_module"]:
+            group["new_module_lr_scale"] = float(new_module_lr_scale)
+        for param in group["params"]:
+            if getattr(param, "_g65_ablation_param", False):
+                group["_g65_ablation_lr_scale"] = float(param._muon_lr_scale)
+                break
+
+
+def build_g65_ablation_muon_param_groups(student, *, lr, new_module_param_ids=None,
+                                         new_module_lr_scale=1., respect_param_lr_scale=False, **kwargs):
+    """Build native Muon groups with independent role and ablation scales."""
+    src_lr, src_muon_lr, proj_scale = _validate_muon_builder_rates(
+        lr, kwargs.get("muon_lr"), kwargs.get("projector_lr_scale", 1.))
+    bb_scale = _ablation_scalar(kwargs.get("backbone_lr_scale", 1.), "backbone_lr_scale", positive=True)
+    muon = _load_native_muon()
+    _sync_ablation_tags_from_model(student)
+    # Apply stamps before the instrumented builder fingerprints the groups.
+    token = _MUON_STAMP.set(dict(new_module_lr_scale=new_module_lr_scale,
+                                 respect_param_lr_scale=respect_param_lr_scale, backbone_lr_scale=bb_scale,
+                                 src_lr=src_lr, src_muon_lr=src_muon_lr, projector_lr_scale=proj_scale))
+    try:
+        return muon.build_muon_param_groups(
+            student, lr=lr, new_module_param_ids=new_module_param_ids, new_module_lr_scale=new_module_lr_scale,
+            respect_param_lr_scale=respect_param_lr_scale, **kwargs)
+    finally:
+        _MUON_STAMP.reset(token)
+
+
+def build_g65_ablation_muon_optimizer(student, *, lr, new_module_param_ids=None,
+                                     new_module_lr_scale=1., respect_param_lr_scale=False, **kwargs):
+    """Build a MuonWithAuxAdamW whose role multipliers survive checkpointing."""
+    src_lr, src_muon_lr, proj_scale = _validate_muon_builder_rates(
+        lr, kwargs.get("muon_lr"), kwargs.get("projector_lr_scale", 1.))
+    bb_scale = _ablation_scalar(kwargs.get("backbone_lr_scale", 1.), "backbone_lr_scale", positive=True)
+    muon = _load_native_muon()
+    _sync_ablation_tags_from_model(student)
+    # Stamp before native __init__ snapshots the destination. Keep concurrent native builds isolated.
+    token = _MUON_STAMP.set(dict(new_module_lr_scale=new_module_lr_scale,
+                                 respect_param_lr_scale=respect_param_lr_scale, backbone_lr_scale=bb_scale,
+                                 src_lr=src_lr, src_muon_lr=src_muon_lr, projector_lr_scale=proj_scale))
+    try:
+        optimizer = muon.build_muon_optimizer(
+            student, lr=lr, new_module_param_ids=new_module_param_ids, new_module_lr_scale=new_module_lr_scale,
+            respect_param_lr_scale=respect_param_lr_scale, **kwargs)
+    finally:
+        _MUON_STAMP.reset(token)
+    return bind_g65_ablation_optimizer(optimizer, new_module_lr_scale=new_module_lr_scale,
+                                        respect_param_lr_scale=respect_param_lr_scale, backbone_lr_scale=bb_scale)
 
 
 def _check_ddp_ablations(student, names):
@@ -3255,38 +4393,92 @@ def _check_ddp_ablations(student, names):
 def prepare_g65_student_for_ddp(
     student, *, qm_absent_null_sink: bool = False, gdn2_l5_soft_occ_freeze: bool = False,
     gdn2_l5_occ_freeze_init_bias: float | None = None, qm_absent_null_sink_lr_scale: float | None = None,
+    gdn2_l5_occ_freeze_lr_scale: float | None = None,
 ):
     """Register trainable ablations and set strides before DDP snapshots the student."""
     if isinstance(student, DDP):
         raise ValueError("prepare the bare student before constructing DDP")
     if type(gdn2_l5_soft_occ_freeze) is not bool or type(qm_absent_null_sink) is not bool:
         raise TypeError("gdn2_l5_soft_occ_freeze and qm_absent_null_sink must be bool")
+    with _POLICY_LOCK, _lease_transition(student), ExitStack() as undo:
+        if id(student) in _POLICY_LEASES or id(student) in _PENDING_LOADS:
+            raise RuntimeError("cannot prepare student during an active G65 lease or checkpoint load")
+        policy = _prepare_ablations(student, undo, qm_absent_null_sink, gdn2_l5_soft_occ_freeze,
+                                     gdn2_l5_occ_freeze_init_bias, qm_absent_null_sink_lr_scale,
+                                     gdn2_l5_occ_freeze_lr_scale)
+        _checkpoint_hooks(student, undo)
+        # The model deliberately skips some convolutions. Use its actual
+        # converted strides to detect drift without reformatting intact weights.
+        weights = [m.weight for m in student.modules() if isinstance(m, torch.nn.Conv2d)]
+        if (not hasattr(student, "_g65_prepared_policy") or not student.stem._channels_last_input
+                or tuple(w.stride() for w in weights) != getattr(student, "_g65_conv_strides", None)):
+            _save_attribute(undo, student.stem, "_channels_last_input")
+            for weight in weights:
+                undo.callback(setattr, weight, "data", weight.detach())
+            student.enable_channels_last_conv()
+            student._g65_conv_strides = tuple(w.stride() for w in weights)
+        student._g65_prepared_policy = policy
+        undo.pop_all()
+    return student
+
+
+def _prepare_ablations(student, undo, qm_absent_null_sink, gdn2_l5_soft_occ_freeze,
+                       gdn2_l5_occ_freeze_init_bias, qm_absent_null_sink_lr_scale,
+                       gdn2_l5_occ_freeze_lr_scale):
     restored = getattr(student, "_g65_ablations", {})
     qm = getattr(student, "qm_refiner", None)
-    # A layout-only prepare (e.g. the DDP smoke test) leaves restored options alone.
-    bias, scale = _ablation_settings(
+    topology = dict(gdn2_l5_soft_occ_freeze=gdn2_l5_soft_occ_freeze, qm_absent_null_sink=qm_absent_null_sink)
+    previous = getattr(student, "_g65_prepared_policy", None)
+    if previous is not None and any(previous[k] != v for k, v in topology.items()):
+        raise ValueError("ablation topology conflicts with prepared student")
+    if restored and topology != restored:
+        raise ValueError("ablation topology conflicts with restored student")
+    if gdn2_l5_occ_freeze_init_bias is None:
+        gdn2_l5_occ_freeze_init_bias = (previous["bias"] if previous is not None
+                                        else getattr(student, "_g65_prepared_occ_freeze_init_bias", 0.))
+    bias, scale, freeze_scale = _ablation_settings(
         gdn2_l5_soft_occ_freeze, qm_absent_null_sink,
-        0. if gdn2_l5_occ_freeze_init_bias is None else gdn2_l5_occ_freeze_init_bias,
+        gdn2_l5_occ_freeze_init_bias,
         (g63b._sink_lr_scale(qm) if qm_absent_null_sink else 1.)
-        if qm_absent_null_sink_lr_scale is None else qm_absent_null_sink_lr_scale)
+        if qm_absent_null_sink_lr_scale is None else qm_absent_null_sink_lr_scale,
+        (_freeze_lr_scale(_freeze_block(student).mixer) if gdn2_l5_soft_occ_freeze else 1.)
+        if gdn2_l5_occ_freeze_lr_scale is None else gdn2_l5_occ_freeze_lr_scale)
     _validate_live_ablations(student, gdn2_l5_soft_occ_freeze, qm_absent_null_sink, bias)
+    policy = dict(topology, bias=bias, sink_scale=scale, freeze_scale=freeze_scale)
     if gdn2_l5_soft_occ_freeze:
         mixer = _freeze_block(student).mixer
+        current_freeze = _freeze_lr_scale(mixer)
+    if qm_absent_null_sink:
+        current_sink = _sink_lr_scale(qm)
+    if previous is not None:
+        if (previous != policy or (gdn2_l5_soft_occ_freeze and current_freeze != freeze_scale)
+                or (qm_absent_null_sink and current_sink != scale)):
+            raise ValueError("ablation policy conflicts with prepared student")
+    # Registration also repairs tags lost to Parameter deepcopy and
+    # restores trainability without replacing existing parameters.
+    if gdn2_l5_soft_occ_freeze:
+        _save_freeze_scale(undo, mixer)
+        undo.callback(_restore_slots, mixer, _ablation_slots(mixer, _FREEZE_NAMES))
+        for name in ("_g65_freeze_slots", "_g65_prepared_soft_freeze", "_g65_prepared_occ_freeze_init_bias"):
+            _save_attribute(undo, student, name)
         if not restored.get("gdn2_l5_soft_occ_freeze") and not getattr(student, "_g65_prepared_soft_freeze", False):
             student._g65_freeze_slots = _ablation_slots(mixer, _FREEZE_NAMES)
             student._g65_prepared_soft_freeze = True
             if getattr(mixer, "occ_freeze_bias", None) is None:
                 student._g65_prepared_occ_freeze_init_bias = bias
-        _register_soft_freeze(student, init_bias=bias)
-        _enable_ablation_grads(mixer, _FREEZE_NAMES)
+        _register_soft_freeze(student, init_bias=bias, lr_scale=freeze_scale)
+        _enable_ablation_grads(mixer, _FREEZE_NAMES, undo)
     if qm_absent_null_sink:
+        _save_sink_scale(undo, qm)
+        undo.callback(_restore_slots, qm, _ablation_slots(qm, ("absent_null_sink",)))
+        for name in ("_g65_sink_slots", "_g65_prepared_sink"):
+            _save_attribute(undo, student, name)
         if not restored.get("qm_absent_null_sink") and not getattr(student, "_g65_prepared_sink", False):
             student._g65_sink_slots = _ablation_slots(qm, ("absent_null_sink",))
             student._g65_prepared_sink = True
         _register_sink(student, lr_scale=scale)
-        _enable_ablation_grads(qm, ("absent_null_sink",))
-    student.enable_channels_last_conv()
-    return student
+        _enable_ablation_grads(qm, ("absent_null_sink",), undo)
+    return policy
 
 
 @contextmanager
@@ -4482,13 +5674,22 @@ def _save_attribute(stack, obj, name):
         stack.callback(vars(obj).pop, name, None)
 
 
+def _save_freeze_scale(stack, mixer):
+    _save_attribute(stack, mixer, "_g65_occ_freeze_lr_scale")
+    for key in _FREEZE_NAMES:
+        param = mixer._parameters.get(key)
+        if param is not None:
+            for attr in _ABLATION_TAGS:
+                _save_attribute(stack, param, attr)
+
+
 def _save_sink_scale(stack, qm):
     _save_attribute(stack, qm, "_g65_absent_null_sink_lr_scale")
     _save_attribute(stack, qm, "_g63b_sink_lr_scale")
     token = getattr(qm, "absent_null_sink", None)
     if token is not None:
-        _save_attribute(stack, token, "_lr_scale")
-        _save_attribute(stack, token, "_muon_lr_scale")
+        for attr in _ABLATION_TAGS:
+            _save_attribute(stack, token, attr)
 
 
 @dataclass(frozen=True)
@@ -4520,9 +5721,35 @@ def _prepared_ablations(raw):
             getattr(raw, "_g65_prepared_sink", False) and not restored.get("qm_absent_null_sink"))
 
 
-def _install_shared_mutations(stack, raw, config, scale):
+def _install_shared_mutations(stack, raw, config, scale, freeze_scale):
     qm, block, mixer = g63b._ablation_parts(raw)
     prepared_freeze, prepared_sink = _prepared_ablations(raw)
+    live_before = _registered_ablations(raw)
+    temp_freeze = config.freeze and not live_before["gdn2_l5_soft_occ_freeze"]
+    temp_sink = config.sink and not live_before["qm_absent_null_sink"]
+    borrowed = {}
+    if not config.ddp and (prepared_freeze or prepared_sink):
+        stack.callback(vars(raw).pop, "_g65_prepared_policy", None)
+        stack.callback(vars(raw).pop, "_g65_conv_strides", None)
+    elif hasattr(raw, "_g65_prepared_policy"):
+        policy = raw._g65_prepared_policy
+        requested = dict(bias=config.bias, freeze_scale=freeze_scale, sink_scale=scale)
+        borrowed = {key: policy[key] for key, value in requested.items() if value != policy[key]}
+        if temp_freeze:
+            borrowed.update(bias=policy["bias"], freeze_scale=policy["freeze_scale"])
+        if temp_sink:
+            borrowed.update(sink_scale=policy["sink_scale"])
+    if borrowed or temp_freeze or temp_sink:
+        # LIFO runs this after the registration slots and pre-lease metadata
+        # are restored. A load can replace the policy and commit unrelated scales.
+        def restore_overrides():
+            live = _registered_ablations(raw)
+            if hasattr(raw, "_g65_prepared_policy"):
+                raw._g65_prepared_policy.update(live, **borrowed)
+            if hasattr(raw, "_g65_ablations") or any(v and not live_before[k] for k, v in live.items()):
+                raw._g65_ablations = live
+
+        stack.callback(restore_overrides)
     if config.anchor_aux:
         stack.enter_context(raw.register_forward_hook(_anchor_unused_aux))
     if config.channels_last:
@@ -4540,7 +5767,7 @@ def _install_shared_mutations(stack, raw, config, scale):
             stack.callback(_restore_slots, mixer, raw._g65_freeze_slots)
             for attr in ("_g65_prepared_soft_freeze", "_g65_prepared_occ_freeze_init_bias", "_g65_freeze_slots"):
                 stack.callback(vars(raw).pop, attr, None)
-        installed.extend(_soft_freeze(raw, stack, init_bias=config.bias))
+        installed.extend(_soft_freeze(raw, stack, init_bias=config.bias, lr_scale=freeze_scale))
         _enable_ablation_grads(mixer, _FREEZE_NAMES, stack)
     if config.sink:
         anchor = vars(qm).pop("_g65_sink_anchor", None)
@@ -4565,7 +5792,7 @@ def _install_shared_mutations(stack, raw, config, scale):
 class _StudentPolicyLease:
     """Own all reversible student registrations until the last bridge closes."""
 
-    def __init__(self, student, rope, dustbin, config, scale):
+    def __init__(self, student, rope, dustbin, config, scale, freeze_scale):
         raw = _raw(student)
         self.owners = set()
         self.runtime_owners = set()
@@ -4573,6 +5800,7 @@ class _StudentPolicyLease:
         self.config = config
         self.ablation_keys = config.ablation_keys
         self.sink_lr_scale = scale
+        self.freeze_lr_scale = freeze_scale
         with ExitStack() as stack:
             if rope is not None or dustbin is not None:
                 _save_policy_undo(stack, raw, dustbin=dustbin is not None, rope=rope is not None)
@@ -4581,7 +5809,7 @@ class _StudentPolicyLease:
             _canonicalize_student_rope(raw)
             self.effective_policy = _student_policies(raw)
             before = _hook_snapshot((raw,)) if config.anchor_aux or config.grad_layout else None
-            self.installed = _install_shared_mutations(stack, raw, config, scale)
+            self.installed = _install_shared_mutations(stack, raw, config, scale, freeze_scale)
             # Later owners see these shared DDP hooks in their initial snapshot.
             self.hooks = (set(), set(), set()) if before is None else tuple(
                 after - prior for after, prior in zip(_hook_snapshot((raw,)), before, strict=True))
@@ -4662,7 +5890,7 @@ class _StudentPolicyLease:
 
 def _lease_student_policy(stack, student, bridge, compile_student, u1_ref_hw, scale_norm_dustbin, dustbin_ref_tokens,
                           gdn2_l5_soft_occ_freeze, qm_absent_null_sink, gdn2_l5_occ_freeze_init_bias,
-                          qm_absent_null_sink_lr_scale):
+                          qm_absent_null_sink_lr_scale, gdn2_l5_occ_freeze_lr_scale):
     raw, ddp = _raw(student), isinstance(student, DDP)
     with _POLICY_LOCK:
         lease = _POLICY_LEASES.get(id(raw))
@@ -4699,13 +5927,18 @@ def _lease_student_policy(stack, student, bridge, compile_student, u1_ref_hw, sc
         raise ValueError("student has registered occ_freeze parameters; pass gdn2_l5_soft_occ_freeze=True")
 
     prepared_freeze, prepared_sink = _prepared_ablations(raw)
-    prepared_bias = getattr(raw, "_g65_prepared_occ_freeze_init_bias", 0.)
-    prepared_scale = g63b._sink_lr_scale(qm) if registered_sink else 1.
+    prepared_bias = getattr(raw, "_g65_prepared_policy", {}).get(
+        "bias", getattr(raw, "_g65_prepared_occ_freeze_init_bias", 0.))
+    prepared_scale = _sink_lr_scale(qm) if registered_sink else 1.
+    prepared_freeze_scale = _freeze_lr_scale(mixer) if registered_freeze else 1.
+    bridge._optimizer_freeze_lr_scale = None
     bridge._optimizer_sink_lr_scale = None
-    bias, scale = _ablation_settings(
+    bias, scale, freeze_scale = _ablation_settings(
         gdn2_l5_soft_occ_freeze, qm_absent_null_sink,
         prepared_bias if gdn2_l5_occ_freeze_init_bias is None else gdn2_l5_occ_freeze_init_bias,
-        prepared_scale if qm_absent_null_sink_lr_scale is None else qm_absent_null_sink_lr_scale)
+        prepared_scale if qm_absent_null_sink_lr_scale is None else qm_absent_null_sink_lr_scale,
+        prepared_freeze_scale if gdn2_l5_occ_freeze_lr_scale is None else gdn2_l5_occ_freeze_lr_scale)
+    bridge._explicit_freeze_lr_scale = freeze_scale if gdn2_l5_occ_freeze_lr_scale is not None else None
     bridge._explicit_sink_lr_scale = scale if qm_absent_null_sink_lr_scale is not None else None
     _validate_live_ablations(raw, gdn2_l5_soft_occ_freeze, qm_absent_null_sink, bias)
     channels_last = bridge.accelerated or (bridge._is_rollout_mode and _sm103(bridge._device)
@@ -4723,13 +5956,16 @@ def _lease_student_policy(stack, student, bridge, compile_student, u1_ref_hw, sc
         wrapper_id=id(student), static_graph=ddp and student.static_graph, accelerated=bridge.accelerated,
         cuda_graph=bridge.cuda_graph, compile_student=compile_student, fp8=bridge.use_fp8_staircase,
         stream=stream, sample_rate=rate)
-    if lease is not None and (lease.config != config or lease.sink_lr_scale != scale):
+    if lease is not None and (lease.config != config or lease.sink_lr_scale != scale
+                              or lease.freeze_lr_scale != freeze_scale):
         raise RuntimeError("conflicting active G65 student mutation lease")
     if lease is not None and lease.runtime_owners:
         for wrapper, proxy, setter, initial_rate in lease.loggers:
             if (wrapper.logger is not proxy or wrapper._set_ddp_runtime_logging_sample_rate is not setter
                     or proxy.sample_rate != initial_rate):
                 raise RuntimeError("conflicting active G65 DDP logger lease")
+    if prepared_freeze and freeze_scale != prepared_freeze_scale:
+        raise ValueError("gdn2_l5_occ_freeze_lr_scale conflicts with prepared student")
     if prepared_sink and scale != prepared_scale:
         raise ValueError("qm_absent_null_sink_lr_scale conflicts with prepared student")
     if prepared_freeze and hasattr(raw, "_g65_prepared_occ_freeze_init_bias") and bias != prepared_bias:
@@ -4747,7 +5983,7 @@ def _lease_student_policy(stack, student, bridge, compile_student, u1_ref_hw, sc
         keys = config.ablation_keys
         bridge._ddp_ablations = _check_ddp_ablations(student, keys) if keys else {}
     if lease is None:
-        lease = _StudentPolicyLease(student, rope, dustbin, config, scale)
+        lease = _StudentPolicyLease(student, rope, dustbin, config, scale, freeze_scale)
     elif (_student_policies(raw) != lease.effective_policy
           or (rope is not None and lease.effective_policy[1] != rope)
           or (dustbin is not None and lease.effective_policy[0] != dustbin)):
@@ -4761,8 +5997,1709 @@ def _lease_student_policy(stack, student, bridge, compile_student, u1_ref_hw, sc
     return lease
 
 
+_DDP_OPT_MISMATCH = "DDP optimizer schedule or configuration mismatch across ranks"
+_CONSENSUS_OPTIONS = (
+    "lr", "base_lr", "initial_lr", "_g65_parent_rates", "weight_decay", "eps", "betas", "momentum",
+    "dampening", "nesterov", "nesterov_alpha", "ns_steps", "ns_precond", "rms_scale", "scale_mode",
+    "mup_d_ref", "cautious", "amsgrad", "maximize", "foreach", "capturable", "differentiable", "fused",
+    "decoupled_weight_decay", "_g65_backbone_lr_scale", "_g65_respect_param_lr_scale", "new_module_lr_scale",
+    "_g65_ablation_lr_scale", "_g65_parent_lr_ratio",
+)
+
+
+def _optimizer_consensus_signature(optimizer, *, device, valid, graph=False, param_names=None,
+                                   before_backward: bool = False):
+    """Hash rank-independent structure and fold live scalar bits in their canonical order."""
+    if not valid:
+        return torch.zeros(3, dtype=torch.int64, device=device)
+    words_host, positions, tensors = [], [], []
+
+    def canonical(value):
+        if isinstance(value, Mapping):
+            return tuple((k, canonical(v)) for k, v in sorted(value.items()))
+        if isinstance(value, (tuple, list)):
+            return tuple(map(canonical, value))
+        pos = len(words_host)
+        if torch.is_tensor(value):
+            if value.numel() != 1:
+                return ("tensor", tuple(value.shape), str(value.dtype))
+            scalar = value.detach().reshape(())
+            if value.is_floating_point():
+                v = scalar.to(device=device, dtype=torch.float64, non_blocking=True)
+                word = torch.where(v == 0, 0., v).view(torch.int64)
+                tag = "float_scalar"
+            else:
+                # Counters above 2**53 must never pass through floating point.
+                word = scalar.to(device=device, dtype=torch.int64, non_blocking=True)
+                tag = "int_scalar"
+            positions.append(pos)
+            tensors.append(word)
+            words_host.append(0)
+            return (tag, pos)
+        if isinstance(value, (float, np.floating)):
+            words_host.append(struct.unpack("<q", struct.pack("<d", 0. if value == 0. else float(value)))[0])
+            return ("float_scalar", pos)
+        return int(value) if isinstance(value, np.integer) else value
+
+    groups = getattr(optimizer, "param_groups", ())
+    state_map = getattr(optimizer, "state", None)
+    if param_names is None:
+        param_names = {}
+    partition, roles = _optimizer_structure(groups)
+    has_new_module = any(g.get("is_new_module") for g in groups)
+    structure = [type(optimizer).__name__, getattr(optimizer, "fused_adamw", None),
+                 canonical(_optimizer_config(optimizer, "backbone_lr_scale")),
+                 canonical(_optimizer_config(optimizer, "new_module_lr_scale") if has_new_module else None),
+                 _optimizer_config(optimizer, "respect_param_lr_scale"),
+                 getattr(optimizer, "_g65_bound_partition", None), len(groups)]
+    for group, source, role in zip(groups, partition, roles, strict=True):
+        params = []
+        for idx, p in enumerate(group["params"]):
+            identity = param_names.get(id(p), ("external", idx))
+            if identity[0] == "external" and "param_names" in group:
+                identity += (group["param_names"][idx],)
+            active = p.grad is not None or (before_backward and p.requires_grad)
+            state = state_map.get(p) if isinstance(state_map, Mapping) else None
+            has_state = isinstance(state, Mapping) and bool(state)
+            state_keys = tuple(sorted(k for k in state if k in (
+                "step", "exp_avg", "exp_avg_sq", "max_exp_avg_sq", "momentum_buffer"))) if has_state else ()
+            step_token = canonical(state["step"]) if has_state and "step" in state else None
+            params.append((identity, tuple(p.shape), str(p.dtype), p.requires_grad,
+                           active, has_state, state_keys, step_token))
+        options = []
+        for key in _CONSENSUS_OPTIONS:
+            if key in group:
+                options.append((key, canonical(group[key])))
+            elif key == "_g65_backbone_lr_scale" and getattr(optimizer, "_g65_require_backbone_stamp", False):
+                # Legacy restores have the same effective destination multiplier.
+                options.append((key, canonical(_optimizer_config(optimizer, "backbone_lr_scale"))))
+            elif key == "new_module_lr_scale" and group.get("is_new_module"):
+                effective_new = _optimizer_config(optimizer, "new_module_lr_scale")
+                if effective_new is not None:
+                    options.append((key, canonical(effective_new)))
+        structure.append((source, role[:4], params, options))
+    digest = hashlib.blake2b(repr(structure).encode(), digest_size=8).digest()
+    seed = int.from_bytes(digest, "little", signed=True)
+    bits = torch.tensor(words_host, dtype=torch.int64).to(device, non_blocking=True)
+    if positions:
+        indices = torch.tensor(positions, dtype=torch.int64).to(device, non_blocking=True)
+        bits.index_copy_(0, indices, torch.stack(tensors))
+    # Mix each word with its position before reducing. Integer overflow is
+    # intentional. No tensor scalar crosses to the host, including on replay.
+    words = bits ^ (torch.arange(len(words_host), device=device) * -7046029254386353131)
+
+    # SplitMix64 uses logical shifts, while torch.int64 shifts are signed.
+    def scramble(x, shift):
+        return x ^ ((x >> shift) & ((1 << (64 - shift)) - 1))
+
+    words = scramble(words, 30) * -4658895280553007687
+    words = scramble(words, 27) * -7723592293110705685
+    total = scramble(words, 31).sum() ^ seed
+    mask = (1 << 30) - 1
+    return torch.stack((torch.ones_like(total), total & mask, (total >> 30) & mask))
+
+
+def _optimizer_consensus(optimizer, group, device, error, *, param_names, before_backward: bool, graph=False):
+    if (group is None or not isinstance(group, dist.ProcessGroup)
+            or dist.get_world_size(group) <= 1 or group.size() <= 1):
+        return error, None
+    try:
+        # Only traverse the models for a live multi-rank optimizer vote.
+        if not error and optimizer is not None and callable(param_names):
+            param_names = param_names()
+        sig = _optimizer_consensus_signature(optimizer, device=device, valid=not error, graph=graph,
+                                             param_names=param_names, before_backward=before_backward)
+    except (AttributeError, IndexError, KeyError, OverflowError, RuntimeError, TypeError, ValueError) as exc:
+        error = f"optimizer consensus failed ({exc})"
+        sig = torch.zeros(3, dtype=torch.int64, device=device)
+    if not graph:
+        rows = [torch.empty_like(sig) for _ in range(group.size())]
+        dist.all_gather(rows, sig, group=group)
+        if len({(a, b) for ok, a, b in torch.stack(rows).tolist() if ok == 1}) > 1:
+            error = error or _DDP_OPT_MISMATCH
+    return error, sig
+
+
+def _native_scalar(value, name):
+    if (isinstance(value, bool) or not isinstance(value, (int, float, np.integer, np.floating))
+            or not math.isfinite(float(value))):
+        raise ValueError(f"{name} must be a finite real scalar")
+    return float(value)
+
+
+def _unsafe_scalar_tensor(value):
+    return value.requires_grad or value.is_inference() or value.is_neg() or value.is_conj()
+
+
+class _OptimizerChecks:
+    """Read eager scalars live and keep graph-step CUDA predicates on device."""
+
+    def __init__(self, graph=False, *, before_backward=False, allow_staged_rates=False):
+        self.allow_staged_rates = allow_staged_rates and not graph and not before_backward
+        self.before_backward = before_backward
+        self.graph = graph
+        self.invalid = self.stale_lr = None
+        self.active_spans = {}
+        self.inactive_spans = {}
+        self.dtypes = {}
+        self.defer_adopt = False
+        self.adopted_schedule = None
+        self.rollback_bound = None
+        self.rollback_cache = None
+
+    @property
+    def bad(self):
+        if self.stale_lr is None:
+            return self.invalid
+        return self.stale_lr if self.invalid is None else self.invalid | self.stale_lr
+
+    def valid(self, condition):
+        if not torch.is_tensor(condition):
+            return condition
+        self.invalid = ~condition if self.invalid is None else self.invalid | ~condition
+        return True
+
+    def require(self, condition, message, *, replay_lr=False):
+        if torch.is_tensor(condition):
+            condition = condition.reshape(())
+            if self.graph and condition.is_cuda:
+                if replay_lr:
+                    self.stale_lr = ~condition if self.stale_lr is None else self.stale_lr | ~condition
+                else:
+                    self.valid(condition)
+                return
+            if torch.equal(condition, torch.ones_like(condition)):
+                return
+        elif condition:
+            return
+        raise ValueError(message)
+
+    def scalar(self, value, name):
+        if not torch.is_tensor(value):
+            return _native_scalar(value, name)
+        if (_unsafe_scalar_tensor(value) or value.numel() != 1 or value.device.type not in ("cpu", "cuda")
+                or value.layout != torch.strided or value.is_complex() or value.dtype == torch.bool):
+            raise ValueError(f"expected a scalar optimizer {name}")
+        if self.graph:
+            result = value.detach().reshape(()).double()
+            self.require(torch.isfinite(result), f"nonfinite optimizer {name}")
+        else:
+            if value.is_cuda and torch.cuda.is_current_stream_capturing():
+                raise ValueError(f"cannot read optimizer {name} during CUDA capture")
+            # Storage aliases can change a scalar without bumping _version.
+            result = _ablation_scalar(value.detach().item(), name)
+        # Hold the result alive so its id cannot be reused during this check.
+        self.dtypes[id(result)] = (result, value.dtype)
+        return result
+
+    def rate(self, value, name):
+        if torch.is_tensor(value) and value.dtype in (torch.float32, torch.float64):
+            dtype = value.dtype
+        elif type(value) is float or type(value) is np.float64:
+            dtype = torch.float64
+        elif type(value) is np.float32:
+            dtype = torch.float32
+        else:
+            raise ValueError(f"ablation optimizer {name} requires float, float32, or float64 "
+                             f"(got {type(value).__name__})")
+        result = self.scalar(value, name)
+        self.dtypes[id(result)] = (result, dtype)
+        tiny = torch.finfo(dtype).tiny
+        self.require((result == 0) | (result >= tiny),
+                     f"ablation optimizer {name} must be zero or a normal {dtype} value")
+        return result
+
+    def proportional(self, a, scale, b, factor, *, exact_equal=True):
+        if not self.valid((a >= 0) & (b >= 0) & ((a == 0) == (b == 0))):
+            return False
+        equal_scale = scale == factor
+        full_a = self.dtypes.get(id(a), (None, torch.float64))[1]
+        full_b = self.dtypes.get(id(b), (None, torch.float64))[1]
+        if exact_equal and full_a == full_b:
+            # Equal scales under the same schedule must agree down to the last bit.
+            if torch.is_tensor(equal_scale):
+                self.valid(~equal_scale | (a == b))
+            elif equal_scale:
+                return self.valid(a == b)
+        return self._close(a, b * (scale / factor))
+
+    def matches(self, current, parent, ratio=1., *, exact_equal=True):
+        return self.proportional(current, ratio, parent, 1., exact_equal=exact_equal)
+
+    def exact_scalar(self, saved, raw, expected):
+        """Compare a scalar stamp bit-for-bit after rounding expected to raw's dtype."""
+        if torch.is_tensor(expected):
+            if torch.is_tensor(raw) and raw.is_floating_point():
+                expected = expected.to(raw.dtype).double()
+            return self.valid(saved == expected)
+        canonical = _canonical_replay_scalar(raw, expected)
+        if canonical is None:
+            return self.valid(
+                torch.zeros((), dtype=torch.bool, device=saved.device) if torch.is_tensor(saved) else False)
+        return self.valid(saved == canonical)
+
+    def _close(self, current, expected):
+        if torch.is_tensor(current) or torch.is_tensor(expected):
+            if not torch.is_tensor(current):
+                current = torch.full_like(expected, current)
+            if not torch.is_tensor(expected):
+                expected = torch.full_like(current, expected)
+            return self.valid((current >= 0) & (expected >= 0) & torch.isclose(current, expected, rtol=1e-5, atol=0.))
+        return min(current, expected) >= 0 and math.isclose(current, expected, rel_tol=1e-5)
+
+
+def _validate_adamw_options(group, checks, *, native_adamw):
+    betas = group["betas"]
+    if not isinstance(betas, Sequence) or len(betas) != 2:
+        raise ValueError("optimizer group betas must contain two values")
+    if native_adamw and not (all(isinstance(b, float) for b in betas) or all(torch.is_tensor(b) for b in betas)):
+        raise ValueError("AdamW betas must be both floats or both tensors")
+    if group.get("fused") and any(torch.is_tensor(b) and b.ndim for b in betas):
+        raise ValueError("fused AdamW requires scalar betas")
+    values = tuple(checks.scalar(beta, "betas") for beta in betas)
+    for value in values:
+        if not checks.valid((value >= 0) & (value < 1)):
+            raise ValueError("optimizer group betas must be in [0, 1)")
+    for name in ("amsgrad", "maximize", "capturable", "differentiable", "foreach", "fused", "decoupled_weight_decay"):
+        if name in ("foreach", "fused") and group.get(name) is None:
+            continue
+        if name in group and type(group[name]) is not bool:
+            raise ValueError(f"optimizer group {name} must be bool")
+    if group.get("fused") and group.get("differentiable"):
+        raise ValueError("fused AdamW does not support differentiable=True")
+    if group.get("fused") and group.get("foreach"):
+        raise ValueError("fused and foreach cannot both be True")
+    if group.get("foreach") and group.get("differentiable"):
+        raise ValueError("foreach AdamW does not support differentiable=True")
+    if group.get("foreach") and not group.get("capturable"):
+        if torch.is_tensor(group["lr"]):
+            raise ValueError("tensor lr requires capturable=True when foreach=True")
+        if any(torch.is_tensor(b) for b in betas):
+            raise ValueError("tensor betas require capturable=True when foreach=True")
+    return values
+
+
+def _is_muon_optimizer(optimizer):
+    return ((type(optimizer).__name__ == "MuonWithAuxAdamW" and hasattr(optimizer, "param_groups"))
+            or any("use_muon" in g for g in getattr(optimizer, "param_groups", ())))
+
+
+def _fused_scalar_keys(group, *, muon=False):
+    if muon:
+        keys = [k for k in ("lr", "eps", "weight_decay") if torch.is_tensor(group.get(k))]
+        if not group.get("use_muon") and any(torch.is_tensor(b) for b in group.get("betas", ())):
+            keys.append("betas")
+        return keys
+    if group.get("fused") is not True:
+        return ()
+    keys = [k for k in ("eps", "weight_decay") if torch.is_tensor(group[k]) and group[k].is_cuda]
+    if any(torch.is_tensor(b) and b.is_cuda for b in group["betas"]):
+        keys.append("betas")
+    return keys
+
+
+def _replay_scalars(optimizer, gi, group, keys):
+    owner, cached = getattr(optimizer, "_g65_fused_scalars", {}).get(gi, (None, {}))
+    if owner is not group or any(k not in cached for k in keys):
+        raise ValueError("fused CUDA scalars require eager optimizer preflight before replay")
+    return cached
+
+
+def _canonical_replay_scalar(raw, saved):
+    """Round only the host cache to the live dtype, without reading the live tensor."""
+    if not torch.is_tensor(raw):
+        return saved
+    # Shape-only dispatch has no live scalar to round to. Preserve the host
+    # arguments for abstract kernels without materializing symbolic values.
+    if isinstance(raw, torch._subclasses.FakeTensor) and raw.constant is None:
+        return saved
+    if not raw.is_floating_point():
+        if not float(saved).is_integer():
+            return None
+        saved = int(saved)
+        info = torch.iinfo(raw.dtype)
+        if not info.min <= saved <= info.max:
+            return None
+    # tolist on a 0-D CPU constant returns its Python number without dispatching
+    # a scalar read. Explicit CPU placement also works under a CUDA default device.
+    return float(torch.tensor(saved, dtype=raw.dtype, device="cpu").tolist())
+
+
+def _cache_fused_scalars(optimizer, gi, group, values, checks, *, muon=False):
+    keys = values.keys() if muon and not checks.graph else _fused_scalar_keys(group, muon=muon)
+    if not keys:
+        return
+    if not checks.graph:
+        optimizer._g65_fused_scalars[gi] = (group, {k: values[k] for k in keys})
+        return
+    cached = _replay_scalars(optimizer, gi, group, keys)
+    for key in keys:
+        pairs = zip(group[key], cached[key], strict=True) if key == "betas" else ((group[key], cached[key]),)
+        for raw, saved in pairs:
+            canonical = _canonical_replay_scalar(raw, saved)
+            if canonical is None:
+                valid = torch.zeros((), dtype=torch.bool, device=raw.device) if torch.is_tensor(raw) else False
+            elif torch.is_tensor(raw):
+                valid = raw.detach().reshape(()).double() == canonical
+            else:
+                valid = raw == canonical
+            checks.require(valid, f"stale fused {key}", replay_lr=key == "lr")
+
+
+def _refresh_fused_scalars(optimizer):
+    optimizer._g65_fused_scalars = {}
+    muon = _is_muon_optimizer(optimizer)
+    for gi, group in enumerate(optimizer.param_groups):
+        if muon or group.get("fused") is True:
+            try:
+                _validate_group_options(optimizer, gi, group, _OptimizerChecks(), adamw=not muon, muon=muon,
+                                        cache_only=True)
+            except (AttributeError, KeyError, OverflowError, RuntimeError, TypeError, ValueError):
+                # Leave malformed groups uncached for collective preflight.
+                continue
+
+
+def _on_load_state_dict(optimizer):
+    optimizer._g65_loaded_state_dict = True
+    _refresh_fused_scalars(optimizer)
+
+
+def _setup_fused_scalars(optimizer, *, refresh=False):
+    if not _is_muon_optimizer(optimizer) and not (
+            isinstance(optimizer, (torch.optim.Adam, torch.optim.AdamW))
+            and any(group.get("fused") is True for group in optimizer.param_groups)):
+        return
+    if (getattr(optimizer, "_g65_origin", {}).get("has_role_keys", True)
+            and not getattr(optimizer, "_g65_fused_scalars_hooked", False)
+            and hasattr(optimizer, "register_load_state_dict_post_hook")):
+        optimizer.register_load_state_dict_post_hook(_on_load_state_dict)
+        optimizer._g65_fused_scalars_hooked = True
+    if refresh:
+        _refresh_fused_scalars(optimizer)
+    elif not hasattr(optimizer, "_g65_fused_scalars"):
+        optimizer._g65_fused_scalars = {}
+
+
+def _step_optimizer(optimizer, graph, veto=None):
+    # Keep invalid counters away from native assertions and lossy fused
+    # increment/subtract. Only publish accepted counters to the original views.
+    adam_opt = isinstance(optimizer, (torch.optim.Adam, torch.optim.AdamW))
+    muon_opt = _is_muon_optimizer(optimizer)
+    swap = graph and (adam_opt or muon_opt)
+    if veto is None and not swap:
+        optimizer.step()
+        return
+    options, counters = [], []
+    try:
+        for gi, group in enumerate(getattr(optimizer, "param_groups", ())):
+            if swap:
+                keys = _fused_scalar_keys(group, muon=muon_opt)
+                if keys:
+                    cached = _replay_scalars(optimizer, gi, group, keys)
+                    options.append((group, {k: group[k] for k in keys}))
+                    for key in keys:
+                        if key == "betas":
+                            vals = tuple(_canonical_replay_scalar(raw, saved)
+                                         for raw, saved in zip(group[key], cached[key], strict=True))
+                            if any(v is None for v in vals):
+                                raise ValueError("stale fused betas")
+                            group[key] = vals
+                        else:
+                            val = _canonical_replay_scalar(group[key], cached[key])
+                            if val is None:
+                                raise ValueError(f"stale fused {key}")
+                            group[key] = val
+            if veto is not None:
+                for p in group["params"]:
+                    if p.grad is None:
+                        continue
+                    state = optimizer.state.get(p)
+                    step = state.get("step") if state else None
+                    if torch.is_tensor(step):
+                        counters.append((state, step))
+                        state["step"] = torch.where(veto.to(step.device), torch.zeros_like(step), step)
+        optimizer.step()
+        with torch.no_grad():
+            for state, step in counters:
+                updated = state["step"].to(step.dtype).reshape_as(step)
+                step.copy_(torch.where(veto.to(step.device), step, updated))
+    finally:
+        for state, step in counters:
+            state["step"] = step
+        for group, saved in options:
+            group.update(saved)
+
+
+def _validate_muon_options(group):
+    if not 0 <= _native_scalar(group["momentum"], "momentum") < 1:
+        raise ValueError("optimizer group momentum must be in [0, 1)")
+    if _native_scalar(group["rms_scale"], "rms_scale") < 0:
+        raise ValueError("optimizer group rms_scale must be nonnegative")
+    if not 0 <= _native_scalar(group.get("nesterov_alpha", 1.), "nesterov_alpha") <= 1e150:
+        raise ValueError("optimizer group nesterov_alpha must be in [0, 1e150]")
+    for name, minimum in (("ns_steps", 1), ("mup_d_ref", 0)):
+        value = _native_scalar(group.get(name, 768), name)
+        if not value.is_integer() or value < minimum:
+            raise ValueError(f"optimizer group {name} must be an integer >= {minimum}")
+    muon = _load_native_muon()
+    muon.normalize_ns_precond(group.get("ns_precond"))
+    muon.normalize_muon_scale_mode(group.get("scale_mode"))
+
+
+def _adamw_foreach(group):
+    from torch.optim.optimizer import _default_to_fused_or_foreach
+
+    if group.get("foreach") is not None or group.get("fused") is not None:
+        return bool(group.get("foreach"))
+    if torch.is_tensor(group["lr"]) and not group.get("capturable"):
+        return False
+    return _default_to_fused_or_foreach(group["params"], group.get("differentiable", False),
+                                        use_fused=False)[1]
+
+
+def _validate_adamw_scalar_shape(group, name, value, checks, foreach):
+    tensor = group[name]
+    if not torch.is_tensor(tensor) or not tensor.ndim:
+        return
+    # Fused takes scalar arguments. Foreach skips zero decay before calling
+    # _foreach_mul_. Single-tensor operations broadcast into each parameter.
+    if group.get("fused"):
+        raise ValueError(f"fused AdamW requires scalar {name}")
+    if foreach or any(tensor.ndim > p.ndim + (name == "eps" and p.is_complex()) for p in group["params"]):
+        if name != "weight_decay" or not checks.valid(value == 0):
+            raise ValueError(f"AdamW requires scalar {name} for this group")
+
+
+_MAX_EXACT_OFFSETS = 262_144
+
+
+def _is_dense_non_overlapping(tensor):
+    if tensor.numel() <= 1:
+        return True
+    expected = 1
+    for stride, size in sorted((st, n) for n, st in zip(tensor.shape, tensor.stride()) if n > 1):
+        if stride != expected:
+            return False
+        expected *= size
+    return True
+
+
+def _same_effective_strides(a, b):
+    return a.shape == b.shape and all(a.stride(i) == b.stride(i) for i, n in enumerate(a.shape) if n > 1)
+
+
+def _element_offsets(tensor):
+    # Measure from the lowest address, reversing any negative-stride axis.
+    offsets = torch.zeros(1, dtype=torch.int64, device="cpu")
+    for n, st in zip(tensor.shape, tensor.stride()):
+        if n > 1:
+            axis = torch.arange(n, dtype=torch.int64, device="cpu") * abs(st)
+            offsets = (offsets[:, None] + axis).flatten()
+    return offsets
+
+
+def _has_internal_overlap(tensor):
+    if _is_dense_non_overlapping(tensor):
+        return False
+    dims = sorted((abs(st), n) for n, st in zip(tensor.shape, tensor.stride()) if n > 1)
+    if dims[0][0] == 0:
+        return True
+    span = 1
+    for stride, size in dims:
+        if stride < span:
+            break
+        span += (size - 1) * stride
+    else:
+        return False
+    if len(dims) == 2:
+        (st0, n0), (st1, n1) = dims
+        # Smallest nonzero index differences giving the same offset.
+        divisor = math.gcd(st0, st1)
+        return st1 // divisor < n0 and st0 // divisor < n1
+    if tensor.numel() > _MAX_EXACT_OFFSETS:
+        return True
+    # Even under FakeTensorMode these offsets are concrete CPU metadata.
+    from torch._subclasses.fake_tensor import unset_fake_temporarily
+    with unset_fake_temporarily():
+        return torch.unique(_element_offsets(tensor)).numel() < tensor.numel()
+
+
+def _record_optimizer_storage(checks, tensor, *, active=True, mutable=False):
+    if mutable:
+        if not torch.is_tensor(tensor) or tensor.layout != torch.strided or tensor.is_inference():
+            raise ValueError("optimizer step and moments must be writable and strided")
+        if tensor.is_neg() or tensor.is_conj():
+            raise ValueError("optimizer writable storage must not use lazy neg/conj views")
+        if _has_internal_overlap(tensor):
+            raise ValueError("internally overlapping optimizer state storage")
+    if not tensor.numel():
+        return
+    elem = tensor.element_size()
+    device = tensor.device
+    if hasattr(tensor, "fake_mode"):
+        # FakeTensor has storage identity and offsets but no physical address.
+        device = (device, tensor.untyped_storage()._cdata)
+        base = tensor.storage_offset() * elem
+    else:
+        base = tensor.data_ptr()
+    lo = hi = 0
+    for size, stride in zip(tensor.shape, tensor.stride()):
+        offset = (size - 1) * stride
+        lo += min(0, offset)
+        hi += max(0, offset)
+    spans = checks.active_spans if active else checks.inactive_spans
+    spans.setdefault(device, []).append((base + lo * elem, base + (hi + 1) * elem, tensor))
+
+
+def _optimizer_bytes_overlap(start_a, a, start_b, b):
+    """Resolve intersecting bounding spans without reading parameter data."""
+    if _is_dense_non_overlapping(a) and _is_dense_non_overlapping(b):
+        return True
+    width_a, width_b = a.element_size(), b.element_size()
+    divisor = math.gcd(*(abs(st) * t.element_size() for t in (a, b)
+                         for n, st in zip(t.shape, t.stride()) if n > 1 and st))
+    if divisor:
+        # Rotate both residue intervals so A starts at zero. B must fit
+        # entirely in the gap after A, without wrapping through zero.
+        delta = (start_b - start_a) % divisor
+        if width_a <= delta and delta + width_b <= divisor:
+            return False
+    if any(t.numel() > _MAX_EXACT_OFFSETS or hasattr(t, "fake_mode") for t in (a, b)):
+        return True
+    starts_a = _element_offsets(a).sort().values * width_a + start_a
+    starts_b = _element_offsets(b) * width_b + start_b
+    # For each B element, count A starts strictly inside (B - width_a, B + width_b).
+    lower = torch.searchsorted(starts_a, starts_b - width_a, right=True)
+    upper = torch.searchsorted(starts_a, starts_b + width_b)
+    return not torch.equal(lower, upper)
+
+
+def _validate_optimizer_storage(checks):
+    for device, active in checks.active_spans.items():
+        intervals = [(start, end, True, t) for start, end, t in active]
+        intervals.extend((start, end, False, t) for start, end, t in checks.inactive_spans.get(device, ()))
+        intervals.sort(key=lambda row: row[0])
+        open_active, open_inactive = {}, {}
+        expiry = []
+        for index, (start, end, is_active, tensor) in enumerate(intervals):
+            while expiry and expiry[0][0] <= start:
+                _, old, opened = heapq.heappop(expiry)
+                del opened[old]
+            candidates = open_active.values()
+            if is_active:
+                candidates = itertools.chain(candidates, open_inactive.values())
+            for other_start, other in candidates:
+                if _optimizer_bytes_overlap(start, tensor, other_start, other):
+                    raise ValueError("overlapping optimizer state storage")
+            opened = open_active if is_active else open_inactive
+            opened[index] = (start, tensor)
+            heapq.heappush(expiry, (end, index, opened))
+
+
+def _validate_optimizer_step(step, p, checks, *, muon_opt, multi_tensor, fused=False):
+    if (not torch.is_tensor(step) or step.numel() != 1 or step.layout != torch.strided
+            or step.is_complex() or step.dtype == torch.bool or step.is_inference()):
+        raise ValueError("optimizer state step must be a writable real scalar tensor")
+    if multi_tensor and step.dtype not in (p.dtype, torch.float32, torch.float64):
+        raise ValueError("unsupported multi-tensor AdamW step dtype")
+    if step.device.type not in ("cpu", p.device.type):
+        raise ValueError("invalid optimizer step device")
+    fp32_backend = fused or muon_opt
+    if step.is_floating_point():
+        safe = {torch.float16: 2047., torch.bfloat16: 255., torch.float32: 16777215.,
+                torch.float64: float((1 << 53) - 1)}.get(step.dtype)
+        if safe is None:
+            raise ValueError("unsupported optimizer step dtype")
+        if fp32_backend:
+            safe = min(safe, 16777215.)
+        valid = torch.isfinite(step) & (step >= 0) & (step <= safe) & (step == torch.trunc(step))
+    else:
+        safe = torch.iinfo(step.dtype).max - 1
+        if fp32_backend:
+            safe = min(safe, (1 << 24) - 1)
+        valid = (step >= 0) & (step <= safe)
+    checks.require(valid, "invalid optimizer step counter")
+
+
+_NORM_DTYPES = (torch.float16, torch.bfloat16, torch.float32, torch.float64, torch.complex64, torch.complex128)
+
+
+def _record_optimizer_gradient(checks, p):
+    grad = p.grad
+    if grad is not None:
+        if (grad.layout != torch.strided or grad.is_sparse or grad.is_inference()
+                or grad.shape != p.shape or grad.device != p.device
+                or grad.dtype != p.dtype or grad.dtype not in _NORM_DTYPES
+                or grad.is_neg() or grad.is_conj()):
+            raise ValueError("optimizer requires writable dense gradients matching their parameters")
+        _record_optimizer_storage(checks, grad, active=True, mutable=True)
+
+
+def _record_optimizer_options(checks, group):
+    seen = set()
+
+    def record(value):
+        if torch.is_tensor(value):
+            if value.layout != torch.strided:
+                raise ValueError("optimizer tensor options must be strided")
+            _record_optimizer_storage(checks, value, active=False)
+        elif (isinstance(value, (Mapping, Sequence)) and not isinstance(value, (str, bytes))
+              and id(value) not in seen):
+            seen.add(id(value))
+            for item in value.values() if isinstance(value, Mapping) else value:
+                record(item)
+
+    for key, value in group.items():
+        if key not in ("params", "param_names"):
+            record(value)
+
+
+def _valid_optimizer_moment(moment, name):
+    # Adam updates the two components of complex tensors independently.
+    components = (moment.real, moment.imag) if moment.is_complex() else (moment,)
+    valid = torch.isfinite(components[0]).all()
+    if len(components) == 2:
+        valid = valid & torch.isfinite(components[1]).all()
+    if name in ("exp_avg_sq", "max_exp_avg_sq"):
+        for component in components:
+            valid = valid & (component >= 0).all()
+    return valid
+
+
+def _validate_optimizer_state(optimizer, group, checks, *, seen_states, matrix, native_adamw, muon_opt,
+                              foreach, group_lr):
+    from torch.optim.optimizer import _device_dtype_check_for_fused, _get_capturable_supported_devices
+
+    sgd_opt = isinstance(optimizer, torch.optim.SGD)
+    uses_device_predicate = _load_native_muon()._uses_device_predicate if muon_opt and not matrix else None
+    lr_nonzero = True if torch.is_tensor(group_lr) else group_lr != 0.
+    fused_momentum = sgd_opt and group.get("fused") is True and group["momentum"] != 0
+    initialized = None
+    moments = ("momentum_buffer",) if matrix else ("exp_avg", "exp_avg_sq")
+    if not matrix and group.get("amsgrad"):
+        moments += ("max_exp_avg_sq",)
+    for p in group["params"]:
+        _record_optimizer_gradient(checks, p)
+        grad = p.grad
+        # DDP train_step votes before gradients are populated, whereas
+        # finish_step already knows which parameters participate.
+        if muon_opt and not p.is_floating_point():
+            raise ValueError("Muon requires real floating-point parameters")
+        if matrix:
+            if not p.numel() or not (p.ndim == 2 or (p.ndim == 4 and p.shape[2:] == (1, 1))):
+                raise ValueError("Muon parameter must be nonempty and 2D or 1x1 Conv2d")
+            if grad is not None and grad.dtype == torch.float64:
+                checks.require(~(grad.isfinite() & (grad.abs() > torch.finfo(torch.float32).max)).any(),
+                               "FP64 gradient exceeds FP32 momentum_buffer range")
+        if p.layout != torch.strided:
+            raise ValueError("optimizer requires dense parameters")
+        active = grad is not None or (checks.before_backward and p.requires_grad)
+        has_state = p in optimizer.state
+        if active and not has_state and (native_adamw or muon_opt or (sgd_opt and group["momentum"] != 0)):
+            if type(optimizer.state) is not defaultdict or optimizer.state.default_factory is not dict:
+                raise ValueError("optimizer.state must be defaultdict(dict) to initialize missing active parameters")
+        state = optimizer.state[p] if has_state else None
+        if has_state:
+            # Distinct mapping wrappers can share a writable backing store.
+            if type(state) is not dict:
+                raise ValueError("optimizer parameter state must be a mutable mapping of type dict")
+            if id(state) in seen_states:
+                raise ValueError("shared optimizer parameter state container across parameters")
+            seen_states.add(id(state))
+        muon_fused = (active and uses_device_predicate is not None and bool(getattr(optimizer, "fused_adamw", False))
+                      and not bool(group.get("cautious", False)) and bool(uses_device_predicate(p.device))
+                      and lr_nonzero)
+        fused = (active and not matrix and bool(group.get("fused"))) or muon_fused
+        if fused:
+            try:
+                _device_dtype_check_for_fused(p)
+            except RuntimeError as exc:
+                raise ValueError(str(exc)) from exc
+            if not _is_dense_non_overlapping(p):
+                raise ValueError("fused optimizer requires dense non-overlapping parameter layout")
+            if grad is not None and (grad.dtype != p.dtype or grad.device != p.device
+                                     or not _is_dense_non_overlapping(grad) or not _same_effective_strides(grad, p)):
+                raise ValueError("fused optimizer requires matching dense non-overlapping gradient layout")
+        _record_optimizer_storage(checks, p, active=active, mutable=active)
+        if active and sgd_opt and state and (group["momentum"] != 0 or "momentum_buffer" in state):
+            buf = state.get("momentum_buffer")
+            if (not torch.is_tensor(buf) or buf.layout != torch.strided or buf.shape != p.shape
+                    or buf.device != p.device or buf.dtype != p.dtype):
+                raise ValueError("missing or invalid SGD momentum_buffer")
+            checks.require(_valid_optimizer_moment(buf, "momentum_buffer"), "nonfinite SGD momentum_buffer")
+        if active and fused_momentum:
+            present = has_state and "momentum_buffer" in state
+            if initialized is not None and present != initialized:
+                raise ValueError("fused SGD requires momentum_buffer on all or none of the active parameters in a group")
+            initialized = present
+        if not active or (not native_adamw and not muon_opt):
+            for name, value in (state or {}).items():
+                if not torch.is_tensor(value):
+                    continue
+                if fused and (not sgd_opt or name == "momentum_buffer"):
+                    match_param = name != "step" or (value.shape == p.shape and value.numel() > 1)
+                    if (not _is_dense_non_overlapping(value)
+                            or match_param and (value.device != p.device or not _same_effective_strides(value, p))):
+                        raise ValueError(f"fused optimizer requires matching dense non-overlapping {name} layout")
+                _record_optimizer_storage(checks, value, active=active, mutable=active)
+            continue
+        capturable = native_adamw and group.get("capturable") and not group.get("fused")
+        if capturable and p.device.type not in _get_capturable_supported_devices():
+            raise ValueError("unsupported device for capturable AdamW")
+        if not state:
+            continue
+        multi_tensor = native_adamw and (foreach or group.get("fused"))
+        for name in moments:
+            moment = state.get(name)
+            # Only Muon matrix momentum is converted to FP32 before use.
+            match_dtype = not matrix
+            if (not torch.is_tensor(moment) or moment.layout != torch.strided or moment.shape != p.shape
+                    or moment.device != p.device or moment.is_inference()
+                    or not (moment.is_floating_point() or (native_adamw and p.is_complex() and moment.dtype == p.dtype))
+                    or (match_dtype and moment.dtype != p.dtype)):
+                raise ValueError(f"missing or invalid optimizer state {name}")
+            valid = _valid_optimizer_moment(moment, name)
+            if matrix:
+                checks.require(valid, "nonfinite Muon momentum_buffer")
+                if moment.dtype == torch.float64:
+                    checks.require((moment.abs() <= torch.finfo(torch.float32).max).all(),
+                                   "FP64 Muon momentum_buffer exceeds FP32 range")
+            else:
+                checks.require(valid, f"invalid numerical values in optimizer state {name}")
+            if fused and (not _is_dense_non_overlapping(moment) or not _same_effective_strides(moment, p)):
+                raise ValueError(f"fused AdamW requires matching dense non-overlapping {name} layout")
+        for name in ("step", "exp_avg", "exp_avg_sq", "max_exp_avg_sq", "momentum_buffer"):
+            if name in state:
+                _record_optimizer_storage(checks, state[name], mutable=True)
+        if not matrix:
+            step = state.get("step")
+            _validate_optimizer_step(step, p, checks, muon_opt=muon_opt, multi_tensor=multi_tensor,
+                                     fused=fused)
+            if group.get("differentiable") and step.requires_grad:
+                raise ValueError("differentiable AdamW does not support step.requires_grad")
+            if capturable and step.device.type != p.device.type:
+                raise ValueError("capturable AdamW requires step on the parameter device")
+
+
+def _validate_sgd_options(group):
+    for name in ("lr", "momentum", "dampening", "weight_decay", "nesterov", "maximize",
+                 "foreach", "differentiable", "fused"):
+        if name not in group:
+            raise ValueError(f"missing required optimizer group {name}")
+    for name in ("nesterov", "maximize", "differentiable", "foreach", "fused"):
+        if name in ("foreach", "fused") and group[name] is None:
+            continue
+        if type(group[name]) is not bool:
+            raise ValueError(f"optimizer group {name} must be bool")
+    if sum(bool(group[name]) for name in ("fused", "foreach", "differentiable")) > 1:
+        raise ValueError("SGD fused, foreach and differentiable are mutually exclusive")
+
+    def scalar(name):
+        value = group[name]
+        # Native SGD takes host scalars. Keep the original tensor in the group
+        # so the storage check can still detect aliases with mutable gradients.
+        if (torch.is_tensor(value) and not value.is_cuda and value.device.type == "cpu"
+                and value.ndim == 0 and value.layout == torch.strided and not _unsafe_scalar_tensor(value)):
+            value = value.detach().item()
+        return _native_scalar(value, name)
+
+    momentum = scalar("momentum")
+    dampening = scalar("dampening")
+    if momentum < 0 or scalar("weight_decay") < 0:
+        raise ValueError("SGD momentum and weight_decay must be nonnegative")
+    if group["nesterov"] and (momentum <= 0 or dampening != 0):
+        raise ValueError("SGD nesterov requires positive momentum and zero dampening")
+
+
+def _validate_group_options(optimizer, gi, group, checks, *, adamw, muon, cache_only=False):
+    if muon:
+        for name in ("cautious", "use_muon", "nesterov", "is_new_module", "is_backbone", "is_projector"):
+            if name in group and type(group[name]) is not bool:
+                raise ValueError(f"optimizer group {name} must be bool")
+        if type(getattr(optimizer, "fused_adamw", False)) is not bool:
+            raise ValueError("optimizer fused_adamw must be bool")
+    matrix = muon and group.get("use_muon", False)
+    required = ("lr", "weight_decay", "eps") + (("momentum", "ns_steps", "rms_scale") if matrix else ("betas",))
+    if adamw:
+        required += ("amsgrad", "maximize", "foreach", "capturable", "differentiable", "fused")
+        # AdamW versions inheriting Adam.step also index this option.
+        if "decoupled_weight_decay" in optimizer.defaults:
+            required += ("decoupled_weight_decay",)
+    for name in required:
+        if name not in group:
+            raise ValueError(f"missing required optimizer group {name}")
+    foreach = adamw and _adamw_foreach(group)
+    values = {"lr": checks.rate(group["lr"], "lr")}
+    if not cache_only:
+        for name in ("base_lr", "initial_lr"):
+            if name in group:
+                checks.rate(group[name], name)
+    for name in ("weight_decay", "eps"):
+        value = values[name] = checks.scalar(group[name], name)
+        positive = muon and name == "eps"
+        if not checks.valid(value > 0 if positive else value >= 0):
+            raise ValueError(f"optimizer group {name} must be {'positive' if positive else 'nonnegative'}")
+        if adamw:
+            if (name == "weight_decay" and not isinstance(optimizer, torch.optim.AdamW)
+                    and torch.is_tensor(group[name]) and group[name].ndim):
+                raise ValueError("Adam requires scalar weight_decay")
+            _validate_adamw_scalar_shape(group, name, value, checks, foreach)
+    if matrix:
+        _validate_muon_options(group)
+    else:
+        values["betas"] = _validate_adamw_options(group, checks, native_adamw=adamw)
+    if adamw or muon:
+        _cache_fused_scalars(optimizer, gi, group, values, checks, muon=muon)
+    return matrix, foreach, values["lr"]
+
+
+def _validate_optimizer_groups(optimizer, groups, checks, *, model_params=None, readonly_params=()):
+    if optimizer is not None and type(getattr(optimizer, "state", None)) not in (dict, defaultdict):
+        raise ValueError("invalid optimizer state mapping")
+    visited = set()
+    seen_states = set()
+    adam_opt = isinstance(optimizer, (torch.optim.Adam, torch.optim.AdamW))
+    sgd_opt = isinstance(optimizer, torch.optim.SGD)
+    checks.active_spans.clear()
+    checks.inactive_spans.clear()
+    muon = _is_muon_optimizer(optimizer)
+    bound_respect = _optimizer_config(optimizer, "respect_param_lr_scale")
+    if bound_respect is not None and type(bound_respect) is not bool:
+        raise ValueError("bound respect_param_lr_scale must be bool")
+    bound_bb = _optimizer_config(optimizer, "backbone_lr_scale")
+    if bound_bb is not None:
+        bound_bb = _ablation_scalar(bound_bb, "backbone_lr_scale", positive=True)
+    if (adam_opt or muon) and not checks.graph:
+        _setup_fused_scalars(optimizer)
+    require_respect = getattr(optimizer, "_g65_require_respect_stamp", bound_respect is not None)
+    # Legacy checkpoints omit the backbone stamp throughout. Reject partial loss.
+    require_bb = (getattr(optimizer, "_g65_require_backbone_stamp", False)
+                  and any("_g65_backbone_lr_scale" in g for g in groups))
+    for gi, group in enumerate(groups):
+        respect = group.get("_g65_respect_param_lr_scale")
+        if "_g65_respect_param_lr_scale" in group:
+            if type(respect) is not bool or bound_respect is not None and respect is not bound_respect:
+                raise ValueError("invalid optimizer respect_param_lr_scale")
+        elif require_respect and "use_muon" in group:
+            raise ValueError("missing optimizer respect_param_lr_scale")
+        if require_bb and "_g65_backbone_lr_scale" not in group:
+            raise ValueError("missing optimizer backbone_lr_scale")
+        if muon and "_g65_backbone_lr_scale" in group:
+            bb_scale = _ablation_scalar(group["_g65_backbone_lr_scale"], "backbone_lr_scale", positive=True)
+            if bound_bb is not None and bb_scale != bound_bb:
+                raise ValueError("invalid optimizer backbone_lr_scale")
+        if not adam_opt and not muon:
+            if sgd_opt:
+                _validate_sgd_options(group)
+            elif group.get("fused") is not None and type(group["fused"]) is not bool:
+                raise ValueError("optimizer group fused must be bool")
+            for name in ("lr", "base_lr", "initial_lr"):
+                if name in group:
+                    checks.rate(group[name], name)
+            matrix = foreach = False
+            group_lr = group.get("lr")
+        else:
+            matrix, foreach, group_lr = _validate_group_options(
+                optimizer, gi, group, checks, adamw=adam_opt, muon=muon)
+        _record_optimizer_options(checks, group)
+        visited.update(id(p) for p in group["params"])
+        _validate_optimizer_state(optimizer, group, checks, seen_states=seen_states, matrix=matrix,
+                                  native_adamw=adam_opt, muon_opt=muon, foreach=foreach, group_lr=group_lr)
+    if model_params is not None:
+        for p in model_params:
+            if id(p) not in visited:
+                visited.add(id(p))
+                _record_optimizer_storage(checks, p, active=False)
+                _record_optimizer_gradient(checks, p)
+    for p in readonly_params:
+        if id(p) not in visited:
+            _record_optimizer_storage(checks, p, active=False)
+    _validate_optimizer_storage(checks)
+
+
+def _peer_params(group, ablation_ids, bound_respect):
+    respect = bound_respect if bound_respect is not None else group.get("_g65_respect_param_lr_scale", True)
+    if "use_muon" in group:
+        return (p for p in group["params"] if id(p) not in ablation_ids and _muon_param_scale(p, respect) == 1.)
+    return (p for p in group["params"] if id(p) not in ablation_ids and getattr(p, "_muon_lr_scale", 1.) == 1.
+            and getattr(p, "_lr_scale", 1.) == 1.)
+
+
+def _distinct_backbone(group, bound_backbone):
+    # Only a known unit multiplier permits unseparated backbone parameters as base peers.
+    return bool(group.get("is_backbone")) or ("use_muon" in group and bound_backbone != 1.)
+
+
+def _unscaled_peer(group, ablation_ids, *, bound_respect=None, backbone_ids=(), bound_backbone=None):
+    # Native Muon merges parameters by multiplier, even across backbone and ablation roles.
+    distinct = _distinct_backbone(group, bound_backbone) and not group.get("is_new_module")
+    return (not group.get("is_projector") and not group.get("is_backbone")
+            and any(not distinct or id(p) not in backbone_ids
+                    for p in _peer_params(group, ablation_ids, bound_respect)))
+
+
+def _backbone_peer(group, ablation_ids, backbone_ids, *, bound_respect=None, bound_backbone=None):
+    return (not group.get("is_projector") and not group.get("is_new_module")
+            and _distinct_backbone(group, bound_backbone)
+            and any(id(p) in backbone_ids for p in _peer_params(group, ablation_ids, bound_respect)))
+
+
+def _same_rate_metadata(a, b):
+    return all((name in a) == (name in b) for name in ("base_lr", "initial_lr"))
+
+
+def _muon_peer_families(peers):
+    base_aux = [g for g in peers if not g.get("use_muon") and not g.get("is_new_module")]
+    new_aux = [g for g in peers if not g.get("use_muon") and g.get("is_new_module")]
+    base_matrix = [g for g in peers if g.get("use_muon") and not g.get("is_new_module")]
+    new_matrix = [g for g in peers if g.get("use_muon") and g.get("is_new_module")]
+    return base_aux, new_aux, base_matrix, new_matrix
+
+
+def _muon_param_scale(p, respect):
+    attr = "_muon_lr_scale"
+    if respect and not hasattr(p, attr):
+        attr = "_lr_scale"
+    return _ablation_scalar(getattr(p, attr, 1.), attr, positive=True)
+
+
+def _param_lr_hint(p):
+    if hasattr(p, "_muon_lr_scale"):
+        return None
+    return _ablation_scalar(getattr(p, "_lr_scale", 1.), "_lr_scale", positive=True)
+
+
+def _infer_respect_param_lr_scale(groups, initial, ablation_ids, backbone_ids, bound_bb, *, new_scale=None,
+                                  check_separation=True, initial_wds=None):
+    """Recover native hint handling from destination buckets and construction peaks only."""
+    evidence = set()
+    refs = defaultdict(set)
+    hinted = []
+    unscaled_keys, hinted_keys = set(), set()
+    unscaled_unknown, hinted_unknown = set(), set()
+    error = "inconsistent optimizer respect_param_lr_scale"
+    for index, group in enumerate(groups):
+        if group.get("is_projector"):
+            continue
+        new = bool(group.get("is_new_module"))
+        marked = bool(group.get("is_backbone"))
+        if not new and backbone_ids is None and bound_bb != 1. and not marked:
+            continue
+        family = bool(group.get("use_muon")), new
+        peak = None if initial is None else initial[index]
+        reference = (not marked and peak is not None and peak > 0
+                     and not any(id(p) in ablation_ids for p in group["params"]))
+        buckets = defaultdict(lambda: (set(), set()))
+        for p in group["params"]:
+            if id(p) in ablation_ids:
+                continue
+            in_bb = not new and backbone_ids is not None and id(p) in backbone_ids
+            hints, explicit = buckets[in_bb]
+            hint = _param_lr_hint(p)
+            if hint is None:
+                explicit.add(_muon_param_scale(p, False))
+            else:
+                hints.add(hint)
+            if reference and (not in_bb or bound_bb == 1.):
+                if hint in (None, 1.):
+                    refs[family].add(peak / _muon_param_scale(p, False))
+                else:
+                    hinted.append((family, peak, hint))
+        # With zero peaks, native grouping itself distinguishes a separated
+        # hint from an ordinary bucket. Never read tensor decay during replay.
+        wd = initial_wds[index] if initial_wds is not None else _initial_weight_decay(group, allow_device=False)
+        if not marked and set(buckets) == {False} and not any(id(p) in ablation_ids for p in group["params"]):
+            hints, explicit = buckets[False]
+            if not explicit and len(hints) == 1:
+                if isinstance(wd, Real) and not isinstance(wd, bool):
+                    keys = unscaled_keys if 1. in hints else hinted_keys
+                    keys.add((*family, marked, float(wd)))
+                else:
+                    unknown = unscaled_unknown if 1. in hints else hinted_unknown
+                    unknown.add((*family, marked))
+        for hints, explicit in buckets.values():
+            if len(hints) > 1:
+                evidence.add(False)
+            for scale in explicit:
+                for hint in hints:
+                    if scale == 1.:
+                        if hint != 1.:
+                            evidence.add(False)
+                    elif math.isclose(scale, hint, rel_tol=1e-6):
+                        evidence.add(True)
+                    elif hint != 1.:
+                        raise ValueError(error)
+    for (matrix, new), peak, hint in hinted:
+        bases = refs[matrix, new]
+        if not bases and new_scale is not None:
+            bases = {r * new_scale if new else r / new_scale for r in refs[matrix, not new]}
+        for base in bases:
+            ratio = peak / base
+            if math.isclose(ratio, hint, rel_tol=1e-5):
+                evidence.add(True)
+            elif math.isclose(ratio, 1., rel_tol=1e-5):
+                evidence.add(False)
+            else:
+                raise ValueError(error)
+    if check_separation and not evidence:
+        unscaled_families = {k[:3] for k in unscaled_keys} | unscaled_unknown
+        hinted_families = {k[:3] for k in hinted_keys} | hinted_unknown
+        if (unscaled_keys & hinted_keys or unscaled_unknown & hinted_families
+                or hinted_unknown & unscaled_families):
+            evidence.add(True)
+    if len(evidence) > 1:
+        raise ValueError(error)
+    return next(iter(evidence), None)
+
+
+def _infer_new_scale(groups, initial, ablation_ids, backbone_ids, respect, bound_bb, *, ablation_scales=None):
+    """Recover role ratios from destination peaks, never from checkpoint rates."""
+    if initial is None or not any(g.get("is_new_module") for g in groups):
+        return None
+    # A singleton base bucket can consist entirely of unmarked backbone parameters.
+    if backbone_ids is None and bound_bb != 1. and not any(g.get("is_backbone") for g in groups):
+        return None
+    peaks = defaultdict(set)
+    for group, peak in zip(groups, initial, strict=True):
+        if peak is None or peak <= 0 or group.get("is_projector") or group.get("is_backbone"):
+            continue
+        new = bool(group.get("is_new_module"))
+        ablation = any(id(p) in ablation_ids for p in group["params"])
+        if ablation and (not new or ablation_scales is None or "_g65_source_group_id" in group
+                         or "_g65_ablation_kind" in group):
+            continue
+        scales = []
+        for p in group["params"]:
+            if ablation and id(p) in ablation_scales:
+                scales.append(ablation_scales[id(p)])
+                continue
+            if respect is None and _param_lr_hint(p) not in (None, 1.):
+                continue
+            scale = _muon_param_scale(p, bool(respect))
+            if not new and backbone_ids is not None and id(p) in backbone_ids:
+                if bound_bb is None:
+                    continue
+                scale *= bound_bb
+            scales.append(scale)
+        if scales and scales[0] > 0 and all(math.isclose(scales[0], s, rel_tol=1e-6) for s in scales):
+            peaks[bool(group.get("use_muon")), new].add(peak / scales[0])
+    scale = None
+    for matrix in (False, True):
+        bases, news = peaks[matrix, False], peaks[matrix, True]
+        if not bases or not news:
+            continue
+        # Binding has no model names to distinguish an unmarked backbone.
+        # Defer ambiguous families until bridge validation has those names.
+        if backbone_ids is None and len(bases) > 1:
+            continue
+        for base in bases:
+            for new in news:
+                ratio = _ablation_scalar(new / base, "new_module_lr_scale", positive=True)
+                if scale is not None and not math.isclose(scale, ratio, rel_tol=1e-6):
+                    raise ValueError("inconsistent optimizer new_module_lr_scale")
+                scale = ratio
+    return scale
+
+
+def _zero_rates(groups, checks):
+    return all(checks.valid(checks.rate(group[k], k) == 0)
+               for group in groups for k in ("lr", "base_lr", "initial_lr") if k in group)
+
+
+def _validate_all_new_rates(groups, initial, checks):
+    return _validate_anchored_rates(groups, initial, checks, only_new=True)
+
+
+def _validate_anchored_rates(groups, initial, checks, *, only_new=False):
+    # With no ordinary reference, a common multiplier error preserves every
+    # group ratio. Anchor peaks to the destination, allowing a paused schedule.
+    ref = None
+    for group, peak in zip(groups, initial, strict=True):
+        if only_new and not group.get("is_new_module"):
+            continue
+        if peak is None or peak <= 0:
+            if not _zero_rates([group], checks):
+                return False
+            continue
+        limit = peak
+        for key in ("base_lr", "initial_lr"):
+            if key not in group:
+                continue
+            value = checks.rate(group[key], key)
+            if torch.is_tensor(value):
+                checks.valid((value == 0) | torch.isclose(value, torch.full_like(value, peak), rtol=1e-5, atol=0.))
+            elif value != 0 and not checks.matches(value, peak, exact_equal=False):
+                return False
+            if key == "base_lr":
+                limit = value
+        # checks.rate already requires nonnegative rates, so a zero limit
+        # allows only a zero live rate.
+        if not checks.valid(checks.rate(group["lr"], "lr") <= limit * (1. + 1e-5)):
+            return False
+        if ref is None:
+            ref, ref_peak = group, peak
+        elif not _rates_match(group, ref, peak, checks, factor=ref_peak):
+            return False
+    return True
+
+
+def _validate_tagged_ablation_members(group, live):
+    tagged = "_g65_source_group_id" in group or "_g65_ablation_kind" in group
+    if tagged and any(p not in live or group.get("_g65_ablation_kind", live[p][0]) != live[p][0]
+                      for p in group["params"]):
+        raise ValueError("stale freeze or sink lr_scale, rebuild the optimizer after checkpoint load")
+    return tagged
+
+
+def _validate_mixed_muon_bucket(group, ablation, live, checks, respect, backbone_ids, bound_bb):
+    if _validate_tagged_ablation_members(group, live):
+        return
+    scales = {live[p][1] for p in ablation if p.requires_grad}
+    if not scales:
+        return
+    error = "stale freeze or sink lr_scale, rebuild the optimizer after checkpoint load"
+    if len(scales) != 1:
+        raise ValueError(error)
+    ab_scale, = scales
+    for p in group["params"]:
+        if p in live:
+            continue
+        backbone = not group.get("is_new_module") and id(p) in backbone_ids
+        if ((respect is None and _param_lr_hint(p) not in (None, 1.)) or (backbone and bound_bb is None)):
+            if not _zero_rates([group], checks):
+                raise ValueError(error)
+            continue
+        scale = _muon_param_scale(p, bool(respect)) * (bound_bb if backbone else 1.)
+        if not math.isclose(scale, ab_scale, rel_tol=1e-6):
+            raise ValueError(error)
+
+
+def _validate_muon_new_module_roles(optimizer, groups, peers, checks, *, ablation_ids=(), respect=None,
+                                    inferred_new=None, backbone_ids=(), bound_bb=None, snapshots=None):
+    origin = getattr(optimizer, "_g65_origin", {})
+    if origin.get("invalidated"):
+        return False
+    base_aux, new_aux, base_matrix, new_matrix = _muon_peer_families(peers)
+    # Hand-built Aux groups without module roles can have independent warmups.
+    if not ablation_ids and not origin.get("has_role_keys", any("is_new_module" in g for g in groups)):
+        base_aux = []
+    for family in (base_aux, base_matrix, new_matrix, new_aux):
+        if not all(_rates_match(g, family[0], 1., checks) for g in family[1:]):
+            return False
+    native = origin.get("native_new_module_lr_scale")
+    for group in groups:
+        matrix = bool(group.get("use_muon"))
+        if group.get("is_new_module") and not (base_matrix if matrix else base_aux):
+            if native is None and (origin.get("matched_build") is None
+                                   or matrix in origin.get("ambiguous_families", ())):
+                return False
+    initial, conflict = _resolved_initial_lrs(_initial_snapshots(optimizer) if snapshots is None else snapshots)
+    if conflict:
+        return False
+    rates = {} if initial is None else {id(g): r for g, r in zip(groups, initial, strict=True)}
+    bound = _optimizer_config(optimizer, "new_module_lr_scale") or native or inferred_new
+    if (bound is None and base_matrix and new_matrix
+            and (initial is None or all((rates[id(g)] or 0.) > 0 for g in (base_matrix[0], new_matrix[0])))):
+        bound, _, _ = _muon_new_multiplier(peers, checks, new_aux + base_aux, has_bound=False)
+        if bound is None:
+            return False
+
+    if not base_aux and not base_matrix:
+        if initial is not None and not _validate_all_new_rates(groups, initial, checks):
+            return False
+    else:
+        for new, base, other_base in ((new_aux, base_aux, base_matrix), (new_matrix, base_matrix, base_aux)):
+            if not new:
+                continue
+            if base:
+                if bound is None:
+                    if not _zero_rates(new, checks):
+                        return False
+                elif not all(_rates_match(g, base[0], bound, checks) for g in new):
+                    return False
+            elif initial is not None:
+                peak, ref = rates[id(new[0])], rates[id(other_base[0])]
+                if peak is not None and peak > 0 and ref is not None and ref > 0:
+                    if not _rates_match(new[0], other_base[0], peak, checks, factor=ref):
+                        return False
+                else:
+                    # A disabled schedule cannot anchor its counterpart.
+                    family = [g for g in groups if g.get("is_new_module")
+                              and g.get("use_muon") == new[0].get("use_muon")]
+                    if not _validate_all_new_rates(family, [rates[id(g)] for g in family], checks):
+                        return False
+
+    peer_ids = {id(g) for g in peers}
+    for group in groups:
+        params = group["params"]
+        if (group.get("is_projector") or group.get("is_backbone")
+                or any(p.requires_grad and id(p) in ablation_ids for p in params)):
+            continue
+        if any(id(p) in ablation_ids for p in params):
+            params = [p for p in params if id(p) not in ablation_ids]
+            if not params:
+                continue
+        is_new = bool(group.get("is_new_module"))
+        if is_new:
+            if "new_module_lr_scale" in group:
+                raw_stamp = group["new_module_lr_scale"]
+                saved = checks.scalar(raw_stamp, "new_module_lr_scale")
+                if not checks.valid(saved > 0) or (
+                        bound is not None and not checks.exact_scalar(saved, raw_stamp, bound)):
+                    return False
+            elif bound is not None and getattr(optimizer, "_g65_require_new_stamp", False):
+                return False
+        if not params:
+            return False
+        peer = id(group) in peer_ids
+        if not peer and not is_new and all(id(p) in backbone_ids and _param_lr_hint(p) in (None, 1.)
+                                           and _muon_param_scale(p, False) == 1. for p in params):
+            continue  # Validated by _validate_backbone_groups.
+        if ((respect is None and any(_param_lr_hint(p) not in (None, 1.) for p in params))
+                or (not is_new and bound_bb is None and any(id(p) in backbone_ids for p in params))):
+            if not _zero_rates([group], checks):
+                return False
+            continue
+
+        # Native buckets may merge ordinary and unmarked backbone parameters
+        # when their effective multipliers coincide.
+        scales = (_muon_param_scale(p, bool(respect)) * (bound_bb if not is_new and id(p) in backbone_ids else 1.)
+                  for p in params)
+        scale = 1. if peer else next(scales)
+        if not all(math.isclose(scale, s, rel_tol=1e-6) for s in scales):
+            return False
+        if peer:
+            continue
+        same_new, same_base, other_base = ((new_matrix, base_matrix, base_aux) if group.get("use_muon")
+                                           else (new_aux, base_aux, base_matrix))
+        direct, opposite = (same_new, same_base) if is_new else (same_base, same_new)
+        if direct:
+            if (checks.graph and "initial_lr" not in direct[0] and torch.is_tensor(group.get("initial_lr"))):
+                # Report unmatched device metadata through the replay veto.
+                checks.valid(torch.zeros_like(group["initial_lr"], dtype=torch.bool).reshape(()))
+                continue
+            if not _rates_match(group, direct[0], scale, checks):
+                # A direct setup probe may inspect a flat warmup before the
+                # scheduler applies ordinary hints. Never relax step preflight,
+                # replay, or groups replaced by load_state_dict.
+                if not (checks.allow_staged_rates and not is_new and isinstance(group, _MuonGroupDict)
+                        and all(p.grad is None and _param_lr_hint(p) not in (None, 1.) for p in params)
+                        and "initial_lr" not in group and group["lr"] == direct[0]["lr"]
+                        and (group.get("base_lr") == rates.get(id(group))
+                             or (group["lr"] == 0. and group.get("base_lr") == direct[0].get("base_lr")))):
+                    return False
+        elif opposite:
+            if bound is None:
+                if not _zero_rates([group], checks):
+                    return False
+            elif not _rates_match(group, opposite[0], bound * scale if is_new else scale, checks,
+                                  factor=1. if is_new else bound):
+                return False
+        elif initial is not None:
+            peak = rates[id(group)]
+            ref = other_base[0] if other_base else None
+            if (peak or 0.) > 0 and ref is not None and (rates[id(ref)] or 0.) > 0:
+                if not _rates_match(group, ref, peak, checks, factor=rates[id(ref)]):
+                    return False
+            elif not _validate_anchored_rates([group], [peak], checks):
+                return False
+        else:
+            return False
+    return True
+
+
+def _infer_backbone_scale(groups, rates, backbone_ids, ablation_ids, respect, new_scale=None, *,
+                          strict: bool = True, measured=None):
+    # Native Muon can merge backbone and ordinary parameters at unit scale.
+    if new_scale is None:
+        new_scale = _infer_new_scale(groups, rates, ablation_ids, backbone_ids, respect, None)
+    bases, new_bases = defaultdict(set), defaultdict(set)
+    pure = []
+    for group, rate in zip(groups, rates, strict=True):
+        if group.get("is_projector") or not group["params"]:
+            continue
+        matrix = bool(group.get("use_muon"))
+        if group.get("is_new_module"):
+            if new_scale and rate is not None and any(True for _ in _peer_params(group, ablation_ids, respect)):
+                new_bases[matrix].add(rate / new_scale)
+        elif all(id(p) in backbone_ids and id(p) not in ablation_ids for p in group["params"]):
+            if respect is None and any(_param_lr_hint(p) not in (None, 1.) for p in group["params"]):
+                if strict and rate not in (None, 0):
+                    raise ValueError("cannot infer optimizer backbone_lr_scale")
+                continue
+            param_scales = [_muon_param_scale(p, bool(respect)) for p in group["params"]]
+            if not all(math.isclose(param_scales[0], s, rel_tol=1e-6) for s in param_scales):
+                raise ValueError("inconsistent optimizer backbone_lr_scale")
+            pure.append((matrix, None if rate is None else rate / param_scales[0]))
+        elif not group.get("is_backbone") and any(
+                id(p) not in backbone_ids for p in _peer_params(group, ablation_ids, respect)):
+            bases[matrix].add(rate)
+    scale = None
+    unmatched = False
+    for matrix, rate in pure:
+        refs = bases[matrix] | new_bases[matrix]
+        pos_refs = {r for r in refs if r is not None and r > 0}
+        if pos_refs:
+            if rate is None:
+                if strict:
+                    raise ValueError("cannot infer optimizer backbone_lr_scale")
+                continue
+            for base in pos_refs:
+                ratio = _ablation_scalar(rate / base, "backbone_lr_scale", positive=True)
+                if scale is not None and not math.isclose(scale, ratio, rel_tol=1e-5):
+                    raise ValueError("inconsistent optimizer backbone_lr_scale")
+                scale = ratio
+                if measured is not None:
+                    measured.append(True)
+        elif 0. in refs:
+            if rate != 0 and strict:
+                raise ValueError("cannot infer optimizer backbone_lr_scale")
+        else:
+            unmatched = True
+    if strict and unmatched and scale is None and any(rate != 0 for _, rate in pure):
+        raise ValueError("cannot infer optimizer backbone_lr_scale")
+    return 1. if strict and not pure else scale
+
+
+def _validate_backbone_groups(optimizer, groups, peers, checks, *, backbone_ids, ablation_ids,
+                              bound_respect, bound_backbone, new_scale=None, snapshots=None):
+    initial, conflict = _resolved_initial_lrs(_initial_snapshots(optimizer) if snapshots is None else snapshots)
+    if conflict:
+        return False
+    bb_peers = [g for g in groups if _backbone_peer(g, ablation_ids, backbone_ids, bound_respect=bound_respect,
+                                                    bound_backbone=bound_backbone)]
+    for group in bb_peers:
+        for p in group["params"]:
+            if id(p) in ablation_ids:
+                continue
+            if group.get("is_backbone") and id(p) not in backbone_ids:
+                return False
+            if bound_backbone is None or (bound_respect is None and _param_lr_hint(p) not in (None, 1.)):
+                if not _zero_rates([group], checks):
+                    return False
+                continue
+            scale = _muon_param_scale(p, bool(bound_respect))
+            if id(p) in backbone_ids:
+                scale *= bound_backbone
+            if not math.isclose(scale, bound_backbone, rel_tol=1e-6):
+                return False
+    bb_aux = [g for g in bb_peers if not g.get("use_muon")]
+    bb_matrix = [g for g in bb_peers if g.get("use_muon")]
+    base_aux, new_aux, base_matrix, new_matrix = _muon_peer_families(peers)
+    if new_scale is None:
+        new_scale = getattr(optimizer, "_g65_origin", {}).get("native_new_module_lr_scale")
+    if bound_backbone is not None and ((bb_aux and not base_aux and new_aux)
+                                       or (bb_matrix and not base_matrix and new_matrix)):
+        if new_scale is not None or (base_matrix and new_matrix):
+            new_peers = new_aux + new_matrix
+            new_scale = _verified_new_multiplier(optimizer, peers, checks, new_peers[0], base_aux, new_peers[1:],
+                                                 bound=new_scale)
+            if new_scale is None:
+                return False
+
+    def _check_bb_family(bb_family, base_family, new_family, param_scale=1.):
+        if not bb_family:
+            return True
+        if not all(_rates_match(g, bb_family[0], 1., checks) for g in bb_family[1:]):
+            return False
+        if bound_backbone is None:
+            references = base_family or new_family
+            return bool(references) and _zero_rates(bb_family + references, checks)
+        if base_family:
+            ref, ratio = base_family[0], bound_backbone * param_scale
+        elif new_family and new_scale is not None and checks.valid(new_scale > 0):
+            ref, ratio = new_family[0], bound_backbone * param_scale / new_scale
+        elif new_family and new_scale is None:
+            if initial is None:
+                return False
+            rates = {id(g): rate for g, rate in zip(groups, initial, strict=True)}
+            ref = new_family[0]
+            init_bb, init_new = rates[id(bb_family[0])], rates[id(ref)]
+            if (init_bb or 0.) <= 0 or (init_new or 0.) <= 0:
+                return False
+            ratio = init_bb / init_new
+        else:
+            return False
+        for group in bb_family:
+            if not group.get("is_backbone") or "base_lr" not in group:
+                if not _rates_match(group, ref, ratio, checks):
+                    return False
+                continue
+            if not _same_rate_metadata(group, ref):
+                return False
+            for key in ("base_lr", "initial_lr"):
+                if key in group and not checks.proportional(
+                        checks.rate(group[key], key), ratio, checks.rate(ref[key], key), 1.):
+                    return False
+            # Only explicitly separated groups participate in native freeze/ramp.
+            lr = checks.rate(group["lr"], "lr")
+            ref_lr = checks.rate(ref["lr"], "lr")
+            if not checks.valid((lr >= 0) & (lr <= ref_lr * ratio * (1. + 1e-5))):
+                return False
+        return True
+
+    if not (_check_bb_family(bb_aux, base_aux, new_aux) and _check_bb_family(bb_matrix, base_matrix, new_matrix)):
+        return False
+    ramp_groups = [g for g in (bb_aux[:1] + bb_matrix[:1]) if g.get("is_backbone") and "base_lr" in g]
+    bb_peer_ids = {id(g) for g in bb_peers}
+    for group in groups:
+        if (not group.get("is_backbone") or id(group) in bb_peer_ids or group.get("is_projector")
+                or group.get("is_new_module") or any(id(p) in ablation_ids for p in group["params"])):
+            continue
+        if bound_respect is None and any(_param_lr_hint(p) not in (None, 1.) for p in group["params"]):
+            if not _zero_rates([group], checks):
+                return False
+            continue
+        scales = (_muon_param_scale(p, bool(bound_respect)) for p in group["params"])
+        scale = next(scales, None)
+        if scale is None or not all(math.isclose(scale, s, rel_tol=1e-6) for s in scales):
+            return False
+        base, new = (base_matrix, new_matrix) if group.get("use_muon") else (base_aux, new_aux)
+        if not _check_bb_family([group], base, new, scale):
+            return False
+        if "base_lr" in group:
+            ramp_groups.append(group)
+    for group in ramp_groups[1:]:
+        pair = (ramp_groups[0], group)
+        a, b = (checks.rate(g["base_lr"], "base_lr") for g in pair)
+        live = (a > 0) & (b > 0)
+        x, y = (checks.rate(g["lr"], "lr") for g in pair)
+        if torch.is_tensor(live):
+            # Mask zero peaks without branching on a device scalar.
+            x, a, y, b = (torch.where(live, torch.as_tensor(v, device=live.device, dtype=torch.float64), 1.)
+                          for v in (x, a, y, b))
+        elif not live:
+            continue
+        if not checks.proportional(x, a, y, b, exact_equal=False):
+            return False
+    return True
+
+
+def _muon_new_multiplier(peers, checks, aux_groups, *, has_bound):
+    muon = [g for g in peers if g.get("use_muon")]
+    new_groups = [g for g in muon if g.get("is_new_module")]
+    base_groups = [g for g in muon if not g.get("is_new_module")]
+    if not new_groups or not base_groups:
+        return None, False, False
+    new, base = new_groups[0], base_groups[0]
+    if not _same_rate_metadata(new, base):
+        return None, True, False
+    # A paused schedule may expose its role ratio only through initial_lr.
+    keys = ("lr", "base_lr", "initial_lr")
+    lr, peak, init = (checks.rate(base.get(k, 0.), k) for k in keys)
+    new_lr, new_peak, new_init = (checks.rate(new.get(k, 0.), k) for k in keys)
+    has_rate = (lr > 0) | (peak > 0) | (init > 0)
+    if not has_bound and not all(checks.valid(has_rate | (checks.rate(g[k], k) == 0))
+                                 for g in (*aux_groups, *base_groups, *new_groups) for k in keys if k in g):
+        return None, True, False
+    if torch.is_tensor(has_rate):
+        lr, peak, init = (torch.as_tensor(v, device=has_rate.device, dtype=torch.float64)
+                          for v in (lr, peak, init))
+        extra = torch.where(init > 0, new_init / init, 1.)
+        extra = torch.where(peak > 0, new_peak / peak, extra)
+        extra = torch.where(lr > 0, new_lr / lr, extra)
+    elif lr > 0:
+        extra = new_lr / lr
+    elif peak > 0:
+        extra = new_peak / peak
+    elif init > 0:
+        extra = new_init / init
+    else:
+        extra = 1.
+    if (checks.valid(extra > 0) and checks.matches(new_lr, lr * extra, exact_equal=False)
+            and checks.matches(new_peak, peak * extra, exact_equal=False)
+            and checks.matches(new_init, init * extra, exact_equal=False)):
+        return extra, True, ~has_rate if torch.is_tensor(has_rate) else not has_rate
+    return None, True, False
+
+
+def _matches_matrix_ratio(checks, value, extra, all_zero):
+    # A zero pair has no observable role ratio. Keep that decision on device
+    # during replay, and resume checking the ratio as soon as rates are live.
+    if torch.is_tensor(all_zero):
+        return checks.matches(value, torch.where(all_zero, value, extra), exact_equal=False)
+    return all_zero or checks.matches(value, extra, exact_equal=False)
+
+
+def _verified_new_multiplier(optimizer, peers, checks, group, base_peers, same_role_peers, *, bound=None,
+                             inferred_new=None):
+    if bound is None:
+        bound = _optimizer_config(optimizer, "new_module_lr_scale")
+    if bound is not None:
+        bound = _ablation_scalar(bound, "new_module_lr_scale", positive=True)
+    aux_groups = [group, *same_role_peers, *base_peers]
+    native_new = getattr(optimizer, "_g65_origin", {}).get("native_new_module_lr_scale")
+    extra, has_peers, all_zero = _muon_new_multiplier(
+        peers, checks, aux_groups, has_bound=bound is not None or native_new is not None or inferred_new is not None)
+    if has_peers and extra is None:
+        return None
+    if not has_peers and bound is None and not same_role_peers:
+        raise ValueError("cannot verify ablation lr_scale on isolated is_new_module group without an unscaled "
+                         "new_module peer or bind_g65_ablation_optimizer(..., new_module_lr_scale=...)")
+    if bound is None and (native_new is not None or inferred_new is not None):
+        bound = _ablation_scalar(native_new or inferred_new, "new_module_lr_scale", positive=True)
+
+    def agrees_with_peers(value):
+        return not has_peers or _matches_matrix_ratio(checks, value, extra, all_zero)
+
+    if bound is not None and not agrees_with_peers(bound):
+        return None
+    reference = bound
+    matrices = [g for g in peers if g.get("use_muon") and g.get("is_new_module")]
+    sources = (group, *same_role_peers, *matrices)
+    if reference is None:
+        sources = sorted(
+            sources, key=lambda s: -_stamp_precision(s["new_module_lr_scale"]) if "new_module_lr_scale" in s else 1)
+    for source in sources:
+        if "new_module_lr_scale" not in source:
+            if bound is not None and getattr(optimizer, "_g65_require_new_stamp", True):
+                return None
+            continue
+        raw_stamp = source["new_module_lr_scale"]
+        saved = checks.scalar(raw_stamp, "new_module_lr_scale")
+        if (not checks.valid(saved > 0) or not agrees_with_peers(saved)
+                or (reference is not None and not checks.exact_scalar(saved, raw_stamp, reference))):
+            return None
+        if reference is None:
+            reference = saved
+    return bound if bound is not None else extra if has_peers else reference
+
+
+def _rates_match(group, peer, scale, checks, *, factor=1.):
+    if not _same_rate_metadata(group, peer) or "lr" not in group or "lr" not in peer:
+        return False
+    for name in ("base_lr", "initial_lr", "lr"):
+        if name not in peer:
+            continue
+        a, b = checks.rate(group[name], name), checks.rate(peer[name], name)
+        if not checks.proportional(a, scale, b, factor):
+            return False
+    return True
+
+
+def _valid_standalone_rates(group, groups, scale, checks):
+    token = group.get("_g65_source_group_id")
+    rates = group.get("_g65_parent_rates")
+    if (not isinstance(token, str) or not token or not isinstance(rates, Mapping)
+            or "base_lr" not in rates or "initial_lr" not in rates):
+        return False
+    base = checks.rate(rates["base_lr"], "base_lr")
+    initial = checks.rate(rates["initial_lr"], "initial_lr")
+    # Only children of this source share its schedule. A scheduler may add
+    # initial_lr after construction, or vary lr independently of base_lr.
+    for sibling in groups:
+        if sibling.get("_g65_source_group_id") != token:
+            continue
+        parent = sibling.get("_g65_parent_rates")
+        managed = "_g65_ablation_kind" in sibling
+        key = "_g65_ablation_lr_scale" if managed else "_g65_parent_lr_ratio"
+        if ((sibling.get("_g65_standalone_ablation") is True) != managed or key not in sibling
+                or "base_lr" not in sibling or ("initial_lr" in sibling) != ("initial_lr" in group)
+                or not isinstance(parent, Mapping) or "base_lr" not in parent or "initial_lr" not in parent):
+            return False
+        factor = checks.scalar(sibling[key], key)
+        if not managed and any(not checks.valid(factor == _ablation_scalar(
+                getattr(p, "_lr_scale", 1.), "_lr_scale", positive=True)) for p in sibling["params"]):
+            return False
+        if (not checks.valid(factor > 0)
+                or not checks.matches(checks.rate(parent["base_lr"], "base_lr"), base)
+                or not checks.matches(checks.rate(parent["initial_lr"], "initial_lr"), initial)
+                or not checks.matches(checks.rate(sibling["base_lr"], "base_lr"), base, factor)
+                or not _rates_match(group, sibling, scale, checks, factor=factor)):
+            return False
+        if "initial_lr" in sibling and not checks.matches(
+                checks.rate(sibling["initial_lr"], "initial_lr"), initial, factor):
+            return False
+    return True
+
+
+def _valid_ablation_rates(optimizer, group, groups, peers, kind, scale, checks, *, inferred_new=None):
+    if group.get("use_muon") or group.get("_g65_ablation_kind", kind) != kind:
+        return False
+    for name in ("_g65_ablation_lr_scale", "_g65_parent_lr_ratio"):
+        if name in group and not checks.valid(checks.scalar(group[name], name) == scale):
+            return False
+    if group.get("_g65_standalone_ablation") is True:
+        return _valid_standalone_rates(group, groups, scale, checks)
+    if "_g65_source_group_id" in group or "_g65_ablation_kind" in group:
+        token = group.get("_g65_source_group_id")
+        if not isinstance(token, str) or not token:
+            return False
+        parents = [g for g in groups if g.get("_g65_source_group_id") == token
+                   and not g.get("_lr_scale_applied") and "_g65_ablation_lr_scale" not in g]
+        if len(parents) != 1:
+            return False
+        peer, = parents
+        # Explicit AdamW splits preserve stock Hyena parameters whose
+        # positional scale hints are ignored by this builder.
+        if (peer.get("use_muon") or peer.get("is_projector") or not peer["params"]
+                or any(getattr(p, "_g65_ablation_param", False) for p in peer["params"])):
+            return False
+    else:
+        if any(group is p for p in peers) and scale != 1.:
+            return False
+        candidates = [p for p in peers if not p.get("use_muon")]
+        base_peers = [p for p in candidates if not p.get("is_new_module")]
+        native_new = getattr(optimizer, "_g65_origin", {}).get("native_new_module_lr_scale") or inferred_new
+        same_role_peers = [p for p in candidates if p.get("is_new_module")]
+        if not group.get("is_new_module"):
+            if base_peers:
+                return all(_rates_match(group, peer, scale, checks) for peer in base_peers)
+            if not same_role_peers:
+                return False
+            extra = _verified_new_multiplier(optimizer, peers, checks, same_role_peers[0], (), same_role_peers[1:],
+                                             bound=_optimizer_config(optimizer, "new_module_lr_scale") or native_new)
+            return (extra is not None and checks.valid(extra > 0)
+                    and all(_rates_match(group, peer, scale, checks, factor=extra) for peer in same_role_peers))
+        if any(not _rates_match(group, peer, scale, checks) for peer in same_role_peers):
+            return False
+        if not base_peers and not same_role_peers:
+            return False
+        matrices = [p for p in peers if p.get("use_muon")]
+        independent = (_optimizer_config(optimizer, "new_module_lr_scale") is not None
+                       or native_new is not None
+                       or {bool(p.get("is_new_module")) for p in matrices} == {False, True}
+                       or any("new_module_lr_scale" in p for p in (group, *same_role_peers, *matrices)))
+        if not all(_rates_match(b, base_peers[0], 1., checks) for b in base_peers[1:]):
+            return False
+        if same_role_peers and not independent:
+            return True
+        extra = _verified_new_multiplier(optimizer, peers, checks, group, base_peers, same_role_peers,
+                                         inferred_new=inferred_new)
+        if not base_peers:
+            return extra is not None and checks.valid(extra > 0)
+        return (extra is not None and checks.valid(extra > 0)
+                and all(_rates_match(peer, base, extra, checks) for base in base_peers for peer in same_role_peers)
+                and all(_rates_match(group, base, scale * extra, checks) for base in base_peers))
+    return _rates_match(group, peer, scale, checks)
+
+
+_NO_CLIP = object()
+
+
+def _validate_max_norm(max_norm):
+    if max_norm is None or isinstance(max_norm, bool):
+        raise TypeError("max_norm must be a real scalar >= 0")
+    if torch.is_tensor(max_norm):
+        if (max_norm.numel() != 1 or max_norm.layout != torch.strided
+                or max_norm.is_complex() or max_norm.dtype == torch.bool):
+            raise ValueError("max_norm must be a real scalar tensor")
+        if max_norm.is_cuda and torch.cuda.is_current_stream_capturing():
+            raise ValueError("cannot read tensor max_norm during CUDA capture")
+        val = float(max_norm.detach().item())
+    elif isinstance(max_norm, Real):
+        val = float(max_norm)
+    else:
+        raise TypeError("max_norm must be a real scalar >= 0")
+    if math.isnan(val) or val < 0.:
+        raise ValueError("max_norm must be non-NaN and >= 0")
+    return val
+
+
 class Stage3TrainAccelBridge(g62.CausalEndpointStage3Bridge):
     """Opt-in G62 objective with independent prefix graphs and a reversible student stack."""
+
+    _optimizer_warmup = False
 
     def __init__(self, teacher, student, *, teacher_mode="bf16_exact", cuda_graph=True,
                  ddp_runtime_logging_sample_rate: int = 100,
@@ -4777,10 +7714,19 @@ class Stage3TrainAccelBridge(g62.CausalEndpointStage3Bridge):
                  gdn2_l5_soft_occ_freeze: bool | None = None, qm_absent_null_sink: bool | None = None,
                  gdn2_l5_occ_freeze_init_bias: float | None = None,
                  qm_absent_null_sink_lr_scale: float | None = None,
+                 gdn2_l5_occ_freeze_lr_scale: float | None = None,
+                 rollout_controller: Mapping[str, Any] | None = None,
+                 teacher_window_policy: str = "recent",
                  u1_ref_hw: tuple[int, int] | None = None, scale_norm_dustbin: bool | None = None,
                  dustbin_ref_tokens: int | None = None):
         rollout_chunks = _normalize_rollout_chunks(rollout_chunks)
         self._rollout_chunks = rollout_chunks
+        if rollout_controller is not None and not self._is_rollout_mode:
+            raise ValueError("rollout_controller requires rollout_chunks > 1")
+        self._rollout_controller = (None if rollout_controller is None
+                                    else _normalize_rollout_controller(rollout_controller))
+        self._teacher_window_policy = _teacher_window_policy(teacher_window_policy)
+        self._spread_idx_cache = {}
         self._max_graph_shapes = _positive_int(max_graph_shapes, "max_graph_shapes")
         self._ddp_runtime_logging_sample_rate = _positive_int(
             ddp_runtime_logging_sample_rate, "ddp_runtime_logging_sample_rate")
@@ -4852,7 +7798,7 @@ class Stage3TrainAccelBridge(g62.CausalEndpointStage3Bridge):
             policy_lease = _lease_student_policy(
                 stack, student, self, compile_student, u1_ref_hw, scale_norm_dustbin, dustbin_ref_tokens,
                 gdn2_l5_soft_occ_freeze, qm_absent_null_sink, gdn2_l5_occ_freeze_init_bias,
-                qm_absent_null_sink_lr_scale)
+                qm_absent_null_sink_lr_scale, gdn2_l5_occ_freeze_lr_scale)
             self._initializing_q4 = True
             try:
                 if teacher_ob_mode == "none":
@@ -4899,6 +7845,12 @@ class Stage3TrainAccelBridge(g62.CausalEndpointStage3Bridge):
                 policy_lease.attach_runtime(stack, self, allow_live_repo)
             else:
                 self._repair_counts = None
+            self._kd_gate_counts = torch.zeros(4, device=device, dtype=torch.int64)
+            self._last_kd_gate_counts = torch.zeros_like(self._kd_gate_counts)
+            self._pending_kd_gate_counts = torch.zeros_like(self._kd_gate_counts)
+            self._kd_update_gen = 0
+            self._kd_diagnostic = False
+            self.stats.update(zip(_KD_GATE_STATS, self._kd_gate_counts.unbind(), strict=True))
             # The shared FP8 kernels update one set of device-resident counters.
             if self._repair_counts is not None:
                 self.stats.update(zip(_REPAIR_STATS, self._repair_counts.unbind(), strict=True))
@@ -4926,6 +7878,27 @@ class Stage3TrainAccelBridge(g62.CausalEndpointStage3Bridge):
     hard_gt_only = _config_property("hard_gt_only", _cfg_bool)
     unlabeled_kd_gate = _config_property("unlabeled_kd_gate", _cfg_bool)
     cuda_graph = _config_property("cuda_graph", _cfg_bool)
+
+    @contextmanager
+    def _count_kd_gates(self, fwd_kd=None):
+        self._last_kd_gate_counts.zero_()
+        yield
+        if torch.is_grad_enabled() and self.student.training and not self._kd_diagnostic:
+            # Manual losses may be discarded or backpropagated out of order.
+            dest = self._pending_kd_gate_counts if fwd_kd is None else fwd_kd
+            dest.add_(self._last_kd_gate_counts)
+
+    def kd_gate_counts(self) -> dict[str, int]:
+        """Read rank-local committed KD counts outside capture and replay."""
+        return dict(zip(_KD_GATE_STATS, self._kd_gate_counts.tolist(), strict=True))
+
+    @property
+    def rollout_controller(self) -> dict[str, Any]:
+        return _normalize_rollout_controller(self._rollout_controller)
+
+    @property
+    def teacher_window_policy(self) -> str:
+        return self._teacher_window_policy
 
     @property
     def teacher_hflip_tta(self):
@@ -5037,7 +8010,9 @@ class Stage3TrainAccelBridge(g62.CausalEndpointStage3Bridge):
             models = (student,) if fields.hard_only(self) else (student, self.teacher)
             for model in models:
                 stem = getattr(model, "stem", None)
-                if stem is not None and frames.dtype != stem.s2_in.conv.weight.dtype:
+                if stem is None or type(stem) is torch.nn.Identity:
+                    continue
+                if frames.dtype != stem.s2_in.conv.weight.dtype:
                     raise ValueError("expected frames dtype to match the CPU stem weights")
 
         def dense(x):
@@ -5389,6 +8364,8 @@ class Stage3TrainAccelBridge(g62.CausalEndpointStage3Bridge):
                 policies = _student_policies(raw)
                 if _ABLATION_KEYS[0] in self._ablation_keys:
                     self._closed_sink_lr_scale = g63b._sink_lr_scale(raw.qm_refiner)
+                if _ABLATION_KEYS[1] in self._ablation_keys:
+                    self._closed_freeze_lr_scale = _freeze_lr_scale(_freeze_block(raw).mixer)
                 self._closed_ablation = {k: raw.get_parameter(k).detach().clone()
                                          for k in self._ablation_keys}
                 # Publish the complete snapshot before removing shared patches.
@@ -5558,14 +8535,31 @@ class Stage3TrainAccelBridge(g62.CausalEndpointStage3Bridge):
             self.stats["teacher_hflip_tta_calls"] += 1
             return [_avg_hflip_endpoint(o, f) for o, f in zip(orig, flipped, strict=True)]
 
+    def _spread_index(self, end, device):
+        key = (end, self.teacher_window, device)
+        if key not in self._spread_idx_cache:
+            indices = teacher_window_indices(end, self.teacher_window, self.teacher_window_policy)
+            self._spread_idx_cache[key] = torch.tensor(indices, dtype=torch.long, device=device)
+        return self._spread_idx_cache[key]
+
+    def _teacher_index_tensors(self, chunks, device):
+        # A graph reads these addresses on every replay. Allocate before entering
+        # the shared student pool, whose scratch storage can be reused by other plans.
+        if self.teacher_window_policy == "spread_v2":
+            for end in range(self.teacher_window + 8, chunks * 16 + 1, 8):
+                self._spread_index(end, device)
+
     def _window_rows(self, frames, prompt, objects, start, rgb_cache, suffix):
         rows = []
         for end in (start + 8, start + 16):
-            # G63A sliding window: retain the immutable prompt and the
-            # W-1 most recent frames, including this endpoint.
+            spread = self.teacher_window_policy == "spread_v2"
+            idx = self._spread_index(end, frames.device) if spread and end > self.teacher_window else None
+
             def window_of(x):
-                if start == 0:
+                if start == 0 or (spread and end <= self.teacher_window):
                     return x[:, :end]
+                if idx is not None:
+                    return x.index_select(1, idx)
                 return torch.cat((x[:, :1], x[:, end-self.teacher_window+1:end]), 1)
 
             window = window_of(frames)
@@ -5675,7 +8669,7 @@ class Stage3TrainAccelBridge(g62.CausalEndpointStage3Bridge):
             label_valid_mask=labels, supervise_frame_mask=queries, ignore_pixel_mask=~ok,
             unknown_void_frames=batch.unknown_void_frames, target_vanished=batch.target_vanished,
             unlabeled_kd_gate=self.unlabeled_kd_gate, absent_mask_kl_weight=self.absent_mask_kl_weight,
-            hard_gt_only=batch.hard_only(self), **common)
+            hard_gt_only=batch.hard_only(self), gate_counts_out=self._last_kd_gate_counts, **common)
         mid = self.writer_aux(prepend(features, anchor), batch.prompt.reshape(b*k, 1, h, w))
         if batch.hard_only(self):
             aux = mid["admit_logit"][:0].sum()
@@ -5688,7 +8682,7 @@ class Stage3TrainAccelBridge(g62.CausalEndpointStage3Bridge):
         kd = endpoints.loss
         return g59.Stage3Result(hard + g59.WRITER_WEIGHT * aux + kd, mask, occ, hard, aux, kd, endpoints, tm, to, mid)
 
-    def _rollout(self, batch, backward_scale=None, *, pool=None, pins=None, precomputed=None):
+    def _rollout(self, batch, backward_scale=None, *, pool=None, pins=None, precomputed=None, fwd_kd=None):
         if not self.active or self.teacher.training:
             raise RuntimeError("rollout requires an active bridge and frozen teacher")
         self._checked_q4()
@@ -5709,7 +8703,7 @@ class Stage3TrainAccelBridge(g62.CausalEndpointStage3Bridge):
             raise ValueError("expected target_masks [B,T,K,H,W]")
         batch = batch._replace(frames=frames, prompt=prompt, valid_objects=objects, context_frame_mask=context)
         raw = _raw(self.student)
-        stream = _Rollout(raw, self.gdn2_l5_soft_occ_freeze)
+        stream = _Rollout(raw, self.gdn2_l5_soft_occ_freeze, controller=self._rollout_controller)
         finite = raw_prompt.isfinite()
         if ignored is not None:
             finite |= ignored.unsqueeze(1).bool() if ignored.ndim == 3 else ignored.bool()
@@ -5754,7 +8748,7 @@ class Stage3TrainAccelBridge(g62.CausalEndpointStage3Bridge):
                                               "mid_corr_block.mf_bank.mid_occ_head."))))
         anchor = None
         outputs, parts, metrics = [], [], []
-        with self._lease._lock, ExitStack() as stack:
+        with self._lease._lock, self._count_kd_gates(fwd_kd), ExitStack() as stack:
             stack.callback(stream.close)
             stream.recompute = backward_scale is not None and (
                 self.checkpoint_large_blocks is True or
@@ -5795,6 +8789,8 @@ class Stage3TrainAccelBridge(g62.CausalEndpointStage3Bridge):
             # Keep a cold single-stream pass out of the shared capture pool so
             # owner-stream arenas never stack on top of later side-stream arenas.
             active_pool = None if (parallel and not stream.object_streams) else pool
+            if online:
+                self._teacher_index_tensors(chunks, frames.device)
             with self._student_pool(active_pool):
                 cached = self._cached_rollout_targets(frames, prompt, objects, pins) if fp8 else precomputed
                 for i in range(chunks):
@@ -5886,7 +8882,7 @@ class Stage3TrainAccelBridge(g62.CausalEndpointStage3Bridge):
                     raise ValueError(f"{name} changed after DDP reducer construction. Rebuild DDP before training.")
 
     @_lease_locked
-    def _forward(self, frames, prompt, *, target_masks, targets=None, manual=False, **kwargs):
+    def _forward(self, frames, prompt, *, target_masks, targets=None, manual=False, fwd_kd=None, **kwargs):
         self._check_live_ddp_ablations()
         if manual and isinstance(self.student, DDP):
             fields = _TrainBatchFields(frames, prompt, target_masks, **kwargs)
@@ -5898,10 +8894,10 @@ class Stage3TrainAccelBridge(g62.CausalEndpointStage3Bridge):
         if torch.is_grad_enabled() and self.student.training:
             self._pending_hooks |= self._has_user_hooks()
         if not self._is_rollout_mode:
-            out = _Call(self, targets)(batch)
+            out = _Call(self, targets, fwd_kd=fwd_kd)(batch)
         else:
             # Precomputed rollouts use the same per-chunk endpoint pairs as the RGB cache.
-            out = self._rollout(batch, precomputed=targets)
+            out = self._rollout(batch, precomputed=targets, fwd_kd=fwd_kd)
         if torch.is_grad_enabled() and self.student.training:
             # A manual caller may issue several forwards before backward.
             # Fold in the previous metrics before replacing the snapshot.
@@ -5913,18 +8909,36 @@ class Stage3TrainAccelBridge(g62.CausalEndpointStage3Bridge):
         return out
 
     def forward(self, frames, prompt, *, target_masks, context_frame_mask=None, label_valid_mask=None, **kwargs):
+        fwd_kd = torch.zeros_like(self._last_kd_gate_counts)
         out = self._forward(frames, prompt, target_masks=target_masks, context_frame_mask=context_frame_mask,
-                            label_valid_mask=label_valid_mask, manual=True, **kwargs)
+                            label_valid_mask=label_valid_mask, manual=True, fwd_kd=fwd_kd, **kwargs)
         if torch.is_grad_enabled() and self.student.training and out.loss.requires_grad:
             # Manual backward has no step_optimizer flag. Observe the accumulated
             # gradients before another backward can cancel a catastrophic norm.
             metrics = self._pending_metrics
 
+            recorded_gen = None
+
             def on_backward(grad):
+                # autograd.grad(loss, logits) visits the loss hook too.
+                # Only a backward that reached AccumulateGrad contributes KD.
+                grads = [] if recorded_gen == self._kd_update_gen else [
+                    (p, None if p.grad is None else (id(p.grad), p.grad._version))
+                    for p in self.trainable.parameters() if p.requires_grad]
                 before = self._stair_snapshot()
                 queue = (getattr(torch.autograd.graph, "queue_callback", None)
                          or torch.autograd.Variable._execution_engine.queue_callback)
-                queue(partial(self._finish_manual_backward, metrics, before))
+
+                def finish():
+                    nonlocal recorded_gen
+                    grad_accumulated = any(p.grad is not None and (id(p.grad), p.grad._version) != old
+                                           for p, old in grads)
+                    if grad_accumulated and recorded_gen != self._kd_update_gen:
+                        self._pending_kd_gate_counts.add_(fwd_kd)
+                        recorded_gen = self._kd_update_gen
+                    self._finish_manual_backward(metrics, before)
+
+                queue(finish)
 
             out.loss.register_hook(on_backward)
         return out
@@ -5958,16 +8972,31 @@ class Stage3TrainAccelBridge(g62.CausalEndpointStage3Bridge):
         if error and not ddp:
             raise ValueError(error)
         with self._lease._lock, torch.cuda.device(self._device) if self._device.type == "cuda" else nullcontext():
-            self._check_live_ddp_ablations()
             if not self.active or not self.student.training or not self.writer_aux.training:
                 raise RuntimeError("train_step requires an active training bridge")
             if self.teacher.training:
                 raise RuntimeError("train_step requires a frozen Soup7 teacher")
             graph = (not error and self._can_capture(frames, zero_grad, step_optimizer, loss_scale)
                      and self._q4_graph_eligible())
+            # Single-device replay validates at commit on the replay stream.
             key = self._training_signature(fields, for_capture=True) if graph else None
+            if ddp or not graph:
+                pair = self._lookup_graph(key) if graph else None
+                checks = _OptimizerChecks(pair is not None and pair.training is not None, before_backward=ddp)
+                error = self._optimizer_preflight(optimizer, error, checks)
             if ddp:
-                self._vote_layout(self._device, fields.hard_only(self), key, chunks, layout_error=error)
+                # A bad input or a cold shape can miss the local cache while a peer
+                # replays. Graph-enabled bridges must agree on collective order.
+                error, sig = _optimizer_consensus(optimizer, self._group, self._device, error,
+                                                  param_names=self._consensus_param_names, before_backward=True,
+                                                  graph=self.cuda_graph or checks.graph)
+                try:
+                    self._vote_layout(self._device, fields.hard_only(self), key, chunks, layout_error=error,
+                                      bad_optimizer=checks.invalid, stale_lr=checks.stale_lr, opt_sig=sig)
+                except Exception:
+                    _rollback_bound_attrs(optimizer, checks)
+                    raise
+                _commit_adopted_schedule(optimizer, checks)
             elif self._stale_rollouts(key):
                 self._drop_graph()
             batch = _TrainBatch(*fields)
@@ -5997,8 +9026,31 @@ class Stage3TrainAccelBridge(g62.CausalEndpointStage3Bridge):
                         vetoed_steps=status_tensor(self.stats["vetoed_steps"]),
                         step_vetoed=status_tensor(step_optimizer and self.step_vetoed))
 
-    def _vote_layout(self, device, hard_only, key=None, chunks=None, *, layout_error=None):
-        """Agree on layout and retirement with one scalar D2H read, even on DDP replay."""
+    def _optimizer_preflight(self, optimizer, layout_error, checks=None):
+        try:
+            if hasattr(optimizer, "found_inf") or hasattr(optimizer, "grad_scale"):
+                raise RuntimeError("optimizer already has an active AMP scaler")
+            self._check_live_ddp_ablations()
+            if checks is None:
+                checks = _OptimizerChecks()
+            prev = checks.allow_staged_rates
+            prev_defer = checks.defer_adopt
+            checks.allow_staged_rates = False
+            checks.defer_adopt = self._group is not None
+            try:
+                self._check_optimizer_ablation_scales(optimizer, checks)
+            finally:
+                checks.allow_staged_rates = prev
+                checks.defer_adopt = prev_defer
+        except (AttributeError, KeyError, OverflowError, RuntimeError, TypeError, ValueError) as exc:
+            if self._group is None:
+                raise
+            return layout_error or f"optimizer preflight failed ({exc})"
+        return layout_error
+
+    def _vote_layout(self, device, hard_only, key=None, chunks=None, *, layout_error=None,
+                     bad_optimizer=None, stale_lr=None, opt_sig=None):
+        """Agree on objective layout, optimizer validity and graph retirement."""
         if layout_error:
             # Use a legal placeholder solely to construct the collective packet.
             # The invalid status takes precedence over all replay decisions.
@@ -6035,13 +9087,42 @@ class Stage3TrainAccelBridge(g62.CausalEndpointStage3Bridge):
         # MAX prioritizes invalid input (2) over retirement (1) and replay (0).
         local = torch.full((), status, dtype=torch.int32, device=device)
         dirty = torch.full_like(local, 2 if layout_error else int(self._stale_rollouts(key)))
-        reset = torch.full_like(local, cold)
-        bounds = torch.stack((local, -local, dirty, reset, -reset))
+        cold_layout = torch.full_like(local, cold)
+        reset = cold_layout
+        if bad_optimizer is not None:
+            dirty.masked_fill_(bad_optimizer, 2)
+        if stale_lr is not None:
+            if opt_sig is None:
+                dirty.masked_fill_(stale_lr, 2)
+            else:
+                # A changed replay LR can also be a rank mismatch. Carry the
+                # device veto in the cold-layout maximum so both decisions
+                # survive MAX and a mismatch can be reported on every rank.
+                reset = cold_layout.masked_fill(stale_lr, torch.iinfo(torch.int32).max)
+        packet = (local, -local, dirty, reset, -reset)
+        if opt_sig is not None:
+            h1, h2 = opt_sig[1:].to(torch.int32).unbind()
+            packet += (h1, -h1, h2, -h2)
+        bounds = torch.stack(packet)
         dist.all_reduce(bounds, op=dist.ReduceOp.MAX, group=self._group)
-        # One unavoidable scalar agreement check on DDP steady-state replay.
-        decision = int(bounds[2])
+        # A matching MAX packet (including the negated fields) proves all
+        # ranks agree and no rank requested retirement or a veto. This remains
+        # a synchronous DDP barrier and host boolean check, avoiding scalar
+        # extraction on normal replay.
+        expected = torch.stack((*packet[:2], torch.zeros_like(dirty), cold_layout, -cold_layout, *packet[5:]))
+        if torch.equal(bounds, expected):
+            return
+        code = bounds[2]
+        if opt_sig is not None:
+            mismatch = (bounds[5] != -bounds[6]) | (bounds[7] != -bounds[8])
+            code = torch.where((code != 2) & mismatch, 3, code)
+            code = torch.where((code < 2) & (bounds[3] == torch.iinfo(torch.int32).max), 2, code)
+        decision = int(code)
+        if decision == 3:
+            raise ValueError(_DDP_OPT_MISMATCH)
         if decision == 2:
-            raise ValueError(layout_error or "expected frames, prompt, targets and optional masks to align on every rank")
+            raise ValueError(layout_error or "expected frames, prompt, targets and optional masks to align "
+                             "and a valid optimizer on every rank")
         if self._rollout_graph and key is not None and decision:
             self._drop_graph()
             # Ignore obsolete replay phases, still check the cold schedule
@@ -6342,6 +9423,8 @@ class Stage3TrainAccelBridge(g62.CausalEndpointStage3Bridge):
         return (tuple((x.device, x.dtype, x.shape, x.stride()) if _is_tensor(x) else x for x in batch),
                 self.hard_gt_only, self.unlabeled_kd_gate, self.absent_mask_kl_weight,
                 self.distractor_compete_weight, self.teacher_window, self.teacher_mode,
+                self.teacher_window_policy,
+                None if self._rollout_controller is None else tuple(sorted(self._rollout_controller.items())),
                 self._batch_chunks(batch.frames), self.use_fp8_staircase,
                 self.gdn2_l5_soft_occ_freeze, self.qm_absent_null_sink,
                 torch.cuda.current_stream().cuda_stream, self.checkpoint_large_blocks,
@@ -6427,8 +9510,10 @@ class Stage3TrainAccelBridge(g62.CausalEndpointStage3Bridge):
         self._training_plans.update(plans)
 
     @contextmanager
-    def _live_replay(self):
+    def _live_replay(self, *, warmup=False):
         previous = self._pool_live
+        old_warmup = self._optimizer_warmup
+        self._optimizer_warmup = warmup or old_warmup
         self._pool_live = True
         completed = False
         try:
@@ -6439,15 +9524,29 @@ class Stage3TrainAccelBridge(g62.CausalEndpointStage3Bridge):
             if not completed:
                 self._reset_pending()
             self._pool_live = previous
+            self._optimizer_warmup = old_warmup
 
     def _update(self, opt, batch, reference=None, *, key=None):
         if key is None:
             fields, chunks, error = self._try_batch_layout(_TrainBatchFields(*batch))
             if error and not isinstance(self.student, DDP):
                 raise ValueError(error)
+            ddp = isinstance(self.student, DDP)
             key = None if error else self._training_signature(fields)
-            if isinstance(self.student, DDP):
-                self._vote_layout(self._device, fields.hard_only(self), key, chunks, layout_error=error)
+            if ddp:
+                pair = self._lookup_graph(key)
+                checks = _OptimizerChecks(pair is not None and pair.training is not None, before_backward=True)
+                error = self._optimizer_preflight(opt, error, checks)
+                error, sig = _optimizer_consensus(opt, self._group, self._device, error,
+                                                  param_names=self._consensus_param_names, before_backward=True,
+                                                  graph=self.cuda_graph or checks.graph)
+                try:
+                    self._vote_layout(self._device, fields.hard_only(self), key, chunks, layout_error=error,
+                                      bad_optimizer=checks.invalid, stale_lr=checks.stale_lr, opt_sig=sig)
+                except Exception:
+                    _rollback_bound_attrs(opt, checks)
+                    raise
+                _commit_adopted_schedule(opt, checks)
             elif self._stale_rollouts(key):
                 self._drop_graph()
             batch = _TrainBatch(*fields)
@@ -6485,7 +9584,7 @@ class Stage3TrainAccelBridge(g62.CausalEndpointStage3Bridge):
         chunks = self._batch_chunks(getattr(batch, "frames", None))
         warmup = _ddp_warmup_steps(chunks) if isinstance(self.student, DDP) else _SINGLE_WARMUP
         if self._warm < warmup:
-            with self._live_replay():
+            with self._live_replay(warmup=True):
                 if self._rollout_graph:
                     _ensure_warm_hyena_tables(self._current)
                     with _record_hyena_tables(self._current), _autograd_table_owner():
@@ -6522,12 +9621,24 @@ class Stage3TrainAccelBridge(g62.CausalEndpointStage3Bridge):
             raise ValueError("assign=True would replace parameters behind an active bridge")
         if tuple(k for k in _ABLATION_KEYS if prefix + k in state) != self._ablation_keys:
             raise ValueError("checkpoint ablation topology does not match active bridge")
+        sink = g63b._sink_lr_scale(raw.qm_refiner, metadata) if self.qm_absent_null_sink else None
+        freeze = (_freeze_lr_scale(_freeze_block(raw).mixer, metadata, default=1.)
+                  if self.gdn2_l5_soft_occ_freeze else None)
+        self._check_load_scales(sink, freeze)
+
+    def _check_load_scales(self, sink, freeze):
         if self.qm_absent_null_sink:
-            scale = g63b._sink_lr_scale(raw.qm_refiner, metadata)
+            scale = sink
             if self._explicit_sink_lr_scale is not None and scale != self._explicit_sink_lr_scale:
                 raise ValueError("checkpoint sink lr_scale conflicts with explicit bridge override")
             if self._optimizer_sink_lr_scale is not None and scale != self._optimizer_sink_lr_scale:
                 raise ValueError("changing sink lr_scale requires a fresh optimizer and bridge")
+        if self.gdn2_l5_soft_occ_freeze:
+            scale = freeze
+            if self._explicit_freeze_lr_scale is not None and scale != self._explicit_freeze_lr_scale:
+                raise ValueError("checkpoint freeze lr_scale conflicts with explicit bridge override")
+            if self._optimizer_freeze_lr_scale is not None and scale != self._optimizer_freeze_lr_scale:
+                raise ValueError("changing freeze lr_scale requires a fresh optimizer and bridge")
 
     def _write_student_metadata(self, state, prefix):
         raw = _raw(self.student)
@@ -6549,6 +9660,11 @@ class Stage3TrainAccelBridge(g62.CausalEndpointStage3Bridge):
                                                    if self._closed_policies is None else self._closed_sink_lr_scale)
         else:
             meta.pop("qm_absent_null_sink_lr_scale", None)
+        if _ABLATION_KEYS[1] in self._ablation_keys:
+            meta["gdn2_l5_occ_freeze_lr_scale"] = (_freeze_lr_scale(_freeze_block(raw).mixer)
+                                                    if self._closed_policies is None else self._closed_freeze_lr_scale)
+        else:
+            meta.pop("gdn2_l5_occ_freeze_lr_scale", None)
         return dustbin, rope
 
     def _serialize_student(self, module, prefix):
@@ -6570,15 +9686,352 @@ class Stage3TrainAccelBridge(g62.CausalEndpointStage3Bridge):
         """Copy both sets of weights in place, preserving optimizer and DDP references."""
         return _load_with_policy(self.trainable, "student", state_dict, strict, caller=self)
 
+    def _consensus_param_names(self):
+        names = {id(p): ("student", name) for name, p in _raw(self.student).named_parameters()}
+        for role, module in (("writer_aux", _raw(self.writer_aux)), ("trainable", self.trainable),
+                             ("teacher", _raw(self.teacher))):
+            for name, p in module.named_parameters():
+                names.setdefault(id(p), (role, name))
+        return names
+
+    def _protected_model_params(self):
+        clipped = {id(p): p for p in self.trainable.parameters()}
+        modules = (_raw(self.student), self.writer_aux, self.teacher)
+        readonly = {id(p): p for module in modules for p in module.parameters() if id(p) not in clipped}
+        return list(clipped.values()), list(readonly.values())
+
+    def _check_optimizer_ablation_scales(self, optimizer, checks=None):
+        if checks is None:
+            checks = _OptimizerChecks(allow_staged_rates=True)
+        # A rejected eager/graph schedule must not replace the last validated replay
+        # scalars or leave inferred optimizer bindings pinned after local/DDP rejection.
+        cache = None if checks.graph else getattr(optimizer, "_g65_fused_scalars", _MISSING_ATTR)
+        bound_snapshot = _snapshot_bound_attrs(optimizer)
+        if isinstance(cache, dict):
+            optimizer._g65_fused_scalars = cache.copy()
+        if checks.defer_adopt and checks.rollback_bound is None:
+            checks.rollback_bound = bound_snapshot
+        if not checks.graph and checks.defer_adopt and checks.rollback_cache is None and cache is not None:
+            checks.rollback_cache = cache
+        try:
+            self._validate_optimizer(optimizer, checks)
+        except Exception:
+            if not checks.graph:
+                if cache is _MISSING_ATTR:
+                    if hasattr(optimizer, "_g65_fused_scalars"):
+                        delattr(optimizer, "_g65_fused_scalars")
+                elif cache is not None:
+                    optimizer._g65_fused_scalars = cache
+            _restore_bound_attrs(optimizer, bound_snapshot)
+            checks.rollback_bound = None
+            checks.rollback_cache = None
+            checks.adopted_schedule = None
+            raise
+
+    def _validate_optimizer(self, optimizer, checks):
+        if optimizer is None and not self._ablation_keys:
+            return
+        groups = getattr(optimizer, "param_groups", ())
+        clipped, readonly = self._protected_model_params()
+        _validate_optimizer_groups(optimizer, groups, checks, model_params=clipped, readonly_params=readonly)
+        auto_bind = bool(groups) and not hasattr(optimizer, "_g65_bound_partition")
+        origin = getattr(optimizer, "_g65_origin", {})
+        partition, roles = _optimizer_structure(groups)
+        expected_partition = getattr(optimizer, "_g65_bound_partition", origin.get("partition", partition))
+        expected_roles = getattr(optimizer, "_g65_bound_roles", origin.get("roles", roles))
+        if roles != expected_roles or getattr(optimizer, "_g65_missing_muon_role", False):
+            raise ValueError("stale optimizer parameter roles, rebuild the optimizer")
+        if partition != expected_partition:
+            for (_, _, kind), (_, _, expected) in zip(partition, expected_partition):
+                if kind != expected:
+                    reason = "unexpected" if expected is None else "inconsistent"
+                    raise ValueError(f"{reason} ablation metadata in optimizer partition")
+            kind = "freeze" if self.gdn2_l5_soft_occ_freeze else "sink"
+            raise ValueError(f"stale {kind} optimizer partition, rebuild the optimizer")
+        if self._ablation_keys or any("use_muon" in group for group in groups):
+            self._validate_ablation_groups(optimizer, groups, checks, auto_bind)
+            if auto_bind:
+                optimizer._g65_bound_partition, optimizer._g65_bound_roles = partition, roles
+
+    def _validate_ablation_groups(self, optimizer, groups, checks, auto_bind):
+        raw = _raw(self.student)
+        live = {}
+        if self.qm_absent_null_sink:
+            live[raw.qm_refiner.absent_null_sink] = ("sink", _sink_lr_scale(raw.qm_refiner))
+        if self.gdn2_l5_soft_occ_freeze:
+            mixer = _freeze_block(raw).mixer
+            scale = _freeze_lr_scale(mixer)
+            for key in _FREEZE_NAMES:
+                live[getattr(mixer, key)] = ("freeze", scale)
+        missing = {p for p in live if p.requires_grad}
+        ablation_ids = {id(p) for p in live}
+        backbone_ids = {id(p) for name, p in raw.named_parameters()
+                        if name.startswith(("backbone.", "feature_encoder.backbone."))}
+        respect = _optimizer_config(optimizer, "respect_param_lr_scale")
+        bound_bb = _optimizer_config(optimizer, "backbone_lr_scale")
+        muon = any("use_muon" in g for g in groups)
+        new_scale = _optimizer_config(optimizer, "new_module_lr_scale")
+        inferred_new = None
+        if muon:
+            origin = getattr(optimizer, "_g65_origin", {})
+            _check_matched_build(origin, bound_bb, respect, new_scale)
+            if respect is None and not origin:
+                respect = _muon_stamp(groups, "respect_param_lr_scale")
+            student_ids = {id(p) for p in raw.parameters()}
+            for group in groups:
+                if sum(bool(group.get(k)) for k in ("is_new_module", "is_backbone", "is_projector")) > 1:
+                    raise ValueError("conflicting optimizer parameter group roles")
+                if group.get("is_projector") and any(id(p) in student_ids for p in group["params"]):
+                    raise ValueError("invalid optimizer is_projector parameter membership")
+                if group.get("is_backbone") and (not group["params"] or any(
+                        id(p) not in backbone_ids for p in group["params"])):
+                    raise ValueError("invalid optimizer is_backbone parameter membership")
+            snapshots = _initial_snapshots(optimizer)
+            if snapshots[0] is None and auto_bind:
+                if bound_bb is None:
+                    bound_bb = _muon_stamp(groups, "backbone_lr_scale")
+                if checks.graph and any(torch.is_tensor(g.get(k)) for g in groups
+                                        for k in ("base_lr" if "base_lr" in g else "lr", "initial_lr")):
+                    raise ValueError("optimizer tensor peaks require eager binding")
+                snapshots = _construction_rates(groups, allow_device=not checks.graph)
+            if not checks.graph:
+                adopted = _maybe_adopt_paused_schedule(optimizer, groups, snapshots, commit=False)
+                if adopted[1] is not snapshots[1]:
+                    snapshots = adopted
+                    checks.adopted_schedule = adopted[1]
+            _, conflict = _resolved_initial_lrs(snapshots)
+            if conflict:
+                raise ValueError("conflicting optimizer initial_lr")
+            initial_wds = getattr(optimizer, "_g65_bound_initial_weight_decays", origin.get("initial_weight_decays"))
+            if initial_wds is None:
+                if checks.graph and any(torch.is_tensor(g.get("weight_decay")) for g in groups):
+                    raise ValueError("optimizer tensor weight_decay requires eager binding")
+                initial_wds = tuple(_initial_weight_decay(g, allow_device=not checks.graph) for g in groups)
+
+            def infer_respect():
+                # Separation can contradict an explicit policy. A plain split alone
+                # cannot authorize resuming an unbound zero-peak schedule.
+                return _infer_across_snapshots(
+                    snapshots, lambda rates: _infer_respect_param_lr_scale(
+                        groups, rates, ablation_ids, backbone_ids, bound_bb, new_scale=new_scale,
+                        check_separation=respect is not None, initial_wds=initial_wds),
+                    "conflicting optimizer respect_param_lr_scale", structural=True)
+
+            inferred_respect = None
+            matched_build = origin.get("matched_build")
+            if origin.get("respect_param_lr_scale") is None:
+                inferred_respect = infer_respect()
+                if inferred_respect is not None:
+                    if respect is not None and respect is not inferred_respect:
+                        raise ValueError("conflicting optimizer respect_param_lr_scale")
+                    respect = inferred_respect
+            if origin.get("native_new_module_lr_scale") is None:
+                ablation_scales = {id(p): scale for p, (_, scale) in live.items() if p.requires_grad}
+                inferred_new = _infer_across_snapshots(
+                    snapshots, lambda rates: _infer_new_scale(
+                        groups, rates, ablation_ids, backbone_ids, respect, bound_bb, ablation_scales=ablation_scales),
+                    "conflicting optimizer new_module_lr_scale")
+                if new_scale is not None and inferred_new is not None and not math.isclose(
+                        new_scale, inferred_new, rel_tol=1e-6):
+                    raise ValueError("conflicting optimizer new_module_lr_scale")
+                new_scale = new_scale or inferred_new
+            # If only hinted parameters are new and all hints are new, the
+            # snapshot identifies their combined ratio, not its two factors.
+            # When matched_build already records respect_param_lr_scale, use it
+            # to factor a positive snapshot ratio without authorizing zero peaks;
+            # otherwise normalize by hints for this check only, without binding.
+            combined_only = False
+            if respect is None and new_scale is None and snapshots[0] is not None:
+                if any(group.get("is_new_module") for group in groups) and all(
+                        bool(group.get("is_new_module")) == (_param_lr_hint(p) not in (None, 1.))
+                        for group in groups for p in group["params"]):
+                    if matched_build is not None and matched_build[1] is not None:
+                        inferred_new = _infer_across_snapshots(
+                            snapshots, lambda rates: _infer_new_scale(
+                                groups, rates, ablation_ids, backbone_ids, matched_build[1], bound_bb),
+                            "conflicting optimizer new_module_lr_scale")
+                        if inferred_new is not None:
+                            inferred_new = _canonical_scale(inferred_new, matched_build[2])
+                            respect, new_scale = matched_build[1], inferred_new
+                    elif matched_build is not None and matched_build[2] is not None:
+                        matches, saw_evidence = [], False
+                        for candidate in (False, True):
+                            try:
+                                ratio = _infer_across_snapshots(
+                                    snapshots, lambda rates, c=candidate: _infer_new_scale(
+                                        groups, rates, ablation_ids, backbone_ids, c, bound_bb),
+                                    "conflicting optimizer new_module_lr_scale")
+                            except ValueError:
+                                saw_evidence = True
+                                continue
+                            if ratio is not None:
+                                saw_evidence = True
+                                if math.isclose(ratio, matched_build[2], rel_tol=1e-6):
+                                    matches.append(candidate)
+                        if len(matches) == 1:
+                            respect = matches[0]
+                            new_scale = inferred_new = float(matched_build[2])
+                        elif saw_evidence:
+                            raise ValueError("conflicting optimizer new_module_lr_scale")
+                    else:
+                        inferred_new = _infer_across_snapshots(
+                            snapshots, lambda rates: _infer_new_scale(
+                                groups, rates, ablation_ids, backbone_ids, True, bound_bb),
+                            "conflicting optimizer new_module_lr_scale")
+                        new_scale = inferred_new
+                        combined_only = new_scale is not None
+            if origin.get("respect_param_lr_scale") is None and inferred_respect is None and new_scale is not None:
+                inferred_respect = infer_respect()
+                if inferred_respect is not None:
+                    if respect is not None and respect is not inferred_respect:
+                        raise ValueError("conflicting optimizer respect_param_lr_scale")
+                    respect = inferred_respect
+            if respect is None:
+                ambiguous = (group for group in groups if any(
+                    _param_lr_hint(p) not in (None, 1.) for p in group["params"]))
+                if not _zero_rates(ambiguous, checks):
+                    raise ValueError("unresolved optimizer respect_param_lr_scale, bind_g65_ablation_optimizer required")
+        # Reject misplaced metadata before using any group as a rate reference.
+        ablation_groups, deferred_buckets = [], []
+        for group in groups:
+            group_ablation = [p for p in group["params"] if p in live]
+            if group_ablation:
+                if muon and bound_bb is None and any(id(p) in backbone_ids for p in group["params"]):
+                    deferred_buckets.append((group, group_ablation))
+                elif muon:
+                    _validate_mixed_muon_bucket(group, group_ablation, live, checks, respect, backbone_ids, bound_bb)
+                else:
+                    _validate_tagged_ablation_members(group, live)
+                ablation_groups.append((group, group_ablation))
+            elif any(key in group for key in ("_g65_ablation_lr_scale", "_g65_ablation_kind",
+                                              "_g65_standalone_ablation")):
+                raise ValueError("unexpected ablation metadata on non-ablation optimizer group")
+        if muon:
+            inferred_bb_from_rates = False
+            if origin.get("backbone_lr_scale") is None:
+                if not backbone_ids:
+                    if bound_bb is None:
+                        bound_bb = (matched_build[0] if matched_build is not None and matched_build[0] is not None
+                                    else 1.)
+                else:
+                    bb_measured = []
+                    inferred_bb = _infer_across_snapshots(
+                        snapshots, lambda rates: _infer_backbone_scale(
+                            groups, rates, backbone_ids, ablation_ids, respect, new_scale,
+                            strict=bound_bb is None, measured=bb_measured),
+                        "conflicting optimizer backbone_lr_scale")
+                    inferred_bb_from_rates = bool(bb_measured)
+                    # With no peaks, a backbone merged into ordinary buckets still
+                    # carries the native unit multiplier.
+                    if inferred_bb is None and bound_bb is None and snapshots[0] is not None and not any(
+                            snap and any((r or 0.) > 0 for r in snap) for snap in snapshots):
+                        inferred_bb = _infer_backbone_scale(groups, snapshots[0], backbone_ids, ablation_ids,
+                                                            respect, new_scale)
+                    if inferred_bb is not None:
+                        if bound_bb is None:
+                            bound_bb = inferred_bb
+                        elif not math.isclose(bound_bb, inferred_bb, rel_tol=1e-5):
+                            raise ValueError("conflicting optimizer backbone_lr_scale")
+            _check_matched_build(origin, bound_bb if backbone_ids else _optimizer_config(optimizer, "backbone_lr_scale"),
+                                 None if combined_only else respect, None if combined_only else new_scale)
+            if (inferred_bb_from_rates and bound_bb is not None
+                    and _optimizer_config(optimizer, "backbone_lr_scale") is None):
+                bound_bb = _canonical_scale(
+                    bound_bb, matched_build[0] if matched_build is not None else None,
+                    origin.get("initial_backbone_lr_scale"))
+            if (not combined_only and new_scale is not None
+                    and _optimizer_config(optimizer, "new_module_lr_scale") is None):
+                new_scale = _canonical_scale(
+                    new_scale, origin.get("native_new_module_lr_scale"),
+                    matched_build[2] if matched_build is not None else None,
+                    origin.get("initial_new_module_lr_scale"))
+                if inferred_new is not None:
+                    inferred_new = _canonical_scale(inferred_new, new_scale)
+            if bound_bb is not None and any(
+                    "_g65_backbone_lr_scale" in g
+                    and _ablation_scalar(g["_g65_backbone_lr_scale"], "backbone_lr_scale", positive=True) != bound_bb
+                    for g in groups):
+                raise ValueError("invalid optimizer backbone_lr_scale")
+            if respect is not None and any(g.get("_g65_respect_param_lr_scale", respect) is not respect for g in groups):
+                raise ValueError("invalid optimizer respect_param_lr_scale")
+            for group, group_ablation in deferred_buckets:
+                _validate_mixed_muon_bucket(group, group_ablation, live, checks, respect, backbone_ids, bound_bb)
+        peers = [g for g in groups if _unscaled_peer(g, ablation_ids, bound_respect=respect,
+                                                     backbone_ids=backbone_ids, bound_backbone=bound_bb)]
+        if muon and (not _validate_muon_new_module_roles(optimizer, groups, peers, checks, ablation_ids=ablation_ids,
+                                                        respect=respect, inferred_new=inferred_new,
+                                                        backbone_ids=backbone_ids, bound_bb=bound_bb,
+                                                        snapshots=snapshots)
+                     or not _validate_backbone_groups(optimizer, groups, peers, checks, backbone_ids=backbone_ids,
+                                                      ablation_ids=ablation_ids, bound_respect=respect,
+                                                      bound_backbone=bound_bb, new_scale=new_scale,
+                                                      snapshots=snapshots)):
+            raise ValueError("stale freeze or sink lr_scale, rebuild the optimizer after checkpoint load")
+        freeze_groups = []
+        for group, group_ablation in ablation_groups:
+            for param in group_ablation:
+                kind, scale = live[param]
+                if not param.requires_grad:
+                    key = "_g65_ablation_lr_scale"
+                    if (group.get("_g65_ablation_kind", kind) != kind
+                            or key in group and not checks.valid(checks.scalar(group[key], key) == scale)):
+                        raise ValueError("inconsistent ablation metadata on optimizer group")
+                    continue
+                missing.discard(param)
+                if ("weight_decay" in group
+                        and not checks.valid(checks.scalar(group["weight_decay"], "weight_decay") == 0.)):
+                    raise ValueError(f"{kind} weight_decay must be zero, rebuild the optimizer")
+                if not _valid_ablation_rates(optimizer, group, groups, peers, kind, scale, checks,
+                                             inferred_new=inferred_new):
+                    raise ValueError(f"stale {kind} lr_scale, rebuild the optimizer after checkpoint load")
+                if kind == "freeze":
+                    freeze_groups.append(group)
+        if len(freeze_groups) > 1:
+            # Both parameters belong to one gate, including ordinary and mixed sources.
+            peer = freeze_groups[0]
+            for group in freeze_groups[1:]:
+                if not _rates_match(group, peer, 1., checks):
+                    raise ValueError("stale freeze lr_scale across coupled parameters, rebuild the optimizer")
+        if missing:
+            raise ValueError("missing trainable ablation parameters, rebuild the optimizer after registration")
+
+        if muon:
+            if respect is not None and not combined_only:
+                optimizer._g65_bound_respect_param_lr_scale = respect
+            if bound_bb is not None:
+                optimizer._g65_bound_backbone_lr_scale = float(bound_bb)
+            if (_optimizer_config(optimizer, "new_module_lr_scale") is None and not combined_only
+                    and any(g.get("is_new_module") for g in groups)):
+                eff_new = new_scale if new_scale is not None else origin.get("native_new_module_lr_scale")
+                if eff_new is not None:
+                    optimizer._g65_bound_new_module_lr_scale = float(eff_new)
+            if auto_bind:
+                optimizer._g65_bound_initial_base_lrs = snapshots[0]
+                if not checks.defer_adopt or checks.adopted_schedule is None:
+                    optimizer._g65_bound_initial_schedule_lrs = snapshots[1]
+                optimizer._g65_bound_initial_weight_decays = initial_wds
+            if not checks.defer_adopt:
+                _commit_adopted_schedule(optimizer, checks)
+
     def make_optimizer(self, lr=1e-4, **kwargs):
+        with _POLICY_LOCK:
+            if id(_raw(self.student)) in _PENDING_LOADS:
+                raise RuntimeError("cannot create optimizer during checkpoint load")
+            return self._make_optimizer(lr, **kwargs)
+
+    def _make_optimizer(self, lr, **kwargs):
         kwargs.setdefault("fused", self._is_rollout_mode or next(self.trainable.parameters()).is_cuda)
         if not (self.qm_absent_null_sink or self.gdn2_l5_soft_occ_freeze):
-            return torch.optim.AdamW(self.trainable_parameters(), lr=lr, **kwargs)
+            optimizer = torch.optim.AdamW(self.trainable_parameters(), lr=lr, **kwargs)
+            return bind_g65_ablation_optimizer(optimizer)
         groups = build_g65_ablation_adamw_param_groups(self.trainable, lr=lr,
                                                        weight_decay=kwargs.get("weight_decay", 0.01))
         optimizer = torch.optim.AdamW(groups, lr=lr, **kwargs)
+        self._check_optimizer_ablation_scales(optimizer)
         if self.qm_absent_null_sink:
             self._optimizer_sink_lr_scale = g63b._sink_lr_scale(_raw(self.student).qm_refiner)
+        if self.gdn2_l5_soft_occ_freeze:
+            self._optimizer_freeze_lr_scale = _freeze_lr_scale(_freeze_block(_raw(self.student)).mixer)
         return optimizer
 
     def _reset_pending(self):
@@ -6601,6 +10054,8 @@ class Stage3TrainAccelBridge(g62.CausalEndpointStage3Bridge):
     def zero_grad(self):
         """Discard the entire pending update, including any writer gradients."""
         self.trainable.zero_grad(set_to_none=True)
+        self._pending_kd_gate_counts.zero_()
+        self._kd_update_gen += 1
         self._reset_pending()
 
     def _record_veto(self, metrics, norm=None):
@@ -6613,19 +10068,47 @@ class Stage3TrainAccelBridge(g62.CausalEndpointStage3Bridge):
         self._record_stairs(before)
         self._record_veto(metrics, _grad_norm(self))
 
-    def _commit(self, optimizer, metrics, norm, *, hard_only=False, manual=False):
+    def _commit(self, optimizer, metrics, norm, *, hard_only=False, manual=False, clip_max_norm=_NO_CLIP, preflight=None):
         """Run after eager backward or replay, never inside a captured graph."""
-        if hasattr(optimizer, "found_inf"):
-            raise RuntimeError("optimizer already has an active AMP scaler")
+        # DDP train_step already voted during preflight. Manual finish_step
+        # has no layout vote, so encode invalid optimizers above the veto bit.
+        if preflight is not None:
+            opt_error, checks = preflight
+        else:
+            checks = _OptimizerChecks(graph=self._pool_live and not self._optimizer_warmup and not manual)
+            opt_error = None
+            if manual or self._group is None:
+                opt_error = self._optimizer_preflight(optimizer, None, checks)
         gated_ema = getattr(self.ema_callback, "step_if", None)
         if gated_ema is not None and not callable(gated_ema):
             raise TypeError("ema_callback must be callable or implement step_if")
         if self.ema_callback is not None and gated_ema is None and not callable(self.ema_callback):
             raise TypeError("ema_callback must be callable or implement step_if")
         self._record_veto(metrics, norm)
+        if checks.bad is not None:
+            self._pending_veto |= checks.bad
         bad_flag = self._pending_veto.to(torch.int32)
         if self._group is not None:
+            if manual:
+                opt_error, _ = _optimizer_consensus(optimizer, self._group, self._device, opt_error,
+                                                     param_names=self._consensus_param_names, before_backward=False)
+            if opt_error:
+                bad_flag.fill_(2)
             dist.all_reduce(bad_flag, op=dist.ReduceOp.MAX, group=self._group)
+            if manual and int(bad_flag) == 2:
+                _rollback_bound_attrs(optimizer, checks)
+                raise ValueError(opt_error or "invalid ablation optimizer on another rank, rebuild the optimizer")
+            if manual:
+                _commit_adopted_schedule(optimizer, checks)
+        else:
+            _commit_adopted_schedule(optimizer, checks)
+        if clip_max_norm is not _NO_CLIP:
+            torch.nn.utils.clip_grads_with_norm_(self.trainable.parameters(), clip_max_norm, norm)
+        # Publish the entire accumulated update only after the global veto
+        # vote. Both replay and eager backward write the same device buffer.
+        accepted_counts = torch.where(bad_flag.bool(), 0, self._pending_kd_gate_counts)
+        self._pending_kd_gate_counts.zero_()
+        self._kd_update_gen += 1
         # Static replay has a single objective and no pending eager forwards.
         occ_inactive = (self._pending_occ_inactive if self._pending_metrics is not None
                         else hard_only and self._occ_inactive())
@@ -6653,15 +10136,17 @@ class Stage3TrainAccelBridge(g62.CausalEndpointStage3Bridge):
         if diag_anchors:
             clear_anchor(diag_anchors)
         supports_device_found_inf = (
-            (isinstance(optimizer, torch.optim.AdamW) and all(group["fused"] for group in optimizer.param_groups))
+            (isinstance(optimizer, (torch.optim.Adam, torch.optim.AdamW))
+             and all(group["fused"] for group in optimizer.param_groups))
             or bool(getattr(optimizer, "_supports_device_found_inf", False))
         )
         if supports_device_found_inf and (self.ema_callback is None or gated_ema is not None):
             optimizer.found_inf = bad_flag.float()
             try:
-                optimizer.step()
+                _step_optimizer(optimizer, checks.graph, bad_flag.bool())
             finally:
                 del optimizer.found_inf
+            self._kd_gate_counts.add_(accepted_counts)
             self.step_vetoed = bad_flag.bool()
             self.stats["vetoed_steps"] = self.stats["vetoed_steps"] + bad_flag.long()
             # Preserve accepted gradients for diagnostics. A rejected
@@ -6680,7 +10165,8 @@ class Stage3TrainAccelBridge(g62.CausalEndpointStage3Bridge):
             self.trainable.zero_grad(set_to_none=True)
             self.stats["vetoed_steps"] += 1
         else:
-            optimizer.step()
+            _step_optimizer(optimizer, checks.graph)
+            self._kd_gate_counts.add_(accepted_counts)
             if callable(self.ema_callback):
                 self.ema_callback()
         if gated_ema is not None and not callable(self.ema_callback):
@@ -6688,11 +10174,30 @@ class Stage3TrainAccelBridge(g62.CausalEndpointStage3Bridge):
 
     def finish_step(self, optimizer, max_norm=1.):
         """Return the pre-clip norm. Inspect step_vetoed before external EMA updates."""
-        if self.accelerated:
-            g63a._providers().g29.finalize_g29_qm_grads(_raw(self.student))
-        norm = torch.nn.utils.clip_grad_norm_(self.trainable.parameters(), max_norm)
+        checks = _OptimizerChecks(graph=False)
+        try:
+            validated_max_norm = _validate_max_norm(max_norm)
+        except (TypeError, ValueError, RuntimeError, OverflowError) as exc:
+            if self._group is None:
+                raise
+            validated_max_norm = _NO_CLIP
+            opt_error = f"optimizer preflight failed ({exc})"
+        else:
+            if self.accelerated:
+                g63a._providers().g29.finalize_g29_qm_grads(_raw(self.student))
+            opt_error = self._optimizer_preflight(optimizer, None, checks)
+        if opt_error is None:
+            try:
+                norm = _grad_norm(self)
+            except (RuntimeError, TypeError, ValueError) as exc:
+                if self._group is None:
+                    raise
+                opt_error = f"gradient norm failed ({exc})"
+        if opt_error is not None:
+            norm = torch.zeros((), device=self._device)
         self._commit(optimizer, norm if self._pending_metrics is None else self._pending_metrics, norm,
-                     hard_only=self._pending_metrics is not None and self._pending_hard_only, manual=True)
+                     hard_only=self._pending_metrics is not None and self._pending_hard_only, manual=True,
+                     clip_max_norm=validated_max_norm, preflight=(opt_error, checks))
         return norm
 
     def export_clean_student(self, *, bare=None):
@@ -6729,6 +10234,8 @@ def _save_dustbin(raw, state, prefix, metadata):
     metadata["g65_dustbin"] = g63b._dustbin_policy(raw)
     if prefix + _ABLATION_KEYS[0] in state:
         metadata["qm_absent_null_sink_lr_scale"] = g63b._sink_lr_scale(raw.qm_refiner)
+    if prefix + _ABLATION_KEYS[1] in state:
+        metadata["gdn2_l5_occ_freeze_lr_scale"] = _freeze_lr_scale(_freeze_block(raw).mixer)
 
 
 def _save_u1_rope(raw, state, prefix, metadata):
@@ -6754,7 +10261,15 @@ def _preflight_policies(raw, metadata):
     return dustbin, rope
 
 
+def _validate_scale_metadata(raw, metadata):
+    if "gdn2_l5_occ_freeze_lr_scale" in metadata:
+        g63b._validate_freeze_lr_scale_value(metadata["gdn2_l5_occ_freeze_lr_scale"])
+    if "qm_absent_null_sink_lr_scale" in metadata:
+        g63b._sink_lr_scale(getattr(raw, "qm_refiner", None), metadata)
+
+
 def _check_checkpoint_policy(raw, metadata, *, new_owner=False):
+    _validate_scale_metadata(raw, metadata)
     dustbin, rope = _preflight_policies(raw, metadata)
     lease = _POLICY_LEASES.get(id(raw))
     if lease is not None and (len(lease.owners) > 1 or new_owner):
@@ -6764,6 +10279,9 @@ def _check_checkpoint_policy(raw, metadata, *, new_owner=False):
             raise RuntimeError("cannot change student policy via checkpoint load while overlapping G65 bridges are active")
         if lease.config.sink and g63b._sink_lr_scale(raw.qm_refiner, metadata) != lease.sink_lr_scale:
             raise RuntimeError("cannot change sink lr_scale while overlapping G65 bridges are active")
+        if (lease.config.freeze
+                and _freeze_lr_scale(_freeze_block(raw).mixer, metadata, default=1.) != lease.freeze_lr_scale):
+            raise RuntimeError("cannot change freeze lr_scale while overlapping G65 bridges are active")
     return dustbin, rope
 
 
@@ -6826,6 +10344,8 @@ def _load_with_policy(module, root, state_dict, strict, assign=False, *, caller=
             caller._drop_graph()
         elif len(pending.owners) > 1:
             _check_checkpoint_policy(raw, metadata)
+        # A sibling or post-hook can reject the load after native copying.
+        _save_load_tensors(pending.undo, module, assign)
         # Only the public root knows whether every sibling loaded successfully.
         result = type(module).load_state_dict(module, state_dict, strict=strict, assign=assign)
         with _POLICY_LOCK:
@@ -6844,6 +10364,9 @@ def _load_with_policy(module, root, state_dict, strict, assign=False, *, caller=
             _save_attribute(pending.undo, lease, "effective_policy")
             _save_attribute(pending.undo, lease, "sink_lr_scale")
             lease.effective_policy, lease.sink_lr_scale = policy, scale
+            if lease.config.freeze:
+                _save_attribute(pending.undo, lease, "freeze_lr_scale")
+                lease.freeze_lr_scale = _freeze_lr_scale(_freeze_block(raw).mixer)
     except BaseException:
         with _POLICY_LOCK:
             pending.begin_mutation(raw, rollback=True)
@@ -6887,16 +10410,20 @@ def _wrap_student_load(module, stack, root=""):
 
 
 def _check_nested_policy(raw, state, prefix, metadata):
+    _validate_scale_metadata(raw, metadata)
     # Child hooks always see strict=True, even when the outer caller passed False.
     # Leave ordinary key and shape diagnostics entirely to the native loader.
     dustbin, rope = _preflight_policies(raw, metadata)
     live = _registered_ablations(raw)
     sink = live["qm_absent_null_sink"]
     freeze = live["gdn2_l5_soft_occ_freeze"]
+    mixer = _freeze_block(raw).mixer if freeze else None
     if ((dustbin is not None and dustbin != g63b._dustbin_policy(raw))
             or (rope is not None and rope != g63b._u1_rope_policy(raw))
             or any(prefix + key in state and not registered
                    for key, registered in zip(_ABLATION_KEYS, (sink, freeze, freeze), strict=True))
+            or (("gdn2_l5_occ_freeze_lr_scale" in metadata or any(prefix + k in state for k in _ABLATION_KEYS[1:]))
+                and (not freeze or _freeze_lr_scale(mixer, metadata, default=1.) != _freeze_lr_scale(mixer)))
             or ("qm_absent_null_sink_lr_scale" in metadata and (
                 not sink or g63b._sink_lr_scale(raw.qm_refiner, metadata) != g63b._sink_lr_scale(raw.qm_refiner)))):
         raise RuntimeError("policy- or ablation-changing load requires calling load_state_dict "
@@ -6922,8 +10449,7 @@ def _restore_ablation(raw, state, prefix, metadata=None, strict=False, *args):
         return
 
     dustbin, rope = _check_checkpoint_policy(raw, metadata)
-    tensors, scale = _validate_student_state(raw, state, prefix, metadata)
-    _save_ablation_parameters(pending.undo, raw, metadata.get("assign_to_params_buffers", False))
+    tensors, scale, freeze_scale = _validate_student_state(raw, state, prefix, metadata)
     # A provisional registration must stay reserved until commit or rollback.
     # With no new slots, owners may still join or leave during native copying.
     promoted = False
@@ -6934,6 +10460,8 @@ def _restore_ablation(raw, state, prefix, metadata=None, strict=False, *args):
             promoted = True
             if key == _ABLATION_KEYS[0]:
                 _save_attribute(pending.undo, owner, "_g65_absent_null_sink_lr_scale")
+            else:
+                _save_attribute(pending.undo, owner, "_g65_occ_freeze_lr_scale")
             pending.undo.callback(_restore_slots, owner, _ablation_slots(owner, (attr,)))
             device = (owner.base_queries if key == _ABLATION_KEYS[0] else owner.d_skip).device
             if attr in owner._buffers:
@@ -6947,29 +10475,31 @@ def _restore_ablation(raw, state, prefix, metadata=None, strict=False, *args):
         pending.metadata["g65_u1_rope"] = rope
     if _ABLATION_KEYS[0] in tensors:
         pending.metadata["qm_absent_null_sink_lr_scale"] = scale
-    pending.commit = partial(_restore_student_state, raw, tensors, scale, dustbin, rope, pending.undo)
+    if freeze_scale is not None:
+        pending.metadata["gdn2_l5_occ_freeze_lr_scale"] = freeze_scale
+    pending.commit = partial(_restore_student_state, raw, tensors, scale, freeze_scale, dustbin, rope, pending.undo)
     with _POLICY_LOCK:
         pending.mutating = promoted
 
 
 @torch.no_grad()
-def _restore_ablation_parameter(param, saved):
+def _restore_load_tensor(tensor, saved):
     with torch._C.DisableTorchFunction():
-        param.copy_(saved)
+        tensor.copy_(saved)
 
 
-def _save_ablation_parameters(undo, raw, assign):
-    # Native copying happens after this pre-hook, before final verification.
-    qm, _, mixer = g63b._ablation_parts(raw)
-    for module, names in ((qm, ("absent_null_sink",)), (mixer, _FREEZE_NAMES)):
-        if module is None:
-            continue
-        for name in names:
-            param = module._parameters.get(name)
-            if param is not None:
-                undo.callback(_restore_ablation_parameter, param, param.detach().clone())
+def _save_load_tensors(undo, root, assign):
+    seen = set()
+    for module in root.modules():
+        for slots in (module._parameters, module._buffers):
+            for name, tensor in slots.items():
+                if tensor is None:
+                    continue
+                if id(tensor) not in seen:
+                    undo.callback(_restore_load_tensor, tensor, tensor.detach().clone())
+                    seen.add(id(tensor))
                 if assign:
-                    undo.callback(module._parameters.__setitem__, name, param)
+                    undo.callback(slots.__setitem__, name, tensor)
 
 
 def _registered_ablations(raw):
@@ -6984,9 +10514,10 @@ def _registered_ablations(raw):
 
 def _validate_student_state(raw, state, prefix, metadata):
     # Validate every prospective registration before changing flags or slots.
+    _validate_scale_metadata(raw, metadata)
     tensors = {k: state[prefix + k] for k in _ABLATION_KEYS if prefix + k in state}
     sink = _ABLATION_KEYS[0] in tensors
-    freeze = _ABLATION_KEYS[1] in tensors
+    freeze = any(key in tensors for key in _ABLATION_KEYS[1:])
     qm = getattr(raw, "qm_refiner", None)
     live = _registered_ablations(raw)
     lease = _POLICY_LEASES.get(id(raw))
@@ -6995,8 +10526,15 @@ def _validate_student_state(raw, state, prefix, metadata):
     if required is not None and live != required:
         raise ValueError("registered ablation topology differs from student policy")
     scale = g63b._sink_lr_scale(qm, metadata) if sink else 1.
-    if not sink and not live["qm_absent_null_sink"] and "qm_absent_null_sink_lr_scale" in metadata:
-        raise ValueError("qm_absent_null_sink_lr_scale requires a sink tensor")
+    freeze_scale = _freeze_lr_scale(_freeze_block(raw).mixer, metadata, default=1.) if freeze else None
+    # Partial loads can repeat a live scale, but cannot change it without weights.
+    if not freeze and "gdn2_l5_occ_freeze_lr_scale" in metadata:
+        if (not live["gdn2_l5_soft_occ_freeze"]
+                or metadata["gdn2_l5_occ_freeze_lr_scale"] != _freeze_lr_scale(_freeze_block(raw).mixer)):
+            raise ValueError("changing gdn2_l5_occ_freeze_lr_scale requires freeze tensors")
+    if not sink and "qm_absent_null_sink_lr_scale" in metadata:
+        if not live["qm_absent_null_sink"] or metadata["qm_absent_null_sink_lr_scale"] != _sink_lr_scale(qm):
+            raise ValueError("changing qm_absent_null_sink_lr_scale requires a sink tensor")
     if live["gdn2_l5_soft_occ_freeze"]:
         # A partial checkpoint may update either member of an existing pair.
         for key, source in tensors.items():
@@ -7014,10 +10552,15 @@ def _validate_student_state(raw, state, prefix, metadata):
             device = (qm.base_queries if sink and owner is qm else owner.d_skip).device
             if source.device != device:
                 raise ValueError(f"checkpoint device differs from registered {key}")
-    return tensors, scale
+    return tensors, scale, freeze_scale
 
 
-def _restore_student_state(raw, tensors, scale, dustbin, rope, undo):
+def _restore_student_state(raw, tensors, scale, freeze_scale, dustbin, rope, undo):
+    # Native hooks may change lease ownership after the preflight.
+    lease = _POLICY_LEASES.get(id(raw))
+    if lease is not None:
+        for bridge in lease.owners:
+            bridge._check_load_scales(scale, freeze_scale)
     # Record changes in application order on the provisional slots' stack.
     # A late checkpoint identity failure must also undo the runtime methods.
     _save_policy_undo(undo, raw, dustbin=dustbin is not None, rope=rope is not None)
@@ -7031,27 +10574,34 @@ def _restore_student_state(raw, tensors, scale, dustbin, rope, undo):
     qm, block, mixer = g63b._ablation_parts(raw)
     if _ABLATION_KEYS[0] in tensors:
         _save_sink_scale(undo, qm)
-        for name in ("_no_weight_decay", "_g65_ablation_param"):
-            _save_attribute(undo, qm.absent_null_sink, name)
         if "_cross_attn" not in vars(qm):
             _save_attribute(undo, qm, "_cross_attn")
             _save_attribute(undo, qm, "__getstate__")
             _install_sink(raw, lr_scale=scale)
         else:
             _register_sink(raw, lr_scale=scale)
-    if _ABLATION_KEYS[1] in tensors and id(raw) not in _POLICY_LEASES:
-        for key in _FREEZE_NAMES:
-            for name in ("_no_weight_decay", "_g65_ablation_param"):
-                _save_attribute(undo, getattr(mixer, key), name)
-        for name in ("_gdn2_accepts_occ_freeze", "_gdn2_qkv_accepts_occ_freeze"):
-            _save_attribute(undo, block, name)
-        for name in ("forward", "__getstate__"):
-            _save_attribute(undo, raw.mid_corr_block, name)
-        _save_attribute(undo, mixer, "use_occ_freeze")
-        _soft_freeze(raw)
+    if freeze_scale is not None:
+        _save_freeze_scale(undo, mixer)
+        if id(raw) in _POLICY_LEASES:
+            _tag_freeze(mixer, freeze_scale)
+        else:
+            for name in ("_gdn2_accepts_occ_freeze", "_gdn2_qkv_accepts_occ_freeze"):
+                _save_attribute(undo, block, name)
+            for name in ("forward", "__getstate__"):
+                _save_attribute(undo, raw.mid_corr_block, name)
+            _save_attribute(undo, mixer, "use_occ_freeze")
+            _soft_freeze(raw, lr_scale=freeze_scale)
     # Non-strict loads may omit an entire ablation without removing its parameters.
     _save_attribute(undo, raw, "_g65_ablations")
     raw._g65_ablations = _registered_ablations(raw)
+    if hasattr(raw, "_g65_prepared_policy"):
+        _save_attribute(undo, raw, "_g65_prepared_policy")
+        policy = dict(raw._g65_prepared_policy, **raw._g65_ablations)
+        if _ABLATION_KEYS[0] in tensors:
+            policy["sink_scale"] = scale
+        if freeze_scale is not None:
+            policy["freeze_scale"] = freeze_scale
+        raw._g65_prepared_policy = policy
 
 
 def _retag_ablations(raw, incompatible_keys):
@@ -7063,10 +10613,8 @@ def _retag_ablations(raw, incompatible_keys):
     qm, _, mixer = g63b._ablation_parts(raw)
     if isinstance(getattr(qm, "absent_null_sink", None), torch.nn.Parameter):
         g63b._tag_sink(qm, g63b._sink_lr_scale(qm))
-    for key in _FREEZE_NAMES:
-        param = getattr(mixer, key, None)
-        if isinstance(param, torch.nn.Parameter):
-            param._g65_ablation_param = param._no_weight_decay = True
+    if all(isinstance(getattr(mixer, key, None), torch.nn.Parameter) for key in _FREEZE_NAMES):
+        _tag_freeze(mixer, _freeze_lr_scale(mixer))
 
 
 def _checkpoint_hooks(raw, stack=None):
@@ -7108,6 +10656,9 @@ def install_g65_stage3_train_accel(teacher, student, *, teacher_mode="bf16_exact
                                   gdn2_l5_soft_occ_freeze: bool | None = None, qm_absent_null_sink: bool | None = None,
                                   gdn2_l5_occ_freeze_init_bias: float | None = None,
                                   qm_absent_null_sink_lr_scale: float | None = None,
+                                  gdn2_l5_occ_freeze_lr_scale: float | None = None,
+                                  rollout_controller: Mapping[str, Any] | None = None,
+                                  teacher_window_policy: str = "recent",
                                   u1_ref_hw: tuple[int, int] | None = None, scale_norm_dustbin: bool | None = None,
                                   dustbin_ref_tokens: int | None = None,
                                   max_graph_shapes: int = 2, ddp_runtime_logging_sample_rate: int = 100,
@@ -7125,6 +10676,8 @@ def install_g65_stage3_train_accel(teacher, student, *, teacher_mode="bf16_exact
                                   gdn2_l5_soft_occ_freeze=gdn2_l5_soft_occ_freeze,
                                   gdn2_l5_occ_freeze_init_bias=gdn2_l5_occ_freeze_init_bias,
                                   qm_absent_null_sink_lr_scale=qm_absent_null_sink_lr_scale,
+                                  gdn2_l5_occ_freeze_lr_scale=gdn2_l5_occ_freeze_lr_scale,
+                                  rollout_controller=rollout_controller, teacher_window_policy=teacher_window_policy,
                                   qm_absent_null_sink=qm_absent_null_sink,
                                   ddp_runtime_logging_sample_rate=ddp_runtime_logging_sample_rate,
                                   max_graph_shapes=max_graph_shapes, absent_mask_kl_weight=absent_mask_kl_weight,
@@ -7220,6 +10773,9 @@ def build_g65_stage3_train_accel_bridge(teacher=None, student=None, *, checkpoin
                                        gdn2_l5_soft_occ_freeze: bool | None = None, qm_absent_null_sink: bool | None = None,
                                        gdn2_l5_occ_freeze_init_bias: float | None = None,
                                        qm_absent_null_sink_lr_scale: float | None = None,
+                                       gdn2_l5_occ_freeze_lr_scale: float | None = None,
+                                       rollout_controller: Mapping[str, Any] | None = None,
+                                       teacher_window_policy: str = "recent",
                                        u1_ref_hw: tuple[int, int] | None = None, scale_norm_dustbin: bool | None = None,
                                        dustbin_ref_tokens: int | None = None,
                                        **options):
@@ -7240,6 +10796,8 @@ def build_g65_stage3_train_accel_bridge(teacher=None, student=None, *, checkpoin
                                           rollout_chunks=rollout_chunks, gdn2_l5_soft_occ_freeze=gdn2_l5_soft_occ_freeze,
                                           gdn2_l5_occ_freeze_init_bias=gdn2_l5_occ_freeze_init_bias,
                                           qm_absent_null_sink_lr_scale=qm_absent_null_sink_lr_scale,
+                                          gdn2_l5_occ_freeze_lr_scale=gdn2_l5_occ_freeze_lr_scale,
+                                          rollout_controller=rollout_controller, teacher_window_policy=teacher_window_policy,
                                           qm_absent_null_sink=qm_absent_null_sink, use_fp8_staircase=use_fp8_staircase,
                                           distractor_compete_weight=distractor_compete_weight,
                                           allow_live_repo=allow_live_repo, **options)
@@ -7441,6 +10999,7 @@ def _make(teacher, size, mode, distributed, *, student_ckpt=None, **options):
                 gdn2_l5_soft_occ_freeze=enabled("gdn2_l5_soft_occ_freeze"),
                 qm_absent_null_sink=enabled("qm_absent_null_sink"),
                 gdn2_l5_occ_freeze_init_bias=bias,
+                gdn2_l5_occ_freeze_lr_scale=options.get("gdn2_l5_occ_freeze_lr_scale"),
                 qm_absent_null_sink_lr_scale=scale)
             student = DDP(raw, device_ids=[device.index], bucket_cap_mb=25, static_graph=True)
         return build_g65_stage3_train_accel_bridge(teacher, student, size=size, teacher_mode=mode, **options)
@@ -7482,7 +11041,14 @@ class _Offload:
 
 
 def _grad_norm(bridge):
-    return torch.nn.utils.get_total_norm([p.grad for p in bridge.trainable.parameters() if p.grad is not None])
+    grads = [p.grad for p in bridge.trainable.parameters() if p.grad is not None]
+    if not grads:
+        dev = getattr(bridge, "_device", None)
+        if dev is None:
+            first = next(bridge.trainable.parameters(), None)
+            dev = first.device if first is not None else torch.device("cpu")
+        return torch.zeros((), device=dev)
+    return torch.nn.utils.get_total_norm(grads)
 
 
 _benchmark_objective = g62._bind(g62.CausalEndpointStage3Bridge.__call__, endpoint_kd_loss=_endpoint_kd)
@@ -7498,7 +11064,16 @@ def _train_step(bridge, opt, batch, profile=None, reference=None, *, zero_grad=T
     if g65 and not warmup and not layout_checked and isinstance(bridge.student, DDP):
         # Direct eager reference calls (including G67 Stage3View) bypass train_step.
         fields, chunks, error = bridge._try_batch_layout(_TrainBatchFields(frames, prompt, truth, **options))
-        bridge._vote_layout(bridge._device, fields.hard_only(bridge), chunks=chunks, layout_error=error)
+        checks = _OptimizerChecks(before_backward=True)
+        error = bridge._optimizer_preflight(opt, error, checks)
+        error, sig = _optimizer_consensus(opt, bridge._group, bridge._device, error,
+                                          param_names=bridge._consensus_param_names, before_backward=True)
+        try:
+            bridge._vote_layout(bridge._device, fields.hard_only(bridge), chunks=chunks, layout_error=error, opt_sig=sig)
+        except Exception:
+            _rollback_bound_attrs(opt, checks)
+            raise
+        _commit_adopted_schedule(opt, checks)
         batch = _TrainBatch(*fields)
         frames, prompt, truth = batch[:3]
         options = batch.options()
@@ -7517,8 +11092,10 @@ def _train_step(bridge, opt, batch, profile=None, reference=None, *, zero_grad=T
     pool = bridge._shared_pool() if warmup else None
     if warmup:
         options["targets"] = bridge._training_targets(batch)
+    diagnostic = g65 and reference is not None and not step_optimizer
     with (bridge._publish_pooled_grads() if warmup else nullcontext(),
-          bridge._student_pool(pool) if warmup else nullcontext()):
+          bridge._student_pool(pool) if warmup else nullcontext(),
+          patch.object(bridge, "_kd_diagnostic", True) if diagnostic else nullcontext()):
         with torch.autocast("cuda", dtype=torch.bfloat16, enabled=frames.is_cuda, cache_enabled=False):
             out = forward(frames, prompt, target_masks=truth, **options)
         if profile:
@@ -7562,6 +11139,12 @@ def _check_graphs(start):
 def _pgscand():
     fields = dict(line.split() for line in Path("/proc/vmstat").read_text().splitlines())
     return int(fields["pgscan_kswapd"]) + int(fields["pgscan_direct"])
+
+
+def _materialize_stats(stats):
+    """Snapshot device scalars only at reporting and serialization boundaries."""
+    return {key: value.detach().item() if torch.is_tensor(value) and value.ndim == 0 else value
+            for key, value in stats.items()}
 
 
 def _measure(teacher, size, mbs, mode, warmup, iters, profile=False, reference=None, offload=0,
@@ -7626,12 +11209,11 @@ def _measure(teacher, size, mbs, mode, warmup, iters, profile=False, reference=N
             reserved.append(torch.cuda.max_memory_reserved() / 2**30)
             rows.append(_values(metrics))
             del metrics, batch
-        stats = dict(getattr(bridge, "stats", {}))
+        stats = _materialize_stats(getattr(bridge, "stats", {}))
         if mode == "g62":
-            stats.update({k: counters[k] - initial[k] for k in _STAIR_STATS})
+            stats.update(_materialize_stats({k: counters[k] - initial[k] for k in _STAIR_STATS}))
         else:
-            stats.update(bridge.staircase_stats())
-            stats["vetoed_steps"] = int(stats.get("vetoed_steps", 0))
+            stats.update(_materialize_stats(bridge.staircase_stats()))
         _check_staircase(stats)
         chunks = mbs // math.gcd(mbs, _teacher_cap(size, mbs))
         eager = _DDP_WARMUP if distributed else _SINGLE_WARMUP
@@ -7884,8 +11466,10 @@ def _smoke(teacher, mode, *, steps=None, size=512, distributed=False, static_gra
     torch.manual_seed(_SEED)
     with g65_ddp_stream(device) if distributed and static_graph else nullcontext():
         raw = _load_student(_student(device, size), student_ckpt)
-        student = (DDP(prepare_g65_student_for_ddp(raw), device_ids=[device.index],
-                       bucket_cap_mb=25, static_graph=static_graph) if distributed else raw)
+        student = raw
+        if distributed:
+            prepare_g65_student_for_ddp(raw, **getattr(raw, "_g65_ablations", {}))
+            student = DDP(raw, device_ids=[device.index], bucket_cap_mb=25, static_graph=static_graph)
         lease = install_g65_stage3_train_accel(teacher, student, teacher_mode=mode)
     accum = 2 if distributed and not static_graph else 1
     rows = []
@@ -7895,7 +11479,8 @@ def _smoke(teacher, mode, *, steps=None, size=512, distributed=False, static_gra
         if not bridge.accelerated:
             raise RuntimeError("expected SM103 acceleration")
         opt = bridge.make_optimizer()
-        parity = _accumulation_parity(bridge, opt, device, rank) if accum > 1 else None
+        with patch.object(bridge, "_kd_diagnostic", True):
+            parity = _accumulation_parity(bridge, opt, device, rank) if accum > 1 else None
         replay = None
         fallback = False
         for i in range(steps):
@@ -7914,7 +11499,7 @@ def _smoke(teacher, mode, *, steps=None, size=512, distributed=False, static_gra
                     # weights on a fresh, rank-specific batch. Do not step twice.
                     check_replay = static_graph and i == steps - 2 and i > _DDP_WARMUP
                     if check_replay:
-                        with torch.random.fork_rng(devices=[device]):
+                        with torch.random.fork_rng(devices=[device]), patch.object(bridge, "_kd_diagnostic", True):
                             ref, _, _ = _train_step(bridge, opt, batch, step_optimizer=False)
                             ref_loss = ref.loss.detach()
                             del ref
@@ -7941,12 +11526,13 @@ def _smoke(teacher, mode, *, steps=None, size=512, distributed=False, static_gra
                     del out
                 rows.append(_values(metrics))
         opt.zero_grad(set_to_none=True)
-        _check_staircase(bridge.stats)
+        engines = _materialize_stats(bridge.stats)
+        _check_staircase(engines)
         result = dict(rank=rank, world_size=world, gpu=torch.cuda.get_device_name(device), hw=size,
                       compiled_regions=list(bridge.compiled_regions),
                       accelerated=bridge.accelerated, frames=16, grad_accum=accum, steps=steps,
                       **_loaded_student(bridge),
-                      metrics=rows, engines={k: int(v) for k, v in bridge.stats.items()}, mode=mode, gpu_index=1,
+                      metrics=rows, engines=engines, mode=mode, gpu_index=1,
                       peak_vram_gib=torch.cuda.max_memory_allocated()/2**30)
         if distributed:
             if student.static_graph != static_graph or bridge.writer_aux.static_graph != static_graph:
@@ -7957,8 +11543,9 @@ def _smoke(teacher, mode, *, steps=None, size=512, distributed=False, static_gra
                           no_sync_steps=steps * (accum - 1), hostname=socket.gethostname(),
                           address=_HOSTS[rank][1], backend=dist.get_backend(), optimize_ddp=torch._dynamo.config.optimize_ddp)
         else:
-            result["causality"] = _causal(bridge, batch)
-            result["engines"].update(bridge.staircase_stats())
+            with patch.object(bridge, "_kd_diagnostic", True):
+                result["causality"] = _causal(bridge, batch)
+            result["engines"].update(_materialize_stats(bridge.staircase_stats()))
             _check_staircase(result["engines"])
         result.update(_check_graphs(before))
         if not distributed and result["unique_graphs"] < len(_REGIONS):
@@ -8003,6 +11590,8 @@ def _reducer_audit():
 
 def _gather(value):
     rows = [None, None]
+    if isinstance(value, dict) and "engines" in value:
+        value = dict(value, engines=_materialize_stats(value["engines"]))
     dist.all_gather_object(rows, value)
     return rows
 
@@ -8135,7 +11724,7 @@ def _rollout_benchmark(teacher, warmup, iters, student_ckpt, hard_gt_only, distr
                 if distributed:
                     grad_sync_max_abs = max(grad_sync_max_abs, _grad_sync_max_abs(bridge.trainable))
                 metrics.append(_rollout_metrics(result))
-            engines = {key: int(value) for key, value in bridge.stats.items()}
+            engines = _materialize_stats(bridge.stats)
             _check_staircase(engines)
             row = dict(**_loaded_student(bridge), hw=size, frames=16*chunks, mbs=mbs, objects=2,
                        step_ms=times, metrics=metrics, warmup=warmup, iters=iters,
@@ -8486,6 +12075,8 @@ class _StaticRollout:
 
     def __init__(self, bridge, batch):
         self.chunks = bridge._batch_chunks(batch.frames)
+        if not batch.hard_only(bridge):
+            bridge._teacher_index_tensors(self.chunks, batch.frames.device)
         self.inputs = _TrainBatch(*(x.clone() if _is_tensor(x) else x for x in batch))
         self.graph = torch.cuda.CUDAGraph()
         parameters = list(bridge.trainable.parameters())
@@ -8505,7 +12096,7 @@ class _StaticRollout:
                 self.pins.extend(_warm_g29_fft128(bridge.teacher, self.inputs.frames.device))
         bridge._cached_tables(bridge.teacher, self.pins)
         self._pre_pins = len(self.pins)
-        before = dict(bridge.stats)
+        before = {k: v for k, v in bridge.stats.items() if type(v) is int}
         try:
             with (_capture_hyena_tables(tables), _autograd_table_owner(),
                   bridge._preserve_lovasz_seed(), bridge._publish_pooled_grads(),
@@ -8854,6 +12445,7 @@ _CALIBRATION_DEFAULTS = dict(absent_mask_kl_weight=0., distractor_compete_weight
                              q4_occ_weight=None, q4_empty_max_logit_weight=None,
                              q4_joint_empty_weight=None, q4_occ_pos_weight=None, q4_empty_topk_pixels=None)
 _ROLLOUT_DEFAULTS = dict(rollout_chunks=1, teacher_window=16, teacher_hflip_tta=False,
+                         rollout_controller=None, teacher_window_policy="recent", gdn2_l5_occ_freeze_lr_scale=None,
                          gdn2_l5_soft_occ_freeze=None, qm_absent_null_sink=None,
                          gdn2_l5_occ_freeze_init_bias=None, qm_absent_null_sink_lr_scale=None)
 
@@ -8867,6 +12459,9 @@ def _rollout_arguments(parser):
         parser.add_argument(*flags, dest=name, type=int if name == "q4_empty_topk_pixels" else float, default=default)
     parser.add_argument("--rollout-chunks", type=int, choices=(1, 3, 4), default=1)
     parser.add_argument("--teacher-window", type=int, choices=(16, 24), default=16)
+    parser.add_argument("--teacher-window-policy", choices=("recent", "spread_v2"), default="recent")
+    parser.add_argument("--rollout-controller", type=json.loads, help="JSON object of G28 rollout overrides")
+    parser.add_argument("--gdn2-l5-occ-freeze-lr-scale", type=float)
     parser.add_argument("--teacher-hflip-tta", action="store_true", default=False,
                         help="average teacher logits over the original and horizontally flipped views")
     parser.add_argument("--gdn2-l5-soft-occ-freeze", action=argparse.BooleanOptionalAction, default=None)
@@ -8876,6 +12471,8 @@ def _rollout_arguments(parser):
 
 
 def _rollout_options(parser, args):
+    if args.rollout_controller is not None and args.rollout_chunks == 1:
+        parser.error("rollout_controller requires rollout_chunks > 1")
     options = {k: getattr(args, k) for k, v in _ROLLOUT_DEFAULTS.items() if getattr(args, k) != v}
     options.update({k: getattr(args, k) for k, v in _CALIBRATION_DEFAULTS.items() if getattr(args, k) != v})
     if options and not (args.bench or args.ddp):

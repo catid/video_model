@@ -202,7 +202,8 @@ def test_ddp_preparation_is_exclusive_to_g65(mode):
             baseline.assert_not_called()
             accelerated.assert_called_once_with(teacher.scale.device, 512)
             prepare.assert_called_once_with(raw, qm_absent_null_sink=False, gdn2_l5_soft_occ_freeze=False,
-                                            gdn2_l5_occ_freeze_init_bias=None, qm_absent_null_sink_lr_scale=None)
+                                            gdn2_l5_occ_freeze_init_bias=None, gdn2_l5_occ_freeze_lr_scale=None,
+                                            qm_absent_null_sink_lr_scale=None)
             g65.assert_called_once_with(teacher, ddp.return_value, size=512, teacher_mode=mode)
             assert bridge is g65.return_value
             # Simulate a CUDA device without initializing a CUDA runtime.
@@ -213,9 +214,11 @@ def test_ddp_preparation_is_exclusive_to_g65(mode):
                 for chunks in (1, 3, 4):
                     g._make(teacher, 512, mode, distributed=True, rollout_chunks=chunks,
                             qm_absent_null_sink=True, gdn2_l5_soft_occ_freeze=True,
-                            gdn2_l5_occ_freeze_init_bias=3.5, qm_absent_null_sink_lr_scale=25.)
+                            gdn2_l5_occ_freeze_init_bias=3.5, gdn2_l5_occ_freeze_lr_scale=7.,
+                            qm_absent_null_sink_lr_scale=25.)
                     prepare.assert_called_with(raw, qm_absent_null_sink=True, gdn2_l5_soft_occ_freeze=True,
-                                               gdn2_l5_occ_freeze_init_bias=3.5, qm_absent_null_sink_lr_scale=25.)
+                                               gdn2_l5_occ_freeze_init_bias=3.5, gdn2_l5_occ_freeze_lr_scale=7.,
+                                               qm_absent_null_sink_lr_scale=25.)
                     stream.assert_called_once_with(device)
                     stream.return_value.__enter__.assert_called_once()
                     stream.return_value.__exit__.assert_called_once()
@@ -941,6 +944,7 @@ def test_nccl_veto_rank_one_only(injected):
             assert b.stats["train_captures"] == b.stats["train_replays"] == 1
             initial = [v.detach().clone() for v in b.trainable.parameters()]
             steps = len(ema)
+            committed = b._kd_gate_counts.clone()
             if rank == 1:
                 fault.fill_(injected)
             with patch.object(opt, "step", wraps=opt.step) as step:
@@ -959,6 +963,7 @@ def test_nccl_veto_rank_one_only(injected):
                     assert r["vetoed_steps"] == 1 and r["step_vetoed"] and r["sync_max_abs"] == 0.
                     assert r["optimizer_steps"] == r["ema_steps"] == r["graph_breaks"] == 0
             assert b.stats["vetoed_steps"] == 1
+            assert torch.equal(b._kd_gate_counts, committed)
             assert all(v.grad is None and torch.equal(v, old)
                        for v, old in zip(b.trainable.parameters(), initial, strict=True))
             fault.zero_()
@@ -967,6 +972,7 @@ def test_nccl_veto_rank_one_only(injected):
             assert not recovered["step_vetoed"] and recovered["vetoed_steps"] == 1
             assert 0 < recovered["grad_norm"] < 1e3 and step.call_count == 1
             assert b.stats["train_replays"] == 3 and len(ema) == steps + 1
+            assert torch.equal(b._kd_gate_counts, committed + b._last_kd_gate_counts)
             recovery = dict(norm=recovered["grad_norm"].item(), sync_max_abs=g._sync_max_abs(b),
                             optimizer_steps=step.call_count, ema_steps=len(ema)-steps,
                             vetoed_steps=recovered["vetoed_steps"].item(), step_vetoed=recovered["step_vetoed"].item(),
@@ -975,7 +981,7 @@ def test_nccl_veto_rank_one_only(injected):
             if math.isnan(report["norm"]):
                 report["norm"] = "NaN"
             print("NCCL recovery", json.dumps(dict(fault="nan" if math.isnan(injected) else "catastrophic",
-                                                   veto=report, recovery=recovery, engines=dict(b.stats)),
+                                                   veto=report, recovery=recovery, engines=g._materialize_stats(b.stats)),
                                               allow_nan=False), flush=True)
     finally:
         dist.destroy_process_group()
@@ -3103,7 +3109,8 @@ def test_g65_shared_mutations_close_order(first_closes_first):
 @pytest.mark.parametrize("first_closes_first", [False, True])
 def test_g65_shared_ddp_hooks(first_closes_first, ablation_process_group):
     teacher, raw = ProbeTeacher(), tiny()
-    student = g.DDP(raw)
+    # Only static DDP permits overlapping bridges with a shared writer.
+    student = g.DDP(raw, static_graph=True)
     initial = g._hook_snapshot((raw,))
     with ExitStack() as stack:
         def install():
@@ -4135,7 +4142,7 @@ def _check_mf_read(device, mask, weight, expected, seed, dust, feature, p_dust, 
     from types import SimpleNamespace
 
     s = g._Rollout(tiny().to(device))
-    s.mf_state = SimpleNamespace(conf_bank=torch.zeros(1, 2, device=device))
+    s.mf_state = SimpleNamespace(conf_bank=torch.zeros(1, 2, device=device), best_conf=torch.zeros(1, device=device))
     c = 128
     q = torch.zeros(1, n, c, dtype=torch.bfloat16, device=device)
     k = torch.zeros(1, 2, n, c, dtype=q.dtype, device=device)
@@ -8687,10 +8694,7 @@ def test_direct_g65_inactive_object_padding_preserves_writer_and_total_loss(chun
 
 @pytest.fixture(scope="module")
 def muon():
-    with pytest.MonkeyPatch.context() as imports:
-        imports.syspath_prepend(str(Path(__file__).resolve().parents[3] / "hyena_attn_128m"))
-        from src.optim import muon
-    return muon
+    return g._load_native_muon()
 
 
 @pytest.fixture(params=["cpu", pytest.param("cuda", marks=pytest.mark.skipif(not _GPU, reason="CUDA required"))])
@@ -8728,6 +8732,8 @@ def test_muon_polar_factor(muon, muon_device, precond, shape):
 def _optimizer_bits(opt):
     # Compare bytes so signed zeros and subnormals are observable.
     def bits(t):
+        if not torch.is_tensor(t):  # Include malformed numeric state in rejection snapshots.
+            t = torch.as_tensor(t)
         return t.detach().reshape(-1).contiguous().view(torch.uint8).clone()
 
     return {(i, name): bits(t)
@@ -9749,8 +9755,13 @@ def test_ablation_group_options():
     scaled._lr_scale = 2.
     exempt._g65_ablation_param = exempt._no_weight_decay = True
     split = g.apply_g65_ablation_lr_scales([dict(group, params=[ordinary, scaled, exempt])])
-    assert split == [group, dict(group, params=[scaled], lr=.04, base_lr=.08, _lr_scale_applied=True),
-                     dict(group, params=[exempt], weight_decay=0., _lr_scale_applied=True)]
+    token = split[0]["_g65_source_group_id"]
+    assert token.startswith("g65_src_")
+    stock = dict(group, _g65_source_group_id=token)
+    assert split == [stock, dict(stock, params=[scaled], lr=.04, base_lr=.08, _lr_scale_applied=True,
+                                 _g65_parent_lr_ratio=2.),
+                     dict(stock, params=[exempt], weight_decay=0., _lr_scale_applied=True,
+                          _g65_ablation_kind="freeze", _g65_ablation_lr_scale=1., _g65_parent_lr_ratio=1.)]
 
 
 def test_ablation_config_validation():
@@ -9818,7 +9829,8 @@ def test_ablation_restored_ddp_trainability_and_cleanup(ablation_process_group):
     g._install_sink(raw, lr_scale=25.)
     g._soft_freeze(raw, init_bias=3.49)
     raw.load_state_dict(raw.state_dict(), strict=True)
-    g.prepare_g65_student_for_ddp(raw)
+    with pytest.raises(ValueError, match="topology conflicts with restored"):
+        g.prepare_g65_student_for_ddp(raw)
     assert raw.qm_refiner.absent_null_sink._lr_scale == 25.
     params = [raw.get_parameter(k).requires_grad_(False) for k in g._ABLATION_KEYS]
     with g.install_g65_stage3_train_accel(ProbeTeacher(), raw, gdn2_l5_occ_freeze_init_bias=3.5):
@@ -11781,3 +11793,8161 @@ def test_g81_split_batch_reuses_single_plan(simulated_capture):
         expected = x[:, -1, :1] + p
         corners = (expected[..., 0, 0] + expected[..., 0, -1]) / 2
         torch.testing.assert_close(actual, ((expected, corners),)*2, atol=0, rtol=0)
+
+
+_G82_WR = dict(protect_recent=2, min_commit_qual=.12, qm_prompt_alpha=0., qm_vis_gate=True,
+               ic2_dyn_decay=1., ic2_slot_aligned=False, mf_delayed_rel=False, mf_num_mature=0,
+               pool_kv=True, zero_copy_kv=True)
+
+
+@pytest.mark.parametrize("options", [
+    None,
+    _G82_WR,
+    dict(zero_copy_kv=False, protect_recent=2),
+    dict(qm_vis_gate=False, pool_kv=False, quality_mode="fg_conf", mf_num_mature=2),
+], ids=["default", "wr", "copy", "full_kv"])
+def test_g82_rollout_controller_g28_parity(options, g79_cpu_convolutions):
+    raw = _g79_cpu_student().eval()
+    with torch.no_grad():
+        # Keep the bank admitting through saturation even on an untrained model.
+        raw.decoder.occ_head[-1].bias.fill_(8.)
+    frames, prompt, _ = g.g62.procedural_batch(1, 64, 1, seed=82)
+    prompt[:, :, :32] = 1.
+    prompt[:, :, 32:] = 0.
+    frames = torch.cat((frames, frames[:, :8].flip(1)), 1)
+    provider = g.g63b._provider()
+    ctrl = dict(g.g63b.FULL_CONTROLLER, mf_num_mature=4)
+    ctrl.update(options or {})
+    mode = "pool_t_gt_0" if ctrl.pop("pool_kv") else "match_causal_full"
+    cfg = provider.G28B2StreamConfig(**ctrl, asym_kv_mode=mode, compile_regions=False, cuda_graph=False)
+    stream = g._Rollout(raw, controller=options)
+    assert stream.cfg == cfg
+    oracle = provider.G28B2SlimB128MStreamEngine(copy.deepcopy(raw), cfg)
+    try:
+        for tick in range(24):
+            with torch.no_grad():
+                ref = oracle.reset(frames[:, 0], prompt) if not tick else oracle.step(frames[:, tick])
+            with torch.set_grad_enabled(not cfg.zero_copy_kv and tick >= 15):
+                actual = stream._tick(frames[:, tick:tick+1], prompt if not tick else None)
+            for name in ("mask_logits", "occ_logits"):
+                torch.testing.assert_close(actual[name], ref[name], rtol=0, atol=0)
+            torch.testing.assert_close(stream.qm_state, oracle.qm_state, rtol=0, atol=0)
+            assert (stream.mf_reliability is None) == (not cfg.mf_delayed_rel)
+            if not tick:  # G28 allocates dynamic slots on the first propagation.
+                continue
+            for bank in oracle.kv_banks.values():
+                for name in ("phys", "step", "valid", "qual"):
+                    torch.testing.assert_close(getattr(stream.bank, name), getattr(bank, name), rtol=0, atol=0)
+            if tick == 15 and not cfg.zero_copy_kv:
+                layer = next(iter(stream.kv))
+                committed = stream.kv[layer][2:]
+                # All older slots were written under no_grad. A gradient from
+                # the live prefix to these projections must cross the spare copy.
+                mixer = raw.blocks[layer].mixer
+                live = sum(t[:, :, :14].sum() for t in committed)
+                for grad in torch.autograd.grad(live, (mixer.wk.weight, mixer.wv.weight), retain_graph=True):
+                    assert grad.isfinite().all() and grad.count_nonzero()
+        assert stream.bank.valid.all() and stream.bank.step.min() > 0 and stream.bank.step.max() == 23
+        if not cfg.zero_copy_kv:
+            grads = torch.autograd.grad(actual["mask_logits"].sum(), committed)
+            for grad in grads:
+                assert grad.isfinite().all() and grad[:, :, :14].count_nonzero()
+                assert not grad[:, :, 14:].count_nonzero()
+    finally:
+        oracle.close()
+        stream.close()
+
+
+def test_g82_rollout_controller_validation():
+    defaults = dict(g.g63b.FULL_CONTROLLER, mf_num_mature=4)
+    assert g._normalize_rollout_controller(None) == defaults
+    assert g._normalize_rollout_controller(MappingProxyType(_G82_WR)) == dict(defaults, **_G82_WR)
+    for delayed in (False, True):
+        ctrl = dict(mf_delayed_rel=delayed)
+        assert g._normalize_rollout_controller(ctrl)["mf_num_mature"] == (4 if delayed else 0)
+        for explicit in (0, 6):
+            assert g._normalize_rollout_controller(dict(ctrl, mf_num_mature=explicit))["mf_num_mature"] == explicit
+    for policy in ("fifo", "spread", "transformed_age_qual"):
+        ctrl = dict(defaults, kv_policy=policy, protect_recent=13)
+        assert g._normalize_rollout_controller(ctrl) == ctrl
+    with pytest.raises(TypeError, match="mapping"):
+        g._normalize_rollout_controller([])
+    with pytest.raises(ValueError, match="unknown"):
+        g._normalize_rollout_controller({"typo": 1})
+    for key, invalid in {
+        "kv_policy": ("quality", 0), "quality_mode": ("invalid", None),
+        "protect_recent": (True, -1, 14, 1.), "mf_num_mature": (False, -1, 2.),
+        **dict.fromkeys(("ic2_dyn_decay", "min_commit_qual", "qm_prompt_alpha"),
+                        (True, float("nan"), float("inf"), -.1, 1.1, "1")),
+        **dict.fromkeys(("qm_vis_gate", "ic2_slot_aligned", "mf_delayed_rel", "pool_kv", "zero_copy_kv"),
+                        (1, 0, None)),
+    }.items():
+        for value in invalid:
+            with pytest.raises((ValueError, TypeError), match=key):
+                g._normalize_rollout_controller({key: value})
+
+
+def test_g82_policy_snapshot_and_signature():
+    teacher, raw = ProbeTeacher(), tiny()
+    batch = _g79_batch(64, 3, k=1)
+    for policy in ("spread", None, 1):
+        with pytest.raises(ValueError, match="teacher_window_policy"):
+            g.build_g65_stage3_train_accel_bridge(teacher, raw, teacher_window_policy=policy)
+    with g.install_g65_stage3_train_accel(teacher, raw) as default:
+        assert default.rollout_controller == dict(g.g63b.FULL_CONTROLLER, mf_num_mature=4)
+        assert default.teacher_window_policy == "recent"
+    options = dict(_G82_WR)
+    with (g.build_g65_stage3_train_accel_bridge(teacher, raw, rollout_chunks=3, rollout_controller=options,
+                                               teacher_window_policy="spread_v2") as bridge,
+          patch.object(torch.cuda, "current_stream")):
+        key = bridge._training_signature(batch)
+        options.clear()
+        bridge.rollout_controller.clear()
+        assert bridge.rollout_controller == g._normalize_rollout_controller(_G82_WR)
+        assert bridge._training_signature(batch) == key
+        for name in ("rollout_controller", "teacher_window_policy"):
+            with pytest.raises(AttributeError, match=name):
+                setattr(bridge, name, None)
+        with patch.object(bridge, "_teacher_window_policy", "recent"):
+            assert bridge._training_signature(batch) != key
+        with patch.dict(bridge._rollout_controller, protect_recent=1):
+            assert bridge._training_signature(batch) != key
+
+
+def test_g82_controller_children_reset_and_index_pool():
+    x, p, y = g.g62.procedural_batch(1, 64, 2, seed=82)
+    batch = g._TrainBatch(x.repeat(1, 3, 1, 1, 1), p, y.repeat(1, 3, 1, 1, 1))
+    raw = _g79_cpu_student()
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), raw, rollout_chunks=3,
+            teacher_window_policy="spread_v2", rollout_controller=_G82_WR) as bridge:
+        def check_pool(pool):
+            assert set(bridge._spread_idx_cache) == {(end, 16, x.device) for end in range(24, 49, 8)}
+            stream = raw.forward
+            assert stream._controller == bridge.rollout_controller
+            assert stream.cfg.protect_recent == 2 and not stream.cfg.ic2_slot_aligned
+            for child in stream._objects(2):
+                assert child.cfg == stream.cfg and child._controller is not stream._controller
+            cfg = stream.cfg
+            with patch.object(g._Rollout, "_transition", side_effect=ValueError("reset")), pytest.raises(ValueError):
+                stream._tick(x[:, :1], p)
+            assert stream.cfg == cfg and stream._controller == bridge.rollout_controller
+            raise RuntimeError("checked pool entry")
+
+        with patch.object(bridge, "_student_pool", check_pool), pytest.raises(RuntimeError, match="checked pool"):
+            bridge._rollout(batch)
+
+
+def test_g82_freeze_lr_scale_validation():
+    raw = _g79_cpu_student()
+    for bad in (0, -1, False, float("nan"), float("inf"), "2"):
+        kwargs = dict(gdn2_l5_soft_occ_freeze=True, gdn2_l5_occ_freeze_lr_scale=bad)
+        with pytest.raises(ValueError, match="gdn2_l5_occ_freeze_lr_scale"):
+            g.prepare_g65_student_for_ddp(raw, **kwargs)
+        with pytest.raises(ValueError, match="gdn2_l5_occ_freeze_lr_scale"):
+            g.install_g65_stage3_train_accel(ProbeTeacher(), raw, **kwargs)
+    with pytest.raises(ValueError, match="requires gdn2_l5_soft_occ_freeze"):
+        g.install_g65_stage3_train_accel(ProbeTeacher(), raw, gdn2_l5_occ_freeze_lr_scale=2.)
+    mixer = raw.blocks[5].mixer
+    assert mixer.occ_freeze_scale is mixer.occ_freeze_bias is None
+    g._register_soft_freeze(raw, lr_scale=3.)
+    del mixer._g65_occ_freeze_lr_scale
+    assert g._freeze_lr_scale(mixer) == 3.
+    mixer.occ_freeze_bias._lr_scale = 2.
+    with pytest.raises(ValueError, match="inconsistent"):
+        g._freeze_lr_scale(mixer)
+
+
+@pytest.mark.parametrize("optimizer", ["adamw", "muon"])
+def test_g82_freeze_lr_scale_optimizer(muon, optimizer):
+    raw = _g79_cpu_student()
+    changes = []
+    for scale in (1., 10.):
+        with g.build_g65_stage3_train_accel_bridge(ProbeTeacher(), raw, gdn2_l5_soft_occ_freeze=True,
+                                                   gdn2_l5_occ_freeze_lr_scale=scale) as bridge:
+            params = [raw.get_parameter(key) for key in g._ABLATION_KEYS[1:]]
+            assert all(p._lr_scale == p._muon_lr_scale == scale and p._g65_ablation_param
+                       and p._no_weight_decay for p in params)
+            group = dict(params=params, lr=.01, initial_lr=.03, base_lr=.02, weight_decay=.1)
+            if optimizer == "muon":
+                group["use_muon"] = False
+            groups = g.apply_g65_ablation_lr_scales([group])
+            assert len(groups) == 2
+            for split in groups:
+                assert split["weight_decay"] == 0. and split["base_lr"] == .02 * scale
+                assert split["lr"] == .01 * scale and split["initial_lr"] == .03 * scale
+            opt = (bridge.make_optimizer(lr=.01, weight_decay=.1) if optimizer == "adamw"
+                   else muon.build_muon_optimizer(raw, lr=.01, weight_decay=.1))
+            by_id = {id(p): group for group in opt.param_groups for p in group["params"]}
+            before = torch.stack([p.detach() for p in params])
+            for p in params:
+                group = by_id[id(p)]
+                assert group["lr"] == group["base_lr"] == .01 * scale
+                assert not group.get("use_muon") and group["weight_decay"] == 0.
+                p.grad = torch.ones_like(p)
+            opt.step()
+            changes.append(before - torch.stack([p.detach() for p in params]))
+        assert not hasattr(raw.blocks[5].mixer, "_g65_occ_freeze_lr_scale")
+    assert (changes[0] > 0).all()
+    torch.testing.assert_close(changes[1], changes[0] * 10, rtol=1e-5, atol=0)
+
+
+def test_g82_freeze_lr_scale_lease_checkpoint():
+    raw = _g79_cpu_student()
+    name = "gdn2_l5_occ_freeze_lr_scale"
+    teacher = ProbeTeacher()
+    opts = dict(gdn2_l5_soft_occ_freeze=True)
+    g.prepare_g65_student_for_ddp(raw, **opts, **{name: 7.})
+    mixer = raw.blocks[5].mixer
+    assert g._freeze_lr_scale(mixer) == 7.
+    with pytest.raises(ValueError, match="conflicts with prepared student"):
+        g.install_g65_stage3_train_accel(teacher, raw, **opts, **{name: 2.})
+    with g.install_g65_stage3_train_accel(teacher, raw, **opts) as source:
+        with pytest.raises(RuntimeError, match="mutation lease"):
+            g.install_g65_stage3_train_accel(teacher, raw, **opts, **{name: 2.})
+        state = source.state_dict_with_aux()
+        assert state._metadata["student"][name] == 7.
+    assert mixer.occ_freeze_scale is None and not hasattr(mixer, "_g65_occ_freeze_lr_scale")
+    assert source.state_dict_with_aux()._metadata["student"][name] == 7.
+    clean = source.export_clean_student()
+    native = clean.state_dict()
+    assert native._metadata[""][name] == 7.
+    with g.install_g65_stage3_train_accel(teacher, clean.train(), **{name: 2.}) as override:
+        with pytest.raises(ValueError, match="explicit"):
+            override.load_state_dict_with_aux(state)
+    assert g._freeze_lr_scale(clean.blocks[5].mixer) == 7.
+    assert all(clean.get_parameter(k)._lr_scale == 7. for k in g._ABLATION_KEYS[1:])
+    with g.install_g65_stage3_train_accel(teacher, raw, **opts) as dest:
+        with g.install_g65_stage3_train_accel(teacher, raw, **opts):
+            with pytest.raises(RuntimeError, match="overlapping"):
+                dest.load_state_dict_with_aux(state)
+        dest.load_state_dict_with_aux(state)
+        assert g._freeze_lr_scale(mixer) == 7.
+        assert all(raw.get_parameter(k)._lr_scale == 7. for k in g._ABLATION_KEYS[1:])
+        dest.make_optimizer()
+        state._metadata["student"][name] = 3.
+        with pytest.raises(ValueError, match="fresh optimizer"):
+            dest.load_state_dict_with_aux(state)
+    for legacy in (False, True):
+        student = _g79_cpu_student()
+        g._checkpoint_hooks(student)
+        if legacy:
+            del native._metadata[""][name]
+        student.load_state_dict(native, assign=True)
+        for key in g._ABLATION_KEYS[1:]:
+            assert student.get_parameter(key)._lr_scale == (1. if legacy else 7.)
+
+
+def test_g82_teacher_window_indices():
+    indices = g.teacher_window_indices
+    assert indices(64, 24, "spread_v2") == (
+        0, 5, 10, 14, 18, 22, 25, 29, 32, 36, 39, 42, 45, 47, 50, 52, 54, 56, 58, 59, 60, 61, 62, 63)
+    assert indices(64, 16, "spread_v2") == (0, 8, 14, 21, 26, 32, 37, 42, 46, 50, 54, 57, 59, 61, 62, 63)
+    assert indices(5, 2, "spread_v2") == (0, 4)
+    for window in (16, 24):
+        for end in range(8, 129, 8):
+            recent = tuple(range(end)) if end <= window else (0, *range(end-window+1, end))
+            assert indices(end, window) == indices(end, window, "recent") == recent
+            spread = indices(end, window, "spread_v2")
+            assert len(spread) == min(end, window)
+            assert spread == tuple(sorted(set(spread))) and spread[0] == 0 and spread[-1] == end - 1
+            if end <= window:
+                assert spread == recent
+    for args in ((0, 16), (8, 1), (8, 16, "invalid"), (8, 16, False)):
+        with pytest.raises(ValueError):
+            indices(*args)
+
+
+class _G82Teacher(_RolloutTeacher):
+    def encode_rgb_stem_2d(self, x):
+        return dict(f2_rgb=x[:, :, :1], f4_rgb=x[:, :, 1:2], x_rgb=x[:, :, 2:], phi_in_n=x + 1)
+
+    def forward(self, x, prompt, *, query_only_last_n, cached_rgb_stem=None):
+        assert query_only_last_n == 1
+        self.calls.append(x.clone())
+        if cached_rgb_stem is not None:
+            for key, value in self.encode_rgb_stem_2d(x).items():
+                expected = value[:, -1:] if key == "f2_rgb" else value
+                assert torch.equal(cached_rgb_stem[key], expected)
+        mask = x[:, :, :1].mean(1, keepdim=True) + prompt[:, None] + x[:, -1:, 1:2, :, :1]
+        return dict(mask_logits=mask, occ_logits=mask[..., 0, 0])
+
+
+@pytest.mark.parametrize("cached", [False, True])
+@pytest.mark.parametrize("flip", [False, True])
+@torch.no_grad()
+def test_g82_spread_teacher_windows(cached, flip):
+    x, p = torch.randn(1, 64, 3, 8, 12), torch.rand(1, 1, 8, 12)
+    valid = torch.ones(1, 1, dtype=torch.bool)
+    reference = _G82Teacher()
+
+    def eager(x, p):
+        result = []
+        for end in range(8, 65, 8):
+            clip = x[:, list(g.teacher_window_indices(end, 24, "spread_v2"))]
+            row = reference(clip, p, query_only_last_n=1)
+            result.append((row["mask_logits"][:, -1], row["occ_logits"][:, -1]))
+        return result
+
+    expected = eager(x, p)
+    if flip:
+        expected = _g81_average(expected, eager(x.flip(-1), p.flip(-1)))
+    teacher = _G82Teacher()
+    with (g.install_g65_stage3_train_accel(teacher, tiny(), rollout_chunks=4, teacher_window=24,
+                                           teacher_window_policy="spread_v2", teacher_hflip_tta=flip) as b,
+          patch.object(b, "_rollout_fp8", return_value=cached), patch.object(g.g63a, "_engines")):
+        b._teacher_index_tensors(4, x.device)
+        cache = b._spread_idx_cache.copy()
+        assert len(cache) == 5 and all(t.dtype == torch.long and t.shape == (24,) for t in cache.values())
+        actual = _g81_rows(b, x, p, valid)
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        assert b.stats["prefix_calls"] == len(teacher.calls) == 8 * (1 + flip)
+        assert b.stats["stem_calls"] == (4 if cached else 7) * (1 + flip)
+        calls = reference.calls
+        if flip and not cached:
+            calls = [calls[i+j] for i in range(0, 8, 2) for j in (0, 1, 8, 9)]
+        assert all(torch.equal(a, b) for a, b in zip(teacher.calls, calls, strict=True))
+        perturbed = x.clone()
+        perturbed[:, 40:] = torch.randn_like(perturbed[:, 40:])
+        changed = _g81_rows(b, perturbed, p, valid)
+        torch.testing.assert_close(changed[:5], actual[:5], rtol=0, atol=0)
+        assert not torch.equal(changed[-1][0], actual[-1][0])
+        assert all(b._spread_idx_cache[key] is value for key, value in cache.items())
+
+
+def test_g82_kd_gate_counts_mixed():
+    # Visible, clean empty, occupancy-only visible, void, vanished, pseudo-visible,
+    # pseudo-empty, bad student occupancy and confidently rejected teacher.
+    mask = torch.zeros(9, 16, 1, 4, 4)
+    occ = torch.zeros(mask.shape[:3])
+    y = torch.zeros_like(mask, dtype=torch.bool)
+    tm = torch.full_like(mask[:, 7::8], -6.)
+    to = torch.full_like(occ[:, 7::8], -4.)
+    y[[0, 2, 3, 4, 7]] = True
+    tm[[0, 3, 4, 5, 7]] = 6.
+    to[[0, 2, 3, 4, 5, 7]] = 4.
+    to[8] = 0.
+    occ[7] = float("nan")
+    void = torch.zeros(mask.shape[:2], dtype=torch.bool)
+    vanished, labels = void.clone(), ~void
+    void[3], vanished[4], labels[5:7] = True, True, False
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), tiny()) as b:
+        kwargs = dict(label_valid_mask=labels, unknown_void_frames=void, target_vanished=vanished,
+                      unlabeled_kd_gate=True, gate_counts_out=b._kd_gate_counts)
+        with _ScalarReads() as reads:
+            kd = g._endpoint_kd(mask, occ, tm, to, y, absent_mask_kl_weight=.25, **kwargs)
+            g._endpoint_kd(mask, occ, tm, to, y, hard_gt_only=True, **kwargs)
+        assert reads.reads == 0 and len(kd) == 5
+        assert kd.mask_gate.sum() == 8 and kd.occ_gate.sum() == 10
+        expected = dict(kd_visible_accepted=6, kd_clean_empty_accepted=2,
+                        kd_occ_visible_accepted=6, kd_occ_absent_accepted=4)
+        assert b.kd_gate_counts() == expected
+        for name, count in expected.items():
+            value = b.stats[name]
+            assert value.ndim == 0 and value.dtype == torch.int64 and value == count
+        g._endpoint_kd(mask, occ, tm, to, y, **kwargs)
+        assert b._kd_gate_counts.tolist() == [12, 2, 12, 8]
+
+
+@pytest.mark.parametrize("chunks", [1, 3])
+@torch.no_grad()
+def test_g82_kd_gate_counts_bridge(chunks):
+    x, p, y = g.g62.procedural_batch(1, 64, 2, seed=82)
+    y[:, 7::8, 0] = True
+    y[:, 7::8, 1] = False
+    x, y = (v.repeat(1, chunks, 1, 1, 1) for v in (x, y))
+    tm = torch.full_like(p, 6.)
+    to = torch.full_like(p[..., 0, 0], 4.)
+    tm[:, 1], to[:, 1] = -6., -100.
+    targets = [(tm, to)] * 2
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), tiny(), rollout_chunks=chunks,
+                                           absent_mask_kl_weight=.25) as b:
+        for _ in range(2):
+            b._forward(x, p, target_masks=y, targets=targets if chunks == 1 else [targets] * chunks)
+            assert b._last_kd_gate_counts.tolist() == [2 * chunks] * 4
+            assert not any(b.kd_gate_counts().values())  # no-grad probe
+        b(x, p, target_masks=y, hard_gt_only=True)
+        assert not b._last_kd_gate_counts.any()
+        assert not any(b.kd_gate_counts().values())
+
+
+def test_g82_freeze_metadata_rollback():
+    student = _g79_cpu_student()
+    g._checkpoint_hooks(student)
+    g._soft_freeze(student, lr_scale=3.)
+    mixer = student.blocks[5].mixer
+    state = student.state_dict()
+    name = "gdn2_l5_occ_freeze_lr_scale"
+    state._metadata[""][name] = float("nan")
+    with pytest.raises(ValueError, match=name):
+        student.load_state_dict(state)
+    state._metadata[""][name] = 5.
+
+    def reject():
+        assert g._freeze_lr_scale(mixer) == 5.
+        raise RuntimeError("late failure")
+
+    with pytest.raises(RuntimeError, match="late failure"):
+        g._load_with_policy(student, "", state, strict=True, verify=reject)
+    assert mixer._g65_occ_freeze_lr_scale == 3.
+    for key in g._ABLATION_KEYS[1:]:
+        param = student.get_parameter(key)
+        assert param._lr_scale == param._muon_lr_scale == 3.
+
+
+def test_g82_rollout_cli():
+    parser = g.argparse.ArgumentParser()
+    parser.set_defaults(bench=True)
+    g._rollout_arguments(parser)
+    with pytest.raises(ValueError, match="rollout_controller requires rollout_chunks > 1"):
+        g.install_g65_stage3_train_accel(ProbeTeacher(), tiny(), rollout_controller={})
+    with pytest.raises(SystemExit):
+        g._rollout_options(parser, parser.parse_args(["--rollout-controller", "{}"]))
+    args = parser.parse_args(["--rollout-chunks", "3", "--rollout-controller", '{"protect_recent":2}', "--teacher-window-policy",
+                              "spread_v2", "--gdn2-l5-soft-occ-freeze", "--gdn2-l5-occ-freeze-lr-scale", "10"])
+    assert g._rollout_options(parser, args) == dict(
+        rollout_chunks=3, rollout_controller=dict(protect_recent=2), teacher_window_policy="spread_v2",
+        gdn2_l5_soft_occ_freeze=True, gdn2_l5_occ_freeze_lr_scale=10.)
+
+
+@pytest.mark.parametrize("checkpoint", [True, False])
+def test_g82_wr_train_backward(checkpoint, g79_cpu_convolutions):
+    raw = _g79_cpu_student()
+    batch = _g79_batch(64, 3, k=1)
+    options = {k: v for k, v in _G82_WR.items() if k != "mf_num_mature"}
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), raw, rollout_chunks=3,
+            checkpoint_large_blocks=checkpoint, rollout_controller=options) as bridge:
+        assert bridge.rollout_controller["mf_num_mature"] == 0
+        row = bridge.train_step(*batch[:2], target_masks=batch.target_masks, optimizer=bridge.make_optimizer())
+        assert not row["step_vetoed"] and 0 < row["grad_norm"] < float("inf")
+        assert any(p.grad is not None and p.grad.count_nonzero() for p in raw.mid_corr_block.mf_bank.parameters())
+
+
+@pytest.mark.parametrize("controller", [None, {}])
+def test_g82_qm_carry_overflow(controller, g79_cpu_convolutions):
+    raw = _g79_cpu_student()
+    x, p, _ = _g79_batch(64, 1, k=1)[:3]
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), raw, rollout_chunks=3,
+                                         rollout_controller=controller) as bridge, torch.no_grad():
+        stream = g._Rollout(raw, controller=bridge._rollout_controller)
+        try:
+            stream._tick(x[:, :1], p)
+            prev = stream.qm_state.clone()
+            with patch.object(torch, "lerp", return_value=torch.full_like(prev, float("inf"))):
+                stream._tick(x[:, 1:2], None)
+            if controller is None:
+                assert stream.qm_state.isinf().all()
+            else:
+                torch.testing.assert_close(stream.qm_state, prev, rtol=0, atol=0)
+        finally:
+            stream.close()
+
+
+_FREEZE_SCALE = "gdn2_l5_occ_freeze_lr_scale"
+_SINK_SCALE = "qm_absent_null_sink_lr_scale"
+_BOTH_GATES = dict(gdn2_l5_soft_occ_freeze=True, qm_absent_null_sink=True)
+
+
+@pytest.mark.parametrize("kind", ["adamw", "muon"])
+@pytest.mark.parametrize("name", [_FREEZE_SCALE, _SINK_SCALE])
+def test_g82_stale_external_optimizer(muon, kind, name):
+    raw = _g79_cpu_student()
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), raw, **_BOTH_GATES) as b:
+        def make():
+            if kind == "muon":
+                return muon.build_muon_optimizer(raw, lr=.001, fused_adamw=False)
+            return torch.optim.AdamW(g.build_g65_ablation_adamw_param_groups(b.trainable, lr=.001))
+
+        opt = make()
+        b._check_optimizer_ablation_scales(opt)
+        state = b.state_dict_with_aux()
+        state._metadata["student"][name] = 7.
+        b.load_state_dict_with_aux(state)
+        x, p, y = _g79_batch(64, 1)[:3]
+        with pytest.raises(ValueError, match="rebuild the optimizer"):
+            b.train_step(x, p, target_masks=y, optimizer=opt)
+        with pytest.raises(ValueError, match="rebuild the optimizer"):
+            b.finish_step(opt)
+        assert not opt.state
+        b._check_optimizer_ablation_scales(make())
+
+
+def test_g82_optimizer_load_hook_and_commit_guard():
+    raw = _g79_cpu_student()
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), raw, **_BOTH_GATES) as b:
+        state = b.state_dict_with_aux()
+        state._metadata["student"][_FREEZE_SCALE] = 7.
+        with raw.register_load_state_dict_post_hook(lambda *_: b.make_optimizer()):
+            with pytest.raises(RuntimeError, match="optimizer during checkpoint load"):
+                b.load_state_dict_with_aux(state)
+        assert g._freeze_lr_scale(raw.blocks[5].mixer) == 1.
+        # Simulate a new scale constraint appearing after the preflight.
+        def constrain(*_):
+            b._optimizer_freeze_lr_scale = 1.
+
+        with raw.register_load_state_dict_post_hook(constrain), pytest.raises(ValueError, match="fresh optimizer"):
+            b.load_state_dict_with_aux(state)
+        assert g._freeze_lr_scale(raw.blocks[5].mixer) == 1.
+
+
+def test_g82_prepare_native_g63b_and_committed_freeze_scale():
+    raw = _g79_cpu_student()
+    g.prepare_g65_student_for_ddp(raw, **_BOTH_GATES, gdn2_l5_occ_freeze_lr_scale=5.)
+    native = raw.state_dict()
+    assert native._metadata[""][_FREEZE_SCALE] == 5.
+    student = _g79_cpu_student()
+    g.g63b._restore_ablations(student, _BOTH_GATES, native)
+    mixer = student.blocks[5].mixer
+    g._checkpoint_hooks(student)
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), student) as b:
+        assert b.state_dict_with_aux()._metadata["student"][_FREEZE_SCALE] == 5.
+    native._metadata[""][_FREEZE_SCALE] = 7.
+    student.load_state_dict(native)
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), student):
+        assert g._freeze_lr_scale(mixer) == 7.
+        native._metadata[""][_FREEZE_SCALE] = 9.
+        student.load_state_dict(native)
+    assert g._freeze_lr_scale(mixer) == 9.
+    native._metadata[""][_FREEZE_SCALE] = 7.
+    student.load_state_dict(native)
+    assert g._freeze_lr_scale(mixer) == 7.
+    del native._metadata[""][_FREEZE_SCALE]
+    with pytest.raises(RuntimeError, match="policy- or ablation-changing"):
+        g._check_nested_policy(student, native, "", native._metadata[""])
+    student.load_state_dict(native)
+    assert g._freeze_lr_scale(mixer) == 1.
+
+
+def test_g82_prepare_rejects_active_and_conflicting_repeat():
+    raw = _g79_cpu_student()
+    mixer = raw.blocks[5].mixer
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), raw, gdn2_l5_soft_occ_freeze=True):
+        param = mixer.occ_freeze_scale
+        with pytest.raises(RuntimeError, match="active G65 lease"):
+            g.prepare_g65_student_for_ddp(raw, **_BOTH_GATES, gdn2_l5_occ_freeze_lr_scale=5.)
+        assert mixer.occ_freeze_scale is param and g._freeze_lr_scale(mixer) == 1.
+        assert not hasattr(raw.qm_refiner, "absent_null_sink")
+    g.prepare_g65_student_for_ddp(raw, gdn2_l5_soft_occ_freeze=True, gdn2_l5_occ_freeze_lr_scale=5.)
+    param = mixer.occ_freeze_scale
+    with pytest.raises(ValueError, match="topology conflicts"):
+        g.prepare_g65_student_for_ddp(raw, qm_absent_null_sink=True)
+    with pytest.raises(ValueError, match="conflicts with prepared"):
+        g.prepare_g65_student_for_ddp(raw, **_BOTH_GATES, gdn2_l5_occ_freeze_lr_scale=8.)
+    with raw.register_load_state_dict_post_hook(lambda *_: g.prepare_g65_student_for_ddp(raw, **_BOTH_GATES)):
+        with pytest.raises(RuntimeError, match="checkpoint load"):
+            raw.load_state_dict(raw.state_dict())
+    assert mixer.occ_freeze_scale is param and g._freeze_lr_scale(mixer) == 5.
+    assert not hasattr(raw.qm_refiner, "absent_null_sink")
+
+
+def test_g82_freeze_temporary_tags_and_prepare_rollback():
+    raw = _g79_cpu_student()
+    mixer = raw.blocks[5].mixer
+    with patch.object(raw, "enable_channels_last_conv", side_effect=ValueError("layout")):
+        with pytest.raises(ValueError, match="layout"):
+            g.prepare_g65_student_for_ddp(raw, **_BOTH_GATES)
+    assert not any(g._registered_ablations(raw).values())
+    assert not hasattr(mixer, "_g65_occ_freeze_lr_scale")
+    params = [torch.nn.Parameter(torch.tensor(v)) for v in (1., 0.)]
+    mixer.occ_freeze_scale, mixer.occ_freeze_bias = params
+    for scale in (None, 7.):
+        with g.install_g65_stage3_train_accel(ProbeTeacher(), raw, gdn2_l5_soft_occ_freeze=True,
+                                              gdn2_l5_occ_freeze_lr_scale=scale):
+            assert all(hasattr(p, attr) for p in params for attr in g._ABLATION_TAGS)
+        assert not any(hasattr(p, attr) for p in params for attr in g._ABLATION_TAGS)
+        assert not hasattr(mixer, "_g65_occ_freeze_lr_scale")
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), raw, gdn2_l5_soft_occ_freeze=True):
+        state = raw.state_dict()
+        state._metadata[""][_FREEZE_SCALE] = 9.
+        raw.load_state_dict(state)
+    assert g._freeze_lr_scale(mixer) == 9.
+    assert all(p._lr_scale == p._muon_lr_scale == 9. for p in params)
+
+
+def test_g82_deepcopy_tag_repair_and_drift():
+    raw = _g79_cpu_student()
+    g.prepare_g65_student_for_ddp(raw, **_BOTH_GATES, qm_absent_null_sink_lr_scale=3.,
+                                  gdn2_l5_occ_freeze_lr_scale=7.)
+    clone = copy.deepcopy(raw)
+    groups = g.build_g65_ablation_adamw_param_groups(clone, lr=.01)
+    by_id = {id(p): group for group in groups for p in group["params"]}
+    for key, scale in zip(g._ABLATION_KEYS, (3., 7., 7.), strict=True):
+        param = clone.get_parameter(key)
+        group = by_id[id(param)]
+        assert group["_g65_ablation_kind"] == ("sink" if scale == 3. else "freeze")
+        assert group["_g65_ablation_lr_scale"] == param._lr_scale == param._muon_lr_scale == scale
+        assert group["lr"] == .01 * scale and group["weight_decay"] == 0.
+        for attr in ("_lr_scale", "_muon_lr_scale"):
+            with patch.object(param, attr, 2.), pytest.raises(ValueError, match="inconsistent"):
+                g.build_g65_ablation_adamw_param_groups(clone, lr=.01)
+
+
+@pytest.mark.parametrize("name", [_FREEZE_SCALE, _SINK_SCALE])
+def test_g82_non_strict_metadata_only(name):
+    student = g.prepare_g65_student_for_ddp(_g79_cpu_student(), **_BOTH_GATES)
+    partial = g.OrderedDict()
+    for bad in (float("nan"), 2.):
+        partial._metadata = {"": {name: bad}}
+        with pytest.raises(ValueError, match=name):
+            student.load_state_dict(partial, strict=False)
+    partial._metadata = {"": {name: 1.}}
+    student.load_state_dict(partial, strict=False)
+
+
+@contextmanager
+def _g82_known_teacher():
+    # Control only the teacher logits. The real endpoint gates consume
+    # replayed targets, including the occupancy-only negative threshold.
+    endpoint = g._endpoint_kd
+
+    def known(mask, occ, tm, to, truth, **kwargs):
+        labels = truth[:, 7::8].bool()
+        tm = torch.where(labels, 6., -6.)
+        to = torch.where(labels.any((-1, -2)), 4., -100.)
+        return endpoint(mask, occ, tm, to, truth, **kwargs)
+
+    with patch.object(g, "_endpoint_kd", known):
+        yield
+
+
+def test_g82_kd_committed_only(g79_cpu_convolutions):
+    x, p, y = _g79_batch(64, 1, k=1)[:3]
+    y[:, 7::8] = True
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), tiny(), absent_mask_kl_weight=.25) as b, _g82_known_teacher():
+        opt = b.make_optimizer(fused=True)
+        g._train_step(b, opt, (x, p, y), reference={}, step_optimizer=False)
+        assert not any(b.kd_gate_counts().values())
+        assert b._last_kd_gate_counts.tolist() == [2, 0, 2, 0]
+        b.train_step(x, p, target_masks=y, optimizer=opt)
+        snapshot = g._materialize_stats(b.stats)
+        assert json.loads(json.dumps(snapshot))["kd_visible_accepted"] == 2
+        for veto in (True, False):
+            b.veto_norm_max = 1e4
+            b.train_step(x, p, target_masks=y, optimizer=opt, step_optimizer=False, loss_scale=.5)
+            assert list(b.kd_gate_counts().values()) == [2, 0, 2, 0]
+            b.veto_norm_max = 1e-12 if veto else 1e4
+            row = b.train_step(x, p, target_masks=~y, optimizer=opt, zero_grad=False, loss_scale=.5)
+            assert bool(row["step_vetoed"]) == veto
+            assert list(b.kd_gate_counts().values()) == ([2, 0, 2, 0] if veto else [4, 2, 4, 2])
+        assert snapshot["kd_visible_accepted"] == 2
+
+
+def test_g82_measure_hard_only_json(g79_cpu_convolutions):
+    teacher = ProbeTeacher()
+    batch = g.g62.procedural_batch(1, 64, 2, seed=82)
+    with ExitStack() as stack:
+        b = stack.enter_context(g.install_g65_stage3_train_accel(teacher, tiny(), hard_gt_only=True))
+        # Supply the CUDA timing and replay telemetry around real CPU training.
+        b.stats.update(train_captures=1, train_replays=1)
+        b._repair_counts = torch.arange(1, 5, dtype=torch.int64)
+        b.stats.update(zip(g._REPAIR_STATS, b._repair_counts.unbind(), strict=True))
+        for name in ("synchronize", "reset_peak_memory_stats", "max_memory_allocated", "max_memory_reserved"):
+            stack.enter_context(patch.object(torch.cuda, name, return_value=0))
+        stack.enter_context(patch.object(g, "_make", return_value=g.nullcontext(b)))
+        stack.enter_context(patch.object(g.g62, "procedural_batch", return_value=batch))
+        row = g._measure(teacher, 64, 1, "bf16_exact", g._SINGLE_WARMUP, 1, hard_gt_only=True)
+        engines = json.loads(json.dumps(row, allow_nan=False))["engines"]
+        assert all(type(engines[key]) is int for key in (*g._KD_GATE_STATS, *g._REPAIR_STATS))
+        assert not any(engines[key] for key in g._KD_GATE_STATS)
+        assert [engines[key] for key in g._REPAIR_STATS] == [1, 2, 3, 4]
+        assert g._materialize_stats({"float": torch.tensor(.25)}) == {"float": .25}
+
+
+@pytest.mark.skipif(not _sm103_available(), reason="guarded SM103 GPU1 required")
+@pytest.mark.parametrize("chunks", [1, 3])
+def test_g82_sm103_kd_gate_replay(chunks):
+    device, _ = g._gpu1()
+    teacher = g.g62.load_pr2i_frozen_soup_teacher(g.SOUP7, device)
+    x, p, y = _g79_batch(512, chunks, device, k=1)[:3]
+    capture = g._capture_training_graph
+    captures = []
+
+    @contextmanager
+    def checked_capture(*args, **kwargs):
+        with capture(*args, **kwargs):
+            previous = torch.cuda.get_sync_debug_mode()
+            try:
+                torch.cuda.set_sync_debug_mode("error")
+                # Single-chunk torch.compile disallows Python dispatch modes.
+                with g._CaptureDispatch() if chunks != 1 else g.nullcontext():
+                    captures.append(torch.cuda.is_current_stream_capturing())
+                    yield
+            finally:
+                torch.cuda.set_sync_debug_mode(previous)
+
+    with (g._make(teacher, 512, "bf16_exact", False, student_ckpt=g._S2_STUDENT, rollout_chunks=chunks,
+                  absent_mask_kl_weight=.25) as b, _g82_known_teacher(),
+          patch.object(g, "_capture_training_graph", checked_capture)):
+        opt = b.make_optimizer()
+        expected = [0] * 4
+        for hard in (False, True):
+            plan = None
+            for i in range(g._SINGLE_WARMUP + 4):
+                visible = i % 2 == 0
+                y[:, 7::8] = visible
+                veto = i == g._SINGLE_WARMUP + 2
+                b.veto_norm_max = 1e-12 if veto else 1e4
+                row = b.train_step(x, p, target_masks=y, optimizer=opt, hard_gt_only=hard)
+                assert bool(row["step_vetoed"]) == veto
+                n = 0 if hard else 2 * chunks
+                delta = [n, 0, n, 0] if visible else [0, n, 0, n]
+                assert b._last_kd_gate_counts.tolist() == delta
+                if not veto:
+                    expected = [v + d for v, d in zip(expected, delta, strict=True)]
+                assert list(b.kd_gate_counts().values()) == expected
+                if i == g._SINGLE_WARMUP:
+                    plan = b._training_plan
+                    assert isinstance(plan, g._StaticTrainStep if chunks == 1 else g._StaticRollout)
+                elif i > g._SINGLE_WARMUP:
+                    assert b._training_plan is plan
+        assert captures == [True, True] and b.stats["train_replays"] == 8
+
+
+def test_g82_optimizer_scheduled_lr_drift():
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), _g79_cpu_student(), **_BOTH_GATES,
+            gdn2_l5_occ_freeze_lr_scale=7., qm_absent_null_sink_lr_scale=3.) as b:
+        opt = torch.optim.AdamW(g.build_g65_ablation_adamw_param_groups(b, lr=.005))
+        torch.optim.lr_scheduler.LambdaLR(opt, lambda _: .25)
+        b._check_optimizer_ablation_scales(opt)
+        for group in opt.param_groups:
+            if "_g65_ablation_kind" in group:
+                with patch.dict(group, lr=.005), pytest.raises(ValueError, match="rebuild the optimizer"):
+                    b._check_optimizer_ablation_scales(opt)
+
+
+def test_g82_remote_veto_preserves_rank_local_counts():
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), tiny()) as b:
+        opt = b.make_optimizer(fused=True)
+        b._kd_gate_counts.copy_(torch.arange(4))
+        before = b._kd_gate_counts.clone()
+        b._pending_kd_gate_counts.fill_(2)
+        value = torch.ones(())
+        with (patch.object(b, "_group", object()), patch.object(dist, "all_reduce") as vote,
+              _ScalarReads() as trace):
+            vote.side_effect = lambda flag, **kwargs: flag.fill_(1)
+            b._commit(opt, value, value)
+        assert trace.reads == 0 and vote.call_count == 1 and b.step_vetoed
+        assert torch.equal(b._kd_gate_counts, before) and not b._pending_kd_gate_counts.any()
+
+
+def test_g82_muon_live_freeze_lr_and_zero_warmup(muon):
+    raw = _g79_cpu_student()
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), raw, gdn2_l5_soft_occ_freeze=True,
+                                          gdn2_l5_occ_freeze_lr_scale=7.) as b:
+        params = [raw.get_parameter(k) for k in g._ABLATION_KEYS[1:]]
+        for lr, extra in ((0., 1.), (.01, 1.), (.01, 2.)):
+            opt = g.build_g65_ablation_muon_optimizer(raw, lr=lr, new_module_param_ids={id(p) for p in params},
+                                                       new_module_lr_scale=extra, fused_adamw=False)
+            assert isinstance(opt, muon.MuonWithAuxAdamW)
+            b._check_optimizer_ablation_scales(opt)
+            index = next(i for i, group in enumerate(opt.param_groups) if any(p is params[0] for p in group["params"]))
+            state = opt.state_dict()
+            managed = state["param_groups"][index]
+            assert managed["base_lr"] == managed["lr"] == pytest.approx(lr * 7 * extra)
+            managed["lr"] = .01
+            opt.load_state_dict(state)
+            with pytest.raises(ValueError, match="stale freeze"):
+                b._check_optimizer_ablation_scales(opt)
+            for group in opt.param_groups:
+                group["lr"] = 0.
+            b._check_optimizer_ablation_scales(opt)
+            if extra == 1.:
+                restored = opt.state_dict()
+                restored["param_groups"][index].update(lr=.01, base_lr=.01)
+                opt.load_state_dict(restored)
+                with pytest.raises(ValueError, match="stale freeze"):
+                    b._check_optimizer_ablation_scales(opt)
+                opt.param_groups[index]["lr"] = 0.
+                with pytest.raises(ValueError, match="stale freeze"):
+                    b._check_optimizer_ablation_scales(opt)
+
+
+@pytest.mark.parametrize("field", ["lr", "weight_decay", "tensor_decay", "_g65_ablation_lr_scale",
+                                   "_g65_parent_lr_ratio", "initial_lr", "base_lr"])
+def test_g82_adamw_restored_ablation_group(field):
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), _g79_cpu_student(), **_BOTH_GATES,
+                                          gdn2_l5_occ_freeze_lr_scale=7.) as b:
+        opt = b.make_optimizer(lr=torch.tensor(.01), fused=True)
+        torch.optim.lr_scheduler.LambdaLR(opt, lambda _: 1.)
+        b._check_optimizer_ablation_scales(opt)
+        state = opt.state_dict()
+        managed = next(group for group in state["param_groups"] if group.get("_g65_ablation_kind") == "freeze")
+        if field == "tensor_decay":
+            managed["weight_decay"] = torch.tensor(.2)
+        elif field == "lr":
+            managed["lr"].fill_(.01)
+        else:
+            managed[field] = .2
+        opt.load_state_dict(state)
+        with pytest.raises(ValueError, match="rebuild the optimizer"):
+            b._check_optimizer_ablation_scales(opt)
+
+
+def test_g82_missing_and_standalone_freeze_optimizer():
+    raw = _g79_cpu_student()
+    early = torch.optim.AdamW(raw.parameters())
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), raw, gdn2_l5_soft_occ_freeze=True,
+                                          gdn2_l5_occ_freeze_lr_scale=7.) as b:
+        params = [raw.get_parameter(k) for k in g._ABLATION_KEYS[1:]]
+        with pytest.raises(ValueError, match="missing trainable"):
+            b._check_optimizer_ablation_scales(early)
+        with pytest.raises(ValueError, match="stale freeze"):
+            b._check_optimizer_ablation_scales(torch.optim.AdamW(params, lr=.07, weight_decay=0.))
+        groups = g.apply_g65_ablation_lr_scales([dict(params=params, lr=.02, lr_scale=2.)])
+        opt = torch.optim.AdamW(groups)
+        assert all(group["lr_scale"] == 2. and group["_g65_parent_lr_ratio"] == 7. for group in groups)
+        b._check_optimizer_ablation_scales(opt)
+        assert groups[0]["_g65_source_group_id"] == groups[1]["_g65_source_group_id"]
+        with patch.dict(groups[0], lr=.02), pytest.raises(ValueError, match="stale freeze"):
+            b._check_optimizer_ablation_scales(opt)
+        with patch.dict(groups[0], base_lr=.02), pytest.raises(ValueError, match="stale freeze"):
+            b._check_optimizer_ablation_scales(opt)
+        for p in params:
+            p.requires_grad_(False)
+        b._check_optimizer_ablation_scales(early)
+
+
+_INVALID_ABLATION_RATES = {
+    "half": torch.tensor(.07, dtype=torch.float16),
+    "bf16": torch.tensor(.07, dtype=torch.bfloat16),
+    "integer": torch.tensor(1),
+    "tiny32": torch.tensor(torch.finfo(torch.float32).tiny / 2, dtype=torch.float32),
+    "tiny64": torch.tensor(torch.finfo(torch.float64).tiny / 2, dtype=torch.float64),
+}
+
+
+@pytest.mark.parametrize("entry, defect", [
+    *(("finish_step", defect) for defect in ("lazy_neg", "lazy_neg_fused", "fp8_grad", "fp64_grad", "norm_error",
+                                             "clip_vector", "clip_none", "clip_nan", "sgd_state", "adam_state")),
+    *(("finish_step", defect) for defect in ("expanded_grad", "grad_step", "grad_frozen", "omitted_frozen",
+                                             "omitted_frozen_fused", "lr_moment")),
+    *(("finish_step", f"rate:{name}:{kind}") for name in ("lr", "base_lr", "initial_lr")
+      for kind in _INVALID_ABLATION_RATES),
+    ("train_step", "decay"), ("finish_step", "decay"), ("reference", "decay"),
+    ("train_step", "overflow"), ("finish_step", "overflow"), ("replay", "alias"),
+    *((entry, defect) for entry in ("train_step", "finish_step") for defect in (
+        "missing_weight_decay", "missing_betas", "missing_eps", "missing_lr", "bad_betas", "bad_eps")),
+    ("train_step", "missing_stock_lr"), ("train_step", "amsgrad"),
+    *((entry, defect) for entry in ("train_step", "finish_step") for defect in (
+        "found_inf", "fused_decay", "muon_matrix", "step_nan", "step_alias", "step_bool", "step_negative",
+        "moment_dtype", "grad_scale", "fused_grad_scale", "muon_inactive",
+        "step_overlap", "step_moment", "step_shared_avg")),
+    *(("finish_step", defect) for defect in ("foreach_lr", "foreach_betas", "fused_differentiable",
+                                             "fused_foreach", "amsgrad", "muon_eps", "muon_aux_eps")),
+    ("finish_step", "expanded_matrix"), ("train_step", "expanded_matrix"),
+    *(("finish_step", defect) for defect in ("step_inactive", "step_inactive_fused", "fused_layout_parameter",
+                                             "fused_layout_gradient", "fused_layout_exp_avg", "fused_layout_exp_avg_sq")),
+    *(("finish_step", "delete_" + key) for key in (
+        "lr", "weight_decay", "eps", "betas", "amsgrad", "maximize", "foreach", "capturable",
+        "differentiable", "fused", "decoupled_weight_decay")),
+])
+def test_g82_ddp_stale_optimizer_vote(entry, defect, ablation_process_group):
+    from torch.testing._internal.distributed.multi_threaded_pg import ProcessLocalGroup
+
+    class Group(ProcessLocalGroup):
+        pg_name = "g82_optimizer"
+        votes = 0
+
+        def allreduce(self, tensors, opts):
+            self.votes += 1
+            flag = tensors[0] if entry == "finish_step" else tensors[0][2]
+            self.local = int(flag)
+            result = super().allreduce(tensors, opts)
+            self.global_flag = int(flag)
+            return result
+
+    x, p, y = _g79_batch(64, 1)[:3]
+
+    def run(rank, bridge, opt):
+        group = bridge._group = Group(rank, 2)
+        initialized = defect in ("amsgrad", "moment_dtype", "grad_step", "lr_moment") or defect.startswith("step_")
+        if entry == "finish_step" or initialized:
+            for key in g._ABLATION_KEYS[1:]:
+                param = bridge.student.module.get_parameter(key)
+                param.grad = torch.ones_like(param)
+        if initialized:
+            opt.step()
+            if entry == "train_step":
+                opt.zero_grad(set_to_none=True)
+        before = [p.detach().clone() for p in bridge.trainable.parameters()]
+        protected = None
+        limit = 1.
+        if defect in ("lazy_neg", "lazy_neg_fused", "fp8_grad", "fp64_grad"):
+            param = bridge.student.module.get_parameter(g._ABLATION_KEYS[-1])
+            if rank == 0:
+                if defect.startswith("lazy_neg"):
+                    param.grad = torch.complex(param.grad, param.grad).conj().imag
+                    assert param.grad.is_neg()
+                else:
+                    dtype = torch.float8_e4m3fn if defect == "fp8_grad" else torch.float64
+                    param.grad.data = param.grad.to(dtype)
+                    assert param.dtype == torch.float32 and param.grad.dtype == dtype
+        elif defect.startswith("clip_"):
+            if rank == 0:
+                limit = {"clip_vector": torch.ones(2), "clip_none": None, "clip_nan": float("nan")}[defect]
+        elif defect == "norm_error":
+            # The rank-specific norm failure is installed before starting the workers.
+            pass
+        elif defect in ("sgd_state", "adam_state"):
+            protected = bridge.student.module.gamma_in
+            assert protected.numel() == 128 and not protected.requires_grad
+            params = [p for group in opt.param_groups for p in group["params"]]
+            assert all(p is not protected for p in params)
+            param = next(p for p in params if p.shape == protected.shape)
+            param.grad = torch.ones_like(param)
+            opt.step()
+            if rank == 0:
+                name = "momentum_buffer" if defect == "sgd_state" else "exp_avg"
+                opt.state[param][name] = protected.detach()
+            initialized = True
+            before = [p.detach().clone() for p in bridge.trainable.parameters()]
+        elif defect in ("expanded_grad", "grad_frozen", "omitted_frozen", "omitted_frozen_fused"):
+            raw = bridge.student.module
+            matrix = raw.adj_corr_in.mlp[0].weight
+            if defect == "grad_frozen":
+                matrix.data = torch.ones(441, 256).T
+                raw.gamma_in.data = torch.ones(matrix.numel())
+            matrix.grad = torch.ones_like(matrix)
+            if rank == 0:
+                if defect == "expanded_grad":
+                    matrix.grad = torch.ones(1).expand_as(matrix)
+                elif defect == "grad_frozen":
+                    matrix.grad = raw.gamma_in.detach().view(matrix.shape)
+                    assert matrix.grad.is_contiguous() and not matrix.is_contiguous()
+                else:
+                    assert raw.gamma_in.numel() == 128
+                    raw.gamma_in.data = matrix.detach().flatten()[:128]
+            if defect != "expanded_grad":
+                assert all(p is not raw.gamma_in for group in opt.param_groups for p in group["params"])
+                protected = raw.gamma_in
+            before = [p.detach().clone() for p in bridge.trainable.parameters()]
+        elif defect == "grad_step":
+            first, last = opt.state
+            last.grad = None
+            protected = opt.state[last]["step"]
+            assert protected == 1
+            if rank == 0:
+                first.grad = protected.view_as(first)
+            bridge.student.module.gamma_in.grad = torch.ones_like(bridge.student.module.gamma_in)
+        elif defect == "lr_moment":
+            last = opt.param_groups[-1]
+            param, = last["params"]
+            lr = torch.tensor(last["lr"])
+            if rank == 0:
+                lr = opt.state[param]["exp_avg"].view(()).copy_(lr)
+            protected = last["lr"] = lr
+        elif defect.startswith("rate:"):
+            _, name, kind = defect.split(":")
+            for pair in opt.param_groups:
+                pair["initial_lr"] = pair["lr"]
+            if rank == 0:
+                opt.param_groups[-1][name] = _INVALID_ABLATION_RATES[kind].clone()
+        elif defect.startswith("step_inactive"):
+            first, last = opt.state
+            last.grad = None
+            if rank == 0:
+                opt.state[last]["step"] = opt.state[first]["step"].view(())
+        elif defect.startswith("fused_layout_"):
+            raw = bridge.student.module
+            matrix, frozen = raw.adj_corr_in.mlp[0].weight, raw.gamma_in
+            frozen.requires_grad_(False)
+            buf = torch.arange(24.)
+            frozen.data = buf[1::2]
+            matrix.data = torch.ones(3, 4).T
+            matrix.grad = torch.ones_like(matrix)
+            if defect == "fused_layout_parameter":
+                if rank == 0:
+                    matrix.data = buf[::2].view_as(matrix)
+                matrix.grad = torch.ones_like(matrix)
+            elif defect == "fused_layout_gradient":
+                if rank == 0:
+                    matrix.grad = matrix.grad.contiguous()
+            else:
+                opt.step()
+                if rank == 0:
+                    name = defect.removeprefix("fused_layout_")
+                    opt.state[matrix][name] = opt.state[matrix][name].contiguous()
+            initialized = True
+            before = [p.detach().clone() for p in bridge.trainable.parameters()]
+        elif defect == "expanded_matrix":
+            matrix = bridge.student.module.adj_corr_in.mlp[0].weight
+            if rank == 0:
+                matrix.data = matrix.detach()[:1].expand_as(matrix)
+                assert matrix.stride(0) == 0
+            if entry == "finish_step":
+                matrix.grad = torch.ones_like(matrix)
+            before = [p.detach().clone() for p in bridge.trainable.parameters()]
+        elif defect.startswith("delete_"):
+            # AdamW.load_state_dict supplies defaults, so corrupt the live group.
+            if rank == 0:
+                del opt.param_groups[-1][defect.removeprefix("delete_")]
+        elif defect == "muon_inactive":
+            if rank == 0:
+                matrix = next(group for group in opt.param_groups if group["use_muon"])
+                # Preserve parameter identity and binding while invalidating its shape.
+                param = matrix["params"][0]
+                assert param.grad is None and param not in opt.state
+                param.data = param.data.flatten()
+                before = [p.detach().clone() for p in bridge.trainable.parameters()]
+        elif defect in ("grad_scale", "fused_grad_scale"):
+            if rank == 0:
+                opt.grad_scale = torch.tensor(4.)
+        elif defect == "muon_matrix":
+            if rank == 0:
+                last = next(group for group in opt.param_groups if not group["use_muon"]
+                            and any(getattr(p, "_g65_ablation_param", False) for p in group["params"]))
+                last["use_muon"] = True
+        elif defect.startswith("muon"):
+            if rank == 0:
+                next(group for group in opt.param_groups if group["use_muon"] == (defect == "muon_eps"))["eps"] = 0.
+        elif defect == "found_inf":
+            if rank == 0:
+                opt.found_inf = torch.tensor(0.)
+        elif defect.startswith("step_") or defect == "moment_dtype":
+            if rank == 0:
+                first, last = opt.state.values()
+                if defect == "step_overlap":
+                    buf = bytearray(8)
+                    first["step"] = torch.frombuffer(buf, dtype=torch.float32)[1].fill_(1.)
+                    last["step"] = torch.frombuffer(buf, dtype=torch.float32, offset=4)[0]
+                    assert first["step"].untyped_storage().data_ptr() != last["step"].untyped_storage().data_ptr()
+                elif defect in ("step_moment", "step_shared_avg"):
+                    saved = opt.state_dict()
+                    left, right = saved["state"].values()
+                    if defect == "step_moment":
+                        right["exp_avg"] = left["step"].reshape_as(right["exp_avg"])
+                    else:
+                        right["exp_avg"] = left["exp_avg"]
+                    opt.load_state_dict(saved)
+                elif defect == "moment_dtype":
+                    last["exp_avg_sq"] = last["exp_avg_sq"].long()
+                else:
+                    last["step"] = {"step_nan": torch.tensor(float("nan")), "step_alias": first["step"].view(1),
+                                    "step_bool": torch.tensor(True), "step_negative": torch.tensor(-1.)}[defect]
+        elif defect == "alias":
+            last = opt.param_groups[-1]
+            last["lr"] = torch.tensor(last["lr"]).as_subclass(_G82DeviceScalar)
+            if rank == 0:
+                last["lr"].data.fill_(.01)
+        elif rank == 0:
+            restored = opt.state_dict()
+            last = restored["param_groups"][-1]
+            assert last["_g65_ablation_kind"] == "freeze"
+            if defect == "missing_stock_lr":
+                del restored["param_groups"][0]["lr"]
+            elif defect.startswith("missing_"):
+                del last[defect.removeprefix("missing_")]
+            elif defect == "bad_betas":
+                last["betas"] = (1.5, .999)
+            elif defect == "bad_eps":
+                last["eps"] = -1.
+            elif defect == "foreach_lr":
+                last.update(lr=torch.tensor(last["lr"]), foreach=True, capturable=False)
+            elif defect == "foreach_betas":
+                last.update(betas=tuple(map(torch.tensor, last["betas"])), foreach=True, capturable=False)
+            elif defect == "fused_differentiable":
+                last.update(fused=True, differentiable=True)
+            elif defect == "fused_foreach":
+                last.update(fused=True, foreach=True)
+            elif defect == "fused_decay":
+                last.update(fused=True, weight_decay=torch.tensor([0.]))
+            elif defect == "amsgrad":
+                last["amsgrad"] = True
+            elif defect == "overflow":
+                last["lr"] = 10**400
+            else:
+                last["weight_decay"] = .2
+            opt.load_state_dict(restored)
+        snapshot = _optimizer_bits(opt) if initialized else None
+        if protected is not None:
+            original = protected.detach().clone()
+        gradients = [(p, p.grad.clone()) for p in bridge.trainable.parameters() if p.grad is not None]
+        error = "gradient norm failed" if defect == "norm_error" and rank == 0 else "optimizer"
+        with pytest.raises(ValueError, match=error):
+            if entry == "finish_step":
+                bridge.finish_step(opt, max_norm=limit)
+            elif entry == "reference":
+                g._train_step(bridge, opt, (x, p, y), reference={})
+            elif entry == "replay":
+                with (patch.object(bridge, "_can_capture", return_value=True),
+                      patch.object(bridge, "_lookup_graph", return_value=g._GraphPlans(training=object())),
+                      patch.object(bridge, "_training_signature", return_value=("replay",))):
+                    bridge.train_step(x, p, target_masks=y, optimizer=opt)
+            else:
+                bridge.train_step(x, p, target_masks=y, optimizer=opt)
+        assert group.votes == 1 and group.local == (2 if rank == 0 else 0) and group.global_flag == 2
+        if protected is not None:
+            assert torch.equal(protected, original)
+        for param, old in gradients:
+            if old.dtype == torch.float8_e4m3fn:
+                assert torch.equal(param.grad.view(torch.uint8), old.view(torch.uint8))
+            else:
+                assert torch.equal(param.grad, old)
+        if snapshot is not None:
+            _assert_optimizer_bits(opt, snapshot)
+        else:
+            assert not opt.state
+        assert all(torch.equal(p, old) for p, old in zip(bridge.trainable.parameters(), before, strict=True))
+
+    with ExitStack() as stack:
+        pairs = []
+        for _ in range(2):
+            raw = g.prepare_g65_student_for_ddp(_g79_cpu_student(), gdn2_l5_soft_occ_freeze=True,
+                                                gdn2_l5_occ_freeze_lr_scale=7.)
+            bridge = stack.enter_context(g.install_g65_stage3_train_accel(
+                ProbeTeacher(), g.DDP(raw, static_graph=True), gdn2_l5_soft_occ_freeze=True))
+            if defect in ("grad_frozen", "omitted_frozen", "omitted_frozen_fused", "sgd_state", "adam_state"):
+                raw.gamma_in.requires_grad_(False)
+            fused = defect.startswith("fused_layout_") or defect in (
+                "lazy_neg_fused", "step_negative", "fused_grad_scale", "step_inactive_fused", "grad_frozen", "omitted_frozen_fused")
+            if defect in ("sgd_state", "adam_state"):
+                groups = g.build_g65_ablation_adamw_param_groups(raw, lr=.01)
+                opt = (torch.optim.SGD(groups, momentum=.9) if defect == "sgd_state" else torch.optim.Adam(groups))
+            elif defect.startswith("muon"):
+                opt = g.build_g65_ablation_muon_optimizer(raw, lr=.01, fused_adamw=False)
+            else:
+                opt = bridge.make_optimizer(lr=.01, fused=fused)
+            pairs.append((bridge, opt))
+        if defect == "norm_error":
+            original_norm = g._grad_norm
+
+            def fail_one_rank(bridge):
+                if bridge is pairs[0][0]:
+                    raise RuntimeError("injected norm failure")
+                return original_norm(bridge)
+
+            stack.enter_context(patch.object(g, "_grad_norm", fail_one_rank))
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            results = [workers.submit(run, rank, *pair) for rank, pair in enumerate(pairs)]
+            try:
+                for future in results:
+                    future.result(timeout=10)
+            except BaseException as error:
+                ProcessLocalGroup.exception_handle(error)
+                raise
+
+
+def test_g82_restored_freeze_prepare_policy():
+    raw = _g79_cpu_student()
+    flags = dict(qm_absent_null_sink=False, gdn2_l5_soft_occ_freeze=True)
+    g.g63b._restore_ablations(raw, flags)
+    prepare = g.prepare_g65_student_for_ddp
+    with pytest.raises(ValueError, match="topology conflicts with restored"):
+        prepare(raw, **_BOTH_GATES)
+    prepare(raw, **flags, gdn2_l5_occ_freeze_lr_scale=5.)
+    mixer = raw.blocks[5].mixer
+    param = mixer.occ_freeze_bias
+    with patch.object(raw, "enable_channels_last_conv", side_effect=AssertionError("repeat conversion")):
+        assert prepare(raw, **flags, gdn2_l5_occ_freeze_lr_scale=5.) is raw
+        for options in (dict(flags, gdn2_l5_occ_freeze_lr_scale=8.), _BOTH_GATES,
+                        dict(flags, gdn2_l5_occ_freeze_init_bias=1.), {}):
+            with pytest.raises(ValueError, match="conflicts with prepared"):
+                prepare(raw, **options)
+    assert mixer.occ_freeze_bias is param and g._freeze_lr_scale(mixer) == 5.
+    assert g._registered_ablations(raw) == raw._g65_ablations == flags
+    raw.load_state_dict(raw.state_dict(), strict=True)
+
+
+def test_g82_prepare_layout_rollback_after_conversion():
+    raw = _g79_cpu_student()
+    convert = raw.enable_channels_last_conv
+    convs = [m for m in raw.modules() if isinstance(m, torch.nn.Conv2d)]
+
+    def layout():
+        return raw.stem._channels_last_input, [(m.weight.data_ptr(), m.weight.stride()) for m in convs]
+
+    before = layout()
+
+    def fail():
+        convert()
+        assert layout() != before
+        raise ValueError("late layout failure")
+
+    with patch.object(raw, "enable_channels_last_conv", fail), pytest.raises(ValueError, match="late layout"):
+        g.prepare_g65_student_for_ddp(raw, **_BOTH_GATES)
+    assert layout() == before and not hasattr(raw, "_g65_prepared_policy")
+    assert not any(g._registered_ablations(raw).values())
+
+
+@pytest.mark.parametrize("chunks", [1, 3])
+def test_g82_kd_discarded_manual_forward(chunks, g79_cpu_convolutions):
+    x, p, y = _g79_batch(64, chunks, k=1)[:3]
+    y[:, 7::8] = True
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), tiny(), rollout_chunks=chunks,
+                                          absent_mask_kl_weight=.25) as b, _g82_known_teacher():
+        opt = b.make_optimizer()
+        b.forward(x, p, target_masks=y)
+        out = b.forward(x, p, target_masks=~y)
+        assert not b._pending_kd_gate_counts.any()
+        out.loss.backward(retain_graph=True)
+        out.loss.backward()
+        b.finish_step(opt)
+        assert not b.step_vetoed
+        assert list(b.kd_gate_counts().values()) == [0, 2 * chunks, 0, 2 * chunks]
+
+
+def test_g82_kd_stepping_reference(g79_cpu_convolutions):
+    x, p, y = _g79_batch(64, 1, k=1)[:3]
+    y[:, 7::8] = True
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), tiny(), absent_mask_kl_weight=.25) as b, _g82_known_teacher():
+        g._train_step(b, b.make_optimizer(), (x, p, y), reference={}, step_optimizer=True)
+        assert not b.step_vetoed
+        assert list(b.kd_gate_counts().values()) == [2, 0, 2, 0]
+
+
+def test_g82_late_load_rollback_student_writer_and_freeze():
+    raw = _g79_cpu_student()
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), raw, gdn2_l5_soft_occ_freeze=True) as b:
+        state = b.state_dict_with_aux()
+        keys = ("student.gamma_in", "student." + g._ABLATION_KEYS[-1], "writer_aux.part_seed_queries")
+        before = {key: state[key].clone() for key in keys}
+        for key in keys:
+            state[key] = before[key] + 3.
+        state._metadata["student"][_FREEZE_SCALE] = 7.
+
+        def reject(*_):
+            for key in keys:
+                assert torch.equal(b.trainable.get_parameter(key), state[key])
+            b.make_optimizer()
+
+        with b.trainable.register_load_state_dict_post_hook(reject), pytest.raises(RuntimeError, match="during checkpoint"):
+            b.trainable.load_state_dict(state)
+        for key in keys:
+            assert (b.trainable.get_parameter(key) - before[key]).abs().max().item() == 0.
+        assert g._freeze_lr_scale(raw.blocks[5].mixer) == 1.
+        assert b.state_dict_with_aux()._metadata["student"][_FREEZE_SCALE] == 1.
+
+
+@pytest.mark.parametrize("commit", [False, True])
+def test_g82_freeze_restore_false_tags(commit):
+    raw = _g79_cpu_student()
+    g._register_soft_freeze(raw, lr_scale=3.)
+    params = [raw.get_parameter(k) for k in g._ABLATION_KEYS[1:]]
+    for p in params:
+        p._no_weight_decay = p._g65_ablation_param = False
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), raw, gdn2_l5_soft_occ_freeze=True) as b:
+        assert all(p._no_weight_decay and p._g65_ablation_param for p in params)
+        if commit:
+            state = b.state_dict_with_aux()
+            state._metadata["student"][_FREEZE_SCALE] = 5.
+            b.load_state_dict_with_aux(state)
+    for p in params:
+        assert p._no_weight_decay is False and p._g65_ablation_param is False
+        assert p._lr_scale == p._muon_lr_scale == (5. if commit else 3.)
+
+
+@pytest.mark.parametrize("assign", [False, True])
+def test_g82_late_load_rollback_buffer_and_identity(assign):
+    raw = _g79_cpu_student()
+    g._checkpoint_hooks(raw)
+    raw.register_buffer("checkpoint_probe", torch.tensor(2.))
+    param, buffer = raw.gamma_in, raw.checkpoint_probe
+    before = param.detach().clone()
+    state = raw.state_dict()
+    state["gamma_in"] = before + 3.
+    state["checkpoint_probe"] = buffer + 1.
+
+    def reject(*_):
+        assert torch.equal(raw.gamma_in, state["gamma_in"]) and raw.checkpoint_probe == 3.
+        raise ValueError("late rejection")
+
+    with raw.register_load_state_dict_post_hook(reject), pytest.raises(ValueError, match="late rejection"):
+        raw.load_state_dict(state, assign=assign)
+    assert raw.gamma_in is param and torch.equal(param, before)
+    assert raw.checkpoint_probe is buffer and buffer == 2.
+
+
+class _G82DeviceScalar(torch.Tensor):
+    is_cuda = True
+
+
+@pytest.mark.parametrize("device_scalar", [False, True])
+def test_g82_optimizer_tensor_lr_storage_alias(device_scalar):
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), _g79_cpu_student(), gdn2_l5_soft_occ_freeze=True,
+                                          gdn2_l5_occ_freeze_lr_scale=7.) as b:
+        opt = b.make_optimizer(lr=.01)
+        lr = torch.tensor(.07)
+        if device_scalar:
+            lr = lr.as_subclass(_G82DeviceScalar)
+        group = opt.param_groups[-1]
+        group["lr"] = lr
+        with patch.object(torch.cuda, "is_current_stream_capturing", return_value=False):
+            for alias in (lr.data, torch.empty(()).set_(lr.untyped_storage(), 0, (), ())):
+                lr.fill_(.07)
+                b._check_optimizer_ablation_scales(opt)
+                stamp = id(lr), lr.data_ptr(), lr._version
+                alias.fill_(.01)
+                assert (id(group["lr"]), lr.data_ptr(), lr._version) == stamp
+                with pytest.raises(ValueError, match="stale freeze"):
+                    b._check_optimizer_ablation_scales(opt)
+            lr.fill_(.07)
+            b._check_optimizer_ablation_scales(opt)
+            lr.data = torch.tensor(.01)
+            with pytest.raises(ValueError, match="stale freeze"):
+                b._check_optimizer_ablation_scales(opt)
+        if device_scalar:
+            with (patch.object(torch.cuda, "is_current_stream_capturing", return_value=True),
+                  _ScalarReads() as trace, pytest.raises(ValueError, match="during CUDA capture")):
+                b._check_optimizer_ablation_scales(opt)
+            assert trace.reads == 0
+
+
+def test_g82_optimizer_tensor_lr_replay_veto():
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), _g79_cpu_student(), gdn2_l5_soft_occ_freeze=True,
+                                          gdn2_l5_occ_freeze_lr_scale=7.) as b:
+        opt = b.make_optimizer(lr=.01, fused=True)
+        group = opt.param_groups[-1]
+        param, = group["params"]
+        lr = group["lr"] = torch.tensor(.07).as_subclass(_G82DeviceScalar)
+        for stale in (False, True, False):
+            lr.data.fill_(.01 if stale else .07)
+            before = param.detach().clone()
+            param.grad = torch.ones_like(param)
+            value = torch.ones(())
+            with b._live_replay(), _ScalarReads() as trace:
+                b._commit(opt, value, value)
+            assert trace.reads == 0
+            assert bool(b.step_vetoed) == stale
+            assert torch.equal(param, before) == stale
+
+
+def test_g82_muon_isolated_new_module_checkpoint(muon):
+    raw = _g79_cpu_student()
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), raw, gdn2_l5_soft_occ_freeze=True) as b:
+        params = [raw.get_parameter(k) for k in g._ABLATION_KEYS[1:]]
+
+        def make():
+            return muon.build_muon_optimizer(raw, lr=.01, new_module_param_ids={id(p) for p in params},
+                                             new_module_lr_scale=2., fused_adamw=False)
+
+        old = make().state_dict()
+        state = raw.state_dict()
+        state._metadata[""][_FREEZE_SCALE] = 7.
+        raw.load_state_dict(state)
+        opt = make()
+        index = next(i for i, group in enumerate(opt.param_groups) if group["is_new_module"])
+        assert opt.param_groups[index]["lr"] == pytest.approx(.14)
+        assert old["param_groups"][index]["lr"] == .02
+        opt.load_state_dict(old)
+        with pytest.raises(ValueError, match="cannot verify ablation lr_scale on isolated is_new_module"):
+            b._check_optimizer_ablation_scales(opt)
+        opt.param_groups[index]["new_module_lr_scale"] = 2.
+        with pytest.raises(ValueError, match="bind_g65_ablation_optimizer"):
+            b._check_optimizer_ablation_scales(opt)
+        g.bind_g65_ablation_optimizer(opt, new_module_lr_scale=2.)
+        with pytest.raises(ValueError, match="stale freeze"):
+            b._check_optimizer_ablation_scales(opt)
+        opt = g.bind_g65_ablation_optimizer(make(), new_module_lr_scale=2.)
+        b._check_optimizer_ablation_scales(opt)
+        restored = opt.state_dict()
+        restored["param_groups"][index].update(lr=.01, base_lr=.01, new_module_lr_scale=2.)
+        opt.load_state_dict(restored)
+        with pytest.raises(ValueError, match="stale freeze"):
+            b._check_optimizer_ablation_scales(opt)
+
+
+@pytest.mark.parametrize("source", ["explicit", "adamw", "muon"])
+def test_g82_muon_new_module_zero_peak_and_scaled_pos_linear(muon, source):
+    raw = _g79_cpu_student()
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), raw, gdn2_l5_soft_occ_freeze=True,
+                                          gdn2_l5_occ_freeze_lr_scale=7.) as b:
+        pos = raw.blocks[0].mixer.kernel_gen.pos_linear.bias
+        assert pos._lr_scale == pytest.approx(.054946, abs=1e-6)
+        ids = {id(raw.get_parameter(k)) for k in g._ABLATION_KEYS[1:]}
+        ids.add(id(pos))
+        if source == "adamw":
+            ids.add(id(raw.gamma_in))
+        elif source == "muon":
+            ids.add(id(raw.adj_corr_in.mlp[0].weight))
+        opt = muon.build_muon_optimizer(raw, lr=0., new_module_param_ids=ids, new_module_lr_scale=2.,
+                                        respect_param_lr_scale=True, fused_adamw=False)
+        assert isinstance(opt, muon.MuonWithAuxAdamW)
+        by_id = {id(p): group for group in opt.param_groups for p in group["params"]}
+        managed = by_id[id(raw.blocks[5].mixer.occ_freeze_bias)]
+        if source == "explicit":
+            # A scaled positional bias alone is never a new-module reference.
+            with pytest.raises(ValueError, match="isolated is_new_module"):
+                b._check_optimizer_ablation_scales(opt)
+            with patch.dict(managed, new_module_lr_scale=2.), pytest.raises(ValueError, match="isolated"):
+                b._check_optimizer_ablation_scales(opt)
+            assert g.bind_g65_ablation_optimizer(opt, new_module_lr_scale=2.) is opt
+        b._check_optimizer_ablation_scales(opt)
+        for group in opt.param_groups:
+            assert group["base_lr"] == 0.
+            group["lr"] = .002 if group["is_new_module"] else .001
+        by_id[id(pos)]["lr"] *= pos._lr_scale
+        managed["lr"] = .014
+        b._check_optimizer_ablation_scales(opt)
+        with patch.dict(managed, lr=.007), pytest.raises(ValueError, match="stale freeze"):
+            b._check_optimizer_ablation_scales(opt)
+        if source == "muon":
+            for group in opt.param_groups:
+                group["base_lr"] = group["lr"] * 10
+                group["lr"] = 0.
+            b._check_optimizer_ablation_scales(opt)
+            for group in opt.param_groups:
+                if group["use_muon"]:
+                    group["lr"] = .003 if group["is_new_module"] else .001
+            with pytest.raises(ValueError, match="stale freeze"):
+                b._check_optimizer_ablation_scales(opt)
+
+
+def test_g82_standalone_freeze_parent_precedes_unrelated_group():
+    raw = _g79_cpu_student()
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), raw, gdn2_l5_soft_occ_freeze=True,
+                                          gdn2_l5_occ_freeze_lr_scale=7.) as b:
+        params = [raw.get_parameter(k) for k in g._ABLATION_KEYS[1:]]
+        groups = g.apply_g65_ablation_lr_scales([dict(params=[raw.gamma_in], lr=.01), dict(params=params, lr=.02)])
+        opt = torch.optim.AdamW(groups)
+        assert groups[-1]["lr"] == pytest.approx(.14)
+        b._check_optimizer_ablation_scales(opt)
+        state = opt.state_dict()
+        state["param_groups"][-1].update(lr=.07, base_lr=.07)
+        opt.load_state_dict(state)
+        with pytest.raises(ValueError, match="stale freeze"):
+            b._check_optimizer_ablation_scales(opt)
+
+
+def test_g82_prepare_checkpoint_scales_and_rollback():
+    prepare = g.prepare_g65_student_for_ddp
+    raw = prepare(_g79_cpu_student(), **_BOTH_GATES, **{_FREEZE_SCALE: 5., _SINK_SCALE: 3.})
+    state = raw.state_dict()
+    state._metadata[""].update({_FREEZE_SCALE: 9., _SINK_SCALE: 4.})
+
+    def reject():
+        assert raw._g65_prepared_policy["freeze_scale"] == 9.
+        raise ValueError("late verification")
+
+    with pytest.raises(ValueError, match="late verification"):
+        g._load_with_policy(raw, "", state, True, verify=reject)
+    assert prepare(raw, **_BOTH_GATES, **{_FREEZE_SCALE: 5., _SINK_SCALE: 3.}) is raw
+    raw.load_state_dict(state)
+    assert prepare(raw, **_BOTH_GATES) is raw
+    assert prepare(raw, **_BOTH_GATES, **{_FREEZE_SCALE: 9., _SINK_SCALE: 4.}) is raw
+    with pytest.raises(ValueError, match="conflicts with prepared"):
+        prepare(raw, **_BOTH_GATES, **{_FREEZE_SCALE: 5.})
+
+
+def test_g82_repeat_prepare_repairs_deepcopy_and_grads(muon):
+    raw = g.prepare_g65_student_for_ddp(_g79_cpu_student(), **_BOTH_GATES, **{_FREEZE_SCALE: 7., _SINK_SCALE: 3.})
+    clone = copy.deepcopy(raw)
+    params = [clone.get_parameter(k) for k in g._ABLATION_KEYS]
+    assert all(not hasattr(p, "_lr_scale") for p in params)
+    g.prepare_g65_student_for_ddp(clone, **_BOTH_GATES)
+    opt = muon.build_muon_optimizer(clone, lr=.01, fused_adamw=False)
+    rates = {id(p): group["lr"] for group in opt.param_groups for p in group["params"]}
+    assert [rates[id(p)] for p in params] == pytest.approx([.03, .07, .07])
+    for p in params:
+        p.requires_grad_(False)
+    clone.stem._channels_last_input = False
+    with patch.object(params[-1], "_muon_lr_scale", 2.), pytest.raises(ValueError, match="inconsistent"):
+        g.prepare_g65_student_for_ddp(clone, **_BOTH_GATES)
+    assert not any(p.requires_grad for p in params)
+    g.prepare_g65_student_for_ddp(clone, **_BOTH_GATES)
+    assert all(p.requires_grad for p in params) and clone.stem._channels_last_input
+    weight = clone.stem.s2_in.conv.weight
+    strides = weight.stride()
+    weight.data = weight.detach().contiguous()
+    assert weight.stride() != strides
+    g.prepare_g65_student_for_ddp(clone, **_BOTH_GATES)
+    assert weight.stride() == strides
+
+
+@pytest.mark.parametrize("existing_grads", [False, True])
+def test_g82_kd_diagnostic_grad_does_not_commit(existing_grads, g79_cpu_convolutions):
+    x, p, visible = _g79_batch(64, 1, k=1)[:3]
+    visible[:, 7::8] = True
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), tiny(), absent_mask_kl_weight=.25) as b, _g82_known_teacher():
+        opt = b.make_optimizer()
+        if existing_grads:
+            for param in b.trainable_parameters():
+                param.grad = torch.zeros_like(param)
+        diag = b.forward(x, p, target_masks=visible)
+        torch.autograd.grad(diag.loss, diag.mask_logits)
+        del diag
+        assert not b._pending_kd_gate_counts.any()
+        out = b.forward(x, p, target_masks=~visible)
+        out.loss.backward()
+        b.finish_step(opt)
+        assert not b.step_vetoed
+        assert list(b.kd_gate_counts().values()) == [0, 2, 0, 2]
+
+
+def test_g82_freeze_composed_source_groups():
+    raw = _g79_cpu_student()
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), raw, gdn2_l5_soft_occ_freeze=True,
+                                          gdn2_l5_occ_freeze_lr_scale=7.) as b:
+        params = [raw.get_parameter(k) for k in g._ABLATION_KEYS[1:]]
+        first = dict(params=[raw.gamma_in], lr=.01)
+        joint = dict(params=[raw.adj_corr_in.mlp[0].weight, *params], lr=.02)
+        split = g.apply_g65_ablation_lr_scales
+        groups = split([first]) + split([joint])
+        opt = torch.optim.AdamW(groups)
+        token = groups[1]["_g65_source_group_id"]
+        assert token != split([joint])[0]["_g65_source_group_id"]
+        assert all(child["_g65_source_group_id"] == token for child in groups[2:])
+        assert groups[-1]["lr"] == pytest.approx(.14)
+        b._check_optimizer_ablation_scales(opt)
+        for group, other in ((groups[0], token), (groups[1], "missing")):
+            with patch.dict(group, _g65_source_group_id=other), pytest.raises(ValueError, match="stale freeze"):
+                b._check_optimizer_ablation_scales(opt)
+        state = opt.state_dict()
+        state["param_groups"][-1].update(lr=.07, base_lr=.07)
+        opt.load_state_dict(state)
+        with pytest.raises(ValueError, match="stale freeze"):
+            b._check_optimizer_ablation_scales(opt)
+
+
+@pytest.mark.parametrize("with_peer", [False, True])
+def test_g82_standalone_freeze_step_lr(with_peer):
+    raw = _g79_cpu_student()
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), raw, gdn2_l5_soft_occ_freeze=True,
+                                          gdn2_l5_occ_freeze_lr_scale=7.) as b:
+        params = [raw.get_parameter(k) for k in g._ABLATION_KEYS[1:]]
+        sources = [dict(params=[raw.gamma_in], lr=.01)] if with_peer else []
+        groups = g.apply_g65_ablation_lr_scales([*sources, dict(params=params, lr=.02)])
+        opt = torch.optim.AdamW(groups)
+        managed = groups[-1]
+        assert managed["_g65_standalone_ablation"] is True
+        assert managed["_g65_parent_rates"] == dict(base_lr=.02, initial_lr=.02)
+        scheduler = torch.optim.lr_scheduler.StepLR(opt, step_size=1, gamma=.5)
+        assert managed["lr"] == pytest.approx(.14)
+        b._check_optimizer_ablation_scales(opt)
+        opt.step()
+        scheduler.step()
+        assert managed["lr"] == pytest.approx(.07)
+        b._check_optimizer_ablation_scales(opt)
+        if with_peer:
+            assert groups[0]["lr"] == .005
+            with patch.dict(managed, lr=.01), pytest.raises(ValueError, match="stale freeze"):
+                b._check_optimizer_ablation_scales(opt)
+        for field in ("base_lr", "initial_lr", "_g65_ablation_lr_scale"):
+            with patch.dict(managed, {field: .07}), pytest.raises(ValueError, match="stale freeze"):
+                b._check_optimizer_ablation_scales(opt)
+
+
+@pytest.mark.parametrize("builder", ["groups", "optimizer"])
+@pytest.mark.parametrize("lr", [0., .01])
+def test_g82_muon_builder_role_scale_and_warmup(muon, builder, lr):
+    raw = g._student(torch.device("cpu"), 64) if builder == "optimizer" and lr == 0. else _g79_cpu_student()
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), raw, gdn2_l5_soft_occ_freeze=True) as b:
+        pos = raw.blocks[0].mixer.kernel_gen.pos_linear.bias
+        ids = {id(raw.get_parameter(k)) for k in g._ABLATION_KEYS[1:]}
+        options = dict(lr=lr, new_module_param_ids=ids | {id(pos)}, new_module_lr_scale=2.,
+                       respect_param_lr_scale=True)
+
+        def make():
+            if builder == "optimizer":
+                return g.build_g65_ablation_muon_optimizer(raw, **options, fused_adamw=False)
+            groups = g.build_g65_ablation_muon_param_groups(raw, **options)
+            opt = muon.MuonWithAuxAdamW(groups, lr=lr, fused_adamw=False)
+            return g.bind_g65_ablation_optimizer(opt, new_module_lr_scale=2., respect_param_lr_scale=True)
+
+        old = make().state_dict()
+        state = raw.state_dict()
+        state._metadata[""][_FREEZE_SCALE] = 7.
+        raw.load_state_dict(state)
+        opt = make()
+        assert isinstance(opt, muon.MuonWithAuxAdamW)
+        by_id = {id(p): group for group in opt.param_groups for p in group["params"]}
+        managed = by_id[next(iter(ids))]
+        assert managed["_g65_ablation_lr_scale"] == 7.
+        assert managed["lr"] == managed["base_lr"] == pytest.approx(14 * lr)
+        assert by_id[id(pos)]["lr"] == pytest.approx(2 * lr * pos._lr_scale)
+        assert all(group["_g65_respect_param_lr_scale"] is True for group in opt.param_groups)
+        assert all(group["new_module_lr_scale"] == 2. for group in opt.param_groups if group["is_new_module"])
+        b._check_optimizer_ablation_scales(opt)
+        for group in opt.param_groups:
+            group["lr"] = .002 if group["is_new_module"] else .001
+        by_id[id(pos)]["lr"] *= pos._lr_scale
+        managed["lr"] = .014
+        b._check_optimizer_ablation_scales(opt)
+        with patch.dict(managed, lr=.007), pytest.raises(ValueError, match="stale freeze"):
+            b._check_optimizer_ablation_scales(opt)
+        opt.load_state_dict(old)
+        with pytest.raises(ValueError, match="stale freeze"):
+            b._check_optimizer_ablation_scales(opt)
+
+
+@pytest.mark.parametrize("kind,scale", [
+    ("adamw", 1.), ("muon", 1.), ("muon", 7.), ("manual", 7.), ("new_module", 7.)])
+def test_g82_freeze_mixed_legacy_positional_bucket(muon, kind, scale):
+    raw = _g79_cpu_student()
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), raw, gdn2_l5_soft_occ_freeze=True,
+                                          gdn2_l5_occ_freeze_lr_scale=scale) as b:
+        params = [raw.get_parameter(k) for k in g._ABLATION_KEYS[1:]]
+        ids = {id(p) for p in params}
+        pos = raw.blocks[0].mixer.kernel_gen.pos_linear.bias
+        assert pos._lr_scale != 1. and pos._no_weight_decay
+        if kind == "adamw":
+            opt = torch.optim.AdamW(raw.parameters(), lr=.01, weight_decay=0.)
+        elif kind == "manual":
+            stock = [p for p in raw.parameters() if id(p) not in ids]
+            opt = torch.optim.AdamW([dict(params=stock, lr=.01), dict(params=params, lr=.07, weight_decay=0.)])
+        else:
+            new_ids = ids | {id(pos), id(raw.gamma_in)} if kind == "new_module" else None
+            opt = muon.build_muon_optimizer(raw, lr=.01, weight_decay=0., new_module_param_ids=new_ids,
+                                            new_module_lr_scale=2., fused_adamw=False)
+        by_id = {id(p): group for group in opt.param_groups for p in group["params"]}
+        peer = by_id[id(pos)]
+        managed = by_id[id(params[0])]
+        assert peer is by_id[id(raw.gamma_in)]
+        assert (peer is managed) == (scale == 1.)
+        assert managed["lr"] == pytest.approx(peer["lr"] * scale)
+        b._check_optimizer_ablation_scales(opt)
+        with patch.dict(managed, weight_decay=.01), pytest.raises(ValueError, match="weight_decay"):
+            b._check_optimizer_ablation_scales(opt)
+        if scale != 1.:
+            with patch.dict(managed, lr=.01), pytest.raises(ValueError, match="stale freeze"):
+                b._check_optimizer_ablation_scales(opt)
+
+
+def test_g82_optimizer_preflight_validates_all_group_fields(muon):
+    raw = _g79_cpu_student()
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), raw, gdn2_l5_soft_occ_freeze=True) as b:
+        opt = g.build_g65_ablation_muon_optimizer(raw, lr=.01, fused_adamw=False)
+        matrix = next(group for group in opt.param_groups if group["use_muon"])
+        aux = next(group for group in opt.param_groups if not group["use_muon"])
+        for group, invalid in (
+                (matrix, dict(momentum=1., eps=0., ns_steps=0, rms_scale=-.1)),
+                (aux, dict(betas=(.9,), eps=float("nan"), lr=-.01, weight_decay=-.1))):
+            for key, value in invalid.items():
+                with patch.dict(group), pytest.raises(ValueError, match=key):
+                    del group[key]
+                    b._optimizer_preflight(opt, None)
+                with patch.dict(group, {key: value}), pytest.raises(ValueError, match=key):
+                    b._optimizer_preflight(opt, None)
+        adamw = b.make_optimizer()
+        stock = adamw.param_groups[0]
+        for key, value in (("amsgrad", 1), ("maximize", "false"), ("lr", torch.tensor([.01, .01])),
+                           ("betas", (torch.tensor(.9), .999)), ("betas", (torch.ones(2), torch.tensor(.99))),
+                           ("betas", (.9, float("nan"))), ("betas", (-.1, .99)), ("eps", -1.)):
+            with patch.dict(stock, {key: value}), pytest.raises(ValueError, match=key):
+                b._optimizer_preflight(adamw, None)
+
+
+@pytest.mark.parametrize("override_sink", [True, False])
+def test_g82_prepared_policy_temporary_freeze_override_checkpoint(override_sink):
+    prepare = g.prepare_g65_student_for_ddp
+    raw = prepare(_g79_cpu_student(), **_BOTH_GATES, **{_FREEZE_SCALE: 5., _SINK_SCALE: 3.})
+    raw.load_state_dict(raw.state_dict())
+    options = {_FREEZE_SCALE: 9., "gdn2_l5_occ_freeze_init_bias": -2.}
+    if override_sink:
+        options[_SINK_SCALE] = 4.
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), raw, **options) as b:
+        state = b.state_dict_with_aux()
+        if not override_sink:
+            state._metadata["student"][_SINK_SCALE] = 6.
+        b.load_state_dict_with_aux(state)
+        assert g._freeze_lr_scale(raw.blocks[5].mixer) == 9.
+        assert g._sink_lr_scale(raw.qm_refiner) == (4. if override_sink else 6.)
+    sink = 3. if override_sink else 6.
+    assert raw._g65_prepared_policy == dict(_BOTH_GATES, freeze_scale=5., sink_scale=sink, bias=0.)
+    assert g._freeze_lr_scale(raw.blocks[5].mixer) == 5.
+    assert g._sink_lr_scale(raw.qm_refiner) == sink
+    assert [raw.get_parameter(k)._lr_scale for k in g._ABLATION_KEYS] == [sink, 5., 5.]
+    assert prepare(raw, **_BOTH_GATES) is raw
+    assert prepare(raw, **_BOTH_GATES, **{_FREEZE_SCALE: 5., _SINK_SCALE: sink}) is raw
+    with pytest.raises(ValueError, match="conflicts with prepared"):
+        prepare(raw, **_BOTH_GATES, **{_FREEZE_SCALE: 9., _SINK_SCALE: 4.})
+
+
+@pytest.mark.parametrize("transition", ["repeat", "deepcopy", "load"])
+def test_g82_freeze_implicit_prepared_bias(transition):
+    prepare = g.prepare_g65_student_for_ddp
+    raw = prepare(_g79_cpu_student(), gdn2_l5_soft_occ_freeze=True, gdn2_l5_occ_freeze_init_bias=-2.)
+    if transition == "deepcopy":
+        raw = copy.deepcopy(raw)
+    elif transition == "load":
+        raw.load_state_dict(raw.state_dict())
+    param = raw.blocks[5].mixer.occ_freeze_bias
+    assert prepare(raw, gdn2_l5_soft_occ_freeze=True) is raw
+    assert raw._g65_prepared_policy["bias"] == -2.
+    assert raw.blocks[5].mixer.occ_freeze_bias is param and param.item() == -2.
+    with pytest.raises(ValueError, match="conflicts with prepared"):
+        prepare(raw, gdn2_l5_soft_occ_freeze=True, gdn2_l5_occ_freeze_init_bias=0.)
+
+
+@pytest.mark.parametrize("reset", ["none", "zero_grad", "veto"])
+def test_g82_kd_retained_backward_once_per_update(reset, g79_cpu_convolutions):
+    x, p, visible = _g79_batch(64, 1, k=1)[:3]
+    visible[:, 7::8] = True
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), tiny(), absent_mask_kl_weight=.25) as b, _g82_known_teacher():
+        opt = b.make_optimizer()
+        out = b.forward(x, p, target_masks=visible)
+        out.loss.backward(retain_graph=True)
+        assert b._pending_kd_gate_counts.tolist() == [2, 0, 2, 0]
+        if reset == "veto":
+            b._pending_veto.fill_(True)
+            b.finish_step(opt)
+            assert b.step_vetoed and not any(b.kd_gate_counts().values())
+        elif reset == "zero_grad":
+            b.zero_grad()
+            assert not b._pending_kd_gate_counts.any()
+        out.loss.backward()
+        b.finish_step(opt)
+        assert not b.step_vetoed
+        assert list(b.kd_gate_counts().values()) == [2, 0, 2, 0]
+
+
+@pytest.mark.parametrize("mixed", [False, True])
+def test_g82_standalone_restored_sibling_rejected_before_step(mixed):
+    raw = _g79_cpu_student()
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), raw, gdn2_l5_soft_occ_freeze=True,
+                                          gdn2_l5_occ_freeze_lr_scale=7., qm_absent_null_sink=mixed,
+                                          qm_absent_null_sink_lr_scale=3. if mixed else None) as b:
+        params = [raw.get_parameter(k) for k in b._ablation_keys]
+        groups = g.apply_g65_ablation_lr_scales([dict(params=params, lr=.02)])
+        opt = torch.optim.AdamW(groups)
+        b._check_optimizer_ablation_scales(opt)
+        for override in (dict(initial_lr=.14), dict(_g65_source_group_id=""),
+                         dict(_g65_parent_rates=dict(base_lr=.02, initial_lr=.01))):
+            with patch.dict(groups[-1], override), pytest.raises(ValueError, match="stale"):
+                b._check_optimizer_ablation_scales(opt)
+        state = opt.state_dict()
+        state["param_groups"][-1]["lr"] = .02
+        opt.load_state_dict(state)
+        for p in params:
+            p.grad = torch.ones_like(p)
+        before = _optimizer_bits(opt)
+        with pytest.raises(ValueError, match="stale"):
+            b.finish_step(opt)
+        _assert_optimizer_bits(opt, before)
+        assert not opt.state
+
+
+@pytest.mark.parametrize("scheduled", [False, True])
+def test_g82_standalone_independent_rates(scheduled):
+    raw = _g79_cpu_student()
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), raw, gdn2_l5_soft_occ_freeze=True,
+                                          gdn2_l5_occ_freeze_lr_scale=7.) as b:
+        params = [raw.get_parameter(k) for k in g._ABLATION_KEYS[1:]]
+        groups = g.apply_g65_ablation_lr_scales([
+            dict(params=[raw.gamma_in], lr=.01), dict(params=params, lr=.02 if scheduled else .01, base_lr=.02)])
+        opt = torch.optim.AdamW(groups)
+        if scheduled:
+            torch.optim.lr_scheduler.LambdaLR(opt, [lambda _: 1., lambda _: .5, lambda _: .5])
+        assert [group["lr"] for group in groups] == pytest.approx([.01, .07, .07])
+        assert [group["base_lr"] for group in groups] == pytest.approx([.01, .14, .14])
+        before = [p.detach().clone() for p in params]
+        for p in params:
+            p.grad = torch.ones_like(p)
+        b.finish_step(opt)
+        assert [(p - old).item() for p, old in zip(params, before, strict=True)] == pytest.approx([-.07, -.07])
+
+
+@pytest.mark.parametrize("bound", [False, True])
+def test_g82_muon_restored_role_bucket_rejected_before_step(muon, bound):
+    raw = _g79_cpu_student()
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), raw, gdn2_l5_soft_occ_freeze=True,
+                                          gdn2_l5_occ_freeze_lr_scale=7.) as b:
+        params = [raw.get_parameter(k) for k in g._ABLATION_KEYS[1:]]
+        ids = {id(p) for p in (*params, raw.adj_corr_in.mlp[0].weight)}
+
+        def make(scale):
+            options = dict(lr=.01, new_module_param_ids=ids, new_module_lr_scale=scale)
+            if bound:
+                return g.build_g65_ablation_muon_optimizer(raw, **options, fused_adamw=False)
+            groups = g.build_g65_ablation_muon_param_groups(raw, **options)
+            return muon.MuonWithAuxAdamW(groups, lr=.01, fused_adamw=False)
+
+        opt = make(2.)
+        b._check_optimizer_ablation_scales(opt)
+        index = next(i for i, group in enumerate(opt.param_groups) if any(p is params[0] for p in group["params"]))
+        assert opt.param_groups[index]["lr"] == pytest.approx(.14)
+        with patch.dict(opt.param_groups[index], new_module_lr_scale=3.), pytest.raises(ValueError, match="stale"):
+            b._check_optimizer_ablation_scales(opt)
+        if bound:
+            matrix = next(group for group in opt.param_groups if group["use_muon"] and group["is_new_module"])
+            with patch.dict(matrix, lr=.03, base_lr=.03), pytest.raises(ValueError, match="stale"):
+                b._check_optimizer_ablation_scales(opt)
+        state = opt.state_dict()
+        replacement = make(3.).state_dict()["param_groups"][index]
+        assert replacement["lr"] == pytest.approx(.21) and replacement["new_module_lr_scale"] == 3.
+        state["param_groups"][index] = replacement
+        opt.load_state_dict(state)
+        assert getattr(opt, "_g65_bound_new_module_lr_scale", None) == (2. if bound else None)
+        for p in params:
+            p.grad = torch.ones_like(p)
+        before = _optimizer_bits(opt)
+        with pytest.raises(ValueError, match="stale freeze"):
+            b.finish_step(opt)
+        _assert_optimizer_bits(opt, before)
+        assert not opt.state
+
+
+def test_g82_muon_documented_pythonpath(tmp_path):
+    repo = Path(__file__).resolve().parents[3]
+    env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", CUDA_VISIBLE_DEVICES="",
+               PYTHONPATH=os.pathsep.join(map(str, (repo, _SRC, _SRC.parent))))
+    subprocess.run([sys.executable, "-c", """
+import sys
+import src
+from gb300_speedup_lab.walnut_h4k4_lab.tests.test_g65_pr2i_g62_stage3_train_accel_sm103 import (
+    ProbeTeacher, _g79_cpu_student, g)
+raw = _g79_cpu_student()
+before = sys.path.copy()
+with g.install_g65_stage3_train_accel(ProbeTeacher(), raw, gdn2_l5_soft_occ_freeze=True,
+                                      gdn2_l5_occ_freeze_lr_scale=7.) as bridge:
+    ids = {id(raw.get_parameter(k)) for k in g._ABLATION_KEYS[1:]}
+    options = dict(lr=.01, new_module_param_ids=ids, new_module_lr_scale=2.)
+    groups = g.build_g65_ablation_muon_param_groups(raw, **options)
+    opt = g.build_g65_ablation_muon_optimizer(raw, **options, fused_adamw=False)
+    native = g._load_native_muon()
+    assert isinstance(opt, native.MuonWithAuxAdamW)
+    assert native is sys.modules["_g65_native_muon"] is g._load_native_muon()
+    assert [group["lr"] for group in groups] == [group["lr"] for group in opt.param_groups]
+    bridge._check_optimizer_ablation_scales(opt)
+assert sys.modules["src"] is src and sys.path == before
+"""], cwd=tmp_path, env=env, check=True, timeout=90)
+
+
+@pytest.mark.parametrize("kind", ["betas", "vector_betas", "vector_lr", "zero_rms"])
+def test_g82_valid_native_optimizer_step(kind):
+    raw = _g79_cpu_student()
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), raw, gdn2_l5_soft_occ_freeze=True,
+                                          gdn2_l5_occ_freeze_lr_scale=7.) as b:
+        if kind == "zero_rms":
+            opt = g.build_g65_ablation_muon_optimizer(raw, lr=.01, muon_rms_scale=0., fused_adamw=False)
+            matrix = next(group for group in opt.param_groups if group["use_muon"])["params"][0]
+            matrix.grad = torch.ones_like(matrix)
+        elif kind == "vector_lr":
+            opt = b.make_optimizer(lr=torch.tensor([.01]), fused=False)
+        else:
+            betas = tuple(torch.tensor([v] if kind == "vector_betas" else v) for v in (.9, .999))
+            opt = b.make_optimizer(lr=.01, betas=betas, fused=False)
+        params = [raw.get_parameter(k) for k in g._ABLATION_KEYS[1:]]
+        for p in params:
+            p.grad = torch.ones_like(p)
+        before = [p.detach().clone() for p in params]
+        assert b._optimizer_preflight(opt, None) is None
+        b.finish_step(opt)
+        assert all(not torch.equal(p, old) for p, old in zip(params, before, strict=True))
+        if kind == "zero_rms":
+            assert "momentum_buffer" in opt.state[matrix]
+
+
+@pytest.mark.parametrize("gate, scale", [("gdn2_l5_soft_occ_freeze", _FREEZE_SCALE),
+                                        ("qm_absent_null_sink", _SINK_SCALE)])
+@pytest.mark.parametrize("explicit", [False, True])
+def test_g82_temporary_gate_checkpoint_cleanup(gate, scale, explicit):
+    prepare = g.prepare_g65_student_for_ddp
+    raw = prepare(_g79_cpu_student())
+    policy = raw._g65_prepared_policy.copy()
+    options = {gate: True}
+    if explicit:
+        options[scale] = 7.
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), raw, **options) as b:
+        state = b.state_dict_with_aux()
+        if not explicit:
+            state._metadata["student"][scale] = 7.
+        b.load_state_dict_with_aux(state)
+        assert raw._g65_prepared_policy[gate] and raw._g65_ablations[gate]
+    assert g._registered_ablations(raw) == dict.fromkeys(_BOTH_GATES, False)
+    assert not hasattr(raw, "_g65_ablations")
+    assert raw._g65_prepared_policy == policy
+    assert prepare(raw) is raw
+
+
+def test_g82_optimizer_binding_and_initialized_state():
+    raw = _g79_cpu_student()
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), raw, gdn2_l5_soft_occ_freeze=True,
+                                          gdn2_l5_occ_freeze_lr_scale=7.) as b:
+        opt = b.make_optimizer(lr=.01, fused=False)
+        group = opt.param_groups[-1]
+        p, = group["params"]
+        p.grad = torch.ones_like(p)
+        opt.step()
+        state = opt.state[p]
+        for name in ("step", "exp_avg", "exp_avg_sq"):
+            with patch.dict(state), pytest.raises(ValueError, match=name):
+                del state[name]
+                b._optimizer_preflight(opt, None)
+        with patch.dict(state, step=1), pytest.raises(ValueError, match="step"):
+            b._optimizer_preflight(opt, None)
+        with (patch.dict(group, differentiable=True), patch.dict(state, step=torch.tensor(1., requires_grad=True)),
+              pytest.raises(ValueError, match="step.requires_grad")):
+            b._optimizer_preflight(opt, None)
+        opt = g.build_g65_ablation_muon_optimizer(raw, lr=.01, fused_adamw=False)
+        for bad in (True, 0., -1., float("inf"), float("nan")):
+            with pytest.raises(ValueError, match="new_module_lr_scale"):
+                g.bind_g65_ablation_optimizer(opt, new_module_lr_scale=bad)
+        with pytest.raises(TypeError, match="respect_param_lr_scale"):
+            g.bind_g65_ablation_optimizer(opt, new_module_lr_scale=2., respect_param_lr_scale=1)
+        assert opt._g65_bound_new_module_lr_scale == 1.
+        matrix = next(group for group in opt.param_groups if group["use_muon"])
+        for name, bad in (("mup_d_ref", -1), ("nesterov_alpha", 1e151), ("ns_precond", "bad"),
+                          ("scale_mode", "bad"), ("ns_steps", 1.5)):
+            with patch.dict(matrix, {name: bad}), pytest.raises(ValueError):
+                b._optimizer_preflight(opt, None)
+        p = matrix["params"][0]
+        p.grad = torch.ones_like(p)
+        opt.state[p]["momentum_buffer"] = None
+        with pytest.raises(ValueError, match="momentum_buffer"):
+            b._optimizer_preflight(opt, None)
+
+
+def test_g82_optimizer_validation_scope():
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), tiny()) as b:
+        opt = torch.optim.SGD(b.trainable.parameters(), lr=.01)
+        assert b._optimizer_preflight(opt, None) is None
+        p = opt.param_groups[0]["params"][0]
+        p.grad = p.detach()
+        with pytest.raises(ValueError, match="overlapping"):
+            b.finish_step(opt)
+        p.grad = None
+        with patch.dict(opt.param_groups[0], eps=-1., betas=()):
+            g._validate_optimizer_groups(opt, opt.param_groups, g._OptimizerChecks())
+        with patch.dict(opt.param_groups[0], foreach="custom"), pytest.raises(ValueError, match="foreach"):
+            g._validate_optimizer_groups(opt, opt.param_groups, g._OptimizerChecks())
+        with patch.dict(opt.param_groups[0], lr=-1.), pytest.raises(ValueError, match="lr"):
+            g._validate_optimizer_groups(opt, opt.param_groups, g._OptimizerChecks())
+
+
+@pytest.mark.parametrize("dtype", [None, torch.float32, torch.float64])
+def test_g82_standalone_generic_scaled_sibling(dtype):
+    raw = _g79_cpu_student()
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), raw, gdn2_l5_soft_occ_freeze=True,
+                                          gdn2_l5_occ_freeze_lr_scale=7.) as b:
+        matrix = raw.adj_corr_in.mlp[0].weight
+        matrix._lr_scale = .5
+        params = [raw.get_parameter(k) for k in g._ABLATION_KEYS[1:]]
+        lr = torch.tensor([.02], dtype=dtype) if dtype else .02
+        groups = g.apply_g65_ablation_lr_scales([dict(params=[*params, matrix], lr=lr, initial_lr=.03)])
+        opt = torch.optim.AdamW(groups)
+        assert [float(group["lr"]) for group in groups] == [float(lr * scale) for scale in (7, 7, .5)]
+        assert groups[-1]["_g65_parent_lr_ratio"] == .5
+        b._check_optimizer_ablation_scales(opt)
+        for name in ("lr", "initial_lr", "base_lr", "_g65_parent_lr_ratio", "_g65_parent_rates"):
+            with patch.dict(groups[-1], {name: .04}), pytest.raises(ValueError, match="stale freeze"):
+                b._check_optimizer_ablation_scales(opt)
+        for p in params:
+            p.grad = torch.ones_like(p)
+        b.finish_step(opt)
+        assert all(opt.state[p]["step"] == 1 for p in params)
+
+
+@pytest.mark.parametrize("binding", ["explicit", "first_check", "unbound"])
+def test_g82_standalone_destination_partition(binding):
+    raw = _g79_cpu_student()
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), raw, gdn2_l5_soft_occ_freeze=True,
+                                          gdn2_l5_occ_freeze_lr_scale=7.) as b:
+        params = [raw.get_parameter(k) for k in g._ABLATION_KEYS[1:]]
+
+        def make(split=False):
+            sources = [[p] for p in params] if split else [params]
+            return torch.optim.AdamW(g.apply_g65_ablation_lr_scales(
+                [dict(params=ps, lr=.02, initial_lr=.02) for ps in sources]))
+
+        opt = make()
+        if binding == "explicit":
+            g.bind_g65_ablation_optimizer(opt)
+        if binding != "unbound":
+            b._check_optimizer_ablation_scales(opt)
+            opt.load_state_dict(make().state_dict())  # new tokens, same partition
+            b._check_optimizer_ablation_scales(opt)
+            opt.load_state_dict(make(True).state_dict())
+            with pytest.raises(ValueError, match="partition"):
+                b._check_optimizer_ablation_scales(opt)
+        for field in ("lr", "initial_lr", "base_lr"):
+            state = make(True).state_dict()
+            last = state["param_groups"][-1]
+            last[field] = .02
+            if field != "lr":
+                last["_g65_parent_rates"][field] = .02 / 7.
+            opt.load_state_dict(state)
+            for p in params:
+                p.grad = torch.ones_like(p)
+            before = _optimizer_bits(opt)
+            with pytest.raises(ValueError, match="stale"):
+                b.finish_step(opt)
+            _assert_optimizer_bits(opt, before)
+
+
+def test_g82_muon_respect_param_lr_scale(muon):
+    raw = _g79_cpu_student()
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), raw, gdn2_l5_soft_occ_freeze=True,
+                                          gdn2_l5_occ_freeze_lr_scale=7.) as b:
+        ids = {id(raw.get_parameter(k)) for k in g._ABLATION_KEYS[1:]}
+        pos = [p for p in raw.parameters() if hasattr(p, "_lr_scale") and id(p) not in ids]
+        groups = g.build_g65_ablation_muon_param_groups(
+            raw, lr=.01, new_module_param_ids=ids | {id(pos[0])}, new_module_lr_scale=2.,
+            respect_param_lr_scale=False)
+        unbound = muon.MuonWithAuxAdamW(groups, lr=.01, fused_adamw=False)
+        b._check_optimizer_ablation_scales(unbound)
+        with patch.dict(unbound.param_groups[0], is_projector=True), pytest.raises(ValueError, match="roles"):
+            b._check_optimizer_ablation_scales(unbound)
+        options = dict(lr=.01, new_module_param_ids=ids | {id(p) for p in pos}, new_module_lr_scale=2.,
+                       fused_adamw=False)
+        opt = g.build_g65_ablation_muon_optimizer(raw, respect_param_lr_scale=True, **options)
+        b._check_optimizer_ablation_scales(opt)
+        for bad in (False, 1, None):
+            with patch.dict(opt.param_groups[0], _g65_respect_param_lr_scale=bad), pytest.raises(
+                    ValueError, match="respect_param_lr_scale"):
+                b._check_optimizer_ablation_scales(opt)
+        opt.load_state_dict(g.build_g65_ablation_muon_optimizer(raw, respect_param_lr_scale=False,
+                                                               **options).state_dict())
+        with pytest.raises(ValueError, match="respect_param_lr_scale"):
+            b._check_optimizer_ablation_scales(opt)
+
+
+@pytest.mark.parametrize("case", ["role", "both", "after_warmup", "zero_stamp", "disabled_matrix"])
+def test_g82_muon_same_role_aux_peer(muon, case):
+    raw = _g79_cpu_student()
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), raw, gdn2_l5_soft_occ_freeze=True,
+                                          gdn2_l5_occ_freeze_lr_scale=7.) as b:
+        params = [raw.get_parameter(k) for k in g._ABLATION_KEYS[1:]]
+        ids = {id(p) for p in (*params, raw.gamma_in, raw.adj_corr_in.mlp[0].weight)}
+        lr = 0. if case in ("zero_stamp", "after_warmup") else .01
+        options = dict(lr=lr, new_module_param_ids=ids, new_module_lr_scale=2.,
+                       muon_lr=0. if case == "disabled_matrix" else lr)
+        if case == "zero_stamp":
+            groups = g.build_g65_ablation_muon_param_groups(raw, **options)
+            opt = muon.MuonWithAuxAdamW(groups, lr=lr, fused_adamw=False)
+        else:
+            opt = g.build_g65_ablation_muon_optimizer(raw, **options, fused_adamw=False)
+        for p in params:
+            p.grad = torch.ones_like(p)
+        if case == "disabled_matrix":
+            before = [p.detach().clone() for p in params]
+            b.finish_step(opt)
+            assert [(p - old).item() for p, old in zip(params, before, strict=True)] == pytest.approx([-.14, -.14])
+            return
+        if case == "after_warmup":
+            b.finish_step(opt)
+            for group in opt.param_groups:
+                group["lr"] = .02 if group["is_new_module"] else .01
+        state = opt.state_dict()
+        groups = state["param_groups"]
+        managed = next(group for group in groups if "_g65_ablation_lr_scale" in group)
+        peer = next(group for group in groups if group["is_new_module"] and not group["use_muon"]
+                    and group is not managed)
+        if case == "role":
+            managed.update(is_new_module=False, lr=.07, base_lr=.07)
+        elif case == "zero_stamp":
+            managed["new_module_lr_scale"] = 3.
+        else:
+            for group, rate in ((managed, .21), (peer, .03)):
+                group.update(lr=rate, base_lr=rate if lr else 0.)
+                if case == "both":
+                    group["new_module_lr_scale"] = 3.
+        opt.load_state_dict(state)
+        before = _optimizer_bits(opt)
+        with pytest.raises(ValueError, match="stale"):
+            b.finish_step(opt)
+        _assert_optimizer_bits(opt, before)
+
+
+@pytest.mark.parametrize("backend", ["single", "foreach", "fused"])
+@pytest.mark.parametrize("name", ["weight_decay", "eps"])
+def test_g82_adamw_scalar_shapes_match_native(backend, name):
+    for shape in ((), (1,)):
+        for value in (0., .01):
+            p = torch.nn.Parameter(torch.ones(2))
+            p.grad = torch.ones_like(p)
+            opt = torch.optim.AdamW([p], fused=backend == "fused", foreach=backend == "foreach",
+                                    **{name: torch.full(shape, value)})
+            try:
+                opt.step()
+            except (TypeError, RuntimeError):
+                with pytest.raises(ValueError, match=name):
+                    g._validate_optimizer_groups(opt, opt.param_groups, g._OptimizerChecks())
+            else:
+                g._validate_optimizer_groups(opt, opt.param_groups, g._OptimizerChecks())
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_g82_rounded_tensor_lr(dtype):
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), _g79_cpu_student(), gdn2_l5_soft_occ_freeze=True,
+                                          gdn2_l5_occ_freeze_lr_scale=7.) as b:
+        opt = b.make_optimizer(lr=torch.tensor([.01], dtype=dtype), eps=torch.tensor(1e-8), fused=False)
+        group = opt.param_groups[-1]
+        p, = group["params"]
+        p.grad = torch.ones_like(p)
+        b.finish_step(opt)
+        assert opt.state[p]["step"] == 1
+        group["lr"].mul_(1.0001)
+        with pytest.raises(ValueError, match="stale freeze"):
+            b._check_optimizer_ablation_scales(opt)
+
+
+@pytest.mark.parametrize("use_muon", [False, True])
+def test_g82_optimizer_state_storage_and_values(muon, use_muon):
+    params = [torch.nn.Parameter(torch.ones(2)) for _ in range(2)]
+    if use_muon:
+        opt = muon.MuonWithAuxAdamW([dict(params=params, use_muon=False)], lr=.01, fused_adamw=False)
+    else:
+        opt = torch.optim.AdamW(params, lr=.01, amsgrad=True, foreach=True)
+    for p in params:
+        p.grad = torch.ones_like(p)
+    opt.step()
+
+    def check():
+        g._validate_optimizer_groups(opt, opt.param_groups, g._OptimizerChecks())
+
+    counters = torch.ones(2)
+    first, last = (opt.state[p] for p in params)
+    first["step"], last["step"] = counters.unbind()
+    check()
+    with torch.inference_mode():
+        inference = torch.tensor(1.)
+    invalid = [inference, torch.tensor(-1.), torch.tensor(float("nan")), torch.tensor(float("inf")),
+               torch.tensor(True), torch.tensor(1j), torch.ones(1).to_sparse(), first["step"].view(1)]
+    if use_muon:
+        invalid.append(torch.tensor(2**25 + 1))
+    for step in invalid:
+        with patch.dict(last, step=step), pytest.raises(ValueError, match="step|overlapping optimizer state storage"):
+            check()
+    for name in last.keys() - {"step"}:
+        for moment in (torch.ones(2).long(), torch.ones(2).half(), torch.ones(2, device="meta")):
+            with patch.dict(last, {name: moment}), pytest.raises(ValueError, match=name):
+                check()
+    if not use_muon:
+        state = opt.state_dict()
+        state["state"][1]["step"] = state["state"][0]["step"]
+        opt.load_state_dict(state)
+        with pytest.raises(ValueError, match="overlapping optimizer state storage"):
+            check()
+
+
+def test_g82_muon_matrix_preflight(muon):
+    p = torch.nn.Parameter(torch.ones(2, 2, dtype=torch.float64))
+    opt = muon.MuonWithAuxAdamW([dict(params=[p], use_muon=True)], lr=.01, fused_adamw=False)
+
+    def validate():
+        g._validate_optimizer_groups(opt, opt.param_groups, g._OptimizerChecks(before_backward=True))
+
+    for shape, dtype in [((2,), torch.float32), ((0, 2), torch.float32), ((2, 2, 1, 2), torch.float32),
+                         ((2, 2), torch.complex64)]:
+        bad = torch.nn.Parameter(torch.empty(shape, dtype=dtype))
+        with patch.dict(opt.param_groups[0], params=[bad]), pytest.raises(ValueError, match="Muon"):
+            validate()
+    p.grad = torch.full_like(p, 1e100)
+    with pytest.raises(ValueError, match="FP32"):
+        validate()
+    p.grad.fill_(1.)
+    validate()
+    opt.state[p]["momentum_buffer"] = torch.ones_like(p, dtype=torch.int64)
+    with pytest.raises(ValueError, match="momentum_buffer"):
+        validate()
+
+
+def test_g82_fused_betas_replay_and_alias():
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), _g79_cpu_student(), gdn2_l5_soft_occ_freeze=True,
+                                          gdn2_l5_occ_freeze_lr_scale=7.) as b:
+        opt = b.make_optimizer(lr=.01, fused=True)
+        betas = tuple(torch.tensor(v).as_subclass(_G82DeviceScalar) for v in (.9, .999))
+        for group in opt.param_groups:
+            group["betas"] = betas
+            group["lr"] = torch.tensor(group["lr"]).as_subclass(_G82DeviceScalar)
+        params = [group["params"][0] for group in opt.param_groups[1:]]
+        for p in params:
+            p.grad = torch.ones_like(p)
+        with _ScalarReads() as trace, pytest.raises(ValueError, match="eager"):
+            b._optimizer_preflight(opt, None, g._OptimizerChecks(graph=True))
+        assert trace.reads == 0
+        with patch.object(torch.cuda, "is_current_stream_capturing", return_value=False):
+            b.finish_step(opt)
+        for p in params:
+            opt.state[p]["step"] = opt.state[p]["step"].as_subclass(_G82DeviceScalar)
+        value = torch.ones(())
+        for fault in ("none", "beta", "counter", "none"):
+            betas[0].data.fill_(.8 if fault == "beta" else .9)
+            opt.state[params[0]]["step"].fill_(-1. if fault == "counter" else 1.)
+            for p in params:
+                p.grad = torch.ones_like(p)
+            before = _optimizer_bits(opt)
+            with _ScalarReads() as preflight:
+                b._optimizer_preflight(opt, None, g._OptimizerChecks(graph=True))
+            with b._live_replay(), _ScalarReads() as commit:
+                b._commit(opt, value, value)
+            assert preflight.reads == commit.reads == 0
+            assert all(group["betas"] is betas for group in opt.param_groups)
+            assert bool(b.step_vetoed) == (fault != "none")
+            if fault != "none":
+                _assert_optimizer_bits(opt, before)
+            else:
+                assert opt.state[params[0]]["step"] == 2
+        with (b._live_replay(), patch.object(opt, "step", side_effect=RuntimeError("injected")),
+              pytest.raises(RuntimeError, match="injected")):
+            b._commit(opt, value, value)
+        assert all(group["betas"] is betas for group in opt.param_groups)
+        assert not hasattr(opt, "found_inf")
+
+
+def test_g82_fused_betas_fake_cuda_dispatch():
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    class Trace(_ScalarReads):
+        kernels = 0
+
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            if func == torch.ops.aten._fused_adamw_.tensor_lr:
+                # No Meta implementation in this PyTorch build. Inspect the
+                # actual kernel boundary after the native AdamW Python path.
+                self.kernels += 1
+                assert (kwargs["beta1"], kwargs["beta2"]) == (.9, .999)
+                assert (kwargs["eps"], kwargs["weight_decay"]) == (1e-8, .01)
+                return None
+            return super().__torch_dispatch__(func, types, args, kwargs)
+
+    with FakeTensorMode():
+        p = torch.ones(2, device="cuda")
+        p.grad = torch.ones_like(p)
+        opt = torch.optim.AdamW([p], fused=True)
+        group = opt.param_groups[0]
+        group.update(lr=torch.empty((), device="cuda"), betas=tuple(torch.empty((), device="cuda") for _ in range(2)))
+        group.update(eps=torch.empty((), device="cuda"), weight_decay=torch.empty((), device="cuda"))
+        opt._g65_fused_scalars = {0: (group, dict(betas=(.9, .999), eps=1e-8, weight_decay=.01))}
+        with Trace() as trace:
+            for _ in range(2):
+                g._validate_optimizer_groups(opt, [group], g._OptimizerChecks(graph=True))
+                g._step_optimizer(opt, True)
+        assert trace.reads == 0 and trace.kernels == 2
+
+
+def test_g82_mixed_freeze_checkpoint():
+    raw = _g79_cpu_student()
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), raw, gdn2_l5_soft_occ_freeze=True,
+                                          gdn2_l5_occ_freeze_lr_scale=7.) as b:
+        scale, bias = (raw.get_parameter(key) for key in b._ablation_keys)
+        def make(first, second, rate):
+            return torch.optim.AdamW(g.apply_g65_ablation_lr_scales([
+                dict(params=first, lr=.02), dict(params=second, lr=rate)]))
+
+        opt = make([raw.gamma_in], [scale, bias], .02)
+        opt.load_state_dict(make([raw.gamma_in, scale], [bias], .02 / 7).state_dict())
+        for p in (scale, bias):
+            p.grad = torch.ones_like(p)
+        before = _optimizer_bits(opt)
+        with pytest.raises(ValueError, match="stale freeze"):
+            b.finish_step(opt)
+        _assert_optimizer_bits(opt, before)
+
+
+@pytest.mark.parametrize("source", ["ordinary", "standalone", "mixed"])
+@pytest.mark.parametrize("dtype, rate", [(torch.float32, .0003), (torch.float64, 0.),
+                                         (torch.float32, .01), (torch.float64, .01), (float, .01)])
+def test_g82_coupled_freeze_exact_checkpoint(source, dtype, rate):
+    raw = _g79_cpu_student()
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), raw, gdn2_l5_soft_occ_freeze=True,
+                                          gdn2_l5_occ_freeze_lr_scale=7.) as b:
+        scale, bias = (raw.get_parameter(key) for key in b._ablation_keys)
+        sources = {"ordinary": [[raw.gamma_in, scale, bias]], "standalone": [[scale, bias]],
+                   "mixed": [[raw.gamma_in, scale], [bias]]}
+        groups = g.apply_g65_ablation_lr_scales([
+            dict(params=params, lr=rate if dtype is float else torch.tensor(rate, dtype=dtype))
+            for params in sources[source]])
+        opt = torch.optim.AdamW(groups, fused=False)
+        b._check_optimizer_ablation_scales(opt)
+        saved = opt.state_dict()
+        if dtype == torch.float32:
+            mixed = opt.state_dict()
+            mixed["param_groups"][-1]["lr"] = torch.tensor(rate * 7., dtype=torch.float64)
+            opt.load_state_dict(mixed)
+            b._check_optimizer_ablation_scales(opt)
+        child = saved["param_groups"][-1]
+        lr = child["lr"]
+        if rate:
+            child["lr"] = lr * 1.000009
+        else:
+            lr.fill_(torch.finfo(dtype).tiny)
+        assert child["lr"] != groups[-2]["lr"]
+        opt.load_state_dict(saved)
+        for p in (scale, bias):
+            p.grad = torch.ones_like(p)
+        before = _optimizer_bits(opt)
+        with pytest.raises(ValueError, match="stale freeze"):
+            b.finish_step(opt)
+        _assert_optimizer_bits(opt, before)
+
+
+@pytest.mark.parametrize("with_base, fault, hidden", [
+    *((base, fault, False) for base in (False, True)
+      for fault in ("rates", "warmup", "zero_stamp", "missing_stamp", "initial_lr")),
+    *((False, fault, True) for fault in ("rates", "warmup", "zero_stamp")),
+])
+def test_g82_muon_all_same_role_aux_peers(muon, with_base, fault, hidden):
+    raw = _g79_cpu_student()
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), raw, gdn2_l5_soft_occ_freeze=True,
+                                          gdn2_l5_occ_freeze_lr_scale=7.) as b:
+        groups = g.build_g65_ablation_muon_param_groups(raw, lr=.01)
+        ids = {id(p) for group in groups if not group["use_muon"] for p in group["params"]}
+        ids.add(id(raw.adj_corr_in.mlp[0].weight))
+        if with_base:
+            ids.remove(id(raw.gamma_in))
+        lr = .01 if fault in ("rates", "initial_lr") else 0.
+        opt = g.build_g65_ablation_muon_optimizer(
+            raw, lr=lr, new_module_param_ids=ids, new_module_lr_scale=2., fused_adamw=False)
+        params = [raw.get_parameter(k) for k in b._ablation_keys]
+        for p in params:
+            p.grad = torch.ones_like(p)
+        b._check_optimizer_ablation_scales(opt)
+        if fault == "warmup":
+            b.finish_step(opt)
+            assert all(opt.state[p]["step"] == 1 for p in params)
+        saved = opt.state_dict()
+        groups = saved["param_groups"]
+        aux = [group for group in groups if not group["use_muon"]]
+        assert any(not group["is_new_module"] for group in aux) == with_base
+        first, second = [group for group in aux if group["is_new_module"] and "_g65_ablation_lr_scale" not in group]
+        child = next(group for group in aux if "_g65_ablation_lr_scale" in group)
+        if fault == "zero_stamp":
+            second["new_module_lr_scale"] = 3.
+        elif fault == "missing_stamp":
+            del second["new_module_lr_scale"]
+        elif fault == "initial_lr":
+            for group in groups:
+                group["initial_lr"] = group["lr"]
+            second["initial_lr"] = .03
+        else:
+            for group in groups:
+                group["lr"] = .02 if group["is_new_module"] else .01
+            first["lr"], child["lr"] = .03, .21
+            if fault == "rates":
+                first["base_lr"], child["base_lr"] = .03, .21
+        if hidden:
+            second["_g65_ablation_lr_scale"] = 7.
+        opt.load_state_dict(saved)
+        if hidden:
+            live = opt.param_groups[next(i for i, group in enumerate(groups) if group is second)]
+            assert g._unscaled_peer(live, {id(p) for p in params})
+        before = _optimizer_bits(opt)
+        with pytest.raises(ValueError, match="unexpected ablation metadata" if hidden else "stale freeze"):
+            b.finish_step(opt)
+        _assert_optimizer_bits(opt, before)
+
+
+def test_g82_ablation_metadata_live_identity():
+    raw = _g79_cpu_student()
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), raw, gdn2_l5_soft_occ_freeze=True,
+                                          gdn2_l5_occ_freeze_lr_scale=7.) as b:
+        opt = b.make_optimizer(lr=.01, fused=False)
+        stock, *children = opt.param_groups
+        for key, value in (("_g65_ablation_lr_scale", 1.), ("_g65_ablation_kind", "freeze"),
+                           ("_g65_standalone_ablation", False)):
+            with patch.dict(stock, {key: value}), pytest.raises(ValueError, match="unexpected ablation metadata"):
+                b._check_optimizer_ablation_scales(opt)
+        for child in children:
+            for p in child["params"]:
+                p.requires_grad_(False)
+        b._check_optimizer_ablation_scales(opt)
+        for key, value in (("_g65_ablation_lr_scale", 3.), ("_g65_ablation_kind", "sink")):
+            with patch.dict(children[0], {key: value}), pytest.raises(ValueError, match="inconsistent ablation metadata"):
+                b._check_optimizer_ablation_scales(opt)
+
+
+def test_g82_muon_no_base_aux_checkpoint(muon):
+    raw = _g79_cpu_student()
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), raw, gdn2_l5_soft_occ_freeze=True,
+                                          gdn2_l5_occ_freeze_lr_scale=7.) as b:
+        groups = g.build_g65_ablation_muon_param_groups(raw, lr=.01)
+        ids = {id(p) for group in groups if not group["use_muon"] for p in group["params"]}
+        ids.add(id(raw.adj_corr_in.mlp[0].weight))
+
+        def make(scale, lr):
+            return g.build_g65_ablation_muon_optimizer(
+                raw, lr=lr, new_module_param_ids=ids, new_module_lr_scale=scale, fused_adamw=False)
+
+        for fault in ("bound", "aux", "zero", "matrix", "missing_aux", "missing_child", "missing_matrix"):
+            lr = 0. if fault == "zero" else .01
+            opt = make(2., lr)
+            assert all(group["is_new_module"] for group in opt.param_groups if not group["use_muon"])
+            b._check_optimizer_ablation_scales(opt)
+            saved = make(3. if fault in ("bound", "aux") else 2., lr).state_dict()
+            for group in saved["param_groups"]:
+                if not group["is_new_module"]:
+                    continue
+                role = ("matrix" if group["use_muon"] else
+                        "child" if "_g65_ablation_lr_scale" in group else "aux")
+                if role == "matrix":
+                    if fault == "aux":
+                        group.update(lr=.02, base_lr=.02, new_module_lr_scale=2.)
+                    elif fault == "matrix":
+                        group.update(lr=.03, base_lr=.03)
+                    elif fault == "zero":
+                        group["new_module_lr_scale"] = 3.
+                if fault == "missing_" + role:
+                    del group["new_module_lr_scale"]
+            opt.load_state_dict(saved)
+            for key in b._ablation_keys:
+                p = raw.get_parameter(key)
+                p.grad = torch.ones_like(p)
+            before = _optimizer_bits(opt)
+            with pytest.raises(ValueError, match="stale freeze"):
+                b.finish_step(opt)
+            _assert_optimizer_bits(opt, before)
+
+
+def test_g82_muon_unbound_mode_checkpoint(muon):
+    raw = _g79_cpu_student()
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), raw, gdn2_l5_soft_occ_freeze=True,
+                                          gdn2_l5_occ_freeze_lr_scale=7.) as b:
+        pos = [p for p in raw.parameters() if hasattr(p, "_lr_scale") and not getattr(p, "_g65_ablation_param", False)]
+        assert len(pos) == 8
+        ids = {id(p) for p in (*pos, raw.adj_corr_in.mlp[0].weight)}
+        ids.update(id(raw.get_parameter(k)) for k in b._ablation_keys)
+
+        def make(respect):
+            groups = g.build_g65_ablation_muon_param_groups(
+                raw, lr=.01, new_module_param_ids=ids, new_module_lr_scale=2., respect_param_lr_scale=respect)
+            return muon.MuonWithAuxAdamW(groups, lr=.01, fused_adamw=False)
+
+        opt = make(True)
+        b._check_optimizer_ablation_scales(opt)
+        assert opt._g65_bound_respect_param_lr_scale is True
+        opt.load_state_dict(make(False).state_dict())
+        pos[0].grad = torch.ones_like(pos[0])
+        with pytest.raises(ValueError, match="respect_param_lr_scale"):
+            b.finish_step(opt)
+        assert not opt.state
+
+
+def test_g82_generic_sibling_live_scale_checkpoint():
+    raw = _g79_cpu_student()
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), raw, gdn2_l5_soft_occ_freeze=True,
+                                          gdn2_l5_occ_freeze_lr_scale=7.) as b:
+        matrix = raw.adj_corr_in.mlp[0].weight
+        params = [raw.get_parameter(k) for k in b._ablation_keys] + [matrix]
+
+        def make(scale):
+            matrix._lr_scale = scale
+            return torch.optim.AdamW(g.apply_g65_ablation_lr_scales([dict(params=params, lr=.02)]))
+
+        checkpoint = make(3.).state_dict()
+        opt = g.bind_g65_ablation_optimizer(make(.5))
+        opt.load_state_dict(checkpoint)
+        matrix.grad = torch.ones_like(matrix)
+        with pytest.raises(ValueError, match="stale freeze"):
+            b.finish_step(opt)
+        assert not opt.state
+
+
+def test_g82_plain_adamw_growth_and_grad_scale():
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), tiny()) as b:
+        a, c = list(b.trainable_parameters())[:2]
+        opt = torch.optim.AdamW([a])
+        a.grad = torch.ones_like(a)
+        b.finish_step(opt)
+        opt.add_param_group(dict(params=[c]))
+        c.grad = torch.ones_like(c)
+        with patch.object(opt, "grad_scale", torch.tensor(4.), create=True), pytest.raises(
+                RuntimeError, match="optimizer already has an active AMP scaler"):
+            b.finish_step(opt)
+        b.finish_step(opt)
+        assert opt.state[a]["step"] == 2 and opt.state[c]["step"] == 1
+        assert not hasattr(opt, "_g65_bound_partition")
+
+
+def test_g82_optimizer_physical_spans(muon):
+    a, b = [torch.nn.Parameter(torch.ones(2, 2)) for _ in range(2)]
+    for p in (a, b):
+        p.grad = torch.ones_like(p)
+    for opt, names in ((torch.optim.AdamW([a, b], amsgrad=True), ("exp_avg", "exp_avg_sq", "max_exp_avg_sq")),
+                       (muon.MuonWithAuxAdamW([dict(params=[a, b], use_muon=True)], lr=.01), ("momentum_buffer",))):
+        opt.step()
+        for name in names:
+            for bad in (a.detach(), torch.ones(1).expand_as(b), torch.ones(3).as_strided((2, 2), (1, 1)),
+                        opt.state[a][name]):
+                with patch.dict(opt.state[b], {name: bad}), pytest.raises(ValueError, match="overlapping"):
+                    g._validate_optimizer_groups(opt, opt.param_groups, g._OptimizerChecks())
+            with patch.dict(opt.state[b], {name: torch.ones_like(b).T}):
+                g._validate_optimizer_groups(opt, opt.param_groups, g._OptimizerChecks())
+
+
+def test_g82_overlapping_active_parameters():
+    storage = torch.ones(3)
+    params = [torch.nn.Parameter(storage[:2]), torch.nn.Parameter(storage[1:])]
+    opt = torch.optim.AdamW(params)
+    with pytest.raises(ValueError, match="overlapping"):
+        g._validate_optimizer_groups(opt, opt.param_groups, g._OptimizerChecks(before_backward=True))
+
+
+@pytest.mark.parametrize("interleaved", [False, True])
+@pytest.mark.parametrize("initialized", [False, True])
+def test_g82_inactive_storage_skipped(interleaved, initialized):
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), tiny()) as b:
+        active = next(b.trainable_parameters())
+        storage = torch.arange(8.)
+        frozen = [torch.nn.Parameter(view, requires_grad=False) for view in
+                  ((storage[::2], storage[1::2]) if interleaved else (storage, storage.view_as(storage)))]
+        opt = torch.optim.AdamW([active, *frozen], lr=.01, fused=True)
+        if initialized:
+            # An inactive parameter's state is never read or written by AdamW.
+            for p in frozen:
+                p.grad = torch.ones_like(p)
+            opt.step()
+            opt.zero_grad(set_to_none=True)
+            opt.state[frozen[1]]["step"] = opt.state[frozen[0]]["step"]
+        before = storage.clone()
+        active.grad = torch.ones_like(active)
+        b.finish_step(opt)
+        assert opt.state[active]["step"] == 1 and torch.equal(before, storage)
+        if initialized:
+            assert all(opt.state[p]["step"] == 1 for p in frozen)
+        else:
+            assert all(p not in opt.state for p in frozen)
+
+
+@pytest.mark.parametrize("foreach", [False, True])
+def test_g82_nonfused_strided_updates(foreach):
+    storage = torch.ones(600_000)
+    active = torch.nn.Parameter(storage[::2])
+    frozen = torch.nn.Parameter(storage[1::2], requires_grad=False)
+    unusual = torch.nn.Parameter(torch.ones(225_000).as_strided((256, 441), (2, 509)))
+    opt = torch.optim.AdamW([active, frozen, unusual], foreach=foreach, lr=.01)
+    for step in (1, 2):
+        active.grad, unusual.grad = torch.ones_like(active), torch.ones_like(unusual)
+        g._validate_optimizer_groups(opt, opt.param_groups, g._OptimizerChecks())
+        opt.step()
+        assert opt.state[unusual]["step"] == step and torch.all(unusual < 1.)
+        assert torch.all(active < 1.) and torch.equal(frozen, torch.ones_like(frozen))
+
+
+def test_g82_internal_overlap_strided_views():
+    storage = torch.ones(50_000)
+    for view in (storage.as_strided((256, 441), (2, 100)), storage[:1].expand(5),
+                 storage.as_strided((2, 2, 2), (2, 3, 5))):
+        p = torch.nn.Parameter(view)
+        opt = torch.optim.AdamW([p], fused=False)
+        with pytest.raises(ValueError, match="internally overlapping"):
+            g._validate_optimizer_groups(opt, opt.param_groups, g._OptimizerChecks(before_backward=True))
+        p.requires_grad_(False)
+        g._validate_optimizer_groups(opt, opt.param_groups, g._OptimizerChecks(before_backward=True))
+    assert not g._has_internal_overlap(storage.as_strided((2, 2, 2), (2, 3, 4)))
+
+
+def test_g82_fake_cuda_strided_storage():
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    with FakeTensorMode():
+        buf = torch.ones(40, device="cuda")
+        assert not g._has_internal_overlap(buf.as_strided((2, 2, 2), (2, 3, 4)))
+        assert g._has_internal_overlap(buf.as_strided((2, 2, 2), (2, 3, 5)))
+        active = buf[::3]
+        active.grad = torch.ones_like(active)
+        opt = torch.optim.AdamW([active, buf[1::3]], fused=False)
+        checks = g._OptimizerChecks(graph=True)
+        g._validate_optimizer_groups(opt, opt.param_groups, checks)
+        with patch.dict(opt.param_groups[0], fused=True), pytest.raises(ValueError, match="parameter layout"):
+            g._validate_optimizer_groups(opt, opt.param_groups, checks)
+        # Even a disjoint slice needs a modular proof when offsets are fake.
+        opt.param_groups[0]["params"][1] = buf[1:6:4]
+        with pytest.raises(ValueError, match="overlapping optimizer state"):
+            g._validate_optimizer_groups(opt, opt.param_groups, checks)
+
+
+@pytest.mark.parametrize("active_first", [True, False])
+def test_g82_strided_byte_intersection(active_first):
+    storage = torch.ones(12)
+    # The first view spans the other two. Its bytes at 0, 12, 24, 36
+    # miss offsets 5 and 21 but intersect offset 37 in the longer slice.
+    wide = torch.nn.Parameter(storage[::3], requires_grad=active_first)
+    narrow = torch.nn.Parameter(storage[1:2], requires_grad=False)
+    other = torch.nn.Parameter(torch.ones(1), requires_grad=not active_first)
+    opt = torch.optim.AdamW([wide, narrow, other])
+    checks = g._OptimizerChecks(before_backward=True)
+    if active_first:
+        opt.state[other]["extra"] = storage.view(torch.uint8)[5:37:16]
+        g._validate_optimizer_groups(opt, opt.param_groups, checks)
+        opt.state[other]["extra"] = storage.view(torch.uint8)[5:38:16]
+    else:
+        other.data = storage[2:9:7]
+        g._validate_optimizer_groups(opt, opt.param_groups, checks)
+        other.data = storage[2::7]
+    with pytest.raises(ValueError, match="overlapping optimizer state"):
+        g._validate_optimizer_groups(opt, opt.param_groups, checks)
+
+
+@pytest.mark.parametrize("layout", ["transpose", "channels_last", "singleton"])
+def test_g82_fused_matching_layouts(layout):
+    if layout == "transpose":
+        view = torch.ones(3, 4).T
+    elif layout == "channels_last":
+        view = torch.ones(2, 3, 4, 5).to(memory_format=torch.channels_last)
+    else:
+        view = torch.ones(12).as_strided((3, 1, 4), (4, 99, 1))
+    p = torch.nn.Parameter(view)
+    opt = torch.optim.AdamW([p], lr=.01, fused=True, amsgrad=True)
+    p.grad = torch.ones_like(p).contiguous() if layout == "singleton" else torch.ones_like(p)
+    for step in (1, 2):
+        g._validate_optimizer_groups(opt, opt.param_groups, g._OptimizerChecks())
+        opt.step()
+        assert opt.state[p]["step"] == step and torch.all(p < 1.)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_g82_cpu_fused_veto_preserves_negative_zero(dtype):
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), tiny()) as b:
+        p = next(b.trainable_parameters())
+        opt = torch.optim.AdamW([p], lr=.01, fused=True)
+        p.grad = torch.ones_like(p)
+        opt.step()
+        step = opt.state[p]["step"] = torch.tensor(-0., dtype=dtype)
+        assert torch.signbit(step)
+        p.grad.fill_(math.nan)
+        before = _optimizer_bits(opt)
+        b.finish_step(opt)
+        assert b.step_vetoed and opt.state[p]["step"] is step
+        _assert_optimizer_bits(opt, before)
+
+
+def test_g82_counter_domain():
+    p = torch.nn.Parameter(torch.ones(2))
+    opt = torch.optim.AdamW([p], foreach=False)
+    p.grad = torch.ones_like(p)
+    opt.step()
+    for dtype, limit in ((torch.int8, 127), (torch.int64, 2**63 - 1), (torch.float16, 2048),
+                         (torch.bfloat16, 256), (torch.float32, 2**24), (torch.float64, 2**53)):
+        with patch.dict(opt.state[p], step=torch.tensor(limit - 1, dtype=dtype)):
+            g._validate_optimizer_groups(opt, opt.param_groups, g._OptimizerChecks())
+        with patch.dict(opt.state[p], step=torch.tensor(limit, dtype=dtype)), pytest.raises(ValueError, match="step"):
+            g._validate_optimizer_groups(opt, opt.param_groups, g._OptimizerChecks())
+    for fused, muon_opt in ((True, False), (False, True)):
+        for value in (-1., .5, math.nan, math.inf, 2**24):
+            with pytest.raises(ValueError, match="step"):
+                g._validate_optimizer_step(torch.tensor(value, dtype=torch.float64), p, g._OptimizerChecks(),
+                                           multi_tensor=False, fused=fused, muon_opt=muon_opt)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_g82_replay_rejects_adjacent_equal_scale_and_one_sided_zero(dtype):
+    for rate, factor in ((.0021, 7.), (0., 7.), (0., 3.)):
+        left = torch.tensor(rate, dtype=dtype)
+        right = torch.nextafter(left, torch.ones_like(left))
+        checks = g._OptimizerChecks(graph=True)
+        with _ScalarReads() as trace:
+            a, b = [checks.scalar(t.as_subclass(_G82DeviceScalar), "lr") for t in (left, right)]
+            checks.proportional(a, 7., b, factor)
+        assert trace.reads == 0 and checks.bad
+
+
+def _g82_rate(value, dtype):
+    return value if dtype is float else torch.tensor(value, dtype=dtype)
+
+
+@pytest.mark.parametrize("name", ["lr", "base_lr", "initial_lr"])
+def test_g82_invalid_ablation_rates(name):
+    raw = _g79_cpu_student()
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), raw, gdn2_l5_soft_occ_freeze=True) as b:
+        params = [raw.get_parameter(k) for k in b._ablation_keys]
+        source = dict(params=params, lr=.07, base_lr=.07, initial_lr=.07)
+        groups = g.apply_g65_ablation_lr_scales([source])
+        opt = torch.optim.AdamW(groups)
+        for value in _INVALID_ABLATION_RATES.values():
+            with pytest.raises(ValueError, match=name):
+                g.apply_g65_ablation_lr_scales([{**source, name: value}])
+            for owner in ([groups[0]] if name == "lr" else [groups[0], groups[0]["_g65_parent_rates"]]):
+                with patch.dict(owner, {name: value}), pytest.raises(ValueError, match=name):
+                    b.finish_step(opt)
+                checks = g._OptimizerChecks(graph=True)
+                with patch.dict(owner, {name: value.as_subclass(_G82DeviceScalar)}), _ScalarReads() as trace:
+                    if value.dtype in (torch.float32, torch.float64):
+                        b._check_optimizer_ablation_scales(opt, checks)
+                    else:
+                        with pytest.raises(ValueError, match=name):
+                            b._check_optimizer_ablation_scales(opt, checks)
+                assert trace.reads == 0
+                if value.dtype in (torch.float32, torch.float64):
+                    assert checks.bad
+        assert not opt.state
+
+
+@pytest.mark.parametrize("dtype", [float, torch.float32, torch.float64])
+@pytest.mark.parametrize("gamma", [.1, .3, .5, .9, .99])
+def test_g82_step_lr_rounding_sweep(dtype, gamma):
+    scales = (.1, .3, .5, 1., 1.5, 2., 3., 5., 7.)
+    rates = (.0001, .0003, .001, .003, .01, .02, .03, .04, .05, .06, .07, .08, .09, .1, .2)
+    groups = [dict(params=[], lr=_g82_rate(rate, dtype) * scale) for rate in rates for scale in scales]
+    opt = torch.optim.AdamW(groups)
+    scheduler = torch.optim.lr_scheduler.StepLR(opt, step_size=1, gamma=gamma)
+    # Keep every scaled FP32 rate normal, even at the smallest starting rate.
+    for step in range(1, (30 if gamma == .1 else 50) + 1):
+        opt.step()
+        scheduler.step()
+        if step not in (3, 5, 10, 20, 30, 40, 50):
+            continue
+        checks = g._OptimizerChecks(graph=True)
+        with _ScalarReads() as trace:
+            for i in range(0, len(groups), len(scales)):
+                values = [group["lr"] for group in groups[i:i + len(scales)]]
+                values = [checks.rate(v if dtype is float else v.as_subclass(_G82DeviceScalar), "lr")
+                          for v in values]
+                for scale, a in zip(scales, values, strict=True):
+                    for factor, b in zip(scales, values, strict=True):
+                        assert checks.proportional(a, scale, b, factor)
+        assert trace.reads == 0 and (checks.bad is None or not checks.bad)
+
+
+@pytest.mark.parametrize("dtype", [float, torch.float32, torch.float64])
+@pytest.mark.parametrize("ordinary", [False, True])
+def test_g82_bridge_decays(dtype, ordinary):
+    raw = _g79_cpu_student()
+    with g.install_g65_stage3_train_accel(
+            ProbeTeacher(), raw, qm_absent_null_sink=True, qm_absent_null_sink_lr_scale=3.,
+            gdn2_l5_soft_occ_freeze=True, gdn2_l5_occ_freeze_lr_scale=7.) as b:
+        params = [raw.get_parameter(k) for k in b._ablation_keys]
+        source = [raw.gamma_in, *params] if ordinary else params
+        for gamma, rate in ((.1, .0003), (.3, .03), (.5, .001), (.9, .003), (.99, .03)):
+            groups = g.apply_g65_ablation_lr_scales([dict(params=source, lr=_g82_rate(rate, dtype))])
+            opt = torch.optim.AdamW(groups, fused=False)
+            scheduler = torch.optim.lr_scheduler.StepLR(opt, step_size=1, gamma=gamma)
+            sink = next(group for group in groups if group.get("_g65_ablation_kind") == "sink")
+            for _ in range(10 if gamma == .1 else 50):
+                opt.step()
+                scheduler.step()
+            for multiple in (1., 1.0001, 1.1, 1.5, 2.):
+                with ExitStack() as stack:
+                    stack.enter_context(patch.dict(sink, lr=sink["lr"] * multiple))
+                    if multiple != 1.:
+                        with pytest.raises(ValueError, match="stale"):
+                            b._check_optimizer_ablation_scales(opt)
+                    if dtype is not float:
+                        for group in groups:
+                            stack.enter_context(patch.dict(group, {
+                                k: group[k].as_subclass(_G82DeviceScalar) for k in ("lr", "initial_lr", "base_lr")}))
+                            if not ordinary:
+                                parent = group["_g65_parent_rates"]
+                                stack.enter_context(patch.dict(parent, {
+                                    k: v.as_subclass(_G82DeviceScalar) for k, v in parent.items()}))
+                        checks = g._OptimizerChecks(graph=True)
+                        with _ScalarReads() as trace:
+                            b._check_optimizer_ablation_scales(opt, checks)
+                        assert trace.reads == 0 and bool(checks.bad) == (multiple != 1.)
+            for p in source:
+                p.grad = torch.ones_like(p)
+            b.finish_step(opt)
+            assert all(opt.state[p]["step"] == 1 for p in source)
+            b.zero_grad()
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_g82_standalone_exact_copied_rates(dtype):
+    raw = _g79_cpu_student()
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), raw, gdn2_l5_soft_occ_freeze=True) as b:
+        params = [raw.get_parameter(k) for k in b._ablation_keys]
+        rate = torch.tensor(.01, dtype=dtype)
+        groups = g.apply_g65_ablation_lr_scales([dict(params=params, lr=rate, initial_lr=rate)])
+        opt = torch.optim.AdamW(groups)
+        b._check_optimizer_ablation_scales(opt)
+        adjacent = torch.nextafter(rate, torch.ones_like(rate))
+        for key in ("base_lr", "initial_lr"):
+            for parent in (False, True):
+                with ExitStack() as stack:
+                    # Change both siblings to avoid relying on the coupled-freeze check.
+                    for group in groups:
+                        owner = group["_g65_parent_rates"] if parent else group
+                        stack.enter_context(patch.dict(owner, {key: adjacent}))
+                    with pytest.raises(ValueError, match="stale freeze"):
+                        b.finish_step(opt)
+        assert not opt.state
+
+
+@pytest.mark.parametrize("dtype", [float, torch.float32, torch.float64])
+def test_g82_negative_equal_scale_rates(dtype):
+    raw = _g79_cpu_student()
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), raw, gdn2_l5_soft_occ_freeze=True) as b:
+        params = [raw.get_parameter(k) for k in b._ablation_keys]
+        negative = _g82_rate(-.01, dtype)
+        checks = g._OptimizerChecks()
+        value = checks.scalar(negative, "base_lr")
+        assert not checks.proportional(value, 1., value, 1.)
+        for key in ("lr", "base_lr", "initial_lr"):
+            source = dict(params=[raw.gamma_in, *params], lr=.01, initial_lr=.01)
+            with pytest.raises(ValueError, match=key):
+                g.apply_g65_ablation_lr_scales([{**source, key: negative}])
+            groups = g.apply_g65_ablation_lr_scales([source])
+            opt = torch.optim.AdamW(groups)
+            for group in groups:
+                group[key] = negative
+            with pytest.raises(ValueError, match=key):
+                b.finish_step(opt)
+            assert not opt.state
+
+
+class _DeepcopyDeviceScalar(_G82DeviceScalar):
+    def __deepcopy__(self, memo):
+        return self.detach().clone().as_subclass(_DeepcopyDeviceScalar)
+
+
+def _g82_fused_options():
+    def device(value):
+        return torch.tensor(value).as_subclass(_DeepcopyDeviceScalar)
+
+    return dict(betas=(device(.9), device(.999)), eps=device(1e-8), weight_decay=device(0.), fused=True)
+
+
+def test_g82_fused_scalar_resume_and_veto():
+    with (patch.object(torch.cuda, "is_current_stream_capturing", return_value=False),
+          g.install_g65_stage3_train_accel(ProbeTeacher(), _g79_cpu_student(), gdn2_l5_soft_occ_freeze=True,
+                                           gdn2_l5_occ_freeze_lr_scale=7.) as b):
+        opt = b.make_optimizer(lr=.01, **_g82_fused_options())
+        for group in opt.param_groups:
+            group["weight_decay"] = _g82_fused_options()["weight_decay"]
+        params = [group["params"][0] for group in opt.param_groups[1:]]
+        for p in params:
+            p.grad = torch.ones_like(p)
+        b.finish_step(opt)
+        old = opt.param_groups[-1]
+        for _ in range(2):
+            opt.load_state_dict(opt.state_dict())
+        assert len(opt._optimizer_load_state_dict_post_hooks) == 1
+        group = opt.param_groups[-1]
+        assert group is not old
+        for i, current in enumerate(opt.param_groups):
+            owner, cache = opt._g65_fused_scalars[i]
+            assert owner is current and cache.keys() == {"betas", "eps", "weight_decay"}
+        options = {key: group[key] for key in cache}
+        for p in params:
+            opt.state[p]["step"] = opt.state[p]["step"].as_subclass(_G82DeviceScalar)
+        step = opt.state[params[-1]]["step"]
+        value = torch.ones(())
+        for field, corrupt in (("eps", .1), ("weight_decay", .1), ("betas", .8), ("step", float(2**24)),
+                               ("step", math.nan), ("step", -1.), ("step", .5), ("step", 1.)):
+            target = step if field == "step" else group["betas"][0] if field == "betas" else group[field]
+            saved = target.clone()
+            target.data.fill_(corrupt)
+            before = _optimizer_bits(opt)
+            with _ScalarReads() as preflight:
+                b._optimizer_preflight(opt, None, g._OptimizerChecks(graph=True))
+            with b._live_replay(), _ScalarReads() as commit:
+                b._commit(opt, value, value)
+            assert preflight.reads == commit.reads == 0
+            assert all(group[key] is obj for key, obj in options.items())
+            assert opt.state[params[-1]]["step"] is step
+            if corrupt == 1.:
+                assert not b.step_vetoed and step == 2
+            else:
+                assert b.step_vetoed
+                _assert_optimizer_bits(opt, before)
+                target.copy_(saved)
+        with (b._live_replay(), patch.object(opt, "step", side_effect=RuntimeError("fault")),
+              pytest.raises(RuntimeError, match="fault")):
+            b._commit(opt, value, value)
+        assert all(group[key] is obj for key, obj in options.items())
+        assert opt.state[params[-1]]["step"] is step and not hasattr(opt, "found_inf")
+        group["eps"].fill_(-1.)
+        opt.load_state_dict(opt.state_dict())
+        assert len(opt.param_groups) - 1 not in opt._g65_fused_scalars
+        with pytest.raises(ValueError, match="eps"):
+            b._optimizer_preflight(opt, None)
+
+
+@pytest.mark.parametrize("ddp", [False, True])
+def test_g82_fused_scalar_train_step_warmup(ddp, ablation_process_group):
+    raw = _g79_cpu_student()
+    if ddp:
+        raw = g.DDP(g.prepare_g65_student_for_ddp(raw, gdn2_l5_soft_occ_freeze=True), static_graph=True)
+    with (patch.object(torch.cuda, "is_current_stream_capturing", return_value=False),
+          g.install_g65_stage3_train_accel(ProbeTeacher(), raw, gdn2_l5_soft_occ_freeze=True) as b):
+        groups = g.build_g65_ablation_adamw_param_groups(b, lr=.01)
+        for group in groups:
+            group.update(_g82_fused_options())
+        opt = torch.optim.AdamW(groups, fused=True)
+        with _ScalarReads() as trace, pytest.raises(ValueError, match="eager"):
+            b._optimizer_preflight(opt, None, g._OptimizerChecks(graph=True)) if not ddp else (
+                g._validate_optimizer_groups(opt, groups, g._OptimizerChecks(graph=True)))
+        assert trace.reads == 0
+        x, p, y = _g79_batch(64, 1)[:3]
+        param = groups[-1]["params"][0]
+        metrics = torch.ones(len(g._FIELDS))
+
+        def warm(bridge, optimizer, batch, **kwargs):
+            assert kwargs["warmup"]
+            param.grad = torch.ones_like(param)
+            bridge._commit(optimizer, metrics, metrics[-1])
+            return None, metrics[-1], None
+
+        with (patch.object(b, "_can_capture", return_value=True),
+              patch.object(b, "_training_signature", return_value=("warm",)),
+              patch.object(b, "_train_stream", object()),
+              patch.object(torch.cuda, "current_stream", return_value=b._train_stream),
+              patch.object(g, "_train_step", side_effect=warm),
+              patch.object(g, "_metrics", return_value=metrics)):
+            b.train_step(x, p, target_masks=y, hard_gt_only=True, optimizer=opt)
+        assert b._warm == 1 and opt.state[param]["step"] == 1
+        assert len(opt._g65_fused_scalars) == len(groups)
+
+
+def test_g82_muon_replay_masks_invalid_counter(muon):
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), tiny()) as b:
+        param = next(b.trainable_parameters())
+        opt = muon.MuonWithAuxAdamW([dict(params=[param], use_muon=False)], lr=.01, fused_adamw=True)
+        param.grad = torch.ones_like(param)
+        opt.step()
+        step = opt.state[param]["step"] = opt.state[param]["step"].as_subclass(_G82DeviceScalar)
+        value = torch.ones(())
+        observed = []
+        opt.register_step_pre_hook(lambda *_: observed.append(opt.state[param]["step"].clone()))
+        with (patch.object(type(opt), "_supports_device_found_inf", True),
+              patch.object(muon, "_uses_device_predicate", return_value=True)):
+            for invalid in (-1., math.nan, math.inf, 2**24):
+                step.fill_(invalid)
+                before = _optimizer_bits(opt)
+                with b._live_replay():
+                    b._commit(opt, value, value)
+                assert b.step_vetoed and observed[-1] == 0.
+                assert opt.state[param]["step"] is step
+                _assert_optimizer_bits(opt, before)
+
+
+def test_g82_protected_optimizer_storage():
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), tiny()) as b:
+        active, other, omitted, *_ = b.trainable.parameters()
+        lr = torch.tensor(.01)
+        betas = (torch.tensor(.9), torch.tensor(.999))
+        opt = torch.optim.AdamW([dict(params=[p], lr=lr, betas=betas) for p in (active, other)], fused=False)
+        frozen = torch.ones(4)
+        b.teacher.register_parameter("frozen_a", torch.nn.Parameter(frozen, requires_grad=False))
+        b.teacher.register_parameter("frozen_b", torch.nn.Parameter(frozen.view(2, 2), requires_grad=False))
+        clipped, readonly = b._protected_model_params()
+        assert len(clipped) + len(readonly) == len({id(p) for p in clipped + readonly})
+        assert any(p is b.teacher.frozen_a for p in readonly)
+        active.grad, other.grad = torch.ones_like(active), torch.ones_like(other)
+        b.finish_step(opt)
+        assert torch.equal(frozen, torch.ones_like(frozen))
+        assert all(group["lr"] is lr and group["betas"] is betas for group in opt.param_groups)
+        assert all(opt.state[p]["step"] == 1 for p in (active, other))
+
+        # A gradient outside the optimizer is still clipped by the bridge.
+        omitted.grad = omitted.detach()
+        with pytest.raises(ValueError, match="overlapping"):
+            b.finish_step(opt)
+        omitted.grad = None
+        b.teacher.frozen_a.data = active.grad.view(-1)[:1]
+        with pytest.raises(ValueError, match="overlapping"):
+            b.finish_step(opt)
+        b.teacher.frozen_a.data = frozen
+        with torch.inference_mode():
+            active.grad = torch.ones_like(active)
+        with pytest.raises(ValueError, match="writable"):
+            b.finish_step(opt)
+
+
+def test_g82_custom_optimizer_gradient_and_option_aliases():
+    a, b = [torch.nn.Parameter(torch.ones(2)) for _ in range(2)]
+    opt = torch.optim.SGD([a], lr=.01)
+    a.grad = torch.ones_like(a)
+    b.grad = a.grad.view_as(b)
+    checks = g._OptimizerChecks()
+    with pytest.raises(ValueError, match="overlapping"):
+        g._validate_optimizer_groups(opt, opt.param_groups, checks, model_params=[a, b])
+    b.grad = torch.ones_like(b)
+    g._validate_optimizer_groups(opt, opt.param_groups, checks, model_params=[a, b, b])
+    alias = b.grad[0]
+    for key in ("lr", "base_lr", "initial_lr", "eps", "weight_decay", "momentum", "rms_scale",
+                "nesterov_alpha", "new_module_lr_scale", "_g65_ablation_lr_scale", "_g65_parent_lr_ratio",
+                "betas", "_g65_parent_rates"):
+        value = {"betas": (.9, alias), "_g65_parent_rates": {"base_lr": alias}}.get(key, alias)
+        with patch.dict(opt.param_groups[0], {key: value}), pytest.raises(ValueError, match="overlapping"):
+            g._validate_optimizer_groups(opt, opt.param_groups, checks, model_params=[a, b])
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_g82_muon_aux_fused_layouts(muon, device):
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    with ExitStack() as stack:
+        if device == "cuda":
+            stack.enter_context(FakeTensorMode())
+        else:
+            stack.enter_context(patch.object(muon, "_uses_device_predicate", return_value=True))
+        for layout in ("contiguous", "transpose", "channels_last", "parameter", "gradient",
+                       "exp_avg", "exp_avg_sq", "max_exp_avg_sq"):
+            buf = torch.arange(24., device=device)
+            frozen = buf[1::2]
+            before = frozen.clone()
+            p = torch.ones(3, 4, device=device).T
+            if layout == "parameter":
+                p = buf[::2].view_as(p)
+            elif layout == "contiguous":
+                p = p.contiguous()
+            elif layout == "channels_last":
+                p = torch.ones(2, 3, 4, 5, device=device).to(memory_format=torch.channels_last)
+            p.grad = torch.ones_like(p)
+            opt = muon.MuonWithAuxAdamW([dict(params=[p], use_muon=False, amsgrad=True)], fused_adamw=True)
+            state = opt.state[p]
+            state["step"] = torch.ones((), device=device)
+            for name in ("exp_avg", "exp_avg_sq", "max_exp_avg_sq"):
+                state[name] = torch.zeros_like(p)
+            if layout == "gradient":
+                p.grad = p.grad.contiguous()
+            elif layout in state:
+                state[layout] = state[layout].contiguous()
+            checks = g._OptimizerChecks(graph=device == "cuda")
+            if layout in ("contiguous", "transpose", "channels_last"):
+                g._validate_optimizer_groups(opt, opt.param_groups, checks, model_params=[p, frozen])
+            else:
+                with pytest.raises(ValueError, match=f"{layout} layout"):
+                    g._validate_optimizer_groups(opt, opt.param_groups, checks, model_params=[p, frozen])
+                with patch.dict(opt.param_groups[0], cautious=True):
+                    g._validate_optimizer_groups(opt, opt.param_groups, checks, model_params=[p, frozen])
+            if device == "cpu":
+                assert torch.equal(frozen, before)
+
+
+@pytest.mark.parametrize("warmup", [False, True])
+@pytest.mark.parametrize("new", [False, True])
+def test_g82_muon_all_ordinary_aux_peers(muon, warmup, new):
+    raw = _g79_cpu_student()
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), raw, gdn2_l5_soft_occ_freeze=True,
+                                          gdn2_l5_occ_freeze_lr_scale=7.) as b:
+        params = [raw.get_parameter(k) for k in b._ablation_keys]
+        ids = {id(p) for p in params} if new else set()
+        opt = g.build_g65_ablation_muon_optimizer(raw, lr=0. if warmup else .03, new_module_param_ids=ids,
+                                                  new_module_lr_scale=2., fused_adamw=False)
+        for p in params:
+            p.grad = torch.ones_like(p)
+        b._check_optimizer_ablation_scales(opt)
+        if warmup:
+            b.finish_step(opt)
+            assert all(opt.state[p]["step"] == 1 for p in params)
+        aux = [group for group in opt.param_groups if not group["use_muon"]]
+        first, second = [group for group in aux if "_g65_ablation_lr_scale" not in group]
+        child = next(group for group in aux if "_g65_ablation_lr_scale" in group)
+        first["lr"], second["lr"], child["lr"] = .03, .02, .42 if new else .21
+        before = _optimizer_bits(opt)
+        with pytest.raises(ValueError, match="stale freeze"):
+            b.finish_step(opt)
+        _assert_optimizer_bits(opt, before)
+
+
+@pytest.mark.parametrize("rate, multiplier, computed", [(.01, 3.5, 3.5000000000000004), (.05, 2.9, 2.8999999999999995)])
+def test_g82_muon_all_matrix_peers_and_computed_ratio(muon, rate, multiplier, computed):
+    raw = _g79_cpu_student()
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), raw, gdn2_l5_soft_occ_freeze=True,
+                                          gdn2_l5_occ_freeze_lr_scale=7.) as b:
+        params = [raw.get_parameter(k) for k in b._ablation_keys]
+        ordinary = g.build_g65_ablation_muon_param_groups(raw, lr=rate)
+        matrices = next(group["params"] for group in ordinary if group["use_muon"])
+        ids = {id(p) for p in (*params, *matrices[:2])}
+        groups = g.build_g65_ablation_muon_param_groups(
+            raw, lr=rate, muon_lr=rate, new_module_param_ids=ids, new_module_lr_scale=multiplier)
+        extras = []
+        for group in groups:
+            if group["use_muon"]:
+                extras.append(dict(group, params=[group["params"].pop()]))
+        assert len(extras) == 2 and rate * multiplier / rate == computed != multiplier
+        opt = muon.MuonWithAuxAdamW(groups + extras, lr=rate, fused_adamw=False)
+        g.bind_g65_ablation_optimizer(opt, new_module_lr_scale=multiplier)
+        for p in params:
+            p.grad = torch.ones_like(p)
+        b.finish_step(opt)
+        before = _optimizer_bits(opt)
+        for extra in extras:
+            with patch.dict(extra, lr=extra["lr"] * 1.1), pytest.raises(ValueError, match="stale freeze"):
+                b.finish_step(opt)
+            _assert_optimizer_bits(opt, before)
+        child = next(group for group in groups if "_g65_ablation_lr_scale" in group)
+        with (patch.dict(child, new_module_lr_scale=computed), pytest.raises(ValueError, match="stale freeze")):
+            b.finish_step(opt)
+        _assert_optimizer_bits(opt, before)
+
+
+def test_g82_empty_grad_norm_device():
+    class Bridge:
+        trainable = torch.nn.Linear(1, 1)
+        _device = torch.device("meta")
+
+    norm = g._grad_norm(Bridge)
+    assert norm.shape == () and norm.device == Bridge._device
+    Bridge._device = None
+    assert g._grad_norm(Bridge).item() == 0.
+    Bridge.trainable = torch.nn.Linear(1, 1, device="meta")
+    assert g._grad_norm(Bridge).device.type == "meta"
+    Bridge.trainable = torch.nn.Module()
+    assert g._grad_norm(Bridge).item() == 0.
+
+
+@pytest.mark.parametrize("fused", [False, True])
+def test_g82_finish_step_gradient_and_clip_preflight(fused):
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), tiny()) as b:
+        p = next(b.trainable_parameters())
+        opt = torch.optim.AdamW([p], lr=.01, fused=fused)
+        ones = torch.ones_like(p)
+        p.grad = torch.complex(ones, ones).conj().imag.resolve_neg()
+        before = p.detach().clone()
+        with patch.object(g, "_grad_norm", side_effect=RuntimeError("norm failed")):
+            for limit in (None, True, "1"):
+                with pytest.raises(TypeError, match="max_norm"):
+                    b.finish_step(opt, max_norm=limit)
+            for limit in (float("nan"), -1., torch.ones(2), torch.tensor(True), torch.tensor(1j)):
+                with pytest.raises(ValueError, match="max_norm"):
+                    b.finish_step(opt, max_norm=limit)
+            with pytest.raises(RuntimeError, match="norm failed"):
+                b.finish_step(opt)
+        assert not opt.state and torch.equal(p, before) and torch.equal(p.grad, -ones)
+        b.finish_step(opt, max_norm=float("inf"))
+        assert opt.state[p]["step"] == 1 and torch.equal(p.grad, -ones)
+        b.finish_step(opt, max_norm=torch.tensor([0.]))
+        assert opt.state[p]["step"] == 2 and not p.grad.any()
+
+
+def test_g82_lazy_optimizer_storage_and_unsupported_norm_dtype():
+    checks = g._OptimizerChecks()
+    z = torch.tensor([1j]).conj()
+    for view in (z, z.imag):
+        with pytest.raises(ValueError, match="lazy neg/conj"):
+            g._record_optimizer_storage(checks, view, mutable=True)
+        p = torch.nn.Parameter(torch.empty_like(view))
+        p.grad = view
+        with pytest.raises(ValueError, match="gradients"):
+            g._record_optimizer_gradient(checks, p)
+    p = torch.nn.Parameter(torch.zeros(1, dtype=torch.float8_e4m3fn))
+    p.grad = torch.zeros_like(p)
+    with pytest.raises(ValueError, match="gradients"):
+        g._record_optimizer_gradient(checks, p)
+
+
+@pytest.mark.parametrize("expanded", [False, True])
+def test_g82_stale_teacher_gradient(expanded):
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), tiny()) as b:
+        frozen = torch.nn.Parameter(torch.arange(8.), requires_grad=False)
+        b.teacher.register_parameter("stale", frozen)
+        frozen.grad = torch.ones(1).expand_as(frozen) if expanded else frozen.detach()
+        p = next(b.trainable_parameters())
+        p.grad = torch.ones_like(p)
+        before = p.detach().clone()
+        b.finish_step(torch.optim.SGD([p], lr=.01))
+        assert not torch.equal(p, before) and torch.equal(frozen, torch.arange(8.))
+        assert torch.equal(frozen.grad, torch.ones_like(frozen) if expanded else frozen)
+
+
+def test_g82_muon_backend_flags_and_aux_warmup(muon):
+    with (g.install_g65_stage3_train_accel(ProbeTeacher(), tiny()) as b,
+          patch.object(muon, "_uses_device_predicate", return_value=True)):
+        storage = torch.arange(256.)
+        frozen = torch.nn.Parameter(storage[1::2], requires_grad=False)
+        b.teacher.register_parameter("interleaved", frozen)
+        saved = frozen.detach().clone()
+        first = torch.nn.Parameter(torch.ones(()))
+        p = torch.nn.Parameter(storage[::2])
+        first.grad, p.grad = torch.ones_like(first), torch.ones_like(p)
+        opt = muon.MuonWithAuxAdamW([dict(params=[first], use_muon=False, lr=1.),
+                                      dict(params=[p], use_muon=False, lr=0.)], fused_adamw=True)
+        aux = opt.param_groups[-1]
+        before = _optimizer_bits(opt)
+        for key in ("cautious", "use_muon", "nesterov", "is_new_module", "is_backbone", "is_projector"):
+            with patch.dict(aux, {key: torch.tensor(True)}), pytest.raises(ValueError, match=f"{key} must be bool"):
+                b.finish_step(opt)
+        with patch.object(opt, "fused_adamw", torch.tensor(True)), pytest.raises(ValueError, match="must be bool"):
+            b.finish_step(opt)
+        with patch.dict(aux, lr=.01, cautious=first.detach()), pytest.raises(ValueError, match="cautious must be bool"):
+            b.finish_step(opt)
+        with patch.dict(aux, metadata=[{"custom": (first.detach(),)}]), pytest.raises(ValueError, match="overlapping"):
+            b.finish_step(opt)
+        _assert_optimizer_bits(opt, before)
+        assert torch.equal(frozen, saved)
+        b.finish_step(opt)
+        assert opt.state[p]["step"] == 1 and torch.equal(frozen, saved)
+        aux["lr"] = .01
+        before = _optimizer_bits(opt)
+        with pytest.raises(ValueError, match="parameter layout"):
+            b.finish_step(opt)
+        _assert_optimizer_bits(opt, before)
+        assert torch.equal(frozen, saved)
+
+
+def test_g82_strict_ablation_rate_types_and_builders(muon):
+    raw = _g79_cpu_student()
+    builders = (g.build_g65_ablation_muon_param_groups, g.build_g65_ablation_muon_optimizer)
+    checks = g._OptimizerChecks()
+    for value, dtype in ((np.float32(.01), torch.float32), (np.float64(.01), torch.float64), (.01, torch.float64)):
+        result = checks.rate(value, "lr")
+        assert checks.dtypes[id(result)] == (result, dtype)
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), raw, gdn2_l5_soft_occ_freeze=True) as b:
+        opt = b.make_optimizer(lr=.01, fused=False)
+        p = opt.param_groups[-1]["params"][0]
+        p.grad = torch.ones_like(p)
+        for value in (1, True, np.int32(1), np.float16(.01), np.float32(1.4e-45), Decimal(".01"),
+                      Fraction(1, 10), *_INVALID_ABLATION_RATES.values()):
+            with pytest.raises(ValueError, match="lr"):
+                checks.rate(value, "lr")
+            with pytest.raises(ValueError, match="lr"):
+                g.apply_g65_ablation_lr_scales([dict(params=[p], lr=value)])
+            with pytest.raises(ValueError, match="lr"):
+                g.build_g65_ablation_adamw_param_groups(raw, lr=value)
+            for builder in builders:
+                with pytest.raises(ValueError, match="lr"):
+                    builder(raw, lr=value)
+                with pytest.raises(ValueError, match="muon_lr"):
+                    builder(raw, lr=.01, muon_lr=value)
+            with patch.dict(opt.param_groups[-1], lr=value), pytest.raises(ValueError, match="lr"):
+                b.finish_step(opt)
+        assert not opt.state
+        for builder in builders:
+            with pytest.raises(ValueError, match="normal"):
+                builder(raw, lr=torch.finfo(torch.float64).tiny, new_module_param_ids={id(p)}, new_module_lr_scale=.5)
+
+
+@pytest.mark.parametrize("roles,new_ablation", [("base", False), ("new", True), ("both", True), ("both", False)])
+def test_g82_muon_matrix_role_rate_metadata(muon, roles, new_ablation):
+    raw = _g79_cpu_student()
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), raw, gdn2_l5_soft_occ_freeze=True,
+                                          gdn2_l5_occ_freeze_lr_scale=7.) as b:
+        params = [raw.get_parameter(k) for k in b._ablation_keys]
+        ordinary = g.build_g65_ablation_muon_param_groups(raw, lr=.01)
+        matrices = [p for group in ordinary if group["use_muon"] for p in group["params"]]
+        ids = {id(p) for p in params} if new_ablation else set()
+        if roles != "base":
+            ids.update(id(p) for p in (matrices if roles == "new" else matrices[:2]))
+        groups = g.build_g65_ablation_muon_param_groups(
+            raw, lr=.01, new_module_param_ids=ids, new_module_lr_scale=2.)
+        for group in groups:
+            group["initial_lr"] = group["lr"]
+        split = [dict(group, params=[group["params"].pop()]) for group in groups if group["use_muon"]]
+        opt = muon.MuonWithAuxAdamW(groups + split, lr=.01, fused_adamw=False)
+        g.bind_g65_ablation_optimizer(opt, new_module_lr_scale=2.)
+        for p in params:
+            p.grad = torch.ones_like(p)
+        b._check_optimizer_ablation_scales(opt)
+        before = _optimizer_bits(opt)
+        assert sorted(group["lr"] for group in split) == {"base": [.01], "new": [.02], "both": [.01, .02]}[roles]
+        for group in split:
+            for name in ("lr", "base_lr", "initial_lr"):
+                with patch.dict(group, {name: .5}), pytest.raises(ValueError, match="stale freeze"):
+                    b.finish_step(opt)
+                if name != "lr":
+                    with patch.dict(group), pytest.raises(ValueError, match="stale freeze"):
+                        del group[name]
+                        b.finish_step(opt)
+        if roles == "both":
+            new = [group for group in opt.param_groups if group["use_muon"] and group["is_new_module"]]
+            assert len(new) == 2
+            for name in ("base_lr", "initial_lr"):
+                with ExitStack() as stack:
+                    for group in new:
+                        stack.enter_context(patch.dict(group))
+                        del group[name]
+                    with pytest.raises(ValueError, match="stale freeze"):
+                        b.finish_step(opt)
+            for group in new:
+                group["initial_lr"] = .5
+            with pytest.raises(ValueError, match="stale freeze"):
+                b.finish_step(opt)
+            for group in opt.param_groups:
+                group.update(initial_lr=group["lr"], lr=0., base_lr=0.)
+            b._check_optimizer_ablation_scales(opt)
+            for group in new:
+                group["initial_lr"] = .5
+            with pytest.raises(ValueError, match="stale freeze"):
+                b.finish_step(opt)
+        _assert_optimizer_bits(opt, before)
+
+
+@pytest.mark.parametrize("separate", [False, True])
+def test_g82_muon_backbone_provenance(muon, separate):
+    raw = _g79_cpu_student()
+    raw.backbone = torch.nn.Linear(128, 128)
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), raw, gdn2_l5_soft_occ_freeze=True,
+                                          gdn2_l5_occ_freeze_lr_scale=7.) as b:
+        options = {"separate_backbone_groups": True} if separate else {}
+        opt = g.build_g65_ablation_muon_optimizer(raw, lr=.01, backbone_lr_scale=.5, fused_adamw=False, **options)
+        by_id = {id(p): group for group in opt.param_groups for p in group["params"]}
+        for p in raw.backbone.parameters():
+            assert by_id[id(p)]["is_backbone"] is separate and by_id[id(p)]["lr"] == .005
+            p.grad = torch.ones_like(p)
+        b.finish_step(opt)
+        assert opt.state[raw.backbone.bias]["step"] == 1
+        ordinary = [group for group in opt.param_groups if not group["use_muon"] and group["lr"] == .01]
+        assert len(ordinary) >= 2
+        with patch.dict(ordinary[-1], lr=.005), pytest.raises(ValueError, match="stale freeze"):
+            b.finish_step(opt)
+        assert opt.state[raw.backbone.bias]["step"] == 1
+
+
+def _g82_finish_vote(pairs, *, reject):
+    from torch.testing._internal.distributed.multi_threaded_pg import ProcessLocalGroup
+
+    class Group(ProcessLocalGroup):
+        pg_name = "g82_finish_vote"
+
+        def allreduce(self, tensors, opts):
+            self.local = int(tensors[0])
+            result = super().allreduce(tensors, opts)
+            self.status = int(tensors[0])
+            return result
+
+    def run(rank, bridge, opt):
+        vote = bridge._group = Group(rank, 2)
+        if reject:
+            before = _optimizer_bits(opt)
+            with pytest.raises(ValueError, match="optimizer"):
+                bridge.finish_step(opt)
+            _assert_optimizer_bits(opt, before)
+        else:
+            bridge.finish_step(opt)
+        assert vote.local == (2 if reject and rank == 0 else 0)
+        assert vote.status == (2 if reject else 0)
+
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        results = [workers.submit(run, rank, *pair) for rank, pair in enumerate(pairs)]
+        try:
+            for future in results:
+                future.result(timeout=10)
+        except BaseException as error:
+            ProcessLocalGroup.exception_handle(error)
+            raise
+
+
+@pytest.mark.parametrize("fault", ["lr", "base_lr", "initial_lr", "missing_initial_lr", "split"])
+def test_g82_round13_backbone_vote(muon, ablation_process_group, fault):
+    with ExitStack() as stack:
+        pairs = []
+        for rank in range(2):
+            raw = _g79_cpu_student()
+            raw.backbone = torch.nn.Linear(128, 8)
+            g.prepare_g65_student_for_ddp(raw, gdn2_l5_soft_occ_freeze=True, gdn2_l5_occ_freeze_lr_scale=7.)
+            bridge = stack.enter_context(g.install_g65_stage3_train_accel(
+                ProbeTeacher(), g.DDP(raw, static_graph=True), gdn2_l5_soft_occ_freeze=True))
+            bias = raw.backbone.bias
+            if fault == "split":
+                groups = g.build_g65_ablation_muon_param_groups(raw, lr=.01, backbone_lr_scale=1.)
+                group = next(gp for gp in groups if any(p is bias for p in gp["params"]))
+                group["params"] = [p for p in group["params"] if p is not bias]
+                assert group["params"] and group["lr"] == .01
+                groups.append(dict(group, params=[bias]))
+                opt = muon.MuonWithAuxAdamW(groups, lr=.01, fused_adamw=False)
+            else:
+                opt = g.build_g65_ablation_muon_optimizer(raw, lr=.01, backbone_lr_scale=.5, fused_adamw=False)
+            for group in opt.param_groups:
+                group["initial_lr"] = group["lr"]
+            bridge._check_optimizer_ablation_scales(opt)
+            assert opt._g65_bound_backbone_lr_scale == (1. if fault == "split" else .5)
+            bias.grad = torch.ones_like(bias)
+            if rank == 0:
+                idx = next(i for i, gp in enumerate(opt.param_groups) if any(p is bias for p in gp["params"]))
+                saved = opt.state_dict()
+                restored = saved["param_groups"][idx]
+                assert not restored["use_muon"]
+                if fault == "missing_initial_lr":
+                    del restored["initial_lr"]
+                else:
+                    restored["lr" if fault == "split" else fault] = .5
+                opt.load_state_dict(saved)
+            pairs.append((bridge, opt))
+        _g82_finish_vote(pairs, reject=True)
+
+
+@pytest.mark.parametrize("freeze,bb,separate,respect,all_new", [
+    (7., 7., False, False, False), (.5, .5, False, False, False),
+    (7., .5, False, False, False), (7., .5, True, False, False),
+    (7., .5, False, True, False), (7., 1., False, False, True),
+])
+def test_g82_round13_backbone_buckets(muon, freeze, bb, separate, respect, all_new):
+    raw = _g79_cpu_student()
+    raw.backbone = torch.nn.Linear(128, 8)
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), raw, gdn2_l5_soft_occ_freeze=True,
+                                          gdn2_l5_occ_freeze_lr_scale=freeze) as b:
+        if respect:
+            pos = raw.blocks[0].mixer.kernel_gen.pos_linear.bias
+            pos._lr_scale = .5
+        ids = {id(p) for name, p in raw.named_parameters()
+               if all_new and not name.startswith("backbone.") and name not in b._ablation_keys}
+        opt = g.build_g65_ablation_muon_optimizer(
+            raw, lr=.01, backbone_lr_scale=bb, separate_backbone_groups=separate, fused_adamw=False,
+            respect_param_lr_scale=respect, new_module_param_ids=ids, new_module_lr_scale=2.)
+        by_id = {id(p): group for group in opt.param_groups for p in group["params"]}
+        assert all(group["_g65_backbone_lr_scale"] == bb for group in opt.param_groups)
+        bias = raw.backbone.bias
+        gate = raw.get_parameter(g._ABLATION_KEYS[-1])
+        assert by_id[id(bias)]["lr"] == .01 * bb
+        if freeze == bb:
+            assert by_id[id(bias)] is by_id[id(gate)]
+        if respect:
+            assert pos._lr_scale == bb and by_id[id(pos)] is by_id[id(bias)]
+        for p in (bias, gate):
+            p.grad = torch.ones_like(p)
+        b.finish_step(opt)
+        assert opt.state[bias]["step"] == opt.state[gate]["step"] == 1
+
+
+def test_g82_round13_backbone_matrix_and_binding(muon):
+    raw = _g79_cpu_student()
+    raw.backbone = torch.nn.Sequential(torch.nn.Linear(128, 128), torch.nn.Linear(128, 128))
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), raw, gdn2_l5_soft_occ_freeze=True,
+                                          gdn2_l5_occ_freeze_lr_scale=7.) as b:
+        groups = g.build_g65_ablation_muon_param_groups(raw, lr=.01, muon_lr=.03, backbone_lr_scale=.5,
+                                                       separate_backbone_groups=True)
+        split = [dict(group, params=[group["params"].pop()]) for group in groups if group["is_backbone"]]
+        assert {group["use_muon"] for group in split} == {False, True}
+        opt = muon.MuonWithAuxAdamW(groups + split, lr=.01, fused_adamw=False)
+        with patch.dict(split[0], _g65_backbone_lr_scale=1.), pytest.raises(ValueError, match="backbone_lr_scale"):
+            b._check_optimizer_ablation_scales(opt)
+        b._check_optimizer_ablation_scales(opt)
+        assert opt._g65_bound_backbone_lr_scale == .5
+        # Even without an independent base multiplier, split groups must agree within each role.
+        with patch.object(opt, "_g65_bound_backbone_lr_scale", None):
+            b._check_optimizer_ablation_scales(opt)
+            for group in split:
+                with patch.dict(group, lr=.5), pytest.raises(ValueError, match="stale freeze"):
+                    b._check_optimizer_ablation_scales(opt)
+        for bad in (False, 0., float("nan"), float("inf")):
+            with pytest.raises(ValueError, match="backbone_lr_scale"):
+                g.bind_g65_ablation_optimizer(opt, backbone_lr_scale=bad)
+            with patch.object(opt, "_g65_bound_backbone_lr_scale", bad), pytest.raises(ValueError, match="backbone"):
+                b._check_optimizer_ablation_scales(opt)
+        for group in split:
+            with patch.dict(group, _g65_backbone_lr_scale=1.), pytest.raises(ValueError, match="backbone"):
+                b._check_optimizer_ablation_scales(opt)
+            for fault in (dict(lr=.5), dict(base_lr=.5), dict(initial_lr=group["lr"])):
+                with patch.dict(group, fault), pytest.raises(ValueError, match="stale freeze"):
+                    b._check_optimizer_ablation_scales(opt)
+            # Agreement within a role still requires the correct multiplier against its base.
+            with ExitStack() as stack:
+                for peer in opt.param_groups:
+                    if peer["is_backbone"] and peer["use_muon"] == group["use_muon"]:
+                        stack.enter_context(patch.dict(peer, lr=.5))
+                with pytest.raises(ValueError, match="stale freeze"):
+                    b._check_optimizer_ablation_scales(opt)
+
+
+@pytest.mark.parametrize("kind,slot", [
+    ("sgd", "parameter"), ("sgd", "momentum_buffer"), ("sgd", "gradient"),
+    ("adam", "parameter"), ("adam", "exp_avg"), ("adam", "exp_avg_sq"),
+    ("adam", "max_exp_avg_sq"), ("adam", "gradient"),
+])
+@pytest.mark.parametrize("fused", [False, True])
+def test_g82_round13_interleaved_vote(ablation_process_group, kind, slot, fused):
+    with ExitStack() as stack:
+        pairs, snapshots = [], []
+        for rank in range(2):
+            raw = _g79_cpu_student()
+            frozen = raw.gamma_in.requires_grad_(False)
+            bridge = stack.enter_context(g.install_g65_stage3_train_accel(
+                ProbeTeacher(), g.DDP(raw, static_graph=True)))
+            assert frozen.numel() == 128 and not frozen.requires_grad
+            p = next(p for p in raw.parameters() if p.requires_grad and p.shape == frozen.shape)
+            opt = (torch.optim.SGD([p], lr=.01, momentum=.9, fused=fused) if kind == "sgd" else
+                   torch.optim.Adam([p], lr=.01, amsgrad=True, fused=fused))
+            p.grad = torch.ones_like(p)
+            opt.step()
+            if rank == 0:
+                buf = torch.empty(256)
+                frozen.data = buf[1::2].view_as(frozen).copy_(frozen)
+                target = p if slot == "parameter" else p.grad if slot == "gradient" else opt.state[p][slot]
+                target.data = buf[::2].view_as(target).copy_(target)
+            pairs.append((bridge, opt))
+            snapshots.append((frozen, frozen.detach().clone(), p, p.detach().clone()))
+        _g82_finish_vote(pairs, reject=fused)
+        for frozen, saved, p, before in snapshots:
+            assert torch.count_nonzero(frozen != saved) == 0
+            assert torch.equal(p, before) == fused
+
+
+@pytest.mark.parametrize("kind", ["sgd", "adam"])
+def test_g82_round13_fused_strides(kind):
+    p = torch.nn.Parameter(torch.ones(3, 4).T)
+    opt = (torch.optim.SGD([p], lr=.01, momentum=.9, fused=True) if kind == "sgd" else
+           torch.optim.Adam([p], lr=.01, amsgrad=True, fused=True))
+    p.grad = torch.ones_like(p)
+    opt.step()
+
+    def check():
+        g._validate_optimizer_groups(opt, opt.param_groups, g._OptimizerChecks(), model_params=[p])
+
+    check()
+    with patch.dict(opt.param_groups[0], fused=1), pytest.raises(ValueError, match="fused must be bool"):
+        check()
+    for tensor in (p.grad, *(v for k, v in opt.state[p].items() if k != "step")):
+        original = tensor.data
+        tensor.data = original.contiguous()
+        with pytest.raises(ValueError, match="matching dense"):
+            check()
+        tensor.data = original
+
+
+@pytest.mark.parametrize("kind", ["muon", "adamw", "sgd"])
+@pytest.mark.parametrize("name", ["lr", "base_lr", "initial_lr"])
+def test_g82_round13_nonpeer_rates(muon, kind, name):
+    raw = _g79_cpu_student()
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), raw, gdn2_l5_soft_occ_freeze=kind == "muon",
+                                          gdn2_l5_occ_freeze_lr_scale=7. if kind == "muon" else 1.) as b:
+        if kind == "muon":
+            opt = g.build_g65_ablation_muon_optimizer(raw, lr=.01, respect_param_lr_scale=True, fused_adamw=False)
+            pos = raw.blocks[0].mixer.kernel_gen.pos_linear.bias
+            group = next(gp for gp in opt.param_groups if any(p is pos for p in gp["params"]))
+            assert group["lr"] == .01 * pos._lr_scale != .01
+        else:
+            opt = b.make_optimizer(lr=.01, fused=False) if kind == "adamw" else torch.optim.SGD(raw.parameters(), lr=.01)
+            group = opt.param_groups[0]
+        b._check_optimizer_ablation_scales(opt)
+        for value in (1, np.int32(1), np.float16(.01), np.float32(1.4e-45), *_INVALID_ABLATION_RATES.values()):
+            with patch.dict(group, {name: value}), pytest.raises(ValueError, match=name):
+                b.finish_step(opt)
+            checks = g._OptimizerChecks(graph=True)
+            device_value = value.as_subclass(_G82DeviceScalar) if torch.is_tensor(value) else value
+            with patch.dict(group, {name: device_value}), _ScalarReads() as trace:
+                if torch.is_tensor(value) and value.dtype in (torch.float32, torch.float64):
+                    b._check_optimizer_ablation_scales(opt, checks)
+                else:
+                    with pytest.raises(ValueError, match=name):
+                        b._check_optimizer_ablation_scales(opt, checks)
+            assert trace.reads == 0
+            if torch.is_tensor(value) and value.dtype in (torch.float32, torch.float64):
+                assert checks.bad
+        assert not opt.state
+
+
+def test_g82_round13_scaled_rate_underflow(muon):
+    raw = _g79_cpu_student()
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), raw, gdn2_l5_soft_occ_freeze=True,
+                                          gdn2_l5_occ_freeze_lr_scale=1e-8) as b:
+        gate = raw.get_parameter(b._ablation_keys[-1])
+        tiny = torch.tensor(torch.finfo(torch.float32).tiny)
+        for name in ("lr", "base_lr", "initial_lr"):
+            source = dict(params=[gate], lr=0., base_lr=0., initial_lr=0.)
+            with pytest.raises(ValueError, match=f"scaled {name} underflowed to zero"):
+                g.apply_g65_ablation_lr_scales([{**source, name: tiny}])
+            assert g.apply_g65_ablation_lr_scales([source])[0][name] == 0.
+        with pytest.raises(ValueError, match="underflowed to zero"):
+            g.build_g65_ablation_adamw_param_groups(raw, lr=tiny)
+        assert all(group["lr"] == 0. for group in g.build_g65_ablation_adamw_param_groups(raw, lr=tiny * 0.))
+        ids = {id(p) for p in raw.parameters()}
+        for builder in (g.build_g65_ablation_muon_param_groups, g.build_g65_ablation_muon_optimizer):
+            for name in ("lr", "muon_lr"):
+                options = dict(lr=.01, muon_lr=.02, new_module_param_ids=ids, new_module_lr_scale=1e-20)
+                with pytest.raises(ValueError, match="underflowed to zero"):
+                    builder(raw, **{**options, name: torch.finfo(torch.float64).tiny})
+                result = builder(raw, **{**options, name: 0.})
+                groups = getattr(result, "param_groups", result)
+                assert any(group["use_muon"] == (name == "muon_lr") and group["lr"] == 0. for group in groups)
+
+
+def _round14_backbone_bridge(stack):
+    raw = _g79_cpu_student()
+    raw.backbone = torch.nn.Linear(128, 128)
+    g.prepare_g65_student_for_ddp(raw, gdn2_l5_soft_occ_freeze=True, gdn2_l5_occ_freeze_lr_scale=7.)
+    bridge = stack.enter_context(g.install_g65_stage3_train_accel(
+        ProbeTeacher(), g.DDP(raw, static_graph=True), gdn2_l5_soft_occ_freeze=True))
+    return raw, bridge
+
+
+@pytest.mark.parametrize("matrix_only", [False, True])
+@pytest.mark.parametrize("corrupt", [False, True])
+def test_g82_round14_backbone_new_peer_vote(muon, ablation_process_group, matrix_only, corrupt):
+    with ExitStack() as stack:
+        pairs = []
+        for rank in range(2):
+            raw, bridge = _round14_backbone_bridge(stack)
+            ordinary = muon.build_muon_param_groups(raw, lr=.01)
+            bb_ids = {id(p) for p in raw.backbone.parameters()}
+            ids = {id(p) for group in ordinary if not matrix_only or group["use_muon"]
+                   for p in group["params"] if id(p) not in bb_ids}
+            opt = g.build_g65_ablation_muon_optimizer(
+                raw, lr=.01, muon_lr=.03, backbone_lr_scale=.5, new_module_param_ids=ids,
+                new_module_lr_scale=2., fused_adamw=False)
+            target = raw.backbone.weight if matrix_only else raw.backbone.bias
+            group = next(gp for gp in opt.param_groups if any(p is target for p in gp["params"]))
+            assert group["use_muon"] is matrix_only and group["lr"] == (.015 if matrix_only else .005)
+            assert all(gp["is_new_module"] for gp in opt.param_groups
+                       if gp["use_muon"] is matrix_only and gp is not group)
+            if corrupt and rank == 0:
+                group["lr"] = .5
+            target.grad = torch.ones_like(target)
+            pairs.append((bridge, opt))
+        _g82_finish_vote(pairs, reject=corrupt)
+        assert all(bool(opt.state) != corrupt for _, opt in pairs)
+
+
+@pytest.mark.parametrize("source,fault", [
+    ("bound", "bias"), ("bound", "checkpoint"), ("unbound", "checkpoint"), ("unbound", "legacy"),
+    ("native", "after"), ("native_bound", "after"), ("native_bound", "checkpoint"),
+])
+def test_g82_round14_backbone_destination_vote(muon, ablation_process_group, source, fault):
+    with ExitStack() as stack:
+        pairs = []
+        for rank in range(2):
+            raw, bridge = _round14_backbone_bridge(stack)
+            options = dict(lr=.01, muon_lr=.03, new_module_lr_scale=2.)
+            native = source.startswith("native")
+            if native:
+                opt = muon.build_muon_optimizer(raw, **options, backbone_lr_scale=.5, fused_adamw=False)
+                if source == "native_bound":
+                    g.bind_g65_ablation_optimizer(opt)
+                    assert opt._g65_bound_initial_base_lrs == tuple(gp["base_lr"] for gp in opt.param_groups)
+            else:
+                groups = g.build_g65_ablation_muon_param_groups(raw, **options, backbone_lr_scale=.5)
+                opt = muon.MuonWithAuxAdamW(groups, lr=.01, fused_adamw=False)
+                if source == "bound":
+                    g.bind_g65_ablation_optimizer(opt, new_module_lr_scale=2., respect_param_lr_scale=False)
+                    assert opt._g65_bound_backbone_lr_scale == .5
+            bias = raw.backbone.bias
+            bias.grad = torch.ones_like(bias)
+            if rank == 0 and fault != "after":
+                if fault == "bias":
+                    next(gp for gp in opt.param_groups if any(p is bias for p in gp["params"]))["lr"] = .5
+                elif fault == "legacy":
+                    state = opt.state_dict()
+                    for gp in state["param_groups"]:
+                        del gp["_g65_backbone_lr_scale"]
+                    opt.load_state_dict(state)
+                else:
+                    builder = muon.build_muon_optimizer if native else g.build_g65_ablation_muon_optimizer
+                    opt.load_state_dict(builder(raw, **options, backbone_lr_scale=50., fused_adamw=False).state_dict())
+            pairs.append((bridge, opt))
+        if fault == "after":
+            _g82_finish_vote(pairs, reject=False)
+            assert all(opt._g65_bound_backbone_lr_scale == .5 and opt.state for _, opt in pairs)
+            bridge, opt = pairs[0]
+            corrupt = muon.build_muon_optimizer(g._raw(bridge.student), **options, backbone_lr_scale=50.,
+                                                 fused_adamw=False)
+            opt.load_state_dict(corrupt.state_dict())
+        _g82_finish_vote(pairs, reject=fault != "legacy")
+        if fault == "legacy":
+            assert all(opt._g65_bound_backbone_lr_scale == .5 and opt.state for _, opt in pairs)
+
+
+@pytest.mark.parametrize("fused", [False, True])
+@pytest.mark.parametrize("kind,fault", [
+    ("sgd", "numeric"), ("sgd", "dtype"), ("sgd", "missing"),
+    ("adam", "missing"), ("adam", "vector"), ("adam", "nan"), ("adam", "negative"),
+    ("adam", "dtype"), ("adam", "second_dtype"),
+])
+def test_g82_round14_native_state_vote(ablation_process_group, kind, fault, fused):
+    with ExitStack() as stack:
+        pairs = []
+        for rank in range(2):
+            raw = _g79_cpu_student()
+            bridge = stack.enter_context(g.install_g65_stage3_train_accel(
+                ProbeTeacher(), g.DDP(raw, static_graph=True)))
+            p = raw.gamma_in
+            opt = (torch.optim.SGD([p], lr=.01, momentum=.9, fused=fused) if kind == "sgd" else
+                   torch.optim.Adam([p], lr=.01, fused=fused))
+            p.grad = torch.ones_like(p)
+            opt.step()
+            if rank == 0:
+                state = opt.state[p]
+                if kind == "sgd":
+                    if fault == "missing":
+                        state["other"] = state.pop("momentum_buffer")
+                    else:
+                        state["momentum_buffer"] = 1. if fault == "numeric" else torch.ones_like(p).double()
+                elif fault == "missing":
+                    del state["exp_avg"]
+                elif fault in ("dtype", "second_dtype"):
+                    state["exp_avg" if fault == "dtype" else "exp_avg_sq"] = torch.ones_like(p).double()
+                else:
+                    state["step"] = torch.tensor({"vector": [1., 2.], "nan": math.nan, "negative": -1.}[fault])
+            pairs.append((bridge, opt))
+        _g82_finish_vote(pairs, reject=True)
+        assert all(torch.isfinite(opt.param_groups[0]["params"][0]).all() for _, opt in pairs)
+
+
+def test_g82_round14_sgd_options_and_state():
+    p = torch.nn.Parameter(torch.ones(2, 3))
+    opt = torch.optim.SGD([p], lr=.01, momentum=.9)
+    group, = opt.param_groups
+    p.grad = torch.ones_like(p)
+
+    def check():
+        g._validate_optimizer_groups(opt, [group], g._OptimizerChecks())
+
+    check()
+    for name in ("lr", "momentum", "dampening", "weight_decay", "nesterov", "maximize",
+                 "foreach", "differentiable", "fused"):
+        with patch.dict(group), pytest.raises(ValueError, match=name):
+            del group[name]
+            check()
+    for fault in [dict(nesterov=1), dict(maximize=None), dict(foreach=1), dict(fused=0), dict(differentiable=0),
+                  dict(fused=True, foreach=True), dict(fused=True, differentiable=True),
+                  dict(foreach=True, differentiable=True), dict(momentum=-.1), dict(weight_decay=-.1),
+                  dict(momentum=math.inf), dict(dampening=math.nan), dict(weight_decay=math.inf),
+                  dict(nesterov=True, momentum=0.), dict(nesterov=True, dampening=.1)]:
+        with patch.dict(group, fault), pytest.raises(ValueError):
+            check()
+    with torch.inference_mode():
+        inference = torch.ones_like(p)
+    for buf in (inference, torch.ones(3), torch.ones_like(p)._neg_view(), p.detach()):
+        with patch.dict(opt.state[p], momentum_buffer=buf), pytest.raises(ValueError):
+            check()
+    with patch.dict(opt.state[p], other=p.detach()), patch.dict(group, momentum=0.), pytest.raises(
+            ValueError, match="overlapping"):
+        check()
+
+
+@pytest.fixture(scope="module")
+def _round14_schedule():
+    # Load just the native schedule without importing the trainer's separate src package.
+    import ast
+    path = Path(__file__).resolve().parents[3] / "hyena_attn_128m/src/train_distill.py"
+    node = next(n for n in ast.parse(path.read_text()).body
+                if isinstance(n, ast.FunctionDef) and n.name == "_set_lr_by_progress")
+    scope = dict(math=math, torch=torch)
+    exec(compile(ast.Module(body=[node], type_ignores=[]), str(path), "exec"), scope)
+    return scope[node.name]
+
+
+@pytest.mark.parametrize("width", [8, 128])
+def test_g82_round14_backbone_schedule(muon, _round14_schedule, width):
+    raw = _g79_cpu_student()
+    raw.backbone = torch.nn.Linear(128, width)
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), raw, gdn2_l5_soft_occ_freeze=True,
+                                          gdn2_l5_occ_freeze_lr_scale=7.) as b:
+        opt = g.build_g65_ablation_muon_optimizer(raw, lr=.01, muon_lr=.03, backbone_lr_scale=.5,
+                                                  separate_backbone_groups=True, fused_adamw=False)
+        bb = [gp for gp in opt.param_groups if gp["is_backbone"]]
+        aux = next(gp for gp in bb if not gp["use_muon"])
+        for gp in opt.param_groups:
+            gp["initial_lr"] = gp["base_lr"]
+        for progress, lr in ((.10, 0.), (.22, .002), (.31, .005)):
+            _round14_schedule(opt, progress, warmup_frac=.05, lr_schedule="wsd", freeze_backbone_frac=.2)
+            assert aux["lr"] == pytest.approx(lr) and aux["base_lr"] == .005
+            for p in raw.backbone.parameters():
+                p.grad = torch.ones_like(p)
+            b.finish_step(opt)
+            with patch.dict(aux, lr=.5), pytest.raises(ValueError, match="stale freeze"):
+                b.finish_step(opt)
+            if width == 128 and lr:
+                with patch.dict(aux, lr=lr / 2), pytest.raises(ValueError, match="stale freeze"):
+                    b._check_optimizer_ablation_scales(opt)
+            for bad in (False, True):
+                checks = g._OptimizerChecks(graph=True)
+                with ExitStack() as stack:
+                    for gp in opt.param_groups:
+                        stack.enter_context(patch.dict(gp, {
+                            key: torch.tensor(.5 if bad and gp is aux and key == "lr" else gp[key]
+                                              ).as_subclass(_G82DeviceScalar)
+                            for key in ("lr", "base_lr", "initial_lr")}))
+                    with _ScalarReads() as trace:
+                        b._check_optimizer_ablation_scales(opt, checks)
+                    assert trace.reads == 0 and bool(checks.bad) == bad
+
+
+@pytest.mark.parametrize("groups_only", [False, True])
+def test_g82_round14_projector_rates(muon, groups_only):
+    raw = _g79_cpu_student()
+    proj = torch.nn.Linear(8, 8)
+    builder = g.build_g65_ablation_muon_param_groups if groups_only else g.build_g65_ablation_muon_optimizer
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), raw, gdn2_l5_soft_occ_freeze=True) as b:
+        for scale in (0., .5):
+            result = builder(raw, lr=.01, projectors=proj, projector_lr_scale=scale)
+            opt = muon.MuonWithAuxAdamW(result, lr=.01, fused_adamw=False) if groups_only else result
+            groups = [gp for gp in opt.param_groups if gp["is_projector"]]
+            assert groups and all(gp["lr"] == gp["base_lr"] == .01 * scale for gp in groups)
+            before = proj.bias.detach().clone()
+            proj.bias.grad = torch.ones_like(proj.bias)
+            b.finish_step(opt)
+            assert torch.equal(proj.bias, before) == (scale == 0.)
+        for scale in (-1., math.nan, math.inf):
+            with pytest.raises(ValueError, match="projector_lr_scale"):
+                builder(raw, lr=.01, projectors=proj, projector_lr_scale=scale)
+        with pytest.raises(ValueError, match="underflowed to zero"):
+            builder(raw, lr=torch.finfo(torch.float64).tiny, projectors=proj, projector_lr_scale=1e-20)
+
+
+@pytest.mark.parametrize("path,fault", [
+    ("native", "checkpoint"), ("bind", "checkpoint"), ("rebind", "checkpoint"),
+    ("groups", "sibling"), ("groups", "checkpoint"), ("groups", "is_projector"), ("groups", "is_new_module"),
+])
+def test_g82_round15_destination_origin(muon, ablation_process_group, path, fault):
+    with ExitStack() as stack:
+        pairs = []
+        for rank in range(2):
+            raw, bridge = _round14_backbone_bridge(stack)
+
+            def make(scale):
+                options = dict(lr=.01, muon_lr=.03, backbone_lr_scale=scale, new_module_lr_scale=2.)
+                if path in ("groups", "bind"):
+                    groups = g.build_g65_ablation_muon_param_groups(raw, **options)
+                    return muon.MuonWithAuxAdamW(groups, lr=.01, fused_adamw=False)
+                builder = muon.build_muon_optimizer if path == "native" else g.build_g65_ablation_muon_optimizer
+                return builder(raw, **options, fused_adamw=False)
+
+            opt = make(.5)
+            origin = opt._g65_origin
+            assert origin["backbone_lr_scale"] == .5
+            assert origin["g65_new_module_lr_scale"] == (None if path == "native" else 2.)
+            assert origin["native_new_module_lr_scale"] == 2.
+            with pytest.raises(TypeError):
+                origin["backbone_lr_scale"] = 50.
+            bias = raw.backbone.bias
+            bias.grad = torch.ones_like(bias)
+            if rank == 0:
+                if fault == "sibling":
+                    g.build_g65_ablation_muon_param_groups(raw, lr=.01, backbone_lr_scale=50.)
+                elif fault == "checkpoint":
+                    opt.load_state_dict(make(50.).state_dict())
+                else:
+                    state = opt.state_dict()
+                    i = next(i for i, gp in enumerate(opt.param_groups) if any(p is bias for p in gp["params"]))
+                    state["param_groups"][i].update(lr=.5, **{fault: True})
+                    opt.load_state_dict(state)
+                    with pytest.raises(ValueError, match="roles"):
+                        bridge._check_optimizer_ablation_scales(opt)
+            if path in ("bind", "rebind"):
+                g.bind_g65_ablation_optimizer(opt)
+                for key, expected in (("backbone_lr_scale", .5), ("new_module_lr_scale", 2.),
+                                      ("respect_param_lr_scale", False)):
+                    with pytest.raises(ValueError, match=key):
+                        g.bind_g65_ablation_optimizer(opt, **{key: True if expected is False else 50.})
+                    assert getattr(opt, "_g65_bound_" + key) == expected
+                for key in ("partition", "roles", "initial_base_lrs"):
+                    assert getattr(opt, "_g65_bound_" + key) is origin[key]
+            assert opt._g65_origin is origin
+            pairs.append((bridge, opt))
+        _g82_finish_vote(pairs, reject=fault != "sibling")
+
+
+@pytest.mark.parametrize("rate,separate,scale", [(0., False, .5), (0., True, 1.), (.01, True, 1.)])
+def test_g82_round15_native_warmup_missing_base(muon, rate, separate, scale):
+    raw = _g79_cpu_student()
+    raw.backbone = torch.nn.Linear(128, 128)
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), raw, gdn2_l5_soft_occ_freeze=True,
+                                          gdn2_l5_occ_freeze_lr_scale=7.) as bridge:
+        ids = {id(p) for gp in muon.build_muon_param_groups(raw) if gp["use_muon"]
+               for p in gp["params"] if p is not raw.backbone.weight}
+        opt = muon.build_muon_optimizer(raw, lr=rate, muon_lr=3 * rate, separate_backbone_groups=separate,
+                                         backbone_lr_scale=scale, new_module_lr_scale=2.,
+                                         new_module_param_ids=ids if rate else None, fused_adamw=False)
+        if rate:
+            assert ids and all(gp["is_new_module"] for gp in opt.param_groups
+                               if gp["use_muon"] and not gp["is_backbone"])
+        before = [p.detach().clone() for p in raw.backbone.parameters()]
+        for p in raw.backbone.parameters():
+            p.grad = torch.ones_like(p)
+        bridge.finish_step(opt)
+        assert opt.state[raw.backbone.bias]["step"] == 1
+        assert opt._g65_bound_backbone_lr_scale == scale
+        assert not any(k.startswith("_g65") or k == "new_module_lr_scale" for gp in opt.state_dict()["param_groups"]
+                       for k in gp)
+        for p, original in zip(raw.backbone.parameters(), before, strict=True):
+            assert torch.equal(p, original) == (rate == 0.)
+        opt.load_state_dict(opt.state_dict())
+        bridge.finish_step(opt)
+        assert opt.state[raw.backbone.bias]["step"] == 2
+
+
+def _round15_reject(pairs, entry="finish_step", *, mismatch=False):
+    from torch.testing._internal.distributed.multi_threaded_pg import ProcessLocalGroup
+
+    class Group(ProcessLocalGroup):
+        pg_name = "round15"
+        votes = gathers = 0
+
+        def allgather(self, *args, **kwargs):
+            self.gathers += 1
+            return super().allgather(*args, **kwargs)
+
+        def allreduce(self, tensors, opts):
+            self.votes += 1
+            self.local = tensors[0].clone()
+            result = super().allreduce(tensors, opts)
+            self.status = tensors[0].clone()
+            return result
+
+    x, prompt, y = _g79_batch(64, 1)[:3]
+
+    def run(rank, bridge, opt):
+        vote = bridge._group = Group(rank, 2)
+        weights = [(p, p.detach().clone()) for gp in opt.param_groups for p in gp["params"]]
+        with ExitStack() as stack:
+            step = stack.enter_context(patch.object(opt, "step", side_effect=AssertionError("step before consensus")))
+            if entry == "replay":
+                stack.enter_context(patch.object(bridge, "_can_capture", return_value=True))
+                stack.enter_context(patch.object(bridge, "_lookup_graph", return_value=g._GraphPlans(training=object())))
+                stack.enter_context(patch.object(bridge, "_training_signature", return_value=("replay",)))
+            with _ScalarReads() as trace, pytest.raises(ValueError, match="mismatch" if mismatch else "optimizer"):
+                if entry == "finish_step":
+                    bridge.finish_step(opt)
+                else:
+                    bridge.train_step(x, prompt, target_masks=y, optimizer=opt)
+            step.assert_not_called()
+        assert vote.votes == 1 and vote.gathers == int(entry != "replay")
+        if entry == "replay":
+            assert trace.reads == 1  # Only the existing DDP layout decision.
+            assert vote.status.shape == (9,) and vote.status.dtype == torch.int32
+            assert vote.status[2] == 0
+            assert vote.status[5] != -vote.status[6] or vote.status[7] != -vote.status[8]
+        else:
+            local, status = (v if entry == "finish_step" else v[2] for v in (vote.local, vote.status))
+            assert local == (2 if mismatch or rank == 0 else 0) and status == 2
+        assert all(torch.equal(p, before) for p, before in weights)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [pool.submit(run, rank, *pair) for rank, pair in enumerate(pairs)]
+        try:
+            for future in futures:
+                future.result(timeout=15)
+        except BaseException as error:
+            ProcessLocalGroup.exception_handle(error)
+            raise
+
+
+@pytest.mark.parametrize("entry", ["finish_step", "train_step", "replay"])
+@pytest.mark.parametrize("width,progress", [(8, .10), (128, .10), (128, .31)])
+def test_g82_round15_schedule_vote(muon, ablation_process_group, _round14_schedule, entry, width, progress):
+    with ExitStack() as stack:
+        pairs = []
+        for rank in range(2):
+            raw = _g79_cpu_student()
+            raw.backbone = torch.nn.Linear(128, width)
+            g.prepare_g65_student_for_ddp(raw, gdn2_l5_soft_occ_freeze=True, gdn2_l5_occ_freeze_lr_scale=7.)
+            bridge = stack.enter_context(g.install_g65_stage3_train_accel(
+                ProbeTeacher(), g.DDP(raw, static_graph=True), gdn2_l5_soft_occ_freeze=True))
+            opt = g.build_g65_ablation_muon_optimizer(raw, lr=.01, muon_lr=.03, backbone_lr_scale=.5,
+                                                      separate_backbone_groups=True, fused_adamw=False)
+            for gp in opt.param_groups:
+                gp["initial_lr"] = gp["base_lr"]
+            _round14_schedule(opt, progress, warmup_frac=.05, lr_schedule="wsd", freeze_backbone_frac=.2)
+            for gp in opt.param_groups:
+                if gp["is_backbone"]:
+                    assert gp["lr"] == (0. if progress == .10 else gp["base_lr"])
+                    if not rank:
+                        gp["lr"] = gp["base_lr"] * (1. if progress == .10 else .01)
+                if entry == "replay":
+                    for key in ("lr", "initial_lr", "base_lr"):
+                        gp[key] = torch.tensor(gp[key], dtype=torch.float64).as_subclass(_G82DeviceScalar)
+            for p in raw.backbone.parameters():
+                p.grad = torch.ones_like(p)
+            pairs.append((bridge, opt))
+        _round15_reject(pairs, entry, mismatch=True)
+
+
+@pytest.mark.parametrize("kind,fused,fault", [
+    ("sgd", True, "absent"), ("sgd", True, "empty"),
+    *((kind, fused, fault) for fused in (False, True) for kind, fault in (
+        ("sgd", "none"), ("sgd", "list"), ("adam", "list"), ("sgd", "momentum_buffer"),
+        ("adam", "exp_avg"), ("adam", "exp_avg_sq"))),
+    ("sgd", True, "momentum"), ("sgd", True, "weight_decay"), ("adam", True, "eps"),
+    ("adam", True, "weight_decay"), ("adam", False, "weight_decay"),
+])
+def test_g82_round15_state_and_option_vote(ablation_process_group, kind, fused, fault):
+    with ExitStack() as stack:
+        pairs = []
+        for rank in range(2):
+            raw = _g79_cpu_student()
+            bridge = stack.enter_context(g.install_g65_stage3_train_accel(
+                ProbeTeacher(), g.DDP(raw, static_graph=True)))
+            p = raw.gamma_in
+            params = [p, next(q for q in raw.parameters() if q is not p and q.shape == p.shape)]
+            opt = (torch.optim.SGD(params, lr=.01, momentum=.9, fused=fused) if kind == "sgd" else
+                   torch.optim.Adam(params, lr=.01, fused=fused))
+            for param in params:
+                param.grad = torch.ones_like(param)
+            opt.step()
+            if not rank:
+                if fault == "absent":
+                    del opt.state[p]
+                elif fault in ("none", "list", "empty"):
+                    opt.state[p] = {"none": None, "list": [], "empty": {}}[fault]
+                elif fault in ("momentum", "weight_decay", "eps"):
+                    group, = opt.param_groups
+                    group[fault] = torch.tensor(float(group[fault]), requires_grad=True)
+                else:
+                    opt.state[p][fault].fill_(-1. if fault == "exp_avg_sq" else math.nan)
+            pairs.append((bridge, opt))
+        _round15_reject(pairs)
+
+
+@pytest.mark.parametrize("kind", ["sgd", "adam", "adamw", "muon", "aux"])
+def test_g82_round15_native_scalars_and_mappings(muon, kind):
+    p = torch.nn.Parameter(torch.ones(4, 4))
+    if kind in ("muon", "aux"):
+        opt = muon.MuonWithAuxAdamW([dict(params=[p], use_muon=kind == "muon")])
+    else:
+        cls = {"sgd": torch.optim.SGD, "adam": torch.optim.Adam, "adamw": torch.optim.AdamW}[kind]
+        opt = cls([p], lr=.01)
+    group, = opt.param_groups
+
+    def check():
+        g._validate_optimizer_groups(opt, [group], g._OptimizerChecks())
+
+    with patch.object(opt, "state", []), pytest.raises(ValueError, match="state mapping"):
+        check()
+    for grad in (None, torch.ones_like(p)):
+        p.grad = grad
+        for invalid in (None, [], (), 0, "", set(), MappingProxyType({})):
+            with patch.dict(opt.state, {p: invalid}), pytest.raises(ValueError, match="mutable mapping"):
+                check()
+    names = ["weight_decay"]
+    if kind == "sgd":
+        names.extend(("momentum", "dampening"))
+    elif kind == "muon":
+        names.extend(("momentum", "nesterov_alpha", "rms_scale", "ns_steps", "mup_d_ref"))
+    else:
+        names.append("eps")
+    with torch.inference_mode():
+        inference = torch.tensor(.1)
+    for name in names:
+        for invalid in (Fraction(1, 2), Decimal(".5"), inference, torch.tensor(-.1)._neg_view(),
+                        torch.tensor(.1, requires_grad=True)):
+            with patch.dict(group, {name: invalid}), pytest.raises(ValueError):
+                check()
+    if kind in ("adam", "adamw"):
+        with patch.dict(group, fused=True, betas=(torch.tensor([.9]), torch.tensor([.99]))), pytest.raises(
+                ValueError, match="betas"):
+            check()
+    if kind == "adam":
+        with patch.dict(group, weight_decay=torch.tensor([0.])), pytest.raises(ValueError, match="weight_decay"):
+            check()
+    check()
+
+
+@pytest.mark.parametrize("kind,name,bad", [
+    ("sgd", "momentum_buffer", math.nan), ("adam", "exp_avg", math.nan), ("adam", "exp_avg_sq", -1.),
+    ("adamw", "max_exp_avg_sq", -1.), ("aux", "exp_avg_sq", -1.), ("muon", "momentum_buffer", math.inf),
+    ("muon", "momentum_buffer", 1.e100),
+])
+def test_g82_round15_device_moments(muon, kind, name, bad):
+    p = torch.nn.Parameter(torch.ones(4, 4))
+    p.grad = torch.ones_like(p)
+    if kind in ("muon", "aux"):
+        opt = muon.MuonWithAuxAdamW([dict(params=[p], use_muon=kind == "muon")], fused_adamw=False)
+    elif kind == "sgd":
+        opt = torch.optim.SGD([p], lr=.01, momentum=.9, fused=True)
+    else:
+        cls = torch.optim.Adam if kind == "adam" else torch.optim.AdamW
+        opt = cls([p], lr=.01, amsgrad=True, fused=True)
+    opt.step()
+    moment = opt.state[p][name]
+    if kind == "muon":
+        moment = moment.double()
+    moment = opt.state[p][name] = moment.as_subclass(_G82DeviceScalar)
+    for corrupt in (False, True):
+        if corrupt:
+            moment.fill_(bad)
+        checks = g._OptimizerChecks(graph=True)
+        with _ScalarReads() as trace:
+            g._validate_optimizer_groups(opt, opt.param_groups, checks)
+        assert trace.reads == 0 and bool(checks.bad) is corrupt
+    with pytest.raises(ValueError, match="numerical|nonfinite|range"):
+        g._validate_optimizer_groups(opt, opt.param_groups, g._OptimizerChecks())
+
+
+def test_g82_round15_consensus_signature():
+    def make(token):
+        p = torch.nn.Parameter(torch.ones(2))
+        opt = torch.optim.AdamW([p], lr=.125)
+        opt.param_groups[0].update(_g65_source_group_id=token, _g65_parent_rates={"lr": .125})
+        return opt
+
+    def signature(opt):
+        with _ScalarReads() as trace:
+            result = g._optimizer_consensus_signature(opt, device="cpu", valid=True, graph=True)
+        assert trace.reads == 0 and result.dtype == torch.int64 and result.shape == (3,)
+        assert result[0] == 1 and ((result[1:] >= 0) & (result[1:] < 1 << 30)).all()
+        return result
+
+    opt, other = make("left"), make("right")
+    group, = other.param_groups
+    group["lr"] = torch.tensor(.125, dtype=torch.float64).as_subclass(_G82DeviceScalar)
+    expected = signature(opt)
+    assert torch.equal(expected, signature(other))
+    group["lr"].data.fill_(math.nextafter(.125, 1.))
+    assert not torch.equal(expected, signature(other))
+    group["lr"].zero_()
+    opt.param_groups[0]["lr"] = -0.
+    expected = signature(opt)
+    assert torch.equal(expected, signature(other))
+    for fault in (dict(base_lr=0.), dict(_g65_parent_rates={"lr": .12}), dict(betas=(.8, .999)),
+                  dict(weight_decay=.7), dict(is_backbone=True), dict(fused=False)):
+        with patch.dict(group, fault):
+            assert not torch.equal(expected, signature(other))
+
+
+def test_g82_round15_origin_before_load_and_rebinding(muon):
+    model = torch.nn.Linear(16, 16)
+    kwargs = dict(lr=.01, new_module_lr_scale=2., new_module_param_ids={id(model.bias)})
+    opt = muon.build_muon_optimizer(model, **kwargs, backbone_lr_scale=.5)
+    checkpoint = opt.state_dict()
+    for group in checkpoint["param_groups"]:
+        group["_g65_backbone_lr_scale"] = 50.
+    # Simulate a destination created before instrumentation was installed.
+    del opt._g65_origin
+    opt.load_state_dict(checkpoint)
+    with pytest.raises(ValueError, match="backbone_lr_scale"):
+        g.bind_g65_ablation_optimizer(opt, backbone_lr_scale=50.)
+    assert not hasattr(opt, "_g65_bound_partition")
+    g.bind_g65_ablation_optimizer(opt, new_module_lr_scale=2.)
+    assert opt._g65_bound_backbone_lr_scale == .5 and opt._g65_require_new_stamp
+    assert all(gp["_g65_backbone_lr_scale"] == 50. for gp in opt.param_groups)
+    with pytest.raises(ValueError, match="backbone_lr_scale"):
+        g._validate_optimizer_groups(opt, opt.param_groups, g._OptimizerChecks())
+    opt.load_state_dict(muon.build_muon_optimizer(model, **kwargs, backbone_lr_scale=.5).state_dict())
+    g.bind_g65_ablation_optimizer(opt)
+    assert opt._g65_bound_new_module_lr_scale == 2.
+    assert all("new_module_lr_scale" not in gp for gp in opt.param_groups)
+
+
+def test_g82_round15_infer_backbone_zero_and_new_reference():
+    weight, peer = [torch.nn.Parameter(torch.ones(2)) for _ in range(2)]
+    groups = [dict(params=[weight], use_muon=False, lr=0.), dict(params=[peer], use_muon=False, lr=0.)]
+    ids = {id(weight)}
+    assert g._infer_backbone_scale(groups, (0., 0.), ids, set(), False) is None
+    with pytest.raises(ValueError, match="cannot infer"):
+        g._infer_backbone_scale(groups, (.01, 0.), ids, set(), False)
+    groups[1]["is_new_module"] = True
+    assert g._infer_backbone_scale(groups, (.005, .02), ids, set(), False, new_scale=2.) == .5
+    for rate in (0., .01):
+        groups[0]["lr"] = rate
+        valid = g._validate_backbone_groups(None, groups, groups[1:], g._OptimizerChecks(), backbone_ids=ids,
+                                             ablation_ids=set(), bound_respect=False, bound_backbone=None)
+        assert valid == (rate == 0.)
+
+
+def test_g82_round15_fused_sgd_active_subset():
+    a, b = [torch.nn.Parameter(torch.ones(2)) for _ in range(2)]
+    opt = torch.optim.SGD([a, b], lr=.01, momentum=.9, fused=True)
+    a.grad = torch.ones_like(a)
+    opt.step()
+    g._validate_optimizer_groups(opt, opt.param_groups, g._OptimizerChecks())
+    with pytest.raises(ValueError, match="all or none"):
+        g._validate_optimizer_groups(opt, opt.param_groups, g._OptimizerChecks(before_backward=True))
+    b.grad, a.grad = a.grad, None
+    g._validate_optimizer_groups(opt, opt.param_groups, g._OptimizerChecks())
+    opt.step()
+    a.grad = torch.ones_like(a)
+    g._validate_optimizer_groups(opt, opt.param_groups, g._OptimizerChecks())
+
+
+def _round16_signature(bridge, opt, *, before_backward=False):
+    with _ScalarReads() as trace:
+        result = g._optimizer_consensus_signature(
+            opt, device="cpu", valid=True, graph=True, before_backward=before_backward,
+            param_names=bridge._consensus_param_names())
+    assert trace.reads == 0
+    return result
+
+
+@pytest.mark.parametrize("path", ["g65", "native", "groups", "shared"])
+@pytest.mark.parametrize("swapped", [False, True])
+def test_g82_round16_parameter_assignment(muon, ablation_process_group, path, swapped):
+    with ExitStack() as stack:
+        pairs, norms = [], []
+        for rank in range(2):
+            raw, bridge = _round14_backbone_bridge(stack)
+            norm = raw.stem.s4_in.norm
+            norms.append(norm)
+            names = bridge._consensus_param_names()
+            for name, p in norm.named_parameters():
+                assert names[id(p)] == ("student", "stem.s4_in.norm." + name)
+                assert p.shape == (128,)
+                p.detach().fill_(1.)
+                p.grad = torch.ones_like(p)
+            new = norm.bias if swapped and rank else norm.weight
+            options = dict(lr=.01, new_module_lr_scale=2., new_module_param_ids={id(new)}, weight_decay=0.)
+            if path == "groups":
+                groups = g.build_g65_ablation_muon_param_groups(raw, **options)
+                opt = muon.MuonWithAuxAdamW(groups, lr=.01, fused_adamw=False)
+            else:
+                builder = g.build_g65_ablation_muon_optimizer if path == "g65" else muon.build_muon_optimizer
+                opt = builder(raw, **options, fused_adamw=False)
+            if path == "shared":
+                if not rank:
+                    checkpoint = opt.state_dict()
+                opt.load_state_dict(checkpoint)
+            pairs.append((bridge, opt))
+        assert torch.equal(*(_round16_signature(*pair, before_backward=True) for pair in pairs)) != swapped
+        if swapped:
+            _round15_reject(pairs, mismatch=True)
+        else:
+            _g82_finish_vote(pairs, reject=False)
+            for norm in norms:
+                torch.testing.assert_close(norm.weight, torch.full_like(norm.weight, .98))
+                torch.testing.assert_close(norm.bias, torch.full_like(norm.bias, .99))
+
+
+def test_g82_round16_consensus_activity_and_external_names():
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), _g79_cpu_student()) as bridge:
+        p = torch.nn.Parameter(torch.ones(2))
+        opt = torch.optim.AdamW([dict(params=[p], param_names=["external.a"])])
+        inactive = _round16_signature(bridge, opt)
+        active = _round16_signature(bridge, opt, before_backward=True)
+        assert not torch.equal(inactive, active)
+        p.grad = torch.ones_like(p)
+        assert torch.equal(active, _round16_signature(bridge, opt))
+        opt.param_groups[0]["param_names"] = ["external.b"]
+        assert not torch.equal(active, _round16_signature(bridge, opt))
+        opt.state[p]["step"] = torch.ones(2).as_subclass(_G82DeviceScalar)
+        _round16_signature(bridge, opt)
+
+
+def _round16_gate_optimizer(muon, raw, kind, fused):
+    if kind in ("native", "g65"):
+        builder = muon.build_muon_optimizer if kind == "native" else g.build_g65_ablation_muon_optimizer
+        return builder(raw, lr=.01, fused_adamw=fused)
+    groups = g.build_g65_ablation_adamw_param_groups(raw, lr=.01)
+    if kind == "sgd":
+        return torch.optim.SGD(groups, momentum=.9, fused=fused)
+    cls = torch.optim.Adam if kind == "adam" else torch.optim.AdamW
+    return cls(groups, fused=fused)
+
+
+@pytest.mark.parametrize("kind", ["adamw", "sgd", "native", "g65"])
+@pytest.mark.parametrize("fault", ["missing", "empty", "clean", "lazy", "lazy_empty", "counter_or_buffer"])
+def test_g82_round16_freeze_checkpoint_state(muon, ablation_process_group, kind, fault):
+    with ExitStack() as stack:
+        pairs, gates = [], []
+        for rank in range(2):
+            raw, bridge = _round14_backbone_bridge(stack)
+            opt = _round16_gate_optimizer(muon, raw, kind, True)
+            params = [raw.get_parameter(name) for name in g._ABLATION_KEYS[1:]]
+            gates.append(params)
+            for p in params:
+                p.grad = torch.ones_like(p)
+            opt.step()
+            saved = opt.state_dict()
+            assert len(saved["state"]) == 2
+            if fault == "lazy" or (not rank and fault == "missing"):
+                saved["state"].clear()
+            elif fault == "lazy_empty" or (not rank and fault == "empty"):
+                for state in saved["state"].values():
+                    state.clear()
+            elif not rank and fault == "counter_or_buffer":
+                if kind == "sgd":
+                    for state in saved["state"].values():
+                        del state["momentum_buffer"]
+                else:
+                    state = next(iter(saved["state"].values()))
+                    assert state["step"] == 1
+                    state["step"].fill_(2)
+            opt.load_state_dict(saved)
+            for p in params:
+                p.grad.neg_()
+            pairs.append((bridge, opt))
+        reject = fault in ("missing", "empty", "counter_or_buffer")
+        assert torch.equal(*(_round16_signature(*pair) for pair in pairs)) != reject
+        if reject:
+            _round15_reject(pairs, mismatch=True)
+        else:
+            before = [p.detach().clone() for p in gates[0]]
+            _g82_finish_vote(pairs, reject=False)
+            for a, b, old in zip(*gates, before, strict=True):
+                assert torch.equal(a, b) and not torch.equal(a, old)
+
+
+def test_g82_round16_device_counters_no_scalar_reads():
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), _g79_cpu_student()) as bridge:
+        p = g._raw(bridge.student).gamma_in
+        p.grad = torch.ones_like(p)
+        opt = torch.optim.AdamW([p], fused=True)
+        opt.step()
+        initial = _round16_signature(bridge, opt)
+        step = opt.state[p]["step"] = opt.state[p]["step"].as_subclass(_G82DeviceScalar)
+        for value in (1, 2):
+            step.fill_(value)
+            with _ScalarReads() as trace:
+                bridge._check_optimizer_ablation_scales(opt, g._OptimizerChecks(graph=True))
+                current = _round16_signature(bridge, opt)
+            assert trace.reads == 0 and torch.equal(initial, current) == (value == 1)
+
+
+@pytest.mark.parametrize("kind", ["sgd", "adam", "adamw", "native", "g65"])
+@pytest.mark.parametrize("fused", [False, True])
+@pytest.mark.parametrize("factory", ["plain", None, list, int, "readonly"])
+def test_g82_round16_state_container_vote(muon, ablation_process_group, kind, fused, factory):
+    from collections import defaultdict
+
+    with ExitStack() as stack:
+        pairs = []
+        for rank in range(2):
+            raw, bridge = _round14_backbone_bridge(stack)
+            opt = _round16_gate_optimizer(muon, raw, kind, fused)
+            if not rank:
+                opt.state = ({} if factory == "plain" else MappingProxyType({}) if factory == "readonly"
+                             else defaultdict(factory))
+                with pytest.raises(ValueError, match="state mapping|defaultdict"):
+                    bridge._check_optimizer_ablation_scales(opt, g._OptimizerChecks(before_backward=True))
+            for name in g._ABLATION_KEYS[1:]:
+                p = raw.get_parameter(name)
+                p.grad = torch.ones_like(p)
+            pairs.append((bridge, opt))
+        _round15_reject(pairs)
+        assert all(not opt.state for _, opt in pairs)
+
+
+@pytest.mark.parametrize("cls", [torch.optim.Adam, torch.optim.AdamW])
+@pytest.mark.parametrize("foreach", [False, True])
+@pytest.mark.parametrize("name,bad", [(name, value) for name in ("exp_avg_sq", "max_exp_avg_sq")
+                                      for value in (-1+0j, 1-1j)] + [("exp_avg", complex(1, math.inf)), (None, None)])
+def test_g82_round16_complex_moments(ablation_process_group, cls, foreach, name, bad):
+    with ExitStack() as stack:
+        pairs, params = [], []
+        for rank in range(2):
+            raw = _g79_cpu_student()
+            p = raw.complex_probe = torch.nn.Parameter(torch.ones(128, dtype=torch.complex64))
+            bridge = stack.enter_context(g.install_g65_stage3_train_accel(
+                ProbeTeacher(), g.DDP(raw, static_graph=True)))
+            opt = cls([p], lr=.01, foreach=foreach, amsgrad=name == "max_exp_avg_sq")
+            p.grad = torch.full_like(p, 1+1j)
+            opt.step()
+            saved = opt.state_dict()
+            if name and not rank:
+                saved["state"][0][name].fill_(bad)
+            opt.load_state_dict(saved)
+            key = name or "exp_avg_sq"
+            moment = opt.state[p][key]
+            view = torch.empty((128, 2), dtype=p.dtype)[:, 0].copy_(moment)
+            assert not view.is_contiguous()
+            checks = g._OptimizerChecks(graph=True)
+            with patch.dict(opt.state[p], {key: view.as_subclass(_G82DeviceScalar)}), _ScalarReads() as trace:
+                g._validate_optimizer_groups(opt, opt.param_groups, checks)
+            assert trace.reads == 0 and bool(checks.bad) == bool(name and not rank)
+            pairs.append((bridge, opt))
+            params.append(p)
+        if name:
+            _round15_reject(pairs)
+        else:
+            before = params[0].detach().clone()
+            _g82_finish_vote(pairs, reject=False)
+            assert torch.equal(*params) and torch.isfinite(params[0]).all() and not torch.equal(params[0], before)
+
+
+def _round16_both_reject(pairs):
+    from torch.testing._internal.distributed.multi_threaded_pg import ProcessLocalGroup
+
+    class Group(ProcessLocalGroup):
+        pg_name = "round16"
+
+        def allreduce(self, tensors, opts):
+            self.local = int(tensors[0])
+            result = super().allreduce(tensors, opts)
+            self.status = int(tensors[0])
+            return result
+
+    def run(rank, bridge, opt):
+        vote = bridge._group = Group(rank, 2)
+        before = _optimizer_bits(opt)
+        with patch.object(opt, "step", side_effect=AssertionError("unexpected step")) as step:
+            with pytest.raises(ValueError, match="stale freeze"):
+                bridge.finish_step(opt)
+            step.assert_not_called()
+        assert vote.local == vote.status == 2
+        _assert_optimizer_bits(opt, before)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = [pool.submit(run, rank, *pair) for rank, pair in enumerate(pairs)]
+        try:
+            for result in results:
+                result.result(timeout=15)
+        except BaseException as error:
+            ProcessLocalGroup.exception_handle(error)
+            raise
+
+
+@pytest.mark.parametrize("path", ["clean", "auto", "before", "after", "conflict", "explicit"])
+def test_g82_round16_native_new_multiplier(muon, ablation_process_group, path):
+    with ExitStack() as stack:
+        pairs, gates = [], []
+        for _ in range(2):
+            raw, bridge = _round14_backbone_bridge(stack)
+            params = [raw.get_parameter(name) for name in g._ABLATION_KEYS[1:]]
+            ids = {id(p) for p in (*params, raw.adj_corr_in.mlp[0].weight)}
+
+            def make(scale):
+                return muon.build_muon_optimizer(raw, lr=.01, new_module_param_ids=ids,
+                                                 new_module_lr_scale=scale, fused_adamw=False)
+
+            opt = make(2.)
+            if path in ("before", "conflict"):
+                g.bind_g65_ablation_optimizer(opt)
+            elif path == "explicit":
+                g.bind_g65_ablation_optimizer(opt, new_module_lr_scale=2.)
+            opt.load_state_dict(make(2. if path == "clean" else 50.).state_dict())
+            if path == "after":
+                g.bind_g65_ablation_optimizer(opt)
+            if path == "conflict":
+                with pytest.raises(ValueError, match="conflicting optimizer new_module_lr_scale"):
+                    g.bind_g65_ablation_optimizer(opt, new_module_lr_scale=50.)
+                assert opt._g65_bound_new_module_lr_scale is None
+            assert opt._g65_origin["native_new_module_lr_scale"] == 2.
+            for p in params:
+                p.grad = torch.ones_like(p)
+                gates.append((p, p.detach().clone()))
+            pairs.append((bridge, opt))
+        if path == "clean":
+            _g82_finish_vote(pairs, reject=False)
+            for p, old in gates:
+                torch.testing.assert_close(p, old - .14)
+        else:
+            _round16_both_reject(pairs)
+
+
+@pytest.mark.parametrize("ordinary", [False, True])
+def test_g82_round16_native_other_peer_roles(muon, ordinary):
+    raw = _g79_cpu_student()
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), raw, gdn2_l5_soft_occ_freeze=True,
+                                          gdn2_l5_occ_freeze_lr_scale=7.) as bridge:
+        ids = ({id(raw.adj_corr_in.mlp[0].weight)} if ordinary else
+               {id(raw.gamma_in), *(id(raw.get_parameter(name)) for name in g._ABLATION_KEYS[1:])})
+
+        def make(scale):
+            return muon.build_muon_optimizer(raw, lr=.01, new_module_param_ids=ids, new_module_lr_scale=scale)
+
+        opt = make(2.)
+        bridge._check_optimizer_ablation_scales(opt)
+        opt.load_state_dict(make(50.).state_dict())
+        with pytest.raises(ValueError, match="stale freeze"):
+            bridge._check_optimizer_ablation_scales(opt)
+
+
+def test_g82_round16_no_stale_group_identity(muon):
+    model = torch.nn.Module()
+    model.backbone = torch.nn.Linear(16, 16, bias=False)
+    assert not hasattr(g, "_MUON_BUILDS")
+    for _ in range(1000):
+        old, = muon.build_muon_param_groups(model, lr=.01, backbone_lr_scale=50.)
+        address = id(old)
+        del old
+        # Exercise every allocation, including any recycled addresses. Reuse
+        # across dict subclasses and dict is allocator dependent.
+        fresh = dict(params=[model.backbone.weight], use_muon=True, is_backbone=True, lr=.005, base_lr=.005)
+        opt = muon.MuonWithAuxAdamW([fresh])
+        assert opt._g65_origin["backbone_lr_scale"] is None, (address, id(fresh))
+        g.bind_g65_ablation_optimizer(opt, backbone_lr_scale=.5)
+        assert opt._g65_bound_backbone_lr_scale == .5
+
+
+def test_g82_round16_build_token_and_serialization(muon):
+    model = torch.nn.Linear(32, 32)
+    options = dict(lr=.01, backbone_lr_scale=.5, respect_param_lr_scale=True, new_module_lr_scale=2.)
+    groups = muon.build_muon_param_groups(model, **options)
+    other = muon.build_muon_param_groups(model, **options)
+    assert len(groups) == 2
+    for group in groups:
+        assert isinstance(group, dict) and isinstance(group["params"], list)
+        assert "_g65_build_meta" not in group
+        for value in (group, group["params"]):
+            assert value.copy()._g65_build_meta is copy.copy(value)._g65_build_meta
+        for plain in (copy.deepcopy(group), pickle.loads(pickle.dumps(group))):
+            assert type(plain) is dict and type(plain["params"]) is list and plain.keys() == group.keys()
+    mixed = [groups[0].copy(), other[1].copy()]
+    changed = [dict(group) for group in groups]
+    changed[0]["base_lr"] = .5
+    for invalid in (mixed, changed):
+        opt = muon.MuonWithAuxAdamW(params=iter(invalid))
+        assert opt._g65_origin["backbone_lr_scale"] is opt._g65_origin["native_new_module_lr_scale"] is None
+    opt = muon.MuonWithAuxAdamW(params=(copy.copy(group) for group in groups))
+    assert opt._g65_origin["backbone_lr_scale"] == .5 and opt._g65_origin["respect_param_lr_scale"]
+    assert opt._g65_origin["native_new_module_lr_scale"] == 2.
+    for group in opt.state_dict()["param_groups"]:
+        assert type(group) is dict and type(group["params"]) is list and not any(k.startswith("_g65") for k in group)
+
+
+def _round16_missing_matrix_options(muon, raw):
+    ids = {id(p) for gp in muon.build_muon_param_groups(raw) if gp["use_muon"]
+           for p in gp["params"] if p is not raw.backbone.weight}
+    assert ids
+    return dict(lr=.01, muon_lr=.03, separate_backbone_groups=True, backbone_lr_scale=1.,
+                new_module_lr_scale=2., new_module_param_ids=ids)
+
+
+@pytest.mark.parametrize("path", ["original", "copy", "dict", "unpack"])
+def test_g82_round16_group_lifetime(muon, path):
+    raw = _g79_cpu_student()
+    raw.backbone = torch.nn.Linear(128, 128)
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), raw, gdn2_l5_soft_occ_freeze=True,
+                                          gdn2_l5_occ_freeze_lr_scale=7.) as bridge:
+        options = _round16_missing_matrix_options(muon, raw)
+        groups = muon.build_muon_param_groups(raw, **options)
+        sibling = torch.nn.Linear(16, 16)
+        for _ in range(300):
+            muon.build_muon_param_groups(sibling, backbone_lr_scale=50.)
+        if path == "copy":
+            groups = [group.copy() for group in groups]
+        elif path == "dict":
+            groups = [dict(group) for group in groups]
+        elif path == "unpack":
+            groups = [{**group} for group in groups]
+        opt = muon.MuonWithAuxAdamW(iter(groups), lr=.01, fused_adamw=False)
+        assert tuple(opt._g65_origin[k] for k in ("backbone_lr_scale", "respect_param_lr_scale",
+                                                   "native_new_module_lr_scale")) == (1., False, 2.)
+        raw.backbone.bias.grad = torch.ones_like(raw.backbone.bias)
+        bridge.finish_step(opt)
+        assert opt.state[raw.backbone.bias]["step"] == 1
+
+
+@pytest.mark.parametrize("groups", [False, True])
+@pytest.mark.parametrize("path", ["direct", "before", "after", "implicit", "corrupt_rate", "corrupt_stamp"])
+def test_g82_round16_native_unstamped_restore(muon, ablation_process_group, groups, path):
+    with ExitStack() as stack:
+        pairs, backbones = [], []
+        for _ in range(2):
+            raw, bridge = _round14_backbone_bridge(stack)
+            options = _round16_missing_matrix_options(muon, raw)
+
+            def make():
+                if groups:
+                    built = muon.build_muon_param_groups(raw, **options)
+                    return muon.MuonWithAuxAdamW(built, lr=.01, fused_adamw=False)
+                return muon.build_muon_optimizer(raw, **options, fused_adamw=False)
+
+            opt = make()
+            saved = make().state_dict()
+            assert all("new_module_lr_scale" not in gp for gp in saved["param_groups"])
+            if path == "implicit":
+                g.bind_g65_ablation_optimizer(opt)
+            elif path == "before" or path.startswith("corrupt"):
+                g.bind_g65_ablation_optimizer(opt, new_module_lr_scale=2.)
+                assert not opt._g65_require_new_stamp
+                assert all(gp["new_module_lr_scale"] == 2. for gp in opt.param_groups if gp["is_new_module"])
+            for gp in saved["param_groups"]:
+                if gp["is_new_module"]:
+                    if path == "corrupt_stamp":
+                        gp["new_module_lr_scale"] = 50.
+                    elif path == "corrupt_rate":
+                        gp.update(lr=1.5, base_lr=1.5)
+            opt.load_state_dict(saved)
+            if path == "after":
+                g.bind_g65_ablation_optimizer(opt, new_module_lr_scale=2.)
+            for p in raw.backbone.parameters():
+                p.grad = torch.ones_like(p)
+                backbones.append((p, p.detach().clone()))
+            pairs.append((bridge, opt))
+        if path.startswith("corrupt"):
+            _round16_both_reject(pairs)
+        else:
+            _g82_finish_vote(pairs, reject=False)
+            for p, old in backbones:
+                assert torch.count_nonzero(p - old) == p.numel()
+
+
+@pytest.mark.parametrize("family", ["aux", "bound_aux", "all", "bound_all", "aux_and_matrix", "gamma"])
+@pytest.mark.parametrize("corrupt", [False, True])
+def test_g82_round17_native_new_rates(muon, ablation_process_group, family, corrupt):
+    with ExitStack() as stack:
+        pairs, updates = [], []
+        for _ in range(2):
+            raw, bridge = _round14_backbone_bridge(stack)
+            groups = muon.build_muon_param_groups(raw)
+            ids = {id(p) for gp in groups if not gp["use_muon"] or family.endswith("all") for p in gp["params"]}
+            if family == "aux_and_matrix":
+                ids.add(id(raw.adj_corr_in.mlp[0].weight))
+            elif family == "gamma":
+                ids = {id(raw.gamma_in)}
+
+            def make(scale):
+                return muon.build_muon_optimizer(raw, lr=.01, muon_lr=.03, weight_decay=0., fused_adamw=False,
+                                                 new_module_param_ids=ids, new_module_lr_scale=scale)
+
+            opt = make(2.)
+            if family.startswith("bound_"):
+                g.bind_g65_ablation_optimizer(opt, new_module_lr_scale=2.)
+            opt.load_state_dict(make(50. if corrupt else 2.).state_dict())
+            assert opt._g65_origin["native_new_module_lr_scale"] == 2.
+            for p in [raw.gamma_in, *(raw.get_parameter(k) for k in g._ABLATION_KEYS[1:])]:
+                p.grad = torch.ones_like(p)
+                delta = .02 if p is raw.gamma_in else .07 if family == "gamma" else .14
+                updates.append((p, p.detach().clone() - delta))
+            with ExitStack() as replay:
+                for gp in opt.param_groups:
+                    replay.enter_context(patch.dict(gp, {
+                        k: torch.tensor(gp[k]).as_subclass(_G82DeviceScalar) for k in ("lr", "base_lr")}))
+                checks = g._OptimizerChecks(graph=True)
+                with _ScalarReads() as trace:
+                    bridge._check_optimizer_ablation_scales(opt, checks)
+                    _round16_signature(bridge, opt)
+                assert trace.reads == 0 and bool(checks.bad) == corrupt
+            pairs.append((bridge, opt))
+        if corrupt:
+            _round16_both_reject(pairs)
+        else:
+            _g82_finish_vote(pairs, reject=False)
+            for p, expected in updates:
+                torch.testing.assert_close(p, expected)
+
+
+@pytest.mark.parametrize("schedule", ["decay", "pause", "base_lr", "initial_lr", "above_peak", "zero_base",
+                                      "no_base", "no_base_above_peak", "skew"])
+def test_g82_round17_all_new_schedule(muon, schedule):
+    raw = _g79_cpu_student()
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), raw, gdn2_l5_soft_occ_freeze=True,
+                                          gdn2_l5_occ_freeze_lr_scale=7.) as bridge:
+        opt = muon.build_muon_optimizer(raw, lr=.01, muon_lr=.03, new_module_lr_scale=2.,
+                                        new_module_param_ids={id(p) for p in raw.parameters()})
+        for gp in opt.param_groups:
+            assert gp["is_new_module"]
+            peak = gp["base_lr"]
+            gp.update(initial_lr=peak, lr=peak * .5)
+            if schedule == "pause":
+                gp.update(lr=0., base_lr=0.)
+            elif schedule in ("base_lr", "initial_lr"):
+                gp[schedule] *= 25.
+            elif schedule == "zero_base":
+                gp["base_lr"] = 0.
+            elif schedule == "skew" and gp["use_muon"]:
+                gp["lr"] = peak * .25
+            if schedule.startswith("no_base"):
+                del gp["base_lr"]
+            if schedule.endswith("above_peak"):
+                gp["lr"] = peak * 1.1
+        bad = schedule not in ("decay", "pause", "no_base")
+        if bad:
+            with pytest.raises(ValueError, match="stale freeze"):
+                bridge._check_optimizer_ablation_scales(opt)
+        else:
+            bridge._check_optimizer_ablation_scales(opt)
+        for gp in opt.param_groups:
+            for key in ("lr", "base_lr", "initial_lr"):
+                if key in gp:
+                    gp[key] = torch.tensor(gp[key]).as_subclass(_G82DeviceScalar)
+        checks = g._OptimizerChecks(graph=True)
+        with _ScalarReads() as trace:
+            bridge._check_optimizer_ablation_scales(opt, checks)
+        assert trace.reads == 0 and bool(checks.bad) == bad
+
+
+@pytest.mark.parametrize("family", ["aux", "matrix"])
+def test_g82_round17_cross_family_schedule_without_ablation(muon, family):
+    raw = _g79_cpu_student()
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), raw) as bridge:
+        ids = {id(p) for gp in muon.build_muon_param_groups(raw) if gp["use_muon"] == (family == "matrix")
+               for p in gp["params"]}
+        opt = muon.build_muon_optimizer(raw, lr=.01, muon_lr=.03, new_module_lr_scale=2.,
+                                        new_module_param_ids=ids)
+        for gp in opt.param_groups:
+            gp.update(initial_lr=gp["lr"], lr=gp["lr"] * .25, base_lr=gp["lr"] * .5)
+        bridge._check_optimizer_ablation_scales(opt)
+        for gp in opt.param_groups:
+            gp.update(lr=0., base_lr=0.)
+        bridge._check_optimizer_ablation_scales(opt)
+        for gp in opt.param_groups:
+            if gp["is_new_module"]:
+                gp["initial_lr"] *= 25.
+        with pytest.raises(ValueError, match="lr_scale"):
+            bridge._check_optimizer_ablation_scales(opt)
+
+
+@pytest.mark.parametrize("method", ["fresh_dict", "copy", "dict", "unpack"])
+@pytest.mark.parametrize("missing_matrix", [False, True])
+@pytest.mark.parametrize("corrupt", [False, True])
+def test_g82_round17_consumed_groups(muon, ablation_process_group, method, missing_matrix, corrupt):
+    with ExitStack() as stack:
+        pairs, updates = [], []
+        for _ in range(2):
+            raw, bridge = _round14_backbone_bridge(stack)
+            gates = [raw.get_parameter(k) for k in g._ABLATION_KEYS[1:]]
+            options = _round16_missing_matrix_options(muon, raw)
+            if not missing_matrix:
+                options.update(new_module_param_ids={id(p) for p in (*gates, raw.adj_corr_in.mlp[0].weight)},
+                               backbone_lr_scale=.5, respect_param_lr_scale=True)
+            groups = muon.build_muon_param_groups(raw, **options)
+            fresh = [dict(gp) for gp in groups]
+            first = muon.MuonWithAuxAdamW(groups, lr=.01, fused_adamw=False)
+            if method == "copy":
+                copied = [gp.copy() for gp in groups]
+            elif method == "dict":
+                copied = [dict(gp) for gp in groups]
+            elif method == "unpack":
+                copied = [{**gp} for gp in groups]
+            else:
+                copied = fresh
+            opt = muon.MuonWithAuxAdamW(copied, lr=.01, fused_adamw=False)
+            for candidate in (first, opt):
+                origin = candidate._g65_origin
+                assert (origin["backbone_lr_scale"], origin["respect_param_lr_scale"],
+                        origin["native_new_module_lr_scale"]) == (options["backbone_lr_scale"],
+                                                                 options.get("respect_param_lr_scale", False), 2.)
+                for saved, gp in zip(candidate.state_dict()["param_groups"], candidate.param_groups, strict=True):
+                    assert type(saved) is dict and type(saved["params"]) is list
+                    assert saved.keys() == gp.keys() and not any(k.startswith("_g65") for k in saved)
+            options["new_module_lr_scale"] = 50. if corrupt else 2.
+            opt.load_state_dict(muon.build_muon_optimizer(raw, **options, fused_adamw=False).state_dict())
+            for p in raw.backbone.parameters() if missing_matrix else gates:
+                p.grad = torch.ones_like(p)
+                updates.append((p, p.detach().clone()))
+            pairs.append((bridge, opt))
+        if corrupt:
+            _round16_both_reject(pairs)
+        else:
+            _g82_finish_vote(pairs, reject=False)
+            for p, old in updates:
+                if missing_matrix:
+                    assert torch.count_nonzero(p - old) == p.numel()
+                else:
+                    torch.testing.assert_close(p, old - .14)
+
+
+@pytest.mark.parametrize("kind", ["sgd", "adam", "adamw", "native", "g65"])
+@pytest.mark.parametrize("fused", [False, True])
+def test_g82_round17_shared_empty_state(muon, ablation_process_group, kind, fused):
+    with ExitStack() as stack:
+        pairs = []
+        for rank in range(2):
+            raw, bridge = _round14_backbone_bridge(stack)
+            opt = _round16_gate_optimizer(muon, raw, kind, fused)
+            params = [raw.get_parameter(k) for k in g._ABLATION_KEYS[1:]]
+            for p, sign in zip(params, (1., -1.), strict=True):
+                p.detach().fill_(1.)
+                p.grad = torch.full_like(p, sign)
+            opt.state.update({p: {} for p in params} if rank else dict.fromkeys(params, {}))
+            if not rank:
+                with pytest.raises(ValueError, match="shared optimizer parameter state"):
+                    bridge._check_optimizer_ablation_scales(opt, g._OptimizerChecks(before_backward=True))
+            pairs.append((bridge, opt))
+        assert torch.equal(*(_round16_signature(*pair) for pair in pairs))
+        _round15_reject(pairs)
+        for _, opt in pairs:
+            assert len(opt.state) == 2 and not any(opt.state.values())
+
+
+@pytest.mark.parametrize("active", [0, 1, 2])
+def test_g82_round17_shared_state_across_groups(active):
+    params = [torch.nn.Parameter(torch.ones(2)) for _ in range(2)]
+    opt = torch.optim.AdamW([dict(params=[p]) for p in params])
+    for p in params[:active]:
+        p.grad = torch.ones_like(p)
+    opt.state = dict.fromkeys(params, {})
+    checks = g._OptimizerChecks()
+    with pytest.raises(ValueError, match="shared optimizer parameter state"):
+        g._validate_optimizer_groups(opt, opt.param_groups, checks)
+    opt.load_state_dict(opt.state_dict())
+    assert opt.state[params[0]] is not opt.state[params[1]]
+    g._validate_optimizer_groups(opt, opt.param_groups, checks)
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("fields", [(), ("exp_avg_sq",), ("max_exp_avg_sq",), ("exp_avg_sq", "max_exp_avg_sq")])
+def test_g82_round17_adamw_live_second_moments(ablation_process_group, dtype, fields):
+    with ExitStack() as stack:
+        pairs, gates = [], []
+        for rank in range(2):
+            raw, bridge = _round14_backbone_bridge(stack)
+            groups = g.build_g65_ablation_adamw_param_groups(raw, lr=.01)
+            opt = torch.optim.AdamW(groups, foreach=False, fused=False, amsgrad="max_exp_avg_sq" in fields)
+            params = [raw.get_parameter(k) for k in g._ABLATION_KEYS[1:]]
+            for p in params:
+                assert p.dtype == torch.float32
+                p.detach().fill_(1.)
+                p.grad = torch.zeros_like(p)
+            opt.step()
+            for p in params:
+                p.grad.fill_(1e-4)
+                if not rank:
+                    for key in fields:
+                        opt.state[p][key] = opt.state[p][key].to(dtype)
+                gates.append((p, opt.state[p]["step"]))
+            if fields and not rank:
+                with pytest.raises(ValueError, match="invalid optimizer state " + fields[0]):
+                    bridge._check_optimizer_ablation_scales(opt, g._OptimizerChecks(graph=True))
+            pairs.append((bridge, opt))
+        assert torch.equal(*(_round16_signature(*pair) for pair in pairs))
+        if fields:
+            _round15_reject(pairs)
+        else:
+            _g82_finish_vote(pairs, reject=False)
+        for p, step in gates:
+            assert torch.isfinite(p).all() and step == (1 if fields else 2)
+            torch.testing.assert_close(p, torch.full_like(p, 1. if fields else .9479178))
+
+
+@pytest.mark.parametrize("cls", [torch.optim.Adam, torch.optim.AdamW])
+@pytest.mark.parametrize("counter", [1, 2**53, 2**63 - 3])
+def test_g82_round17_restored_integer_step(ablation_process_group, cls, counter):
+    with ExitStack() as stack:
+        pairs, steps = [], []
+        for rank in range(2):
+            raw, bridge = _round14_backbone_bridge(stack)
+            opt = cls(g.build_g65_ablation_adamw_param_groups(raw, lr=.01), foreach=False, fused=False)
+            p = raw.get_parameter(g._ABLATION_KEYS[1])
+            p.grad = torch.ones_like(p)
+            opt.step()
+            saved = opt.state_dict()
+            state, = saved["state"].values()
+            state["step"] = torch.tensor(counter + rank, dtype=torch.int64)
+            opt.load_state_dict(saved)
+            step = opt.state[p]["step"]
+            assert step.dtype == torch.int64 and step == counter + rank
+            steps.append(step)
+            # Bind the partition before comparing eager and replay signatures.
+            bridge._check_optimizer_ablation_scales(opt)
+            expected = _round16_signature(bridge, opt)
+            with patch.dict(opt.state[p], step=step.as_subclass(_G82DeviceScalar)):
+                checks = g._OptimizerChecks(graph=True)
+                with _ScalarReads() as trace:
+                    bridge._check_optimizer_ablation_scales(opt, checks)
+                    replay = _round16_signature(bridge, opt)
+                assert trace.reads == 0 and not bool(checks.bad)
+                assert torch.equal(expected, replay)
+            pairs.append((bridge, opt))
+        assert not torch.equal(*(_round16_signature(*pair) for pair in pairs))
+        _round15_reject(pairs, mismatch=True)
+        assert all(step == counter + rank for rank, step in enumerate(steps))
+
+
+def test_g82_round17_signed_zero_signature():
+    opt = torch.optim.AdamW([torch.nn.Parameter(torch.ones(2))])
+    signatures = []
+    for value in (-0., 0., torch.tensor(-0.), torch.tensor(0.)):
+        opt.param_groups[0]["lr"] = value.as_subclass(_G82DeviceScalar) if torch.is_tensor(value) else value
+        with _ScalarReads() as trace:
+            signatures.append(g._optimizer_consensus_signature(opt, device="cpu", valid=True, graph=True))
+        assert trace.reads == 0
+    assert all(torch.equal(signatures[0], sig) for sig in signatures[1:])
+
+
+@pytest.mark.parametrize("lr,muon_lr,family", [
+    (.01, 0., "aux"), (.01, 0., "mixed"), (.01, 0., "all"),
+    (0., 0., "aux"), (0., 0., "all"), (0., .03, "aux"), (0., .03, "all")])
+@pytest.mark.parametrize("bound", [False, True])
+@pytest.mark.parametrize("corrupt", [False, True])
+def test_g82_round18_zero_schedule(muon, ablation_process_group, lr, muon_lr, family, bound, corrupt):
+    with ExitStack() as stack:
+        pairs, updates = [], []
+        for _ in range(2):
+            raw, bridge = _round14_backbone_bridge(stack)
+            ids = {id(p) for gp in muon.build_muon_param_groups(raw) if family == "all" or not gp["use_muon"]
+                   for p in gp["params"]}
+            if family == "mixed":
+                ids.add(id(raw.adj_corr_in.mlp[0].weight))
+
+            def make(aux, matrix, scale):
+                return muon.build_muon_optimizer(raw, lr=aux, muon_lr=matrix, new_module_param_ids=ids,
+                                                 new_module_lr_scale=scale, weight_decay=0., fused_adamw=False)
+
+            opt = make(lr, muon_lr, 2.)
+            if bound:
+                g.bind_g65_ablation_optimizer(opt, new_module_lr_scale=2.)
+            source = make(.01, 0. if lr else .03, 50.) if corrupt else make(lr, muon_lr, 2.)
+            opt.load_state_dict(source.state_dict())
+            for p in (raw.gamma_in, *(raw.get_parameter(k) for k in g._ABLATION_KEYS[1:])):
+                p.grad = torch.ones_like(p)
+                updates.append((p, p.detach().clone() - lr * (2. if p is raw.gamma_in else 14.)))
+            with ExitStack() as replay:
+                for gp in opt.param_groups:
+                    replay.enter_context(patch.dict(gp, {
+                        k: torch.tensor(gp.get(k, gp["base_lr"])).as_subclass(_G82DeviceScalar)
+                        for k in ("lr", "base_lr", "initial_lr")}))
+                checks = g._OptimizerChecks(graph=True)
+                with _ScalarReads() as trace:
+                    bridge._check_optimizer_ablation_scales(opt, checks)
+                    _round16_signature(bridge, opt)
+                assert trace.reads == 0 and bool(checks.bad) == corrupt
+            pairs.append((bridge, opt))
+        if corrupt:
+            _round16_both_reject(pairs)
+        else:
+            _g82_finish_vote(pairs, reject=False)
+            for p, expected in updates:
+                torch.testing.assert_close(p, expected)
+
+
+@pytest.mark.parametrize("freeze", [False, True])
+@pytest.mark.parametrize("selection", ["bias", "eight"])
+@pytest.mark.parametrize("builder,fault", [
+    ("native", "clean"), ("native", "scale"), ("bound", "scale"), ("bound", "all_aux"),
+    ("g65", "clean"), ("g65", "scale"), ("g65", "rates"), ("g65", "missing"), ("g65", "stamp")])
+def test_g82_round18_pos_linear(muon, ablation_process_group, freeze, selection, builder, fault):
+    with ExitStack() as stack:
+        pairs, updates = [], []
+        for _ in range(2):
+            if freeze:
+                raw, bridge = _round14_backbone_bridge(stack)
+            else:
+                raw = _g79_cpu_student()
+                bridge = stack.enter_context(g.install_g65_stage3_train_accel(
+                    ProbeTeacher(), g.DDP(raw, static_graph=True)))
+            pos = [p for name, p in raw.named_parameters() if ".pos_linear." in name]
+            assert len(pos) == 8
+            if selection == "bias":
+                pos = [raw.blocks[0].mixer.kernel_gen.pos_linear.bias]
+            ids = {id(p) for p in pos}
+            if fault == "all_aux":
+                ids.update(id(p) for gp in muon.build_muon_param_groups(raw) if not gp["use_muon"]
+                           for p in gp["params"])
+
+            def make(scale):
+                build = g.build_g65_ablation_muon_optimizer if builder == "g65" else muon.build_muon_optimizer
+                return build(raw, lr=.01, muon_lr=.03, new_module_param_ids=ids, new_module_lr_scale=scale,
+                             respect_param_lr_scale=True, weight_decay=0., fused_adamw=False)
+
+            opt = make(2.)
+            if builder == "bound":
+                g.bind_g65_ablation_optimizer(opt, new_module_lr_scale=2., respect_param_lr_scale=True)
+            source = make(50. if fault == "scale" else 2.)
+            for gp in source.param_groups:
+                if not any(p is q for p in gp["params"] for q in pos):
+                    continue
+                assert gp["is_new_module"]
+                if fault in ("rates", "all_aux"):
+                    gp.update(lr=gp["lr"] * 25., base_lr=gp["base_lr"] * 25.)
+                elif fault == "missing":
+                    del gp["new_module_lr_scale"]
+                elif fault == "stamp":
+                    gp["new_module_lr_scale"] = 50.
+            opt.load_state_dict(source.state_dict())
+            for p in pos:
+                p.grad = torch.ones_like(p)
+                updates.append((p, p.detach().clone() - .02 * p._lr_scale))
+            with ExitStack() as replay:
+                for gp in opt.param_groups:
+                    replay.enter_context(patch.dict(gp, {
+                        k: torch.tensor(gp[k]).as_subclass(_G82DeviceScalar)
+                        for k in ("lr", "base_lr", "new_module_lr_scale") if k in gp}))
+                checks = g._OptimizerChecks(graph=True)
+                with _ScalarReads() as trace:
+                    if fault == "missing":
+                        with pytest.raises(ValueError, match="stale freeze"):
+                            bridge._check_optimizer_ablation_scales(opt, checks)
+                    else:
+                        bridge._check_optimizer_ablation_scales(opt, checks)
+                    _round16_signature(bridge, opt)
+                assert trace.reads == 0
+                if fault != "missing":
+                    assert bool(checks.bad) == (fault != "clean")
+            pairs.append((bridge, opt))
+        if fault != "clean":
+            _round16_both_reject(pairs)
+        else:
+            _g82_finish_vote(pairs, reject=False)
+            for p, expected in updates:
+                torch.testing.assert_close(p, expected)
+
+
+@pytest.mark.parametrize("method", ["list", "slice"])
+@pytest.mark.parametrize("missing_matrix", [False, True])
+@pytest.mark.parametrize("bound", [False, True])
+@pytest.mark.parametrize("corrupt", [False, True])
+def test_g82_round18_copied_params(muon, ablation_process_group, method, missing_matrix, bound, corrupt):
+    with ExitStack() as stack:
+        pairs, updates = [], []
+        for _ in range(2):
+            raw, bridge = _round14_backbone_bridge(stack)
+            gates = [raw.get_parameter(k) for k in g._ABLATION_KEYS[1:]]
+            options = _round16_missing_matrix_options(muon, raw)
+            if not missing_matrix:
+                options.update(new_module_param_ids={id(p) for p in (*gates, raw.adj_corr_in.mlp[0].weight)},
+                               backbone_lr_scale=.5, respect_param_lr_scale=True)
+            groups = muon.build_muon_param_groups(raw, **options)
+            first = muon.MuonWithAuxAdamW(groups, lr=.01, fused_adamw=False)
+            assert first._g65_origin["native_new_module_lr_scale"] == 2.
+            copied = ([dict(gp, params=list(gp["params"])) for gp in groups] if method == "list" else
+                      [{**gp, "params": gp["params"][:]} for gp in groups])
+            opt = muon.MuonWithAuxAdamW(copied, lr=.01, fused_adamw=False)
+            assert opt._g65_origin["native_new_module_lr_scale"] is None
+            if not missing_matrix:
+                with pytest.raises(ValueError, match="conflicting optimizer new_module_lr_scale"):
+                    g.bind_g65_ablation_optimizer(opt, new_module_lr_scale=50.)
+            if bound:
+                g.bind_g65_ablation_optimizer(opt, new_module_lr_scale=2.)
+            options["new_module_lr_scale"] = 50. if corrupt else 2.
+            opt.load_state_dict(muon.build_muon_optimizer(raw, **options, fused_adamw=False).state_dict())
+            for p in raw.backbone.parameters() if missing_matrix else gates:
+                p.grad = torch.ones_like(p)
+                updates.append((p, p.detach().clone()))
+            pairs.append((bridge, opt))
+        if corrupt:
+            _round16_both_reject(pairs)
+        else:
+            _g82_finish_vote(pairs, reject=False)
+            if missing_matrix:
+                assert sum(torch.count_nonzero(p - old) for p, old in updates) == 2 * 16512
+            else:
+                for p, old in updates:
+                    torch.testing.assert_close(p, old - .14)
+
+
+@pytest.mark.parametrize("kind", ["sgd", "adam", "adamw", "native", "g65"])
+@pytest.mark.parametrize("fused", [False, True])
+@pytest.mark.parametrize("wrapper", ["chain", "user"])
+def test_g82_round18_wrapped_state(muon, ablation_process_group, kind, fused, wrapper):
+    from collections import ChainMap, UserDict
+    from torch.testing._internal.distributed.multi_threaded_pg import ProcessLocalGroup
+
+    class Group(ProcessLocalGroup):
+        pg_name = "round18_state"
+
+        def allreduce(self, tensors, opts):
+            self.local = int(tensors[0])
+            result = super().allreduce(tensors, opts)
+            self.status = int(tensors[0])
+            return result
+
+    def run(bridge, opt, vote):
+        before = _optimizer_bits(opt)
+        with patch.object(opt, "step", side_effect=AssertionError("unexpected step")) as step:
+            with pytest.raises(ValueError, match="optimizer parameter state"):
+                bridge.finish_step(opt)
+            step.assert_not_called()
+        assert vote.local == vote.status == 2
+        _assert_optimizer_bits(opt, before)
+        assert len(opt.state) == 2 and not any(opt.state.values())
+
+    with ExitStack() as stack:
+        cases = []
+        for rank in range(2):
+            raw, bridge = _round14_backbone_bridge(stack)
+            opt = _round16_gate_optimizer(muon, raw, kind, fused)
+            shared = {}
+            for key, sign in zip(g._ABLATION_KEYS[1:], (1., -1.), strict=True):
+                p = raw.get_parameter(key)
+                p.detach().fill_(1.)
+                p.grad = torch.full_like(p, sign)
+                if rank:
+                    opt.state[p] = ChainMap({})
+                elif wrapper == "chain":
+                    opt.state[p] = ChainMap(shared)
+                else:
+                    # UserDict(shared) copies entries. Alias its actual storage too.
+                    opt.state[p] = UserDict(shared)
+                    opt.state[p].data = shared
+            bridge._group = Group(rank, 2)
+            cases.append((bridge, opt, bridge._group))
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            futures = [pool.submit(run, *case) for case in cases]
+            try:
+                for future in futures:
+                    future.result(timeout=15)
+            except BaseException as error:
+                ProcessLocalGroup.exception_handle(error)
+                raise
+
+
+def test_g82_round18_state_types():
+    from collections import ChainMap, UserDict, defaultdict
+
+    class Derived(dict):
+        pass
+
+    class Factory(defaultdict):
+        pass
+
+    p = torch.nn.Parameter(torch.ones(2))
+    p.grad = torch.ones_like(p)
+    opt = torch.optim.AdamW([p])
+    for invalid in (ChainMap({}), UserDict({}), MappingProxyType({}), Derived(), Factory(dict)):
+        with patch.object(opt, "state", invalid), pytest.raises(ValueError, match="state mapping"):
+            g._validate_optimizer_groups(opt, opt.param_groups, g._OptimizerChecks())
+    for invalid in ({}, defaultdict(Derived)):
+        with patch.object(opt, "state", invalid), pytest.raises(ValueError, match="defaultdict"):
+            g._validate_optimizer_groups(opt, opt.param_groups, g._OptimizerChecks())
+    for invalid in (Derived(), defaultdict(dict), UserDict({})):
+        with patch.dict(opt.state, {p: invalid}), pytest.raises(ValueError, match="optimizer parameter state"):
+            g._validate_optimizer_groups(opt, opt.param_groups, g._OptimizerChecks())
+
+
+@pytest.mark.parametrize("bb_scale", [1., .5])
+@pytest.mark.parametrize("corrupt", [False, True])
+def test_g82_round18_ordinary_freeze(muon, ablation_process_group, bb_scale, corrupt):
+    with ExitStack() as stack:
+        pairs, updates = [], []
+        for _ in range(2):
+            raw, bridge = _round14_backbone_bridge(stack)
+            gates = [raw.get_parameter(k) for k in g._ABLATION_KEYS[1:]]
+            ids = {id(p) for gp in muon.build_muon_param_groups(raw) if not gp["use_muon"] for p in gp["params"]}
+            ids.difference_update(map(id, gates))
+            if bb_scale != 1.:
+                ids.difference_update(map(id, raw.backbone.parameters()))
+            opt = muon.build_muon_optimizer(raw, lr=.01, muon_lr=.03, backbone_lr_scale=bb_scale, weight_decay=0.,
+                                            new_module_param_ids=ids, new_module_lr_scale=2., fused_adamw=False)
+            gate = next(gp for gp in opt.param_groups if any(p is gates[0] for p in gp["params"]))
+            assert not gate["is_new_module"]
+            if corrupt:
+                gate.update(lr=.14, base_lr=.14)
+            for p in gates:
+                p.grad = torch.ones_like(p)
+                updates.append((p, p.detach().clone() - .07))
+            pairs.append((bridge, opt))
+        if corrupt:
+            _round16_both_reject(pairs)
+        else:
+            _g82_finish_vote(pairs, reject=False)
+            for p, expected in updates:
+                torch.testing.assert_close(p, expected)
+
+
+@pytest.mark.parametrize("method", ["inplace", "copy", "dict"])
+def test_g82_round18_preconstruction_mutation(muon, ablation_process_group, method):
+    with ExitStack() as stack:
+        pairs = []
+        for _ in range(2):
+            raw, bridge = _round14_backbone_bridge(stack)
+            ids = {id(p) for gp in muon.build_muon_param_groups(raw) if not gp["use_muon"] for p in gp["params"]}
+            groups = muon.build_muon_param_groups(raw, lr=.01, muon_lr=.03, weight_decay=0.,
+                                                   new_module_param_ids=ids, new_module_lr_scale=2.)
+            if method == "copy":
+                groups = [gp.copy() for gp in groups]
+            elif method == "dict":
+                groups = [dict(gp) for gp in groups]
+            assert g._muon_build_meta(groups) == (1., False, 2.)
+            for gp in groups:
+                if gp["is_new_module"]:
+                    gp.update(lr=gp["lr"] * 25., base_lr=gp["base_lr"] * 25.)
+            assert g._muon_build_meta(groups) is None
+            opt = muon.MuonWithAuxAdamW(groups, lr=.01, fused_adamw=False)
+            assert opt._g65_origin["native_new_module_lr_scale"] is None
+            g.bind_g65_ablation_optimizer(opt, new_module_lr_scale=2.)
+            for p in (raw.gamma_in, *(raw.get_parameter(k) for k in g._ABLATION_KEYS[1:])):
+                p.grad = torch.ones_like(p)
+            pairs.append((bridge, opt))
+        _round16_both_reject(pairs)
+
+
+def _round19_copy(muon, raw, method, **options):
+    groups = muon.build_muon_param_groups(raw, **options)
+    first = muon.MuonWithAuxAdamW(groups, lr=options["lr"], fused_adamw=False)
+    assert first._g65_origin["native_new_module_lr_scale"] == 2.
+    copied = ([dict(gp, params=list(gp["params"])) for gp in groups] if method == "list" else
+              [{**gp, "params": gp["params"][:]} for gp in groups])
+    assert g._muon_build_provenance(copied) == (None, False)
+    return muon.MuonWithAuxAdamW(copied, lr=options["lr"], fused_adamw=False)
+
+
+def _round19_vote(build, reject):
+    # Put a fault on rank zero only. Both ranks must veto without optimizer updates.
+    with ExitStack() as stack:
+        pairs, updates = [], []
+        for rank in range(2):
+            raw, bridge = _round14_backbone_bridge(stack)
+            fault = reject and rank == 0
+            opt, targets, error = build(raw, fault)
+            for p, delta in targets:
+                p.grad = torch.ones_like(p)
+                updates.append((p, p.detach().clone() - delta))
+            if not fault:
+                bridge._optimizer_preflight(opt, None)
+            with ExitStack() as replay:
+                for gp in opt.param_groups:
+                    replay.enter_context(patch.dict(gp, {
+                        k: torch.tensor(gp.get(k, gp["base_lr"]), dtype=torch.float64).as_subclass(_G82DeviceScalar)
+                        for k in ("lr", "base_lr", "initial_lr", "new_module_lr_scale")
+                        if k in gp or k == "initial_lr"}))
+                checks = g._OptimizerChecks(graph=True)
+                with _ScalarReads() as trace:
+                    if error:
+                        with pytest.raises(ValueError, match=error):
+                            bridge._check_optimizer_ablation_scales(opt, checks)
+                    else:
+                        bridge._check_optimizer_ablation_scales(opt, checks)
+                    _round16_signature(bridge, opt)
+                assert trace.reads == 0
+                if not error:
+                    assert bool(checks.bad) == fault
+            pairs.append((bridge, opt))
+        if reject:
+            for _, opt in pairs:
+                stack.enter_context(patch.object(opt, "step", side_effect=AssertionError("unexpected step")))
+        _g82_finish_vote(pairs, reject=reject)
+        if reject:
+            assert all(not opt.state for _, opt in pairs)
+        else:
+            for p, expected in updates:
+                torch.testing.assert_close(p, expected, atol=2e-7, rtol=1e-6)
+
+
+@pytest.mark.parametrize("method", ["list", "slice"])
+@pytest.mark.parametrize("bb,bind_bb,attack", [
+    (.5, False, None), (.5, True, None), (.04, False, None), (.04, True, None),
+    (.04, False, "backbone"), (.04, False, "both")])
+def test_g82_round19_unmarked_backbone_copied(muon, ablation_process_group, method, bb, bind_bb, attack):
+    def build(raw, fault):
+        if bb == .04:
+            raw.backbone.bias.requires_grad_(False)
+        gates = [raw.get_parameter(k) for k in g._ABLATION_KEYS[1:]]
+        options = _round16_missing_matrix_options(muon, raw)
+        options["new_module_param_ids"].update(map(id, gates))
+        options.update(backbone_lr_scale=bb, separate_backbone_groups=False, weight_decay=0.)
+        opt = _round19_copy(muon, raw, method, **options)
+        wrong = fault and attack == "both"
+        scale = 50. if wrong else 2.
+        if wrong:
+            with pytest.raises(ValueError, match="conflicting optimizer new_module_lr_scale"):
+                g.bind_g65_ablation_optimizer(opt, new_module_lr_scale=scale, backbone_lr_scale=bb if bind_bb else None)
+            opt._g65_bound_new_module_lr_scale = scale
+        else:
+            g.bind_g65_ablation_optimizer(opt, new_module_lr_scale=scale, backbone_lr_scale=bb if bind_bb else None)
+        options.update(backbone_lr_scale=1. if fault else bb, new_module_lr_scale=scale)
+        opt.load_state_dict(muon.build_muon_optimizer(raw, **options, fused_adamw=False).state_dict())
+        return opt, [(p, .14) for p in gates], "conflicting optimizer new_module_lr_scale" if wrong else None
+
+    _round19_vote(build, attack is not None)
+
+
+@pytest.mark.parametrize("method", ["list", "slice"])
+@pytest.mark.parametrize("matrix_lr,include_matrix", [(.03, False), (.03, True), (0., False), (0., True)])
+@pytest.mark.parametrize("bound,restore", [(False, None), (False, 2.), (False, 50.), (True, 2.), (True, 50.)])
+def test_g82_round19_copied_zero_peak_new(muon, ablation_process_group, method, matrix_lr, include_matrix,
+                                           bound, restore):
+    matrix_evidence = include_matrix and matrix_lr > 0
+
+    def build(raw, fault):
+        gates = [raw.get_parameter(k) for k in g._ABLATION_KEYS[1:]]
+        ids = {id(p) for p in (*gates, raw.gamma_in)}
+        if include_matrix:
+            ids.add(id(raw.adj_corr_in.mlp[0].weight))
+        options = dict(lr=0., muon_lr=matrix_lr, weight_decay=0., new_module_param_ids=ids, new_module_lr_scale=2.)
+        opt = _round19_copy(muon, raw, method, **options)
+        if bound or (restore and not fault and not matrix_evidence):
+            g.bind_g65_ablation_optimizer(opt, new_module_lr_scale=2.)
+        if restore:
+            options.update(lr=.01, muon_lr=.03, new_module_lr_scale=restore if fault else 2.)
+            opt.load_state_dict(muon.build_muon_optimizer(raw, **options, fused_adamw=False).state_dict())
+        targets = [(p, .14 if restore else 0.) for p in gates] + [(raw.gamma_in, .02 if restore else 0.)]
+        return opt, targets, None
+
+    _round19_vote(build, restore is not None and (not (bound or matrix_evidence) or restore != 2.))
+
+
+@pytest.mark.parametrize("method", ["list", "slice"])
+@pytest.mark.parametrize("selection", ["matrix", "gamma", "bias", "eight"])
+@pytest.mark.parametrize("binding,attack", [
+    ("none", None), ("none", "rates"), ("scale", None), ("scale", "rates"), ("scale", "respect"),
+    ("warmup", "unresolved"), ("warmup", None), ("warmup", "rates")])
+def test_g82_round19_copied_respect_pos_linear(muon, ablation_process_group, method, selection, binding, attack):
+    def build(raw, fault):
+        pos = [p for name, p in raw.named_parameters() if ".pos_linear." in name]
+        assert len(pos) == 8
+        if selection != "eight":
+            pos = [raw.blocks[0].mixer.kernel_gen.pos_linear.bias]
+        ids = set(map(id, pos))
+        if selection == "matrix":
+            ids.update(id(raw.get_parameter(k)) for k in g._ABLATION_KEYS[1:])
+            ids.add(id(raw.adj_corr_in.mlp[0].weight))
+        elif selection == "gamma":
+            ids.add(id(raw.gamma_in))
+        warmup = binding == "warmup"
+        options = dict(lr=0. if warmup else .01, muon_lr=.03, new_module_param_ids=ids, new_module_lr_scale=2.,
+                       respect_param_lr_scale=True, separate_backbone_groups=True, backbone_lr_scale=.5,
+                       weight_decay=0.)
+        opt = _round19_copy(muon, raw, method, **options)
+        if binding != "none":
+            respect = False if fault and attack == "respect" else None
+            if warmup and not (fault and attack == "unresolved"):
+                respect = True
+            if fault and attack == "respect":
+                with pytest.raises(ValueError, match="conflicting optimizer respect_param_lr_scale"):
+                    g.bind_g65_ablation_optimizer(opt, new_module_lr_scale=2., respect_param_lr_scale=respect)
+                g.bind_g65_ablation_optimizer(opt, new_module_lr_scale=2.)
+                opt._g65_bound_respect_param_lr_scale = False
+            else:
+                g.bind_g65_ablation_optimizer(opt, new_module_lr_scale=2., respect_param_lr_scale=respect)
+        options["lr"] = .01
+        source = muon.build_muon_optimizer(raw, **options, fused_adamw=False)
+        for gp in source.param_groups:
+            if any(p is pos[0] for p in gp["params"]):
+                assert gp["is_new_module"] and gp["lr"] == pytest.approx(.001098927)
+                if fault and attack == "rates":
+                    gp.update(lr=.02, base_lr=.02)
+        opt.load_state_dict(source.state_dict())
+        error = "respect_param_lr_scale" if fault and attack == "respect" else None
+        return opt, [(p, .02 * p._lr_scale) for p in pos], error
+
+    _round19_vote(build, attack is not None)
+
+
+@pytest.mark.parametrize("builder", ["native", "g65"])
+@pytest.mark.parametrize("selection", ["bias", "eight"])
+@pytest.mark.parametrize("mode", ["ordinary", "gamma", "warmup", "other_aux"])
+@pytest.mark.parametrize("corrupt", [False, True])
+def test_g82_round19_ordinary_pos_linear(muon, ablation_process_group, builder, selection, mode, corrupt):
+    def build(raw, fault):
+        pos = [p for name, p in raw.named_parameters() if ".pos_linear." in name]
+        assert len(pos) == 8
+        if selection == "bias":
+            pos = [raw.blocks[0].mixer.kernel_gen.pos_linear.bias]
+        if mode == "other_aux":
+            ids = {id(p) for gp in muon.build_muon_param_groups(raw) if not gp["use_muon"] for p in gp["params"]}
+            ids.difference_update(map(id, pos))
+        else:
+            ids = None if mode == "ordinary" else {id(raw.gamma_in)}
+        make = g.build_g65_ablation_muon_optimizer if builder == "g65" else muon.build_muon_optimizer
+        options = dict(muon_lr=.03, new_module_param_ids=ids, new_module_lr_scale=2.,
+                       respect_param_lr_scale=True, weight_decay=0., fused_adamw=False)
+        opt = make(raw, lr=0. if mode == "warmup" else .01, **options)
+        source = make(raw, lr=.01, **options)
+        for gp in source.param_groups:
+            if any(p is pos[0] for p in gp["params"]):
+                assert not gp["is_new_module"] and gp["lr"] == pytest.approx(.0005494635)
+                if fault:
+                    gp.update(lr=gp["lr"] * 25., base_lr=gp["base_lr"] * 25.)
+        opt.load_state_dict(source.state_dict())
+        return opt, [(p, .01 * p._lr_scale) for p in pos], None
+
+    _round19_vote(build, corrupt)
+
+
+@pytest.mark.parametrize("builder", ["native", "g65"])
+@pytest.mark.parametrize("method", ["clean", "inplace", "copy", "dict", "full", "stamp", "mixed"])
+def test_g82_round19_preconstruction_invalidated(muon, ablation_process_group, builder, method):
+    def build(raw, fault):
+        gates = [raw.get_parameter(k) for k in g._ABLATION_KEYS[1:]]
+        ids = {id(p) for gp in muon.build_muon_param_groups(raw) if not gp["use_muon"] for p in gp["params"]}
+        if builder == "native":
+            ids.add(id(raw.adj_corr_in.mlp[0].weight))
+        make = g.build_g65_ablation_muon_param_groups if builder == "g65" else muon.build_muon_param_groups
+        groups = make(raw, lr=.01, muon_lr=.03, weight_decay=0., new_module_param_ids=ids, new_module_lr_scale=2.)
+        if method == "copy":
+            groups = [gp.copy() for gp in groups]
+        elif method == "dict":
+            groups = [dict(gp) for gp in groups]
+        if fault:
+            if method in ("full", "mixed"):
+                for i in range(len(groups) if method == "full" else 1):
+                    groups[i] = dict(groups[i], params=list(groups[i]["params"]))
+            for gp in groups:
+                if gp["is_new_module"] and not gp["use_muon"]:
+                    if method == "stamp":
+                        gp["new_module_lr_scale"] = 50.
+                    else:
+                        gp.update(lr=gp["lr"] * 25., base_lr=gp["base_lr"] * 25.)
+            assert g._muon_build_provenance(groups) == (None, method != "full")
+        opt = muon.MuonWithAuxAdamW(groups, lr=.01, fused_adamw=False)
+        assert opt._g65_origin["invalidated"] == (fault and method != "full")
+        g.bind_g65_ablation_optimizer(opt, new_module_lr_scale=2.)
+        return opt, [(p, .14) for p in gates] + [(raw.gamma_in, .02)], "stale freeze" if fault else None
+
+    _round19_vote(build, method != "clean")
+
+
+@pytest.mark.parametrize("builder", ["native", "g65"])
+@pytest.mark.parametrize("override", [1., 2.])
+@pytest.mark.parametrize("new", [False, True])
+@pytest.mark.parametrize("corrupt", [False, True])
+def test_g82_round19_muon_lr_scale_precedence(muon, ablation_process_group, builder, override, new, corrupt):
+    def build(raw, fault):
+        pos = raw.blocks[0].mixer.kernel_gen.pos_linear.bias
+        assert pos._lr_scale == pytest.approx(.05494635)
+        pos._muon_lr_scale = override
+        assert g._param_lr_hint(pos) is None and g._muon_param_scale(pos, True) == override
+        ids = {id(raw.gamma_in)}
+        if new:
+            ids.add(id(pos))
+        make = g.build_g65_ablation_muon_optimizer if builder == "g65" else muon.build_muon_optimizer
+        options = dict(lr=.01, muon_lr=.03, new_module_param_ids=ids, new_module_lr_scale=2.,
+                       respect_param_lr_scale=True, weight_decay=0., fused_adamw=False)
+        opt, source = make(raw, **options), make(raw, **options)
+        group = next(gp for gp in source.param_groups if any(p is pos for p in gp["params"]))
+        rate = (.02 if new else .01) * override
+        assert group["lr"] == rate and group["is_new_module"] == new
+        if fault:
+            group.update(lr=rate * pos._lr_scale, base_lr=rate * pos._lr_scale)
+        opt.load_state_dict(source.state_dict())
+        return opt, [(pos, rate)], None
+
+    _round19_vote(build, corrupt)
+
+
+@pytest.mark.parametrize("separate", [True, False])
+@pytest.mark.parametrize("attr", ["_muon_lr_scale", "_lr_scale"])
+@pytest.mark.parametrize("fault", [None, "lr", "base_lr"])
+def test_g82_round19_scaled_backbone(muon, ablation_process_group, separate, attr, fault):
+    def build(raw, bad):
+        bias = raw.backbone.bias
+        setattr(bias, attr, 3.)
+        opt = muon.build_muon_optimizer(raw, lr=.01, muon_lr=.03, backbone_lr_scale=.5,
+                                        separate_backbone_groups=separate, respect_param_lr_scale=True,
+                                        weight_decay=0., fused_adamw=False)
+        gp = next(group for group in opt.param_groups if any(p is bias for p in group["params"]))
+        assert gp["lr"] == .015
+        if separate:
+            for group in opt.param_groups:
+                if group["is_backbone"]:
+                    group["lr"] *= .5
+        if bad:
+            gp[fault] *= 25.
+        return opt, [(bias, .0075 if separate else .015)], None
+
+    _round19_vote(build, fault is not None)
+
+
+def test_g82_round19_respect_evidence():
+    plain, hint, explicit = [torch.nn.Parameter(torch.ones(2)) for _ in range(3)]
+    hint._lr_scale = .5
+    explicit._lr_scale = .25
+    explicit._muon_lr_scale = .5
+    infer = g._infer_respect_param_lr_scale
+    assert infer([dict(params=[plain, hint])], None, (), (), None) is False
+    assert infer([dict(params=[plain, hint])], None, (), {id(plain)}, .5) is None
+    assert infer([dict(params=[hint, explicit])], None, (), (), None) is True
+    explicit._muon_lr_scale = 1.
+    assert infer([dict(params=[hint, explicit])], None, (), (), None) is False
+    explicit._muon_lr_scale = 2.
+    with pytest.raises(ValueError, match="inconsistent optimizer respect_param_lr_scale"):
+        infer([dict(params=[hint, explicit])], None, (), (), None)
+    groups = [dict(params=[hint]), dict(params=[explicit], is_new_module=True)]
+    assert infer(groups, (.005, .04), (), (), None) is None
+    assert infer(groups, (.005, .04), (), (), None, new_scale=2.) is True
+    assert infer(groups, (.01, .04), (), (), None, new_scale=2.) is False
+    with pytest.raises(ValueError, match="inconsistent optimizer respect_param_lr_scale"):
+        infer(groups, (.02, .04), (), (), None, new_scale=2.)
+
+
+@pytest.mark.parametrize("method", ["list", "slice"])
+@pytest.mark.parametrize("bound,corrupt", [(False, False), (True, False), (True, True)])
+def test_g82_round19_scaled_only_zero_peak(muon, ablation_process_group, method, bound, corrupt):
+    def build(raw, fault):
+        pos = raw.blocks[0].mixer.kernel_gen.pos_linear.bias
+        options = dict(lr=0., muon_lr=.03, new_module_param_ids={id(pos)}, new_module_lr_scale=2.,
+                       respect_param_lr_scale=True, weight_decay=0.)
+        opt = _round19_copy(muon, raw, method, **options)
+        g.bind_g65_ablation_optimizer(opt, respect_param_lr_scale=True,
+                                      new_module_lr_scale=2. if bound or not fault else None)
+        options.update(lr=.01, new_module_lr_scale=50. if fault and corrupt else 2.)
+        opt.load_state_dict(muon.build_muon_optimizer(raw, **options, fused_adamw=False).state_dict())
+        return opt, [(pos, .02 * pos._lr_scale)], None
+
+    _round19_vote(build, not bound or corrupt)
+
+
+@pytest.mark.parametrize("stamp,value", [("_g65_backbone_lr_scale", .5), ("_g65_respect_param_lr_scale", True)])
+def test_g82_round19_stamp_invalidation(muon, ablation_process_group, stamp, value):
+    def build(raw, fault):
+        groups = g.build_g65_ablation_muon_param_groups(raw, lr=.01, weight_decay=0.)
+        if fault:
+            for gp in groups:
+                gp[stamp] = value
+        opt = muon.MuonWithAuxAdamW(groups, lr=.01, fused_adamw=False)
+        assert opt._g65_origin["invalidated"] is fault
+        g.bind_g65_ablation_optimizer(opt, backbone_lr_scale=1., respect_param_lr_scale=False)
+        return opt, [(raw.gamma_in, .01)], "optimizer .*lr_scale" if fault else None
+
+    _round19_vote(build, True)
+
+
+def _round20_group(groups, param):
+    return next(group for group in groups if any(p is param for p in group["params"]))
+
+
+def _round20_vote(build, reject, *, freeze=True, backbone=True):
+    """Apply the same checkpoint on both ranks so consensus alone cannot catch the fault."""
+    from torch.testing._internal.distributed.multi_threaded_pg import ProcessLocalGroup
+
+    class Group(ProcessLocalGroup):
+        pg_name = "round20"
+
+        def allreduce(self, tensors, opts):
+            self.local = int(tensors[0])
+            result = super().allreduce(tensors, opts)
+            self.status = int(tensors[0])
+            return result
+
+    def run(rank, bridge, opt):
+        vote = bridge._group = Group(rank, 2)
+        with patch.object(opt, "step", wraps=opt.step) as step:
+            if reject:
+                before = _optimizer_bits(opt)
+                with pytest.raises(ValueError, match="optimizer"):
+                    bridge.finish_step(opt)
+                step.assert_not_called()
+                assert not opt.state
+                _assert_optimizer_bits(opt, before)
+            else:
+                bridge.finish_step(opt)
+                step.assert_called_once()
+        assert vote.local == vote.status == (2 if reject else 0)
+
+    with ExitStack() as stack:
+        pairs, updates = [], []
+        for _ in range(2):
+            raw = _g79_cpu_student()
+            if backbone:
+                raw.backbone = torch.nn.Linear(128, 128)
+            if freeze:
+                g.prepare_g65_student_for_ddp(raw, gdn2_l5_soft_occ_freeze=True, gdn2_l5_occ_freeze_lr_scale=7.)
+            bridge = stack.enter_context(g.install_g65_stage3_train_accel(
+                ProbeTeacher(), g.DDP(raw, static_graph=True), gdn2_l5_soft_occ_freeze=freeze))
+            opt, targets = build(raw)
+            for p, delta in targets:
+                p.grad = torch.ones_like(p)
+                updates.append((p, p.detach().clone() - delta))
+            pairs.append((bridge, opt))
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            futures = [pool.submit(run, i, *pair) for i, pair in enumerate(pairs)]
+            try:
+                for future in futures:
+                    future.result(timeout=15)
+            except BaseException as error:
+                ProcessLocalGroup.exception_handle(error)
+                raise
+        if not reject:
+            for p, expected in updates:
+                torch.testing.assert_close(p, expected, atol=2e-7, rtol=1e-6)
+
+
+@pytest.mark.parametrize("method", ["list", "slice", "manual"])
+@pytest.mark.parametrize("separate", [False, True])
+def test_g82_round20_explicit_backbone_bind_conflict(muon, ablation_process_group, method, separate):
+    def build(raw):
+        bias = raw.backbone.bias
+        if method == "manual":
+            groups = [dict(params=[p], lr=rate, base_lr=rate, use_muon=False, is_backbone=bb,
+                           is_new_module=False, weight_decay=0.)
+                      for p, rate, bb in ((raw.gamma_in, .01, False), (bias, .005, separate))]
+            opt = muon.MuonWithAuxAdamW(groups, fused_adamw=False)
+            assert opt._g65_origin["matched_build"] is None
+            g.bind_g65_ablation_optimizer(opt, backbone_lr_scale=12.5)
+            checkpoint = opt.state_dict()
+            checkpoint["param_groups"][1].update(lr=.125, base_lr=.125)
+        else:
+            options = dict(lr=.01, muon_lr=.03, weight_decay=0., new_module_lr_scale=2.,
+                           backbone_lr_scale=.5, separate_backbone_groups=separate)
+            opt = _round19_copy(muon, raw, method, **options)
+            assert opt._g65_origin["backbone_lr_scale"] is None
+            with pytest.raises(ValueError, match="conflicting optimizer backbone_lr_scale"):
+                g.bind_g65_ablation_optimizer(opt, backbone_lr_scale=12.5)
+            assert not hasattr(opt, "_g65_bound_partition")
+            # Simulate a previously bound destination to independently test the bridge guard.
+            opt._g65_bound_backbone_lr_scale = 12.5
+            options["backbone_lr_scale"] = 12.5
+            checkpoint = muon.build_muon_optimizer(raw, **options, fused_adamw=False).state_dict()
+        opt.load_state_dict(checkpoint)
+        assert _round20_group(opt.param_groups, bias)["lr"] == .125
+        return opt, [(bias, .005)]
+
+    _round20_vote(build, True, freeze=method != "manual")
+
+
+@pytest.mark.parametrize("method", ["list", "slice"])
+@pytest.mark.parametrize("selection", ["matrix", "gamma", "bias", "eight"])
+@pytest.mark.parametrize("corrupt", [False, True])
+def test_g82_round20_zero_peak_wrong_respect_bind(muon, ablation_process_group, method, selection, corrupt):
+    def build(raw):
+        pos = [p for name, p in raw.named_parameters() if ".pos_linear." in name]
+        assert len(pos) == 8
+        if selection != "eight":
+            pos = [raw.blocks[0].mixer.kernel_gen.pos_linear.bias]
+        ids = set(map(id, pos))
+        if selection == "matrix":
+            ids.add(id(raw.adj_corr_in.mlp[0].weight))
+            ids.update(id(raw.get_parameter(k)) for k in g._ABLATION_KEYS[1:])
+        elif selection == "gamma":
+            ids.add(id(raw.gamma_in))
+        options = dict(lr=0., muon_lr=.03, weight_decay=0., new_module_lr_scale=2., new_module_param_ids=ids,
+                       respect_param_lr_scale=True, backbone_lr_scale=.5, separate_backbone_groups=True)
+        opt = _round19_copy(muon, raw, method, **options)
+        assert opt._g65_origin["matched_build"] == (.5, True, 2.)
+        assert opt._g65_origin["respect_param_lr_scale"] is None
+        with pytest.raises(ValueError, match="conflicting optimizer respect_param_lr_scale"):
+            g.bind_g65_ablation_optimizer(opt, new_module_lr_scale=2., respect_param_lr_scale=False)
+        g.bind_g65_ablation_optimizer(opt, new_module_lr_scale=2., respect_param_lr_scale=True)
+        options["lr"] = .01
+        source = muon.build_muon_optimizer(raw, **options, fused_adamw=False)
+        if corrupt:
+            for gp in source.param_groups:
+                if any(g._param_lr_hint(p) not in (None, 1.) for p in gp["params"]):
+                    rate = .02 if gp["is_new_module"] else .01
+                    gp.update(lr=rate, base_lr=rate)
+        opt.load_state_dict(source.state_dict())
+        return opt, [(p, .02 * p._lr_scale) for p in pos]
+
+    _round20_vote(build, corrupt)
+
+
+@pytest.mark.parametrize("builder", ["native", "g65"])
+@pytest.mark.parametrize("key,corrupt", [("is_new_module", True), ("is_new_module", False),
+                                         ("is_backbone", False), ("is_projector", False), ("use_muon", False)])
+def test_g82_round20_stripped_role_keys(muon, ablation_process_group, builder, key, corrupt):
+    def build(raw):
+        make = g.build_g65_ablation_muon_optimizer if builder == "g65" else muon.build_muon_optimizer
+        opt = make(raw, lr=.01, muon_lr=.03, weight_decay=.05, respect_param_lr_scale=True, fused_adamw=False)
+        assert opt._g65_origin["has_role_keys"]
+        checkpoint = opt.state_dict()
+        for group, saved in zip(opt.param_groups, checkpoint["param_groups"], strict=True):
+            saved.pop(key)
+            if corrupt and any(p is raw.gamma_in for p in group["params"]):
+                saved.update(lr=.25, base_lr=.25)
+        opt.load_state_dict(checkpoint)
+        pos = raw.blocks[0].mixer.kernel_gen.pos_linear.bias
+        return opt, [(raw.gamma_in, .01), (pos, .01 * pos._lr_scale)]
+
+    _round20_vote(build, True, freeze=False, backbone=False)
+
+
+@pytest.mark.parametrize("builder", ["native", "g65"])
+@pytest.mark.parametrize("gamma", [False, True])
+@pytest.mark.parametrize("mutate", [False, True])
+def test_g82_round20_all_matrix_new_copied_mutation(muon, ablation_process_group, builder, gamma, mutate):
+    def build(raw):
+        ids = {id(p) for gp in muon.build_muon_param_groups(raw) if gp["use_muon"] for p in gp["params"]}
+        if gamma:
+            ids.add(id(raw.gamma_in))
+        make = g.build_g65_ablation_muon_param_groups if builder == "g65" else muon.build_muon_param_groups
+        groups = make(raw, lr=.01, muon_lr=.03, weight_decay=0., new_module_param_ids=ids, new_module_lr_scale=2.)
+        copied = [dict(gp, params=list(gp["params"])) for gp in groups]
+        weight = raw.adj_corr_in.mlp[0].weight
+        matrix = _round20_group(copied, weight)
+        assert matrix["use_muon"] and matrix["lr"] == .06
+        if mutate:
+            matrix.update(lr=1.5, base_lr=1.5)
+        opt = muon.MuonWithAuxAdamW(copied, lr=.01, fused_adamw=False)
+        assert (opt._g65_origin["matched_build"] is None) == mutate
+        g.bind_g65_ablation_optimizer(opt, new_module_lr_scale=2.)
+        return opt, [(weight, .000511414)]
+
+    _round20_vote(build, mutate, freeze=False, backbone=False)
+
+
+@pytest.mark.parametrize("builder", ["native", "g65"])
+@pytest.mark.parametrize("stripped", [False, True])
+@pytest.mark.parametrize("backbone", [False, True])
+def test_g82_round20_param_reassignment_in_bucket(muon, ablation_process_group, builder, stripped, backbone):
+    def build(raw):
+        make = g.build_g65_ablation_muon_param_groups if builder == "g65" else muon.build_muon_param_groups
+        groups = make(raw, lr=.01, muon_lr=.03, weight_decay=0., respect_param_lr_scale=True,
+                      backbone_lr_scale=.5, separate_backbone_groups=True)
+        pos = raw.blocks[0].mixer.kernel_gen.pos_linear.bias
+        source = _round20_group(groups, pos)
+        source["params"][:] = [p for p in source["params"] if p is not pos]
+        _round20_group(groups, raw.backbone.bias if backbone else raw.gamma_in)["params"].append(pos)
+        if stripped:
+            groups = [dict(gp, params=list(gp["params"])) for gp in groups]
+        assert g._muon_build_provenance(groups) == (None, not stripped)
+        opt = muon.MuonWithAuxAdamW(groups, lr=.01, fused_adamw=False)
+        g.bind_g65_ablation_optimizer(opt, respect_param_lr_scale=True, backbone_lr_scale=.5)
+        return opt, [(pos, .01 * pos._lr_scale)]
+
+    _round20_vote(build, True)
+
+
+@pytest.mark.parametrize("mode,bb", [("native", 1.), ("g65", 1.), ("plus_matrix", 1.),
+                                     ("non_backbone", .5), ("non_backbone", .04)])
+@pytest.mark.parametrize("separate", [True, False])
+@pytest.mark.parametrize("corrupt", [False, True])
+def test_g82_round20_clean_defensive_copy_all_new(muon, ablation_process_group, mode, bb, separate, corrupt):
+    def build(raw):
+        if mode == "non_backbone":
+            ids = {id(p) for name, p in raw.named_parameters() if not name.startswith("backbone.")}
+        else:
+            ids = {id(p) for gp in muon.build_muon_param_groups(raw) if not gp["use_muon"] for p in gp["params"]}
+            if mode == "plus_matrix":
+                ids.add(id(raw.adj_corr_in.mlp[0].weight))
+        make = g.build_g65_ablation_muon_param_groups if mode == "g65" else muon.build_muon_param_groups
+        groups = make(raw, lr=.01, muon_lr=.03, weight_decay=0., new_module_param_ids=ids,
+                      new_module_lr_scale=2., backbone_lr_scale=bb, separate_backbone_groups=separate)
+        source = muon.MuonWithAuxAdamW(groups, lr=.01, fused_adamw=False)
+        copied = [dict(gp, params=list(gp["params"])) for gp in groups]
+        opt = muon.MuonWithAuxAdamW(copied, lr=.01, fused_adamw=False)
+        assert opt._g65_origin["matched_build"] == (bb, False, 2.)
+        assert opt._g65_origin["native_new_module_lr_scale"] is None
+        g.bind_g65_ablation_optimizer(opt, new_module_lr_scale=2., backbone_lr_scale=bb)
+        if corrupt:
+            for gp in source.param_groups:
+                if gp["is_new_module"]:
+                    gp.update(lr=gp["lr"] * 25., base_lr=gp["base_lr"] * 25.)
+        opt.load_state_dict(source.state_dict())
+        targets = [(raw.gamma_in, .02)] + [(raw.get_parameter(k), .14) for k in g._ABLATION_KEYS[1:]]
+        if mode == "non_backbone":
+            targets.append((raw.backbone.bias, .01 * bb))
+        return opt, targets
+
+    _round20_vote(build, corrupt)
+
+
+@pytest.mark.parametrize("method", ["list", "slice"])
+def test_g82_round20_contradictory_respect_stamp_step1(muon, ablation_process_group, method):
+    def build(raw):
+        pos = raw.blocks[0].mixer.kernel_gen.pos_linear.bias
+        options = dict(lr=.01, muon_lr=.03, weight_decay=0., respect_param_lr_scale=True,
+                       new_module_param_ids={id(pos), id(raw.gamma_in)}, new_module_lr_scale=2.)
+        opt = _round19_copy(muon, raw, method, **options)
+        checkpoint = opt.state_dict()
+        for gp in checkpoint["param_groups"]:
+            gp["_g65_respect_param_lr_scale"] = False
+        opt.load_state_dict(checkpoint)
+        assert g._optimizer_config(opt, "respect_param_lr_scale") is None
+        return opt, [(pos, .02 * pos._lr_scale)]
+
+    _round20_vote(build, True)
+
+
+@pytest.mark.parametrize("all_groups", [False, True])
+@pytest.mark.parametrize("options", [False, True])
+def test_g82_round20_muon_replay_step_zero_scalar_reads(muon, all_groups, options):
+    raw = _g79_cpu_student()
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), raw, gdn2_l5_soft_occ_freeze=True,
+                                          gdn2_l5_occ_freeze_lr_scale=7.) as bridge:
+        opt = muon.build_muon_optimizer(raw, lr=.01, muon_lr=.03, weight_decay=0.,
+                                        respect_param_lr_scale=True, fused_adamw=True)
+        assert len(opt.param_groups) == 4
+        assert len(opt._g65_fused_scalars) == 4
+        if options:
+            opt.load_state_dict(opt.state_dict())
+        pos = _round20_group(opt.param_groups, raw.blocks[0].mixer.kernel_gen.pos_linear.bias)
+
+        def device(value):
+            return torch.tensor(value, dtype=torch.float32).as_subclass(_G82DeviceScalar)
+
+        saved = []
+        for gp in opt.param_groups if all_groups else [pos]:
+            gp["lr"] = device(gp["lr"])
+            if options:
+                for key in ("weight_decay", "eps"):
+                    gp[key] = device(gp[key])
+                if not gp["use_muon"]:
+                    gp["betas"] = tuple(map(device, gp["betas"]))
+            saved.extend((gp, k, gp[k]) for k in g._fused_scalar_keys(gp, muon=True))
+        checks = g._OptimizerChecks(graph=True)
+        with _ScalarReads() as trace:
+            assert bridge._optimizer_preflight(opt, None, checks) is None
+            _round16_signature(bridge, opt)
+            g._step_optimizer(opt, True)
+        assert trace.reads == 0 and not checks.bad
+        assert all(gp[key] is original for gp, key, original in saved)
+        pos["lr"].data.mul_(25.)
+        checks = g._OptimizerChecks(graph=True)
+        with _ScalarReads() as trace:
+            bridge._optimizer_preflight(opt, None, checks)
+        assert trace.reads == 0 and checks.bad
+        opt._g65_fused_scalars.clear()
+        for call in (lambda: bridge._optimizer_preflight(opt, None, g._OptimizerChecks(graph=True)),
+                     lambda: g._step_optimizer(opt, True)):
+            with _ScalarReads() as trace, pytest.raises(ValueError, match="fused CUDA scalars require eager"):
+                call()
+            assert trace.reads == 0
+        assert all(gp[key] is original for gp, key, original in saved)
+
+
+def test_g82_round20_preflight_blocks_staged_rates(muon, ablation_process_group):
+    with ExitStack() as stack:
+        raw, bridge = _round14_backbone_bridge(stack)
+        opt = muon.build_muon_optimizer(raw, lr=.01, muon_lr=.03, weight_decay=0.,
+                                        respect_param_lr_scale=True, fused_adamw=False)
+        group = _round20_group(opt.param_groups, raw.blocks[0].mixer.kernel_gen.pos_linear.bias)
+        group["lr"] = .01
+        checks = g._OptimizerChecks(allow_staged_rates=True)
+        bridge._check_optimizer_ablation_scales(opt, checks)
+        assert "stale freeze" in bridge._optimizer_preflight(opt, None, checks)
+        assert checks.allow_staged_rates
+        group["lr"] = group["base_lr"]
+        assert bridge._optimizer_preflight(opt, None, checks) is None
+        assert checks.allow_staged_rates
+
+
+def test_g82_round20_ledger_identity_and_ambiguity(muon):
+    model = torch.nn.Sequential(torch.nn.Linear(32, 32), torch.nn.Linear(32, 32))
+    make = muon.build_muon_param_groups
+    groups = make(model, lr=0., backbone_lr_scale=.5, respect_param_lr_scale=True, new_module_lr_scale=2.)
+    copied = [dict(gp, params=list(gp["params"])) for gp in groups]
+    anchor = copied[0]["params"][0]
+    for _ in range(2):
+        make(model, lr=0., backbone_lr_scale=.5, respect_param_lr_scale=True, new_module_lr_scale=2.)
+    assert len(g._MUON_BUILD_LEDGER.get(anchor)) == 1
+    assert g._match_muon_build_ledger(copied) == ((.5, True, 2.), frozenset())
+    make(model, lr=0., backbone_lr_scale=.5, respect_param_lr_scale=False, new_module_lr_scale=4.)
+    assert g._match_muon_build_ledger(copied) == ((.5, None, None), frozenset())
+    copied[-1]["params"].reverse()
+    assert g._match_muon_build_ledger(copied) == ((.5, None, None), frozenset())
+    groups[0]["params"][1] = anchor
+    assert g._muon_build_provenance(groups) == (None, True)
+    for scale in range(1, 1026):
+        make(model, lr=.01, backbone_lr_scale=float(scale))
+    assert len(g._MUON_BUILD_LEDGER.get(anchor)) == 1024
+
+
+def test_g82_round20_cpu_muon_replay_cache_and_restore(muon):
+    p = torch.nn.Parameter(torch.zeros(4))
+    opt = muon.MuonWithAuxAdamW([dict(params=[p], use_muon=False)], lr=.02, fused_adamw=False)
+    opt.load_state_dict(opt.state_dict())
+    gp, = opt.param_groups
+    gp["lr"] = torch.tensor(.02)
+    gp["betas"] = (torch.tensor(.9), .999)
+    originals = gp["lr"], gp["betas"]
+    with _ScalarReads() as trace:
+        g._validate_optimizer_groups(opt, [gp], g._OptimizerChecks(graph=True))
+        with patch.object(opt, "step", side_effect=RuntimeError("interrupted")), pytest.raises(
+                RuntimeError, match="interrupted"):
+            g._step_optimizer(opt, True)
+        gp["betas"][0].fill_(.8)
+        with pytest.raises(ValueError, match="stale fused betas"):
+            g._validate_optimizer_groups(opt, [gp], g._OptimizerChecks(graph=True))
+    assert trace.reads == 0
+    assert gp["lr"] is originals[0] and gp["betas"] is originals[1]
+
+
+def test_g82_round20_shared_stale_replay_vote(muon, ablation_process_group):
+    from torch.testing._internal.distributed.multi_threaded_pg import ProcessLocalGroup
+
+    class Group(ProcessLocalGroup):
+        pg_name = "round20_replay"
+
+    def run(rank, bridge, opt):
+        bridge._group = Group(rank, 2)
+        checks = g._OptimizerChecks(graph=True, before_backward=True)
+        with _ScalarReads() as trace:
+            assert bridge._optimizer_preflight(opt, None, checks) is None
+            sig = _round16_signature(bridge, opt, before_backward=True)
+            with pytest.raises(ValueError, match="valid optimizer"):
+                bridge._vote_layout("cpu", False, bad_optimizer=checks.invalid, stale_lr=checks.stale_lr, opt_sig=sig)
+        assert trace.reads == 1 and checks.bad
+
+    with ExitStack() as stack:
+        pairs = []
+        for _ in range(2):
+            raw, bridge = _round14_backbone_bridge(stack)
+            opt = muon.build_muon_optimizer(raw, lr=.01, muon_lr=.03, weight_decay=0., fused_adamw=True)
+            # The rates remain proportional and both ranks agree, but the cached scalars are stale.
+            for gp in opt.param_groups:
+                gp["lr"] = torch.tensor(gp["lr"] / 2).as_subclass(_G82DeviceScalar)
+            pairs.append((bridge, opt))
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            futures = [pool.submit(run, i, *pair) for i, pair in enumerate(pairs)]
+            for future in futures:
+                future.result(timeout=15)
+
+
+@pytest.mark.parametrize("kind,key,dtype", [
+    ("muon", "lr", torch.float32),
+    *((kind, "eps", dtype) for kind in ("muon", "adam", "adamw") for dtype in (torch.float16, torch.bfloat16)),
+])
+def test_g82_round21_replay_canonical_scalar_consensus(muon, ablation_process_group, kind, key, dtype):
+    from torch.testing._internal.distributed.multi_threaded_pg import ProcessLocalGroup
+
+    class Group(ProcessLocalGroup):
+        pg_name = "round21_replay"
+
+    # The FP16 pair collides at one subnormal. BF16 has a much narrower bin there.
+    values = {torch.float32: (.01, .0099999994), torch.float16: (3.1e-8, 8.8e-8),
+              torch.bfloat16: (5.954e-8, 5.97e-8)}[dtype]
+    common = torch.tensor(values[0], dtype=dtype)
+    assert torch.equal(common, torch.tensor(values[1], dtype=dtype))
+
+    def run(rank, bridge, opt, gamma):
+        bridge._group = Group(rank, 2)
+        checks = g._OptimizerChecks(graph=True, before_backward=True)
+        with _ScalarReads() as trace:
+            assert bridge._optimizer_preflight(opt, None, checks) is None
+            sig = _round16_signature(bridge, opt, before_backward=True)
+            g._step_optimizer(opt, True)
+        assert trace.reads == 0 and not checks.bad
+        bridge._vote_layout("cpu", False, bad_optimizer=checks.invalid, stale_lr=checks.stale_lr, opt_sig=sig)
+        gamma.grad = torch.full_like(gamma, 1. if key == "lr" else 5.96e-8)
+        group = _round20_group(opt.param_groups, gamma)
+        original = group[key]
+        consumed = []
+
+        def inspect_step(optimizer, args, kwargs):
+            consumed.append(group[key])
+
+        with opt.register_step_pre_hook(inspect_step), _ScalarReads() as step_trace:
+            if kind == "muon":
+                g._step_optimizer(opt, True)
+            else:
+                value = torch.ones(())
+                bridge._commit(opt, value, value, preflight=(None, checks))
+        assert group[key] is original and len(consumed) == 1
+        assert type(consumed[0]) is float and consumed[0] == float(common)
+        # The native CPU foreach Aux step reads its counters even with Python options.
+        assert step_trace.reads == (3 if kind == "muon" else 0)
+        return sig, gamma.detach().clone()
+
+    with ExitStack() as stack:
+        stack.enter_context(patch.object(torch.cuda, "is_current_stream_capturing", return_value=False))
+        pairs = []
+        for saved in values:
+            raw = _g79_cpu_student()
+            freeze = kind == "muon"
+            if freeze:
+                g.prepare_g65_student_for_ddp(raw, gdn2_l5_soft_occ_freeze=True, gdn2_l5_occ_freeze_lr_scale=7.)
+            bridge = stack.enter_context(g.install_g65_stage3_train_accel(
+                ProbeTeacher(), g.DDP(raw, static_graph=True), gdn2_l5_soft_occ_freeze=freeze))
+            gamma = raw.gamma_in
+            with torch.no_grad():
+                gamma.zero_()
+            if freeze:
+                groups = muon.build_muon_param_groups(raw, lr=.01, muon_lr=.03, weight_decay=0.,
+                                                       respect_param_lr_scale=True,
+                                                       adamw_eps=saved if key == "eps" else 1e-8)
+                _round20_group(groups, gamma)[key] = saved
+                opt = muon.MuonWithAuxAdamW(groups, lr=.01, fused_adamw=True)
+                for gp in groups:
+                    gp["lr"] = torch.tensor(gp["base_lr"], dtype=torch.float32).as_subclass(_G82DeviceScalar)
+                    if key == "eps" and not gp["use_muon"]:
+                        gp[key] = common.clone().as_subclass(_G82DeviceScalar)
+            else:
+                cls = torch.optim.AdamW if kind == "adamw" else torch.optim.Adam
+                opt = cls([gamma], lr=.01, weight_decay=0., fused=True)
+                gp, = opt.param_groups
+                gp[key] = torch.tensor(saved, dtype=torch.float64).as_subclass(_G82DeviceScalar)
+                g.bind_g65_ablation_optimizer(opt)
+                gp[key] = common.clone().as_subclass(_G82DeviceScalar)
+            pairs.append((bridge, opt, gamma))
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            futures = [pool.submit(run, rank, *pair) for rank, pair in enumerate(pairs)]
+            (sig0, left), (sig1, right) = [future.result(timeout=30) for future in futures]
+        assert torch.equal(sig0, sig1) and torch.count_nonzero(left) == left.numel()
+        assert torch.equal(left.view(torch.uint8), right.view(torch.uint8))
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32, torch.float64, torch.int32])
+def test_g82_round21_replay_all_scalar_keys(muon, dtype):
+    p = torch.nn.Parameter(torch.zeros(4))
+    opt = muon.MuonWithAuxAdamW([dict(params=[p], use_muon=False)], lr=.01, weight_decay=.012345,
+                                 betas=(.9, .98765), eps=.000012345)
+    gp, = opt.param_groups
+    if dtype == torch.int32:
+        gp["weight_decay"] = torch.tensor(0, dtype=dtype)
+        with _ScalarReads() as trace, pytest.raises(ValueError, match="stale fused weight_decay"):
+            g._validate_optimizer_groups(opt, [gp], g._OptimizerChecks(graph=True))
+        assert trace.reads == 0
+        return
+
+    def device(value):
+        return torch.tensor(value, dtype=dtype).as_subclass(_G82DeviceScalar)
+
+    gp.update(eps=device(gp["eps"]), weight_decay=device(gp["weight_decay"]), betas=tuple(map(device, gp["betas"])))
+    expected = (float(gp["eps"]), float(gp["weight_decay"]), tuple(map(float, gp["betas"])))
+    observed = []
+    checks = g._OptimizerChecks(graph=True)
+    with _ScalarReads() as trace, patch.object(opt, "step", lambda: observed.append(
+            (gp["eps"], gp["weight_decay"], gp["betas"]))):
+        g._validate_optimizer_groups(opt, [gp], checks)
+        g._step_optimizer(opt, True)
+    assert trace.reads == 0 and not checks.bad and observed == [expected]
+
+
+@pytest.mark.parametrize("mode", ["hand", "copied", "new", "respect", "disagree"])
+@pytest.mark.parametrize("separate", [False, True])
+@pytest.mark.parametrize("wrong", [False, True])
+def test_g82_round21_paused_initial_lr_conflict(muon, ablation_process_group, mode, separate, wrong):
+    def build(raw):
+        bias = raw.backbone.bias
+        pos = raw.blocks[0].mixer.kernel_gen.pos_linear.bias
+        if mode == "hand":
+            groups = [dict(params=[p], lr=0., base_lr=0., initial_lr=peak, use_muon=False,
+                           is_new_module=False, is_backbone=marked, weight_decay=0.)
+                      for p, peak, marked in ((raw.gamma_in, .01, False), (bias, .005, separate))]
+        else:
+            native = muon.build_muon_param_groups(
+                raw, lr=.01, muon_lr=.03, weight_decay=0., backbone_lr_scale=.5,
+                separate_backbone_groups=separate, respect_param_lr_scale=True,
+                new_module_param_ids={id(raw.gamma_in)}, new_module_lr_scale=2.)
+            groups = [dict(gp, params=list(gp["params"])) for gp in native]
+            for gp in groups:
+                gp["initial_lr"] = gp["base_lr"]
+                if mode != "disagree":
+                    gp.update(lr=0., base_lr=0.)
+            if mode == "disagree" and wrong:
+                _round20_group(groups, bias)["initial_lr"] = .125
+        opt = muon.MuonWithAuxAdamW(groups, lr=0., fused_adamw=False)
+        assert opt._g65_origin["initial_schedule_lrs"] == tuple(gp["initial_lr"] for gp in groups)
+        bb = 12.5 if wrong and mode in ("hand", "copied") else .5
+        scale = 50. if mode == "new" and wrong else 2.
+        if scale == 50. and separate:
+            with pytest.raises(ValueError, match="conflicting optimizer new_module_lr_scale"):
+                g.bind_g65_ablation_optimizer(opt, backbone_lr_scale=bb, new_module_lr_scale=scale)
+            opt._g65_bound_new_module_lr_scale = scale
+        else:
+            g.bind_g65_ablation_optimizer(opt, backbone_lr_scale=bb, new_module_lr_scale=scale,
+                                           respect_param_lr_scale=not (mode == "respect" and wrong))
+        checkpoint = opt.state_dict()
+        for gp, saved in zip(groups, checkpoint["param_groups"], strict=True):
+            peak = gp["initial_lr"]
+            if any(p is bias for p in gp["params"]):
+                peak = .01 * bb
+            if any(p is raw.backbone.weight for p in gp["params"]):
+                peak = .03 * bb
+            if gp["is_new_module"]:
+                peak = .01 * scale
+                saved["new_module_lr_scale"] = scale
+            if mode == "respect" and wrong and any(p is pos for p in gp["params"]):
+                peak = .01
+            saved.update(lr=peak, base_lr=peak, initial_lr=peak)
+        opt.load_state_dict(checkpoint)
+        return opt, [(bias, .005), (raw.gamma_in, .01 if mode == "hand" else .02)]
+
+    _round20_vote(build, wrong, freeze=False)
+
+
+@pytest.mark.parametrize("variant", ["list", "slice", "reverse", "split", "history"])
+@pytest.mark.parametrize("mode", ["zero", "aux", "plus_matrix", "non_backbone"])
+def test_g82_round21_copied_after_first_bind_and_split(muon, ablation_process_group, variant, mode):
+    def build(raw):
+        pos = raw.blocks[0].mixer.kernel_gen.pos_linear.bias
+        bb = .04 if mode == "non_backbone" else .5 if mode == "zero" else 1.
+        if mode == "zero":
+            ids = {id(pos), id(raw.gamma_in)}
+        elif mode == "non_backbone":
+            ids = {id(p) for name, p in raw.named_parameters() if not name.startswith("backbone.")}
+        else:
+            ids = {id(p) for gp in muon.build_muon_param_groups(raw) if not gp["use_muon"] for p in gp["params"]}
+            if mode == "plus_matrix":
+                ids.add(id(raw.adj_corr_in.mlp[0].weight))
+        options = dict(lr=0. if mode == "zero" else .01, muon_lr=.03, new_module_lr_scale=2.,
+                       weight_decay=0., new_module_param_ids=ids, backbone_lr_scale=bb,
+                       respect_param_lr_scale=mode == "zero", separate_backbone_groups=True)
+        groups = muon.build_muon_param_groups(raw, **options)
+        first = muon.MuonWithAuxAdamW(groups, lr=options["lr"], fused_adamw=False)
+        binding = dict(new_module_lr_scale=2., backbone_lr_scale=bb, respect_param_lr_scale=mode == "zero")
+        g.bind_g65_ablation_optimizer(first, **binding)
+        copied = [dict(gp, params=gp["params"][:] if variant == "slice" else list(gp["params"])) for gp in groups]
+        if variant == "history":
+            for i in range(72):
+                muon.build_muon_param_groups(raw, lr=.1 + i, muon_lr=.25)
+        if variant == "reverse":
+            copied[0]["params"].reverse()
+            copied.reverse()
+        elif variant == "split":
+            source = next(gp for gp in copied if gp["use_muon"] and len(gp["params"]) > 1)
+            copied.append(dict(source, params=[source["params"].pop()]))
+        opt = muon.MuonWithAuxAdamW(copied, lr=options["lr"], fused_adamw=False)
+        assert opt._g65_origin["matched_build"] == (bb, mode == "zero", 2.)
+        if mode == "zero":
+            with pytest.raises(ValueError, match="conflicting optimizer respect_param_lr_scale"):
+                g.bind_g65_ablation_optimizer(opt, new_module_lr_scale=2., respect_param_lr_scale=False)
+        g.bind_g65_ablation_optimizer(opt, **binding)
+        if mode == "zero":
+            # Simulate a destination with a conflicting pre-existing binding.
+            opt._g65_bound_respect_param_lr_scale = False
+            for gp in opt.param_groups:
+                if not gp["use_muon"]:
+                    rate = .01 * (2. if gp["is_new_module"] else bb if gp["is_backbone"] else
+                                  getattr(gp["params"][0], "_muon_lr_scale", 1.))
+                    gp.update(lr=rate, base_lr=rate)
+            opt.load_state_dict(opt.state_dict())
+            return opt, [(pos, .02 * pos._lr_scale)]
+        opt.load_state_dict((opt if variant in ("reverse", "split") else first).state_dict())
+        return opt, [(raw.gamma_in, .02), (raw.get_parameter(g._ABLATION_KEYS[1]), .14)]
+
+    _round20_vote(build, mode == "zero")
+
+
+@pytest.mark.parametrize("wrong", [False, True])
+def test_g82_round21_zero_peak_hint_separation_without_ledger(muon, ablation_process_group, wrong):
+    def build(raw):
+        pos = raw.blocks[0].mixer.kernel_gen.pos_linear.bias
+        groups = muon.build_muon_param_groups(raw, lr=0., muon_lr=0., weight_decay=0., respect_param_lr_scale=True)
+        copied = [dict(gp, params=list(gp["params"]), _g65_backbone_lr_scale=1.) for gp in groups]
+        opt = muon.MuonWithAuxAdamW(copied, lr=0., fused_adamw=False)
+        assert opt._g65_origin["matched_build"] is None
+        assert g._infer_respect_param_lr_scale(copied, None, (), (), None) is True
+        g.bind_g65_ablation_optimizer(opt, respect_param_lr_scale=not wrong)
+        source = muon.build_muon_optimizer(raw, lr=.01, muon_lr=.03, weight_decay=0.,
+                                            respect_param_lr_scale=True, fused_adamw=False)
+        if wrong:
+            for gp in source.param_groups:
+                if any(g._param_lr_hint(p) not in (None, 1.) for p in gp["params"]):
+                    gp.update(lr=.01, base_lr=.01)
+        opt.load_state_dict(source.state_dict())
+        return opt, [(pos, .01 * pos._lr_scale)]
+
+    _round20_vote(build, wrong, freeze=False, backbone=False)
+
+
+@pytest.mark.parametrize("builder", ["native", "g65"])
+@pytest.mark.parametrize("stripped", [False, True])
+@pytest.mark.parametrize("role", ["is_new_module", "is_projector", "is_backbone"])
+def test_g82_round21_preconstruction_role_tampering(muon, ablation_process_group, builder, stripped, role):
+    def build(raw):
+        make = g.build_g65_ablation_muon_param_groups if builder == "g65" else muon.build_muon_param_groups
+        groups = make(raw, lr=.01, muon_lr=.03, weight_decay=.05, respect_param_lr_scale=True,
+                      backbone_lr_scale=25. if role == "is_backbone" else 1.)
+        if stripped:
+            groups = [dict(gp, params=list(gp["params"])) for gp in groups]
+        gamma = _round20_group(groups, raw.gamma_in)
+        if role == "is_new_module":
+            for gp in groups:
+                gp.pop(role)
+        else:
+            gamma[role] = True
+        opt = muon.MuonWithAuxAdamW(groups, lr=.01, fused_adamw=False)
+        assert opt._g65_origin["has_role_keys"] and opt._g65_origin["invalidated"] is not stripped
+        if role == "is_backbone":
+            g.bind_g65_ablation_optimizer(opt, backbone_lr_scale=25.)
+        checkpoint = opt.state_dict()
+        for gp, saved in zip(groups, checkpoint["param_groups"], strict=True):
+            if gp is gamma:
+                saved.update(lr=.25, base_lr=.25)
+        opt.load_state_dict(checkpoint)
+        return opt, [(raw.gamma_in, .01)]
+
+    _round20_vote(build, True, freeze=False, backbone=False)
+
+
+@pytest.mark.parametrize("builder", ["native", "g65"])
+@pytest.mark.parametrize("target,scope", [("pos", "one"), ("gamma", "one"), ("pos", "both"), ("gamma", "both"),
+                                          ("pos", "coincident"), ("backbone", "coincident")])
+def test_g82_round21_mixed_ablation_bucket_reassignment(muon, ablation_process_group, builder, target, scope):
+    def build(raw, fault):
+        make = g.build_g65_ablation_muon_param_groups if builder == "g65" else muon.build_muon_param_groups
+        pos = raw.blocks[0].mixer.kernel_gen.pos_linear.bias
+        param = {"pos": pos, "gamma": raw.gamma_in, "backbone": raw.backbone.bias}[target]
+        bb = 7. if target == "backbone" else .5
+        if scope == "coincident" and target == "pos":
+            pos._lr_scale = 7.
+        groups = make(raw, lr=.01, muon_lr=.03, weight_decay=0., respect_param_lr_scale=True,
+                      backbone_lr_scale=bb, separate_backbone_groups=target != "backbone")
+        copied = [dict(gp, params=list(gp["params"])) for gp in groups]
+        freeze = _round20_group(copied, raw.get_parameter(g._ABLATION_KEYS[1]))
+        source = _round20_group(copied, param)
+        if fault:
+            source["params"][:] = [p for p in source["params"] if p is not param]
+            freeze["params"].append(param)
+        elif scope == "coincident":
+            assert source is freeze
+        opt = muon.MuonWithAuxAdamW(copied, lr=.01, fused_adamw=False)
+        if fault:
+            assert opt._g65_origin["matched_build"] is None
+        g.bind_g65_ablation_optimizer(opt, respect_param_lr_scale=True, backbone_lr_scale=bb)
+        return opt, [(param, .07)]
+
+    if scope == "one":
+        def asymmetric(raw, fault):
+            opt, targets = build(raw, fault)
+            return opt, targets, "stale freeze" if fault else None
+
+        _round19_vote(asymmetric, True)
+    else:
+        _round20_vote(lambda raw: build(raw, scope == "both"), scope == "both")
+
+
+@pytest.mark.parametrize("builder", ["native", "g65"])
+@pytest.mark.parametrize("sibling", ["none", "discard", "retain", "other_family"])
+def test_g82_round21_sibling_build_ambiguity(muon, ablation_process_group, builder, sibling):
+    attack = sibling in ("retain", "discard")
+    retained = []
+
+    def build(raw):
+        ids = {id(p) for gp in muon.build_muon_param_groups(raw) if gp["use_muon"] for p in gp["params"]}
+        make = g.build_g65_ablation_muon_param_groups if builder == "g65" else muon.build_muon_param_groups
+        opts = dict(weight_decay=0., new_module_param_ids=ids, new_module_lr_scale=2.)
+        groups = make(raw, lr=.01, muon_lr=.03, **opts)
+        copied = [dict(gp, params=list(gp["params"])) for gp in groups]
+        weight = raw.adj_corr_in.mlp[0].weight
+        if attack:
+            other = make(raw, lr=.01, muon_lr=.75, **opts)
+            if sibling == "retain":
+                retained.append(other)
+            del other
+            _round20_group(copied, weight).update(lr=1.5, base_lr=1.5)
+        elif sibling == "other_family":
+            make(raw, lr=.25, muon_lr=.03, **opts)
+        opt = muon.MuonWithAuxAdamW(copied, lr=.01, fused_adamw=False)
+        assert opt._g65_origin["matched_build"] == (1., False, 2.)
+        assert opt._g65_origin["ambiguous_families"] == (frozenset() if sibling == "none" else {attack})
+        g.bind_g65_ablation_optimizer(opt, new_module_lr_scale=2.)
+        return opt, [(weight, .000511414)]
+
+    _round20_vote(build, attack, freeze=False, backbone=False)
+
+
+@pytest.mark.parametrize("role", ["use_muon", "is_projector"])
+@pytest.mark.parametrize("action", ["remove", "repair", "integer"])
+def test_g82_round21_load_prehook_role_inspection(muon, ablation_process_group, role, action):
+    def build(raw):
+        opt = muon.build_muon_optimizer(raw, lr=.01, muon_lr=.03, weight_decay=0., fused_adamw=False)
+        checkpoint = opt.state_dict()
+        original = [gp[role] for gp in checkpoint["param_groups"]]
+        for gp in checkpoint["param_groups"]:
+            if action == "repair":
+                gp.pop(role)
+            elif action == "integer":
+                gp[role] = int(gp[role])
+
+        def change_roles(optimizer, state):
+            groups = [dict(gp) for gp in state["param_groups"]]
+            for gp, value in zip(groups, original, strict=True):
+                if action == "remove":
+                    gp.pop(role)
+                elif action == "repair":
+                    gp[role] = value
+            return dict(state, param_groups=groups)
+
+        with opt.register_load_state_dict_pre_hook(change_roles):
+            opt.load_state_dict(checkpoint)
+        assert not opt._optimizer_load_state_dict_pre_hooks
+        assert opt._g65_missing_muon_role == (action != "repair")
+        return opt, [(raw.gamma_in, .01)]
+
+    _round20_vote(build, action != "repair", freeze=False, backbone=False)
+
+
+@pytest.mark.parametrize("wrong", [False, True])
+def test_g82_round21_inactive_ablation_does_not_hide_hint(muon, wrong):
+    raw = _g79_cpu_student()
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), raw, gdn2_l5_soft_occ_freeze=True,
+                                          gdn2_l5_occ_freeze_lr_scale=7.) as bridge:
+        gates = [raw.get_parameter(k).requires_grad_(False) for k in g._ABLATION_KEYS[1:]]
+        pos = raw.blocks[0].mixer.kernel_gen.pos_linear.bias
+        groups = muon.build_muon_param_groups(raw, lr=.01, muon_lr=.03, weight_decay=0.,
+                                               respect_param_lr_scale=True)
+        copied = [dict(gp, params=list(gp["params"])) for gp in groups]
+        mixed = _round20_group(copied, pos)
+        mixed["params"].extend(gates)
+        if wrong:
+            mixed.update(lr=.07, base_lr=.07)
+        opt = muon.MuonWithAuxAdamW(copied, lr=.01, fused_adamw=False)
+        g.bind_g65_ablation_optimizer(opt, respect_param_lr_scale=True)
+        pos.grad = torch.ones_like(pos)
+        before = pos.detach().clone()
+        if wrong:
+            with pytest.raises(ValueError, match="stale freeze"):
+                bridge.finish_step(opt)
+            assert not opt.state and torch.equal(pos, before)
+        else:
+            bridge.finish_step(opt)
+            torch.testing.assert_close(pos, before - .01 * pos._lr_scale, atol=2e-7, rtol=1e-6)
+
+
+def _round22_plain(groups):
+    return [dict(gp, params=list(gp["params"])) for gp in groups]
+
+
+def _round22_device(value):
+    return torch.tensor(value, dtype=torch.float64).as_subclass(_G82DeviceScalar)
+
+
+@pytest.mark.parametrize("rates", [(None, .01, .005), (0., .01, .005), (.01, None, .005), (.01, 0., .005),
+                                   (.01, .02, .005)])
+@pytest.mark.parametrize("bb", [.5, 12.5])
+def test_g82_round22_backbone_inference_group_order(muon, ablation_process_group, rates, bb):
+    conflict = rates[1] == .02
+
+    def build(raw):
+        params = (raw.gamma_in, raw.adj_corr_in.mlp[0].bias, raw.backbone.bias)
+        groups = [dict(params=[p], lr=0., base_lr=r, weight_decay=0., is_backbone=i == 2, use_muon=False)
+                  for i, (p, r) in enumerate(zip(params, rates, strict=True))]
+        args = groups, rates, {id(params[-1])}, (), False
+        if conflict:
+            with pytest.raises(ValueError, match="inconsistent optimizer backbone_lr_scale"):
+                g._infer_backbone_scale(*args)
+        else:
+            assert g._infer_backbone_scale(*args) == .5
+        opt = muon.MuonWithAuxAdamW(groups, fused_adamw=False)
+        g.bind_g65_ablation_optimizer(opt, backbone_lr_scale=bb)
+        state = opt.state_dict()
+        for gp in state["param_groups"]:
+            peak = .01 * (bb if gp["is_backbone"] else 1.)
+            gp.update(lr=peak, base_lr=peak)
+        opt.load_state_dict(state)
+        return opt, [(params[-1], .005)]
+
+    _round20_vote(build, conflict or bb != .5, freeze=False)
+
+
+def _round22_device_optimizer(muon, raw, copied, separate, fault):
+    bias = raw.backbone.bias
+    if copied:
+        groups = _round22_plain(muon.build_muon_param_groups(
+            raw, lr=.01, muon_lr=.03, weight_decay=0., new_module_param_ids={id(raw.gamma_in)},
+            new_module_lr_scale=2., separate_backbone_groups=separate, backbone_lr_scale=.5))
+    else:
+        groups = [dict(params=[p], use_muon=False, is_backbone=bb, is_new_module=new, weight_decay=0.,
+                       base_lr=peak) for p, peak, bb, new in ((bias, .005, separate, False),
+                       (raw.gamma_in, .02, False, True), (raw.adj_corr_in.mlp[0].bias, .01, False, False))]
+    peaks = tuple(gp["base_lr"] for gp in groups)
+    for gp, peak in zip(groups, peaks, strict=True):
+        gp.update(lr=0., base_lr=0., initial_lr=_round22_device(peak))
+    opt = muon.MuonWithAuxAdamW(groups, lr=0., fused_adamw=True)
+    assert opt._g65_origin["initial_schedule_lrs"] == peaks
+    assert all(type(v) is float for v in opt._g65_origin["initial_schedule_lrs"])
+    bb, new = (12.5 if fault == "backbone" else .5), (50. if fault == "new" else 2.)
+    if fault == "new" and separate:
+        with pytest.raises(ValueError, match="conflicting optimizer new_module_lr_scale"):
+            g.bind_g65_ablation_optimizer(opt, backbone_lr_scale=bb, new_module_lr_scale=new)
+        opt._g65_bound_new_module_lr_scale = new
+    else:
+        g.bind_g65_ablation_optimizer(opt, backbone_lr_scale=bb, new_module_lr_scale=new, respect_param_lr_scale=False)
+    state = opt.state_dict()
+    for gp, saved, peak in zip(groups, state["param_groups"], peaks, strict=True):
+        if any(p is bias or p is raw.backbone.weight for p in gp["params"]):
+            peak = (.03 if gp["use_muon"] else .01) * bb
+        if gp["is_new_module"]:
+            peak = .01 * new
+            saved["new_module_lr_scale"] = new
+        saved.update(lr=peak, base_lr=peak, initial_lr=peak)
+    opt.load_state_dict(state)
+    return opt, [(bias, .005), (raw.gamma_in, .02)]
+
+
+@pytest.mark.parametrize("copied", [False, True])
+@pytest.mark.parametrize("separate", [False, True])
+@pytest.mark.parametrize("fault", [None, "backbone", "new"])
+def test_g82_round22_device_scalar_construction_peaks(muon, ablation_process_group, copied, separate, fault):
+    def build(raw):
+        return _round22_device_optimizer(muon, raw, copied, separate, fault)
+
+    _round20_vote(build, fault is not None, freeze=False)
+
+
+def test_g82_round22_unreadable_construction_peaks():
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    with FakeTensorMode():
+        fake = torch.ones(())
+    invalid = [fake, torch.ones(2), torch.empty((), device="meta"), torch.tensor(True), torch.tensor(1j),
+               torch.ones(1).to_sparse(), True, "1", float("nan"), float("inf")]
+    for value in invalid:
+        assert g._initial_key_lr(dict(lr=value), "lr") is g._UNREADABLE_PEAK
+    device = _round22_device(.01)
+    with _ScalarReads() as trace:
+        assert g._initial_base_lr(dict(lr=device), allow_device=False) is g._UNREADABLE_PEAK
+        with patch.object(g, "_is_cuda_capturing", return_value=True):
+            assert g._initial_schedule_lr(dict(initial_lr=device)) is g._UNREADABLE_PEAK
+    assert trace.reads == 0
+    for snapshots in (((g._UNREADABLE_PEAK,), (.01,)), ((.01,), (g._UNREADABLE_PEAK,))):
+        assert g._resolved_initial_lrs(snapshots) == (None, True)
+        with pytest.raises(ValueError, match="unreadable"):
+            g._infer_across_snapshots(snapshots, lambda _: None, "unreadable")
+
+
+@pytest.mark.parametrize("builder", ["native", "g65"])
+@pytest.mark.parametrize("load", [False, True])
+def test_g82_round22_contradictory_backbone_and_new_module_roles(muon, ablation_process_group, builder, load):
+    def build(raw):
+        make = g.build_g65_ablation_muon_param_groups if builder == "g65" else muon.build_muon_param_groups
+        groups = _round22_plain(make(raw, lr=.01, muon_lr=.03, weight_decay=0., separate_backbone_groups=True))
+        bias = _round20_group(groups, raw.backbone.bias)
+        assert bias["is_backbone"]
+        if not load:
+            bias["is_new_module"] = True
+        opt = muon.MuonWithAuxAdamW(groups, fused_adamw=False)
+        if load:
+            state = opt.state_dict()
+            for gp in state["param_groups"]:
+                if gp["is_backbone"]:
+                    gp["is_new_module"] = True
+            opt.load_state_dict(state)
+        return opt, [(raw.backbone.bias, .01)]
+
+    _round20_vote(build, True, freeze=False)
+
+
+@pytest.mark.parametrize("builder", ["native", "g65"])
+@pytest.mark.parametrize("strip_base", [False, True])
+def test_g82_round22_stripped_all_role_markers_on_copies(muon, ablation_process_group, builder, strip_base):
+    def build(raw):
+        make = g.build_g65_ablation_muon_param_groups if builder == "g65" else muon.build_muon_param_groups
+        groups = _round22_plain(make(raw, lr=.01, muon_lr=.03, weight_decay=.05))
+        for gp in groups:
+            for key in ("is_new_module", "is_backbone", "_lr_scale_applied", "is_projector",
+                        "_g65_backbone_lr_scale", "_g65_respect_param_lr_scale"):
+                gp.pop(key, None)
+            if strip_base:
+                gp.pop("base_lr")
+        opt = muon.MuonWithAuxAdamW(groups, fused_adamw=False)
+        assert opt._g65_origin["has_role_keys"] and opt._g65_origin["matched_build"] is None
+        for gp in groups:
+            gp["base_lr"] = gp["lr"]
+        _round20_group(groups, raw.gamma_in).update(lr=.25, base_lr=.25)
+        return opt, [(raw.gamma_in, .01)]
+
+    _round20_vote(build, True, freeze=False, backbone=False)
+
+
+@pytest.mark.parametrize("decay", ["float", "cpu", "device", "altered"])
+@pytest.mark.parametrize("wrong", [False, True])
+def test_g82_round22_zero_peak_separation_restored_decay_variants(muon, ablation_process_group, decay, wrong):
+    def build(raw):
+        pos = raw.blocks[0].mixer.kernel_gen.pos_linear.bias
+        groups = _round22_plain(muon.build_muon_param_groups(
+            raw, lr=0., muon_lr=0., weight_decay=0., respect_param_lr_scale=True))
+        for gp in groups:
+            gp["_g65_backbone_lr_scale"] = 1.
+        opt = muon.MuonWithAuxAdamW(groups, lr=0., fused_adamw=False)
+        assert opt._g65_origin["matched_build"] is None
+        g.bind_g65_ablation_optimizer(opt, respect_param_lr_scale=not wrong)
+        state = opt.state_dict()
+        for gp, saved in zip(groups, state["param_groups"], strict=True):
+            hinted = any(g._param_lr_hint(p) not in (None, 1.) for p in gp["params"])
+            peak = .03 if gp["use_muon"] else .01 * (pos._lr_scale if hinted and not wrong else 1.)
+            wd = {"float": 0., "cpu": torch.tensor(0.), "device": _round22_device(0.),
+                  "altered": .1 if hinted else 0.}[decay]
+            saved.update(lr=peak, base_lr=peak, weight_decay=wd)
+        # PyTorch requires a deepcopy implementation for tensor subclasses in saved groups.
+        with patch.object(_G82DeviceScalar, "__deepcopy__", lambda value, memo: value.clone()):
+            opt.load_state_dict(state)
+        assert opt._g65_bound_initial_weight_decays == (0.,) * len(groups)
+        return opt, [(raw.gamma_in, .01)]
+
+    with patch.object(torch.cuda, "is_current_stream_capturing", return_value=False):
+        _round20_vote(build, wrong, freeze=False, backbone=False)
+
+
+@pytest.mark.parametrize("builder", ["adamw", "native", "g65"])
+@pytest.mark.parametrize("mixed", [False, True])
+def test_g82_round22_source_tagged_mixed_ablation_bucket(muon, ablation_process_group, builder, mixed):
+    def build(raw):
+        pos = raw.blocks[0].mixer.kernel_gen.pos_linear.bias
+        gates = [raw.get_parameter(k) for k in g._ABLATION_KEYS[1:]]
+        if builder == "adamw":
+            groups = g.apply_g65_ablation_lr_scales([
+                dict(params=[raw.gamma_in, pos, *gates], lr=.01, weight_decay=0.)])
+        else:
+            make = g.build_g65_ablation_muon_param_groups if builder == "g65" else muon.build_muon_param_groups
+            groups = _round22_plain(make(raw, lr=.01, muon_lr=.03, weight_decay=0., respect_param_lr_scale=True))
+            parent = _round20_group(groups, raw.gamma_in)
+            parent.pop("_lr_scale_applied")
+            parent["_g65_source_group_id"] = "parent"
+            _round20_group(groups, gates[0]).update(_g65_source_group_id="parent", _g65_ablation_kind="freeze")
+        if mixed:
+            source = _round20_group(groups, pos)
+            source["params"] = [p for p in source["params"] if p is not pos]
+            _round20_group(groups, gates[0])["params"].append(pos)
+        if builder == "adamw":
+            opt = torch.optim.AdamW(groups, lr=.01)
+        else:
+            opt = muon.MuonWithAuxAdamW(groups, fused_adamw=False)
+            g.bind_g65_ablation_optimizer(opt, respect_param_lr_scale=True)
+        return opt, [(gates[0], .07)]
+
+    _round20_vote(build, mixed, backbone=False)
+
+
+def _round22_evict(muon, model, anchor):
+    for i in range(1025):
+        muon.build_muon_param_groups(model, lr=.1 + i, muon_lr=.1 + i)
+    assert len(g._MUON_BUILD_LEDGER.get(anchor)) == 1024
+
+
+def test_g82_round22_ledger_eviction_retains_sibling_ambiguity(muon, ablation_process_group):
+    def build(raw):
+        # Exercise the real history limit with just two parameters on the same anchor.
+        model = torch.nn.Module()
+        model.register_parameter("weight", raw.adj_corr_in.mlp[0].weight)
+        model.register_parameter("bias", raw.gamma_in)
+        opts = dict(lr=.01, weight_decay=0., new_module_param_ids={id(model.weight)}, new_module_lr_scale=2.)
+        original = muon.build_muon_param_groups(model, muon_lr=.03, **opts)
+        anchor = original[0]["params"][0]
+        _round22_evict(muon, model, anchor)
+        assert g._has_muon_build_history(original)
+        assert g._match_muon_build_ledger(original)[0] is None
+        sibling = muon.build_muon_param_groups(model, muon_lr=.75, **opts)
+        opt = muon.MuonWithAuxAdamW(_round22_plain(sibling), fused_adamw=False)
+        assert opt._g65_origin["matched_build"] == (1., False, 2.)
+        assert opt._g65_origin["ambiguous_families"] == {True}
+        return opt, [(model.bias, .01)]
+
+    _round20_vote(build, True, freeze=False, backbone=False)
+
+
+@pytest.mark.parametrize("conflicting", [False, True])
+def test_g82_round22_weight_decay_partition_no_false_ambiguity(muon, ablation_process_group, conflicting):
+    def build(raw):
+        ids = {id(p) for gp in muon.build_muon_param_groups(raw) if not gp["use_muon"] for p in gp["params"]}
+        opts = dict(muon_lr=.03, new_module_param_ids=ids, new_module_lr_scale=2.)
+        split = muon.build_muon_param_groups(raw, lr=.25 if conflicting else .01, weight_decay=.05, **opts)
+        merged = muon.build_muon_param_groups(raw, lr=.01, weight_decay=0., **opts)
+        assert len(split) > len(merged)
+        opt = muon.MuonWithAuxAdamW(_round22_plain(merged), fused_adamw=False)
+        assert opt._g65_origin["ambiguous_families"] == ({False} if conflicting else frozenset())
+        return opt, [(raw.gamma_in, .02)]
+
+    _round20_vote(build, conflicting, freeze=False, backbone=False)
+
+
+@pytest.mark.parametrize("mutated,evict", [(False, False), (False, True), (True, False)])
+def test_g82_round22_verified_split_survives_sibling_ambiguity(muon, ablation_process_group, mutated, evict):
+    def build(raw):
+        model = torch.nn.Module()
+        model.register_parameter("weight", raw.adj_corr_in.mlp[0].weight)
+        model.register_parameter("other", raw.adj_corr_in.mlp[2].weight)
+        model.register_parameter("bias", raw.gamma_in)
+        opts = dict(lr=.01, weight_decay=0., new_module_param_ids={id(model.weight), id(model.other)},
+                    new_module_lr_scale=2.)
+        groups = muon.build_muon_param_groups(model, muon_lr=.03, **opts)
+        source = _round20_group(groups, model.weight)
+        assert source["use_muon"] and len(source["params"]) == 2
+        if evict:
+            _round22_evict(muon, model, groups[0]["params"][0])
+        muon.build_muon_param_groups(model, muon_lr=.75, **opts)
+        fragment = dict(source, params=[source["params"].pop()], new_module_lr_scale=2.)
+        groups.append(fragment)
+        if mutated:
+            fragment.update(lr=1.5, base_lr=1.5)
+        assert g._verified_muon_split(groups + [source.copy()]) is None
+        assert g._verified_muon_split([source, fragment]) is None
+        if not mutated and not evict:
+            assert g._match_muon_build_ledger(groups) == ((1., False, 2.), frozenset({True}))
+        opt = muon.MuonWithAuxAdamW(groups, fused_adamw=False)
+        assert opt._g65_origin["native_new_module_lr_scale"] == (None if mutated else 2.)
+        g.bind_g65_ablation_optimizer(opt, new_module_lr_scale=2.)
+        if not mutated:
+            # Exercise recovery before a first load with the same wrapped split.
+            del opt._g65_origin
+            opt.load_state_dict(opt.state_dict())
+            assert opt._g65_origin["native_new_module_lr_scale"] == 2.
+        return opt, [(model.bias, .01)]
+
+    _round20_vote(build, mutated, freeze=False, backbone=False)
+
+
+@pytest.mark.parametrize("role", ["use_muon", "is_projector"])
+@pytest.mark.parametrize("action", ["clean", "remove", "integer", "single_use"])
+def test_g82_round22_non_sequence_checkpoint_param_groups(muon, ablation_process_group, role, action):
+    def build(raw):
+        opt = muon.build_muon_optimizer(raw, lr=.01, weight_decay=0., fused_adamw=False)
+
+        def replace(optimizer, state):
+            groups = dict(enumerate(state["param_groups"])).values()
+            for gp in groups:
+                if action == "remove":
+                    gp.pop(role)
+                if action == "integer":
+                    gp[role] = int(gp[role])
+
+            class SingleUse:
+                def __len__(self):
+                    return len(groups)
+
+                def __iter__(self):
+                    assert not hasattr(self, "used")
+                    self.used = True
+                    return iter(groups)
+
+            return dict(state, param_groups=SingleUse() if action == "single_use" else groups)
+
+        with opt.register_load_state_dict_pre_hook(replace):
+            opt.load_state_dict(opt.state_dict())
+        assert opt._g65_missing_muon_role == (action in ("remove", "integer"))
+        return opt, [(raw.gamma_in, .01)]
+
+    _round20_vote(build, action in ("remove", "integer"), freeze=False, backbone=False)
+
+
+@pytest.mark.parametrize("builder", ["g65", "native", "copied"])
+@pytest.mark.parametrize("mode", ["all_new", "all_new_aux", "all_new_matrix", "bb_and_all_new_nonbb_aux"])
+@pytest.mark.parametrize("scenario", ["paused2", "paused50", "base50_init2_load50", "base2_init50_load2", "chimera"])
+def test_g82_round22_paused_all_new_and_disagreeing_snapshots(
+        muon, ablation_process_group, builder, mode, scenario):
+    with_backbone = mode == "bb_and_all_new_nonbb_aux"
+    paused = scenario.startswith("paused")
+    chimera = scenario == "chimera"
+
+    def build(raw):
+        ids = {id(p) for name, p in raw.named_parameters() if p.requires_grad and not name.startswith("backbone.")
+               and (mode == "all_new" or muon.is_muon_parameter(name, p) == (mode == "all_new_matrix"))}
+        bb = .5 if with_backbone else 1.
+        scale = 50. if scenario == "base50_init2_load50" or chimera else 2.
+        opts = dict(lr=0. if paused or chimera else .01, muon_lr=0. if paused else .03, weight_decay=0.,
+                    new_module_param_ids=ids, new_module_lr_scale=scale, separate_backbone_groups=True,
+                    backbone_lr_scale=bb)
+
+        def peak(gp, multiplier):
+            factor = multiplier if gp["is_new_module"] else bb if gp["is_backbone"] else 1.
+            return (.03 if gp["use_muon"] else .01) * factor
+
+        # Inject scheduler metadata before the single destination construction.
+        # A second builder call would introduce independent sibling evidence.
+        init = muon.MuonWithAuxAdamW.__init__
+
+        def initialize(self, params, *args, **kwargs):
+            if not paused:
+                for gp in params:
+                    gp["initial_lr"] = (0. if chimera and gp["use_muon"] else
+                                        peak(gp, 50. if scenario == "base2_init50_load2" else 2.))
+            init(self, params, *args, **kwargs)
+
+        with patch.object(muon.MuonWithAuxAdamW, "__init__", initialize):
+            if builder == "copied":
+                groups = _round22_plain(muon.build_muon_param_groups(raw, **opts))
+                opt = muon.MuonWithAuxAdamW(groups, lr=opts["lr"], fused_adamw=False)
+                assert opt._g65_origin["matched_build"] == (bb, False, scale)
+            else:
+                make = g.build_g65_ablation_muon_optimizer if builder == "g65" else muon.build_muon_optimizer
+                opt = make(raw, fused_adamw=False, **opts)
+        groups = opt.param_groups
+        assert any(gp["is_new_module"] for gp in groups)
+        if paused:
+            for gp in groups:
+                gp["initial_lr"] = peak(gp, 2.)
+            if builder != "native":
+                g.bind_g65_ablation_optimizer(opt, new_module_lr_scale=2., backbone_lr_scale=bb)
+                assert g._initial_snapshots(opt)[1] == tuple(gp["initial_lr"] for gp in groups)
+        state = opt.state_dict()
+        for gp in state["param_groups"]:
+            rate = peak(gp, 50. if scenario == "paused50" else scale)
+            gp.update(lr=rate, base_lr=rate, initial_lr=rate)
+        opt.load_state_dict(state)
+        initial, conflict = g._resolved_initial_lrs(g._initial_snapshots(opt))
+        assert conflict is not paused
+        if paused:
+            assert initial == tuple(peak(gp, 2.) for gp in groups)
+        return opt, [(raw.gamma_in, .02 if id(raw.gamma_in) in ids else .01)]
+
+    _round20_vote(build, scenario != "paused2", freeze=False, backbone=with_backbone)
+
+
+def test_g82_round22_never_adopt_checkpoint_schedule(muon):
+    raw = torch.nn.Linear(8, 8)
+    opt = muon.build_muon_optimizer(raw, lr=0., muon_lr=0., fused_adamw=False)
+    state = opt.state_dict()
+    for gp in state["param_groups"]:
+        gp["initial_lr"] = .5
+    for _ in range(2):
+        opt.load_state_dict(state)
+        g.bind_g65_ablation_optimizer(opt)
+        assert g._initial_snapshots(opt)[1] == (None,) * len(opt.param_groups)
+    assert g._resolved_initial_lrs(((1.5, 0.), (None, .02))) == (None, True)
+    # A partially activated optimizer (live lr != 0 with base_lr == 0) must not adopt initial_lr.
+    partial = muon.build_muon_optimizer(raw, lr=0., muon_lr=0., fused_adamw=False)
+    for gp in partial.param_groups:
+        gp.update(lr=.5, initial_lr=.5)
+    g.bind_g65_ablation_optimizer(partial)
+    assert g._initial_snapshots(partial)[1] == (None,) * len(partial.param_groups)
+    # Stripped copies that drop or add a parameter still retain builder history.
+    raw_sub = _g79_cpu_student()
+    stripped = _round22_plain(muon.build_muon_param_groups(raw_sub, lr=.01, muon_lr=.03, weight_decay=.05))
+    for gp in stripped:
+        for key in ("is_new_module", "is_backbone", "_lr_scale_applied", "is_projector", "base_lr"):
+            gp.pop(key, None)
+    dropped = [dict(gp, params=list(gp["params"])) for gp in stripped]
+    next(gp for gp in dropped if len(gp["params"]) > 1)["params"].pop()
+    assert g._has_muon_build_history(dropped)
+    extra = [dict(gp, params=list(gp["params"])) for gp in stripped]
+    extra[0]["params"].append(torch.nn.Parameter(torch.ones(2)))
+    assert g._has_muon_build_history(extra)
+
+
+@pytest.mark.parametrize("copied", [False, True])
+@pytest.mark.parametrize("separate", [False, True])
+@pytest.mark.parametrize("fault", [None, "new", "backbone"])
+def test_g82_round22_device_scalar_construction_peaks_replay(
+        muon, ablation_process_group, copied, separate, fault):
+    raw = _g79_cpu_student()
+    raw.backbone = torch.nn.Linear(128, 128)
+    with (g.install_g65_stage3_train_accel(ProbeTeacher(), g.DDP(raw, static_graph=True)) as bridge,
+          patch.object(muon.MuonWithAuxAdamW, "_supports_device_found_inf", True)):
+        opt, _ = _round22_device_optimizer(muon, raw, copied, separate, fault)
+        for gp in opt.param_groups:
+            for k in ("lr", "initial_lr", "base_lr"):
+                gp[k] = _round22_device(gp[k])
+        checks = g._OptimizerChecks(graph=True, before_backward=True)
+        with _ScalarReads() as trace:
+            error = bridge._optimizer_preflight(opt, None, checks)
+            sig = _round16_signature(bridge, opt, before_backward=True)
+            if not fault:
+                assert error is None
+                bridge._vote_layout("cpu", False, bad_optimizer=checks.invalid, stale_lr=checks.stale_lr, opt_sig=sig)
+                g._step_optimizer(opt, True)
+                bridge._commit(opt, torch.ones(()), torch.ones(()), preflight=(None, checks))
+        assert trace.reads == 0
+        assert bool(error or checks.bad) == bool(fault)
+
+
+def test_g82_round22_eager_tensor_snapshot_reads_once(muon):
+    p = torch.nn.Parameter(torch.ones(3))
+    group = dict(params=[p], use_muon=False, lr=0., base_lr=_round22_device(.01),
+                 initial_lr=_round22_device(.01))
+    with _ScalarReads() as trace:
+        opt = muon.MuonWithAuxAdamW([group], fused_adamw=False)
+        g.bind_g65_ablation_optimizer(opt)
+    assert trace.reads == 2
+    assert g._initial_snapshots(opt) == ((.01,), (.01,))
+    group["base_lr"].zero_()
+    group["initial_lr"].zero_()
+    assert g._initial_snapshots(opt) == ((.01,), (.01,))
+
+
+def test_g82_round22_summary_across_anchors_and_overflow(muon):
+    params = [torch.nn.Parameter(torch.ones(2)) for _ in range(13)]
+    groups = [dict(params=[p], use_muon=False, is_new_module=True, base_lr=.02) for p in params]
+    meta = (1., False, 2., object(), len(groups))
+    g._record_muon_build(groups, meta)
+    g._record_muon_build([dict(gp, base_lr=.5) for gp in reversed(groups)], meta)
+    assert g._match_muon_build_ledger(groups) == (meta[:3], frozenset({False}))
+    summary = g._MUON_BUILD_SUMMARY.get(params[0])
+    refs = [g.WeakIdRef(p) for p in params]
+    for mask in range(4097):
+        buckets = [(frozenset([ref]), (False, bool(mask & (1 << i)), None, None), .02)
+                   for i, ref in enumerate(refs)]
+        summary.record(buckets, refs)
+    assert summary.overflow_ambiguous and len(summary.role_signatures) == 4096
+    assert g._match_muon_build_ledger(groups) == (meta[:3], frozenset({False, True}))
+    del groups, params
+    assert all(ref() is None for ref in refs)
+
+
+@pytest.mark.parametrize("builder", ["native", "g65"])
+@pytest.mark.parametrize("variant", ["drop_anchor", "aux_only", "iter"])
+def test_g82_round23_stripped_copy_anchor_subset_and_iter(muon, ablation_process_group, builder, variant):
+    def build(raw):
+        make = g.build_g65_ablation_muon_param_groups if builder == "g65" else muon.build_muon_param_groups
+        groups = _round22_plain(make(raw, lr=.01, muon_lr=.03, weight_decay=.05, respect_param_lr_scale=True))
+        for gp in groups:
+            for key in ("is_new_module", "is_backbone", "_lr_scale_applied", "is_projector",
+                        "_g65_backbone_lr_scale", "_g65_respect_param_lr_scale", "base_lr"):
+                gp.pop(key, None)
+        if variant == "drop_anchor":
+            groups[0]["params"].pop(0)
+        elif variant == "aux_only":
+            groups = [gp for gp in groups if not gp["use_muon"]]
+        else:
+            for gp in groups:
+                gp["params"] = iter(gp["params"])
+        opt = muon.MuonWithAuxAdamW(groups, lr=.01, fused_adamw=False)
+        assert opt._g65_origin["has_role_keys"]
+        state = opt.state_dict()
+        for gp, saved in zip(opt.param_groups, state["param_groups"], strict=True):
+            saved["base_lr"] = saved["lr"]
+            if any(p is raw.gamma_in for p in gp["params"]):
+                saved.update(lr=.25, base_lr=.25)
+        opt.load_state_dict(state)
+        return opt, [(raw.gamma_in, .01)]
+
+    _round20_vote(build, True, freeze=False, backbone=False)
+
+
+@pytest.mark.parametrize("builder", ["g65", "native"])
+@pytest.mark.parametrize("mode", ["all_new", "all_new_aux", "all_new_matrix", "bb_and_all_new_nonbb_aux"])
+def test_g82_round23_paused_warmup_step0_without_load_or_rebind(muon, ablation_process_group, builder, mode):
+    with_bb = mode == "bb_and_all_new_nonbb_aux"
+
+    def build(raw):
+        bb = .5 if with_bb else 1.
+        ids = {id(p) for name, p in raw.named_parameters() if p.requires_grad and not name.startswith("backbone.")
+               and (mode == "all_new" or muon.is_muon_parameter(name, p) == (mode == "all_new_matrix"))}
+        make = g.build_g65_ablation_muon_optimizer if builder == "g65" else muon.build_muon_optimizer
+        opt = make(raw, lr=0., muon_lr=0., weight_decay=0., new_module_param_ids=ids,
+                   new_module_lr_scale=2., backbone_lr_scale=bb, separate_backbone_groups=True, fused_adamw=False)
+        for gp in opt.param_groups:
+            factor = 2. if gp["is_new_module"] else bb if gp["is_backbone"] else 1.
+            gp["initial_lr"] = (.03 if gp["use_muon"] else .01) * factor
+        return opt, [(raw.gamma_in, 0.)]
+
+    _round20_vote(build, False, freeze=False, backbone=with_bb)
+
+
+def test_g82_round23_wrapped_partial_split_promotion_rejected(muon, ablation_process_group):
+    def build(raw):
+        groups = muon.build_muon_param_groups(
+            raw, lr=.01, muon_lr=.03, weight_decay=0., new_module_lr_scale=50.,
+            new_module_param_ids={id(raw.adj_corr_in.mlp[0].bias)})
+        src = _round20_group(groups, raw.gamma_in)
+        src["params"][:] = [p for p in src["params"] if p is not raw.gamma_in]
+        groups.append(dict(src, params=[raw.gamma_in], is_new_module=True, lr=.50, base_lr=.50))
+        opt = muon.MuonWithAuxAdamW(groups, lr=.01, fused_adamw=False)
+        assert opt._g65_origin["invalidated"]
+        g.bind_g65_ablation_optimizer(opt, new_module_lr_scale=50.)
+        return opt, [(raw.gamma_in, .01)]
+
+    _round20_vote(build, True, freeze=False, backbone=False)
+
+
+@pytest.mark.parametrize("mode", ["partial_at_init", "lr_only", "fp32", "reopen", "wd_bool", "capture_wd_wrong",
+                                  "capture_wd_right"])
+def test_g82_round23_construction_edge_cases(muon, ablation_process_group, mode):
+    reject = mode not in ("fp32", "reopen", "capture_wd_right")
+
+    def build(raw):
+        pos = raw.blocks[0].mixer.kernel_gen.pos_linear.bias
+        if mode == "reopen":
+            gs = [dict(params=[p], use_muon=False, lr=rate, weight_decay=0.)
+                  for p, rate in ((raw.gamma_in, .01), (raw.adj_corr_in.mlp[0].bias, 0.))]
+            first = muon.MuonWithAuxAdamW(gs, lr=.01, fused_adamw=False)
+            opt = muon.MuonWithAuxAdamW(_round22_plain(first.param_groups), lr=.01, fused_adamw=False)
+            assert not opt._g65_origin["has_role_keys"]
+            return opt, [(raw.gamma_in, .01)]
+        if mode in ("wd_bool", "capture_wd_wrong", "capture_wd_right"):
+            gs = _round22_plain(muon.build_muon_param_groups(
+                raw, lr=0., muon_lr=0., weight_decay=0., respect_param_lr_scale=True))
+            for gp in gs:
+                gp["_g65_backbone_lr_scale"] = 1.
+                gp["weight_decay"] = False if mode == "wd_bool" else _round22_device(0.)
+            ctx = (patch.object(g, "_is_cuda_capturing", return_value=True)
+                   if mode.startswith("capture_wd") else g.nullcontext())
+            with ctx:
+                opt = muon.MuonWithAuxAdamW(gs, lr=0., fused_adamw=False)
+            right = mode == "capture_wd_right"
+            g.bind_g65_ablation_optimizer(opt, respect_param_lr_scale=right)
+            state = opt.state_dict()
+            for gp, saved in zip(gs, state["param_groups"], strict=True):
+                hinted = any(g._param_lr_hint(p) not in (None, 1.) for p in gp["params"])
+                peak = .03 if gp["use_muon"] else .01 * (pos._lr_scale if hinted and right else 1.)
+                saved.update(lr=peak, base_lr=peak, weight_decay=0.)
+            opt.load_state_dict(state)
+            return opt, [(pos, .01 * pos._lr_scale)]
+        lr = 0. if mode == "partial_at_init" else .01
+        gs = _round22_plain(muon.build_muon_param_groups(
+            raw, lr=lr, muon_lr=lr, weight_decay=0., new_module_lr_scale=2.,
+            new_module_param_ids={id(p) for p in raw.parameters()}))
+        for gp in gs:
+            if mode == "lr_only":
+                gp.pop("base_lr")
+            elif mode == "fp32":
+                gp["base_lr"] = _round22_device(gp["lr"]).float()
+            elif mode == "partial_at_init":
+                gp["initial_lr"] = .5
+        if mode == "partial_at_init":
+            gs[-1]["lr"] = .005
+        opt = muon.MuonWithAuxAdamW(gs, lr=.5 if mode == "lr_only" else lr, fused_adamw=False)
+        if mode == "fp32":
+            assert opt._g65_origin["matched_build"] == (1., False, 2.)
+        if mode == "partial_at_init":
+            with pytest.raises(ValueError, match="conflicting optimizer new_module_lr_scale"):
+                g.bind_g65_ablation_optimizer(opt, new_module_lr_scale=2.)
+            g.bind_g65_ablation_optimizer(opt)
+        else:
+            g.bind_g65_ablation_optimizer(opt, new_module_lr_scale=2.)
+        state = opt.state_dict()
+        rate = .02 if mode == "fp32" else .5
+        for saved in state["param_groups"]:
+            saved.update(lr=rate, base_lr=rate, initial_lr=rate)
+        opt.load_state_dict(state)
+        return opt, [(raw.gamma_in, .02)]
+
+    _round20_vote(build, reject, freeze=False, backbone=False)
+
+
+def test_g82_round23_summary_prunes_dead_param_memberships(muon):
+    anchor = torch.nn.Parameter(torch.zeros(4, 4))
+    view = torch.nn.Module()
+    view.register_parameter("weight", anchor)
+    for _ in range(200):
+        view.bias = torch.nn.Parameter(torch.zeros(2))
+        muon.build_muon_param_groups(view, lr=.01, muon_lr=.03, weight_decay=0.)
+    gc.collect()
+    summary = g._MUON_BUILD_SUMMARY.get(anchor)
+    assert not summary.overflow_built and len(summary.built_param_sets) <= 16
+    for _ in range(16):
+        view.bias = torch.nn.Parameter(torch.zeros(2))
+        muon.build_muon_param_groups(view, lr=.01, muon_lr=.03, weight_decay=0.)
+    gc.collect()
+    assert not summary.overflow_built and len(summary.built_param_sets) <= 16
+
+
+@pytest.mark.parametrize("builder", ["native", "g65"])
+@pytest.mark.parametrize("mutated", [False, True])
+def test_g82_round24_unwrapped_singleton_bucket_promotion(muon, ablation_process_group, builder, mutated):
+    def build(raw):
+        make = g.build_g65_ablation_muon_param_groups if builder == "g65" else muon.build_muon_param_groups
+        groups = make(raw, lr=.01, muon_lr=.03, weight_decay=.05, separate_backbone_groups=True,
+                      backbone_lr_scale=.5, respect_param_lr_scale=True)
+        idx = next(i for i, gp in enumerate(groups) if any(p is raw.backbone.bias for p in gp["params"]))
+        plain = dict(groups[idx], params=list(groups[idx]["params"]))
+        if mutated:
+            plain.update(is_backbone=False, is_new_module=True, lr=.50, base_lr=.50)
+        groups[idx] = plain
+        opt = muon.MuonWithAuxAdamW(groups, lr=.01, fused_adamw=False)
+        assert opt._g65_origin["invalidated"] is mutated
+        g.bind_g65_ablation_optimizer(opt, backbone_lr_scale=.5, respect_param_lr_scale=True,
+                                      **({"new_module_lr_scale": 50.} if mutated else {}))
+        return opt, [(raw.backbone.bias, .005)]
+
+    _round20_vote(build, mutated, freeze=False, backbone=True)
+
+
+@pytest.mark.parametrize("builder", ["native", "g65"])
+def test_g82_round24_stripped_drop_anchor_and_add_writer_rejected(muon, ablation_process_group, builder):
+    def build(raw):
+        make = g.build_g65_ablation_muon_param_groups if builder == "g65" else muon.build_muon_param_groups
+        groups = _round22_plain(make(raw, lr=.01, muon_lr=.03, weight_decay=.05, respect_param_lr_scale=True))
+        for gp in groups:
+            for key in ("is_new_module", "is_backbone", "_lr_scale_applied", "is_projector",
+                        "_g65_backbone_lr_scale", "_g65_respect_param_lr_scale", "base_lr"):
+                gp.pop(key, None)
+        groups[0]["params"].pop(0)
+        extra = torch.nn.Parameter(torch.zeros(4))
+        groups[-1]["params"].append(extra)
+        opt = muon.MuonWithAuxAdamW(groups, lr=.01, fused_adamw=False)
+        assert opt._g65_origin["has_role_keys"]
+        state = opt.state_dict()
+        for gp, saved in zip(opt.param_groups, state["param_groups"], strict=True):
+            saved["base_lr"] = saved["lr"]
+            if any(p is raw.gamma_in for p in gp["params"]):
+                saved.update(lr=.25, base_lr=.25)
+        opt.load_state_dict(state)
+        return opt, [(raw.gamma_in, .01)]
+
+    _round20_vote(build, True, freeze=False, backbone=False)
+
+
+def test_g82_round24_implicit_ctor_lr_with_zero_base_rejected(muon, ablation_process_group):
+    def build(raw):
+        gs = _round22_plain(muon.build_muon_param_groups(
+            raw, lr=0., muon_lr=0., weight_decay=0., new_module_lr_scale=2.,
+            new_module_param_ids={id(p) for p in raw.parameters()}))
+        for gp in gs:
+            gp.pop("lr")
+            gp["initial_lr"] = .5
+        opt = muon.MuonWithAuxAdamW(gs, lr=.005, fused_adamw=False)
+        assert g._resolved_initial_lrs(g._initial_snapshots(opt)) == (None, True)
+        with pytest.raises(ValueError, match="conflicting optimizer new_module_lr_scale"):
+            g.bind_g65_ablation_optimizer(opt, new_module_lr_scale=2.)
+        g.bind_g65_ablation_optimizer(opt)
+        state = opt.state_dict()
+        for saved in state["param_groups"]:
+            saved.update(lr=.5, base_lr=.5, initial_lr=.5)
+        opt.load_state_dict(state)
+        return opt, [(raw.gamma_in, .02)]
+
+    _round20_vote(build, True, freeze=False, backbone=False)
+
+
+def test_g82_round24_wrapper_preserving_copy_split_and_lr_only_first_step(muon, ablation_process_group):
+    def build_copy_split(raw):
+        groups = muon.build_muon_param_groups(raw, lr=.01, muon_lr=.03, weight_decay=0.)
+        src = next(gp for gp in groups if gp["use_muon"] and len(gp["params"]) > 1)
+        frag = src.copy()
+        mid = len(src["params"]) // 2
+        src["params"] = list(src["params"][:mid])
+        frag["params"] = list(frag["params"][mid:])
+        groups.append(frag)
+        opt = muon.MuonWithAuxAdamW(groups, lr=.01, fused_adamw=False)
+        assert not opt._g65_origin["invalidated"] and opt._g65_origin["native_new_module_lr_scale"] == 1.
+        return opt, [(raw.gamma_in, .01)]
+
+    _round20_vote(build_copy_split, False, freeze=False, backbone=False)
+
+    def build_lr_only_clean(raw):
+        gs = _round22_plain(muon.build_muon_param_groups(
+            raw, lr=.01, muon_lr=.01, weight_decay=0., new_module_lr_scale=2.,
+            new_module_param_ids={id(p) for p in raw.parameters()}))
+        for gp in gs:
+            gp.pop("base_lr")
+        opt = muon.MuonWithAuxAdamW(gs, lr=.5, fused_adamw=False)
+        assert all(gp["base_lr"] == .02 for gp in opt.param_groups)
+        g.bind_g65_ablation_optimizer(opt, new_module_lr_scale=2.)
+        return opt, [(raw.gamma_in, .02)]
+
+    _round20_vote(build_lr_only_clean, False, freeze=False, backbone=False)
+
+
+def test_g82_round24_three_hand_built_aux_groups_after_unused_builder(muon, ablation_process_group):
+    def build(raw):
+        muon.build_muon_param_groups(raw, lr=.01, muon_lr=.03, weight_decay=.05)
+        params = [raw.gamma_in, raw.adj_corr_in.mlp[0].bias, raw.adj_corr_in.mlp[2].bias]
+        gs = [dict(params=[p], use_muon=False, lr=rate, weight_decay=0.)
+              for p, rate in zip(params, (.01, .005, 0.), strict=True)]
+        opt = muon.MuonWithAuxAdamW(gs, lr=.01, fused_adamw=False)
+        assert not opt._g65_origin["has_role_keys"]
+        return opt, [(raw.gamma_in, .01)]
+
+    _round20_vote(build, False, freeze=False, backbone=False)
+
+
+def test_g82_round24_rejected_ddp_vote_does_not_pin_divergent_paused_schedule(muon, ablation_process_group):
+    from concurrent.futures import ThreadPoolExecutor
+    from torch.testing._internal.distributed.multi_threaded_pg import ProcessLocalGroup
+
+    class Group(ProcessLocalGroup):
+        pg_name = "round24_paused"
+
+    with ExitStack() as stack:
+        pairs = []
+        for rank in range(2):
+            raw = _g79_cpu_student()
+            bridge = stack.enter_context(g.install_g65_stage3_train_accel(
+                ProbeTeacher(), g.DDP(raw, static_graph=True), gdn2_l5_soft_occ_freeze=False))
+            ids = {id(p) for p in raw.parameters()}
+            opt = g.build_g65_ablation_muon_optimizer(
+                raw, lr=0., muon_lr=0., weight_decay=0., new_module_param_ids=ids,
+                new_module_lr_scale=2., fused_adamw=False)
+            mult = 2. if rank == 0 else 3.
+            for gp in opt.param_groups:
+                gp["initial_lr"] = (.03 if gp["use_muon"] else .01) * mult
+            pairs.append((rank, raw, bridge, opt))
+
+        def step(pair):
+            rank, raw, bridge, opt = pair
+            bridge._group = Group(rank, 2)
+            raw.gamma_in.grad = torch.ones_like(raw.gamma_in)
+            try:
+                bridge.finish_step(opt)
+                return "ok"
+            except ValueError as exc:
+                return str(exc)
+            finally:
+                raw.gamma_in.grad = None
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            first = list(pool.map(step, pairs))
+        assert all(res != "ok" for res in first)
+        assert all(g._initial_snapshots(opt)[1] == (None,) * len(opt.param_groups) for _, _, _, opt in pairs)
+        for gp in pairs[1][3].param_groups:
+            gp["initial_lr"] = (.03 if gp["use_muon"] else .01) * 2.
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            second = list(pool.map(step, pairs))
+        assert second == ["ok", "ok"]
+        assert all(g._initial_snapshots(opt)[1] is not None
+                   and all(v > 0 for v in g._initial_snapshots(opt)[1]) for _, _, _, opt in pairs)
+
+
+@pytest.mark.parametrize("builder", ["native", "g65"])
+def test_g82_round25_stripped_subset_retaining_complete_buckets_rejected(muon, ablation_process_group, builder):
+    def build(raw):
+        make = g.build_g65_ablation_muon_param_groups if builder == "g65" else muon.build_muon_param_groups
+        groups = _round22_plain(make(raw, lr=.01, muon_lr=.03, weight_decay=.05, respect_param_lr_scale=True))
+        gamma_grp = _round20_group(groups, raw.gamma_in)
+        groups = [gp for gp in groups if gp is not gamma_grp]
+        target_grp = next(gp for gp in groups if not gp["use_muon"] and len(gp["params"]) > 10)
+        target_param = target_grp["params"][0]
+        for gp in groups:
+            for key in ("is_new_module", "is_backbone", "_lr_scale_applied", "is_projector",
+                        "_g65_backbone_lr_scale", "_g65_respect_param_lr_scale", "base_lr"):
+                gp.pop(key, None)
+        opt = muon.MuonWithAuxAdamW(groups, lr=.01, fused_adamw=False)
+        assert opt._g65_origin["has_role_keys"]
+        state = opt.state_dict()
+        for gp, saved in zip(opt.param_groups, state["param_groups"], strict=True):
+            saved["base_lr"] = saved["lr"]
+            if any(p is target_param for p in gp["params"]):
+                saved.update(lr=.25, base_lr=.25)
+        opt.load_state_dict(state)
+        return opt, [(target_param, .01)]
+
+    _round20_vote(build, True, freeze=False, backbone=False)
+
+
+def test_g82_round25_matched_build_revalidated_after_inference(muon, ablation_process_group):
+    def build(raw):
+        pos = raw.blocks[0].mixer.kernel_gen.pos_linear.bias
+        groups = _round22_plain(muon.build_muon_param_groups(
+            raw, lr=0., muon_lr=0., weight_decay=0., respect_param_lr_scale=True))
+        for gp in groups:
+            gp["initial_lr"] = .03 if gp["use_muon"] else .01
+        opt = muon.MuonWithAuxAdamW(groups, lr=0., fused_adamw=False)
+        assert opt._g65_origin["matched_build"] == (1., True, 1.)
+        state = opt.state_dict()
+        for gp, saved in zip(groups, state["param_groups"], strict=True):
+            rate = .03 if gp["use_muon"] else .01
+            saved.update(lr=rate, base_lr=rate, initial_lr=rate)
+        opt.load_state_dict(state)
+        return opt, [(pos, .01 * pos._lr_scale)]
+
+    _round20_vote(build, True, freeze=False, backbone=False)
+
+
+@pytest.mark.parametrize("kind", ["backbone", "respect"])
+def test_g82_round25_rejected_ddp_vote_rolls_back_inferred_settings(muon, ablation_process_group, kind):
+    from concurrent.futures import ThreadPoolExecutor
+    from torch.testing._internal.distributed.multi_threaded_pg import ProcessLocalGroup
+
+    class Group(ProcessLocalGroup):
+        pg_name = f"round25_{kind}"
+
+    with ExitStack() as stack:
+        pairs = []
+        for rank in range(2):
+            raw = _g79_cpu_student()
+            if kind == "backbone":
+                raw.backbone = torch.nn.Linear(128, 128)
+            bridge = stack.enter_context(g.install_g65_stage3_train_accel(
+                ProbeTeacher(), g.DDP(raw, static_graph=True), gdn2_l5_soft_occ_freeze=False))
+            if kind == "backbone":
+                gs = [dict(params=[raw.gamma_in], lr=0., base_lr=0., weight_decay=0.,
+                           use_muon=False, is_new_module=False, is_backbone=False),
+                      dict(params=[raw.backbone.bias], lr=0., base_lr=0., weight_decay=0.,
+                           use_muon=False, is_new_module=False, is_backbone=True)]
+                opt = muon.MuonWithAuxAdamW(gs, lr=0., fused_adamw=False)
+                opt.param_groups[0]["initial_lr"] = .01
+                opt.param_groups[1]["initial_lr"] = .005 if rank == 0 else .0025
+            else:
+                pos = raw.blocks[0].mixer.kernel_gen.pos_linear.bias
+                gs = [dict(params=[raw.gamma_in], lr=0., base_lr=0., weight_decay=0.,
+                           use_muon=False, is_new_module=False, is_backbone=False),
+                      dict(params=[pos], lr=0., base_lr=0., weight_decay=0.,
+                           use_muon=False, is_new_module=False, is_backbone=False)]
+                opt = muon.MuonWithAuxAdamW(gs, lr=0., fused_adamw=False)
+                opt.param_groups[0]["initial_lr"] = .01
+                opt.param_groups[1]["initial_lr"] = .01 * pos._lr_scale if rank == 0 else .01
+            pairs.append((rank, raw, bridge, opt))
+
+        def step(pair):
+            rank, raw, bridge, opt = pair
+            bridge._group = Group(rank, 2)
+            raw.gamma_in.grad = torch.ones_like(raw.gamma_in)
+            try:
+                bridge.finish_step(opt)
+                return "ok"
+            except ValueError as exc:
+                return str(exc)
+            finally:
+                raw.gamma_in.grad = None
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            first = list(pool.map(step, pairs))
+        assert all(res != "ok" for res in first)
+        for _, _, _, opt in pairs:
+            for attr in ("_g65_bound_backbone_lr_scale", "_g65_bound_respect_param_lr_scale",
+                         "_g65_bound_initial_schedule_lrs", "_g65_bound_partition"):
+                assert not hasattr(opt, attr)
+        if kind == "backbone":
+            pairs[1][3].param_groups[1]["initial_lr"] = .005
+        else:
+            pos1 = pairs[1][1].blocks[0].mixer.kernel_gen.pos_linear.bias
+            pairs[1][3].param_groups[1]["initial_lr"] = .01 * pos1._lr_scale
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            second = list(pool.map(step, pairs))
+        assert second == ["ok", "ok"]
+        if kind == "backbone":
+            assert all(opt._g65_bound_backbone_lr_scale == .5 for _, _, _, opt in pairs)
+        else:
+            assert all(opt._g65_bound_respect_param_lr_scale is True for _, _, _, opt in pairs)
+
+
+@pytest.mark.parametrize("wd", [0., .05])
+@pytest.mark.parametrize("corrupt", [False, True])
+def test_g82_round26_hinted_only_new_module_plain_copy_respect_false(muon, ablation_process_group, wd, corrupt):
+    def build(raw):
+        hinted = [p for _, p in raw.named_parameters() if g._param_lr_hint(p) not in (None, 1.)]
+        hinted_ids = {id(p) for p in hinted}
+        pos = raw.blocks[0].mixer.kernel_gen.pos_linear.bias
+        assert id(pos) in hinted_ids
+        if not corrupt:
+            groups = _round22_plain(muon.build_muon_param_groups(
+                raw, lr=.01, muon_lr=.03, weight_decay=wd,
+                respect_param_lr_scale=False, new_module_param_ids=hinted_ids, new_module_lr_scale=2.))
+            opt = muon.MuonWithAuxAdamW(groups, lr=.01, fused_adamw=False)
+        else:
+            groups = _round22_plain(muon.build_muon_param_groups(
+                raw, lr=0., muon_lr=0., weight_decay=wd,
+                respect_param_lr_scale=False, new_module_param_ids=hinted_ids, new_module_lr_scale=2.))
+            opt = muon.MuonWithAuxAdamW(groups, lr=0., fused_adamw=False)
+            state = opt.state_dict()
+            for gp, saved in zip(opt.param_groups, state["param_groups"], strict=True):
+                rate = .03 if gp["use_muon"] else (.50 if gp["is_new_module"] else .01)
+                saved.update(lr=rate, base_lr=rate, initial_lr=rate)
+            opt.load_state_dict(state)
+        assert opt._g65_origin["matched_build"] == (1., False, 2.)
+        return opt, [(pos, .02)]
+
+    _round20_vote(build, corrupt, freeze=False, backbone=False)
+
+
+@pytest.mark.parametrize("conflict", [False, True])
+def test_g82_round26_zero_backbone_student_plain_copy_nonunit_bb(muon, ablation_process_group, conflict):
+    def build(raw):
+        pos = raw.blocks[0].mixer.kernel_gen.pos_linear.bias
+        groups = _round22_plain(muon.build_muon_param_groups(
+            raw, lr=.01, muon_lr=.03, weight_decay=.05, backbone_lr_scale=.5, respect_param_lr_scale=True))
+        opt = muon.MuonWithAuxAdamW(groups, lr=.01, fused_adamw=False)
+        assert opt._g65_origin["matched_build"] == (.5, True, 1.)
+        if conflict:
+            with pytest.raises(ValueError, match="conflicting optimizer backbone_lr_scale"):
+                g.bind_g65_ablation_optimizer(opt, backbone_lr_scale=2.)
+            opt._g65_bound_backbone_lr_scale = 2.
+        return opt, [(pos, .01 * pos._lr_scale)]
+
+    _round20_vote(build, conflict, freeze=False, backbone=False)
+
+
+@pytest.mark.parametrize("mode", ["paused_stamped", "native_state_dict", "divergent_rollback"])
+def test_g82_round26_explicit_vs_auto_new_module_consensus_parity(muon, ablation_process_group, mode):
+    from concurrent.futures import ThreadPoolExecutor
+    from torch.testing._internal.distributed.multi_threaded_pg import ProcessLocalGroup
+
+    class Group(ProcessLocalGroup):
+        pg_name = f"round26_new_{mode}"
+
+    with ExitStack() as stack:
+        pairs = []
+        for rank in range(2):
+            raw = _g79_cpu_student()
+            bridge = stack.enter_context(g.install_g65_stage3_train_accel(
+                ProbeTeacher(), g.DDP(raw, static_graph=True), gdn2_l5_soft_occ_freeze=False))
+            if mode == "native_state_dict":
+                ids = {id(raw.adj_corr_in.mlp[0].weight)}
+                groups = muon.build_muon_param_groups(
+                    raw, lr=.01, muon_lr=.03, weight_decay=0.,
+                    new_module_param_ids=ids, new_module_lr_scale=2.)
+                opt = muon.MuonWithAuxAdamW(groups, lr=.01, fused_adamw=False)
+                saved = opt.state_dict()
+                if rank == 0:
+                    g.bind_g65_ablation_optimizer(opt, new_module_lr_scale=2.)
+                opt.load_state_dict(saved)
+            else:
+                new_scale = 3. if (mode == "divergent_rollback" and rank == 1) else 2.
+                gs = [dict(params=[raw.gamma_in], lr=0., base_lr=0., weight_decay=0.,
+                           use_muon=False, is_new_module=False, is_backbone=False),
+                      dict(params=[raw.adj_corr_in.mlp[0].bias], lr=0., base_lr=0., weight_decay=0.,
+                           use_muon=False, is_new_module=True, is_backbone=False, new_module_lr_scale=new_scale)]
+                opt = muon.MuonWithAuxAdamW(gs, lr=0., fused_adamw=False)
+                opt.param_groups[0]["initial_lr"] = .01
+                opt.param_groups[1]["initial_lr"] = .01 * new_scale
+                if mode == "paused_stamped" and rank == 0:
+                    g.bind_g65_ablation_optimizer(opt, new_module_lr_scale=2.)
+            pairs.append((rank, raw, bridge, opt))
+
+        def step(pair):
+            rank, raw, bridge, opt = pair
+            bridge._group = Group(rank, 2)
+            raw.gamma_in.grad = torch.ones_like(raw.gamma_in)
+            try:
+                bridge.finish_step(opt)
+                return "ok"
+            except ValueError as exc:
+                return str(exc)
+            finally:
+                raw.gamma_in.grad = None
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            first = list(pool.map(step, pairs))
+        if mode != "divergent_rollback":
+            assert first == ["ok", "ok"]
+            assert all(opt._g65_bound_new_module_lr_scale == 2. for _, _, _, opt in pairs)
+        else:
+            assert all(res != "ok" for res in first)
+            for _, _, _, opt in pairs:
+                for attr in g._G65_BOUND_ATTRS:
+                    assert not hasattr(opt, attr)
+            pairs[1][3].param_groups[1]["initial_lr"] = .02
+            pairs[1][3].param_groups[1]["new_module_lr_scale"] = 2.
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                second = list(pool.map(step, pairs))
+            assert second == ["ok", "ok"]
+            assert all(opt._g65_bound_new_module_lr_scale == 2. for _, _, _, opt in pairs)
+
+
+def test_g82_round26_rejected_eager_vote_restores_fused_scalar_cache(muon, ablation_process_group):
+    from concurrent.futures import ThreadPoolExecutor
+    from torch.testing._internal.distributed.multi_threaded_pg import ProcessLocalGroup
+
+    class Group(ProcessLocalGroup):
+        pg_name = "round26_cache_rollback"
+
+    with ExitStack() as stack:
+        pairs = []
+        for rank in range(2):
+            raw = _g79_cpu_student()
+            bridge = stack.enter_context(g.install_g65_stage3_train_accel(
+                ProbeTeacher(), g.DDP(raw, static_graph=True), gdn2_l5_soft_occ_freeze=False))
+            lr = torch.tensor(.01)
+            gs = [dict(params=[raw.gamma_in], lr=lr, base_lr=lr.clone(), weight_decay=0.,
+                       use_muon=False, is_new_module=False, is_backbone=False)]
+            opt = muon.MuonWithAuxAdamW(gs, lr=.01, fused_adamw=False)
+            pairs.append((rank, raw, bridge, opt, lr))
+
+        def eager(pair):
+            rank, raw, bridge, opt, _ = pair
+            bridge._group = Group(rank, 2)
+            raw.gamma_in.grad = torch.ones_like(raw.gamma_in)
+            try:
+                bridge.finish_step(opt)
+                return "ok"
+            except ValueError as exc:
+                return str(exc)
+            finally:
+                raw.gamma_in.grad = None
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            assert list(pool.map(eager, pairs)) == ["ok", "ok"]
+        pairs[1][4].fill_(.005)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            rejected = list(pool.map(eager, pairs))
+        assert all(res != "ok" for res in rejected)
+        assert pairs[1][3]._g65_fused_scalars[0][1]["lr"] == pytest.approx(.01)
+        pairs[1][4].fill_(.01)
+
+        def replay(pair):
+            rank, _, bridge, opt, _ = pair
+            bridge._group = Group(rank, 2)
+            checks = g._OptimizerChecks(graph=True, before_backward=True)
+            with _ScalarReads() as trace:
+                err = bridge._optimizer_preflight(opt, None, checks)
+                err, sig = g._optimizer_consensus(
+                    opt, bridge._group, bridge._device, err,
+                    param_names=bridge._consensus_param_names, before_backward=True, graph=True)
+                bridge._vote_layout(
+                    bridge._device, False, key="k", chunks=1, layout_error=err,
+                    bad_optimizer=checks.invalid, stale_lr=checks.stale_lr, opt_sig=sig)
+            return trace.reads, checks.bad
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            replayed = list(pool.map(replay, pairs))
+        assert replayed == [(0, None), (0, None)]
+
+
+def test_g82_round26_graph_mode_rejection_rolls_back_bindings(muon, ablation_process_group):
+    from concurrent.futures import ThreadPoolExecutor
+    from torch.testing._internal.distributed.multi_threaded_pg import ProcessLocalGroup
+
+    class Group(ProcessLocalGroup):
+        pg_name = "round26_graph_rollback"
+
+    with ExitStack() as stack:
+        pairs = []
+        for rank in range(2):
+            raw = _g79_cpu_student()
+            raw.backbone = torch.nn.Linear(128, 128)
+            bridge = stack.enter_context(g.install_g65_stage3_train_accel(
+                ProbeTeacher(), g.DDP(raw, static_graph=True), gdn2_l5_soft_occ_freeze=False))
+            gs = [dict(params=[raw.gamma_in], lr=.01, base_lr=.01, weight_decay=0.,
+                       use_muon=False, is_new_module=False, is_backbone=False),
+                  dict(params=[raw.backbone.bias], lr=.005 if rank == 0 else .0025,
+                       base_lr=.005 if rank == 0 else .0025, weight_decay=0.,
+                       use_muon=False, is_new_module=False, is_backbone=True)]
+            opt = muon.MuonWithAuxAdamW(gs, lr=.01, fused_adamw=False)
+            pairs.append((rank, raw, bridge, opt))
+
+        def graph_vote(pair):
+            rank, _, bridge, opt = pair
+            bridge._group = Group(rank, 2)
+            checks = g._OptimizerChecks(graph=True, before_backward=True)
+            with _ScalarReads() as trace:
+                err = bridge._optimizer_preflight(opt, None, checks)
+                err, sig = g._optimizer_consensus(
+                    opt, bridge._group, bridge._device, err,
+                    param_names=bridge._consensus_param_names, before_backward=True, graph=True)
+            try:
+                bridge._vote_layout(
+                    bridge._device, False, key="k", chunks=1, layout_error=err,
+                    bad_optimizer=checks.invalid, stale_lr=checks.stale_lr, opt_sig=sig)
+                status = "ok"
+            except ValueError as exc:
+                g._rollback_bound_attrs(opt, checks)
+                status = str(exc)
+            return status, trace.reads
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            first = list(pool.map(graph_vote, pairs))
+        assert all(status != "ok" and reads == 0 for status, reads in first)
+        for _, _, _, opt in pairs:
+            for attr in g._G65_BOUND_ATTRS:
+                assert not hasattr(opt, attr)
+
+        x, prompt, y = _g79_batch(64, 1)[:3]
+
+        def train_step_replay(pair):
+            rank, _, bridge, opt = pair
+            bridge._group = Group(rank, 2)
+            seen_graph = []
+            orig_preflight = bridge._optimizer_preflight
+
+            def spy_preflight(optimizer, layout_error, checks=None):
+                seen_graph.append(bool(checks is not None and checks.graph))
+                return orig_preflight(optimizer, layout_error, checks)
+
+            with (patch.object(bridge, "_can_capture", return_value=True) as can_cap,
+                  patch.object(bridge, "_lookup_graph", return_value=g._GraphPlans(training=object())),
+                  patch.object(bridge, "_training_signature", return_value=("replay",)),
+                  patch.object(bridge, "_optimizer_preflight", side_effect=spy_preflight),
+                  _ScalarReads() as trace):
+                try:
+                    bridge.train_step(x, prompt, target_masks=y, optimizer=opt)
+                    status = "ok"
+                except ValueError as exc:
+                    status = str(exc)
+            return status, trace.reads, can_cap.call_count, seen_graph
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            second = list(pool.map(train_step_replay, pairs))
+        assert all(g._DDP_OPT_MISMATCH in status and reads == 1 and calls == 1 and seen == [True]
+                   for status, reads, calls, seen in second)
+        for _, _, _, opt in pairs:
+            for attr in g._G65_BOUND_ATTRS:
+                assert not hasattr(opt, attr)
+
+
+@pytest.mark.parametrize("wd", [0., .05])
+@pytest.mark.parametrize("mode", ["corrupt_50x", "clean_false", "clean_true"])
+def test_g82_round27_ambiguous_matched_build_hinted_only(muon, ablation_process_group, wd, mode):
+    def build(raw):
+        hinted_ids = {id(p) for _, p in raw.named_parameters() if g._param_lr_hint(p) not in (None, 1.)}
+        pos = raw.blocks[0].mixer.kernel_gen.pos_linear.bias
+        g_false = muon.build_muon_param_groups(
+            raw, lr=0., muon_lr=0., weight_decay=wd,
+            respect_param_lr_scale=False, new_module_param_ids=hinted_ids, new_module_lr_scale=2.)
+        muon.build_muon_param_groups(
+            raw, lr=0., muon_lr=0., weight_decay=wd,
+            respect_param_lr_scale=True, new_module_param_ids=hinted_ids, new_module_lr_scale=2.)
+        plain = _round22_plain(g_false)
+        for gp in plain:
+            if gp["use_muon"]:
+                rate = .03
+            elif gp["is_new_module"]:
+                rate = (.50 if mode == "corrupt_50x" else
+                        (.02 * pos._lr_scale if mode == "clean_true" else .02))
+            else:
+                rate = .01
+            gp["initial_lr"] = rate
+        opt = muon.MuonWithAuxAdamW(plain, lr=0., fused_adamw=False)
+        assert opt._g65_origin["matched_build"] == (1., None, 2.)
+        state = opt.state_dict()
+        for gp, saved in zip(opt.param_groups, state["param_groups"], strict=True):
+            rate = gp["initial_lr"]
+            saved.update(lr=rate, base_lr=rate, initial_lr=rate)
+        opt.load_state_dict(state)
+        expected = .02 * pos._lr_scale if mode == "clean_true" else .02
+        return opt, [(pos, expected)]
+
+    _round20_vote(build, mode == "corrupt_50x", freeze=False, backbone=False)
+
+
+@pytest.mark.parametrize("lr_mode", ["float_0049", "fp32_001"])
+def test_g82_round27_fp_inference_canonical_explicit_auto_parity(muon, ablation_process_group, lr_mode):
+    from concurrent.futures import ThreadPoolExecutor
+    from torch.testing._internal.distributed.multi_threaded_pg import ProcessLocalGroup
+
+    class Group(ProcessLocalGroup):
+        pg_name = f"round27_fp_canon_{lr_mode}"
+
+    with ExitStack() as stack:
+        pairs = []
+        for rank in range(2):
+            raw = _g79_cpu_student()
+            bridge = stack.enter_context(g.install_g65_stage3_train_accel(
+                ProbeTeacher(), g.DDP(raw, static_graph=True), gdn2_l5_soft_occ_freeze=False))
+            hinted_ids = {id(p) for _, p in raw.named_parameters() if g._param_lr_hint(p) not in (None, 1.)}
+            base = .0049 if lr_mode == "float_0049" else .01
+            groups = _round22_plain(muon.build_muon_param_groups(
+                raw, lr=base, muon_lr=.03, weight_decay=0.,
+                respect_param_lr_scale=True, new_module_param_ids=hinted_ids, new_module_lr_scale=2.))
+            if lr_mode == "fp32_001":
+                for gp in groups:
+                    val = torch.tensor(gp["lr"], dtype=torch.float32)
+                    gp["lr"] = val
+                    gp["base_lr"] = val.clone()
+            opt = muon.MuonWithAuxAdamW(groups, lr=base, fused_adamw=False)
+            assert opt._g65_origin["matched_build"] == (1., True, 2.)
+            if rank == 0:
+                g.bind_g65_ablation_optimizer(opt, new_module_lr_scale=2., respect_param_lr_scale=True)
+            pairs.append((rank, raw, bridge, opt))
+
+        def step(pair):
+            rank, raw, bridge, opt = pair
+            bridge._group = Group(rank, 2)
+            raw.gamma_in.grad = torch.ones_like(raw.gamma_in)
+            try:
+                bridge.finish_step(opt)
+                return "ok"
+            except ValueError as exc:
+                return str(exc)
+            finally:
+                raw.gamma_in.grad = None
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            res = list(pool.map(step, pairs))
+        assert res == ["ok", "ok"]
+        assert pairs[1][3]._g65_bound_new_module_lr_scale == 2.
+        # Subsequent explicit rebind after automatic inference must also succeed.
+        g.bind_g65_ablation_optimizer(pairs[1][3], new_module_lr_scale=2., respect_param_lr_scale=True)
+
+
+def test_g82_round27_no_new_module_native_vs_plain_copy_consensus(muon, ablation_process_group):
+    from concurrent.futures import ThreadPoolExecutor
+    from torch.testing._internal.distributed.multi_threaded_pg import ProcessLocalGroup
+
+    class Group(ProcessLocalGroup):
+        pg_name = "round27_no_new_native_copy"
+
+    with ExitStack() as stack:
+        pairs = []
+        for rank in range(2):
+            raw = _g79_cpu_student()
+            bridge = stack.enter_context(g.install_g65_stage3_train_accel(
+                ProbeTeacher(), g.DDP(raw, static_graph=True), gdn2_l5_soft_occ_freeze=False))
+            groups = muon.build_muon_param_groups(raw, lr=.01, muon_lr=.03, weight_decay=.05)
+            if rank == 1:
+                groups = _round22_plain(groups)
+            opt = muon.MuonWithAuxAdamW(groups, lr=.01, fused_adamw=False)
+            assert not any(gp.get("is_new_module") for gp in opt.param_groups)
+            pairs.append((rank, raw, bridge, opt))
+
+        def step(pair):
+            rank, raw, bridge, opt = pair
+            bridge._group = Group(rank, 2)
+            raw.gamma_in.grad = torch.ones_like(raw.gamma_in)
+            try:
+                bridge.finish_step(opt)
+                return "ok"
+            except ValueError as exc:
+                return str(exc)
+            finally:
+                raw.gamma_in.grad = None
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            res = list(pool.map(step, pairs))
+        assert res == ["ok", "ok"]
+        assert not hasattr(pairs[0][3], "_g65_bound_new_module_lr_scale")
+        assert not hasattr(pairs[1][3], "_g65_bound_new_module_lr_scale")
+
+
+@pytest.mark.parametrize("mode", ["cross_rank_1ulp_matched", "explicit_fp32_rebind"])
+def test_g82_round28_canonical_preserves_explicit_backbone_binding(muon, ablation_process_group, mode):
+    from concurrent.futures import ThreadPoolExecutor
+    from torch.testing._internal.distributed.multi_threaded_pg import ProcessLocalGroup
+
+    class Group(ProcessLocalGroup):
+        pg_name = f"round28_bb_explicit_{mode}"
+
+    with ExitStack() as stack:
+        pairs = []
+        for rank in range(2):
+            raw = _g79_cpu_student()
+            raw.backbone = torch.nn.Linear(128, 128)
+            bridge = stack.enter_context(g.install_g65_stage3_train_accel(
+                ProbeTeacher(), g.DDP(raw, static_graph=True), gdn2_l5_soft_occ_freeze=False))
+            build_bb = (math.nextafter(.3, 1.) if mode == "cross_rank_1ulp_matched" and rank == 1 else .3)
+            groups = _round22_plain(muon.build_muon_param_groups(
+                raw, lr=.01, muon_lr=.03, weight_decay=0.,
+                separate_backbone_groups=True, backbone_lr_scale=build_bb))
+            for gp in groups:
+                val = torch.tensor(gp["lr"], dtype=torch.float32)
+                gp["lr"] = val
+                gp["base_lr"] = val.clone()
+            opt = muon.MuonWithAuxAdamW(groups, lr=.01, fused_adamw=False)
+            assert opt._g65_origin["matched_build"][0] == build_bb
+            explicit_bb = np.float32(.3) if mode == "explicit_fp32_rebind" else .3
+            g.bind_g65_ablation_optimizer(opt, backbone_lr_scale=explicit_bb)
+            pairs.append((rank, raw, bridge, opt, float(explicit_bb)))
+
+        def step(pair):
+            rank, raw, bridge, opt, _ = pair
+            bridge._group = Group(rank, 2)
+            raw.gamma_in.grad = torch.ones_like(raw.gamma_in)
+            try:
+                bridge.finish_step(opt)
+                return "ok"
+            except ValueError as exc:
+                return str(exc)
+            finally:
+                raw.gamma_in.grad = None
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            res = list(pool.map(step, pairs))
+        assert res == ["ok", "ok"]
+        for _, _, _, opt, expected_bb in pairs:
+            assert opt._g65_bound_backbone_lr_scale == expected_bb
+            g.bind_g65_ablation_optimizer(opt, backbone_lr_scale=expected_bb)
+
+
+def test_g82_round28_checkpoint_stamp_cannot_replace_inferred_multiplier(muon, ablation_process_group):
+    from concurrent.futures import ThreadPoolExecutor
+    from torch.testing._internal.distributed.multi_threaded_pg import ProcessLocalGroup
+
+    class Group(ProcessLocalGroup):
+        pg_name = "round28_ckpt_stamp_new"
+
+    with ExitStack() as stack:
+        pairs = []
+        for rank in range(2):
+            raw = _g79_cpu_student()
+            bridge = stack.enter_context(g.install_g65_stage3_train_accel(
+                ProbeTeacher(), g.DDP(raw, static_graph=True), gdn2_l5_soft_occ_freeze=False))
+            gs = [dict(params=[raw.gamma_in], lr=.01, base_lr=.01, weight_decay=0.,
+                       use_muon=False, is_new_module=False, is_backbone=False),
+                  dict(params=[raw.adj_corr_in.mlp[0].bias], lr=.02, base_lr=.02, weight_decay=0.,
+                       use_muon=False, is_new_module=True, is_backbone=False, new_module_lr_scale=2.)]
+            opt = muon.MuonWithAuxAdamW(gs, lr=.01, fused_adamw=False)
+            assert opt._g65_origin["matched_build"] is None
+            state = opt.state_dict()
+            state["param_groups"][1]["new_module_lr_scale"] = math.nextafter(2., 0.)
+            opt.load_state_dict(state)
+            pairs.append((rank, raw, bridge, opt))
+
+        def step(pair):
+            rank, raw, bridge, opt = pair
+            bridge._group = Group(rank, 2)
+            raw.gamma_in.grad = torch.ones_like(raw.gamma_in)
+            try:
+                bridge.finish_step(opt)
+                return "ok"
+            except ValueError as exc:
+                return str(exc)
+            finally:
+                raw.gamma_in.grad = None
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            first = list(pool.map(step, pairs))
+        assert all(res != "ok" for res in first)
+        for _, _, _, opt in pairs:
+            assert not hasattr(opt, "_g65_bound_new_module_lr_scale")
+            state = opt.state_dict()
+            state["param_groups"][1]["new_module_lr_scale"] = 2.
+            opt.load_state_dict(state)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            second = list(pool.map(step, pairs))
+        assert second == ["ok", "ok"]
+        for _, _, _, opt in pairs:
+            assert opt._g65_bound_new_module_lr_scale == 2.
+            g.bind_g65_ablation_optimizer(opt, new_module_lr_scale=2.)
+
+
+@pytest.mark.parametrize("kind", ["new_7x", "backbone_07x"])
+def test_g82_round29_hand_built_construction_multiplier_canonicalization(muon, ablation_process_group, kind):
+    from concurrent.futures import ThreadPoolExecutor
+    from torch.testing._internal.distributed.multi_threaded_pg import ProcessLocalGroup
+
+    class Group(ProcessLocalGroup):
+        pg_name = f"round29_hand_canon_{kind}"
+
+    with ExitStack() as stack:
+        pairs = []
+        for rank in range(2):
+            raw = _g79_cpu_student()
+            if kind == "backbone_07x":
+                raw.backbone = torch.nn.Linear(128, 128)
+            bridge = stack.enter_context(g.install_g65_stage3_train_accel(
+                ProbeTeacher(), g.DDP(raw, static_graph=True), gdn2_l5_soft_occ_freeze=False))
+            if kind == "new_7x":
+                gs = [dict(params=[raw.gamma_in], lr=.01, base_lr=.01, weight_decay=0.,
+                           use_muon=False, is_new_module=False, is_backbone=False),
+                      dict(params=[raw.adj_corr_in.mlp[0].bias], lr=.07, base_lr=.07, weight_decay=0.,
+                           use_muon=False, is_new_module=True, is_backbone=False, new_module_lr_scale=7.)]
+                opt = muon.MuonWithAuxAdamW(gs, lr=.01, fused_adamw=False)
+                assert opt._g65_origin["initial_new_module_lr_scale"] == 7.
+            else:
+                assert .021 / .03 != .7
+                gs = [dict(params=[raw.gamma_in], lr=.03, base_lr=.03, weight_decay=0.,
+                           use_muon=False, is_new_module=False, is_backbone=False,
+                           _g65_backbone_lr_scale=.7),
+                      dict(params=[raw.backbone.bias], lr=.021, base_lr=.021, weight_decay=0.,
+                           use_muon=False, is_new_module=False, is_backbone=True,
+                           _g65_backbone_lr_scale=.7)]
+                opt = muon.MuonWithAuxAdamW(gs, lr=.03, fused_adamw=False)
+                assert opt._g65_origin["initial_backbone_lr_scale"] == .7
+            assert opt._g65_origin["matched_build"] is None
+            pairs.append((rank, raw, bridge, opt))
+
+        def step(pair):
+            rank, raw, bridge, opt = pair
+            bridge._group = Group(rank, 2)
+            raw.gamma_in.grad = torch.ones_like(raw.gamma_in)
+            try:
+                bridge.finish_step(opt)
+                return "ok"
+            except ValueError as exc:
+                return str(exc)
+            finally:
+                raw.gamma_in.grad = None
+
+        # 1. Altered checkpoint stamp equal to raw FP64 ratio must be rejected before committing bindings.
+        for _, _, _, opt in pairs:
+            state = opt.state_dict()
+            if kind == "new_7x":
+                assert .07 / .01 != 7.
+                state["param_groups"][1]["new_module_lr_scale"] = .07 / .01
+            else:
+                for saved in state["param_groups"]:
+                    saved["_g65_backbone_lr_scale"] = .021 / .03
+            opt.load_state_dict(state)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            bad = list(pool.map(step, pairs))
+        assert all(res != "ok" for res in bad)
+        attr = "_g65_bound_new_module_lr_scale" if kind == "new_7x" else "_g65_bound_backbone_lr_scale"
+        assert all(not hasattr(opt, attr) for _, _, _, opt in pairs)
+
+        # 2. Restoring the legitimate construction multiplier passes, persists exact value, and allows rebind.
+        for _, _, _, opt in pairs:
+            state = opt.state_dict()
+            if kind == "new_7x":
+                state["param_groups"][1]["new_module_lr_scale"] = 7.
+            else:
+                for saved in state["param_groups"]:
+                    saved["_g65_backbone_lr_scale"] = .7
+            opt.load_state_dict(state)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            good = list(pool.map(step, pairs))
+        assert good == ["ok", "ok"]
+        for _, _, _, opt in pairs:
+            if kind == "new_7x":
+                assert opt._g65_bound_new_module_lr_scale == 7.
+                g.bind_g65_ablation_optimizer(opt, new_module_lr_scale=7.)
+            else:
+                assert opt._g65_bound_backbone_lr_scale == .7
+                g.bind_g65_ablation_optimizer(opt, backbone_lr_scale=.7)
+
+
+@pytest.mark.parametrize("with_backbone", [False, True])
+def test_g82_round30_zero_peak_backbone_preserves_unit_fallback(muon, ablation_process_group, with_backbone):
+    from concurrent.futures import ThreadPoolExecutor
+    from torch.testing._internal.distributed.multi_threaded_pg import ProcessLocalGroup
+
+    class Group(ProcessLocalGroup):
+        pg_name = f"round30_zero_bb_{with_backbone}"
+
+    with ExitStack() as stack:
+        pairs = []
+        for rank in range(2):
+            raw = _g79_cpu_student()
+            if with_backbone:
+                raw.backbone = torch.nn.Linear(128, 128)
+            bridge = stack.enter_context(g.install_g65_stage3_train_accel(
+                ProbeTeacher(), g.DDP(raw, static_graph=True), gdn2_l5_soft_occ_freeze=False))
+            params = [raw.gamma_in, raw.backbone.bias] if with_backbone else [raw.gamma_in]
+            gs = [dict(params=params, lr=0., base_lr=0., weight_decay=0.,
+                       use_muon=False, is_new_module=False, is_backbone=False,
+                       _g65_backbone_lr_scale=math.nextafter(1., 2.))]
+            opt = muon.MuonWithAuxAdamW(gs, lr=0., fused_adamw=False)
+            state = opt.state_dict()
+            state["param_groups"][0].pop("_g65_backbone_lr_scale", None)
+            opt.load_state_dict(state)
+            if rank == 0:
+                g.bind_g65_ablation_optimizer(opt, backbone_lr_scale=1.)
+            pairs.append((rank, raw, bridge, opt))
+
+        def step(pair):
+            rank, raw, bridge, opt = pair
+            bridge._group = Group(rank, 2)
+            raw.gamma_in.grad = torch.ones_like(raw.gamma_in)
+            try:
+                bridge.finish_step(opt)
+                return "ok"
+            except ValueError as exc:
+                return str(exc)
+            finally:
+                raw.gamma_in.grad = None
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            res = list(pool.map(step, pairs))
+        assert res == ["ok", "ok"]
+        for _, _, _, opt in pairs:
+            assert opt._g65_bound_backbone_lr_scale == 1.
+            g.bind_g65_ablation_optimizer(opt, backbone_lr_scale=1.)
+
+
+def test_g82_round30_numpy_float32_backbone_stamp_rejected_on_step1(muon, ablation_process_group):
+    from concurrent.futures import ThreadPoolExecutor
+    from torch.testing._internal.distributed.multi_threaded_pg import ProcessLocalGroup
+
+    class Group(ProcessLocalGroup):
+        pg_name = "round30_np_f32_bb"
+
+    with ExitStack() as stack:
+        pairs = []
+        for rank in range(2):
+            raw = _g79_cpu_student()
+            raw.backbone = torch.nn.Linear(128, 128)
+            bridge = stack.enter_context(g.install_g65_stage3_train_accel(
+                ProbeTeacher(), g.DDP(raw, static_graph=True), gdn2_l5_soft_occ_freeze=False))
+            gs = [dict(params=[raw.gamma_in], lr=.03, base_lr=.03, weight_decay=0.,
+                       use_muon=False, is_new_module=False, is_backbone=False, _g65_backbone_lr_scale=.7),
+                  dict(params=[raw.backbone.bias], lr=.021, base_lr=.021, weight_decay=0.,
+                       use_muon=False, is_new_module=False, is_backbone=True, _g65_backbone_lr_scale=.7)]
+            opt = muon.MuonWithAuxAdamW(gs, lr=.03, fused_adamw=False)
+            state = opt.state_dict()
+            for saved in state["param_groups"]:
+                saved["_g65_backbone_lr_scale"] = np.float32(.7)
+            opt.load_state_dict(state)
+            pairs.append((rank, raw, bridge, opt, raw.gamma_in.detach().clone()))
+
+        def step(pair):
+            rank, raw, bridge, opt, _ = pair
+            bridge._group = Group(rank, 2)
+            raw.gamma_in.grad = torch.ones_like(raw.gamma_in)
+            try:
+                bridge.finish_step(opt)
+                return "ok"
+            except ValueError as exc:
+                return str(exc)
+            finally:
+                raw.gamma_in.grad = None
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            bad = list(pool.map(step, pairs))
+        assert all(res != "ok" for res in bad)
+        for _, raw, _, opt, orig in pairs:
+            assert torch.equal(raw.gamma_in, orig)
+            assert not opt.state
+            assert not hasattr(opt, "_g65_bound_backbone_lr_scale")
+            state = opt.state_dict()
+            for saved in state["param_groups"]:
+                saved["_g65_backbone_lr_scale"] = .7
+            opt.load_state_dict(state)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            assert list(pool.map(step, pairs)) == ["ok", "ok"]
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            assert list(pool.map(step, pairs)) == ["ok", "ok"]
+
+
+def test_g82_round30_fp32_tensor_new_module_stamp_exact_validation(muon, ablation_process_group):
+    from concurrent.futures import ThreadPoolExecutor
+    from torch.testing._internal.distributed.multi_threaded_pg import ProcessLocalGroup
+
+    class Group(ProcessLocalGroup):
+        pg_name = "round30_fp32_tensor_new_stamp"
+
+    with ExitStack() as stack:
+        pairs = []
+        for rank in range(2):
+            raw = _g79_cpu_student()
+            bridge = stack.enter_context(g.install_g65_stage3_train_accel(
+                ProbeTeacher(), g.DDP(raw, static_graph=True), gdn2_l5_soft_occ_freeze=False))
+            stamp = torch.tensor(7., dtype=torch.float32)
+            gs = [dict(params=[raw.gamma_in], lr=.01, base_lr=.01, weight_decay=0.,
+                       use_muon=False, is_new_module=False, is_backbone=False),
+                  dict(params=[raw.adj_corr_in.mlp[0].bias], lr=.07, base_lr=.07, weight_decay=0.,
+                       use_muon=False, is_new_module=True, is_backbone=False, new_module_lr_scale=stamp)]
+            opt = muon.MuonWithAuxAdamW(gs, lr=.01, fused_adamw=False)
+            pairs.append((rank, raw, bridge, opt))
+
+        def step(pair):
+            rank, raw, bridge, opt = pair
+            bridge._group = Group(rank, 2)
+            raw.gamma_in.grad = torch.ones_like(raw.gamma_in)
+            try:
+                bridge.finish_step(opt)
+                return "ok"
+            except ValueError as exc:
+                return str(exc)
+            finally:
+                raw.gamma_in.grad = None
+
+        ulp_bad = float(np.nextafter(np.float32(7.), np.float32(8.)))
+        for _, _, _, opt in pairs:
+            state = opt.state_dict()
+            state["param_groups"][1]["new_module_lr_scale"] = torch.tensor(ulp_bad, dtype=torch.float32)
+            opt.load_state_dict(state)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            rejected = list(pool.map(step, pairs))
+        assert all(res != "ok" for res in rejected)
+        assert all(not hasattr(opt, "_g65_bound_new_module_lr_scale") for _, _, _, opt in pairs)
+
+        for _, _, _, opt in pairs:
+            state = opt.state_dict()
+            state["param_groups"][1]["new_module_lr_scale"] = torch.tensor(7., dtype=torch.float32)
+            opt.load_state_dict(state)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            assert list(pool.map(step, pairs)) == ["ok", "ok"]
+        assert all(opt._g65_bound_new_module_lr_scale == 7. for _, _, _, opt in pairs)
+
+        # Graph-mode exact comparison on FP32 tensor stamp with 0 scalar reads.
+        bridge0, opt0 = pairs[0][2], pairs[0][3]
+        for val, expect_bad in ((7., False), (ulp_bad, True)):
+            t_stamp = torch.tensor(val, dtype=torch.float32).as_subclass(_G82DeviceScalar)
+            checks = g._OptimizerChecks(graph=True)
+            with patch.dict(opt0.param_groups[1], new_module_lr_scale=t_stamp), _ScalarReads() as trace:
+                bridge0._check_optimizer_ablation_scales(opt0, checks)
+            assert trace.reads == 0
+            assert bool(checks.bad) is expect_bad
+
+
+@pytest.mark.parametrize("mode", ["zero_merged_plus_matrix", "positive_merged"])
+def test_g82_round31_merged_backbone_structural_fallback_never_canonicalized(muon, ablation_process_group, mode):
+    from concurrent.futures import ThreadPoolExecutor
+    from torch.testing._internal.distributed.multi_threaded_pg import ProcessLocalGroup
+
+    class Group(ProcessLocalGroup):
+        pg_name = f"round31_merged_bb_{mode}"
+
+    with ExitStack() as stack:
+        pairs = []
+        for rank in range(2):
+            raw = _g79_cpu_student()
+            raw.backbone = torch.nn.Linear(128, 128)
+            bridge = stack.enter_context(g.install_g65_stage3_train_accel(
+                ProbeTeacher(), g.DDP(raw, static_graph=True), gdn2_l5_soft_occ_freeze=False))
+            stamp = math.nextafter(1., 2.)
+            if mode == "zero_merged_plus_matrix":
+                gs = [dict(params=[raw.gamma_in, raw.backbone.bias], lr=0., base_lr=0., weight_decay=0.,
+                           use_muon=False, is_new_module=False, is_backbone=False, _g65_backbone_lr_scale=stamp),
+                      dict(params=[raw.adj_corr_in.mlp[0].weight], lr=.03, base_lr=.03, weight_decay=0.,
+                           use_muon=True, is_new_module=False, is_backbone=False, _g65_backbone_lr_scale=stamp)]
+                opt = muon.MuonWithAuxAdamW(gs, lr=0., fused_adamw=False)
+            else:
+                gs = [dict(params=[raw.gamma_in, raw.backbone.bias], lr=.01, base_lr=.01, weight_decay=0.,
+                           use_muon=False, is_new_module=False, is_backbone=False, _g65_backbone_lr_scale=stamp)]
+                opt = muon.MuonWithAuxAdamW(gs, lr=.01, fused_adamw=False)
+            state = opt.state_dict()
+            for saved in state["param_groups"]:
+                saved.pop("_g65_backbone_lr_scale", None)
+            opt.load_state_dict(state)
+            if rank == 0:
+                g.bind_g65_ablation_optimizer(opt, backbone_lr_scale=1.)
+            pairs.append((rank, raw, bridge, opt))
+
+        def step(pair):
+            rank, raw, bridge, opt = pair
+            bridge._group = Group(rank, 2)
+            raw.gamma_in.grad = torch.ones_like(raw.gamma_in)
+            try:
+                bridge.finish_step(opt)
+                return "ok"
+            except ValueError as exc:
+                return str(exc)
+            finally:
+                raw.gamma_in.grad = None
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            res = list(pool.map(step, pairs))
+        assert res == ["ok", "ok"]
+        for _, _, _, opt in pairs:
+            assert opt._g65_bound_backbone_lr_scale == 1.
+            g.bind_g65_ablation_optimizer(opt, backbone_lr_scale=1.)
+
+
+def test_g82_round31_mixed_precision_new_module_stamp_eager_and_replay_parity(muon, ablation_process_group):
+    from concurrent.futures import ThreadPoolExecutor
+    from torch.testing._internal.distributed.multi_threaded_pg import ProcessLocalGroup
+
+    class Group(ProcessLocalGroup):
+        pg_name = "round31_mixed_prec_new_stamp"
+
+    def make_stamp(spec):
+        if spec == "py07":
+            return .7
+        if spec == "f32_07":
+            return torch.tensor(.7, dtype=torch.float32)
+        if spec == "f64_07":
+            return torch.tensor(.7, dtype=torch.float64)
+        raise AssertionError(spec)
+
+    for sink_spec, peer_spec in (("f32_07", "py07"), ("f32_07", "f64_07"),
+                                 ("py07", "f32_07"), ("f32_07", "f32_07")):
+        with ExitStack() as stack:
+            pairs = []
+            for rank in range(2):
+                raw = _g79_cpu_student()
+                g.prepare_g65_student_for_ddp(raw, qm_absent_null_sink=True, qm_absent_null_sink_lr_scale=3.)
+                bridge = stack.enter_context(g.install_g65_stage3_train_accel(
+                    ProbeTeacher(), g.DDP(raw, static_graph=True),
+                    qm_absent_null_sink=True, qm_absent_null_sink_lr_scale=3.,
+                    gdn2_l5_soft_occ_freeze=False))
+                sink = raw.qm_refiner.absent_null_sink
+                gs = [dict(params=[raw.gamma_in], lr=.03, base_lr=.03, weight_decay=0.,
+                           use_muon=False, is_new_module=False, is_backbone=False),
+                      dict(params=[raw.adj_corr_in.mlp[0].bias], lr=.021, base_lr=.021, weight_decay=0.,
+                           use_muon=False, is_new_module=True, is_backbone=False, new_module_lr_scale=.7),
+                      dict(params=[sink], lr=.021 * 3., base_lr=.021 * 3., weight_decay=0.,
+                           use_muon=False, is_new_module=True, is_backbone=False, new_module_lr_scale=.7)]
+                opt = muon.MuonWithAuxAdamW(gs, lr=.03, fused_adamw=False)
+                state = opt.state_dict()
+                state["param_groups"][1]["new_module_lr_scale"] = make_stamp(peer_spec)
+                state["param_groups"][2]["new_module_lr_scale"] = make_stamp(sink_spec)
+                opt.load_state_dict(state)
+                pairs.append((rank, raw, bridge, opt))
+
+            def step(pair):
+                rank, raw, bridge, opt = pair
+                bridge._group = Group(rank, 2)
+                raw.gamma_in.grad = torch.ones_like(raw.gamma_in)
+                try:
+                    bridge.finish_step(opt)
+                    return "ok"
+                except ValueError as exc:
+                    return str(exc)
+                finally:
+                    raw.gamma_in.grad = None
+
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                assert list(pool.map(step, pairs)) == ["ok", "ok"]
+            bridge0, opt0 = pairs[0][2], pairs[0][3]
+            assert opt0._g65_bound_new_module_lr_scale == .7
+            checks = g._OptimizerChecks(graph=True)
+            p_stamp = make_stamp(peer_spec)
+            s_stamp = make_stamp(sink_spec)
+            if torch.is_tensor(p_stamp):
+                p_stamp = p_stamp.as_subclass(_G82DeviceScalar)
+            if torch.is_tensor(s_stamp):
+                s_stamp = s_stamp.as_subclass(_G82DeviceScalar)
+            with (patch.dict(opt0.param_groups[1], new_module_lr_scale=p_stamp),
+                  patch.dict(opt0.param_groups[2], new_module_lr_scale=s_stamp),
+                  _ScalarReads() as trace):
+                bridge0._check_optimizer_ablation_scales(opt0, checks)
+            assert trace.reads == 0
+            assert not bool(checks.bad)
+
+    # Unbound zero-peak mixed-dtype tamper (FP32 7.0 sink + 7.00005 peer) must reject in BOTH eager and graph replay.
+    with ExitStack() as stack:
+        raw = _g79_cpu_student()
+        bridge = stack.enter_context(g.install_g65_stage3_train_accel(
+            ProbeTeacher(), raw, qm_absent_null_sink=True, qm_absent_null_sink_lr_scale=3.,
+            gdn2_l5_soft_occ_freeze=False))
+        sink = raw.qm_refiner.absent_null_sink
+        gs = [dict(params=[raw.gamma_in], lr=0., base_lr=0., weight_decay=0.,
+                   use_muon=False, is_new_module=False, is_backbone=False),
+              dict(params=[raw.adj_corr_in.mlp[0].bias], lr=0., base_lr=0., weight_decay=0.,
+                   use_muon=False, is_new_module=True, is_backbone=False,
+                   new_module_lr_scale=torch.tensor(7., dtype=torch.float32)),
+              dict(params=[sink], lr=0., base_lr=0., weight_decay=0.,
+                   use_muon=False, is_new_module=True, is_backbone=False,
+                   new_module_lr_scale=torch.tensor(7., dtype=torch.float32))]
+        opt = muon.MuonWithAuxAdamW(gs, lr=0., fused_adamw=False)
+        for peer_bad in (7.00005, torch.tensor(7.00005, dtype=torch.float64)):
+            opt.param_groups[1]["new_module_lr_scale"] = peer_bad
+            opt.param_groups[2]["new_module_lr_scale"] = torch.tensor(7., dtype=torch.float32)
+            with pytest.raises(ValueError, match="stale"):
+                bridge._check_optimizer_ablation_scales(opt)
+            checks = g._OptimizerChecks(graph=True)
+            s_t = torch.tensor(7., dtype=torch.float32).as_subclass(_G82DeviceScalar)
+            p_t = peer_bad.as_subclass(_G82DeviceScalar) if torch.is_tensor(peer_bad) else peer_bad
+            with (patch.dict(opt.param_groups[1], new_module_lr_scale=p_t),
+                  patch.dict(opt.param_groups[2], new_module_lr_scale=s_t),
+                  _ScalarReads() as trace):
+                bridge._check_optimizer_ablation_scales(opt, checks)
+            assert trace.reads == 0
+            assert bool(checks.bad) is True
+
+
+@pytest.mark.parametrize("sink_spec,peer_spec,expect_ok", [
+    ("f64_07", "f32_07", True),
+    ("f32_07", "f64_07", True),
+    ("py07", "f32_07", True),
+    ("f32_07", "py07", True),
+    ("f64_07", "f32_bad", False),
+    ("f32_bad", "f64_07", False),
+])
+def test_g82_round32_unbound_zero_peak_mixed_precision_eager_and_replay_parity(
+        muon, ablation_process_group, sink_spec, peer_spec, expect_ok):
+    from concurrent.futures import ThreadPoolExecutor
+    from torch.testing._internal.distributed.multi_threaded_pg import ProcessLocalGroup
+
+    class Group(ProcessLocalGroup):
+        pg_name = f"round32_zp_mixed_{sink_spec}_{peer_spec}"
+
+    ulp_bad = float(np.nextafter(np.float32(.7), np.float32(1.)))
+
+    def make_stamp(spec):
+        return {"py07": .7, "f32_07": torch.tensor(.7, dtype=torch.float32),
+                "f64_07": torch.tensor(.7, dtype=torch.float64),
+                "f32_bad": torch.tensor(ulp_bad, dtype=torch.float32)}[spec]
+
+    with ExitStack() as stack:
+        pairs = []
+        for rank in range(2):
+            raw = _g79_cpu_student()
+            g.prepare_g65_student_for_ddp(raw, qm_absent_null_sink=True, qm_absent_null_sink_lr_scale=3.)
+            bridge = stack.enter_context(g.install_g65_stage3_train_accel(
+                ProbeTeacher(), g.DDP(raw, static_graph=True),
+                qm_absent_null_sink=True, qm_absent_null_sink_lr_scale=3.,
+                gdn2_l5_soft_occ_freeze=False))
+            sink = raw.qm_refiner.absent_null_sink
+            gs = [dict(params=[raw.gamma_in], lr=0., base_lr=0., weight_decay=0.,
+                       use_muon=False, is_new_module=False, is_backbone=False),
+                  dict(params=[raw.adj_corr_in.mlp[0].bias], lr=0., base_lr=0., weight_decay=0.,
+                       use_muon=False, is_new_module=True, is_backbone=False,
+                       new_module_lr_scale=make_stamp(peer_spec)),
+                  dict(params=[sink], lr=0., base_lr=0., weight_decay=0.,
+                       use_muon=False, is_new_module=True, is_backbone=False,
+                       new_module_lr_scale=make_stamp(sink_spec))]
+            opt = muon.MuonWithAuxAdamW(gs, lr=0., fused_adamw=False)
+            pairs.append((rank, raw, bridge, opt))
+
+        def step(pair):
+            rank, raw, bridge, opt = pair
+            bridge._group = Group(rank, 2)
+            raw.gamma_in.grad = torch.ones_like(raw.gamma_in)
+            try:
+                bridge.finish_step(opt)
+                return "ok"
+            except ValueError as exc:
+                return str(exc)
+            finally:
+                raw.gamma_in.grad = None
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            res = list(pool.map(step, pairs))
+        if expect_ok:
+            assert res == ["ok", "ok"]
+        else:
+            assert all(r != "ok" for r in res)
+
+        bridge0, opt0 = pairs[0][2], pairs[0][3]
+        p_t = make_stamp(peer_spec)
+        s_t = make_stamp(sink_spec)
+        if torch.is_tensor(p_t):
+            p_t = p_t.as_subclass(_G82DeviceScalar)
+        if torch.is_tensor(s_t):
+            s_t = s_t.as_subclass(_G82DeviceScalar)
+        checks = g._OptimizerChecks(graph=True)
+        with (patch.dict(opt0.param_groups[1], new_module_lr_scale=p_t),
+              patch.dict(opt0.param_groups[2], new_module_lr_scale=s_t),
+              _ScalarReads() as trace):
+            bridge0._check_optimizer_ablation_scales(opt0, checks)
+        assert trace.reads == 0
+        assert bool(checks.bad) is (not expect_ok)
+
+
+@pytest.mark.parametrize("sink_spec,peer_spec,expect_ok", [
+    ("f32_07", "py07", True),
+    ("f32_07", "f64_07", True),
+    ("py07", "f32_07", True),
+    ("f32_07", "f32_07", True),
+    ("f32_bad", "py07", False),
+])
+def test_g82_round32_direct_mixed_precision_construction_canonical(
+        muon, ablation_process_group, sink_spec, peer_spec, expect_ok):
+    from concurrent.futures import ThreadPoolExecutor
+    from torch.testing._internal.distributed.multi_threaded_pg import ProcessLocalGroup
+
+    class Group(ProcessLocalGroup):
+        pg_name = f"round32_direct_mixed_{sink_spec}_{peer_spec}"
+
+    ulp_bad = float(np.nextafter(np.float32(.7), np.float32(1.)))
+
+    def make_stamp(spec):
+        return {"py07": .7, "f32_07": torch.tensor(.7, dtype=torch.float32),
+                "f64_07": torch.tensor(.7, dtype=torch.float64),
+                "f32_bad": torch.tensor(ulp_bad, dtype=torch.float32)}[spec]
+
+    with ExitStack() as stack:
+        pairs = []
+        for rank in range(2):
+            raw = _g79_cpu_student()
+            g.prepare_g65_student_for_ddp(raw, qm_absent_null_sink=True, qm_absent_null_sink_lr_scale=3.)
+            bridge = stack.enter_context(g.install_g65_stage3_train_accel(
+                ProbeTeacher(), g.DDP(raw, static_graph=True),
+                qm_absent_null_sink=True, qm_absent_null_sink_lr_scale=3.,
+                gdn2_l5_soft_occ_freeze=False))
+            sink = raw.qm_refiner.absent_null_sink
+            gs = [dict(params=[raw.gamma_in], lr=.03, base_lr=.03, weight_decay=0.,
+                       use_muon=False, is_new_module=False, is_backbone=False),
+                  dict(params=[raw.adj_corr_in.mlp[0].bias], lr=.021, base_lr=.021, weight_decay=0.,
+                       use_muon=False, is_new_module=True, is_backbone=False,
+                       new_module_lr_scale=make_stamp(peer_spec)),
+                  dict(params=[sink], lr=.021 * 3., base_lr=.021 * 3., weight_decay=0.,
+                       use_muon=False, is_new_module=True, is_backbone=False,
+                       new_module_lr_scale=make_stamp(sink_spec))]
+            opt = muon.MuonWithAuxAdamW(gs, lr=.03, fused_adamw=False)
+            pairs.append((rank, raw, bridge, opt))
+
+        def step(pair):
+            rank, raw, bridge, opt = pair
+            bridge._group = Group(rank, 2)
+            raw.gamma_in.grad = torch.ones_like(raw.gamma_in)
+            try:
+                bridge.finish_step(opt)
+                return "ok"
+            except ValueError as exc:
+                return str(exc)
+            finally:
+                raw.gamma_in.grad = None
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            res = list(pool.map(step, pairs))
+        if expect_ok:
+            assert res == ["ok", "ok"]
+            expected = float(np.float32(.7)) if sink_spec == peer_spec == "f32_07" else .7
+            assert all(opt._g65_bound_new_module_lr_scale == expected for _, _, _, opt in pairs)
+        else:
+            assert all(r != "ok" for r in res)
+            assert all(not hasattr(opt, "_g65_bound_new_module_lr_scale") for _, _, _, opt in pairs)
+
+
+def test_g82_round33_capture_graph_thread_local_default_and_bg_event_sync():
+    """R33: _capture_graph defaults capture_error_mode='thread_local' so background
+    prefetcher event.synchronize() calls cannot invalidate multi-chunk graph capture."""
+    from contextlib import nullcontext
+    import threading
+
+    seen = []
+
+    def fake_graph(graph, **kwargs):
+        seen.append(dict(kwargs))
+        return nullcontext()
+
+    with patch.object(torch.cuda, "graph", side_effect=fake_graph):
+        with g._capture_graph(None, stream="s0", pool="p0"):
+            pass
+        with g._capture_graph(None, capture_error_mode="global"):
+            pass
+    assert seen == [
+        {"stream": "s0", "pool": "p0", "capture_error_mode": "thread_local"},
+        {"capture_error_mode": "global"},
+    ]
+
+    if _GPU:
+        # Live CUDA proof: concurrent background-thread event.synchronize() on an
+        # unrelated stream must succeed without invalidating _capture_graph!
+        init_stream = torch.cuda.current_stream()
+        bg_stream = torch.cuda.Stream()
+        cap_stream = torch.cuda.Stream()
+        x = torch.ones(64, device="cuda")
+        y = torch.empty_like(x)
+        bg_stream.wait_stream(init_stream)
+        cap_stream.wait_stream(init_stream)
+        with torch.cuda.stream(bg_stream):
+            ev = torch.cuda.Event()
+            _ = x + 1.0
+            ev.record(bg_stream)
+        with torch.cuda.stream(cap_stream):
+            y.copy_(x * 2.0)
+        torch.cuda.synchronize()
+        entered = threading.Event()
+        done = threading.Event()
+        bg_err = []
+
+        def worker():
+            try:
+                if not entered.wait(timeout=5.0):
+                    raise TimeoutError("capture did not start before worker timeout")
+                ev.synchronize()
+            except BaseException as exc:
+                bg_err.append(exc)
+            finally:
+                done.set()
+
+        t = threading.Thread(target=worker, daemon=True)
+        t.start()
+        graph = torch.cuda.CUDAGraph()
+        with g._capture_graph(graph, stream=cap_stream):
+            entered.set()
+            assert done.wait(timeout=5.0)
+            y.copy_(x * 3.0)
+        t.join(timeout=5.0)
+        assert not t.is_alive()
+        assert not bg_err, f"background event.synchronize() failed during capture: {bg_err}"
+        x.fill_(2.0)
+        graph.replay()
+        torch.cuda.synchronize()
+        assert torch.allclose(y, torch.full_like(y, 6.0))
