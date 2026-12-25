@@ -2,6 +2,7 @@
 from contextlib import closing, ExitStack
 import gc
 import importlib.util
+import inspect
 import json
 import math
 import os
@@ -4527,11 +4528,11 @@ def test_g81_rollout_replays(enabled, cached):
             g._check_replays(bridge, before, steps)
 
 
-def _g82_loader(root, tracks=3, *, sidecar="native", void=False, workers=1, k=3, chunks=1):
+def _g82_loader(root, tracks=3, *, sidecar="native", void=False, workers=1, k=3, chunks=1, length=None, batch_size=1):
     """Put targets, eligible neighbors and ignore in a single little-endian byte."""
     np = g.np
-    n, t = 2 * tracks, 16 * chunks
-    path = g._fixture(root, 32, n, objects=tracks, rollout_chunks=chunks)
+    n, t = 2 * tracks, length or 16 * chunks
+    path = g._fixture(root, 32, n, objects=tracks, rollout_chunks=chunks, rollout_frames=length)
     folder = root / "shard_0000"
     masks = np.zeros((n, t, 32, 4), np.uint8)
     for row in range(n):
@@ -4562,7 +4563,7 @@ def _g82_loader(root, tracks=3, *, sidecar="native", void=False, workers=1, k=3,
         idx.tofile(folder / "distractor_idx.bin")
         native.tofile(folder / "distractor_masks.bin")
     ds = g.data.VOSMemmapDataset(path, load_siblings=True, eager_open_mmaps=False)
-    loader = g.data.DistributedVOSLoader(ds, n if workers > 1 else 1, multi_obj_k=k,
+    loader = g.data.DistributedVOSLoader(ds, n if workers > 1 else batch_size, multi_obj_k=k,
                                          num_threads=workers, shuffle=False, long_window_prob=0.)
     ds.dataset_ids.fill(17)
     return loader
@@ -5298,3 +5299,250 @@ def test_g82_native_k3_benchmark_fixture_adapter(tmp_path, clips, tail_tracks):
         assert torch.equal(view.valid_objects, slot.obj_valid.bool())
         assert (view.distractor_mask.sum((2, 3, 4)) == 16).all()
         assert not (view.distractor_mask & view.target_masks).any()
+
+
+@pytest.mark.parametrize("bad", [None, 0, 1, "yes", g.np.bool_(True), torch.tensor(True)])
+def test_g84_strict_streaming_flag(bad):
+    for factory in (g.G67Stage3AsyncPrefetchAugAdapter, g._GuardedPrefetcher, g.build_g67_stage3_prefetch_aug_loader):
+        with pytest.raises(TypeError, match="rc1_streaming_rollout"):
+            factory(None, "cpu", rc1_streaming_rollout=bad)
+    with pytest.raises(TypeError, match="rc1_streaming_rollout"):
+        g.stage3_view(_batch(), rc1_streaming_rollout=bad)
+    with pytest.raises(TypeError, match="rc1_streaming_rollout"):
+        g._ResolvedReads(None, None, 1, rc1_streaming_rollout=bad)
+    with pytest.raises(TypeError, match="rc1_streaming_rollout"):
+        g._augment_cpu(None, None, None, rc1_streaming_rollout=bad)
+
+
+def test_g84_t16_streaming_future_annotation():
+    rgb = torch.randint(256, (1, 16, 32, 32, 3), dtype=torch.uint8,
+                        generator=torch.Generator().manual_seed(1))
+    masks = torch.zeros(1, 16, 32, 32)
+    masks[:, :, 8:24, 8:24] = 1.
+    valid = torch.ones(1, 16, dtype=torch.bool)
+    params = inspect.signature(g.data.gpu_vos_augment).parameters
+    defaults = {key: value for key, value in g._AUG.items() if key in params}
+
+    def draw(annotation):
+        return g._augment_cpu(rgb, annotation, valid, rc1_streaming_rollout=True, rollout_aug=False,
+                              rgb_norm=g.g65.g62.RGB_NORM, generator=torch.Generator().manual_seed(11),
+                              **defaults)[0]
+
+    changed = masks.clone()
+    changed[:, 8] = 0.
+    before, after = draw(masks), draw(changed)
+    assert not torch.equal(before[1][:, 8], after[1][:, 8])
+    # The legacy overlay plan changed RGB at ticks 2 and 3 for this seed.
+    assert torch.equal(before[0][:, :8].contiguous().view(torch.uint8),
+                       after[0][:, :8].contiguous().view(torch.uint8))
+
+
+def test_g84_t16_streaming_aug_probs(tmp_path):
+    path = g._fixture(tmp_path, 32, 8)
+    with g.build_g67_stage3_prefetch_aug_loader(
+            path, "cpu", batch_size=1, rc1_streaming_rollout=True, rollout_frames=16,
+            long_window_prob=0., n_slots=3) as adapter:
+        assert not adapter.rollout_aug
+        initial = adapter.get_aug_probs()
+        assert all(initial[key] == 0. for key in g._BASE_TRITON)
+        adapter.set_aug_probs(scale_jitter_prob=.25,
+                              **{key: 1. for key in g._BASE_TRITON if key != "temporal_reverse_prob"})
+        updated = adapter.get_aug_probs()
+        assert updated["scale_jitter_prob"] == .25
+        assert all(updated[key] == 0. for key in g._BASE_TRITON)
+
+
+@pytest.mark.parametrize("length,mbs", [(16, 1), (16, 2), (24, 1), (32, 1), (48, 1), (64, 1)])
+@pytest.mark.parametrize("k", [2, 3])
+def test_g84_native_streaming_overlay(tmp_path, length, mbs, k):
+    # Keep real host I/O, permutation, void metadata and packed native overlays.
+    # Substitute the CUDA-only PR-2K multi-object transfer with a CPU unpack.
+    chunks = 1 if length == 24 else length // 16
+
+    def host_init(pf, loader, device, **kwargs):
+        assert kwargs["target_t_len"] == length
+        assert kwargs["b1_longstride_prob"] == 0. and kwargs["gpu_aug_backend"] == "triton"
+        assert not {"rc1_streaming_rollout", "rollout_frames", "restore_native_distractors_k_gt_1"} & kwargs.keys()
+        pf.loader, pf.is_cuda, pf._long_window_dataset = loader, False, None
+        pf.get_aug_probs = pf.get_long_window_config = dict
+
+    with (closing(_g82_loader(tmp_path, tracks=k, void=True, k=k, chunks=chunks, length=length, batch_size=mbs)) as loader,
+          patch.object(g.data.AsyncVOSBatchPrefetcher, "__init__", autospec=True, side_effect=host_init),
+          g.g65.install_g65_stage3_train_accel(ProbeTeacher(), tiny(), rollout_chunks=(1, 2, 3, 4),
+                                                rc1_streaming_rollout=True) as bridge):
+        adapter = g.wrap_g65_with_async_prefetch_augs(
+            bridge, loader, device="cuda", target_hw=32, lookahead=0, rollout_aug=True,
+            restore_native_distractors_k_gt_1=True)
+        assert adapter.rollout_chunks == chunks and adapter.rollout_frames == length
+        pf = adapter.prefetcher
+        assert pf._rc1_streaming_rollout and pf._has_recording_ids and pf._reads.restore_native_distractors_k_gt_1
+        slot = _g82_fill(loader, pf._reads.fill)
+        assert slot.has_distractor and not slot.distractor_p[:, 5].any()
+        assert (slot.distractor_p[:, -1, 0, 0] == (0x3a if k == 2 else 0x2a)).all()
+        batch = pf._finish_batch(_decode_k3_host_slot(slot, 32, True))
+        with patch.object(pf, "next_batch", return_value=batch):
+            view = next(adapter)
+        assert view.frames.shape == (mbs, length, 3, 32, 32)
+        assert bridge._batch_chunks(view.frames) == view.rollout_chunks == chunks
+        assert view.unknown_void_frames[:, 5].all() and not view.supervise_frame_mask[:, 5].any()
+        assert view.distractor_mask[:, -1].flatten(1).any(1).all() and not view.distractor_mask[:, 5].any()
+        assert not (view.distractor_mask & (view.target_masks | view.ignore_pixel_mask)).any()
+        parts = view.chunks()
+        assert [v.frames.size(1) for v in parts] == [length // chunks] * chunks
+        for name in ("frames", "target_masks", "supervise_frame_mask", "unknown_void_frames", "distractor_mask"):
+            assert torch.equal(torch.cat([getattr(part, name) for part in parts], 1), getattr(view, name))
+        if length == 24:
+            with pytest.raises(ValueError, match="expected frames"):
+                g.stage3_view(batch)
+            with pytest.raises(IndexError):
+                view.chunk(1)
+
+
+@pytest.mark.parametrize("length", [16, 24, 32])
+def test_g84_cpu_prefetch(tmp_path, length):
+    chunks = 2 if length == 32 else 1
+    path = g._fixture(tmp_path, 64, 8, objects=2, rollout_chunks=chunks, rollout_frames=length)
+    with g.build_g67_stage3_prefetch_aug_loader(
+            path, "cpu", batch_size=2, multi_obj_k=1, rollout_chunks=chunks, rc1_streaming_rollout=True,
+            rollout_aug=True, shuffle=False, num_threads=1, n_slots=3, gpu_queue_depth=1,
+            long_window_prob=0., dtype=torch.float32) as adapter:
+        view = next(adapter)
+        assert view.frames.shape == (2, length, 3, 64, 64)
+        assert view.rollout_chunks == chunks and len(view.chunks()) == chunks
+        assert adapter.prefetcher._has_recording_ids
+    assert adapter.teardown == g._TEARDOWN
+
+
+@pytest.mark.parametrize("length", [16, 24, 32])
+@pytest.mark.parametrize("cached", [True, False])
+def test_g84_stream_replay_counts(length, cached):
+    chunks, steps = (2 if length == 32 else 1), 4
+    before = dict(train_captures=1)
+    plan = SimpleNamespace(inputs=g.Stage3View(torch.empty(2, length), torch.empty(2, 2), None), chunks=chunks,
+                           counts=dict(cached_rollout_steps=int(cached)))
+    calls = steps * 2
+    stats = dict(train_captures=1, train_replays=steps, rollout_chunks=chunks * steps, stair_fallback=0,
+                 prefix_calls=length//8 * calls, stem_calls=((length + 15)//16 if cached else 2*chunks-1) * calls)
+    bridge = SimpleNamespace(stats=stats, rollout_chunks=chunks, rc1_streaming_rollout=True, teacher_hflip_tta=True,
+                             hard_gt_only=False, _rollout_graph=True, _training_plan=plan)
+    result = g._check_replays(bridge, before, steps)
+    assert result["graph_replays"] == steps and result["teacher_replays"] == chunks * calls
+    assert result["teacher_chunks"] == chunks
+    if cached:
+        bridge.teacher_rollout_engine, bridge.teacher_mode = "g83a", "fp8_fast"
+        with pytest.raises(RuntimeError, match="G83-A"):
+            g._check_replays(bridge, before, steps)
+        stats["g83a_rollout_steps"] = steps
+        g._check_replays(bridge, before, steps)
+    for key in ("train_captures", "prefix_calls", "stem_calls"):
+        with patch.dict(stats, {key: stats[key] + 1}), pytest.raises(RuntimeError, match="rollout graph"):
+            g._check_replays(bridge, before, steps)
+
+
+@pytest.mark.parametrize("length", [16, 24, 32])
+def test_g84_ddp_cli(tmp_path, length):
+    chunks = 2 if length == 32 else 1
+    args = ["g67", "--ddp", "--rank", "0", "--rollout-chunks", str(chunks), "--g65-rc1-streaming-rollout",
+            "--g65-rollout-frames", str(length), "--rollout-aug", "--teacher-rollout-engine", "g83a",
+            "--teacher-window-policy", "spread_v2", "--restore-native-distractors-k-gt-1"]
+    with (patch.object(sys, "argv", args), patch.object(g, "_WORK", tmp_path),
+          patch.object(g, "files_sha256", return_value={}) as sha_fn, patch.object(g, "_save") as save,
+          patch.object(g, "_ddp", return_value={"cases": {"case": {"ranks": [{}]}}}) as run):
+        g.main()
+    save.assert_not_called()
+    assert sha_fn.call_args.kwargs["teacher_rollout_engine"] == "g83a"
+    options = run.call_args.kwargs.copy()
+    assert g._ddp_counts(options) == (g.g65._ddp_warmup_steps(chunks) + 1, g.g65._MIN_ITERS)
+    assert g._teacher_mode(options) == "fp8_fast"
+    bridge = g._bridge_options(options)
+    for settings in (options, bridge):
+        assert settings["rc1_streaming_rollout"] and settings["rollout_frames"] == length
+        assert settings.get("rollout_chunks", 1) == chunks
+    assert bridge["teacher_window_policy"] == "spread_v2" and bridge["teacher_rollout_engine"] == "g83a"
+    assert options["rollout_aug"] and options["restore_native_distractors_k_gt_1"]
+
+
+def test_g84_mixed_length_t16_streaming_causal_aug_and_g83a_hashes():
+    # Mixed-length bridge (rollout_chunks=(1, 2), rc1_streaming_rollout=False) always
+    # streams in G65; G67 must enforce causal streaming aug on T=16 draws too.
+    captured = {}
+
+    class _FakePF:
+        is_cuda = False
+
+        def __init__(self, **cfg):
+            self.cfg = dict(cfg)
+            self._probs = {k: v for k, v in cfg.items() if k.endswith("_prob")}
+            self._lw = {"long_window_prob": float(cfg.get("long_window_prob", 0.))}
+
+        def get_aug_probs(self):
+            return dict(self._probs)
+
+        def get_long_window_config(self):
+            return dict(self._lw)
+
+        def set_aug_probs(self, **kw):
+            self._probs.update(kw)
+
+        def set_long_window_config(self, **kw):
+            kw.pop("flush_queue", None)
+            self._lw.update(kw)
+
+        def flush_gpu_queue(self, **kw):
+            pass
+
+        def close(self):
+            pass
+
+    def fake_factory(_loader, _device, **cfg):
+        captured.update(cfg)
+        return _FakePF(**cfg)
+
+    bridge = SimpleNamespace(rollout_chunks=(1, 2), rc1_streaming_rollout=False, rollout_frames=None,
+                             student=SimpleNamespace(config=SimpleNamespace(img_size=32)))
+    loader = SimpleNamespace(dataset=SimpleNamespace(t_len=16, height=32, width=32),
+                             batch_size=1, multi_obj_k=1, rank=0, _worker_cpus=None)
+    with patch.object(g, "_verify"):
+        adapter = g.G67Stage3AsyncPrefetchAugAdapter(
+            loader, "cpu", bridge=bridge, rollout_chunks=1, rollout_aug=False, _factory=fake_factory)
+        assert captured.get("rc1_streaming_rollout") is True
+        assert adapter.get_aug_probs().get("occ_aug_prob", 0.) == 0.
+        adapter.set_aug_probs(occ_aug_prob=0.4)
+        assert adapter.get_aug_probs().get("occ_aug_prob", 0.) == 0.
+
+    # Verify exact frame-8 suffix intervention under captured config -> 0.0 delta on frames 0..7!
+    gen = torch.Generator().manual_seed(1)
+    rgb = torch.randint(0, 256, (1, 16, 32, 32, 3), dtype=torch.uint8, generator=gen)
+    masks = torch.zeros(1, 16, 32, 32, dtype=torch.float32)
+    masks[:, :, 8:24, 8:24] = 1.
+    valid = torch.ones(1, 16, dtype=torch.bool)
+    import inspect
+    accepted = inspect.signature(g.data.gpu_vos_augment).parameters
+    aug_kw = {k: v for k, v in g._AUG.items() if k in accepted}
+    base_res = g._augment_cpu(rgb.clone(), masks.clone(), valid.clone(), rollout_aug=False,
+                              rc1_streaming_rollout=captured["rc1_streaming_rollout"],
+                              generator=torch.Generator().manual_seed(11), **aug_kw)
+    mut_masks = masks.clone()
+    mut_masks[:, 8] = 0.
+    mut_res = g._augment_cpu(rgb.clone(), mut_masks, valid.clone(), rollout_aug=False,
+                             rc1_streaming_rollout=captured["rc1_streaming_rollout"],
+                             generator=torch.Generator().manual_seed(11), **aug_kw)
+    base_rgb = base_res[0][0] if isinstance(base_res[0], tuple) else base_res[0]
+    mut_rgb = mut_res[0][0] if isinstance(mut_res[0], tuple) else mut_res[0]
+    assert torch.equal(base_rgb[:, :8], mut_rgb[:, :8])
+
+    # Verify G67 files_sha256 propagates teacher_rollout_engine="g83a" digests (g79a + grouped_mm).
+    legacy_h = g.files_sha256(teacher_rollout_engine="legacy")
+    g83a_h = g.files_sha256(teacher_rollout_engine="g83a")
+    assert "g79a" not in legacy_h and "grouped_mm" not in legacy_h
+    assert g83a_h["g79a"] == g.g65.files_sha256(teacher_rollout_engine="g83a")["g79a"]
+    assert g83a_h["grouped_mm"] == g.g65.files_sha256(teacher_rollout_engine="g83a")["grouped_mm"]
+    # Verify identical-rank control passes and rank disagreement on either G83-A
+    # provider digest fails _verify_ddp_config with the real 5-tuple gather shape!
+    with patch.object(g.g65, "_gather", side_effect=lambda local: [local, local]):
+        g.g65._verify_ddp_config(g83a_h, False, {"teacher_rollout_engine": "g83a"}, warmup=3, iters=1)
+    for key in ("g79a", "grouped_mm"):
+        bad = dict(g83a_h, **{key: "0" * 64})
+        with patch.object(g.g65, "_gather", side_effect=lambda local, b=bad: [local, (b, *local[1:])]), \
+                pytest.raises(RuntimeError, match="differ"):
+            g.g65._verify_ddp_config(g83a_h, False, {"teacher_rollout_engine": "g83a"}, warmup=3, iters=1)

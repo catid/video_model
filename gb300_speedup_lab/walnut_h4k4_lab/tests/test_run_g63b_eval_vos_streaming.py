@@ -1,7 +1,9 @@
 """CPU tests for the G68A wrapper and the pinned live PR-2I evaluator."""
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import replace
+from itertools import groupby
 import json
 from pathlib import Path
 import sys
@@ -96,7 +98,8 @@ def test_parser_and_help(capsys):
     help_text = capsys.readouterr().out
     for flag in ("--g63b-ckpt-list", "--g63b-frame-cache-gb", "--shard", "--g63b-mode", "--g63b-require-eligible", "--out-dir", "--certify-out-json",
                  "--eval-resolution", "--which model", "--g63b-kv-policy", "--g63b-mf-delayed-rel",
-                 "--g63b-qm-vis-gate", "--g63b-ic2-dyn-decay", "--g63b-zero-copy-kv"):
+                 "--g63b-qm-vis-gate", "--g63b-ic2-dyn-decay", "--g63b-zero-copy-kv", "--g63b-area-rescue",
+                 "--g63b-anchor-warp-min-dice", "--g63b-share-video-stem", "--g63b-balance-shards"):
         assert flag in help_text
 
 
@@ -161,6 +164,9 @@ class FakeStream:
         self.dustbin = dict(scale_norm_dustbin=True, dustbin_ref_tokens=model.config.dustbin_ref_tokens)
         self.u1_rope_policy = runner._provider()._effective_u1_rope_policy(model)
         self._graphs = []
+        self._stem_graph = object() if controller.get("share_video_stem") else None
+        self.stem_cache_hits = self.stem_cache_misses = self.stem_replays = 0
+        self.cache = None
         self.replays = self.steps = self.closed = 0
         self.prompts = []
         self.buffer = {}
@@ -182,10 +188,33 @@ class FakeStream:
         self.close()
 
     def swap_weights_inplace(self, state_dict):
+        assert self.cache is None
         self.model.load_state_dict(state_dict, strict=True)
         self.step_idx = 0
 
-    def reset(self, frame, prompt):
+    @contextmanager
+    def video_stem_scope(self, capacity):
+        assert self.cache is None and capacity == runner._BLOCK + 1
+        self.cache = {}
+        try:
+            yield
+        finally:
+            self.cache = None
+
+    def _stage(self, frame, frame_idx):
+        if self._stem_graph is None:
+            return
+        if self.cache is not None and frame_idx in self.cache:
+            assert torch.equal(frame, self.cache[frame_idx])
+            self.stem_cache_hits += 1
+        else:
+            self.stem_cache_misses += 1
+            self.stem_replays += int(self.graph)
+            if self.cache is not None:
+                self.cache[frame_idx] = frame.clone()
+
+    def reset(self, frame, prompt, *, frame_idx=None):
+        self._stage(frame, frame_idx)
         assert frame.shape[:2] == (1, 3) and prompt.shape[:2] == (1, 1)
         self.prompts.append((frame.clone(), prompt.clone()))
         if self.prompt is None:
@@ -212,7 +241,8 @@ class FakeStream:
     def fifo_step(self):
         return torch.arange(self.step_idx - 14, self.step_idx)[None]
 
-    def step(self, frame):
+    def step(self, frame, *, frame_idx=None):
+        self._stage(frame, frame_idx)
         bank = self._engine.kv_banks[0]
         assert bank.n_valid == min(14, self.step_idx - 1)
         bank.n_valid = min(14, self.step_idx)
@@ -591,13 +621,17 @@ def test_native_output_cannot_overwrite_input(tmp_path, monkeypatch, flags, name
 
 @pytest.fixture
 def davis(tmp_path):
+    return _davis_split(tmp_path, [("first", 1, 6), ("second", 2, 6)])
+
+
+def _davis_split(tmp_path, videos):
     """Small real PR-2I validation split, including a locked subset and native PNG labels."""
     data = tmp_path / "davis2017/DAVIS"
     split = data / "ImageSets/2017/val.txt"
     split.parent.mkdir(parents=True)
-    split.write_text("first\nsecond\n")
+    split.write_text("".join(f"{name}\n" for name, _, _ in videos))
     entries = []
-    for name, count in (("first", 1), ("second", 2)):
+    for name, count, frames in videos:
         jpeg = data / "JPEGImages/Full-Resolution" / name
         png = data / "Annotations/Full-Resolution" / name
         for directory in (jpeg, png):
@@ -606,10 +640,10 @@ def davis(tmp_path):
         labels[1:10, 2:9] = 1
         if count == 2:
             labels[4:8, 12:18] = 3
-        for t in range(6):
+        for t in range(frames):
             Image.fromarray(_image(jpeg / f"{t}.jpg")).save(jpeg / f"{t:05d}.jpg")
             Image.fromarray(np.roll(labels, t, axis=1)).save(png / f"{t:05d}.png")
-        entries.append(dict(recording_key=f"davis2017:{name}", n_objects=count, n_scored_frames=5*count))
+        entries.append(dict(recording_key=f"davis2017:{name}", n_objects=count, n_scored_frames=(frames - 1) * count))
     (tmp_path / "meta.json").write_text(json.dumps(dict(clips=[dict(dataset="davis2017", **e) for e in entries])))
     val = tmp_path / "val.json"
     val.write_text(json.dumps(dict(shards=[dict(path=".")])))
@@ -617,7 +651,7 @@ def davis(tmp_path):
     subset = tmp_path / "subset.json"
     subset.write_text(json.dumps(dict(videos=entries, source_val_manifest_sha256=runner._sha(val),
                                       canonical_subset_sha256=ev.compute_subset_manifest_sha256(entries))))
-    return ["--ckpt", "student.pt", "--which", "raw", "--dataset", "davis", "--data-root", str(tmp_path),
+    return ["--ckpt", "student.pt", "--which", "raw", "--datasets", "davis2017", "--data-root", str(tmp_path),
             "--val-manifest", str(val), "--video-subset-manifest", str(subset), "--stream-hmm-v4",
             "--window", "16", "--mem-policy", "recent_fifo", "--device", "cpu",
             "--score-workers", "1", "--img-size", "16"]
@@ -767,7 +801,10 @@ def test_certification_rejects_incompatible_memory(tmp_path, bad):
     assert not stats.exists() and not cert.exists()
 
 
-def test_certification_cli(fake, davis, monkeypatch, tmp_path):
+@pytest.mark.parametrize("features", ["legacy", "share_only", "balance_only", "both",
+                                      "native_drift", "metric_drift", "different_recurrences",
+                                      "graph_hash_drift", "graph_metric_drift"])
+def test_certification_cli(fake, davis, monkeypatch, tmp_path, features):
     from gb300_speedup_lab.walnut_h4k4_lab import run_g63b_certify_128m_ckpt as cert
 
     monkeypatch.setattr(runner, "_CERT_ROOT", tmp_path)
@@ -781,25 +818,81 @@ def test_certification_cli(fake, davis, monkeypatch, tmp_path):
     monkeypatch.setattr(runner._provider(), "_VERSION", "v3", raising=False)
     benchmark = runner._benchmark_arm
     scratch = set()
+    balance = features not in ("legacy", "share_only")
+    share = features not in ("legacy", "balance_only")
 
-    def checked_arm(ev, root, argv, folder, mode, checkpoint_sha, controller, overrides):
+    def checked_arm(ev, root, argv, folder, mode, checkpoint_sha, controller, overrides, **opts):
         parent = folder.parent.resolve()
         assert parent.is_relative_to("/home") and parent.is_dir()
         scratch.add(parent)
-        return benchmark(ev, root, argv, folder, mode, checkpoint_sha, controller, overrides)
+        if folder.name == "off_balanced":
+            assert balance and mode == "off" and opts == {"balance_shards": True}
+        else:
+            assert folder.name == mode
+            assert bool(opts.get("balance_shards")) == (balance and mode == "cuda_graph")
+            assert bool(opts.get("share_video_stem")) == (share and mode == "cuda_graph")
+        assert not controller.get("share_video_stem")
+        arm = benchmark(ev, root, argv, folder, mode, checkpoint_sha, controller, overrides, **opts)
+        if folder.name == "off_balanced":
+            if features == "native_drift":
+                arm["per_frame_sha256"] = "mismatch"
+            if features == "metric_drift":
+                arm["metrics"] = {}
+        if features == "different_recurrences" and mode == "off":
+            # Both native arms agree with each other but differ from both G28 arms.
+            arm.update(metrics={"J_and_F": 0.5}, per_frame_sha256="sliding-window")
+        if mode == "cuda_graph":
+            if features == "graph_hash_drift":
+                arm["per_frame_sha256"] = "mismatch"
+            if features == "graph_metric_drift":
+                arm["metrics"] = {}
+        return arm
 
     monkeypatch.setattr(runner, "_benchmark_arm", checked_arm)
     davis[davis.index("--device") + 1] = "auto"
     davis[davis.index("--which") + 1] = "model"
-    dest = tmp_path / "cert.json"
-    runner.main(["--certify-out-json", str(dest), "--g63b-kv-policy", "spread",
-                 "--g63b-protect-recent", "2", "--", *davis])
+    dest, stats = tmp_path / "cert.json", tmp_path / "stats.json"
+    flags = ["--g63b-balance-shards"] if balance else []
+    if share:
+        flags.append("--g63b-share-video-stem")
+    command = ["--certify-out-json", str(dest), "--g63b-stats-json", str(stats), "--g63b-kv-policy", "spread",
+               "--g63b-protect-recent", "2", *flags, "--", *davis]
+    if features.endswith("_drift"):
+        message = "G63B graph/eager" if features.startswith("graph_") else "Native balanced"
+        with pytest.raises(RuntimeError, match=message + " parity failed"):
+            runner.main(command)
+    else:
+        runner.main(command)
     assert len(scratch) == 1 and not scratch.pop().exists()
     result = json.loads(dest.read_text())
+    assert json.loads(stats.read_text())["success"] == result["passed"]
+    assert "native_parity" not in result
+    gate = result["parity_gate_1"]
+    assert gate["passed"] == (not features.startswith("graph_"))
+    assert gate["identical_metrics"] == (features != "graph_metric_drift")
+    assert gate["identical_per_frame"] == (features != "graph_hash_drift")
+    arms = result["davis_2_shard"]
+    assert ("off_balanced" in arms) == balance
+    if balance:
+        assert result["native_balanced_parity"] == dict(identical_metrics=features != "metric_drift",
+                                                       identical_per_frame=features != "native_drift")
+        assert all(r["mode"] == "off" and r["balance_inactive"] is None for r in arms["off_balanced"]["ranks"])
+    else:
+        assert "native_balanced_parity" not in result
+    if flags:
+        assert result["sliding_window_vs_o1"] == dict(
+            identical_metrics=features not in ("different_recurrences", "graph_metric_drift"),
+            identical_per_frame=features not in ("different_recurrences", "graph_hash_drift"))
+    else:
+        assert "sliding_window_vs_o1" not in result
+    if features.endswith("_drift"):
+        assert not result["passed"]
+        return
+    if share:
+        assert sum(r["stem_cache_hits"] for r in arms["cuda_graph"]["ranks"]) == 6
     assert result["passed"] and result["stale_sections"] == [] and result["version"] == "v3"
     assert result["which"] == "raw"
     assert result["files_sha256"]["tests"] == runner._sha(Path(__file__))
-    assert result["parity_gate_1"]["identical_metrics"]
     assert result["parity_gate_2"]["frames"] == 6
     assert result["parity_gate_2"]["controller"] == fake[1][0].controller
     assert result["parity_gate_2"]["controller"]["kv_policy"] == "spread"
@@ -984,7 +1077,7 @@ def test_protect_recent_cli_limits_and_shard_hash(fake, davis, tmp_path):
 
 
 @torch.no_grad()
-def test_real_s2_g65_wrapped_checkpoint_preserves_mf_policy(tmp_path):
+def test_real_s2_g65_wrapped_checkpoint_preserves_mf_policy(tmp_path, monkeypatch):
     from gb300_speedup_lab.walnut_h4k4_lab import g65_pr2i_g62_stage3_train_accel_sm103 as train
     from gb300_speedup_lab.walnut_h4k4_lab import run_g63b_certify_128m_ckpt as cert
     from gb300_speedup_lab.walnut_h4k4_lab.tests.test_g62_pr2i_stage3_realsoup_repin_sm103 import ProbeTeacher
@@ -992,6 +1085,7 @@ def test_real_s2_g65_wrapped_checkpoint_preserves_mf_policy(tmp_path):
     if not train._S2_STUDENT.is_file():
         pytest.skip("requires real S2 student checkpoint")
     g = runner._provider()
+    monkeypatch.setattr(g, "_WORK", tmp_path)
     device = torch.device("cpu")
     raw = train._load_student(train._student(device, 64), train._S2_STUDENT)
     mf = raw.mid_corr_block.mf_bank
@@ -1570,8 +1664,9 @@ def test_list_without_frame_cache(tmp_path, davis, list_students, mode):
     assert len(streams) == int(mode == "eager") and all(s.closed == 1 for s in streams)
 
 
+@pytest.mark.parametrize("share", [False, True])
 @torch.no_grad()
-def test_list_real_eager_ablation_and_override_parity(tmp_path, davis):
+def test_list_real_eager_ablation_and_override_parity(tmp_path, davis, share):
     g = runner._provider()
     model = g._student("cpu", 64).eval()
     g._restore_ablations(model, dict(qm_absent_null_sink=True, gdn2_l5_soft_occ_freeze=True))
@@ -1579,6 +1674,9 @@ def test_list_real_eager_ablation_and_override_parity(tmp_path, davis):
     ema["qm_refiner.delta_gates"] = torch.full_like(raw["qm_refiner.delta_gates"], 0.1)
     ema["qm_refiner.out_gate"] = torch.full_like(raw["qm_refiner.out_gate"], 0.1)
     ema["qm_refiner.absent_null_sink"] = torch.randn_like(raw["qm_refiner.absent_null_sink"])
+    if share:
+        stem = next(key for key, tensor in raw.items() if key.startswith("stem.s2_in.") and tensor.ndim == 4)
+        ema[stem] = -raw[stem]
     ema._metadata[""]["g65_u1_rope"] = g._u1_rope_settings(True, (8, 8))
     ema._metadata[""]["g65_dustbin"] = g._dustbin_settings(False, 1024)
     path = tmp_path / "dual.pt"
@@ -1587,13 +1685,301 @@ def test_list_real_eager_ablation_and_override_parity(tmp_path, davis):
     del model, raw, ema
     spec, stats = tmp_path / "list.json", tmp_path / "report.json"
     spec.write_text(json.dumps([dict(ckpt=str(path), which=key, out=str(tmp_path / key)) for key in ("raw", "ema")]))
-    flags = [*davis[4:], "--img-size", "64", "--max-videos", "1", "--hyena-backend", "pytorch",
+    flags = [*davis[4:], "--img-size", "64", "--max-videos", "0" if share else "1", "--hyena-backend", "pytorch",
              "--g63b-require-eligible", "--g63b-mode", "eager", "--g63b-u1-ref-hw", "16",
              "--g63b-dustbin-ref-tokens", "256", "--override-arch2", "on"]
-    runner.main([*flags, "--g63b-ckpt-list", str(spec), "--g63b-stats-json", str(stats)])
+    extra = ["--g63b-share-video-stem"] if share else []
+    runner.main([*flags, *extra, "--g63b-ckpt-list", str(spec), "--g63b-stats-json", str(stats)])
     report = json.loads(stats.read_text())
+    if share:
+        assert report["stem_cache_hits"] == 12 and report["stem_cache_misses"] == 24
     assert report["weight_swaps"] == 1 and report["stream_rebuilds"] == 0
     assert report["entries"][1]["swapped"] and report["entries"][1]["which"] == "ema"
     runner.main([*flags, "--ckpt", str(path), "--out", str(tmp_path / "cold")])
     assert _without_times(tmp_path / "ema/summary.json") == _without_times(tmp_path / "cold/summary.json")
     assert runner._sha(tmp_path / "ema/per_frame.jsonl") == runner._sha(tmp_path / "cold/per_frame.jsonl")
+
+
+def _task(dataset, video, frames, objects, queries=None):
+    work = (frames - 1) * objects if queries is None else queries
+    return ev.VideoTask(dataset, str(video), f"{dataset}:{video}", frames, frames, objects,
+                        tuple(range(1, objects + 1)), max(1, work), _unexpected, work)
+
+
+@pytest.mark.parametrize("source", ["heavy_tail", "val_videos"])
+def test_balanced_325_video_plan_and_object_partition(source):
+    if source == "heavy_tail":
+        tasks = [_task(("davis2017", "sav", "lvos_v2")[i % 3], i,
+                       1618 if i < 24 and i % 3 == 2 else 40 + (i * 137) % 347, 1 + i * 17 % 6)
+                 for i in range(325)]
+    else:
+        frozen = Path("/home/catid/gb300_vos_backup")
+        manifest = frozen / "manifests/val_videos.json"
+        if not manifest.is_file():
+            pytest.skip("frozen val_videos proxy unavailable")
+        assert runner._sha(manifest) == manifest.with_suffix(".sha256").read_text().split()[0]
+        grouped = {}
+        for shard in json.loads(manifest.read_text())["shards"]:
+            meta = frozen / "vos_cache" / shard["path"] / "meta.json"
+            for clip in json.loads(meta.read_text())["clips"]:
+                ds, indices = clip["dataset"], clip["frame_indices"]
+                div = 4 if ds == "sav" else 1
+                grouped.setdefault((ds, clip["video"]), []).append((indices[0] // div, indices[-1] // div))
+        tasks = []
+        for (ds, video), spans in grouped.items():
+            f = max(end for _, end in spans) + 1
+            tasks.append(_task(ds, video, f, len(spans), sum(f - 1 - start for start, _ in spans)))
+        assert sum(t.n_frames for t in tasks) == 84172
+    bins, plan = runner._plan_balanced_shards(ev, tasks, 8)
+    _, again = runner._plan_balanced_shards(ev, tasks[::-1], 8)
+    assert runner._digest(plan) == runner._digest(again)
+    flat = [t for bucket in bins for t in bucket]
+    assert len(flat) == 325 and sorted(map(id, flat)) == sorted(map(id, tasks))
+    keys = [(t.recording_key, oid) for t in flat for oid in t.object_ids]
+    assert len(set(keys)) == len(keys) == plan["cohort"]["n_objects"]
+    assert len(bins) == plan["nonempty"] == 8
+    for loads in zip(*plan["loads"]):
+        assert max(loads) * 8 <= 1.05 * sum(loads)
+    assert [row[0] for row in plan["loads"]] == [sum(t.n_frames*t.n_objects for t in b) for b in bins]
+
+
+def test_balanced_plan_rejects_duplicates_and_per_rank_caps(tmp_path):
+    t = _task("sav", 0, 10, 2)
+    for duplicate in (t, replace(t, video_id="other"), replace(t, recording_key="other")):
+        with pytest.raises(ValueError, match="duplicate"):
+            runner._balance_tasks([t, duplicate], 3)
+    with pytest.raises(ValueError, match="descriptor"):
+        runner._balance_tasks([replace(t, object_ids=(1, 1))], 2)
+    assert runner._balance_tasks([], 3) == [[], [], []]
+    assert runner._plan_balanced_shards(ev, [t], 3)[1]["nonempty"] == 1
+    with pytest.raises(ValueError, match="max-videos 0"):
+        runner.main(["--g63b-balance-shards", "--ckpt", "test.pt", "--out", str(tmp_path),
+                     "--shard", "1/2", "--max-videos", "1"])
+    assert not (tmp_path / ".g63b").exists()
+
+
+def test_balanced_tta_fallback_preserves_native_completion_order(fake, tmp_path):
+    args = _davis_split(tmp_path, [("A", 1, 10), ("B", 1, 9), ("C", 1, 4)])
+    native, balanced = tmp_path / "native", tmp_path / "balanced"
+    for rank in range(2):
+        flags = [*args, "--shard", f"{rank}/2", "--video-batch", "2", "--tta", "hflip"]
+        ev.main([*flags, "--out", str(native)])
+        runner.main(["--g63b-mode", "eager", "--g63b-balance-shards", *flags, "--out", str(balanced)])
+    ev.main(["--merge-shards", str(native)])
+    runner.main(["--g63b-balance-shards", "--merge-shards", str(balanced)])
+
+    def record_order(folder):
+        with (folder / "per_frame.jsonl").open() as rows:
+            return [name for name, _ in groupby(json.loads(row)["video_id"] for row in rows)]
+
+    assert record_order(balanced) == record_order(native) == ["A", "C", "B"]
+    assert runner._sha(balanced / "per_frame.jsonl") == runner._sha(native / "per_frame.jsonl")
+    assert not fake[1]
+    for rank in range(2):
+        assert json.loads(runner._plan_path(balanced, rank, 2).read_text())["plan"]["keep_native"]
+
+
+@pytest.mark.parametrize("option", [
+    ["--window", "8"], ["--mem-policy", "quality"], ["--diag-occ-components"], ["--replay-mem-jsonl"],
+])
+def test_balanced_cli_fallback_uses_native_rolling_plan(fake, davis, tmp_path, option):
+    if option == ["--replay-mem-jsonl"]:
+        ev.main([*davis, "--out", str(tmp_path)])
+        option = [*option, str(tmp_path / "per_frame.jsonl")]
+    stats = tmp_path / "stats.json"
+    command = ["--g63b-balance-shards", *davis, *option, "--shard", "0/2", "--video-batch", "2"]
+    for mode in ("off", "eager"):
+        runner.main([*command, "--g63b-mode", mode, "--g63b-stats-json", str(stats), "--out", str(tmp_path / mode)])
+        report = json.loads(stats.read_text())
+        assert report["balance_inactive"] == "native_video_batches" and not report["eligible"]
+        assert bool(report["fallback"]) == (mode == "eager")
+    assert not fake[1]
+    assert runner._sha(runner._physical(tmp_path / "off", 0, 2)[1]) == runner._sha(
+        runner._physical(tmp_path / "eager", 0, 2)[1])
+
+
+@pytest.mark.parametrize("flag", [
+    "--stream-logodds-merge", "--stream-spread-v2", "--stream-spread-protect-last", "--stream-native-640",
+])
+def test_legacy_stream_flags_remain_eligible_under_fifo_no_tta(fake, davis, tmp_path, flag):
+    stats = tmp_path / "stats.json"
+    runner.main(["--g63b-mode", "eager", "--g63b-require-eligible",
+                 "--g63b-stats-json", str(stats), *davis, flag, "--out", str(tmp_path / "out")])
+    report = json.loads(stats.read_text())
+    assert report["eligible"] and not report["fallback"] and report["steps"] > 0
+
+
+@pytest.mark.parametrize("failure", ["checkpoint", "stream"])
+def test_balanced_late_native_fallback_rejects_rolling_batch(fake, davis, tmp_path, monkeypatch, failure):
+    if failure == "checkpoint":
+        fake[0].config.preset_name = "other"
+    else:
+        def reject(*args):
+            raise ValueError("unsupported stream")
+
+        monkeypatch.setattr(runner, "_build_stream", reject)
+    out = tmp_path / "balanced"
+    flags = ["--g63b-mode", "eager", "--g63b-balance-shards", *davis, "--shard", "0/2", "--out", str(out)]
+    with pytest.raises(RuntimeError, match="late native fallback with --video-batch > 1 requires --g63b-mode off"):
+        runner.main([*flags, "--video-batch", "2"])
+    assert json.loads(runner._plan_path(out, 0, 2).read_text()) == {"pending": True}
+    assert not runner._physical(out, 0, 2)[0].exists()
+    runner.main([*flags, "--video-batch", "1"])
+    assert json.loads(runner._physical(out, 0, 2)[0].read_text())["config"]["streaming_engine"] == "sliding_window"
+
+
+def test_balanced_merge_reorders_physical_shards_and_rejects_corruption(fake, davis, tmp_path, monkeypatch):
+    # Make the native estimate prefer the smaller video to force a different
+    # rank order. The pinned evaluator still owns all loading and scoring.
+    native = ev.discover_val_videos
+
+    def discover(*args, **kwargs):
+        tasks, firewall = native(*args, **kwargs)
+        return [replace(t, estimated_work=20 if t.video_id == "first" else 10) for t in tasks], firewall
+
+    monkeypatch.setattr(ev, "discover_val_videos", discover)
+    original = ev.partition_tasks_lpt, ev.aggregate_streaming_metrics
+    base, out = tmp_path / "base", tmp_path / "balanced"
+    hashes = set()
+    for rank in range(2):
+        args = [*davis, "--shard", f"{rank}/2", "--video-batch", "1"]
+        stats = tmp_path / f"rank{rank}.json"
+        runner.main([*args, "--out", str(base), "--g63b-mode", "off"])
+        runner.main([*args, "--out", str(out), "--g63b-balance-shards", "--g63b-share-video-stem",
+                     "--g63b-stats-json", str(stats)])
+        report = json.loads(stats.read_text())
+        hashes.add(report["plan_sha256"])
+        assert report["balance_shards"] and report["nonempty_ranks"] == 2
+        assert report["shard_load"] == (12, 6)[rank]
+        assert report["shard_videos"] == [["davis2017", ("second", "first")[rank]]]
+    assert len(hashes) == 1
+    ref = ev.merge_shard_outputs(base)
+    assert ev.merge_shard_outputs(out)["config"]["cohort_verified"]
+    expected = (base / "per_frame.jsonl").read_bytes()
+    assert (out / "per_frame.jsonl").read_bytes() != expected
+    monkeypatch.setattr(runner, "_provider", _unexpected)
+    command = ["--g63b-balance-shards", "--merge-shards", str(out)]
+    runner.main(command)
+    summary = (out / "summary.json").read_bytes()
+    for key in ("datasets", "macro"):
+        assert json.loads(summary)[key] == ref[key]
+    assert (out / "per_frame.jsonl").read_bytes() == expected
+    for path in (runner._plan_path(out, 1, 2), *runner._physical(out, 0, 2)):
+        data = path.read_bytes()
+        path.write_bytes(data + b"\n" if path.suffix == ".jsonl" else b"{}")
+        with pytest.raises(ValueError):
+            runner.main(command)
+        path.write_bytes(data)
+        assert (out / "summary.json").read_bytes() == summary
+        assert (out / "per_frame.jsonl").read_bytes() == expected
+        assert not list(out.glob(".g63b-merge-*"))
+    assert (ev.partition_tasks_lpt, ev.aggregate_streaming_metrics) == original
+
+
+def test_balanced_multi_checkpoint_stem_reuse(tmp_path, davis, list_students):
+    entries, streams = list_students
+    spec = tmp_path / "checkpoints.json"
+    spec.write_text(json.dumps(entries))
+    hashes = set()
+    for rank in range(2):
+        args = [*davis[2:], "--shard", f"{rank}/2", "--g63b-require-eligible"]
+        stats = tmp_path / "sweep.json"
+        runner.main([*args, "--g63b-ckpt-list", str(spec), "--g63b-stats-json", str(stats),
+                     "--g63b-balance-shards", "--g63b-share-video-stem"])
+        sweep = json.loads(stats.read_text())
+        assert sweep["share_video_stem"] and sweep["balance_shards"]
+        assert sweep["weight_swaps"] == 2 and sweep["stream_rebuilds"] == 0
+        assert sweep["captures"] == 1 and sweep["graphs"] == 16
+        assert sweep["replays"] == sweep["steps"] and sweep["stem_cache_misses"] == 18
+        assert sweep["stem_cache_hits"] == (18 if rank == 0 else 0)
+        hashes.add(sweep["plan_sha256"])
+        for i, (row, entry) in enumerate(zip(sweep["entries"], entries, strict=True)):
+            assert row["plan_sha256"] == sweep["plan_sha256"]
+            assert row["captures"] == int(i == 0) and row["stem_cache_misses"] == 6
+            runner.main([*args, "--ckpt", entry["ckpt"], "--which", entry.get("which", "raw"),
+                         "--out", str(tmp_path / f"single{i}")])
+    assert len(hashes) == 1 and all(s.closed == 1 and s.cache is None for s in streams)
+    for i, entry in enumerate(entries):
+        out, single = Path(entry["out_dir"]), tmp_path / f"single{i}"
+        runner.main(["--g63b-balance-shards", "--merge-shards", str(out)])
+        runner.main(["--merge-shards", str(single)])
+        assert runner._sha(out / "per_frame.jsonl") == runner._sha(single / "per_frame.jsonl")
+        assert _without_times(out / "summary.json") == _without_times(single / "summary.json")
+
+
+@pytest.mark.parametrize("mode", ["strict", "chunk4"])
+def test_real_shared_stem_delayed_and_boundary_prompts(pixels, monkeypatch, mode):
+    g = runner._provider()
+    student = g._student("cpu", 64).eval().requires_grad_(False)
+    monkeypatch.setattr(ev, "load_streaming_model", lambda *a, **kw: (student, {}))
+    monkeypatch.setattr(runner, "_BLOCK", 3)
+    factory = _factory(student, 64, dtype="float32", rgb_norm="minus1_1")
+    videos = [_video(7, (0, 2, 6)), _video(5, (0, 0), "other")]
+    policy = dict(g.FULL_CONTROLLER, area_rescue=True, anchor_warp_min_dice=.01)
+    results = []
+    for share in (False, True):
+        report = runner._report(ROOT, "eager", policy, share_video_stem=share)
+        with runner._hooks(ev, "eager", True, report):
+            ev.load_streaming_model("in-memory")
+            results.append([ev.infer_video(video, factory, mode=mode, img_size=64,
+                                           stream_hmm_v4=True, io_workers=1) for video in videos])
+    for a, b in zip(*results, strict=True):
+        _assert_masks(a, b)
+        assert a.frame_meta == b.frame_meta
+    assert report["stem_cache_misses"] == 12
+    assert report["stem_cache_hits"] == 11
+
+
+def test_track_state_parks_rescue_buffers_and_anchor_dice():
+    g = runner._provider()
+    model = g._student("cpu", 64).eval()
+    frames, masks = g._video(64, 2, torch.float32, 2, "cpu", 42)
+    with g.PR2ICUDAGraph128MStreamer(model, **g.FULL_CONTROLLER, area_rescue=True,
+                                    anchor_warp_min_dice=.1) as stream:
+        states = []
+        for obj in range(2):
+            stream.reset(frames[obj], masks[:, obj:obj+1])
+            engine = stream._engine
+            buffers = (engine._rescue_streak, engine._rescue_prev_area, engine._last_anchor_dice)
+            for t in buffers:
+                assert not t.any()
+                t.fill_(obj + 1)
+            states.append(runner._TrackState(stream))
+        for i in (0, 1, 0):
+            states[i].restore(stream)
+            assert all((t == i + 1).all() for t in buffers)
+            states[i].save(stream)
+
+
+def test_new_controller_and_streaming_flags():
+    opts, rest = runner._parse_args(["--g63b-kv-policy", "transformed_age_qual", "--g63b-area-rescue",
+                                     "--g63b-anchor-warp-min-dice=.33", "--g63b-share-video-stem",
+                                     "--g63b-balance-shards", "--shard", "1/8"])
+    assert rest == ["--shard", "1/8"] and opts.g63b_share_video_stem and opts.g63b_balance_shards
+    policy = runner._controller(opts)
+    assert policy["area_rescue"] and policy["anchor_warp_min_dice"] == .33
+    defaults = runner._parse_args([])[0]
+    assert not any((defaults.g63b_area_rescue, defaults.g63b_anchor_warp_min_dice,
+                    defaults.g63b_share_video_stem, defaults.g63b_balance_shards))
+    for bad in ("-0.1", "inf", "nan", "1.1"):
+        with pytest.raises(SystemExit):
+            runner._parse_args(["--g63b-anchor-warp-min-dice", bad])
+
+
+def test_shared_stem_error_drops_video_slots_and_restores_hooks(fake, pixels, monkeypatch):
+    model, streams = fake
+    before = _hooks()
+    original = FakeStream.step
+
+    def fail(self, frame, **kwargs):
+        original(self, frame, **kwargs)
+        assert self.cache
+        raise RuntimeError("failed after first query")
+
+    monkeypatch.setattr(FakeStream, "step", fail)
+    report = runner._report(ROOT, "cuda_graph", share_video_stem=True)
+    with pytest.raises(RuntimeError, match="first query"), runner._hooks(ev, "cuda_graph", True, report):
+        ev.load_streaming_model("fake")
+        ev.infer_video(_video(4, (0, 0)), _factory(model), img_size=16, io_workers=1)
+    stream, = streams
+    assert stream.cache is None and stream.closed == 1 and _hooks() == before

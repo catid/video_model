@@ -4073,3 +4073,119 @@ def test_sink_opposite_sign_interpreter():
                 q, token, absent if precomputed else p, buf, p.numel(), Q=1, D=1, BLOCK_D=1,
                 BLOCK_N=256, SQRT_D=1., HAS_ABSENT=precomputed, num_warps=4, enable_fp_fusion=False)
             assert torch.equal(buf, expected)
+
+
+@pytest.mark.parametrize("value", [1, 0, None, "True", 0.5])
+def test_area_rescue_requires_bool(value):
+    with pytest.raises(TypeError, match="area_rescue"):
+        G.G28B2StreamConfig(area_rescue=value)
+
+
+@pytest.mark.parametrize("value", [False, 1, None, ".5", -.01, 1.01, float("nan"), float("inf")])
+def test_anchor_warp_min_dice_domain(value):
+    with pytest.raises((ValueError, TypeError), match="anchor_warp_min_dice"):
+        G.G28B2StreamConfig(anchor_warp_min_dice=value)
+
+
+def test_area_rescue_consecutive_bounds_and_no_host_reads(monkeypatch):
+    pa = torch.full((4,), 256.)
+    streak = torch.zeros(4, dtype=torch.int32)
+    prev = torch.zeros_like(pa)
+    valid = torch.ones(4, dtype=torch.bool)
+    occ = torch.full((4,), 6.)
+
+    def tick(areas, fg=6., occupancy=occ):
+        logits = torch.where(torch.arange(4097) < torch.tensor(areas)[:, None], fg, -6.)[:, None]
+        with monkeypatch.context() as patch:
+            for name in ("item", "tolist", "cpu", "numpy", "__bool__", "__float__", "__int__"):
+                patch.setattr(torch.Tensor, name, lambda *_: pytest.fail("host read during rescue"))
+            return G.g28b2_frame_quality(logits, occupancy, mode="occ_fg_conf", prompt_area=pa,
+                                         _rescue=(streak, prev, valid))
+
+    assert not tick([16, 4096, 20, 1200]).any()
+    assert streak.tolist() == [1] * 4
+    assert torch.equal(tick([32, 2048, 41, 2500]), torch.tensor([.16, .16, 0., 0.]))
+    assert streak.tolist() == [2, 2, 1, 1] and prev.tolist() == [32, 2048, 41, 2500]
+    q = tick([15, 4097, 64, 1024])
+    assert not q[:2].any() and (q[2:] > .9).all()
+    assert not streak.any() and not prev.any()
+    areas = [24] * 4
+    for fg, occupancy in ((1.7, occ), (6., torch.full_like(occ, 2.19)),
+                          (float("nan"), occ), (6., torch.full_like(occ, float("inf")))):
+        assert not tick(areas).any() and (streak == 1).all()
+        assert not tick(areas, fg, occupancy).any() and not streak.any() and not prev.any()
+    tick(areas)
+    valid[0] = False
+    pa[1] = float("nan")
+    pa[2] = 0
+    q = tick(areas)
+    assert streak.tolist() == [0, 0, 0, 2] and prev.tolist() == [0., 0., 0., 24.]
+    assert q[0] == q[1] == 0 and q[2] > .9 and q[3] == .16
+
+
+@pytest.mark.parametrize("delayed", [False, True])
+@pytest.mark.parametrize("rescue", [False, True])
+def test_anchor_warp_veto_after_rescue_and_before_zero_threshold_commit(monkeypatch, delayed, rescue):
+    model = _build_mini_slimb_128m_qm(d_model=64)
+    cfg = G.G28B2StreamConfig(compile_regions=False, cuda_graph=False, kv_policy="fifo", min_commit_qual=0.,
+                              qm_vis_gate=True, mf_delayed_rel=delayed, mf_num_mature=4 if delayed else 0,
+                              quality_mode="occ_fg_conf", area_rescue=rescue, anchor_warp_min_dice=.5)
+    frame, mask = torch.randn(2, 3, 64, 64), torch.ones(2, 1, 64, 64)
+    if rescue:
+        mask[:, :, 8:] = 0
+    with G.G28B2SlimB128MStreamEngine(model, cfg) as engine:
+        engine.reset(frame, mask)
+        original = engine._anchor_cv_step
+        decoder = engine._decoder_step
+
+        def anchor(*args, **kwargs):
+            result = original(*args, **kwargs)
+            warp = torch.ones_like(result["p_warp"])
+            warp[0].zero_()
+            return dict(result, p_warp=warp)
+
+        def decode(*args, **kwargs):
+            result, finite = decoder(*args, **kwargs)
+            return {k: torch.full_like(v, 8.) for k, v in result.items()}, finite
+
+        with monkeypatch.context() as patch:
+            patch.setattr(engine, "_anchor_cv_step", anchor)
+            patch.setattr(engine, "_decoder_step", decode)
+            seed = engine.qm_state.clone()
+            engine.step(frame)
+            if rescue:
+                assert not engine._last_q.any()
+            engine.step(frame)
+            assert engine._last_anchor_dice[0] == 0 and engine._last_anchor_dice[1] > .99
+            assert engine._last_q[0] == 0 and torch.equal(engine.qm_state[0], seed[0])
+            if rescue:
+                assert engine._last_q[1] == .16 and engine._rescue_streak.tolist() == [2, 2]
+            else:
+                assert engine._last_q[1] > .99
+            if delayed:
+                assert torch.equal(engine.mf_reliability, engine._last_q * engine._last_anchor_dice)
+            for bank in engine.kv_banks.values():
+                assert bank.valid.sum(1).tolist() == [0, 2]
+        ptrs = engine._anchor_ptr_sig()
+        engine.reset(frame, mask)
+        assert engine._anchor_ptr_sig() == ptrs
+        if rescue:
+            for state in (engine._rescue_prev_area, engine._rescue_streak):
+                assert state.data_ptr() in ptrs and not state.any()
+
+
+@pytest.mark.parametrize("quality_mode", ["occ_fg_conf", "fg_conf"])
+def test_disabled_recovery_preserves_legacy_quality_bits(quality_mode):
+    cfg = G.G28B2StreamConfig(quality_mode=quality_mode)
+    assert not cfg.area_rescue and cfg.anchor_warp_min_dice == 0.
+    area = torch.tensor([0, 3, 4, 8, 16, 64, 128, 129, 511])
+    pa = torch.full((len(area),), 32.)
+    inside = torch.arange(512)[None] < area[:, None]
+    logits = torch.where(inside, torch.linspace(1., 8., 512), -3.).view(-1, 1, 1, 16, 32)
+    occ = torch.linspace(-45., 45., len(area))
+    expected = G.compute_fg_conf_quality_g28b2(logits[:, 0, 0].sigmoid())
+    if quality_mode == "occ_fg_conf":
+        expected = torch.where((area < .25 * pa) | (area > 4 * pa), 0.,
+                               expected * occ.clamp(-40., 40.).sigmoid())
+    actual = G.g28b2_frame_quality(logits, occ, mode=quality_mode, prompt_area=pa)
+    assert G._tensors_bitwise_equal(actual, expected)

@@ -1820,3 +1820,86 @@ def test_g82_native_evaluator_preserves_both_ablation_lr_scales(tmp_path):
         exported = bridge.state_dict_with_aux()
         assert exported._metadata["student"]["qm_absent_null_sink_lr_scale"] == 3.5
         assert exported._metadata["student"]["gdn2_l5_occ_freeze_lr_scale"] == 5.0
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="requires CUDA graphs"))])
+@torch.no_grad()
+def test_shared_stem_bitwise_swap_invalidation_and_scope_cleanup(device):
+    graph = device == "cuda"
+    dtype = torch.bfloat16 if graph else torch.float32
+    model = g._student(device, 64).eval()
+    frames, masks = g._video(64, 4, dtype, 2, device, 84)
+    with pytest.raises(TypeError, match="share_video_stem"):
+        g.PR2ICUDAGraph128MStreamer(model, share_video_stem=1)
+    options = dict(g.FULL_CONTROLLER, area_rescue=True, anchor_warp_min_dice=.05, dtype=dtype)
+    with g.PR2ICUDAGraph128MStreamer(model, share_video_stem=True, **options) as stream:
+        def track(arm, obj, indexed):
+            result = []
+            for i, rgb in enumerate(frames):
+                kw = {"frame_idx": i} if indexed else {}
+                out = arm.step(rgb, **kw) if i else arm.reset(rgb, masks[:, obj:obj+1], **kw)
+                result.append(tuple(out[key].clone() for key in g._LOGITS))
+            return result
+
+        def compare(left, right):
+            for a, b in zip(left, right, strict=True):
+                assert all(g._bitwise(x, y) for x, y in zip(a, b, strict=True))
+
+        with stream.video_stem_scope(len(frames)):
+            first = track(stream, 0, True)
+            graphs = (*stream._graphs, stream._stem_graph)
+            assert len(stream._graphs) == (15 if graph else 0)
+            assert (stream._stem_graph is not None) == graph
+            with g.PR2ICUDAGraph128MStreamer(model, **options) as baseline:
+                compare(first, track(baseline, 0, False))
+                compare(track(stream, 1, True), track(baseline, 1, False))
+            assert (stream.stem_cache_hits, stream.stem_cache_misses) == (5, 5)
+            state = model.state_dict()
+            key = next(k for k, v in state.items() if k.startswith("stem.s2_in.") and v.ndim == 4)
+            state[key] = -state[key]
+            stream.swap_weights_inplace(state)
+            assert stream._stem_keys == [None] * len(frames)
+            second = track(stream, 0, True)
+            assert any(not g._bitwise(a[0], b[0]) for a, b in zip(first, second))
+            with g.PR2ICUDAGraph128MStreamer(model, **options) as cold:
+                compare(second, track(cold, 0, False))
+            assert stream.stem_cache_misses == 10
+            assert (*stream._graphs, stream._stem_graph) == graphs
+        assert stream._stem_slots is stream._stem_keys is None
+        with pytest.raises(RuntimeError, match="reset"):
+            stream.step(frames[1])
+        with pytest.raises(AttributeError):
+            stream.share_video_stem = False
+        with pytest.raises(RuntimeError, match="interrupted"), stream.video_stem_scope(2):
+            stream.reset(frames[-1], masks[:, :1], frame_idx=0)
+            raise RuntimeError("interrupted")
+        assert stream._stem_slots is stream._stem_keys is None
+        with pytest.raises(RuntimeError, match="reset"):
+            stream.step(frames[1])
+        with stream.video_stem_scope(2):
+            stream.reset(frames[0], masks[:, :1], frame_idx=0)
+            assert stream.stem_cache_misses == 12
+            if graph:
+                assert stream.stem_replays == stream.stem_cache_misses - 1
+                before = torch.cuda.memory_stats()["allocation.all.allocated"]
+                stream.step(frames[1], frame_idx=1)
+                stream.step(frames[1], frame_idx=1)
+                assert torch.cuda.memory_stats()["allocation.all.allocated"] == before
+    assert stream._stem_graph is stream._stem is stream._stem_slots is None
+
+
+@torch.no_grad()
+def test_shared_stem_k2_and_disabled_controller_identity():
+    model = g._student("cpu", 64).eval()
+    frames, masks = g._video(64, 2, torch.float32, 2, "cpu", 85)
+    with (g.PR2ICUDAGraph128MStreamer(model) as baseline,
+          g.PR2ICUDAGraph128MStreamer(model, area_rescue=False, anchor_warp_min_dice=0.,
+                                       share_video_stem=True) as shared):
+        for i, frame in enumerate(frames):
+            a, b = (s.step(frame) if i else s.reset(frame, masks) for s in (baseline, shared))
+            assert all(g._bitwise(a[key], b[key]) for key in g._LOGITS)
+        assert shared.stem_cache_hits == shared.stem_cache_misses == len(frames)
+        assert baseline.stem_cache_hits == baseline.stem_cache_misses == 0
+        assert all(e._rescue_streak is e._rescue_prev_area is e._last_anchor_dice is None
+                   for e in shared._engines)

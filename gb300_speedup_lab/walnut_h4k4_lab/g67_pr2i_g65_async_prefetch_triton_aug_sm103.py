@@ -20,9 +20,12 @@ view.forward(bridge) or view.train_step(bridge, optimizer). The adapter
 inherits rollout_chunks from a fixed-length bridge. For an automatic bridge
 use one adapter per resolution. Specify rollout_chunks and target_hw when
 the dataset length or square output size is ambiguous. For a standalone loader or
-stage3_view pass rollout_chunks=3 or 4 for 48 or 64 chronological frames.
+stage3_view pass rollout_chunks=2, 3 or 4 for 32, 48 or 64 chronological frames.
+Set rc1_streaming_rollout=True for a single 16- or 24-frame stream.
+The adapter inherits this flag and rollout_frames from G65. With no length
+pin, a 24-frame source supplies all 24 frames for single-chunk streaming.
 Pass the complete view to train_step to carry state across its chunks.
-Long rollouts use one causal base warp per draw by default. Pass
+All streaming rollouts use one causal base warp per draw by default. Pass
 rollout_aug=True to enable clip-wide occlusions, sweeps and donor overlays.
 PR-2K's _plan_occ_sweep_kernel uses 64-bit masks. At T=64, sweep endpoints
 must be < 61 and reappearance candidates < 62 (only frames 0..61 are tracked).
@@ -78,7 +81,7 @@ _SRC = _ROOT / "cache/walnut_pr2k_src/src"
 BENCH_JSON = _ROOT / "walnut_h4k4_runs/g67_pr2i_g65_async_prefetch_triton_aug_gb300_bench.json"
 _WAVE = "G67-PR2I-G65-AsyncPrefetch-TritonAug-SM103"
 _VERSION = "v6"
-_G65_SHA256 = "94ee6a380c4d42bec541568cf4de65efe814d10375eb8a37f5fe31e37ea7dec5"
+_G65_SHA256 = "df828fd295039ecb451ba0fc56e00007a9cd1e3e8185049b42d4e8e84c43591d"
 _COMMIT = "b920b5e87d2b0d5c9c77d8aea907c2b636063322"
 _SEED = 6701
 _CASES = ((512, 12), (1024, 4))
@@ -189,8 +192,17 @@ def _normalize_occ_min_frames(settings, aug_kwargs):
     return minimum
 
 
-def _check_rollout_backend(rollout_aug, t, loader, device, config, k):
-    if rollout_aug and t > 16 and torch.device(device).type == "cuda":
+def _streaming_clip(t, rc1_streaming_rollout):
+    # Only parallel T=16 retains the legacy annotation-dependent schedule.
+    return t > 16 or rc1_streaming_rollout
+
+
+def _rollout_aug_active(t, rollout_aug, rc1_streaming_rollout=False):
+    return rollout_aug and _streaming_clip(t, rc1_streaming_rollout)
+
+
+def _check_rollout_backend(rollout_aug, t, loader, device, config, k, rc1_streaming_rollout=False):
+    if _rollout_aug_active(t, rollout_aug, rc1_streaming_rollout) and torch.device(device).type == "cuda":
         if config.get("gpu_aug_backend") is None and config.get("compile_gpu_aug") is None:
             config["gpu_aug_backend"] = "triton"
         if _effective_gpu_backend(loader, device, config, k) != "triton":
@@ -446,8 +458,8 @@ class _SkipLookup:
         return self.lut[ids & _ID_MASK]
 
 
-def _uses_table(t, rollout_aug):
-    return t > 32 or (rollout_aug and t > 16)
+def _uses_table(t, rollout_aug, rc1_streaming_rollout=False):
+    return t > 32 or _rollout_aug_active(t, rollout_aug, rc1_streaming_rollout)
 
 
 class _StagedState(dict):
@@ -509,7 +521,9 @@ class _ResolvedReads:
     """Observe the exact indices chosen by native sampling before each memmap read."""
 
     def __init__(self, loader, advice, capacity, *, rollout_aug: bool = False,
-                 restore_native_distractors_k_gt_1: bool = False):
+                 rc1_streaming_rollout: bool = False, restore_native_distractors_k_gt_1: bool = False):
+        g65._check_rc1_streaming_rollout(rc1_streaming_rollout)
+        self.rc1_streaming_rollout = rc1_streaming_rollout
         _check_restore_native_distractors(restore_native_distractors_k_gt_1)
         self.restore_native_distractors_k_gt_1 = restore_native_distractors_k_gt_1
         self._dist_scratch = threading.local()
@@ -646,7 +660,7 @@ class _ResolvedReads:
     def fill(self, indices, rgb, masks, valid, present, ignore, weights, ids, *, host_slot=None, **options):
         loader, ds = self.loader, self.loader.dataset
         sampler = options["long_window_sampler"]
-        uses_table = _uses_table(rgb.shape[1], self.rollout_aug)
+        uses_table = _uses_table(rgb.shape[1], self.rollout_aug, self.rc1_streaming_rollout)
         rec_ids = [0] * len(indices) if uses_table and self.rollout_aug else None
         multi_obj_k = int(options.get("multi_obj_k", 1) or 1)
         restore = self.restore_native_distractors_k_gt_1 and multi_obj_k > 1
@@ -702,7 +716,7 @@ class _ResolvedReads:
                             row[i] = 0
                             window_buffers[3][i] = 0
                             window_buffers[1][i] = 0
-                        elif self.rollout_aug and rgb.shape[1] > 16:
+                        elif rec_ids is not None:
                             row[i] = 0
 
         def read(fn, index, positions, k, buffers, kwargs):
@@ -1330,7 +1344,7 @@ def _pasted_visibility(Masks, IgnPtr, Stats, OvCnt, OvMeta, NewSlot, Present, No
 
 # Absence, sweep and donor plans can depend on annotations elsewhere in
 # the clip. Keep the prompt-conditioned spatial warp and per-frame photo
-# transforms, with no change to the single-chunk augmentation schedule.
+# transforms, with no change to the parallel T=16 augmentation schedule.
 _BASE_WARP = dict(occ_aug_prob=0., b1_longstride_prob=0., b1_occ_prob=0.,
                   b1_dist_paste_prob=0., copy_paste_prob=0., hard_distractor_prob=0.,
                   temporal_reverse_prob=0.)
@@ -1555,10 +1569,12 @@ def _cpu_donor_frames(rgb, masks, valid, ignore, initial, no_photo_kw, result):
     return veto, dependencies
 
 
-def _augment_cpu(rgb, masks, valid, ignore=None, *, rollout_aug: bool = False, void_out=None, **kwargs):
+def _augment_cpu(rgb, masks, valid, ignore=None, *, rollout_aug: bool = False, void_out=None,
+                 rc1_streaming_rollout: bool = False, **kwargs):
     if type(rollout_aug) is not bool:
         raise TypeError("rollout_aug must be bool")
-    rollout = rgb.size(1) > 16
+    g65._check_rc1_streaming_rollout(rc1_streaming_rollout)
+    rollout = _streaming_clip(rgb.size(1), rc1_streaming_rollout)
     if rollout:
         _check_probs(kwargs)
         for key in _CHRONOLOGY_PROBS:
@@ -1610,12 +1626,13 @@ def _augment_cpu(rgb, masks, valid, ignore=None, *, rollout_aug: bool = False, v
 def _cpu_batch(prefetcher):
     vanished = None
     flags = {}
+    rc1 = getattr(prefetcher, "_rc1_streaming_rollout", False)
 
     def augment(*args, **kwargs):
         nonlocal vanished
         flags.clear()
         result, vanished = _augment_cpu(*args, rollout_aug=getattr(prefetcher, "_rollout_aug", False),
-                                        void_out=flags, **kwargs)
+                                        rc1_streaming_rollout=rc1, void_out=flags, **kwargs)
         return result
 
     next_batch = g65.g62._bind(data.AsyncVOSBatchPrefetcher.next_batch, gpu_vos_augment=augment)
@@ -1625,7 +1642,7 @@ def _cpu_batch(prefetcher):
         extra = flags["void"]
         # Native CPU augmentation receives no IDs. Resolve after stacking,
         # once the native call returns the IDs for the committed draw.
-        if flags.get("dependencies") and _uses_table(batch.frames.size(1), prefetcher._rollout_aug):
+        if flags.get("dependencies") and _uses_table(batch.frames.size(1), prefetcher._rollout_aug, rc1):
             batch.packed_void, rec = prefetcher._reads._resolve(batch.dataset_ids >> 32, with_rec=True)
             for hop, used in enumerate(flags["dependencies"], 1):
                 extra |= used & ((rec != 0) & (rec == rec.roll(-hop)))[:, None]
@@ -1661,7 +1678,10 @@ def _with_occ_min_frames(run, minimum):
 
 class _GuardedPrefetcher(data.AsyncVOSBatchPrefetcher):
     def __init__(self, loader, device, *, fadvise_lookahead=_LOOKAHEAD, use_posix_fadvise=True,
-                 rollout_aug: bool = False, restore_native_distractors_k_gt_1: bool = False, **kwargs):
+                 rollout_aug: bool = False, rc1_streaming_rollout: bool = False,
+                 restore_native_distractors_k_gt_1: bool = False, **kwargs):
+        g65._check_rc1_streaming_rollout(rc1_streaming_rollout)
+        self._rc1_streaming_rollout = rc1_streaming_rollout
         _check_restore_native_distractors(restore_native_distractors_k_gt_1)
         self._restore_native_distractors_k_gt_1 = restore_native_distractors_k_gt_1
         if type(rollout_aug) is not bool:
@@ -1674,9 +1694,9 @@ class _GuardedPrefetcher(data.AsyncVOSBatchPrefetcher):
         effective_t = target_t if target_t > 0 else loader.dataset.t_len
         k = kwargs.get("multi_obj_k")
         k = int(getattr(loader, "multi_obj_k", 1) if k is None else k)
-        _check_rollout_backend(rollout_aug, effective_t, loader, device, kwargs, k)
+        _check_rollout_backend(rollout_aug, effective_t, loader, device, kwargs, k, rc1_streaming_rollout)
         _check_occ_min_backend(minimum, loader, device, kwargs, k)
-        if rollout_aug and effective_t > 16:
+        if self._guard_rollout_aug(effective_t):
             _check_probs(kwargs)
             _check_probs(aug_kwargs)
             for key in _CHRONOLOGY_PROBS:
@@ -1695,12 +1715,13 @@ class _GuardedPrefetcher(data.AsyncVOSBatchPrefetcher):
         depth = max(2, kwargs.get("n_slots", 12)) + max(1, kwargs.get("gpu_queue_depth", 3)) + 2
         self._pattern_depth = depth
         self._reads = _ResolvedReads(loader, self._advice, rows * depth, rollout_aug=rollout_aug,
+                                     rc1_streaming_rollout=rc1_streaming_rollout,
                                      restore_native_distractors_k_gt_1=restore_native_distractors_k_gt_1)
         super().__init__(loader, device, fadvise_lookahead=fadvise_lookahead,
                          use_posix_fadvise=use_posix_fadvise, **kwargs)
         # Native code clamps this to >=1 even when advice is disabled.
         self._fadvise_lookahead = fadvise_lookahead
-        self._has_recording_ids = rollout_aug and effective_t > 16
+        self._has_recording_ids = self._guard_rollout_aug(effective_t)
         self._has_void_metadata = any(
             ds is not None and ds._unknown_void_local is not None for ds in (loader.dataset, self._long_window_dataset))
         if (self._has_void_metadata or self._has_recording_ids) and getattr(self, "_b1_skip_ds_lut", None) is not None:
@@ -1747,26 +1768,30 @@ class _GuardedPrefetcher(data.AsyncVOSBatchPrefetcher):
                 return self._finish_batch(_cpu_batch(self))
         return self._finish_batch(super().next_batch() if self.is_cuda else _cpu_batch(self))
 
+    def _guard_rollout_aug(self, t):
+        return _rollout_aug_active(t, getattr(self, "_rollout_aug", False),
+                                   getattr(self, "_rc1_streaming_rollout", False))
+
     def _finish_batch(self, batch):
         mo_void = getattr(batch, "rollout_mo_void", None)
         t = batch.frames.size(1)
-        rollout_aug = getattr(self, "_rollout_aug", False)
+        rollout_aug = self._guard_rollout_aug(t)
         if not self._has_void_metadata and not getattr(self, "_has_recording_ids", False):
             if mo_void is not None:
                 batch.unknown_void_frames = mo_void
-                if not self.is_cuda and t > 16 and rollout_aug:
+                if not self.is_cuda and rollout_aug:
                     self._clear_void(batch, mo_void)
             return batch
         ids = batch.dataset_ids
         packed = ids >> 32
-        if _uses_table(t, rollout_aug):
+        if t > 32 or rollout_aug:
             # A signed int64 carries the high bit of frame 63 unchanged.
             packed = batch.packed_void if hasattr(batch, "packed_void") else self._reads._resolve(packed)
         bits = torch.arange(t, device=ids.device)
         void = ((packed[:, None] >> bits) & 1).bool()
         batch.unknown_void_frames = void if mo_void is None else (void | mo_void)
         batch.dataset_ids = ids & _ID_MASK
-        if not self.is_cuda and t > 16 and rollout_aug:
+        if not self.is_cuda and rollout_aug:
             self._clear_void(batch, batch.unknown_void_frames)
         return batch
 
@@ -1775,13 +1800,13 @@ class _GuardedPrefetcher(data.AsyncVOSBatchPrefetcher):
                    or self.loader.dataset.t_len)
 
     def set_aug_probs(self, *args, **kwargs):
-        if getattr(self, "_rollout_aug", False) and self._effective_t_len() > 16:
+        if self._guard_rollout_aug(self._effective_t_len()):
             sig = inspect.signature(data.AsyncVOSBatchPrefetcher.set_aug_probs)
             _check_probs(sig.bind_partial(self, *args, **kwargs).arguments)
         return super().set_aug_probs(*args, **kwargs)
 
     def set_chronology_probs(self, *args, **kwargs):
-        if getattr(self, "_rollout_aug", False) and self._effective_t_len() > 16:
+        if self._guard_rollout_aug(self._effective_t_len()):
             sig = inspect.signature(data.AsyncVOSBatchPrefetcher.set_chronology_probs)
             _check_probs(sig.bind_partial(self, *args, **kwargs).arguments)
         return super().set_chronology_probs(*args, **kwargs)
@@ -1833,7 +1858,8 @@ class _GuardedPrefetcher(data.AsyncVOSBatchPrefetcher):
         # PyTorch tracks the pinned allocation until its async copy finishes.
         idx = self._probs_ring_idx
         event = self._probs_copy_events[idx]
-        if self._effective_t_len() > 16 and event is not None and not event.query():
+        streaming = _streaming_clip(self._effective_t_len(), getattr(self, "_rc1_streaming_rollout", False))
+        if streaming and event is not None and not event.query():
             old = self._probs_host_ring[idx]
             slot = torch.empty_like(old, pin_memory=old.is_pinned())
             self._probs_host_ring[idx] = slot
@@ -1846,8 +1872,6 @@ class _GuardedPrefetcher(data.AsyncVOSBatchPrefetcher):
     def _run_gpu_aug_from_tensors(self, rgb_g, masks_p_g=None, *args, **kwargs):
         # PR-2K can resize or stack additional draws after construction.
         b, t, h, w, _ = rgb_g.shape
-        rollout_aug = t > 16 and getattr(self, "_rollout_aug", False)
-        uses_table = _uses_table(t, rollout_aug)
         valid_g = args[0] if args else kwargs.get("valid_g")
         ds_ids_g = args[4] if len(args) >= 5 else kwargs.get("ds_ids_g")
         carries_metadata = (getattr(self, "_has_void_metadata", hasattr(self, "_reads"))
@@ -1858,6 +1882,8 @@ class _GuardedPrefetcher(data.AsyncVOSBatchPrefetcher):
         # check has been enqueued on the same stream.
         with self._aug_rng_lock:
             _check_geometry(b, t, h, w, self.get_target_size(), k=self.multi_obj_k)
+            rollout_aug = self._guard_rollout_aug(t)
+            uses_table = t > 32 or rollout_aug
             all_ign = _fully_ignored(ignore, w) if rollout_aug and has_ignore else None
             packed_void = void_bt = rec = None
             if (rollout_aug and carries_metadata and ds_ids_g is not None
@@ -2030,7 +2056,7 @@ class _GuardedPrefetcher(data.AsyncVOSBatchPrefetcher):
             splits = min(32, triton.cdiv(oh * ow, 256))
             partial = present.new_empty((*present.shape, splits))
             packed = masks_p_g.contiguous()
-            if (t > 16 and getattr(self, "_rollout_aug", False)
+            if (self._guard_rollout_aug(t)
                     and getattr(batch, "ignore_pixel_mask", None) is not None):
                 _ignore_box_residual[(b * t,)](
                     packed, sc.t_src, sc.m_base, sc.flags, sc.occ_box, sc.obj_valid_pre, sc.ov_cnt, sc.ov_meta,
@@ -2071,7 +2097,7 @@ class _GuardedPrefetcher(data.AsyncVOSBatchPrefetcher):
             # K=1 without Triton augmentation can still resize the source.
             source = masks_p_g.reshape(b, t, -1).any(-1).bool()
             visible = batch.present_mask
-            if t > 16 and getattr(self, "_rollout_aug", False):
+            if self._guard_rollout_aug(t):
                 visible = (batch.target_masks > .5).any((-3, -2, -1))
             batch.target_vanished = source & ~visible
 
@@ -2081,7 +2107,7 @@ class Stage3View(g65._TrainBatch):
 
     @property
     def rollout_chunks(self):
-        return self.frames.size(1) // 16
+        return self.frames.size(1) // g65._chunk_width(self.frames.size(1))
 
     def chunks(self):
         return tuple(self.chunk(i) for i in range(self.rollout_chunks))
@@ -2103,13 +2129,15 @@ class Stage3View(g65._TrainBatch):
 
 @torch.no_grad()
 def stage3_view(batch: data.VOSBatch, *, hard_gt_only: bool = False, unknown_void_frames=None,
-                target_vanished=None, rollout_chunks: int | tuple[int, ...] = 1) -> Stage3View:
+                target_vanished=None, rollout_chunks: g65._RolloutChunks = 1, rc1_streaming_rollout: bool = False,
+                rollout_frames: int | None = None) -> Stage3View:
     """One view per draw. Materialize optional masks with stable shapes for capture."""
     x = batch.frames.detach()
-    if isinstance(rollout_chunks, tuple):
-        rollout_chunks = g65._resolve_chunks(x, g65._normalize_rollout_chunks(rollout_chunks))
-    if x.ndim != 5 or x.shape[1:3] != (g65._rollout_length(rollout_chunks), 3):
-        raise ValueError("expected [B,16*rollout_chunks,3,H,W] frames")
+    rollout_chunks = g65._normalize_rollout_chunks(rollout_chunks)
+    g65._check_rollout_options(rollout_chunks, rc1_streaming_rollout, rollout_frames)
+    g65._resolve_chunks(x, rollout_chunks, rc1_streaming_rollout=rc1_streaming_rollout, rollout_frames=rollout_frames)
+    if x.size(2) != 3:
+        raise ValueError(g65._FRAME_ERROR)
     multi = batch.target_masks_k is not None
     y = batch.target_masks_k if multi else batch.target_masks
     p = batch.prompt_masks_k if multi else batch.prompt_mask
@@ -2147,7 +2175,8 @@ def stage3_view(batch: data.VOSBatch, *, hard_gt_only: bool = False, unknown_voi
     truth = valid_px & (y > .5)
     x, p, objects, context = g65._prepare_chunk(
         x, p.float(), valid_objects=batch.valid_objects, context_frame_mask=decoded,
-        label_valid_mask=labels, ignore_pixel_mask=ignore, rollout_chunks=rollout_chunks)
+        label_valid_mask=labels, ignore_pixel_mask=ignore, rollout_chunks=rollout_chunks,
+        rc1_streaming_rollout=rc1_streaming_rollout, rollout_frames=rollout_frames)
     supervise = g65._supervision(context, labels, objects, batch.supervise_frame_mask)
     active = objects[:, None, :, None, None]
     truth = truth & active
@@ -2178,25 +2207,46 @@ class G67Stage3AsyncPrefetchAugAdapter:
                  target_hw=None, multi_obj_k=None, dtype=torch.bfloat16, _factory=_GuardedPrefetcher,
                  allow_live_repo: bool = True, hard_gt_only: bool = False, clean_occ_pan: bool = True,
                  lookahead=None, worker_cpus=None, rollout_chunks=None, rollout_aug: bool = False,
+                 rc1_streaming_rollout: bool = False, rollout_frames: int | None = None,
                  restore_native_distractors_k_gt_1: bool = False, **settings):
         _check_restore_native_distractors(restore_native_distractors_k_gt_1)
         self.restore_native_distractors_k_gt_1 = restore_native_distractors_k_gt_1
         if type(rollout_aug) is not bool:
             raise TypeError("rollout_aug must be bool")
         self.rollout_aug = rollout_aug
+        g65._check_rc1_streaming_rollout(rc1_streaming_rollout)
         expected = getattr(bridge, "rollout_chunks", None)
+        streaming = getattr(bridge, "rc1_streaming_rollout", rc1_streaming_rollout)
+        if rc1_streaming_rollout and not streaming:
+            raise ValueError("rc1_streaming_rollout must match the G65 bridge")
+        self.rc1_streaming_rollout = streaming
+        fixed = getattr(bridge, "rollout_frames", None)
+        if rollout_frames is None:
+            rollout_frames = fixed
+        elif fixed is not None and fixed != rollout_frames:
+            raise ValueError("rollout_frames must match the G65 bridge")
         multi = isinstance(expected, tuple)
+        # Mixed-count bridges (e.g. rollout_chunks=(1, 2)) always stream in G65
+        # even when rc1_streaming_rollout=False, so T=16 draws must enforce the
+        # same causal streaming augmentation policy.
+        streaming_mode = bool(streaming or multi)
+        self._streaming_mode = streaming_mode
+        length = getattr(getattr(loader, "dataset", None), "t_len", None)
         if rollout_chunks is None:
             if multi:
-                length = getattr(loader.dataset, "t_len", None)
-                if type(length) is not int or length % 16 or length // 16 not in expected:
-                    raise ValueError("specify rollout_chunks (e.g. 3 or 4) when attaching G67 to a multi-length G65 bridge")
-                rollout_chunks = length // 16
+                source = length if rollout_frames is None else rollout_frames
+                rollout_chunks = (g65._chunks_for_length(source, expected, streaming)
+                                  if type(source) is int else None)
+                if rollout_chunks is None:
+                    raise ValueError("specify rollout_chunks when attaching G67 to a multi-length G65 bridge")
             else:
                 rollout_chunks = expected if expected is not None else 1
-        t = g65._rollout_length(rollout_chunks)
+        if streaming and rollout_chunks == 1 and rollout_frames is None and length == 24:
+            rollout_frames = 24
+        t = g65._rollout_length(rollout_chunks, rollout_frames, rc1_streaming_rollout=streaming)
         if expected is not None and rollout_chunks not in (expected if multi else (expected,)):
             raise ValueError("rollout_chunks must match the G65 bridge")
+        self.rollout_frames = t
         if target_hw is None and multi:
             height = getattr(loader.dataset, "height", None)
             if type(height) is not int or height <= 0 or height != getattr(loader.dataset, "width", None):
@@ -2240,16 +2290,18 @@ class G67Stage3AsyncPrefetchAugAdapter:
             fadvise_lookahead=_LOOKAHEAD, use_posix_fadvise=True, double_buffer=True,
             target_t_len=t, target_hw=target_hw, multi_obj_k=k, load_distractors=True,
             n_slots=n_slots, gpu_queue_depth=gpu_queue_depth, worker_cpus=worker_cpus)
-        # Legacy factories may forward their kwargs directly to PR-2K.
+        # Keep opt-in keywords out of legacy factories forwarding to PR-2K.
         if restore_native_distractors_k_gt_1 and k > 1:
-            config["restore_native_distractors_k_gt_1"] = restore_native_distractors_k_gt_1
+            config["restore_native_distractors_k_gt_1"] = True
+        if streaming_mode:
+            config["rc1_streaming_rollout"] = True
         # PR-2K gives explicit keyword arguments precedence over aug_kwargs.
-        defaults = {**_AUG, **_ROLLOUT_AUG} if t > 16 and rollout_aug else _AUG
+        defaults = {**_AUG, **_ROLLOUT_AUG} if _rollout_aug_active(t, rollout_aug, streaming_mode) else _AUG
         config.update({k: v for k, v in defaults.items() if k not in aug_kwargs})
         config.update({k: v for k, v in settings.items() if v is not None or k not in defaults})
-        if t > 16 and not rollout_aug:
+        if _streaming_clip(t, streaming_mode) and not rollout_aug:
             config.update(_BASE_TRITON)
-        _check_rollout_backend(rollout_aug, t, loader, device, config, k)
+        _check_rollout_backend(rollout_aug, t, loader, device, config, k, streaming_mode)
         _check_occ_min_backend(minimum, loader, device, config, k)
         if config["rgb_norm"] != g65.g62.RGB_NORM or config["target_t_len"] != t:
             raise ValueError(f"Stage 3 requires rgb_norm={g65.g62.RGB_NORM!r} and target_t_len={t}")
@@ -2309,7 +2361,7 @@ class G67Stage3AsyncPrefetchAugAdapter:
         """Always rewind stale host and GPU draws on entry to a clean tail."""
         pf = self._active()
         _check_probs(settings)
-        if self.rollout_chunks > 1 and not self.rollout_aug:
+        if not self.rollout_aug and _streaming_clip(self.rollout_frames, self._streaming_mode):
             settings.update({k: v for k, v in _BASE_TRITON.items() if k in settings})
         previous = self.get_aug_probs()
         flush = flush or any(key.endswith("_prob") and value == 0. and previous.get(key, 0.) > 0.
@@ -2325,7 +2377,8 @@ class G67Stage3AsyncPrefetchAugAdapter:
 
     def next_batch(self):
         return stage3_view(self._active().next_batch(), hard_gt_only=self.hard_gt_only,
-                           rollout_chunks=self.rollout_chunks)
+                           rollout_chunks=self.rollout_chunks, rc1_streaming_rollout=self.rc1_streaming_rollout,
+                           rollout_frames=self.rollout_frames)
 
     def train_step(self, optimizer, **options):
         if self.bridge is None:
@@ -2372,9 +2425,11 @@ def _take_kwargs(cls, options):
 def build_g67_stage3_prefetch_aug_loader(loader, device="cuda", *, batch_size=None, bridge=None,
                                         multi_obj_k=None, load_siblings=None, rank=None, world_size=None, seed=_SEED,
                                         num_threads=4, worker_cpus=None, allow_live_repo: bool = True,
+                                        rc1_streaming_rollout: bool = False, rollout_frames: int | None = None,
                                         _loader_cls=None, **options):
     """Accept a DistributedVOSLoader or a training manifest. Honor existing sampler policy."""
     os.environ.setdefault("VOS_SHARD_MAX_OPEN_FDS", "4096")
+    g65._check_rc1_streaming_rollout(rc1_streaming_rollout)
     owned = isinstance(loader, (str, os.PathLike))
     if owned:
         if batch_size is None:
@@ -2404,6 +2459,7 @@ def build_g67_stage3_prefetch_aug_loader(loader, device="cuda", *, batch_size=No
     try:
         return G67Stage3AsyncPrefetchAugAdapter(loader, device, bridge=bridge,
                                                 multi_obj_k=multi_obj_k, worker_cpus=worker_cpus,
+                                                rc1_streaming_rollout=rc1_streaming_rollout, rollout_frames=rollout_frames,
                                                 allow_live_repo=allow_live_repo, **options)
     except BaseException:
         if owned:
@@ -2417,14 +2473,14 @@ def wrap_g65_with_async_prefetch_augs(bridge, loader, *, device=None, **options)
     return build_g67_stage3_prefetch_aug_loader(loader, device, bridge=bridge, **options)
 
 
-def _fixture(root, size, clips, *, width=None, rollout_chunks=1, objects: int = 2,
+def _fixture(root, size, clips, *, width=None, rollout_chunks=1, rollout_frames=None, objects: int = 2,
              native_distractor_sidecar: bool = False, mixed_tracks: bool = False):
     """Write PR-2K v1 memmap shards with one clip row per track per window.
 
     Each synthetic recording has two adjacent windows. Exercise PR-2K's
     OVIS domain policy with procedural RGB and masks, including a void border.
     """
-    length = g65._rollout_length(rollout_chunks)
+    length = g65._rollout_length(rollout_chunks, rollout_frames, rc1_streaming_rollout=True)
     width = size if width is None else width
     objects = _object_count(objects)
     recording = 2 * objects
@@ -2644,11 +2700,11 @@ def _check_replays(bridge, before, count):
         raise RuntimeError("training update vetoed")
     views = 2 if getattr(bridge, "teacher_hflip_tta", False) else 1
     expected = getattr(bridge, "rollout_chunks", 1)
-    if expected != 1:
-        # Each measured loader has a single length, even on a dual-length bridge.
+    if expected != 1 or getattr(bridge, "rc1_streaming_rollout", False):
+        # Each measured loader has a single length, even on a multi-length bridge.
         total = stats["rollout_chunks"] - before.get("rollout_chunks", 0)
+        plan = getattr(bridge, "_training_plan", None)
         if isinstance(expected, tuple):
-            plan = getattr(bridge, "_training_plan", None)
             chunks = getattr(plan, "chunks", None) or total // count
             if chunks not in expected:
                 raise RuntimeError("unexpected rollout length")
@@ -2660,24 +2716,33 @@ def _check_replays(bridge, before, count):
         teacher_steps = 0 if bridge.hard_gt_only else count * views
         prefixes = stats.get("prefix_calls", 0) - before.get("prefix_calls", 0)
         stems = stats.get("stem_calls", 0) - before.get("stem_calls", 0)
+        length = 16 * chunks
+        if chunks == 1:
+            frames = getattr(getattr(plan, "inputs", None), "frames", None)
+            length = frames.size(1) if frames is not None else (getattr(bridge, "rollout_frames", None) or 16)
         if getattr(bridge, "_rollout_graph", False):
             # Capture records the effective route, including native fallbacks
             # under fp8_fast. Older adapters only expose the requested mode.
-            plan_counts = getattr(getattr(bridge, "_training_plan", None), "counts", None)
+            plan_counts = getattr(plan, "counts", None)
             if plan_counts is not None:
                 cached = bool(plan_counts.get("cached_rollout_steps", 0))
             elif "cached_rollout_steps" in stats:
                 cached = stats["cached_rollout_steps"] > before.get("cached_rollout_steps", 0)
             else:
                 cached = getattr(bridge, "teacher_mode", getattr(bridge, "teacher_precision", None)) == "fp8_fast"
-            expected_stems = (chunks if cached else 2*chunks-1) * teacher_steps
+            if (teacher_steps and getattr(bridge, "teacher_rollout_engine", None) == "g83a"
+                    and getattr(bridge, "teacher_mode", None) == "fp8_fast"
+                    and plan.inputs.prompt.size(1) in (2, 3)
+                    and stats.get("g83a_rollout_steps", 0) - before.get("g83a_rollout_steps", 0) != count):
+                raise RuntimeError("missing G83-A teacher replays")
+            expected_stems = ((length + 15) // 16 if cached else 2*chunks-1) * teacher_steps
             if (replays != count or not _stable_train_captures(bridge, before, stats)
-                    or prefixes != 2*chunks*teacher_steps or stems != expected_stems):
+                    or prefixes != length//8 * teacher_steps or stems != expected_stems):
                 raise RuntimeError("missing rollout graph replays or teacher calls")
         g65._check_staircase(stats)
         return dict(graph_replays=replays, replay_fraction=replays/count,
                     teacher_chunks=0 if bridge.hard_gt_only else chunks,
-                    teacher_replays=prefixes//2 if replays else 0, engines=stats)
+                    teacher_replays=prefixes // (g65._chunk_width(length) // 8) if replays else 0, engines=stats)
     replays = stats["train_replays"] - before["train_replays"]
     hard_only = getattr(bridge, "hard_gt_only", False)
     teacher_replays = stats.get("replays", 0) - before.get("replays", 0)
@@ -2703,7 +2768,7 @@ def _shared_view_delta(bridge, view):
                for x, y in zip(view, fixed, strict=True)):
         raise RuntimeError("stale student or supervision graph inputs")
     # Rollouts derive every teacher window directly from the same graph inputs.
-    if fixed.hard_only(bridge) or bridge.rollout_chunks != 1:
+    if fixed.hard_only(bridge) or bridge.rollout_chunks != 1 or getattr(bridge, "rc1_streaming_rollout", False):
         return 0.
     x, p, obj, _ = fixed.prepare(bridge)
     # G65 reuses the teacher plan for every shard of each view.
@@ -2832,17 +2897,18 @@ def _rollout_causality(bridge, manifest, loader_options):
             stream.recompute = True
             g65._checkpoint_large_blocks(stack, raw, force=True)
             with torch.autocast("cuda", dtype=torch.bfloat16):
-                chunks = [stream(chunk, view.prompt) for chunk in x.split(16, 1)]
+                width = g65._chunk_width(x.size(1))
+                chunks = [stream(chunk, view.prompt) for chunk in x.split(width, 1)]
                 mask, occ = (torch.cat([o[key] for o in chunks], 1)[:, :cut].float()
                              for key in ("mask_logits", "occ_logits"))
                 # Supervise the seven frames immediately before the changed
                 # endpoint (excluding the initial prompt). Use the training
                 # path for continuation padding, void masks and Q4 reduction.
-                index = cut // 16
+                index, local = divmod(cut, width)
                 part = view.chunk(index)
                 sup = part.supervise_frame_mask.clone()
-                sup[:, :cut % 16 - 7] = False
-                sup[:, cut % 16:] = False
+                sup[:, :local - 7] = False
+                sup[:, local:] = False
                 out = chunks[index]
                 loss = bridge._chunk_loss(part._replace(supervise_frame_mask=sup),
                     out["mask_logits"], out["occ_logits"], None, (),
@@ -2885,22 +2951,40 @@ def _rollout_causality(bridge, manifest, loader_options):
 
 def _bridge_options(loader_options):
     # Calibration belongs to the bridge, never to the prefetcher.
-    options = {name: loader_options.pop(name, default) for name, default in g65._ROLLOUT_DEFAULTS.items()
-               if name != "rollout_chunks"}
+    geometry = ("rollout_chunks", "rc1_streaming_rollout", "rollout_frames")
+    options = {name: loader_options.get(name, default) if name in geometry else loader_options.pop(name, default)
+               for name, default in g65._ROLLOUT_DEFAULTS.items()}
     for name in g65._CALIBRATION_DEFAULTS:
         if name in loader_options:
             options[name] = loader_options.pop(name)
-    return dict(options, rollout_chunks=loader_options.get("rollout_chunks", 1))
+    return options
+
+
+def _streaming(options):
+    return options.get("rollout_chunks", 1) > 1 or options.get("rc1_streaming_rollout", False)
+
+
+def _teacher_mode(options):
+    if _streaming(options) and options.get("teacher_rollout_engine") == "g83a":
+        return "fp8_fast"
+    return _MODE
+
+
+def _fixture_options(options):
+    geometry = dict(rollout_chunks=options.get("rollout_chunks", 1))
+    if options.get("rollout_frames") is not None:
+        geometry["rollout_frames"] = options["rollout_frames"]
+    return geometry
 
 
 def _ddp_counts(options):
     chunks = options.get("rollout_chunks", 1)
-    return g65._ddp_warmup_steps(chunks) + 1, g65._MIN_ITERS if chunks > 1 else 4
+    return g65._ddp_warmup_steps(chunks) + 1, g65._MIN_ITERS if _streaming(options) else 4
 
 
 def _smoke(teacher, manifest, rank, *, size=512, student_ckpt=g65._S2_STUDENT, hard_gt_only=False,
            use_fp8_staircase: bool = False, **loader_options):
-    rollout = loader_options.get("rollout_chunks", 1) > 1
+    rollout = _streaming(loader_options)
     mbs = 2 if size == 512 else 1
     warmup, iters = _ddp_counts(loader_options)
     k = loader_options.setdefault("multi_obj_k", 2)
@@ -2911,7 +2995,7 @@ def _smoke(teacher, manifest, rank, *, size=512, student_ckpt=g65._S2_STUDENT, h
     before = g65._breaks()
     torch.cuda.reset_peak_memory_stats()
     parity = None
-    with g65._make(teacher, size, _MODE, True, hard_gt_only=hard_gt_only,
+    with g65._make(teacher, size, _teacher_mode(loader_options), True, hard_gt_only=hard_gt_only,
                    student_ckpt=student_ckpt, use_fp8_staircase=use_fp8_staircase,
                    **_bridge_options(loader_options)) as bridge, \
             torch.cuda.stream(bridge._train_stream):
@@ -2959,7 +3043,7 @@ def _smoke(teacher, manifest, rank, *, size=512, student_ckpt=g65._S2_STUDENT, h
         # Probe a 24-frame extension for T16. Long rollouts test either raw
         # annotations or the augmented suffix when the plan spans the clip.
         with bridge.student.no_sync(), bridge.writer_aux.no_sync():
-            causal = (g65._causal(bridge, view) if bridge.rollout_chunks == 1 else
+            causal = (g65._causal(bridge, view) if not rollout else
                       _rollout_causality(bridge, manifest, loader_options))
         result["engines"].update(bridge.staircase_stats())
         g65._check_staircase(result["engines"])
@@ -2967,7 +3051,7 @@ def _smoke(teacher, manifest, rank, *, size=512, student_ckpt=g65._S2_STUDENT, h
                       rank=rank, hostname=socket.gethostname(), gpu_index=1, gpu=torch.cuda.get_device_name(),
                       backend=dist.get_backend(), world_size=dist.get_world_size(), hw=size, mbs=mbs,
                       loss_backend=None if hard_gt_only else _LOSS_BACKEND, hard_gt_only=hard_gt_only,
-                      frames=16*adapter.rollout_chunks, warmup=warmup, iters=iters, metrics=steps, replay_parity=parity,
+                      frames=adapter.rollout_frames, warmup=warmup, iters=iters, metrics=steps, replay_parity=parity,
                       static_graph=bridge.student.static_graph, writer_static_graph=bridge.writer_aux.static_graph,
                       compiled_regions=list(bridge.compiled_regions), causality=causal, teardown=adapter.teardown,
                       nan_count=sum(math.isnan(v) for row in steps for v in row.values()),
@@ -3010,26 +3094,28 @@ def _ddp(rank, port, hashes, *, hard_gt_only=False, native_distractor_sidecar=No
         audit_fn = g65.g62._bind(g65._reducer_audit.__wrapped__, _WORK=_WORK)
         student_ckpt = config.get("student_ckpt", g65._S2_STUDENT)
         binding = dict(student_ckpt=str(Path(student_ckpt).resolve()), student_ckpt_sha256=hashes["student_ckpt"])
-        chunks = config.get("rollout_chunks", 1)
+        length = g65._benchmark_length(config)
         cases = {}
-        for size in ((512, 1024) if chunks > 1 else (512,)):
+        for size in ((512, 1024) if _streaming(config) else (512,)):
             gc.collect()
             torch.cuda.empty_cache()
             with contextmanager(audit_fn)() as audit, tempfile.TemporaryDirectory(dir=_WORK) as scratch:
-                manifest = _fixture(Path(scratch), size, 80 if size == 512 else 40, rollout_chunks=chunks,
+                manifest = _fixture(Path(scratch), size, 80 if size == 512 else 40, **_fixture_options(config),
                                     objects=k, native_distractor_sidecar=native_distractor_sidecar)
                 row = _smoke(teacher, manifest, rank, size=size, hard_gt_only=hard_gt_only, **config)
             row.update(audit)
             ranks = g65._gather(row)
             for row in ranks:
                 g65._check_student(row, binding)
-            cases[f"{size}:{16*chunks}"] = dict(**binding, backend=dist.get_backend(), world_size=2, ranks=ranks,
+            cases[f"{size}:{length}"] = dict(**binding, backend=dist.get_backend(), world_size=2, ranks=ranks,
                 reducer_warnings=sum(r["reducer_warnings"] for r in ranks),
                 sync_max_abs=max(r["sync_max_abs"] for r in ranks),
                 graph_breaks=sum(r["graph_breaks"] for r in ranks))
-        if any(h != hashes for h in g65._gather(files_sha256(student_ckpt=student_ckpt))):
+        engine = config.get("teacher_rollout_engine", "legacy")
+        if any(h != hashes for h in g65._gather(files_sha256(student_ckpt=student_ckpt,
+                                                             teacher_rollout_engine=engine))):
             raise RuntimeError("sources changed during DDP")
-        return dict(**binding, cases=cases) if chunks > 1 else cases["512:16"]
+        return dict(**binding, cases=cases) if _streaming(config) else cases["512:16"]
     finally:
         dist.destroy_process_group()
 
@@ -3059,7 +3145,7 @@ def _sweep(teacher, manifest, size, mbs, arm, seed, iters, *, student_ckpt=g65._
     # The graph's transient activations are allocated during capture.
     # Resetting after warmup would hide them from max_memory_allocated.
     torch.cuda.reset_peak_memory_stats()
-    with g65._make(teacher, size, _MODE, False, hard_gt_only=hard_gt_only,
+    with g65._make(teacher, size, _teacher_mode(loader_options), False, hard_gt_only=hard_gt_only,
                    student_ckpt=student_ckpt, use_fp8_staircase=use_fp8_staircase,
                    **_bridge_options(loader_options)) as bridge:
         binding = g65._loaded_student(bridge)
@@ -3098,7 +3184,9 @@ def _sweep(teacher, manifest, size, mbs, arm, seed, iters, *, student_ckpt=g65._
                 pf.stall_ms = 0.
                 batch = pf.next_batch()
                 stall = pf.stall_ms
-                view = stage3_view(batch, rollout_chunks=bridge.rollout_chunks)
+                view = stage3_view(batch, rollout_chunks=bridge.rollout_chunks,
+                                   rc1_streaming_rollout=bridge.rc1_streaming_rollout,
+                                   rollout_frames=bridge.rollout_frames)
                 fetch_ms = (time.perf_counter() - start) * 1000
                 metrics = view.train_step(bridge, opt)
                 # G65 fences the current stream to the training stream.
@@ -3315,12 +3403,12 @@ def benchmark_native_distractor_overlay(teacher, binding, iters, *, student_ckpt
                                         use_fp8_staircase, multi_obj_k, **loader_options):
     k = _object_count(multi_obj_k)
     chunks = loader_options.get("rollout_chunks", 1)
-    frames = g65._rollout_length(chunks)
-    size, mbs = (1024, 1) if chunks > 1 else _CASES[0]
+    frames = g65._benchmark_length(loader_options)
+    size, mbs = (1024, 1) if _streaming(loader_options) else _CASES[0]
     clips = 20 * mbs
     orders = {}
     with tempfile.TemporaryDirectory(dir=_WORK) as folder:
-        path = _fixture(Path(folder), size, clips, rollout_chunks=chunks, objects=k,
+        path = _fixture(Path(folder), size, clips, **_fixture_options(loader_options), objects=k,
                         native_distractor_sidecar=True, mixed_tracks=True)
         fixture = dict(manifest_sha256=g65._sha(path), clips=clips, native_distractor_sidecar=True)
         for order, arms in (("forward", ("off", "on")), ("reverse", ("on", "off"))):
@@ -3338,8 +3426,8 @@ def benchmark_native_distractor_overlay(teacher, binding, iters, *, student_ckpt
         weight = probe_options.get("distractor_compete_weight") or .15
         probe_options["distractor_compete_weight"] = weight
         torch.cuda.reset_peak_memory_stats()
-        with g65._make(teacher, size, _MODE, False, student_ckpt=student_ckpt, hard_gt_only=hard_gt_only,
-                       use_fp8_staircase=use_fp8_staircase, **probe_options) as bridge:
+        with g65._make(teacher, size, _teacher_mode(loader_options), False, student_ckpt=student_ckpt,
+                       hard_gt_only=hard_gt_only, use_fp8_staircase=use_fp8_staircase, **probe_options) as bridge:
             audit = _native_overlay_audit(bridge, path, chunks, loader_options.get("rollout_aug", False),
                                           multi_obj_k=k)
             audit.update(probe_peak_vram_gib=torch.cuda.max_memory_allocated() / 2**30,
@@ -3367,14 +3455,12 @@ def benchmark(iters=6, *, student_ckpt=g65._S2_STUDENT, hard_gt_only=False,
     if k != 2:
         loader_options.update(multi_obj_k=k, restore_native_distractors_k_gt_1=restore_native_distractors_k_gt_1)
     cases = {}
-    chunks = loader_options.get("rollout_chunks", 1)
-    t = g65._rollout_length(chunks)
-    eager = chunks > 1
-    for size, mbs in (((512, 2), (1024, 1)) if eager else _CASES):
+    t = g65._benchmark_length(loader_options)
+    for size, mbs in (((512, 2), (1024, 1)) if _streaming(loader_options) else _CASES):
         key = f"{size}:{t}_mbs{mbs}"
         clips = 20 * mbs
         with tempfile.TemporaryDirectory(dir=_WORK) as folder:
-            path = _fixture(Path(folder), size, clips, rollout_chunks=chunks, objects=k,
+            path = _fixture(Path(folder), size, clips, **_fixture_options(loader_options), objects=k,
                             native_distractor_sidecar=native_distractor_sidecar)
             fixture = dict(shards=len(json.loads(path.read_text())["shards"]), clips=clips,
                            manifest_sha256=g65._sha(path), bytes=sum(p.stat().st_size for p in path.parent.rglob("*.bin")))
@@ -3472,9 +3558,10 @@ def augmentation_audit(device):
                     full_rgb_mean_abs=float((full.frames.float() - base.frames.float()).abs().mean()))
 
 
-def files_sha256(allow_live_repo: bool = True, *, student_ckpt=g65._S2_STUDENT):
+def files_sha256(allow_live_repo: bool = True, *, student_ckpt=g65._S2_STUDENT,
+                 teacher_rollout_engine: str = "legacy"):
     _verify(allow_live_repo=allow_live_repo)
-    hashes = g65.files_sha256(student_ckpt)
+    hashes = g65.files_sha256(student_ckpt, teacher_rollout_engine=teacher_rollout_engine)
     hashes["g65"] = hashes.pop("module")
     hashes["g65_tests"] = hashes.pop("tests")
     for key in ("data", "vos_aug_triton"):
@@ -3763,8 +3850,8 @@ def main():
     if args.lookahead < 0:
         parser.error("--lookahead must be nonnegative")
     # Default-policy T48 and T64 runs have separate release sections.
-    frames = 16 * rollout.get("rollout_chunks", 1)
-    custom = (custom_objects or args.rollout_aug or bool(rollout.keys() - {"rollout_chunks"})
+    frames = g65._benchmark_length(rollout)
+    custom = (frames == 32 or custom_objects or args.rollout_aug or bool(rollout.keys() - {"rollout_chunks"})
               or args.student_ckpt != g65._S2_STUDENT or args.use_fp8_staircase or not args.clean_occ_pan
               or args.eager_open_mmaps or args.lookahead != _LOOKAHEAD or args.load_siblings is not None or args.worker_cpus
               or any(key.endswith("_prob") for key in config))
@@ -3777,14 +3864,15 @@ def main():
         print("validated", {k: v["summary"] for k, v in report["bench"]["cases"].items()})
         return
     _WORK.mkdir(exist_ok=True)
-    hashes = files_sha256(student_ckpt=args.student_ckpt if not args.pytest else g65._S2_STUDENT)
+    hashes = files_sha256(student_ckpt=args.student_ckpt if not args.pytest else g65._S2_STUDENT,
+                          teacher_rollout_engine=config.get("teacher_rollout_engine", "legacy"))
     if args.pytest:
         _save("pytest_cpu" if args.cpu else "pytest_gpu1", _pytest(args.cpu), hashes)
         return
     with torch._dynamo.config.patch(recompile_limit=64, optimize_ddp=False):
         if args.ddp:
             results = _ddp(args.rank, args.port, hashes, hard_gt_only=args.hard_gt_only, **config)
-            for case in (results["cases"].values() if frames > 16 else (results,)):
+            for case in (results["cases"].values() if _streaming(config) else (results,)):
                 print("DDP", json.dumps(case["ranks"][args.rank], allow_nan=False), flush=True)
             if args.rank == 0 and not args.hard_gt_only and not custom:
                 if frames > 16:

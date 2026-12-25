@@ -590,7 +590,8 @@ def test_ddp_capture_requires_static_synchronized_nccl_and_one_dense_step():
                              teacher=SimpleNamespace(config=SimpleNamespace(d_model=2048)),
                              _lease=SimpleNamespace(_teacher_single_object=True), _train_stream=object(), _group=None)
 
-    bridge._allowed_rollout_chunks = (1,)
+    bridge._rollout_chunks = 1
+    bridge.rc1_streaming_rollout, bridge.rollout_frames = False, None
     bridge._try_batch_chunks = g.Stage3TrainAccelBridge._try_batch_chunks.__get__(bridge)
 
     def eligible(x=frames, zero=True, step=True, scale=1.):
@@ -641,6 +642,7 @@ def test_ddp_replay_starts_after_reducer_timing_window():
     bridge.student = Wrapper()
     bridge._current = g._GraphPlans(teacher=object())
     bridge._rollout_chunks = 1
+    bridge._rc1_streaming_rollout, bridge._rollout_frames = False, None
     bridge._rollout_graph = False
     bridge._pool_live = False
     update = g.Stage3TrainAccelBridge._update_on_stream
@@ -2442,6 +2444,7 @@ def test_rollout_single_chunk_v5_path():
     with g.install_g65_stage3_train_accel(teacher, raw, rollout_chunks=1,
             gdn2_l5_soft_occ_freeze=False, qm_absent_null_sink=False, compile_student=False) as bridge:
         assert not bridge.use_fp8_staircase
+        assert not bridge.rc1_streaming_rollout and not bridge._is_rollout_mode
         # The independent single-call v5 objective has no rollout aggregation.
         ref = g._Call(bridge)(x, p, target_masks=y)
         out = bridge(x, p, target_masks=y)
@@ -2517,7 +2520,7 @@ def test_rollout_causal_gradients_and_veto(chunks, window, deterministic_rollout
         assert dense.endpoints.occ_gate.reshape(1, chunks, 2, 1).any(2).all()
 
 
-@pytest.mark.parametrize("chunks", [True, 0, 2, 5, 3.0])
+@pytest.mark.parametrize("chunks", [True, 0, -1, 5, 3.0])
 def test_rollout_invalid_length(chunks):
     with pytest.raises(ValueError, match="rollout_chunks"):
         g.install_g65_stage3_train_accel(ProbeTeacher(), tiny(), rollout_chunks=chunks)
@@ -2554,15 +2557,17 @@ def test_ddp_mutation_keeps_native_q4_denominators():
         dist.destroy_process_group()
 
 
-def test_rollout_static_ddp_accumulation():
+@pytest.mark.parametrize("length", [16, 24, 32, 48])
+def test_rollout_static_ddp_accumulation(length):
     if dist.is_initialized():
         pytest.skip("requires a private reducer")
     _init_single_rank_cpu_group()
     try:
+        chunks = 1 if length == 24 else length // 16
         x, p, y = g.g62.procedural_batch(1, 64, 1, seed=23)
-        x, y = (a.repeat(1, 3, 1, 1, 1) for a in (x, y))
+        x, y = (a.repeat(1, 3, 1, 1, 1)[:, :length] for a in (x, y))
         with g.install_g65_stage3_train_accel(ProbeTeacher(), g.DDP(tiny(), static_graph=True),
-                                              rollout_chunks=3) as bridge:
+                                              rollout_chunks=chunks, rc1_streaming_rollout=chunks == 1) as bridge:
             assert bridge.q4.sync_ddp_denoms
             opt = bridge.make_optimizer(lr=0.)
             opts = dict(target_masks=y, optimizer=opt)
@@ -2574,7 +2579,7 @@ def test_rollout_static_ddp_accumulation():
                 use.assert_not_called()
             assert not second["step_vetoed"] and torch.isfinite(second["grad_norm"])
             torch.testing.assert_close(first["grad_norm"]*2, second["grad_norm"])
-            assert bridge.stats["rollout_chunks"] == 6
+            assert bridge.stats["rollout_chunks"] == 2 * chunks
             assert all(t.grad is None or t.grad.isfinite().all() for t in bridge.trainable_parameters())
     finally:
         dist.destroy_process_group()
@@ -7691,11 +7696,13 @@ def test_distractor_continuations_and_train_step(chunks, deterministic_rollout):
         assert torch.nn.functional.cosine_similarity(actual, expected, dim=0) > .999999
 
 
-@pytest.mark.parametrize("chunks,steps", [(3, 4), (4, 3)])
+@pytest.mark.parametrize("chunks,steps", [(1, 11), (2, 6), (3, 4), (4, 3)])
 def test_ddp_rollout_reducer_warmup(chunks, steps):
     assert g._ddp_warmup_steps(chunks) == steps
     assert (steps-1)*chunks < g._DDP_WARMUP <= steps*chunks
-    with g.install_g65_stage3_train_accel(ProbeTeacher(), tiny(), rollout_chunks=chunks) as b:
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), tiny(), rollout_chunks=chunks,
+                                         rc1_streaming_rollout=chunks == 1) as b:
+        assert b._is_rollout_mode
         b._rollout_graph = True
         with patch.object(g, "DDP", type(b.student)), patch.object(b, "_rollout_step") as eager, \
                 patch.object(b, "zero_grad"), patch.object(g.gc, "collect") as collect, \
@@ -10190,7 +10197,7 @@ _G79_BANKS = [("pos_drm_presence", True), ("decoder_compic2", True), ("decoder_c
 
 
 @pytest.mark.parametrize("value,expected", [
-    ("auto", (3, 4)), ((3, 4), (3, 4)), ([4, 3], (3, 4)), ((3,), 3), ([4], 4), (1, 1), (3, 3), (4, 4)])
+    ("auto", (3, 4)), ((3, 4), (3, 4)), ([4, 3], (3, 4)), ((3,), 3), ([4], 4), (1, 1), (2, 2), ((2,), 2), ((2, 4), (2, 4)), (3, 3), (4, 4)])
 def test_g79_rollout_options(value, expected):
     with g.build_g65_stage3_train_accel_bridge(ProbeTeacher(), tiny(), rollout_chunks=value) as b:
         assert b.rollout_chunks == b._prepare_chunk.keywords["rollout_chunks"] == expected
@@ -10208,7 +10215,7 @@ def test_g79_rollout_options(value, expected):
             assert not b._is_rollout_mode and b._batch_chunks(None) == 1
 
 
-@pytest.mark.parametrize("value", [(), [], (1, 3), (2,), (2, 4), [True], [3, 3], (4, 3.), "3", "AUTO"])
+@pytest.mark.parametrize("value", [(), [], (0, 3), (5,), (2, 2), [True], [3, 3], (4, 3.), "3", "AUTO"])
 def test_g79_bad_rollout_options(value):
     with pytest.raises(ValueError) as exc:
         g.install_g65_stage3_train_accel(ProbeTeacher(), tiny(), rollout_chunks=value)
@@ -10283,9 +10290,17 @@ def test_g79_dual_res_cpu(deterministic_rollout, g79_cpu_convolutions):
                 torch.testing.assert_close(actual, reference, rtol=0, atol=0)
 
 
-@pytest.mark.parametrize("k", [2, pytest.param(3, id="g80-k3")])
-def test_g79_dual_res_lazy_capture_tables(simulated_capture, g79_cpu_convolutions, k):
-    batches = [_g79_batch(64, 4, k=k), _g79_batch(96, 3, k=k)]
+@pytest.mark.parametrize("k,short", [(2, False), pytest.param(3, False, id="g80-k3"), (2, True)])
+def test_g79_dual_res_lazy_capture_tables(simulated_capture, g79_cpu_convolutions, k, short):
+    if short:
+        draw = _g79_batch(64, 2, k=k)
+        batches = [draw._replace(frames=draw.frames[:, :t], target_masks=draw.target_masks[:, :t])
+                   for t in (16, 24)]
+        options = dict(rc1_streaming_rollout=True, teacher_window=24)
+    else:
+        batches = [_g79_batch(64, 4, k=k), _g79_batch(96, 3, k=k)]
+        options = dict(rollout_chunks="auto")
+
     class Teacher(ProbeTeacher):
         def forward(self, x, *args, **kwargs):
             key = tuple(x.shape[1:])
@@ -10299,7 +10314,7 @@ def test_g79_dual_res_lazy_capture_tables(simulated_capture, g79_cpu_convolution
     teacher = Teacher()
     teacher._grid_cache = {}
     teacher._eval_filter_cache = original = {i: torch.ones(1) for i in range(8)}
-    with g.install_g65_stage3_train_accel(teacher, tiny(), rollout_chunks="auto", max_graph_shapes=2) as b, \
+    with g.install_g65_stage3_train_accel(teacher, tiny(), max_graph_shapes=2, **options) as b, \
             patch.object(b, "_can_capture", return_value=True):
         b._rollout_graph = True
         b._train_stream = torch.cuda.current_stream()
@@ -20039,11 +20054,11 @@ def _g83a_tiny():
     return model
 
 
-def _g83a_cpu_resource(source, length=64, k=2):
+def _g83a_cpu_resource(source, length=64, k=2, *, batch=1, window=24, policy="spread_v2"):
     resource = object.__new__(g._G83ATeacherResource)
     resource.model = copy.deepcopy(source)
-    resource.schedule = g._g83a_schedule(length, 24, "spread_v2")
-    resource.indices = tuple(g._G83AIndices(w, k, "cpu") for w in resource.schedule)
+    resource.schedule = g._g83a_schedule(length, window, policy)
+    resource.indices = tuple(g._G83AIndices(w, k, "cpu", batch=batch) for w in resource.schedule)
     resource.skip = g._g83a_adapt(resource.model, ())
     return resource
 
@@ -20611,7 +20626,7 @@ def _mock_g83a_rollout_benchmark(monkeypatch, distributed):
 
         def train(x, prompt, **kw):
             run.seen.append((size, x.size(0), x.size(1), prompt.size(1)))
-            assert x.size(1) == 16 * options["rollout_chunks"]
+            assert x.size(1) == (options.get("rollout_frames") or 16 * options["rollout_chunks"])
             if stats["g83a_rollout_steps"] < run.accelerated_steps:
                 stats["g83a_rollout_steps"] += 1
 
@@ -20686,3 +20701,384 @@ def test_g83a_rollout_benchmark_gathers_staircase_failure_on_both_ranks(monkeypa
     with ThreadPoolExecutor(max_workers=2) as pool:
         list(pool.map(benchmark, range(2)))
     assert checks == [(None, 1), ("missing or unexpected staircase fallback counter", 1)]
+
+
+def test_g84_rollout_options_and_cli():
+    for factory in (g.Stage3TrainAccelBridge, g.install_g65_stage3_train_accel, g.build_g65_stage3_train_accel_bridge):
+        assert inspect.signature(factory).parameters["rc1_streaming_rollout"].default is False
+        for value in (None, 0, 1, "yes", np.bool_(True), torch.tensor(True)):
+            with pytest.raises(TypeError, match="rc1_streaming_rollout"):
+                factory(ProbeTeacher(), tiny(), rc1_streaming_rollout=value)
+    for chunks, flag, length in ((1, False, 24), (1, True, 32), (2, True, 24), (2, False, 32.),
+                                 (1, True, True), ("auto", True, 48)):
+        with pytest.raises(ValueError, match="rollout_frames"):
+            g.build_g65_stage3_train_accel_bridge(rollout_chunks=chunks, rc1_streaming_rollout=flag,
+                                                 rollout_frames=length)
+    parser = g.argparse.ArgumentParser()
+    parser.set_defaults(bench=True)
+    g._rollout_arguments(parser)
+    args = ["--g65-rollout-frames", "24"]
+    with pytest.raises(SystemExit):
+        g._rollout_options(parser, parser.parse_args(args))
+    args += ["--g65-rc1-streaming-rollout", "--rollout-controller", '{"qm_prompt_alpha":0.0625}']
+    options = g._rollout_options(parser, parser.parse_args(args))
+    assert options == dict(rc1_streaming_rollout=True, rollout_frames=24, rollout_controller=dict(qm_prompt_alpha=.0625))
+    with g.build_g65_stage3_train_accel_bridge(ProbeTeacher(), tiny(), **options) as bridge:
+        assert bridge._is_rollout_mode and bridge.rollout_frames == 24
+        assert bridge._try_batch_chunks(_g79_batch(64, 1).frames)[1]
+    assert g._rollout_options(parser, parser.parse_args(["--rollout-chunks", "2"])) == {"rollout_chunks": 2}
+
+
+def test_g84_g83a_pinned_t16_cli(capsys):
+    base = ["g65", "--bench", "--teacher-rollout-engine", "g83a"]
+    pinned = [*base, "--g65-rollout-frames", "16"]
+    with patch.object(g, "benchmark") as run:
+        with patch.object(sys, "argv", pinned), pytest.raises(SystemExit) as exc:
+            g.main()
+        assert exc.value.code == 2
+        assert "T=16 with --teacher-rollout-engine g83a requires --g65-rc1-streaming-rollout" in capsys.readouterr().err
+        run.assert_not_called()
+
+        with patch.object(sys, "argv", [*pinned, "--g65-rc1-streaming-rollout"]):
+            g.main()
+        options = run.call_args.kwargs
+        assert options["teacher_rollout_engine"] == "g83a"
+        assert options["rollout_frames"] == 16 and options["rc1_streaming_rollout"]
+        assert not g._g83a_sweep(options)
+
+        with patch.object(sys, "argv", base):
+            g.main()
+        assert g._g83a_sweep(run.call_args.kwargs)
+
+
+def test_g84_mixed_shapes_and_ddp_layout():
+    assert g._normalize_rollout_chunks("auto") == (3, 4)
+    with g.install_g65_stage3_train_accel(ProbeTeacher(), tiny(), rollout_chunks=(4, 2, 3, 1),
+                                          rc1_streaming_rollout=True) as bridge:
+        assert bridge.rollout_chunks == (1, 2, 3, 4)
+        bridge.student.require_backward_grad_sync = True
+        votes = []
+        for length, chunks in ((16, 1), (24, 1), (32, 2), (48, 3), (64, 4)):
+            x = torch.empty(2, length, 3, 64, 64, device="meta")
+            assert bridge._batch_chunks(x) == chunks and bridge._try_batch_chunks(x) == (chunks, None)
+            with patch.object(dist, "all_reduce") as reduce:
+                bridge._vote_layout("cpu", False, chunks=chunks, frames=x)
+            votes.append(reduce.call_args.args[0])
+        for field in (0, 3):
+            assert len({int(packet[field]) for packet in votes}) == len(votes)
+        for length in (0, 8, 17, 25, 40, 72, 80):
+            x = torch.empty(2, length, 3, 64, 64, device="meta")
+            assert bridge._try_batch_chunks(x)[1]
+            with pytest.raises(ValueError, match="expected frames"):
+                bridge._batch_chunks(x)
+    assert [g._ddp_warmup_steps(n) for n in (1, 2, 3, 4)] == [11, 6, 4, 3]
+
+
+@pytest.mark.parametrize("length", [16, 24, 32])
+def test_g84_short_benchmark(monkeypatch, length):
+    run = _mock_g83a_rollout_benchmark(monkeypatch, distributed=False)
+    options = dict(teacher_rollout_engine="g83a", rc1_streaming_rollout=True,
+                   rollout_chunks=2 if length == 32 else 1, rollout_frames=length)
+    cases = g._rollout_benchmark(torch.nn.Linear(1, 1), 0, 1, None, False, False, options)
+    assert run.seen == [(512, 2, length, 2), (1024, 1, length, 2)]
+    assert all(row["frames"] == length for row in cases.values())
+
+
+@pytest.mark.parametrize("length,batch,k", [(16, 1, 2), (16, 2, 2), (24, 1, 3), (32, 1, 2)])
+def test_g84_streaming_training(length, batch, k, g79_cpu_convolutions):
+    chunks = 2 if length == 32 else 1
+    x, p, y = _g79_batch(64, 2, batch=batch, k=k)[:3]
+    x, y = x[:, :length], y[:, :length]
+    teacher, raw = ProbeTeacher(), tiny()
+    ticks = []
+
+    def observe(model, inputs, result):
+        assert isinstance(model.forward, g._Rollout)
+        ticks.append((model.forward.step_idx, result["mask_logits"].size(1)))
+
+    with (g.build_g65_stage3_train_accel_bridge(teacher, raw, rollout_chunks=chunks,
+            rc1_streaming_rollout=chunks == 1, rollout_controller=_G82_WR, teacher_window=24,
+            teacher_window_policy="spread_v2", distractor_compete_weight=.15) as bridge,
+          raw.register_forward_hook(observe)):
+        assert bridge._is_rollout_mode
+        distractor = ~(y > .5).any(2, keepdim=True)
+        with torch.no_grad():
+            out = bridge(x, p, target_masks=y, distractor_mask=distractor)
+        assert out.mask_logits.shape == y.shape and out.occ_logits.shape == y.shape[:3]
+        assert out.writer_aux["admit_logit"].size(1) == length
+        assert out.teacher_mask_logits.shape == y[:, 7::8].shape
+        assert out.endpoints.mask_kl.shape == (length // 8,) and out.loss.isfinite()
+        assert len(teacher.calls) == length // 8
+        result = bridge.train_step(x, p, target_masks=y, distractor_mask=distractor, optimizer=bridge.make_optimizer())
+        assert not result["step_vetoed"] and 0 < result["grad_norm"] < float("inf")
+        assert any(param.grad is not None and param.grad.count_nonzero() for param in bridge.writer_aux.parameters())
+        width = length // chunks
+        assert ticks == [(end, width) for end in range(width, length + 1, width)] * 2
+        assert bridge.stats["rollout_chunks"] == chunks * 2
+        if length == 24:
+            with torch.no_grad():
+                hard = bridge(x, p, target_masks=y, hard_gt_only=True)
+            assert hard.endpoints.mask_kl.shape == (3,) and hard.teacher_mask_logits.shape == y[:, 7::8].shape
+            assert len(teacher.calls) == 6
+
+
+@pytest.mark.parametrize("length", [16, 24])
+@pytest.mark.parametrize("alpha", [0., .0625], ids=["wr_pr2", "wr_pr2_alpha00625"])
+@torch.no_grad()
+def test_g84_bridge_exact_g28(length, alpha, g79_cpu_convolutions):
+    raw = _g79_cpu_student()
+    raw.decoder.occ_head[-1].bias.fill_(8.)
+    x, p, y = _g79_batch(64, 2, k=1)[:3]
+    x, y = x[:, :length], y[:, :length]
+    x[:, 16:] = x[:, 16:].flip(1)
+    ctrl = dict(_G82_WR, qm_prompt_alpha=alpha)
+    provider = g.g63b._provider()
+    config = dict(g.g63b.FULL_CONTROLLER, **ctrl)
+    assert config.pop("pool_kv")
+    cfg = provider.G28B2StreamConfig(**config, asym_kv_mode="pool_t_gt_0", compile_regions=False, cuda_graph=False)
+    engine = provider.G28B2SlimB128MStreamEngine(copy.deepcopy(raw).eval(), cfg)
+    try:
+        with g.install_g65_stage3_train_accel(ProbeTeacher(), raw, rc1_streaming_rollout=True,
+                                              rollout_controller=ctrl) as bridge:
+            out = bridge(x, p, target_masks=y)
+            for tick in range(length):
+                expected = engine.reset(x[:, 0], p) if tick == 0 else engine.step(x[:, tick])
+                for name in ("mask_logits", "occ_logits"):
+                    torch.testing.assert_close(getattr(out, name)[:, tick:tick+1], expected[name], atol=0, rtol=0)
+    finally:
+        engine.close()
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16], ids=["fp32", "bf16"])
+@pytest.mark.parametrize("alpha", [0., .0625], ids=["wr_pr2", "wr_pr2_alpha00625"])
+@pytest.mark.parametrize("k", [1, 2])
+@torch.no_grad()
+def test_g84_streaming_exact_t48_prefix(dtype, alpha, k, g79_cpu_convolutions):
+    raw = _g79_cpu_student()
+    raw.decoder.occ_head[-1].bias.fill_(8.)
+    x, p, y = _g79_batch(64, 3, k=k)[:3]
+    x = x.to(dtype)
+    # Distinguish continuation from a reset on the repeated procedural clip.
+    for tensor in (x, y):
+        tensor[:, 16:32] = tensor[:, 16:32].flip(1)
+    ctrl = dict(g.g63b.FULL_CONTROLLER, mf_num_mature=4, qm_prompt_alpha=alpha)
+    tick = g._Rollout._tick
+
+    def run(length):
+        # CPU object lanes run separately, and T=48 detaches after tick 16.
+        states = [[] for _ in range(length)]
+
+        def record(stream, *args, **kwargs):
+            result = tick(stream, *args, **kwargs)
+            states[stream.step_idx - 1].append(stream.qm_state.clone())
+            return result
+
+        chunks = 3 if length == 48 else 1
+        with (g.install_g65_stage3_train_accel(ProbeTeacher(), copy.deepcopy(raw), rollout_chunks=chunks,
+                rc1_streaming_rollout=chunks == 1, rollout_frames=length, rollout_controller=ctrl) as bridge,
+              patch.object(g._Rollout, "_tick", record),
+              torch.autocast("cpu", dtype=torch.bfloat16, enabled=dtype == torch.bfloat16)):
+            out = bridge(x[:, :length], p, target_masks=y[:, :length])
+        assert out.mask_logits.dtype == out.occ_logits.dtype == dtype
+        qm = torch.stack([torch.cat(rows) for rows in states], 1)
+        assert qm.shape[:2] == (k, length)
+        return dict(mask_logits=out.mask_logits, occ_logits=out.occ_logits, qm_state=qm)
+
+    reference = run(48)
+    for length in (16, 24):
+        for name, actual in run(length).items():
+            expected = reference[name][:, :length]
+            assert actual.dtype == expected.dtype
+            assert torch.equal(actual.view(torch.uint8), expected.view(torch.uint8)), (length, name)
+
+
+@pytest.mark.parametrize("length,window", [(16, 16), (16, 24), (24, 16), (24, 24), (32, 24)])
+@pytest.mark.parametrize("flip", [False, True])
+@pytest.mark.parametrize("policy", ["recent", "spread_v2"])
+@pytest.mark.parametrize("cached", [False, True])
+@torch.no_grad()
+def test_g84_legacy_causal_endpoints(length, window, flip, policy, cached):
+    x, p = torch.randn(2, length, 3, 8, 12), torch.rand(2, 3, 8, 12)
+    valid = torch.ones(2, 3, dtype=torch.bool)
+    teacher = _G82Teacher()
+    chunks = 2 if length == 32 else 1
+    with (g.install_g65_stage3_train_accel(teacher, tiny(), rollout_chunks=chunks, rc1_streaming_rollout=True,
+            teacher_window=window, teacher_window_policy=policy, teacher_hflip_tta=flip) as bridge,
+          patch.object(bridge, "_rollout_fp8", return_value=cached), patch.object(g.g63a, "_engines")):
+        bridge._teacher_index_tensors(chunks, x.device, length=length)
+        indices = bridge._spread_idx_cache.copy()
+        targets = bridge._cached_rollout_targets(x, p, valid, None)
+        assert [len(t) for t in targets] == [length // (8 * chunks)] * chunks
+        rows = [row for chunk in targets for row in chunk]
+        assert len(teacher.calls) == bridge.stats["prefix_calls"] == (1 + flip) * length // 8
+        stems = (length + 15) // 16 if cached else 2 * chunks - 1
+        assert bridge.stats["stem_calls"] == stems * (1 + flip)
+        assert bridge._spread_idx_cache.keys() == indices.keys()
+        for i, end in enumerate(range(8, length + 1, 8)):
+            selected = x[:, list(g.teacher_window_indices(end, window, policy))]
+            rgb, pm = selected.repeat_interleave(3, 0), p.reshape(6, 1, 8, 12)
+            def reference(x, prompt):
+                out = _G82Teacher()(x, prompt, query_only_last_n=1)
+                return out["mask_logits"].reshape_as(p), out["occ_logits"].reshape(2, 3)
+            expected = reference(rgb, pm)
+            if flip:
+                expected = g._avg_hflip_endpoint(expected, reference(rgb.flip(-1), pm.flip(-1)))
+            torch.testing.assert_close(rows[i], expected, atol=0, rtol=0)
+            if end < length:
+                changed = x.clone()
+                changed[:, end:] += 7.
+                other = _g81_rows(bridge, changed, p, valid)
+                torch.testing.assert_close(other[:i+1], rows[:i+1], atol=0, rtol=0)
+                assert not torch.equal(other[i+1][0], rows[i+1][0])
+
+
+@pytest.mark.parametrize("length,batch,k,window", [(16, 2, 2, 16), (24, 1, 2, 24), (24, 2, 3, 16), (32, 1, 3, 24)])
+@pytest.mark.parametrize("policy", ["recent", "spread_v2"])
+@pytest.mark.parametrize("flip", [False, True])
+@torch.no_grad()
+def test_g84_g83a_causal_endpoints(length, batch, k, window, policy, flip, g79_cpu_convolutions):
+    from gb300_speedup_lab.walnut_h4k4_lab import g79a_ws3_selfkd_teacher_accel_sm103 as provider
+
+    x, p = torch.randn(batch, length, 3, 64, 64), (torch.rand(batch, k, 64, 64) > .6).float()
+    native = _g83a_tiny()
+    r = _g83a_cpu_resource(native, length, k, batch=batch, window=window, policy=policy)
+    r.stages, r.g29 = set(), g.g63a._providers().g29
+    r.owner = provider._Owner(r.model, r.stages, r.g29)
+    stats = g.Counter()
+
+    def targets(rgb):
+        with (patch.object(g.g63a, "_engines", return_value=g.nullcontext()),
+              patch.object(torch, "autocast", return_value=g.nullcontext())):
+            chunks = r.targets(rgb, p, flip, None, stats)
+        assert [len(t) for t in chunks] == ([2, 2] if length == 32 else [length // 8])
+        return [row for chunk in chunks for row in chunk]
+
+    def reference(rgb, prompt):
+        # Recompute the complete bidirectional prefix, without any reuse.
+        rows = []
+        for end in range(8, length + 1, 8):
+            clip = rgb[:, list(g.teacher_window_indices(end, window, policy))]
+            out = native(clip.repeat_interleave(k, 0), prompt.reshape(batch*k, 1, 64, 64), query_only_last_n=1)
+            rows.append((out["mask_logits"][:, -1].reshape_as(prompt), out["occ_logits"][:, -1].reshape(batch, k)))
+        return rows
+
+    try:
+        rows = targets(x)
+        assert stats["stem_calls"] == ((length + 15) // 16) * (1 + flip)
+        assert stats["prefix_calls"] == (length // 8) * (1 + flip)
+        assert stats["g83a_rollout_steps"] == stats["cached_rollout_steps"] == 1
+        expected = reference(x, p)
+        if flip:
+            expected = _g81_average(expected, reference(x.flip(-1), p.flip(-1)))
+        torch.testing.assert_close(rows, expected, atol=0, rtol=0)
+        for end in range(8, length, 8):
+            changed = x.clone()
+            changed[0, end:] += 7.
+            other = targets(changed)
+            torch.testing.assert_close(other[:end//8], rows[:end//8], atol=0, rtol=0)
+            assert not torch.equal(other[end//8][0][0], rows[end//8][0][0])
+            if batch > 1:
+                for a, b in zip(rows, other, strict=True):
+                    for lhs, rhs in zip(a, b, strict=True):
+                        assert torch.equal(lhs[1:], rhs[1:])
+    finally:
+        r.owner.pins.close(r.g29)
+
+
+@pytest.mark.parametrize("length,batch", [(16, 2), (24, 1), (32, 1)])
+def test_g84_static_rollout_reuse(length, batch, simulated_capture, g79_cpu_convolutions):
+    chunks = 2 if length == 32 else 1
+    draw = _g79_batch(64, 2, batch=batch)
+    draw = draw._replace(frames=draw.frames[:, :length], target_masks=draw.target_masks[:, :length])
+    with (g.install_g65_stage3_train_accel(_G82Teacher(), tiny(), rollout_chunks=chunks,
+            rc1_streaming_rollout=True, teacher_window_policy="spread_v2", teacher_hflip_tta=True,
+            teacher_window=16) as b, patch.object(b, "_can_capture", return_value=True)):
+        b._train_stream = torch.cuda.current_stream()
+        b._rollout_graph = True
+        optimizer = torch.optim.SGD(b.trainable_parameters(), lr=0.)
+        b._select_graph(b._training_signature(draw))
+        b._current.warm = g._SINGLE_WARMUP
+        for i in range(2):
+            row = b.train_step(*draw[:2], target_masks=draw.target_masks, optimizer=optimizer)
+            assert not row["step_vetoed"]
+            assert isinstance(b._training_plan, g._StaticRollout) and b._training_plan.chunks == chunks
+            assert b.stats["train_captures"] == 1 and b.stats["train_replays"] == i + 1
+            assert b.stats["prefix_calls"] == (i + 1) * 2 * (length // 8)
+            assert len(b._spread_idx_cache) == (length - 16) // 8
+
+
+def test_g84_g83a_admission_and_signatures(g79_cpu_convolutions):
+    teacher = g.g62.load_pr2i_frozen_soup_teacher(g.SOUP7, "cpu")
+    assert not teacher.config.causal_temporal
+    with (g.install_g65_stage3_train_accel(teacher, tiny(), rollout_chunks=(1, 2, 3, 4),
+            rc1_streaming_rollout=True, teacher_rollout_engine="g83a", teacher_mode="fp8_fast") as b,
+          patch.object(g, "_sm103", return_value=True), patch.object(torch.cuda, "current_stream")):
+        signatures = set()
+        for size, batch in ((512, 2), (1024, 1)):
+            for k in (2, 3):
+                for length in (16, 24, 32, 48, 64):
+                    def tensor(*shape):
+                        return torch.empty(()).expand(*shape)
+                    draw = g._TrainBatch(tensor(batch, length, 3, size, size), tensor(batch, k, size, size),
+                                         tensor(batch, length, k, size, size))
+                    assert b._g83a_provider(*draw[:2]) is not None
+                    key = b._training_signature(draw)
+                    assert key[-2] is not None and key not in signatures
+                    signatures.add(key)
+
+
+def test_g84_t24_mlp_checkpointing():
+    class _DenseMLP(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.w1 = torch.nn.Linear(8, 16, bias=False)
+            self.w2 = torch.nn.Linear(16, 8, bias=False)
+            self.calls = 0
+
+        def forward(self, x):
+            self.calls += 1
+            return self.w2(torch.relu(self.w1(x)).square())
+
+    class _MoEMLP(_DenseMLP):
+        def __init__(self):
+            super().__init__()
+            self.experts = torch.nn.ModuleList()
+
+    class _Block(torch.nn.Module):
+        def __init__(self, mlp):
+            super().__init__()
+            self.mlp = mlp
+
+    class _Model(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.blocks = torch.nn.ModuleList([_Block(_DenseMLP()), _Block(_MoEMLP())])
+
+    torch.manual_seed(8401)
+    m_ref = _Model()
+    m_chk = copy.deepcopy(m_ref)
+    x = torch.randn(2, 4, 8, requires_grad=True)
+    y_ref = m_ref.blocks[1].mlp(m_ref.blocks[0].mlp(x))
+    y_ref.sum().backward()
+    g_ref = [p.grad.clone() for p in m_ref.parameters()]
+
+    x2 = x.detach().clone().requires_grad_(True)
+    with ExitStack() as stack:
+        g._checkpoint_large_blocks(stack, m_chk, force=True, include_mlp=True)
+        y_chk = m_chk.blocks[1].mlp(m_chk.blocks[0].mlp(x2))
+        y_chk.sum().backward()
+    # Dense MLP recomputed during backward (2 calls); MoE with experts untouched (1 call).
+    assert m_chk.blocks[0].mlp.calls == 2 and m_chk.blocks[1].mlp.calls == 1
+    torch.testing.assert_close(y_chk, y_ref, rtol=0, atol=0)
+    for p, gr in zip(m_chk.parameters(), g_ref, strict=True):
+        torch.testing.assert_close(p.grad, gr, rtol=0, atol=0)
+    assert g._chunk_width(24) > 16 and g._chunk_width(16) == 16
+
+
+@pytest.mark.parametrize("length", [16, 24])
+def test_g84_hard_gt_only_rejects_g83a_cli(length):
+    args = ["g65", "--bench", "--g65-rc1-streaming-rollout", "--g65-rollout-frames", str(length),
+            "--teacher-rollout-engine", "g83a", "--hard-gt-only", "--iters", "1"]
+    with patch.object(sys, "argv", args), pytest.raises(SystemExit) as exc:
+        g.main()
+    assert exc.value.code == 2

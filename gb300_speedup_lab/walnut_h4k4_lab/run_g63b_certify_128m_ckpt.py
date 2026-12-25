@@ -36,10 +36,11 @@ _FULL_WINDOW_RTOL = 1e-4
 _MAX_QM_STATE_RMS = 10.0
 _CONTROLLER_CHOICES = dict(kv_policy=("fifo", "spread", "transformed_age_qual"),
                            quality_mode=("fg_conf", "occ_fg_conf"))
-_CONTROLLER_FLOATS = ("min_commit_qual", "qm_prompt_alpha", "ic2_dyn_decay")
-_CONTROLLER_BOOLS = ("qm_vis_gate", "ic2_slot_aligned", "mf_delayed_rel", "pool_kv", "zero_copy_kv")
+_CONTROLLER_FLOATS = ("min_commit_qual", "qm_prompt_alpha", "ic2_dyn_decay", "anchor_warp_min_dice")
+_CONTROLLER_BOOLS = ("qm_vis_gate", "ic2_slot_aligned", "mf_delayed_rel", "pool_kv", "zero_copy_kv", "area_rescue")
+_QUALITY_STATE = ("_rescue_streak", "_rescue_prev_area", "_last_anchor_dice")
 _G63B = "093578e32a61e36b69fd08a1290152e2763d9dd0"
-_G63B_SHA = "57111aa2899c052a32cdd0f919cafe5c4aad55795abb7e1a4a4cf8cb7a0b4a70"
+_G63B_SHA = "e6fc4225186d90666db7dec05908eab6661710aaf02128e36c32f71152c44567"
 _PR2I = "b920b5e87d2b0d5c9c77d8aea907c2b636063322"
 _MODULE = Path(__file__).resolve()
 _LAB = _MODULE.parent
@@ -562,7 +563,7 @@ def _recurrent_mismatch(eager, graph, *, expected_step: int | None = None):
     check(eager, graph, "step_t", expected_step)
     anchors = {"_prompt_mask_t0", "_prompt_area_t", "_last_q", "phi0_in", "m0_2ch_in",
                "phi_prev_in", "phi0_mid", "m0_2ch_mid", "phi_prev_mid", "qm_state",
-               "qm_seed", "ic2_slots", "mf_reliability"}
+               "qm_seed", "ic2_slots", "mf_reliability", *_QUALITY_STATE}
     for engine in (eager, graph):
         anchors.update(k for k, v in vars(engine).items() if isinstance(v, torch.Tensor))
     for name in anchors - {"step_t"}:
@@ -654,6 +655,20 @@ def _long_parity(g, eager, graph, frames, mask, *, protect_recent=0, max_qm_rms=
     if engines[0].kv_banks.keys() != engines[1].kv_banks.keys():
         raise RuntimeError("long-horizon parity requires matching KV layers")
     cfg = graph._engine.cfg
+    rescue = getattr(cfg, "area_rescue", False)
+    min_dice = getattr(cfg, "anchor_warp_min_dice", 0.)
+    reset_mismatch = False
+    for engine in engines:
+        if (getattr(engine.cfg, "area_rescue", False), getattr(engine.cfg, "anchor_warp_min_dice", 0.)) != (rescue, min_dice):
+            raise RuntimeError("long-horizon parity requires matching quality controllers")
+        for name, enabled in zip(_QUALITY_STATE, (rescue, rescue, min_dice), strict=True):
+            if enabled:
+                t = getattr(engine, name, None)
+                dtype = torch.int32 if name == "_rescue_streak" else torch.float32
+                if (not isinstance(t, torch.Tensor) or t.dtype != dtype or t.shape != engine._last_q.shape
+                        or t.device != engine._last_q.device):
+                    raise RuntimeError(f"invalid {name} buffer after reset")
+                reset_mismatch |= (t != 0).any()
     zero_copy = bool(getattr(cfg, "zero_copy_kv", True))
     if zero_copy != bool(getattr(eager._engine.cfg, "zero_copy_kv", True)):
         raise RuntimeError("long-horizon parity requires matching zero_copy_kv")
@@ -672,10 +687,13 @@ def _long_parity(g, eager, graph, frames, mask, *, protect_recent=0, max_qm_rms=
         a, b = eager.step(frame), graph.step(frame)
         bad_step_idx = _step_idx_mismatch(eager, graph, i + 1)
         finite_tick = provider._finite_rows(b["mask_logits"]) & provider._finite_rows(b["occ_logits"])
+        commit_ok = finite_tick
+        if min_dice:
+            commit_ok = finite_tick & (graph._engine._last_anchor_dice >= min_dice)
         expected = prior.plan_commit(
             graph._engine._last_q, ticks[i-1:i], policy=cfg.kv_policy, protect_recent=cfg.protect_recent,
             min_gap=cfg.mem_min_gap, num_key=cfg.num_key, min_commit_qual=cfg.min_commit_qual,
-            zero_copy=zero_copy, admissible=finite_tick)
+            zero_copy=zero_copy, admissible=commit_ok)
         states = torch.stack([engine.qm_state.float() for engine in engines])
         rms = states.square().mean(dim=(-2, -1)).sqrt().amax()
         qm = (states[0] - states[1]).abs().amax()
@@ -705,7 +723,15 @@ def _long_parity(g, eager, graph, frames, mask, *, protect_recent=0, max_qm_rms=
         mismatch |= (valid & ((qual < 0.) | (qual > 1.))).any() | (~valid & (qual != -1.)).any()
         # The prompt consumes tick zero in both the streamer and G28.
         mismatch |= bad_step_idx
+        if i == 1:
+            mismatch |= reset_mismatch
         mismatch |= _recurrent_mismatch(*engines, expected_step=i + 1)
+        if min_dice:
+            mismatch |= (~commit_ok & (graph._engine._last_q != 0)).any()
+        if rescue:
+            streak, area = graph._engine._rescue_streak, graph._engine._rescue_prev_area
+            mismatch |= ((streak < 0) | (streak > i) | (area < 0) | ((streak == 0) != (area == 0))).any()
+            mismatch |= ((streak >= 2) & (graph._engine._last_q > 0.16)).any()
         if protect_recent:
             previous = prior.step
             current = graph.fifo_step
@@ -781,15 +807,19 @@ def _isolation(g, pair, reference, shared, frames, mask, *, delay=5):
             out = tick(reference, obj, t, start)
             saved[t] = {k: out[k].clone() for k in g._LOGITS}
             saved[t]["qm_state"] = reference._engine.qm_state.clone()
+            for name in _QUALITY_STATE:
+                value = getattr(reference._engine, name, None)
+                if value is not None:
+                    saved[t][name] = value.clone()
         return saved
 
     errors = {}
 
     def check(case, obj, t, actual, expected, lane=0):
         for key, value in expected.items():
-            observed = (actual._engines[lane].qm_state if key == "qm_state"
-                        else actual._outputs[key][:, :, lane:lane+1])
-            if not value.isfinite().all() or not g._bitwise(observed, value):
+            observed = (actual._outputs[key][:, :, lane:lane+1] if key in g._LOGITS
+                        else getattr(actual._engines[lane], key, None))
+            if observed is None or not value.isfinite().all() or not g._bitwise(observed, value):
                 raise RuntimeError(f"{case} isolation failed for object {obj} at {t}: {key}")
             errors.setdefault(case, []).append((observed.float() - value.float()).abs().amax())
 
@@ -909,8 +939,8 @@ def _stream_case(g, student, size, dtype, objects=1, *, warmup=0, iters=0, targe
         timing_frames, _ = g._video(size, warmup + iters, dtype, objects, device, timing_seed)
         timing_prompt, timing_mask = _visible_prompt(g, size, dtype, objects, device, timing_seed, rgb_norm)
         timing_frames = (timing_prompt, *timing_frames[1:])
-        # FIFO and spread admit every finite query, regardless of min_commit_qual.
-        if controller and controller.get("kv_policy") == "transformed_age_qual":
+        if controller and (controller.get("kv_policy") == "transformed_age_qual"
+                           or controller.get("anchor_warp_min_dice")):
             # Budget a full motion cycle per slot so even a single reliable
             # pose recurs beyond the gap. Each arm and profiling still verify
             # all 14 real admissions after reset, outside the measured loop.
@@ -1116,7 +1146,10 @@ def certify(args):
                                                   iters=args.iters, target=target, controller=controller,
                                                   rgb_norm=meta["ckpt_rgb_norm"], max_qm_rms=max_qm_rms)
         fp32 = _stream_case(g, student, 512, torch.float32)
-        multi = _stream_case(g, student, 1024, torch.bfloat16, objects=2)
+        isolation = (provenance["controller"] if controller_overrides.get("area_rescue")
+                     or controller_overrides.get("anchor_warp_min_dice") else None)
+        multi = _stream_case(g, student, 1024, torch.bfloat16, objects=2, controller=isolation,
+                             rgb_norm=meta["ckpt_rgb_norm"])
         audit = _audit_controllers(g, device)
         names = {r["kernel"] for r in audit}
         # The FIFO baseline stages KV even when the full arm disables pooling or zero-copy.
@@ -1135,7 +1168,8 @@ def certify(args):
         qm_active = bool(bench["512"]["parity"]["qm"]["graph"]["qm_active"]
                          and full["512"]["parity"]["qm"]["graph"]["qm_active"])
         fps_passed = all(row["passed"] for row in (*bench.values(), *full.values()))
-        translated = provenance["controller"]["kv_policy"] == "transformed_age_qual"
+        translated = (provenance["controller"]["kv_policy"] == "transformed_age_qual"
+                      or provenance["controller"].get("anchor_warp_min_dice"))
         warmup_note = " (translated poses for the full controller)" if translated else ""
         return dict(report, environment=env,
                     causal_window=causal, fp32_parity=fp32, k2_parity=multi,

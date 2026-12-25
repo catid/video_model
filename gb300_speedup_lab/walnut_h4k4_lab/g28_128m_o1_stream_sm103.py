@@ -1134,8 +1134,9 @@ def g28b2_frame_quality(
     *,
     mode: str = "fg_conf",
     prompt_area: torch.Tensor | None = None,
+    _rescue: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
 ) -> torch.Tensor:
-    """NaN-safe `[B]` causal quality (`fg_conf` | `occ_fg_conf`, `0` host syncs)."""
+    """NaN-safe [B] quality. Optional query-only (streak, previous area, admissible) state."""
     if not isinstance(mask_logits, torch.Tensor):
         raise TypeError(f"mask_logits must be a torch.Tensor, got {type(mask_logits)!r}")
     if mask_logits.is_complex() or not mask_logits.is_floating_point():
@@ -1164,7 +1165,9 @@ def g28b2_frame_quality(
         occ = occ_c.detach().float().reshape(B, -1)
         finite = finite & _finite_rows(occ)
         if mode == "occ_fg_conf":
-            q = q * occ[:, 0].clamp(-40., 40.).sigmoid()
+            fg_conf = q
+            occ_prob = occ[:, 0].clamp(-40., 40.).sigmoid()
+            q = fg_conf * occ_prob
     if prompt_area is not None:
         if not isinstance(prompt_area, torch.Tensor) or prompt_area.is_complex():
             raise TypeError(f"prompt_area must be a real tensor, got {type(prompt_area)!r}")
@@ -1177,6 +1180,15 @@ def g28b2_frame_quality(
         finite = finite & (pa_c.abs() < float("inf"))
         if mode == "occ_fg_conf":
             bad = (pa_c > 0) & ((area < 0.25 * pa_c) | (area > 4.0 * pa_c))
+            if _rescue is not None and occ_logits is not None:
+                streak, prev, admissible = _rescue
+                candidate = (bad & finite & admissible & (area >= 0.0625 * pa_c) & (area <= 16. * pa_c)
+                             & (occ_prob >= 0.90) & (fg_conf >= 0.85))
+                stable = (prev > 0) & (area >= 0.5 * prev) & (area <= 2. * prev)
+                # A jump starts a new run at one. All non-candidates break the run.
+                streak.copy_(torch.where(candidate, torch.where(stable, streak + 1, 1), 0))
+                prev.copy_(torch.where(candidate, area, 0.))
+                return torch.where(streak >= 2, q.clamp(max=0.16), torch.where(finite & ~bad, q, 0.))
             finite = finite & ~bad
     return torch.where(finite, q, 0.)
 
@@ -2685,10 +2697,18 @@ class G28B2StreamConfig:
     """`reject` (default on `G28B2SlimB128MStreamEngine`) fails fast if `num_registers > 0` or `anchor_tok is not None`;
     `off` matches `Phase7OnlineStreamer(prefix_mode='auto')` for Phase-7 causal `QM-K2` students (`alf_module.py:685`)."""
     protect_recent: int = 0
+    area_rescue: bool = False
+    """Allow stable, high-confidence out-of-band masks after two ticks in occ_fg_conf mode."""
+    anchor_warp_min_dice: float = 0.0
+    """Minimum prompt-warp Dice for KV and pending IC2 writes, also applied to optional visibility gates."""
 
     def __post_init__(self) -> None:
         _validate_protect_recent(self.protect_recent, self.cap_dyn)
-        for key in ("min_commit_qual", "qm_prompt_alpha", "ic2_dyn_decay"):
+        if type(self.area_rescue) is not bool:
+            raise TypeError("area_rescue must be bool")
+        if type(self.anchor_warp_min_dice) is not float:
+            raise TypeError("anchor_warp_min_dice must be float")
+        for key in ("min_commit_qual", "qm_prompt_alpha", "ic2_dyn_decay", "anchor_warp_min_dice"):
             if not 0 <= getattr(self, key) <= 1:
                 raise ValueError(f"{key} must be in [0,1]")
         if int(self.k_mem) < 2:
@@ -3205,7 +3225,8 @@ class _StatelessStemPropagate(nn.Module):
         self.corr_enc = corr_enc
         self.training = False  # non-recursive: never mutates caller child `.training` flags!
 
-    def forward(self, x_rgb: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    def forward(self, x_rgb: torch.Tensor, *, raw_patch: bool = False
+                ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         B, _C3, H, W = x_rgb.shape
         stem = self.stem
         x_in = x_rgb.to(memory_format=torch.channels_last) if getattr(stem, "_channels_last_input", False) else x_rgb
@@ -3218,7 +3239,7 @@ class _StatelessStemPropagate(nn.Module):
             x_raw = pe._patch_conv2d_linear(pe.rgb_proj, x_rgb, p).view(B, 1, Hp_e, Wp_e, pe.rgb_proj.out_channels)
         else:
             x_raw = pe.rgb_proj(x_rgb).view(B, 1, -1, Hp_e, Wp_e).permute(0, 1, 3, 4, 2).contiguous()
-        x = x_raw + pe.prop_frame_emb.to(dtype=x_raw.dtype)
+        x = x_raw if raw_patch else x_raw + pe.prop_frame_emb.to(dtype=x_raw.dtype)
         phi_map = self.corr_enc(f_s4)
         if phi_map.shape[-2:] != (Hp_e, Wp_e):
             phi_map = F.interpolate(phi_map, size=(Hp_e, Wp_e), mode="bilinear", align_corners=False)
@@ -3398,6 +3419,9 @@ class G28B2SlimB128MStreamEngine:
         self._prompt_mask_t0: torch.Tensor | None = None        # [B, 1, H, W] fp32
         self._prompt_area_t: torch.Tensor | None = None         # [B] fp32
         self._last_q: torch.Tensor | None = None                # [B] fp32
+        self._rescue_streak: torch.Tensor | None = None        # [B] int32
+        self._rescue_prev_area: torch.Tensor | None = None     # [B] fp32
+        self._last_anchor_dice: torch.Tensor | None = None     # [B] fp32, for commit audits
 
         self.phi0_in: torch.Tensor | None = None
         self.m0_2ch_in: torch.Tensor | None = None
@@ -3531,6 +3555,7 @@ class G28B2SlimB128MStreamEngine:
         self.phi_prev_mid = None
         self._prompt_area_t = None
         self._last_q = None
+        self._rescue_streak = self._rescue_prev_area = self._last_anchor_dice = None
 
     def close(self) -> None:
         """Release all hooks, CUDAGraph pools, compiled callables, model refs, and state buffers (`0` reference leaks)."""
@@ -3808,6 +3833,7 @@ class G28B2SlimB128MStreamEngine:
             self._prompt_mask_t0,
             self._prompt_area_t,
             self._last_q,
+            self._rescue_streak, self._rescue_prev_area, self._last_anchor_dice,
             self.phi0_in,
             self.m0_2ch_in,
             self.phi_prev_in,
@@ -4189,6 +4215,9 @@ class G28B2SlimB128MStreamEngine:
                             self.qm_state.zero_()
                         if self._last_q is not None:
                             self._last_q.zero_()
+                        for state in (self._rescue_streak, self._rescue_prev_area, self._last_anchor_dice):
+                            if state is not None:
+                                state.zero_()
                         if self.phi0_in is not None:
                             self.phi0_in.zero_()
                         if self.m0_2ch_in is not None:
@@ -4286,6 +4315,11 @@ class G28B2SlimB128MStreamEngine:
                 self._prompt_area_t.copy_(pa)
             else:
                 self._prompt_area_t = pa.clone()
+                if self.cfg.area_rescue:
+                    self._rescue_streak = torch.zeros_like(pa, dtype=torch.int32)
+                    self._rescue_prev_area = torch.zeros_like(pa)
+                if self.cfg.anchor_warp_min_dice:
+                    self._last_anchor_dice = torch.zeros_like(pa)
         return pm_f
 
     def _lin(self, x2d: torch.Tensor, lin_mod: nn.Linear, dt: torch.dtype) -> torch.Tensor:
@@ -6282,6 +6316,7 @@ class G28B2SlimB128MStreamEngine:
         prompt_mask: torch.Tensor | None,
         is_step0: bool,
         dt: torch.dtype,
+        cached_rgb_stem: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
     ) -> dict[str, torch.Tensor]:
         m = self.model
         B, _one, C_rgb, H, W = (int(s) for s in frame_5d.shape)
@@ -6290,8 +6325,14 @@ class G28B2SlimB128MStreamEngine:
 
         if is_step0:
             assert prompt_mask is not None
-            f_s2, f_s4 = m.stem(frame_5d, prompt_mask)
-            x = m.patch_embed(frame_5d, prompt_mask)
+            if cached_rgb_stem is None:
+                f_s2, f_s4 = m.stem(frame_5d, prompt_mask)
+                x = m.patch_embed(frame_5d, prompt_mask)
+            else:
+                # The prompt is object-specific, including its correlation map.
+                f_s2, f4_rgb, x_raw, _ = cached_rgb_stem
+                f_s4 = m.stem.add_prompt_to_f4(f4_rgb.unsqueeze(1), prompt_mask)
+                x = m.patch_embed.add_prompt_to_tokens(x_raw, prompt_mask)
             Hp, Wp = int(x.shape[2]), int(x.shape[3])
             phi_map = m.corr_enc(f_s4)
             if phi_map.shape[-2:] != (Hp, Wp):
@@ -6303,7 +6344,11 @@ class G28B2SlimB128MStreamEngine:
                 phi_in_n = F.normalize(phi_in.float(), p=2.0, dim=-1, eps=1e-6).to(dtype=dt)
         else:
             self._ensure_compiled_helpers(frame_5d.device, dt)
-            f_s2, f_s4, x, phi_in_n = self._stem_prop_fn(x_rgb)
+            if cached_rgb_stem is None:
+                f_s2, f_s4, x, phi_in_n = self._stem_prop_fn(x_rgb)
+            else:
+                f_s2, f_s4, x_raw, phi_in_n = cached_rgb_stem
+                x = x_raw + m.patch_embed.prop_frame_emb.to(dtype=x_raw.dtype)
             phi_in_n = phi_in_n.to(dtype=dt)
             Hp, Wp = int(x.shape[2]), int(x.shape[3])
 
@@ -6433,11 +6478,21 @@ class G28B2SlimB128MStreamEngine:
         if qm_coarse is not None:
             out_d["qm_coarse_logits"] = qm_coarse
 
+        rescue = None
+        if not is_step0:
+            admissible = _finite_rows(out_d["mask_logits"]) & _finite_rows(out_d["occ_logits"])
+            if mf_finite is not None:
+                admissible = admissible & mf_finite
+            if ic2_finite is not None:
+                admissible = admissible & ic2_finite
+            if self.cfg.area_rescue and self.cfg.quality_mode == "occ_fg_conf":
+                rescue = self._rescue_streak, self._rescue_prev_area, admissible
         q_t = g28b2_frame_quality(
             out_d["mask_logits"],
             out_d.get("occ_logits"),
             mode=self.cfg.quality_mode,
             prompt_area=self._prompt_area_t,
+            _rescue=rescue,
         )
         if is_step0:
             q_t = torch.ones_like(q_t)
@@ -6447,21 +6502,29 @@ class G28B2SlimB128MStreamEngine:
                 else:
                     self.mf_reliability.fill_(1.)
         else:
-            # A valid zero score can pass threshold zero. Keep the numeric
-            # validity bit independent of score and of the KV policy.
-            admissible = _finite_rows(out_d["mask_logits"]) & _finite_rows(out_d["occ_logits"])
-            if mf_finite is not None:
-                admissible = admissible & mf_finite
-            if ic2_finite is not None:
-                admissible = admissible & ic2_finite
+            if self.cfg.mf_delayed_rel or self.cfg.anchor_warp_min_dice:
+                anchor = cv_in["p_warp"][..., 0].float().reshape(B, -1)
+                pred = F.interpolate(out_d["mask_logits"].reshape(B, 1, H, W).float().sigmoid(),
+                                     size=(Hp, Wp), mode="area").flatten(1)
+                agreement = 2 * (anchor * pred).sum(1) / (anchor + pred).sum(1).clamp_min(1e-6)
+            commit_ok = admissible
+            if self.cfg.anchor_warp_min_dice:
+                # Even an empty anchor can veto. Keep this separate from numeric
+                # validity and rescue streaks. FIFO and threshold zero accept q=0.
+                self._last_anchor_dice.copy_(agreement.nan_to_num(nan=0., posinf=0., neginf=0.))
+                commit_ok = admissible & (self._last_anchor_dice >= self.cfg.anchor_warp_min_dice)
             for buf, value in pending:
-                valid = admissible.view(B, *([1] * (buf.ndim - 1)))
+                valid = commit_ok.view(B, *([1] * (buf.ndim - 1)))
                 torch.where(valid, value, buf, out=buf)
-            q_t = torch.where(admissible, q_t, 0.)
+            # Both optional visibility consumers see the post-rescue, vetoed
+            # score. Ungated QM carry and the independent seed blend are unchanged.
+            q_t = torch.where(commit_ok, q_t, 0.)
             q_occ = q_t
             if (self.cfg.qm_vis_gate or self.cfg.mf_delayed_rel) and self.cfg.quality_mode != "occ_fg_conf":
                 q_occ = g28b2_frame_quality(out_d["mask_logits"], out_d["occ_logits"],
                                              mode="occ_fg_conf", prompt_area=self._prompt_area_t)
+                if self.cfg.anchor_warp_min_dice:
+                    q_occ = torch.where(commit_ok, q_occ, 0.)
             if isinstance(qm, nn.Module):
                 carry = q_next.detach()
                 carry_finite = (_finite_rows(carry) & admissible)[:, None, None]
@@ -6479,12 +6542,7 @@ class G28B2SlimB128MStreamEngine:
                 carry_finite = carry_finite & _finite_rows(carry)[:, None, None]
                 torch.where(carry_finite, carry, self.qm_state, out=self.qm_state)
             if self.cfg.mf_delayed_rel:
-                # Soft Dice between final foreground and prompt area warped by
-                # anchor correlation. Only the following tick can read this score.
-                anchor = cv_in["p_warp"][..., 0].float().reshape(B, -1)
-                pred = F.interpolate(out_d["mask_logits"].reshape(B, 1, H, W).float().sigmoid(),
-                                     size=(Hp, Wp), mode="area").flatten(1)
-                agreement = 2 * (anchor * pred).sum(1) / (anchor + pred).sum(1).clamp_min(1e-6)
+                # Only the following tick can read this score.
                 self.mf_reliability.copy_(torch.where(admissible, q_occ * agreement, 0.).nan_to_num().clamp(0, 1))
                 st = self.mf_state
                 torch.where(st.step_bank == self.step_t, self.mf_reliability[:, None], st.conf_bank, out=st.conf_bank)
@@ -6499,7 +6557,7 @@ class G28B2SlimB128MStreamEngine:
                 num_key=int(self.cfg.num_key),
                 min_commit_qual=self.cfg.min_commit_qual,
                 zero_copy=self.cfg.zero_copy_kv,
-                admissible=admissible,
+                admissible=commit_ok,
             )
             if self.cfg.ic2_slot_aligned and not plan.get("noop"):
                 ds = self.dec_state
@@ -6532,6 +6590,7 @@ class G28B2SlimB128MStreamEngine:
             self.step_t,
             self._prompt_area_t,
             self._last_q,
+            self._rescue_streak, self._rescue_prev_area, self._last_anchor_dice,
             self.phi0_in,
             self.m0_2ch_in,
             self.phi_prev_in,
@@ -6587,6 +6646,9 @@ class G28B2SlimB128MStreamEngine:
 
         _rec(self.step_t)
         _rec(self._last_q)
+        _rec(self._rescue_streak)
+        _rec(self._rescue_prev_area)
+        _rec(self._last_anchor_dice)
         _rec(self.phi_prev_in)
         _rec(self.phi_prev_mid)
         _rec(self.qm_state)
@@ -6969,7 +7031,8 @@ class G28B2SlimB128MStreamEngine:
             b_kv = sum(_nb((b.buf_k, b.buf_v, b.phys, b.step, b.valid, b.qual, b.prompt_step), s) for b in self.kv_banks.values())
             b_mf = _nb((self.mf_state.k_bank, self.mf_state.m_bank, self.mf_state.conf_bank, self.mf_state.step_bank), s) if self.mf_state is not None else 0
             b_mf += _nb(self.mf_reliability, s)
-            b_qm = _nb((self.qm_state, self.qm_seed, self._prompt_area_t, self._last_q, self.step_t), s)
+            b_qm = _nb((self.qm_state, self.qm_seed, self._prompt_area_t, self._last_q, self.step_t,
+                        self._rescue_streak, self._rescue_prev_area, self._last_anchor_dice), s)
             b_dec = _nb((self.dec_state, self.ic2_slots), s) + _nb((self.phi0_in, self.m0_2ch_in, self.phi_prev_in, self.phi0_mid, self.m0_2ch_mid, self.phi_prev_mid, self.motion_state), s)
             return {
                 "hyena": b_hy,

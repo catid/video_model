@@ -1109,7 +1109,7 @@ def test_pinned_cpu_student_strict_load_smoke_and_frozen_qm_fails(tmp_path, monk
 
 
 def test_certify_base_commit_and_g63b_sha():
-    assert runner._G63B_SHA == "57111aa2899c052a32cdd0f919cafe5c4aad55795abb7e1a4a4cf8cb7a0b4a70"
+    assert runner._G63B_SHA == "e6fc4225186d90666db7dec05908eab6661710aaf02128e36c32f71152c44567"
     assert runner._G63B_SHA == runner._sha(runner._LAB / "g63b_pr2i_g62_128m_o1_cudagraph_fps_sm103.py")
     assert runner._G63B.startswith("093578e")
 
@@ -1732,6 +1732,7 @@ def test_age_ptx_requires_both_protection_specializations():
 
 @pytest.mark.parametrize("key,value", [
     ("kv_policy", "spread"), ("quality_mode", "fg_conf"), ("min_commit_qual", 1.),
+    ("anchor_warp_min_dice", .25), ("area_rescue", False),
     ("qm_prompt_alpha", 0.), ("ic2_dyn_decay", 1.), ("qm_vis_gate", False),
     ("ic2_slot_aligned", False), ("mf_delayed_rel", False), ("pool_kv", False), ("zero_copy_kv", False),
 ])
@@ -1760,7 +1761,8 @@ def test_deployment_flag_changes_controller_hash(key, value):
 
 @pytest.mark.parametrize("flag,invalid", [
     (flag, value)
-    for flag in ("--g63b-min-commit-qual", "--g63b-qm-prompt-alpha", "--g63b-ic2-dyn-decay", "--max-qm-state-rms")
+    for flag in ("--g63b-min-commit-qual", "--g63b-qm-prompt-alpha", "--g63b-ic2-dyn-decay",
+                 "--g63b-anchor-warp-min-dice", "--max-qm-state-rms")
     for value in ("-0.1", "nan", "inf", "0" if flag == "--max-qm-state-rms" else "1.1")
 ])
 def test_deployment_numeric_validation_before_checkpoint(monkeypatch, capsys, flag, invalid):
@@ -1780,7 +1782,8 @@ def test_deployment_direct_caller_validation():
     assert runner._max_qm_state_rms(SimpleNamespace()) == 10.
     for key, value in dict(kv_policy="invalid", quality_mode="invalid", min_commit_qual=True,
                            qm_prompt_alpha=False, ic2_dyn_decay="1", qm_vis_gate=1, ic2_slot_aligned=0,
-                           mf_delayed_rel="true", pool_kv=1, zero_copy_kv=0).items():
+                           mf_delayed_rel="true", pool_kv=1, zero_copy_kv=0, area_rescue=1,
+                           anchor_warp_min_dice=False).items():
         with pytest.raises(ValueError, match=key.replace("_", "-")):
             runner.certify(SimpleNamespace(**{"g63b_" + key: value}))
         with pytest.raises(ValueError, match=key.replace("_", "-")):
@@ -2186,3 +2189,54 @@ def test_u1_checkpoint_and_effective_certification_policies(tmp_path, monkeypatc
         assert report["u1_rope_policy"] == report["provenance"]["u1_rope_policy"] == rope
         assert report["dustbin_policy"] == report["provenance"]["dustbin_policy"] == dustbin
         assert report["provenance"]["config_hash"] != runner._controller_provenance(g, 0)["config_hash"]
+
+
+@pytest.mark.parametrize("alpha", [0., .0625])
+def test_rescue_and_warp_deployment_includes_k2_isolation(tiny_certification, monkeypatch, alpha):
+    controllers = []
+
+    def stream_case(*args, **kwargs):
+        controllers.append(kwargs.get("controller"))
+        return dict(passed=True, parity={"qm": {"graph": {"qm_active": True}}})
+
+    monkeypatch.setattr(runner, "_stream_case", stream_case)
+    args = runner._parser().parse_args([*tiny_certification, "--g63b-area-rescue",
+                                       "--g63b-anchor-warp-min-dice", ".18", "--g63b-qm-prompt-alpha", str(alpha)])
+    report = runner.certify(args)
+    assert report["deployment_policy_overrides"] == dict(area_rescue=True, anchor_warp_min_dice=.18,
+                                                        qm_prompt_alpha=alpha)
+    assert controllers[-1] == controllers[2] == controllers[3] == report["provenance"]["controller"]
+    assert all("area_rescue" not in fifo for fifo in controllers[:2])
+
+
+@pytest.mark.parametrize("field", ["_rescue_streak", "_rescue_prev_area", "_last_anchor_dice"])
+def test_controller_state_corruption_and_transient_mismatch(field):
+    from gb300_speedup_lab.walnut_h4k4_lab import g63b_pr2i_g62_128m_o1_cudagraph_fps_sm103 as g
+
+    class StateStream(_ParityStream):
+        def reset(self, *args):
+            super().reset(*args)
+            self.cfg = g._provider().G28B2StreamConfig(kv_policy="fifo", quality_mode="occ_fg_conf",
+                                                       area_rescue=True, anchor_warp_min_dice=.2)
+            self._engine.cfg = self.cfg
+            self._engine._rescue_streak = torch.zeros(1, dtype=torch.int32)
+            self._engine._rescue_prev_area = torch.zeros(1)
+            self._engine._last_anchor_dice = torch.zeros(1)
+
+        def step(self, frame):
+            out = super().step(frame)
+            self._engine._last_anchor_dice.fill_(1.)
+            value = getattr(self._engine, field)
+            value.fill_(1 if field == "_last_anchor_dice" else 0)
+            if self is replay and self.replays == 17:
+                value.add_(1)
+            return out
+
+    eager, replay = StateStream(g), StateStream(g)
+    for arm in (eager, replay):
+        arm.reset(None, None)
+    assert not runner._recurrent_mismatch(eager._engine, replay._engine)
+    getattr(replay._engine, field).add_(1)
+    assert runner._recurrent_mismatch(eager._engine, replay._engine)
+    with pytest.raises(RuntimeError, match="long-horizon parity failed at 64"):
+        runner._long_parity(g, eager, replay, [None] * 2049, None)

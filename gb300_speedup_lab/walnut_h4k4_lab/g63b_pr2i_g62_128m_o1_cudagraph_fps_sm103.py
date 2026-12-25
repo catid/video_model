@@ -13,12 +13,16 @@ are normalized RGB [1,3,H,W], with [1,K,H,W] masks. K=1 or 2 independently
 conditioned objects run along the batch axis. Outputs are borrowed until
 the next call, with shapes [1,1,K,H,W] and [1,1,K]. First reset prepares
 all CUDA graphs including the short prefixes. State is bounded at 16 slots.
+With share_video_stem=True, K=2 lanes reuse the same T=1 RGB features.
+For serial K=1 objects, wrap the video in video_stem_scope(capacity) and
+pass the same absolute frame_idx to reset/step for identical normalized RGB.
 """
 from __future__ import annotations
 
 import argparse
 from collections import OrderedDict
 from collections.abc import Mapping
+from contextlib import contextmanager
 from copy import copy, deepcopy
 from functools import wraps
 import gc
@@ -1017,8 +1021,15 @@ class PR2ICUDAGraph128MStreamer:
     def __init__(self, student, *, k_mem=16, dtype=None, cuda_graph=None, allow_live_repo=True,
                  kv_policy="fifo", protect_recent: int = 0, quality_mode=None, min_commit_qual=0.12,
                  qm_prompt_alpha=0., qm_vis_gate=False, ic2_dyn_decay=1.,
-                 ic2_slot_aligned=False, mf_delayed_rel=False, pool_kv=False, zero_copy_kv=False):
+                 ic2_slot_aligned=False, mf_delayed_rel=False, pool_kv=False, zero_copy_kv=False,
+                 area_rescue: bool = False, anchor_warp_min_dice: float = 0., share_video_stem: bool = False):
         _verify(allow_live_repo)
+        if type(share_video_stem) is not bool:
+            raise TypeError("share_video_stem must be bool")
+        self._share_video_stem = share_video_stem
+        self._stem_graph = self._stem = None
+        self._stem_keys = self._stem_slots = None
+        self.stem_cache_hits = self.stem_cache_misses = self.stem_replays = 0
         g28 = _provider()
         cfg = student.config
         if k_mem != 16 or cfg.t_len != 16:
@@ -1071,6 +1082,7 @@ class PR2ICUDAGraph128MStreamer:
             quality_mode=quality_mode, min_commit_qual=min_commit_qual,
             qm_prompt_alpha=qm_prompt_alpha, qm_vis_gate=qm_vis_gate, ic2_dyn_decay=ic2_dyn_decay,
             ic2_slot_aligned=ic2_slot_aligned, mf_delayed_rel=mf_delayed_rel,
+            area_rescue=area_rescue, anchor_warp_min_dice=anchor_warp_min_dice,
             mf_num_mature=4 if mf_delayed_rel else 0, zero_copy_kv=zero_copy_kv,
             asym_kv_mode="pool_t_gt_0" if pool_kv else "match_causal_full",
             compile_regions=False, cuda_graph=False)
@@ -1131,6 +1143,7 @@ class PR2ICUDAGraph128MStreamer:
 
         return (tuple(t.data_ptr() for t in self._weights),
                 tuple(m.weight.data_ptr() for m in self._engine.model.modules() if isinstance(m, torch.nn.Conv2d)),
+                tuple(t.data_ptr() for t in self._stem) if self._stem_graph is not None else (),
                 tuple((e._anchor_ptr_sig(), tuple(packed(e))) for e in self._engines))
 
     def _pointers_now(self):
@@ -1155,6 +1168,10 @@ class PR2ICUDAGraph128MStreamer:
     @property
     def graph_active(self):
         return bool(self._graphs)
+
+    @property
+    def share_video_stem(self):
+        return self._share_video_stem
 
     def state_breakdown(self):
         sizes = [e.state_breakdown() for e in self._engines]
@@ -1318,6 +1335,10 @@ class PR2ICUDAGraph128MStreamer:
                 stream._weight_gen = self._shared.generation
 
     def _refresh_after_swap(self, before):
+        if self._stem_keys is not None:
+            self._stem_keys[:] = [None] * len(self._stem_keys)
+        if self._stem_graph is None:
+            self._stem = None
         # Kernel generation must round exactly as it did at capture, including under BF16 AMP.
         with self._amp():
             packed = self._engine.model
@@ -1339,6 +1360,59 @@ class PR2ICUDAGraph128MStreamer:
         if self._graphs:
             self._pointers = self._pointers_now()
 
+    @contextmanager
+    def video_stem_scope(self, capacity):
+        """Share absolute frame indices across object resets for exactly one video."""
+        with self._shared.lock:
+            self._check_student()
+            if not self.share_video_stem or self._stem_keys is not None:
+                raise RuntimeError("video stem sharing is disabled or already active")
+            if type(capacity) is not int or capacity < 1:
+                raise ValueError("invalid video stem capacity")
+            self.step_idx = 0
+            self._stem_keys = [None] * capacity
+            try:
+                yield
+            finally:
+                self.step_idx = 0
+                self._stem_keys = self._stem_slots = None
+                if self._stem_graph is None:
+                    self._stem = None
+
+    def _encode_stem(self):
+        # Match G28's T=1 layout, patch-linear dispatch and FP32 normalization.
+        # The window encoder may change the CPU batch or CUDA normalization.
+        self._engine._ensure_compiled_helpers(self.device, self.dtype)
+        return self._engine._stem_prop_fn(self._input[:, 0], raw_patch=True)
+
+    def _stage_stem(self, frame_idx):
+        keys = self._stem_keys
+        if keys is not None:
+            if type(frame_idx) is not int or frame_idx < 0:
+                raise ValueError("expected an absolute video frame index")
+            slot = frame_idx % len(keys)
+            if keys[slot] == frame_idx:
+                for dst, src in zip(self._stem, self._stem_slots[slot], strict=True):
+                    dst.copy_(src)
+                self.stem_cache_hits += len(self._engines)
+                return
+        if self._stem_graph is None:
+            self._stem = self._encode_stem()
+        else:
+            self._stem_graph.replay()
+            self.stem_replays += 1
+        if keys is not None:
+            if self._stem_slots is None:
+                # First prompt only. Preserve channels-last strides and keep
+                # video-owned storage out of the prefix graphs' address sets.
+                self._stem_slots = [tuple(torch.empty_like(t) for t in self._stem) for _ in keys]
+            keys[slot] = None
+            for dst, src in zip(self._stem_slots[slot], self._stem, strict=True):
+                dst.copy_(src)
+            keys[slot] = frame_idx
+        self.stem_cache_misses += 1
+        self.stem_cache_hits += len(self._engines) - 1
+
     def _seed(self, prompt):
         self._check_frozen()
         outputs = []
@@ -1347,13 +1421,15 @@ class PR2ICUDAGraph128MStreamer:
             if e.step_t is None:
                 e.step_t = torch.zeros(1, device=self.device, dtype=torch.int64)
             mask = e._bind_prompt_mask(prompt[i:i+1], target_device=self.device)
-            outputs.append(e._run_tick_body(self._input, mask, is_step0=True, dt=self.dtype))
+            outputs.append(e._run_tick_body(self._input, mask, is_step0=True, dt=self.dtype,
+                                            cached_rgb_stem=self._stem))
         return {key: torch.cat([out[key] for out in outputs], dim=0).transpose(0, 2)
                 for key in _LOGITS}
 
     def _transition(self):
         for i, engine in enumerate(self._engines):
-            out = engine._run_tick_body(self._input, None, is_step0=False, dt=self.dtype)
+            out = engine._run_tick_body(self._input, None, is_step0=False, dt=self.dtype,
+                                        cached_rgb_stem=self._stem)
             for key in _LOGITS:
                 self._outputs[key][:, :, i:i+1].copy_(out[key].transpose(0, 2))
 
@@ -1367,6 +1443,20 @@ class PR2ICUDAGraph128MStreamer:
                 for _ in range(self.k_mem):
                     self._transition()
                 self._seed(prompt)
+                if self.share_video_stem:
+                    # Separate pool: these outputs are the static inputs of all
+                    # 15 prefix graphs and must survive their scratch reuse.
+                    prompt_stem = self._stem
+                    self._stem_graph = torch.cuda.CUDAGraph()
+                    self._stem_graph.capture_begin()
+                    try:
+                        self._stem = self._encode_stem()
+                    finally:
+                        self._stem_graph.capture_end()
+                    # Capture records, but does not run, the encoder. Seed its
+                    # static outputs from the already encoded first prompt.
+                    for dst, src in zip(self._stem, prompt_stem, strict=True):
+                        dst.copy_(src)
                 self._pointers = self._pointers_now()
                 pool = torch.cuda.graph_pool_handle()
                 for _ in range(self.k_mem - 1):
@@ -1386,7 +1476,7 @@ class PR2ICUDAGraph128MStreamer:
 
     @_student_locked
     @torch.no_grad()
-    def reset(self, prompt_frame, prompt_mask):
+    def reset(self, prompt_frame, prompt_mask, *, frame_idx=None):
         """Start a video. Reset never carries KV, queries or temporal state across videos."""
         self._check(prompt_frame)
         h, w = prompt_frame.shape[-2:]
@@ -1414,6 +1504,8 @@ class PR2ICUDAGraph128MStreamer:
             self._input.copy_(prompt_frame).nan_to_num_(nan=0., posinf=0., neginf=0.)
             mask = prompt_mask.reshape(k, 1, h, w)
             try:
+                if self.share_video_stem:
+                    self._stage_stem(frame_idx)
                 before = self._counts()
                 out = self._seed(mask)
                 # Count logical frames only, excluding warmup and capture.
@@ -1442,19 +1534,23 @@ class PR2ICUDAGraph128MStreamer:
 
     @_student_locked
     @torch.no_grad()
-    def step(self, frame_t):
+    def step(self, frame_t, *, frame_idx=None):
         """Consume one frame. Take ownership with .clone() outside the replay path."""
         self._check(frame_t)
         if not self.step_idx:
             raise RuntimeError("call reset(prompt_frame, prompt_mask) first")
         self._input.copy_(frame_t).nan_to_num_(nan=0., posinf=0., neginf=0.)
         if self.cuda_graph:
+            if self.share_video_stem:
+                self._stage_stem(frame_idx)
             index = min(self.step_idx, self.k_mem - 1) - 1
             self._graphs[index].replay()
             gluon, wave6 = self._dispatch[index]
             self.replays += 1
         else:
             with torch.inference_mode(False), torch.no_grad(), self._amp():
+                if self.share_video_stem:
+                    self._stage_stem(frame_idx)
                 before = self._counts()
                 self._transition()
                 gluon, wave6 = self._dispatch_delta(before)
@@ -1470,6 +1566,8 @@ class PR2ICUDAGraph128MStreamer:
             if self._owner is not None:
                 self._owner.synchronize()
             self._graphs.clear()
+            self._stem_graph = self._stem = None
+            self._stem_keys = self._stem_slots = None
             for engine in self._engines:
                 engine.close()
             self._engines = ()
@@ -1641,7 +1739,7 @@ def _check_engine_history(engine, count, device):
                 or (bank.step > count).any() or ((bank.step[..., 1:] > 0)
                 & (bank.step[..., 1:] <= bank.step[..., :-1])).any()):
             raise RuntimeError("invalid or divergent KV timestamps")
-        if cfg.kv_policy == "fifo" and count >= 14:
+        if cfg.kv_policy == "fifo" and count >= 14 and not getattr(cfg, "anchor_warp_min_dice", 0.):
             history = torch.arange(count - 13, count + 1, device=device)
             if not torch.equal(bank.step, history.expand_as(bank.step)):
                 raise RuntimeError("wrong KV history after wraparound")
