@@ -8,7 +8,7 @@ projections, attention and experts. No student or optimizer changes are needed.
 from __future__ import annotations
 
 from collections import Counter, OrderedDict
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from copy import copy, deepcopy
 from dataclasses import dataclass
 from enum import Enum
@@ -36,6 +36,8 @@ from gb300_speedup_lab.walnut_h4k4_lab import (
 )
 
 _INSTALL_LOCK = threading.RLock()
+_QUARANTINE_LOCK = threading.RLock()
+_QUARANTINED_RESOURCES = set()
 _RETIRED = "SelfKDTeacherHandle has been retired and cannot execute forward_teacher()"
 _METHODS = ("forward_teacher", "close", "retire")
 _NATIVE_MODULE_CALL = inspect.getattr_static(nn.Module, "__call__")
@@ -44,6 +46,7 @@ _NATIVE_LINEAR_FORWARD = inspect.getattr_static(nn.Linear, "forward")
 _NATIVE_SELFKD_FORWARD = inspect.getattr_static(self_kd_mod.SelfKDTeacherHandle, "forward_teacher")
 _NO_GRAD_TEMPLATE = torch.no_grad()(lambda: None)
 _UNSET = object()
+_OK, _RETRY, _FATAL = 0, 1, 2  # MAX on the private CPU control group
 _EXACT_FFT_OWNER = SimpleNamespace(enable_hyena_tc_fft_eval=False)
 
 
@@ -52,6 +55,15 @@ def files_sha256():
     hashes = g63a.verify_pr2i_hashes()
     hashes.update(module=g63a._sha(module), tests=g63a._sha(module.parent / "tests" / ("test_" + module.name)),
                   g63a=g63a._sha(Path(g63a.__file__)), g63b=g63a._sha(Path(g63b.__file__)))
+    hashes.update(g67=g63a._sha(module.with_name("g67_pr2i_g65_async_prefetch_triton_aug_sm103.py")),
+                  g65=g63a._sha(module.with_name("g65_pr2i_g62_stage3_train_accel_sm103.py")),
+                  g62=g63a._sha(module.with_name("g62_pr2i_stage3_realsoup_repin_sm103.py")),
+                  g28a=g63a._sha(module.with_name("g28_flagship_v3_compat_fast_teacher_sm103.py")),
+                  g26c=g63a._sha(module.with_name("g26_1024_gmoe_dau_swiglu_router_sm103.py")),
+                  grouped_mm=g63a._sha(module.with_name("fp8_nvfp4_grouped_mm_sm103.py")))
+    sampler = module.parent / "g83c_endpoint_preserving_t64_sampler.py"
+    hashes.update(g83c=g63a._sha(sampler), g83c_tests=g63a._sha(module.parent / "tests" / ("test_" + sampler.name)),
+                  g83c_runner=g63a._sha(module.parent / "run_g83c_train_vos.py"))
     hashes.update({name: g63a._sha(path) for name, path in g63a._PROVIDERS.items()})
     return hashes
 
@@ -311,7 +323,7 @@ def _private_view(module, memo):
     return view
 
 
-def _pack(model, compile_vision):
+def _pack(model, compile_vision, *, disable_graphs=False):
     view = _private_view(model, {})
     # The only permitted decoder pre-hook belongs to the source tap.
     view.decoder._forward_pre_hooks.clear()
@@ -320,7 +332,12 @@ def _pack(model, compile_vision):
         for name in ("stem", "decoder", "mid_corr_block"):
             layer = getattr(packed, name)
             if layer is not None:
-                setattr(packed, name, torch.compile(layer, backend="inductor", mode="default", fullgraph=False))
+                if disable_graphs:
+                    layer = torch.compile(layer, backend="inductor", fullgraph=False,
+                                          options={"triton.cudagraphs": False})
+                else:
+                    layer = torch.compile(layer, backend="inductor", mode="default", fullgraph=False)
+                setattr(packed, name, layer)
     return packed
 
 
@@ -383,13 +400,17 @@ class _CachePins:
         self.closed = False
 
     def clear_eager(self, g29):
-        _release_pins(g29, self.eager_pins)
-        self.eager_cache.clear()
+        try:
+            _release_pins(g29, self.eager_pins)
+        finally:
+            self.eager_cache.clear()
 
     def close(self, g29):
         self.closed = True
-        self.clear_eager(g29)
-        self.moe_cache.clear()
+        try:
+            self.clear_eager(g29)
+        finally:
+            self.moe_cache.clear()
 
 
 class _Owner:
@@ -492,8 +513,17 @@ def _capture_graph(plan, stream):
     try:
         gc.disable()
         plan.capturing = True
-        with torch.cuda.graph(plan.graph, stream=stream, pool=plan.pool.id):
+        plan.phase = "capture_begin"
+        if plan.capture_error_mode is None:
+            context = torch.cuda.graph(plan.graph, stream=stream, pool=plan.pool.id)
+        else:
+            context = torch.cuda.graph(plan.graph, stream=stream, pool=plan.pool.id,
+                                       capture_error_mode=plan.capture_error_mode)
+        with context:
+            plan.phase = "capture_body"
             yield
+            plan.phase = "capture_end"
+        plan.phase = "captured"
     finally:
         plan.capturing = False
         if enabled:
@@ -527,8 +557,14 @@ def _owned(result):
     return {k: t.detach().clone() for k, t in out.items()}, feat.detach().clone() if feat is not None else None
 
 
+class _PreCaptureOOM(torch.cuda.OutOfMemoryError):
+    """A graph build failed before capture and all of its work drained safely."""
+
+
 class _Plan:
-    def __init__(self):
+    def __init__(self, capture_error_mode=None):
+        self.capture_error_mode = capture_error_mode
+        self.phase = "allocation"
         self.pins = []
         self.tables = []
         self.capturing = False
@@ -539,6 +575,7 @@ class _Plan:
         self.pool = torch.cuda.MemPool()
         self.graph = torch.cuda.CUDAGraph()
         self.inputs = tuple(t.contiguous().clone() if t is not None else None for t in inputs)
+        self.phase = "warmup"
         g63a._pin_hyena_tables(stack, self, self.pins)
         forward(self.inputs)
         counts.clear()
@@ -546,17 +583,22 @@ class _Plan:
             self.outputs = forward(self.inputs)
 
     def replay(self, inputs):
+        self.phase = "copy"
         for dst, src in zip(self.inputs, inputs, strict=True):
             if dst is not None:
                 dst.copy_(src)
+        self.phase = "replay"
         self.graph.replay()
+        self.phase = "clone"
         return _owned(self.outputs)
 
     def close(self, g29):
         self.graph = self.inputs = self.outputs = None
         self.tables.clear()
-        _release_pins(g29, self.pins)
-        self.pool = None
+        try:
+            _release_pins(g29, self.pins)
+        finally:
+            self.pool = None
 
 
 def _supported_inputs(frames, prompt, valid):
@@ -663,28 +705,86 @@ class _Resources:
 
     def __init__(self):
         self.graphs = OrderedDict()
+        self._pending_plan = None
+        self._quarantined = False
+        self._abandoned_owner = None
+        self._retry_lock = threading.Lock()
         self.stream = self.pins = None
         self.device = None
 
-    def release(self):
-        if self.device is None and self.stream is None and not self.graphs and self.pins is None:
-            return
-        g29 = g63a._providers().g29
+    def check_dispatch(self):
+        if self._quarantined:
+            raise RuntimeError("teacher capture quarantined until successful release")
+
+    def finalize(self):
+        # A weakref finalizer only runs once. Keep failed drains alive for
+        # the next release, without making an unrelated lease fail to close.
         try:
-            if self.stream is not None:
-                self.stream.synchronize()
-            elif self.device is not None:
-                torch.cuda.synchronize(self.device)
+            self._release()
+        except BaseException as exc:
+            with _QUARANTINE_LOCK:
+                _QUARANTINED_RESOURCES.add(self)
+            if not isinstance(exc, Exception):
+                raise
+        else:
+            with _QUARANTINE_LOCK:
+                _QUARANTINED_RESOURCES.discard(self)
+
+    def release(self):
+        self._release()
+        # Keep ownership throughout each retry, including interruptions.
+        # Concurrent releases must not drain the same stream twice at once.
+        with _QUARANTINE_LOCK:
+            _QUARANTINED_RESOURCES.discard(self)
+            abandoned = tuple(_QUARANTINED_RESOURCES)
+        for resources in abandoned:
+            if resources._retry_lock.acquire(blocking=False):
+                try:
+                    resources.finalize()
+                finally:
+                    resources._retry_lock.release()
+
+    def _empty(self):
+        return (self.device is None and self.stream is None and not self.graphs
+                and self.pins is None and self._pending_plan is None)
+
+    def _release(self):
+        if self._empty() and not self._quarantined:
+            return
+        # Keep dispatch blocked until both synchronization and cleanup succeed.
+        # A failed sync must retain every live allocation for the next attempt.
+        self._quarantined = True
+        g29 = g63a._providers().g29
+        if self._pending_plan is not None and self.device is not None and self.device.type == "cuda":
+            with torch.cuda.stream(self.stream):
+                if torch.cuda.is_current_stream_capturing():
+                    raise RuntimeError("teacher stream is still capturing after graph failure")
+        if self.stream is not None:
+            self.stream.synchronize()
+        elif self.device is not None:
+            torch.cuda.synchronize(self.device)
+        # After synchronization every plan and pin can retire, even if one
+        # cleanup callback fails. An empty quarantined retry still drains G29.
+        try:
+            with ExitStack() as cleanup:
+                if self.pins is not None:
+                    cleanup.callback(self.pins.close, g29)
+                for plan in reversed(self.graphs.values()):
+                    cleanup.callback(plan.close, g29)
+                if self._pending_plan is not None:
+                    cleanup.callback(self._pending_plan.close, g29)
         finally:
-            for plan in self.graphs.values():
-                plan.close(g29)
+            self._pending_plan = None
             self.graphs.clear()
-            if self.pins is not None:
-                self.pins.close(g29)
             self.pins = self.stream = self.device = None
-            with g29._LOCK:
-                g29._drain_dead_eval_kf_locked()
-            g29.drain_g29_gc()
+            with _QUARANTINE_LOCK:
+                owner, self._abandoned_owner = self._abandoned_owner, None
+            if owner is not None:
+                owner.clear_tables()
+        with g29._LOCK:
+            g29._drain_dead_eval_kf_locked()
+        g29.drain_g29_gc()
+        self._quarantined = False
 
 
 def _identity_restore(obj):
@@ -702,10 +802,12 @@ class _Binding:
         accel = self.call.__self__
         if not accel.active:
             return self.original(*args, **kwargs)
-        if self is accel._binding and (
-                not accel._native
-                or inspect.getattr_static(type(accel._handle), "forward_teacher", None) is not _NATIVE_SELFKD_FORWARD):
-            return accel._delegate(*args, **kwargs)
+        if self is accel._binding and accel._retry_vote is None:
+            if (not accel._native or inspect.getattr_static(
+                    type(accel._handle), "forward_teacher", None) is not _NATIVE_SELFKD_FORWARD):
+                with nullcontext() if torch.compiler.is_compiling() else accel._lock:
+                    accel._resources.check_dispatch()
+                    return accel._delegate(*args, **kwargs)
         return self.call(*args, **kwargs)
 
     def __deepcopy__(self, memo):
@@ -867,11 +969,12 @@ class WS3SelfKDTeacherAccel:
     """Reversible installation on one handle. Closing the lease preserves the teacher."""
 
     def __init__(self, handle, *, mode="fp8_fast", cuda_graph=True, compile_vision=True,
-                 batch_cap="auto", max_graphs=2, allow_live_repo=True):
+                 batch_cap="auto", max_graphs=2, allow_live_repo=True,
+                 low_vram: bool = False, resident_hw_t: tuple[int, int] | None = None):
         if type(mode) is not str or mode not in g63a._MODES:
             raise ValueError(f"unsupported mode {mode!r}")
         for name, value in (("cuda_graph", cuda_graph), ("compile_vision", compile_vision),
-                            ("allow_live_repo", allow_live_repo)):
+                            ("allow_live_repo", allow_live_repo), ("low_vram", low_vram)):
             if type(value) is not bool:
                 raise TypeError(f"{name} must be a bool")
         if batch_cap is not None and not (type(batch_cap) is str and batch_cap == "auto"):
@@ -879,6 +982,19 @@ class WS3SelfKDTeacherAccel:
                 raise ValueError("batch_cap must be 'auto', None or a positive integer")
         if type(max_graphs) is not int or max_graphs < 1:
             raise ValueError("max_graphs must be a positive integer")
+        if low_vram and (batch_cap != 1 or max_graphs != 1):
+            raise ValueError("low_vram requires batch_cap=1 and max_graphs=1")
+        if resident_hw_t is not None:
+            if not low_vram or not cuda_graph:
+                raise ValueError("resident_hw_t requires low_vram and cuda_graph")
+            if (type(resident_hw_t) is not tuple or len(resident_hw_t) != 2
+                    or any(type(n) is not int for n in resident_hw_t)
+                    or resident_hw_t[0] not in (512, 1024) or resident_hw_t[1] <= 0):
+                raise ValueError("resident_hw_t must be (512 or 1024, positive integer T)")
+        self._low_vram = low_vram
+        self._resident_hw_t = resident_hw_t
+        self._demoted = False
+        self._retry_vote = None
         self._lock = threading.RLock()
         self._handle = handle
         self._mode = mode
@@ -889,7 +1005,7 @@ class WS3SelfKDTeacherAccel:
         self._limit = max_graphs
         self._resources = _Resources()
         self._owner = None
-        self._finalizer = weakref.finalize(self, self._resources.release)
+        self._finalizer = weakref.finalize(self, self._resources.finalize)
         self._graphs = self._resources.graphs
         self._signature = None
         self._eager_stream_id = None
@@ -908,6 +1024,17 @@ class WS3SelfKDTeacherAccel:
             for name, call in zip(_METHODS, (self.forward_teacher, self._handle_close, self._handle_retire)):
                 setattr(handle, name, _Binding(call, self._original[name]))
             self._binding = handle.forward_teacher
+
+    def __del__(self):
+        # Never root the packed model from the weakref callback while the
+        # lease is live. Checkpoint hooks can point back to the handle.
+        if getattr(self, "_owner", None) is not None:
+            try:
+                self._finalizer()  # Already fired for cyclic garbage.
+            finally:
+                with _QUARANTINE_LOCK:
+                    if self._resources._quarantined and not self._resources._empty():
+                        self._resources._abandoned_owner = self._owner
 
     @property
     def _stream(self):
@@ -947,79 +1074,124 @@ class WS3SelfKDTeacherAccel:
         with self._lock, _INSTALL_LOCK:
             if not self._active:
                 return
-            try:
-                self.evict_graphs()
-            finally:
-                self._active = False
-                self._finalizer.detach()
-                for name in _METHODS:
-                    if name in self._overrides:
-                        setattr(self._handle, name, self._overrides[name])
-                    else:
-                        delattr(self._handle, name)
+            # A live capture still owns the pending graph and its storage.
+            # Leave the binding and finalizer in place until drainage succeeds.
+            self.evict_graphs()
+            self._active = False
+            self._demoted = False
+            self._retry_vote = None
+            self._finalizer.detach()
+            for name in _METHODS:
+                if name in self._overrides:
+                    setattr(self._handle, name, self._overrides[name])
+                else:
+                    delattr(self._handle, name)
 
     restore = uninstall = close
 
     def evict_graphs(self):
         """Release all device state, including packed weights and cached experts."""
         with self._lock:
-            self._signature = None
-            self._eager_stream_id = None
             try:
-                self._resources.release()
-            finally:
-                owner, self._owner = self._owner, None
-                if owner is not None:
-                    owner.clear_tables()
+                try:
+                    self._resources.release()
+                finally:
+                    # Only failed synchronization can leave live device state.
+                    if self._resources._empty():
+                        self._signature = self._eager_stream_id = None
+                        owner, self._owner = self._owner, None
+                        if owner is not None:
+                            owner.clear_tables()
+            except BaseException:
+                self._resources._quarantined = True
+                raise
 
-    def _build(self, inputs, want_tap, key):
+    def _build(self, inputs, want_tap, key, *, use_plan=None):
         from second_opt.vos.self_kd import _DecoderTapCapture
 
+        if use_plan is None:
+            use_plan = self._graph and not self._demoted
         g29 = g63a._providers().g29
-        if self._graph and len(self._graphs) >= self._limit:
+        if use_plan and len(self._graphs) >= self._limit:
             self._stream.synchronize()
             self._graphs.popitem(last=False)[1].close(g29)
             self.stats["evictions"] += 1
-        plan = _Plan() if self._graph else None
+        if use_plan and self._resident_hw_t is not None and self._owner is not None:
+            # Only eager work can precede the first admission on this owner.
+            self._stream.synchronize()
+            self._owner.pins.clear_eager(g29)
+            self._owner.clear_tables()
+        plan = _Plan() if use_plan else None
+        if plan is not None and self._low_vram:
+            plan.capture_error_mode = "thread_local"
+            self._resources._pending_plan = plan
         counts = Counter()
         try:
             with ExitStack() as stack:
                 if self._owner is None:
-                    self._owner = _Owner(_pack(self._handle.model, self._compile), self._stages, g29)
+                    if self._low_vram and self._compile:
+                        packed = _pack(self._handle.model, True, disable_graphs=True)
+                    else:
+                        packed = _pack(self._handle.model, self._compile)
+                    self._owner = _Owner(packed, self._stages, g29)
                     self._resources.pins = self._owner.pins
                     self.stats["packs"] += 1
                 owner = self._owner
                 model = owner.model
                 stack.enter_context(g63a._preserve_teacher_diagnostics(model))
-                pins = plan.pins if self._graph else owner.eager_pins
+                pins = plan.pins if use_plan else owner.eager_pins
                 stack.enter_context(g63a._engines(model, inputs[0].size(-1), self._stages, pins, counts,
-                                                  eager_cache=None if self._graph else owner.eager_cache))
+                                                  eager_cache=None if use_plan else owner.eager_cache))
                 slot = stack.enter_context(owner.activate(g29, counts))
                 tap = None
                 if want_tap:
                     tap = _DecoderTapCapture(model, require_grad_enabled=False)
                     stack.callback(tap.close)
                 forward = partial(_forward, model, tap=tap, slot=slot)
-                if self._graph:
+                if use_plan:
                     plan.capture(inputs, self._stream, forward, stack, counts)
                 else:
                     result = _owned(forward(inputs))
             self.stats.update(counts)
             self.stats["static_weights"] = owner._g29_moe_cache.num_entries
-            if self._graph:
+            if use_plan:
                 owner.finish_graph(plan)
                 self._graphs[key] = plan
+                self._resources._pending_plan = None
                 self.stats["captures"] += 1
             else:
                 owner.finish_eager(self._limit)
                 self.stats["accelerated_eager"] += 1
                 return result
+        except BaseException as exc:
+            if self._low_vram:
+                self.stats["failed_builds"] += 1
+                retry = (isinstance(exc, torch.cuda.OutOfMemoryError) and plan is not None
+                         and plan.phase in ("allocation", "warmup"))
+                # ExitStack has restored the tap, TLS and forwards. Keep the
+                # provisional plan alive until release has drained the stream.
+                self.evict_graphs()
+                if retry:
+                    raise _PreCaptureOOM(str(exc)) from exc
+            raise
         finally:
-            if plan is not None and key not in self._graphs:
+            if not self._low_vram and plan is not None and key not in self._graphs:
                 plan.close(g29)
 
     def _run(self, inputs, *, want_tap):
         key = (want_tap, tuple(None if t is None else (t.shape, t.dtype, t.device) for t in inputs))
+        if self._low_vram:
+            if not self._graph or self._demoted:
+                return self._build(inputs, want_tap, key, use_plan=False)
+            if self._resident_hw_t is not None:
+                x = inputs[0]
+                if ((x.size(-1), x.size(1)) != self._resident_hw_t
+                        or (self._graphs and key not in self._graphs)):
+                    result = self._build(inputs, want_tap, key, use_plan=False)
+                    self.stats["eager_bypasses"] += 1
+                    return result
+                if key in self._graphs:
+                    self.stats["resident_hits"] += 1
         if key not in self._graphs:
             result = self._build(inputs, want_tap, key)
             if not self._graph:
@@ -1031,46 +1203,92 @@ class WS3SelfKDTeacherAccel:
         self.stats["replays"] += 1
         return result
 
+    def _coordinated_call(self, operation):
+        # Include eligibility checks and context teardown in the public vote.
+        # Each attempt (including the caller-stream retry) has one collective.
+        vote = self._retry_vote
+        for retrying in (False, True):
+            status, failure, result = _OK, None, None
+            try:
+                self._resources.check_dispatch()
+                if retrying:
+                    self.evict_graphs()
+                    gc.collect()
+                    self._demoted = True
+                    self.stats["oom_recoveries"] += 1
+                result = operation()
+            except BaseException as exc:
+                if isinstance(exc, _PreCaptureOOM) and not retrying and not self._demoted:
+                    status = _RETRY
+                else:
+                    status, failure = _FATAL, exc
+            decision = vote(status) if vote is not None else status
+            if failure is not None:
+                raise failure
+            if decision == _OK:
+                return result
+            if decision != _RETRY or retrying or self._demoted:
+                raise RuntimeError("fatal WS3 teacher failure on another rank")
+            # Drop even a successful peer's full batch before retrying.
+            del result
+
     def _accelerate(self, frames, prompt, valid, want_tap, signature):
-        caller = torch.cuda.current_stream(frames.device)
+        if not self._low_vram or not self._graph:
+            return self._attempt(frames, prompt, valid, want_tap, signature)
+        return self._coordinated_call(partial(self._attempt, frames, prompt, valid, want_tap, signature))
+
+    def _attempt(self, frames, prompt, valid, want_tap, signature):
+        use_stream = self._graph and not self._demoted
         if self._resources.device is not None and self._resources.device != frames.device:
             self.evict_graphs()
-        if self._graph:
-            if self._stream is None:
-                self._resources.stream = torch.cuda.Stream(device=frames.device)
-                self._resources.device = frames.device
-                self._signature = signature
-            stream = self._stream
-            stream.wait_stream(caller)
-        else:
-            # Rebuild spectra and runtime tables on the stream that will use and evict them.
-            stream = caller
-            if self._eager_stream_id is not None and caller.cuda_stream != self._eager_stream_id:
-                torch.cuda.synchronize(self._resources.device)
-                if self._owner is not None:
-                    self._owner.pins.clear_eager(g63a._providers().g29)
-                    self._owner.clear_tables()
-            self._eager_stream_id = caller.cuda_stream
-            self._resources.device = frames.device
-            if self._signature is None:
-                self._signature = signature
+        preparing = self._low_vram and use_stream
         try:
+            caller = torch.cuda.current_stream(frames.device)
+            if use_stream:
+                if self._stream is None:
+                    self._resources.stream = torch.cuda.Stream(device=frames.device)
+                    self._resources.device = frames.device
+                    self._signature = signature
+                stream = self._stream
+                stream.wait_stream(caller)
+            else:
+                # Rebuild spectra and runtime tables on the stream that will use and evict them.
+                stream = caller
+                if self._eager_stream_id is not None and caller.cuda_stream != self._eager_stream_id:
+                    torch.cuda.synchronize(self._resources.device)
+                    if self._owner is not None:
+                        self._owner.pins.clear_eager(g63a._providers().g29)
+                        self._owner.clear_tables()
+                self._eager_stream_id = caller.cuda_stream
+                self._resources.device = frames.device
+                if self._signature is None:
+                    self._signature = signature
             with torch.cuda.stream(stream), torch.autocast("cuda", dtype=torch.bfloat16, cache_enabled=False):
+                if self._low_vram and use_stream:
+                    for tensor in (frames, prompt, valid):
+                        if tensor is not None and tensor.is_cuda:
+                            tensor.record_stream(stream)
                 if self._handle.cfg.teacher_dtype == "bf16":
                     frames, prompt = frames.bfloat16(), prompt.bfloat16()
-                step = _batch_step(frames.size(0), frames.size(-1), self._cap, self._graph)
+                step = _batch_step(frames.size(0), frames.size(-1), self._cap, use_stream)
+                preparing = False  # Only _build can authorize recovery beyond this point.
                 result = _chunked(partial(self._run, want_tap=want_tap), (frames, prompt, valid), step)
-                if self._graph:
+                if use_stream:
                     for tensor in torch.utils._pytree.tree_leaves(result):
                         if torch.is_tensor(tensor):
                             tensor.record_stream(caller)
-                return result
-        except BaseException:
-            self.evict_graphs()
-            raise
-        finally:
-            if self._graph:
+            if use_stream:
                 caller.wait_stream(stream)
+            return result
+        except BaseException as exc:
+            # Eviction synchronizes the side stream. A second event-based
+            # wait could itself OOM and mask a safely drained setup failure.
+            if self._resources.device is not None and not self._resources._quarantined:
+                self.evict_graphs()
+            if preparing and isinstance(exc, torch.cuda.OutOfMemoryError):
+                self.stats["failed_builds"] += 1
+                raise _PreCaptureOOM(str(exc)) from exc
+            raise
 
     def _check_dependencies(self, device):
         signature = _dependency_signature(self._handle, device)
@@ -1109,9 +1327,20 @@ class WS3SelfKDTeacherAccel:
         return self._delegate(frames, prompt_in, amp_ctx_factory=amp_ctx_factory, **extra)
 
     def forward_teacher(self, frames, prompt_in, valid_objects=_UNSET, *, amp_ctx_factory):
+        if self._retry_vote is not None:
+            with self._lock:
+                return self._coordinated_call(partial(
+                    self._forward_teacher, frames, prompt_in, valid_objects, amp_ctx_factory))
+        return self._forward_teacher(frames, prompt_in, valid_objects, amp_ctx_factory)
+
+    def _forward_teacher(self, frames, prompt_in, valid_objects, amp_ctx_factory):
         if torch.compiler.is_compiling():
+            self._resources.check_dispatch()
+            if self._retry_vote is not None:
+                raise RuntimeError("ineligible compiled WS3 call in coordinated G83-C training")
             return self._call_original(frames, prompt_in, valid_objects, amp_ctx_factory)
         with self._lock:
+            self._resources.check_dispatch()
             handle = self._handle
             model = handle.model
             if model is None or handle.retired:
@@ -1121,6 +1350,8 @@ class WS3SelfKDTeacherAccel:
 
             def fallback():
                 self.stats["eager_fallbacks"] += 1
+                if self._retry_vote is not None:
+                    raise RuntimeError("ineligible WS3 call in coordinated G83-C training")
                 return self._call_original(frames, prompt_in, valid_objects, amp_ctx_factory)
 
             if not self._native_binding():
@@ -1162,12 +1393,15 @@ class WS3SelfKDTeacherAccel:
                         if accelerated:
                             want_tap = tap_id is not None and bool(tap._active)
                             with torch.inference_mode(False), torch.no_grad():
-                                raw, feat = self._accelerate(frames, prompt_in, valid, want_tap, signature)
+                                run = self._attempt if self._retry_vote is not None else self._accelerate
+                                raw, feat = run(frames, prompt_in, valid, want_tap, signature)
                             if want_tap:
                                 tap.holder[0] = feat
                         else:
                             # Finish this invocation with the entry-time arguments and tap.
                             self.stats["eager_fallbacks"] += 1
+                            if self._retry_vote is not None:
+                                raise RuntimeError("WS3 eligibility changed in coordinated G83-C training")
                             extra = {} if valid is None else {"valid_objects": valid}
                             with _native_fft_guard(self._stages):
                                 if handle.cfg.teacher_dtype == "bf16":
@@ -1180,7 +1414,23 @@ class WS3SelfKDTeacherAccel:
                         tap.reset()
 
 
-def install_g79a_ws3_selfkd_teacher_accel(handle, *, mode="fp8_fast", cuda_graph=True, compile_vision=True,
-                                         batch_cap="auto", max_graphs=2, allow_live_repo=True) -> WS3SelfKDTeacherAccel:
+def install_g79a_ws3_selfkd_teacher_accel(
+    handle, *, mode="fp8_fast", cuda_graph=True, compile_vision=True,
+    batch_cap="auto", max_graphs=2, allow_live_repo=True,
+    low_vram: bool = False, resident_hw_t: tuple[int, int] | None = None,
+) -> WS3SelfKDTeacherAccel:
     return WS3SelfKDTeacherAccel(handle, mode=mode, cuda_graph=cuda_graph, compile_vision=compile_vision,
-                                 batch_cap=batch_cap, max_graphs=max_graphs, allow_live_repo=allow_live_repo)
+                                 batch_cap=batch_cap, max_graphs=max_graphs, allow_live_repo=allow_live_repo,
+                                 low_vram=low_vram, resident_hw_t=resident_hw_t)
+
+
+def install_g83c_teacher(handle, *, policy, resident_hw_t=None, mode="fp8_fast",
+                         compile_vision=True, allow_live_repo=True):
+    """Install a one-clip teacher with one replaceable, one resident, or no graph."""
+    if type(policy) is not str or policy not in ("single", "resident", "caller"):
+        raise ValueError("invalid G83-C teacher policy")
+    if (policy == "resident") != (resident_hw_t is not None):
+        raise ValueError("resident_hw_t is required for the resident policy only")
+    return install_g79a_ws3_selfkd_teacher_accel(
+        handle, mode=mode, cuda_graph=policy != "caller", compile_vision=compile_vision,
+        batch_cap=1, max_graphs=1, low_vram=True, resident_hw_t=resident_hw_t, allow_live_repo=allow_live_repo)

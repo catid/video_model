@@ -70,6 +70,9 @@ at a logging boundary. Vetoed updates and diagnostic probes are excluded.
 Mask counts split visible and clean-empty endpoints. Occupancy counts
 split visible and absent endpoints, including accepted pseudo-labels.
 The default bf16_exact uses the original per-window teacher computation.
+teacher_rollout_engine="g83a" opts eligible fp8_fast Soup7 rollouts into
+a private packed teacher with BF16 H0 and per-view correspondence reuse.
+At 1024 only H1, H4 and H5 use G29 TC-FFT, in both eager and graph execution.
 Only fp8_fast under supported CUDA BF16 autocast shares RGB features across
 windows. Both modes warm the teacher and student in the same scratch pool.
 With both optional loss weights at zero, the objective is bit-exact with
@@ -944,6 +947,201 @@ def _endpoint_kd(mask, occ, tm, to, truth, *, group=None, valid_objects=None,
         return g59.EndpointKD(mask_kl, occ_bce, iou.float(), mg, og)
 
 
+@torch.no_grad()
+def compute_kd_gate_decisions(mask, occ, tm, to, truth, *, valid_objects=None, valid_frame_mask=None,
+                              supervise_frame_mask=None, ignore_pixel_mask=None, unknown_void_frames=None,
+                              target_vanished=None, sample_weights=None, context_frame_mask=None,
+                              label_valid_mask=None, unlabeled_kd_gate=False, absent_mask_kl_weight=0.):
+    """Untimed row audit on the same prepared student inputs as _endpoint_kd.
+
+    Supply [B,T,K,H,W] masks and [B,T,K] occupancy logits. Teacher tensors
+    contain just the endpoints. Student and label tensors may also be sliced
+    to endpoints if context has already been prefix-truncated. For whole clips
+    context must include decoded RGB validity and valid_objects must include
+    prompt validity. Return aligned [B,endpoints,K] fields before DDP pooling.
+    Normalize mask and clean numerators independently by their weights, then
+    add absent_mask_kl_weight times the normalized clean KL to the mask KL.
+    """
+    if (mask.ndim != 5 or mask.shape != truth.shape or occ.shape != mask.shape[:3]
+            or tm.ndim != 5 or tm.shape[:3] != to.shape
+            or not (mask.device == occ.device == tm.device == to.device == truth.device)):
+        raise ValueError("misaligned endpoint tensors")
+    endpoints = slice(None) if mask.shape == tm.shape else slice(7, None, 8)
+    if mask[:, endpoints].shape != tm.shape or min(tm.shape) < 1:
+        raise ValueError("misaligned endpoint tensors")
+    b, t, k = occ.shape
+    with (torch.autocast(mask.device.type, enabled=False),
+          torch.cuda.device(mask.device) if mask.is_cuda else nullcontext()):
+        context = torch.ones((b, t), device=mask.device, dtype=torch.bool)
+        if context_frame_mask is not None:
+            context = torch.cummin(context_frame_mask.to(torch.int8), dim=1).values.bool()
+        labels = label_valid_mask if label_valid_mask is not None else valid_frame_mask
+        missing = (torch.zeros_like(context) if labels is None else ~labels.bool())[:, endpoints, None]
+        queries = ~missing
+        if supervise_frame_mask is not None:
+            queries = queries & supervise_frame_mask[:, endpoints, None].bool()
+        active = (context.new_ones((b, 1, k)) if valid_objects is None else valid_objects[:, None].bool())
+        sw = to.new_ones((b, 1, 1), dtype=torch.float32)
+        if sample_weights is not None:
+            sw = sample_weights.float().reshape(b, 1, -1)
+            sw = torch.where(sw.isfinite() & (sw > 0), sw, 0.)
+        base = context[:, endpoints, None] & active & (sw > 0)
+        for flags in (unknown_void_frames, target_vanished):
+            if flags is not None:
+                base &= ~_walnut_flags(flags[:, endpoints, None], void=True)
+
+        # As in _chunk_loss, missing truth is zeroed before applying per-object ignore.
+        y = truth[:, endpoints].masked_fill(missing[..., None, None], 0.)
+        ignore = None if ignore_pixel_mask is None else ignore_pixel_mask[:, endpoints]
+        invalid = ~g59._valid_pixels(y, ignore)
+        use_absent = absent_mask_kl_weight > 0
+        kl, counts = _MaskKL.apply(mask[:, endpoints], tm, y.masked_fill(invalid, 0.), invalid,
+                                   sw, missing, use_absent)
+        nr, nb, inter, union, gt, pred, valid, bad = counts.unbind(-1)
+        iou = inter.double() / union.double().clamp_min(1e-6)
+        ramp = ((iou - .35) / .35).clamp(0., 1.).float()
+        logits, o = to.float(), occ[:, endpoints].float()
+        prob = logits.sigmoid()
+        full = valid == mask.size(-1) * mask.size(-2)
+        labeled = base & queries & (valid > 0)
+        visible = labeled & (gt > 0)
+        empty = labeled & (gt == 0) & full
+        sparse = base & missing & (full | ~active).all(-1, keepdim=True)
+        if not (unlabeled_kd_gate and labels is not None):
+            sparse = torch.zeros_like(base)
+
+        finite = (bad == 0) & logits.isfinite()
+        vis_l = visible & finite & (prob >= g62.OCC_VIS_MIN)
+        area = pred < g62.ABS_FG_AREA_MAX * valid
+        abs_l = empty & finite & (prob <= OCC_ABS_MAX) & area
+        mg_l = vis_l & (ramp > 0) & (nr + nb > 0)
+        clean = abs_l & (pred == 0) & (nr + nb == valid) & use_absent
+        pos = sparse & finite & (prob >= .85) & (pred >= .001 * valid)
+        neg = sparse & finite & (prob <= .05) & (pred < .0005 * valid)
+        mg0 = mg_l | (pos & (nr + nb > 0))
+        oa = (abs_l | neg) & (o > logits)
+        og = (vis_l | pos | oa) & o.isfinite()
+        wm = torch.where(mg0, torch.where(pos, 1., ramp), 0.)
+        bce = F.binary_cross_entropy_with_logits(
+            torch.where(og, o, 0.), torch.where(og, prob, 0.), reduction="none")
+        return dict(L=labeled, V=visible, E=empty, U=sparse, base=base, finite=finite,
+                    nr=nr, nb=nb, gt=gt, pred=pred, valid=valid, bad=bad, inter=inter, union=union,
+                    iou=iou, ramp=ramp, prob=prob, logits=logits, student_occ=o,
+                    iou_ge_035=iou >= .35, iou_ge_070=iou >= .70, ramp_pos=ramp > 0, ramp_sat=ramp == 1,
+                    occ_ge_050=prob >= g62.OCC_VIS_MIN, occ_le_012=prob <= OCC_ABS_MAX,
+                    vis_L=vis_l, abs_L=abs_l, mg_L=mg_l, clean_empty=clean, area_abs=area,
+                    zero_fg=pred == 0, all_kept=nr + nb == valid, pos_U=pos, neg_U=neg,
+                    occ_ge_085=prob >= .85, occ_le_005=prob <= .05,
+                    area_pos=pred >= .001 * valid, area_neg=pred < .0005 * valid,
+                    mg0=mg0, mg=mg0 | clean, oa=oa, og=og, occ_visible=(vis_l | pos) & o.isfinite(),
+                    occ_absent=oa & o.isfinite(), mask_weight=wm * sw, occ_weight=og * sw,
+                    clean_weight=clean * sw, kl=kl,
+                    mask_numerator=torch.where(mg0, kl * wm, 0.),
+                    clean_numerator=torch.where(clean, kl, 0.), occ_numerator=bce * (og.float() * sw))
+
+
+def _gate_confusion(ref, fast, population):
+    code = 2 * ref.long() + fast.long()
+    n00, n01, n10, n11 = torch.bincount(code[population], minlength=4).tolist()
+    n = n00 + n01 + n10 + n11
+    flips = n01 + n10
+
+    def rate(count, total):
+        return count / total if total else None
+
+    return dict(n00=n00, n01=n01, n10=n10, n11=n11, N=n, flips=flips,
+                passes=n > 0 and 100 * flips < n, flip_rate=rate(flips, n), flip_pct=rate(100 * flips, n),
+                ref_positive=n10 + n11, fast_positive=n01 + n11, delta=n01 - n10,
+                delta_rate=rate(n01 - n10, n), false_admission_rate=rate(n01, n00 + n01),
+                false_rejection_rate=rate(n10, n10 + n11), disagreement_over_union=rate(flips, flips + n11),
+                coverage=bool(n00 + n01 and n10 + n11))
+
+
+@torch.no_grad()
+def audit_fp8_fast_kd_gate_parity(mask, occ, ref_tm, ref_to, fast_tm, fast_to, truth, **options):
+    """Compare paired bf16_exact and fp8_fast targets after any HFlip alignment.
+
+    Rates are fractions except flip_pct. Counts pool rows, never per-clip
+    percentages. Supply all paired rows for one K/view setting. Row keys are
+    (batch, endpoint slot, object). Empty denominators have no rate.
+    """
+    def evaluate(tm, to):
+        rows = compute_kd_gate_decisions(mask, occ, tm, to, truth, **options)
+        return {key: value.cpu() for key, value in rows.items()}
+
+    if ref_tm.shape != fast_tm.shape or ref_to.shape != fast_to.shape:
+        raise ValueError("paired teacher shapes must match")
+    ref, fast = evaluate(ref_tm, ref_to), evaluate(fast_tm, fast_to)
+    populations = {key: ref[key] for key in ("V", "E", "U", "L")}
+    union = populations["A"] = ref["V"] | ref["E"] | ref["U"]
+    groups = dict(V=("iou_ge_035", "iou_ge_070", "ramp_pos", "ramp_sat", "occ_ge_050", "vis_L", "mg_L"),
+                  E=("occ_le_012", "area_abs", "zero_fg", "all_kept", "abs_L", "clean_empty"),
+                  U=("occ_ge_085", "occ_le_005", "area_pos", "area_neg", "pos_U", "neg_U"),
+                  A=("mg0", "mg", "og", "oa", "occ_visible", "occ_absent"))
+    requested = ("iou_ge_035", "iou_ge_070", "occ_ge_050", "occ_le_012", "clean_empty")
+    tables, changed = {}, {}
+    for group, names in groups.items():
+        for name in names:
+            pop = populations[group]
+            tables[name] = dict(population=group, **_gate_confusion(ref[name], fast[name], pop))
+            changed[name] = pop & (ref[name] ^ fast[name])
+    any_requested = torch.stack([changed[k] for k in requested]).any(0)
+    any_changed = torch.stack(list(changed.values())).any(0)
+    nonfinite = (ref["L"] | ref["U"]) & ~(ref["finite"] & fast["finite"])
+    raw = {key: _gate_confusion(ref[key], fast[key], ref["L"]) for key in requested}
+    pooled = _gate_confusion(*(torch.stack([rows[key] for key in requested]) for rows in (ref, fast)),
+                             ref["L"].expand(len(requested), *union.shape))
+
+    def scalar(value):
+        x = value.item()
+        return x if math.isfinite(x) else None
+
+    def diagnostics(index):
+        def fields(rows):
+            return {k: scalar(rows[k][index]) for k in rows if k not in populations}
+        return dict(row=list(index), changed=[k for k, v in changed.items() if v[index]],
+                    reference=fields(ref), candidate=fields(fast))
+
+    deltas, worst = {}, {}
+    for name in ("iou", "prob", "ramp"):
+        delta = fast[name].double() - ref[name].double()
+        valid = union & delta.isfinite()
+        values = delta[valid]
+        if not values.numel():
+            deltas[name] = worst[name] = None
+            continue
+        q = torch.tensor([0., .5, .9, .95, .99, 1.], dtype=torch.float64)
+        deltas[name] = dict(quantiles=q.tolist(), signed=values.quantile(q).tolist(),
+                            absolute=values.abs().quantile(q).tolist(), mean_abs=values.abs().mean().item())
+        worst[name] = diagnostics(tuple(valid.nonzero()[values.abs().argmax()].tolist()))
+
+    checked = list(requested) + ["mg", "og"]
+    if not options.get("absent_mask_kl_weight", 0.) > 0:
+        checked.remove("clean_empty")
+    if options.get("unlabeled_kd_gate", False):
+        checked.extend(("pos_U", "neg_U"))
+    def worst_rate(names):
+        return max((tables[k]["flip_pct"] for k in names if tables[k]["N"]), default=None)
+
+    effective = ("mg", "og", "clean_empty")
+    membership = {group: {name: _gate_confusion(ref[name], fast[name], populations[group])
+                          for name in effective} for group in ("V", "E", "U")}
+    by_endpoint = [{name: _gate_confusion(ref[name][:, i], fast[name][:, i], union[:, i])
+                    for name in effective} for i in range(union.size(1))]
+    return dict(populations={key: int(pop.sum()) for key, pop in populations.items()},
+                bits=tables, labeled=raw, labeled_pooled=pooled,
+                worst_requested_flip_pct=worst_rate(requested), nonfinite=int(nonfinite.sum()),
+                worst_composite_flip_pct=worst_rate(("vis_L", "abs_L", "mg_L", "pos_U", "neg_U", *effective)),
+                by_population=membership, by_endpoint=by_endpoint,
+                passes=not nonfinite.any().item() and all(tables[k]["passes"] for k in checked),
+                coverage=all(tables[k]["coverage"] for k in checked),
+                any_requested=int(any_requested.sum()), any_changed=int(any_changed.sum()),
+                requested_row_flip_rate=float(any_requested.sum() / union.sum().double()) if union.any() else None,
+                row_flip_rate=float(any_changed.sum() / union.sum().double()) if union.any() else None,
+                deltas=deltas, worst_rows=worst,
+                flips=[diagnostics(tuple(idx)) for idx in (any_changed | nonfinite).nonzero().tolist()])
+
+
 _HRING_KERNELS = {"_g65_hring_tuple_fwd_kernel", "_g65_hring_tuple_bwd_dh_kernel",
                   "_g65_hring_tuple_bwd_dk_kernel"}
 _SHORT_KERNELS = {"_g65_short3_fwd_kernel", "_g65_short3_bwd_kernel"}
@@ -1075,6 +1273,12 @@ def _normalize_rollout_controller(controller: Mapping[str, Any] | None) -> dict[
     if "mf_num_mature" not in controller:
         ctrl["mf_num_mature"] = 4 if ctrl["mf_delayed_rel"] else 0
     return ctrl
+
+
+def _teacher_rollout_engine(engine):
+    if type(engine) is not str or engine not in ("legacy", "g83a"):
+        raise ValueError("teacher_rollout_engine must be 'legacy' or 'g83a'")
+    return engine
 
 
 def _teacher_window_policy(policy):
@@ -4727,6 +4931,535 @@ def _capture_training_graph(bridge, graph, **kwargs):
             yield
 
 
+@dataclass(frozen=True)
+class _G83AWindow:
+    end: int
+    frames: tuple
+    edges: tuple
+    new_frames: tuple
+    new_edges: tuple
+    live_frames: frozenset
+    live_edges: frozenset
+    frame_slots: tuple
+    edge_slots: tuple
+
+
+def _g83a_schedule(length, window, policy):
+    """Color closed first/last-use intervals independently for frames and directed edges."""
+    windows = [teacher_window_indices(e, window, policy) for e in range(8, length + 1, 8)]
+    edges = [tuple(zip((w[0], *w[:-1]), w, strict=True)) for w in windows]
+
+    def assign(rows):
+        last = {key: i for i, row in enumerate(rows) for key in row}
+        slots = {}
+        for i, row in enumerate(rows):
+            new = tuple(key for key in row if key not in slots)
+            free = iter(sorted(set(range(len(last))) - set(slots.values())))
+            slots.update((key, next(free)) for key in new)
+            order = tuple(slots[key] for key in row)
+            slots = {key: slot for key, slot in slots.items() if last[key] > i}
+            yield new, frozenset(slots), order
+
+    return tuple(_G83AWindow(8 * (i + 1), w, pairs, nf, ne, lf, le, fs, es)
+                 for i, (w, pairs, (nf, lf, fs), (ne, le, es)) in enumerate(
+                     zip(windows, edges, assign(windows), assign(edges), strict=True)))
+
+
+class _G83AIndices:
+    """Only immutable addressing survives a replay. Each scratch row has one writer."""
+
+    def __init__(self, step, k, device):
+        self.step = step
+        index = partial(torch.tensor, device=device, dtype=torch.long)
+        self.window = index(step.frames)
+        positions = [i for i, f in enumerate(step.frames) if f in step.new_frames]
+        self.tile = index(positions if 0 in step.new_frames else [0, *positions])
+        self.new = index(positions)
+        self.frame_write = index([step.frame_slots[i] for i in positions])
+        self.frame_read = index(step.frame_slots)
+        # The two operands are K-major. All unprompted directed pairs have
+        # identical inputs across K, including when they straddle a spread gap.
+        prev, cur, write, read = [], [], [], []
+        for obj in range(k):
+            for i, ((a, b), slot) in enumerate(zip(step.edges, step.edge_slots, strict=True)):
+                row = slot * k + (obj if a == 0 else 0)
+                read.append(row)
+                if (a, b) in step.new_edges and (a == 0 or obj == 0):
+                    base = obj * len(step.frames)
+                    prev.append(base + max(0, i - 1))
+                    cur.append(base + i)
+                    write.append(row)
+        self.prev, self.cur = index(prev), index(cur)
+        self.edge_write, self.edge_read = index(write), index(read)
+
+
+def _g83a_split_k(a, b):
+    batch, rows, length = a.shape
+    width = b.shape[-1]
+    chunk = length // 64
+    left = a.reshape(batch, rows, 64, chunk).transpose(1, 2).reshape(batch * 64, rows, chunk)
+    right = b.reshape(batch * 64, chunk, width)
+    return torch.bmm(left, right).reshape(batch, 64, rows, width).sum(dim=1)
+
+
+def _g83a_ic2_bmm(a, b):
+    # Static IC2 shapes. The slot-zero reduction and suffix similarities stay native.
+    if a.is_cuda and a.shape[1] == 2 and a.shape[2] >= 32768 and a.shape[2] % 64 == 0:
+        return _g83a_split_k(a, b)
+    return torch.bmm(a, b)
+
+
+class _G83APaddedLinear(torch.nn.Module):
+    def __init__(self, layer, width):
+        super().__init__()
+        self.pad = width - layer.in_features
+        self.register_buffer("weight", F.pad(layer.weight.detach().bfloat16(), (0, self.pad)))
+        self.register_buffer("bias", None if layer.bias is None else layer.bias.detach().bfloat16())
+
+    def forward(self, x):
+        return F.linear(F.pad(x, (0, self.pad)), self.weight, self.bias)
+
+
+class _G83AFuseS4(torch.nn.Module):
+    def __init__(self, fuse):
+        super().__init__()
+        self.fuse = fuse
+
+    def forward(self, f8, skip):
+        return self.fuse(f8, None, h_skip_precomputed=skip)
+
+
+class _G83AVision(torch.nn.Module):
+    """One private Dynamo code object per canonical length, independent of student guards."""
+
+    def __init__(self, module, lengths, *, decoder=False, backend="inductor"):
+        super().__init__()
+        self._orig_mod = module
+        self.decoder = decoder
+        self.by_length = {}
+        for length in lengths:
+            forward = g62._bind(type(module).forward)
+            forward.__code__ = forward.__code__.replace()
+            self.by_length[length] = torch.compile(forward, backend=backend, dynamic=False, fullgraph=False)
+        self.eval()
+
+    def forward(self, x, *args, **kwargs):
+        length = (x[-1] if self.decoder else x).shape[1]
+        # Non-infra Python dispatch modes make Dynamo silently run eager.
+        # Suspend only our own recording guard for the warmed vision region.
+        dispatch = torch.utils._python_dispatch
+        guard = dispatch._get_current_dispatch_mode()
+        scope = dispatch._pop_mode_temporarily() if type(guard) is _CaptureDispatch else nullcontext()
+        with scope:
+            return self.by_length[length](self._orig_mod, x, *args, **kwargs)
+
+
+def _g83a_adapt(private, lengths):
+    """Install the paired S4 contract only on the packed replica, before first compilation."""
+    decoder = getattr(private.decoder, "_orig_mod", private.decoder)
+    mid = getattr(private.mid_corr_block, "_orig_mod", private.mid_corr_block)
+    if private.corr_to_trunk.in_features == 463:
+        private.corr_to_trunk = _G83APaddedLinear(private.corr_to_trunk, 480)
+    for adj in (private.adj_corr_in, mid.adj_corr_mid):
+        if adj is not None and adj.mlp[0].in_features == 441:
+            adj.mlp[0] = _G83APaddedLinear(adj.mlp[0], 448)
+    prompt_skip = decoder.s4_prompt_skip
+    fuse = decoder.fuse_s4[0]
+    decoder.s4_prompt_skip = None
+    decoder.fuse_s4[0] = _G83AFuseS4(fuse)
+    # Rebind the pinned IC2 function's globals, never torch.bmm or a shared class.
+    ic2 = decoder.iter_corr
+    local = types.SimpleNamespace(**vars(torch))
+    local.bmm = _g83a_ic2_bmm
+    forward = g62._bind(type(ic2).forward, torch=local)
+    ic2.forward = types.MethodType(forward, ic2)
+    if lengths:
+        # _pack's optimized modules are lazy. Specialize their underlying
+        # regions before the first call so T8/16/24 never invalidate one another.
+        private.decoder = _G83AVision(decoder, lengths, decoder=True)
+        private.mid_corr_block = _G83AVision(mid, lengths)
+    return prompt_skip, fuse.conv_skip
+
+
+def _g83a_adjacent(adj, previous, current):
+    """Native AdjacentFrameCostVolume with explicit, already normalized endpoints."""
+    from second_opt.vos import models
+
+    dtype = models._autocast_compute_dtype(previous)
+    previous, current = previous.to(dtype), current.to(dtype)
+    if previous.is_cuda:
+        kernels = models._get_corr_kernels()
+        c4d, c2d = kernels.triton_local_4d_corr(previous, current, radius=adj.radius, return_c2d=True)
+    else:
+        c2d, c4d = adj._corr_pair(previous, current)
+    if adj.inward_logit_scale:
+        scale = models._clamp_with_inward_grad(adj.logit_scale.float(), 0., math.log(50.)).exp()
+    else:
+        scale = adj.logit_scale.float().exp().clamp(max=40.)
+    if previous.is_cuda:
+        aux = kernels.triton_adj_c2d_stats_flow(c2d, scale, radius=adj.radius).to(dtype)
+    else:
+        with torch.autocast("cpu", enabled=False):
+            values = c2d.float()
+            flow = torch.softmax(values * scale, -1) @ adj._offset_grid.float()
+            top = values.topk(2, dim=-1).values
+            aux = torch.cat((flow, top[..., :1], top[..., :1] - top[..., 1:]), -1).to(dtype)
+    return adj.mlp(c4d), aux
+
+
+class _G83AView:
+    """Per-orientation scratch. Slot maps forget IDs at last use, including holes in spread history."""
+
+    def __init__(self, schedule, k, skip):
+        self.frame_capacity = 1 + max(max(w.frame_slots) for w in schedule)
+        self.edge_capacity = k * (1 + max(max(w.edge_slots) for w in schedule))
+        self.skip, self.conv_skip = skip
+        self.buffers = {}
+        self.prototypes = None
+
+    def close(self):
+        self.buffers.clear()
+        self.prototypes = None
+
+    def _gather(self, name, tile, indices, *, edge=False):
+        # Copy out of tiles so no slice retains the expired rows of an old tile.
+        if edge:
+            write, read, capacity, axis = indices.edge_write, indices.edge_read, self.edge_capacity, 0
+        else:
+            write, read, capacity, axis = indices.frame_write, indices.frame_read, self.frame_capacity, 1
+        if name not in self.buffers:
+            shape = list(tile.shape)
+            shape[axis] = capacity
+            self.buffers[name] = tile.new_empty(shape)
+        storage = self.buffers[name]
+        storage.index_copy_(axis, write, tile)
+        return storage.index_select(axis, read)
+
+    def anchor(self, indices, forward, phi, prompt, **kwargs):
+        tile = forward(phi.index_select(1, indices.tile), prompt, **kwargs)
+        start = int(0 not in indices.step.new_frames)
+        return {key: self._gather(key, value[:, start:], indices) if value is not None else None
+                for key, value in tile.items()}
+
+    def adjacent(self, indices, adj, phi, *, pre_normalized):
+        if not pre_normalized or adj.bidir:
+            raise RuntimeError("unexpected G83-A adjacency contract")
+        k, t = phi.shape[:2]
+        flat = phi.flatten(0, 1)
+        pair = _g83a_adjacent(adj, flat.index_select(0, indices.prev)[None],
+                              flat.index_select(0, indices.cur)[None])
+        return tuple(self._gather(name, tile[0], indices, edge=True).unflatten(0, (k, t))
+                     for name, tile in zip(("motion", "adj_aux"), pair, strict=True))
+
+    def s4(self, indices, raw, prompt):
+        # DualPathS4PromptSkip separated at its only temporal dependency, the
+        # two FP32 prototypes from the prompted raw slot zero of this view.
+        from second_opt.vos import models
+
+        k = prompt.size(0)
+        n = len(indices.step.new_frames)
+        tile = raw.unflatten(0, (k, -1)).index_select(1, indices.new).flatten(0, 1)
+        cl = raw.is_contiguous(memory_format=torch.channels_last)
+        if cl:
+            tile = tile.contiguous(memory_format=torch.channels_last)
+        dtype = models._autocast_compute_dtype(tile)
+        emb = self.skip.sim_proj(tile).to(dtype).permute(0, 2, 3, 1).contiguous()
+        _, h, w, c = emb.shape
+        with torch.autocast(raw.device.type, enabled=False):
+            emb = F.rms_norm(emb, (c,), eps=1e-12 / c) * (1. / math.sqrt(c))
+            features = emb.view(k, n, h, w, c).float()
+            if self.prototypes is None:
+                masks = models._extract_s4_fg_bg_masks(prompt, h, w)
+
+                def prototype(mask):
+                    weights = mask[:, 0, :, :, None]
+                    mean = (features[:, 0] * weights).sum((1, 2)) / weights.sum((1, 2)).clamp_min(1e-4)
+                    return F.normalize(mean, p=2., dim=-1, eps=1e-6)
+
+                self.prototypes = tuple(map(prototype, masks))
+            fg, bg = (torch.einsum("bthwc,bc->bthw", features, proto) for proto in self.prototypes)
+            affinity = torch.stack((fg, bg, fg - bg), dim=-1 if cl else 2).flatten(0, 1)
+            if cl:
+                affinity = affinity.permute(0, 3, 1, 2)
+        enriched = tile + self.skip.aff_fuse(affinity.to(dtype)).to(tile.dtype)
+        projected = self.conv_skip(enriched.to(dtype))
+        skip = self._gather("skip", projected.permute(0, 2, 3, 1).unflatten(0, (k, n)), indices)
+        return skip.flatten(0, 1).permute(0, 3, 1, 2)
+
+    def pre_trunk(self, model, indices, frames, prompt, **kwargs):
+        # Native prompt injection, anchor tokens, corr_enc, role embeddings,
+        # concat RMSNorm and residual projection still consume the original F4.
+        anchor, adj = model.anchor_cv_in, model.adj_corr_in
+        with (patch.object(anchor, "forward", partial(self.anchor, indices, anchor.forward)),
+              patch.object(adj, "forward", partial(self.adjacent, indices, adj))):
+            result = type(model)._forward_pre_trunk(model, frames, prompt, **kwargs)
+        result["f_s4"] = self.s4(indices, result["f_s4"], prompt)
+        return result
+
+
+# SHA-256 of sorted (key, shape) pairs in the 366-key Soup7 state, independent of values.
+_G83A_SCHEMA = "de2c6d36e3a12761c2f4ce222961b08ad9290d265e7b0b74a3ed9ffc7d6d9ee5"
+
+
+def _g83a_stock(model, frames, provider):
+    from second_opt.vos import models
+    from second_opt.vos.gmoe.layers import VideoGroupedMoE
+
+    if not _teacher_engines_eligible(model, size=frames.size(-1)) or not provider._supported_model(model, frames):
+        return False
+    try:
+        cfg, decoder, mid = model.config, model.decoder, model.mid_corr_block
+        if (cfg.objbank_mode != "none" or model.id_bank is not None or cfg.corr_bidir_adj
+                or model.adj_corr_in.bidir or mid.adj_corr_mid.bidir or cfg.ic2_causal_proto
+                or tuple(model.tap_indices) != (3, 7) or cfg.use_sprint_vos or cfg.use_pointrend
+                or model.recycle_conv is not None or model.roi_refiner is not None or model.cutie_drm is not None
+                or mid.obj_dist_q8 is not None or decoder.use_multi_obj_idbank or not decoder.use_fast_2tap_v2
+                or decoder.devos_skip is not None or decoder.s8_win_fusion is not None or decoder.s8_recmem is not None
+                or type(decoder) is not models.SimpleFPNSkipDecoderV2
+                or type(decoder.fuse_s4[0]) is not models.FastUpsampleFuse2x
+                or type(decoder.s4_prompt_skip) is not models.DualPathS4PromptSkip
+                or type(decoder.iter_corr) is not models.DecoderIterCorr2Pass
+                or type(model.adj_corr_in) is not models.AdjacentFrameCostVolume
+                or type(model.anchor_cv_in) is not models.AllPairsAnchorCostVolumeV2
+                or tuple(i for i, b in enumerate(model.blocks) if type(b.mlp) is VideoGroupedMoE) != (4, 5, 6, 7)):
+            return False
+        for name in ("_forward_pre_trunk", "encode_rgb_stem_2d"):
+            if name in vars(model) or not provider._native_function(
+                    getattr(type(model), name), models, "CorrHyena4DV3." + name):
+                return False
+        for layer in (model, model.adj_corr_in, model.anchor_cv_in, decoder, decoder.iter_corr,
+                      decoder.fuse_s4[0], decoder.s4_prompt_skip, mid):
+            cls = "SimpleFPNSkipDecoder" if layer is decoder else type(layer).__name__
+            if not provider._native_function(type(layer).forward, models, cls + ".forward"):
+                return False
+        # Avoid calling state_dict hooks or reading device scalars for admission.
+        schema = []
+        for path, module in model.named_modules(remove_duplicate=False):
+            if module.training or any(getattr(module, name) for name in _STATE_HOOKS):
+                return False
+            for registry in (module._parameters, module._buffers):
+                for name, tensor in registry.items():
+                    if tensor is None:
+                        continue
+                    if (tensor.is_inference() or tensor.requires_grad or tensor.device != frames.device
+                            or tensor.layout != torch.strided):
+                        return False
+                    if registry is module._buffers and name in module._non_persistent_buffers_set:
+                        continue
+                    schema.append(((path + "." if path else "") + name, tuple(tensor.shape)))
+        return len(schema) == 366 and hashlib.sha256(repr(sorted(schema)).encode()).hexdigest() == _G83A_SCHEMA
+    except (AttributeError, IndexError, TypeError, ValueError):
+        return False
+
+
+def _g83a_relu2_mlp_forward(mlp, owner, stats, x):
+    """Fused ReLU^2 -> MXFP8 row-quant + static W2 scaled_mm for private dense MLPs."""
+    from second_opt.vos import fp8_fused, fp8_linear
+
+    if (not x.is_cuda or x.is_inference() or mlp.w1.bias is not None or mlp.w2.bias is not None
+            or x.ndim < 2 or mlp.w1.weight.shape[0] % 32 != 0):
+        return type(mlp).forward(mlp, x)
+    h_pre = mlp.w1(x)
+    shape = h_pre.shape[:-1]
+    width = h_pre.shape[-1]
+    rows = h_pre.numel() // width
+    h_q, s_h, _, _ = fp8_fused._mxfp8_relu2_fwd_quant_v1(h_pre.reshape(rows, width), False)
+    del h_pre
+    w2_qt, sw2 = owner.pins.moe_cache.get_or_quant_linear_2d(mlp.w2.weight)
+    out_features = mlp.w2.weight.shape[0]
+    out = fp8_linear._mxfp8_scaled_mm_fast(h_q, w2_qt, s_h, sw2, output_dtype=torch.bfloat16)
+    del h_q, s_h
+    out = out[:rows, :out_features].reshape(*shape, out_features)
+    stats["mxfp8_dense"] += 1
+    stats["g83a_fused_relu2_mlp"] += 1
+    return out
+
+
+class _G83ATeacherResource:
+    """One packed teacher per resident rollout. Only immutable state crosses views."""
+
+    fused_mlps = ()
+
+    def __init__(self, source, frames, k, window, policy, provider):
+        self.owner = self.model = self.skip = None
+        self.indices = self.schedule = ()
+        self.fused_mlps = ()
+        self.tables = []
+        self.device = frames.device
+        self.g29 = g63a._providers().g29
+        self.stages = g63a._MODES["fp8_fast"]
+        if frames.size(-1) != 1024:
+            self.stages = self.stages - {"fft"}
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError("G83-A requires eager warmup before capture")
+        try:
+            self.schedule = _g83a_schedule(frames.size(1), window, policy)
+            self.indices = tuple(_G83AIndices(step, k, frames.device) for step in self.schedule)
+            self.model = provider._pack(source, compile_vision=True)
+            owner = self.owner = provider._Owner(self.model, self.stages, self.g29)
+            # Keep H0 (blocks[0]) on the native BF16 reference path (excluded from
+            # MXFP8 dense quantization and G29 TC-FFT while preserving its native
+            # allow_reduced_precision setting to match bf16_exact without FP32 FFT
+            # fallback) while running H1..A7 dense + all 4 GMoEs in MXFP8.
+            early = set(self.model.blocks[0].modules())
+            owner.dense = [layer for layer in owner.dense if layer not in early]
+            dense_set = set(owner.dense)
+            self.fused_mlps = tuple(
+                block.mlp for block in self.model.blocks[1:4]
+                if getattr(block, "mlp", None) is not None
+                and getattr(block.mlp, "w1", None) in dense_set
+                and getattr(block.mlp, "w2", None) in dense_set
+            )
+            self.skip = _g83a_adapt(self.model, sorted({len(step.frames) for step in self.schedule}))
+            # Pre-quantize static MXFP8 weights outside any shared capture pool
+            # so warmup activations can share the student pool without pinning
+            # fragmented default-allocator segments (prevents K=3 pool stacking).
+            if self.device.type == "cuda":
+                mc = owner.pins.moe_cache
+                for layer in owner.dense:
+                    mc.get_or_quant_linear_2d(layer.weight)
+                for moe in owner.experts:
+                    for sub in (getattr(moe, "proj", None), getattr(moe, "merge", None),
+                                getattr(getattr(moe, "shared", None), "fc1", None),
+                                getattr(getattr(moe, "shared", None), "fc2", None)):
+                        if sub is not None and hasattr(sub, "weight"):
+                            mc.get_or_quant_linear_2d(sub.weight)
+                    exp = getattr(moe, "experts", None)
+                    if exp is not None and hasattr(exp, "w1") and hasattr(exp, "w2"):
+                        mc.get_or_quant_experts_3d(exp.w1, exp.w2)
+        except BaseException:
+            self.close()
+            raise
+
+    def close(self, *, synced=False):
+        if not synced:
+            torch.cuda.synchronize(self.device)
+        with ExitStack() as cleanup:
+            if not synced:
+                cleanup.callback(_collect_rollout_filters, drain=True)
+            cleanup.callback(self._release_packed_model)
+            if self.owner is not None:
+                cleanup.callback(self.owner.clear_tables)
+                self.owner.pins.close(self.g29)
+
+    def _release_packed_model(self):
+        model, self.model = self.model, None
+        self.owner = self.skip = None
+        self.indices = self.schedule = self.fused_mlps = ()
+        if model is not None:
+            for region in (model.decoder, model.mid_corr_block):
+                if isinstance(region, _G83AVision):
+                    region.by_length.clear()
+            # Break the private IC2 bound-method cycle even on partial adaptation.
+            decoder = getattr(model.decoder, "_orig_mod", model.decoder)
+            if getattr(decoder, "iter_corr", None) is not None:
+                vars(decoder.iter_corr).pop("forward", None)
+        for table in self.tables:
+            table.clear()
+        self.tables.clear()
+
+    def _endpoint(self, view, indices, frames, pm, cache):
+        step = indices.step
+        k, _, h, w = pm.shape
+
+        def window(x):
+            return x[:, :step.end] if len(step.frames) == step.end else x.index_select(1, indices.window)
+
+        cached = {key: _expand(value[:, step.end//8-1:step.end//8] if key == "f2_rgb" else window(value), k)
+                  for key, value in cache.items()}
+        rgb = window(frames).expand(k, -1, -1, -1, -1)
+        pre = partial(view.pre_trunk, self.model, indices)
+        with patch.object(self.model, "_forward_pre_trunk", pre):
+            out = self.model(rgb, pm, query_only_last_n=1, cached_rgb_stem=cached)
+        return (out["mask_logits"][:, -1].reshape(1, k, h, w).float().clone(),
+                out["occ_logits"][:, -1].reshape(1, k).float().clone())
+
+    def _view(self, frames, prompt, stats, slot):
+        cache, rows = {}, []
+        k, h, w = prompt.shape[1:]
+        pm = prompt.reshape(k, 1, h, w)
+        view = _G83AView(self.schedule, k, self.skip)
+        try:
+            for i, chunk in enumerate(frames.split(16, dim=1)):
+                for key, value in self.model.encode_rgb_stem_2d(chunk).items():
+                    if key == "f2_rgb":
+                        value = value[:, 7::8]
+                    n = value.size(1)
+                    if key not in cache:
+                        cache[key] = value.new_empty((1, n * (frames.size(1) // 16), *value.shape[2:]))
+                    cache[key][:, i*n:(i+1)*n].copy_(value)
+                    del value
+                stats["stem_calls"] += 1
+                # The only lookahead is the frame-independent 16-row RGB stem.
+                # All prompt, edge, skip and trunk work sees the selected prefix.
+                for indices in self.indices[2*i:2*i+2]:
+                    try:
+                        fft_before = stats["g29_fft"]
+                        rows.append(self._endpoint(view, indices, frames, pm, cache))
+                        if w == 1024 and "fft" in self.stages and stats["g29_fft"] - fft_before != 3:
+                            raise RuntimeError("expected G29 TC-FFT on H1, H4 and H5 for each G83-A prefix")
+                        stats["prefix_calls"] += 1
+                    finally:
+                        slot.clear()
+                        mid = self.model.mid_corr_block
+                        for module in (self.model, mid, getattr(mid, "_orig_mod", mid)):
+                            for name in ("_last_mid_tap", "_last_mid_delta_x", "_pre_occ_last", "_last_sprint_info"):
+                                if name in vars(module):
+                                    setattr(module, name, None)
+            return rows
+        finally:
+            slot.clear()
+            view.close()
+            cache.clear()
+
+    @contextmanager
+    def _engines(self, frames, pins, stats):
+        owner = self.owner
+        stages = self.stages if frames.size(-1) == 1024 else self.stages - {"fft"}
+        try:
+            with ExitStack() as stack:
+                stack.enter_context(g63a._engines(
+                    self.model, frames.size(-1), stages,
+                    owner.pins.eager_pins if pins is None else pins, stats,
+                    eager_cache=owner.pins.eager_cache if pins is None else None))
+                stack.enter_context(patch.object(owner, "enable_hyena_tc_fft_eval", "fft" in stages))
+                slot = stack.enter_context(owner.activate(self.g29, stats))
+                if "fft" in stages:
+                    # Both ordinary and fused QKV paths enter here, before
+                    # FFT eligibility, filter construction and consumption.
+                    h0 = self.model.blocks[0].mixer
+                    original = h0._forward_from_qkv
+
+                    def exact_h0(*args, **kwargs):
+                        with patch.object(owner, "enable_hyena_tc_fft_eval", False):
+                            return original(*args, **kwargs)
+
+                    stack.enter_context(patch.object(h0, "_forward_from_qkv", exact_h0))
+                for mlp in self.fused_mlps:
+                    stack.enter_context(patch.object(
+                        mlp, "forward", partial(_g83a_relu2_mlp_forward, mlp, owner, stats)))
+                yield slot
+        finally:
+            if pins is None:
+                owner.pins.clear_eager(self.g29)
+
+    @torch.no_grad()
+    def targets(self, frames, prompt, hflip, pins, stats):
+        owner = self.owner
+        with (torch.autocast("cuda", dtype=torch.bfloat16, cache_enabled=False),
+              self._engines(frames, pins, stats) as slot):
+            rows = self._view(frames, prompt, stats, slot)
+            if hflip:
+                flipped = self._view(frames.flip(-1).contiguous(), prompt.flip(-1).contiguous(), stats, slot)
+                rows = [_avg_hflip_endpoint(a, b) for a, b in zip(rows, flipped, strict=True)]
+                stats["teacher_hflip_tta_calls"] += 1
+        if pins is None and owner.pins.moe_cache.num_entries != len(owner.dense) + 5 * len(owner.experts):
+            raise RuntimeError("incomplete G83-A static MXFP8 teacher weight cache")
+        stats["cached_rollout_steps"] += 1
+        stats["g83a_rollout_steps"] += 1
+        return [rows[i:i+2] for i in range(0, len(rows), 2)]
+
+
 @dataclass
 class _GraphPlans:
     # The student depends on the teacher plan. Retire them together.
@@ -4736,6 +5469,7 @@ class _GraphPlans:
     warm: int = 0
     hyena_tables: tuple = ()
     teacher_filters: dict | None = None
+    g83a: _G83ATeacherResource | None = None
 
 
 def _hyena_table_spec(entry):
@@ -7717,6 +8451,7 @@ class Stage3TrainAccelBridge(g62.CausalEndpointStage3Bridge):
                  gdn2_l5_occ_freeze_lr_scale: float | None = None,
                  rollout_controller: Mapping[str, Any] | None = None,
                  teacher_window_policy: str = "recent",
+                 teacher_rollout_engine: str = "legacy",
                  u1_ref_hw: tuple[int, int] | None = None, scale_norm_dustbin: bool | None = None,
                  dustbin_ref_tokens: int | None = None):
         rollout_chunks = _normalize_rollout_chunks(rollout_chunks)
@@ -7726,6 +8461,7 @@ class Stage3TrainAccelBridge(g62.CausalEndpointStage3Bridge):
         self._rollout_controller = (None if rollout_controller is None
                                     else _normalize_rollout_controller(rollout_controller))
         self._teacher_window_policy = _teacher_window_policy(teacher_window_policy)
+        self._teacher_rollout_engine = _teacher_rollout_engine(teacher_rollout_engine)
         self._spread_idx_cache = {}
         self._max_graph_shapes = _positive_int(max_graph_shapes, "max_graph_shapes")
         self._ddp_runtime_logging_sample_rate = _positive_int(
@@ -7776,6 +8512,8 @@ class Stage3TrainAccelBridge(g62.CausalEndpointStage3Bridge):
         self._g29_stats = None
         self.compiled_regions = ()
         self._stack = self.master = self._training_key = None
+        self._pending_close = None
+        self._g29_drain_pending = False
         self._training_plans: OrderedDict[tuple, _GraphPlans] = OrderedDict()
         self._current = _GraphPlans()
         self._manual = _GraphPlans()
@@ -7895,6 +8633,10 @@ class Stage3TrainAccelBridge(g62.CausalEndpointStage3Bridge):
     @property
     def rollout_controller(self) -> dict[str, Any]:
         return _normalize_rollout_controller(self._rollout_controller)
+
+    @property
+    def teacher_rollout_engine(self) -> str:
+        return self._teacher_rollout_engine
 
     @property
     def teacher_window_policy(self) -> str:
@@ -8234,24 +8976,32 @@ class Stage3TrainAccelBridge(g62.CausalEndpointStage3Bridge):
     def _warm(self):
         return self._current.warm
 
-    def _retire_plans(self, plans):
-        if any(pair.training is not None or pair.teacher is not None for pair in plans):
+    def _retire_plans(self, plans, *, drop_pool=False):
+        if any(pair.training is not None or pair.teacher is not None or pair.g83a is not None for pair in plans):
             torch.cuda.synchronize(next(self.trainable.parameters()).device)
-        drain = False
-        for pair in plans:
-            pins = getattr(pair.training, "pins", None)
-            drain |= pair.teacher is not None or bool(pins)
-            if pins is not None:
-                _release_rollout_pins(pins, getattr(pair.training, "_pre_pins", 0))
-            teacher_pins = getattr(pair.teacher, "pins", None)
-            if isinstance(teacher_pins, list):
-                _release_rollout_pins(teacher_pins)
-            pair.teacher_filters = None
-            pair.training = pair.teacher = pair.signature = None
-            pair.warm = 0
-            pair.hyena_tables = ()
-        if drain or self._used_g29_rollout:
+        # Only a successful sync permits detaching graphs and their shared storage.
+        # Detach every plan before any pin release can fail, then unwind in plan order.
+        with ExitStack() as cleanup:
+            if drop_pool:
+                cleanup.callback(self._release_graph_pool)
+            for pair in reversed(plans):
+                pins = getattr(pair.training, "pins", None)
+                teacher_pins = getattr(pair.teacher, "pins", None)
+                self._g29_drain_pending |= pair.g83a is not None or pair.teacher is not None or bool(pins)
+                if isinstance(teacher_pins, list):
+                    cleanup.callback(_release_rollout_pins, teacher_pins)
+                if pair.g83a is not None:
+                    cleanup.callback(pair.g83a.close, synced=True)
+                if pins is not None:
+                    cleanup.callback(_release_rollout_pins, pins, getattr(pair.training, "_pre_pins", 0))
+                pair.teacher_filters = None
+                pair.training = pair.teacher = pair.signature = pair.g83a = None
+                pair.warm = 0
+                pair.hyena_tables = ()
+        # A retry may have no remaining plans to tell us a drain was interrupted.
+        if self._g29_drain_pending or self._used_g29_rollout:
             _collect_rollout_filters(drain=True)
+            self._g29_drain_pending = False
 
     def _shared_pool(self):
         if not self.cuda_graph or not next(self.trainable.parameters()).is_cuda:
@@ -8299,9 +9049,11 @@ class Stage3TrainAccelBridge(g62.CausalEndpointStage3Bridge):
         return bool(self._pooled_grad_storages) and any(self._owns_grad_storage(p) for p in self.trainable.parameters())
 
     def _drop_graph(self):
+        self._retire_plans((*self._training_plans.values(), self._manual), drop_pool=True)
+
+    def _release_graph_pool(self):
         self._warm_rollout_grids.clear()
         self._warm_student_tables = frozenset()
-        self._retire_plans((*self._training_plans.values(), self._manual))
         self._training_plans.clear()
         self._current = _GraphPlans()
         self._training_key = None
@@ -8352,15 +9104,21 @@ class Stage3TrainAccelBridge(g62.CausalEndpointStage3Bridge):
         raw = _raw(self.student)
         with _POLICY_LOCK:
             _check_lease_transition(raw)
-            if self._stack is None:
+            if self._stack is None and self._pending_close is None:
                 return
         with _lease_transition(raw):
             with self._lease._lock:
-                stack, self._stack = self._stack, None
+                stack = self._stack or self._pending_close
+                self._stack = self._pending_close = None
             if stack is None:
                 return
             try:
                 self._drop_graph()
+            except BaseException:
+                # Keep the lease for a retry without reopening the bridge to training.
+                self._pending_close = stack
+                raise
+            try:
                 policies = _student_policies(raw)
                 if _ABLATION_KEYS[0] in self._ablation_keys:
                     self._closed_sink_lr_scale = g63b._sink_lr_scale(raw.qm_refiner)
@@ -8462,6 +9220,46 @@ class Stage3TrainAccelBridge(g62.CausalEndpointStage3Bridge):
         self.stats["prefix_calls"] += 2
         return tuple(tuple(t.clone(memory_format=torch.contiguous_format) for t in row) for row in outputs)
 
+    def _g83a_provider(self, frames, prompt):
+        if (self.teacher_rollout_engine != "g83a" or self.teacher_mode != "fp8_fast"
+                or not _sm103(frames.device) or frames.size(0) != 1 or prompt.ndim != 4
+                or prompt.size(1) not in (2, 3) or (frames.size(-1), frames.size(1)) not in ((1024, 64), (512, 48))
+                or not self._lease._teacher_single_object or torch.is_inference_mode_enabled()
+                or getattr(self._window_targets, "__func__", None) is not Stage3TrainAccelBridge._window_targets
+                or getattr(self._window_rows, "__func__", None) is not Stage3TrainAccelBridge._window_rows):
+            return None
+        from gb300_speedup_lab.walnut_h4k4_lab import g79a_ws3_selfkd_teacher_accel_sm103 as provider
+        return provider if _g83a_stock(self.teacher, frames, provider) else None
+
+    def _g83a_signature(self, batch):
+        if self.teacher_rollout_engine == "legacy" or batch.hard_only(self):
+            return None
+        provider = self._g83a_provider(batch.frames, batch.prompt)
+        if provider is None:
+            return None
+        return (provider._execution_policy(), id(provider._pack), id(provider._Owner),
+                id(provider._Owner.activate), id(g63a._engines), id(type(self.teacher)._forward_pre_trunk),
+                id(type(self.teacher).encode_rgb_stem_2d), torch.backends.cudnn.benchmark,
+                self.teacher_window, self.teacher_window_policy, batch.prompt.size(1), batch.frames.size(-1))
+
+    def _g83a_targets(self, frames, prompt, pins, provider, resident):
+        pair = self._current if resident else None
+        resource = pair.g83a if resident else None
+        if resource is None:
+            if pins is not None:
+                raise RuntimeError("G83-A capture requires a warmed resident teacher")
+            resource = _G83ATeacherResource(self.teacher, frames, prompt.size(1), self.teacher_window,
+                                           self.teacher_window_policy, provider)
+            if resident:
+                pair.g83a = resource
+        try:
+            if "fft" in resource.stages:
+                self._used_g29_rollout = True
+            return resource.targets(frames, prompt, self.teacher_hflip_tta, pins, self.stats)
+        finally:
+            if not resident:
+                resource.close()
+
     def _rollout_fp8(self, frames):
         if self.teacher_mode != "fp8_fast" or self._try_batch_chunks(frames)[1]:
             return False
@@ -8473,13 +9271,18 @@ class Stage3TrainAccelBridge(g62.CausalEndpointStage3Bridge):
     @torch.no_grad()
     @_lease_locked
     @_preserve_teacher_diagnostics
-    def _cached_rollout_targets(self, frames, prompt, objects, pins):
+    def _cached_rollout_targets(self, frames, prompt, objects, pins, *, warmup=False):
         """Release the per-step RGB cache before allocating student activations."""
         chunks = self._batch_chunks(frames)
         size = frames.size(-1)
         fp8 = self._rollout_fp8(frames)
         if not fp8:
             return [self._window_targets(frames, prompt, objects, i*16) for i in range(chunks)]
+        if self.teacher_rollout_engine == "g83a":
+            provider = self._g83a_provider(frames, prompt)
+            if provider is not None:
+                with torch.cuda.device(frames.device):
+                    return self._g83a_targets(frames, prompt, pins, provider, warmup or pins is not None)
         stages = g63a._MODES["fp8_fast"]
         if pins is None:
             # The G29 consumer runs only during capture. Eager registration
@@ -8781,7 +9584,7 @@ class Stage3TrainAccelBridge(g62.CausalEndpointStage3Bridge):
             if fp8 and pins is None:
                 # Permanent SDPA scales, G29 DFT tables, cuFFT 2D plans, and
                 # TC-FFT cubin must be ready on the owner stream before capture
-                # (warmup skips G29 "fft" to avoid unused _EVAL_KF_TC_SIDE rows).
+                # (legacy warmup skips G29, G83-A also exercises it eagerly).
                 providers = g63a._providers()
                 providers.cudnn_fp8_sdpa_probe._get_const_scalars(frames.device)
                 if frames.size(-1) == 1024:
@@ -8791,8 +9594,22 @@ class Stage3TrainAccelBridge(g62.CausalEndpointStage3Bridge):
             active_pool = None if (parallel and not stream.object_streams) else pool
             if online:
                 self._teacher_index_tensors(chunks, frames.device)
+            # Pack and pre-quantize static MXFP8 weights outside the shared
+            # warmup pool, then run warmup targets inside active_pool so teacher
+            # and student share one pool (zero default-pool stacking at K=3).
+            g83a_resident = False
+            if (fp8 and self.teacher_rollout_engine == "g83a" and pool is not None):
+                prov = self._g83a_provider(frames, prompt)
+                if prov is not None:
+                    g83a_resident = True
+                    if self._current.g83a is None:
+                        with torch.cuda.device(frames.device):
+                            self._current.g83a = _G83ATeacherResource(
+                                self.teacher, frames, prompt.size(1), self.teacher_window,
+                                self.teacher_window_policy, prov)
             with self._student_pool(active_pool):
-                cached = self._cached_rollout_targets(frames, prompt, objects, pins) if fp8 else precomputed
+                cached = self._cached_rollout_targets(
+                    frames, prompt, objects, pins, warmup=g83a_resident) if fp8 else precomputed
                 for i in range(chunks):
                     chunk = batch.chunk(i)
                     targets = ()
@@ -9083,6 +9900,15 @@ class Stage3TrainAccelBridge(g62.CausalEndpointStage3Bridge):
                      hard_only, self.absent_mask_kl_weight > 0):
             status = (status << 1) | int(flag)
             cold = (cold << 1) | int(flag)
+        if self.teacher_rollout_engine == "g83a":
+            # Reserve high bits in the same MAX packet so every rank agrees
+            # on the recipe and active accelerated layout before capture.
+            recipe = 1 + int(self.teacher_hflip_tta)
+            if key is not None and key[-2] is not None:
+                window, policy, k, size = key[-2][-4:]
+                recipe += 2 + 4 * (k - 2) + 8 * (size == 1024) + 16 * (window == 24) + 32 * (policy == "spread_v2")
+            status |= recipe << 23
+            cold |= recipe << 23
         # A sum can equal one rank's expectation even with divergent peers.
         # MAX prioritizes invalid input (2) over retirement (1) and replay (0).
         local = torch.full((), status, dtype=torch.int32, device=device)
@@ -9423,7 +10249,7 @@ class Stage3TrainAccelBridge(g62.CausalEndpointStage3Bridge):
         return (tuple((x.device, x.dtype, x.shape, x.stride()) if _is_tensor(x) else x for x in batch),
                 self.hard_gt_only, self.unlabeled_kd_gate, self.absent_mask_kl_weight,
                 self.distractor_compete_weight, self.teacher_window, self.teacher_mode,
-                self.teacher_window_policy,
+                self.teacher_window_policy, self.teacher_rollout_engine, self.teacher_hflip_tta,
                 None if self._rollout_controller is None else tuple(sorted(self._rollout_controller.items())),
                 self._batch_chunks(batch.frames), self.use_fp8_staircase,
                 self.gdn2_l5_soft_occ_freeze, self.qm_absent_null_sink,
@@ -9433,10 +10259,12 @@ class Stage3TrainAccelBridge(g62.CausalEndpointStage3Bridge):
                 buffers(self.writer_aux.named_buffers(remove_duplicate=False)),
                 tuple((name, parameter_key(p))
                       for name, p in self.trainable.named_parameters(remove_duplicate=False)),
-                modules)
+                self._g83a_signature(batch), modules)
 
     def _warmup_caches(self):
-        for root in (self.trainable, self.teacher):
+        roots = ((self.trainable, self.teacher) if self._current.g83a is None or self._current.g83a.model is None
+                 else (self.trainable, self.teacher, self._current.g83a.model))
+        for root in roots:
             for module in root.modules():
                 for name, cache in vars(module).items():
                     if ("rope" in name or "cache" in name) and id(dict) in _mro_ids(cache):
@@ -9581,6 +10409,14 @@ class Stage3TrainAccelBridge(g62.CausalEndpointStage3Bridge):
                 self._in_update = False
 
     def _update_on_stream(self, opt, batch, reference):
+        try:
+            return self._run_update_on_stream(opt, batch, reference)
+        except BaseException:
+            if self._current.g83a is not None:
+                self._retire_plans((self._current,))
+            raise
+
+    def _run_update_on_stream(self, opt, batch, reference):
         chunks = self._batch_chunks(getattr(batch, "frames", None))
         warmup = _ddp_warmup_steps(chunks) if isinstance(self.student, DDP) else _SINGLE_WARMUP
         if self._warm < warmup:
@@ -10659,6 +11495,7 @@ def install_g65_stage3_train_accel(teacher, student, *, teacher_mode="bf16_exact
                                   gdn2_l5_occ_freeze_lr_scale: float | None = None,
                                   rollout_controller: Mapping[str, Any] | None = None,
                                   teacher_window_policy: str = "recent",
+                                  teacher_rollout_engine: str = "legacy",
                                   u1_ref_hw: tuple[int, int] | None = None, scale_norm_dustbin: bool | None = None,
                                   dustbin_ref_tokens: int | None = None,
                                   max_graph_shapes: int = 2, ddp_runtime_logging_sample_rate: int = 100,
@@ -10671,6 +11508,7 @@ def install_g65_stage3_train_accel(teacher, student, *, teacher_mode="bf16_exact
         _check_lease_transition(_raw(student))
     return Stage3TrainAccelBridge(teacher, student, teacher_mode=teacher_mode, rollout_chunks=rollout_chunks,
                                   teacher_hflip_tta=teacher_hflip_tta,
+                                  teacher_rollout_engine=teacher_rollout_engine,
                                   u1_ref_hw=u1_ref_hw, scale_norm_dustbin=scale_norm_dustbin,
                                   dustbin_ref_tokens=dustbin_ref_tokens,
                                   gdn2_l5_soft_occ_freeze=gdn2_l5_soft_occ_freeze,
@@ -10776,10 +11614,12 @@ def build_g65_stage3_train_accel_bridge(teacher=None, student=None, *, checkpoin
                                        gdn2_l5_occ_freeze_lr_scale: float | None = None,
                                        rollout_controller: Mapping[str, Any] | None = None,
                                        teacher_window_policy: str = "recent",
+                                       teacher_rollout_engine: str = "legacy",
                                        u1_ref_hw: tuple[int, int] | None = None, scale_norm_dustbin: bool | None = None,
                                        dustbin_ref_tokens: int | None = None,
                                        **options):
     rollout_chunks = _normalize_rollout_chunks(rollout_chunks)
+    _teacher_rollout_engine(teacher_rollout_engine)
     if (teacher is None) == (checkpoint is None):
         raise ValueError("provide exactly one teacher or checkpoint")
     if teacher is None:
@@ -10791,6 +11631,7 @@ def build_g65_stage3_train_accel_bridge(teacher=None, student=None, *, checkpoin
         student = _student(next(teacher.parameters()).device, size)
     return install_g65_stage3_train_accel(teacher, student, teacher_mode=teacher_mode,
                                           teacher_hflip_tta=teacher_hflip_tta,
+                                          teacher_rollout_engine=teacher_rollout_engine,
                                           u1_ref_hw=u1_ref_hw, scale_norm_dustbin=scale_norm_dustbin,
                                           dustbin_ref_tokens=dustbin_ref_tokens,
                                           rollout_chunks=rollout_chunks, gdn2_l5_soft_occ_freeze=gdn2_l5_soft_occ_freeze,
@@ -11693,21 +12534,28 @@ def _benchmark_distractors(truth, rank):
 def _rollout_benchmark(teacher, warmup, iters, student_ckpt, hard_gt_only, distributed, options):
     # Do not certify rollout kernels from an earlier benchmark in this process.
     _PTX.clear()
-    chunks = options.get("rollout_chunks", 1)
+    g83a = options.get("teacher_rollout_engine") == "g83a"
+    if g83a:
+        geometries = [(size, 1, chunks, k) for size, chunks in ((512, 3), (1024, 4)) for k in (2, 3)]
+    else:
+        geometries = [(size, mbs, options.get("rollout_chunks", 1), 2) for size, mbs in ((512, 2), (1024, 1))]
     device = next(teacher.parameters()).device
     rank = dist.get_rank() if distributed else 0
     cases = {}
-    for size, mbs in ((512, 2), (1024, 1)):
+    for size, mbs, chunks, objects in geometries:
+        settings = dict(options, rollout_chunks=chunks) if g83a else options
         gc.collect()
         torch.cuda.empty_cache()
         torch.cuda.reset_peak_memory_stats(device)
-        with _make(teacher, size, "bf16_exact", distributed, student_ckpt=student_ckpt,
-                   hard_gt_only=hard_gt_only, **options) as bridge:
+        with _make(teacher, size, "fp8_fast" if g83a else "bf16_exact", distributed, student_ckpt=student_ckpt,
+                   hard_gt_only=hard_gt_only, **settings) as bridge:
             opt = bridge.make_optimizer()
             times, metrics = [], []
             grad_sync_max_abs = 0.
             for i in range(warmup + iters):
-                clips = [g62.procedural_batch(mbs, size, 2, seed=_SEED+1000*rank+i*chunks+j,
+                if g83a and i == warmup:
+                    warmup_steps = _materialize_stats(bridge.stats).get("g83a_rollout_steps", 0)
+                clips = [g62.procedural_batch(mbs, size, objects, seed=_SEED+1000*rank+i*chunks+j,
                                               device=device) for j in range(chunks)]
                 x, y = (torch.cat([row[n] for row in clips], 1) for n in (0, 2))
                 distractor = _benchmark_distractors(y, rank) if bridge.distractor_compete_weight else None
@@ -11725,12 +12573,28 @@ def _rollout_benchmark(teacher, warmup, iters, student_ckpt, hard_gt_only, distr
                     grad_sync_max_abs = max(grad_sync_max_abs, _grad_sync_max_abs(bridge.trainable))
                 metrics.append(_rollout_metrics(result))
             engines = _materialize_stats(bridge.stats)
-            _check_staircase(engines)
-            row = dict(**_loaded_student(bridge), hw=size, frames=16*chunks, mbs=mbs, objects=2,
+            # Every rank must reach the same collective before rejecting a case.
+            error = None
+            try:
+                _check_staircase(engines)
+            except Exception as exc:
+                error = str(exc)
+            delta = engines.get("g83a_rollout_steps", 0) - warmup_steps if g83a else None
+            checks = _gather((error, delta)) if distributed else [(error, delta)]
+            for peer, (reason, _) in enumerate(checks):
+                if reason is not None:
+                    raise RuntimeError(f"rank {peer}: {reason}")
+            if g83a:
+                timed_steps = [steps for _, steps in checks]
+                if any(steps != iters for steps in timed_steps):
+                    raise RuntimeError(f"expected {iters} timed g83a_rollout_steps per rank, got {timed_steps}")
+            row = dict(**_loaded_student(bridge), hw=size, frames=16*chunks, mbs=mbs, objects=objects,
                        step_ms=times, metrics=metrics, warmup=warmup, iters=iters,
                        ms_per_step=statistics.median(times), peak_vram_gib=torch.cuda.max_memory_allocated()/2**30,
-                       engines=engines, options=options, hard_gt_only=hard_gt_only)
+                       engines=engines, options=settings, hard_gt_only=hard_gt_only)
             key = f"{size}:{16*chunks}"
+            if g83a:
+                key += f":k{objects}"
             if distributed:
                 row.update(sync_max_abs=_sync_max_abs(bridge), grad_sync_max_abs=grad_sync_max_abs,
                            rank=rank, hostname=socket.gethostname(),
@@ -11756,14 +12620,16 @@ def _verify_ddp_config(hashes, hard_gt_only, options, *, warmup, iters):
 def _ddp(rank, port, warmup, iters, *, hard_gt_only=False, student_ckpt=_S2_STUDENT, **options):
     """Run one guarded NCCL worker on each member of the GB300 pair."""
     from datetime import timedelta
-    warmup = max(warmup, _ddp_warmup_steps(options.get("rollout_chunks", 1)) + 1)
+    chunks = 3 if options.get("teacher_rollout_engine") == "g83a" else options.get("rollout_chunks", 1)
+    warmup = max(warmup, _ddp_warmup_steps(chunks) + 1)
     device, _ = _gpu1()
     host, address = _HOSTS[rank]
     if socket.gethostname() != host:
         raise RuntimeError(f"rank {rank} requires {host}")
     with socket.socket() as check:
         check.bind((address, 0))
-    hashes = files_sha256(student_ckpt)
+    hash_options = {"teacher_rollout_engine": "g83a"} if options.get("teacher_rollout_engine") == "g83a" else {}
+    hashes = files_sha256(student_ckpt, **hash_options)
     dist.init_process_group("nccl", rank=rank, world_size=2, device_id=device,
                             init_method=f"tcp://{_HOSTS[0][1]}:{port}", timeout=timedelta(minutes=20))
     try:
@@ -11771,7 +12637,7 @@ def _ddp(rank, port, warmup, iters, *, hard_gt_only=False, student_ckpt=_S2_STUD
         teacher = g62.load_pr2i_frozen_soup_teacher(SOUP7, device)
         if options:
             cases = _rollout_benchmark(teacher, warmup, iters, student_ckpt, hard_gt_only, True, options)
-            if any(h != hashes for h in _gather(files_sha256(student_ckpt))):
+            if any(h != hashes for h in _gather(files_sha256(student_ckpt, **hash_options))):
                 raise RuntimeError("DDP sources changed")
             if (rank == 0 and not hard_gt_only and student_ckpt == _S2_STUDENT
                     and set(options) == {"rollout_chunks"} and options["rollout_chunks"] in (3, 4)):
@@ -11817,7 +12683,7 @@ def _ddp(rank, port, warmup, iters, *, hard_gt_only=False, student_ckpt=_S2_STUD
         dist.destroy_process_group()
 
 
-def files_sha256(student_ckpt=_S2_STUDENT):
+def files_sha256(student_ckpt=_S2_STUDENT, *, teacher_rollout_engine="legacy"):
     _verify()
     hashes = g63b.files_sha256(SOUP7)
     hashes["student_ckpt"] = _student_binding(student_ckpt)["student_ckpt_sha256"]
@@ -11834,6 +12700,9 @@ def files_sha256(student_ckpt=_S2_STUDENT):
     for key, pattern in (("g28a", "g28_flagship_v3_compat*"), ("g29_trunk", "g29_400m*"),
                          ("g25b", "g25_1024_anchorcv*"), ("g31", "g31_pr2b*"), ("g32", "g32_pr2b*")):
         paths[key], = _MODULE.parent.glob(pattern + ".py")
+    if _teacher_rollout_engine(teacher_rollout_engine) == "g83a":
+        paths["g79a"] = _MODULE.with_name("g79a_ws3_selfkd_teacher_accel_sm103.py")
+        paths["grouped_mm"] = _MODULE.with_name("fp8_nvfp4_grouped_mm_sm103.py")
     paths["alf_module"] = _MODULE.parents[1] / "alf_128m/alf_module.py"
     hashes.update({key: _sha(path) for key, path in paths.items()})
     return hashes
@@ -11967,7 +12836,8 @@ def benchmark(*, warmup=3, iters=_MIN_ITERS, hard_gt_only=False, student_ckpt=_S
     if warmup < 3 or iters < 1:
         raise ValueError("three warmups include graph recording, followed by at least one timed step")
     device, name = _gpu1()
-    hashes = files_sha256(student_ckpt)
+    hash_options = {"teacher_rollout_engine": "g83a"} if options.get("teacher_rollout_engine") == "g83a" else {}
+    hashes = files_sha256(student_ckpt, **hash_options)
     teacher = g62.load_pr2i_frozen_soup_teacher(SOUP7, device)
     binding = dict(student_ckpt=str(Path(student_ckpt).resolve()), student_ckpt_sha256=hashes["student_ckpt"])
     if options:
@@ -12095,6 +12965,10 @@ class _StaticRollout:
             if fp8_cap:
                 self.pins.extend(_warm_g29_fft128(bridge.teacher, self.inputs.frames.device))
         bridge._cached_tables(bridge.teacher, self.pins)
+        resource = bridge._current.g83a
+        if resource is not None:
+            bridge._cached_tables(resource.model, self.pins)
+            self.pins.extend(resource.owner.pins.moe_cache.collect_tensors())
         self._pre_pins = len(self.pins)
         before = {k: v for k, v in bridge.stats.items() if type(v) is int}
         try:
@@ -12107,11 +12981,25 @@ class _StaticRollout:
                 self.norm = torch.nn.utils.clip_grad_norm_(parameters, 1.)
                 self.metrics = torch.cat((metrics, self.norm.float().reshape(1)))
             bridge._cached_tables(bridge.teacher, self.pins)
+            if resource is not None:
+                bridge._cached_tables(resource.model, self.pins)
+                resource.owner.finish_graph(resource)
         except BaseException:
+            if resource is not None:
+                torch.cuda.synchronize(resource.device)
+                self.graph = None
+                bridge._current.g83a = None
+                bridge._current.warm = 0
             # Release capture-owned G29 side entries and filter dicts before
             # traceback frames can retain them or delay weakref eviction.
-            _release_rollout_pins(self.pins, self._pre_pins)
+            bridge._g29_drain_pending = True
+            try:
+                if resource is not None:
+                    resource.close(synced=True)
+            finally:
+                _release_rollout_pins(self.pins, self._pre_pins)
             _collect_rollout_filters(drain=True)
+            bridge._g29_drain_pending = False
             raise
         self.grads = [(p, p.grad) for p in parameters]
         self.counts = {key: value-before.get(key, 0) for key, value in bridge.stats.items()
@@ -12444,7 +13332,7 @@ def validate_report():
 _CALIBRATION_DEFAULTS = dict(absent_mask_kl_weight=0., distractor_compete_weight=0.,
                              q4_occ_weight=None, q4_empty_max_logit_weight=None,
                              q4_joint_empty_weight=None, q4_occ_pos_weight=None, q4_empty_topk_pixels=None)
-_ROLLOUT_DEFAULTS = dict(rollout_chunks=1, teacher_window=16, teacher_hflip_tta=False,
+_ROLLOUT_DEFAULTS = dict(teacher_rollout_engine="legacy", rollout_chunks=1, teacher_window=16, teacher_hflip_tta=False,
                          rollout_controller=None, teacher_window_policy="recent", gdn2_l5_occ_freeze_lr_scale=None,
                          gdn2_l5_soft_occ_freeze=None, qm_absent_null_sink=None,
                          gdn2_l5_occ_freeze_init_bias=None, qm_absent_null_sink_lr_scale=None)
@@ -12459,6 +13347,7 @@ def _rollout_arguments(parser):
         parser.add_argument(*flags, dest=name, type=int if name == "q4_empty_topk_pixels" else float, default=default)
     parser.add_argument("--rollout-chunks", type=int, choices=(1, 3, 4), default=1)
     parser.add_argument("--teacher-window", type=int, choices=(16, 24), default=16)
+    parser.add_argument("--teacher-rollout-engine", choices=("legacy", "g83a"), default="legacy")
     parser.add_argument("--teacher-window-policy", choices=("recent", "spread_v2"), default="recent")
     parser.add_argument("--rollout-controller", type=json.loads, help="JSON object of G28 rollout overrides")
     parser.add_argument("--gdn2-l5-occ-freeze-lr-scale", type=float)

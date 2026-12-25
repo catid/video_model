@@ -11,6 +11,8 @@ bf16_hyena for accelerated Hyena transforms with BF16 attention, or
 fp8_fast to also use FP8 SDPA. Both opt-in modes can change predictions.
 Use with a fixed eval model and a single inference stream. Use
 lease.swap_weights_inplace between videos for compatible checkpoints.
+Patched video calls and weight swaps exclude each other across all models.
+Validated swaps clear all live Belady stem caches.
 Graphs share a bounded cache within the lease. Prefixes and overflow use
 the same kernels eagerly. Replays return owned outputs.
 PR-2K owns the device frame ring and per-video cache if attached. Without
@@ -105,19 +107,25 @@ def verify_pr2i_hashes(pin=None, *, allow_live_repo=True):
     hashes["eval_vos_streaming"] = _sha(ev)
     if ev.is_symlink() or tree.hexdigest() != _TREE or hashes["eval_vos_streaming"] != _EVAL:
         raise RuntimeError(f"PR-2K b920b5e SHA-256 mismatch at {src}")
-    for name, mod in tuple(sys.modules.items()):
+    # Check only the pinned modules and the evaluator's two import paths.
+    for key in hashes:
+        if not key.startswith("second_opt."):
+            continue
+        name = key.removesuffix(".__init__")
+        mod = sys.modules.get(name)
         if mod is None:
             continue
-        if name == "second_opt" or name.startswith("second_opt."):
-            path = Path(mod.__file__).resolve()
-            expected = src.joinpath(*name.split("."))
-            package = hasattr(mod, "__path__")
-            expected_file = expected / "__init__.py" if package else expected.with_suffix(".py")
-            if (path != expected_file or mod.__name__ != name
-                    or getattr(mod.__spec__, "origin", None) != str(expected_file)
-                    or (package and [Path(p).resolve() for p in mod.__path__] != [expected])):
-                raise RuntimeError(f"mixed sources for {name} at {path}")
-        if name.split(".")[-1] == "eval_vos_streaming" and Path(mod.__file__).resolve() != ev:
+        path = Path(mod.__file__).resolve()
+        expected = src.joinpath(*name.split("."))
+        package = key.endswith(".__init__")
+        expected_file = expected / "__init__.py" if package else expected.with_suffix(".py")
+        if (path != expected_file or mod.__name__ != name
+                or getattr(mod.__spec__, "origin", None) != str(expected_file)
+                or (package and [Path(p).resolve() for p in mod.__path__] != [expected])):
+            raise RuntimeError(f"mixed sources for {name} at {path}")
+    for name in ("results_vos.eval_vos_streaming", "eval_vos_streaming"):
+        mod = sys.modules.get(name)
+        if mod is not None and Path(mod.__file__).resolve() != ev:
             raise RuntimeError("mixed streaming evaluator")
     return hashes
 
@@ -126,7 +134,9 @@ def files_sha256():
     hashes = verify_pr2i_hashes()
     tests = _MODULE.parent / "tests" / ("test_" + _MODULE.name)
     g71c = _MODULE.parent / "g71c_teacher_g1_objbank_ic2_sm103.py"
-    hashes.update(module=_sha(_MODULE), tests=_sha(tests), g71c=_sha(g71c), soup7=_sha(SOUP7))
+    runner = _MODULE.with_name("run_g63a_eval_vos_streaming.py")
+    hashes.update(module=_sha(_MODULE), tests=_sha(tests), g71c=_sha(g71c), soup7=_sha(SOUP7),
+                  runner=_sha(runner), runner_tests=_sha(tests.with_name("test_" + runner.name)))
     hashes.update({k: _sha(v) for k, v in _PROVIDERS.items()})
     hashes["davis_manifest"] = _sha(_MANIFEST)
     hashes.update({f"{_CLIP}/{path.name}": _sha(path) for path in _clip_paths()[1]})
@@ -635,6 +645,7 @@ _MODES = {
     "fp8_fast": {"g26", "fft", "sdpa"},
 }
 _GRAPH_CAP = 4
+_AUTO_VRAM = object()
 _RESOLUTION_COUNTERS = ("captures", "replays", "graph_hits", "eager_fallback_calls", "objbank_suffix_calls",
                         "g29_fft", "g28c_fft", "fp8_sdpa", "g26_qkv")
 # Registry transitions may take the metadata lock, never the execution lock.
@@ -917,7 +928,7 @@ def _engines(model, size, stages, pins, counts, *, eager_cache=None, spatial=Non
             native = hyena_nd.nvsubq_eval_fftconv2d_btchw
 
             def tc_fft(x, bundle):
-                if threading.get_ident() == tid:
+                if threading.get_ident() == tid and g29._hyena_caller_in_scope():
                     side = g29._lookup_eval_kf_side(bundle[0])
                     if side is not None and side[2] == 128 and side[3] == torch.cuda.current_stream().cuda_stream:
                         # The same stream builds, captures and consumes the
@@ -1243,13 +1254,59 @@ def _pin_runtime_caches(model, pins):
             pin(module, names)
 
 
+_STRICT_SIDES = (640, 768, 1024, 1152)
+_TRIPLET = ("f4_rgb", "x_rgb", "phi_in_n")
+
+
+def _graph_key(call, attached, inputs):
+    return call, attached, tuple((k, t.shape, t.stride(), t.dtype) for k, t in sorted(inputs.items()))
+
+
+def _call_policy(model, n, diag=False, update=False, frontier=None, meta=(), suffix=False):
+    from second_opt.vos import object_bank_v1 as bank
+
+    return _Call(n, diag, update, frontier, tuple(meta), objbank_suffix=suffix,
+                 carry_suppressed=bank.is_checkpoint_or_aux_replay_active(),
+                 ic2_causal_proto=getattr(getattr(model.decoder, "iter_corr", None),
+                                          "ic2_causal_proto", False))
+
+
+def _validate_640_filters(refresh, model, t):
+    # These are the only representations _build_filter can regenerate in place.
+    expected = {b.mixer for b in model.blocks if b.kind == "H"}
+    if (model.config.patch_size != 16 or not expected or refresh.exact or refresh.g28c or refresh.g29
+            or {mx for mx, _, _ in refresh.filters} != expected):
+        raise RuntimeError("unverified 640 Hyena capture")
+    for _, key, value in refresh.filters:
+        if key[1:4] != (t, 40, 40):
+            raise RuntimeError("unexpected 640 Hyena grid")
+        if key[0] == "3d" and len(value) == 4 and isinstance(value[0], torch.Tensor):
+            continue
+        if key[0] == "2d1d" and len(value) == 3 and all(isinstance(v, torch.Tensor) for v in value[:2]):
+            spec = value[2]
+            if spec is None or (spec and (
+                    (spec[0] == "nvsubq_kf" and len(spec) == 3 and spec[1] == key[7])
+                    or (spec[0] == "toep_w10" and len(spec) == 4)) and any(True for _ in _leaves(spec))):
+                continue
+        raise RuntimeError("unsupported captured 640 Hyena spectrum")
+
+
+class _StaleGraphInputs(RuntimeError):
+    pass
+
+
+def _input_storage(t):
+    return (id(t), t.data_ptr(), t.storage_offset(), tuple(t.shape), t.stride(), t.dtype, t.device,
+            t.is_neg(), t.is_conj(), t._is_view(), any(step < 0 for step in t.stride()))
+
+
 class _Replay:
     """One immutable model signature and one static view geometry per captured graph."""
 
     def __init__(self, state, inputs, call, attached):
         self.pins = []
         self.refresh = _RefreshPlan()
-        self.inputs = {k: t.clone() for k, t in inputs.items()}
+        self._capture_inputs(inputs)
         self.graph = torch.cuda.CUDAGraph()
         self.stream = state.capture_stream
         model = state.model
@@ -1301,6 +1358,8 @@ class _Replay:
             finally:
                 state.capturing = False
             _pin_runtime_caches(model, self.pins)
+        if size == 640:
+            _validate_640_filters(self.refresh, model, inputs["rgb"].size(1))
         self.calls = dict(calls)
         patch_size = model.config.patch_size
         thw = (inputs["rgb"].size(1), size // patch_size, size // patch_size)
@@ -1310,8 +1369,22 @@ class _Replay:
             if stage in state.stages and key and self.calls.get(key, 0) != expected:
                 raise RuntimeError(f"expected {expected} {key} calls, got {self.calls}")
 
-    def replay(self, inputs):
+    def _capture_inputs(self, inputs):
+        self.inputs = {k: t.clone() for k, t in inputs.items()}
+        # Hold the originals even if a dictionary entry is later replaced.
+        self._captured = {k: (t, _input_storage(t)) for k, t in self.inputs.items()}
+
+    def _check_inputs(self):
+        if (self.inputs.keys() != self._captured.keys()
+                or any(self.inputs[k] is not original or _input_storage(original) != descriptor
+                       for k, (original, descriptor) in self._captured.items())):
+            raise _StaleGraphInputs("captured graph input storage changed")
+
+    def replay(self, inputs, *, staged=False):
+        self._check_inputs()
         for key, value in inputs.items():
+            if staged and value is self.inputs[key] and key in (*_TRIPLET, "f2_rgb"):
+                continue
             self.inputs[key].copy_(value)
         self.graph.replay()
         # PR-2K returns owned tensors. Neither view fusion nor a later replay
@@ -1476,56 +1549,418 @@ class _BeladyStem:
         self.consumed.clear()
 
 
-def _per_frame_stem(model):
+_BELADY_ENCODERS = {}
+_BELADY_LOCK = threading.RLock()
+_BELADY_CACHES = weakref.WeakSet()
+
+
+def _per_frame_stem(model, threads):
     """Make a cache miss independent of which other frames were evicted."""
     native = model.encode_rgb_stem_2d
 
-    @wraps(native)
     def encode(frames_rgb, *, include_f2=True):
         # PR-2K recursively expands a single CPU frame to a stride-zero pair
         # to select oneDNN's batched algorithm. Leave that internal call intact.
-        if (model.training or torch.is_grad_enabled() or torch.compiler.is_compiling()
-                or frames_rgb.shape[1] != 1 or frames_rgb.size(0) <= 1
+        if (model.training or torch.is_grad_enabled() or frames_rgb.shape[1] != 1 or frames_rgb.size(0) <= 1
                 or (frames_rgb.device.type == "cpu" and frames_rgb.stride(0) == 0)):
             return native(frames_rgb, include_f2=include_f2)
         rows = [native(frame, include_f2=include_f2) for frame in frames_rgb.split(1)]
         return {name: torch.cat([row[name] for row in rows]) for name in rows[0]}
 
-    encode._g63a_per_frame = True
-    return patch.object(model, "encode_rgb_stem_2d", encode)
+    @wraps(native)
+    def dispatch(*args, **kwargs):
+        if torch.compiler.is_compiling():
+            return native(*args, **kwargs)
+        with _BELADY_LOCK:
+            active = threading.get_ident() in threads
+        return (encode if active else native)(*args, **kwargs)
+
+    return patch.object(model, "encode_rgb_stem_2d", dispatch)
+
+
+@contextmanager
+def _belady_encoder(model):
+    """Share one patch per model while counting overlapping scopes per thread."""
+    key, thread = id(model), threading.get_ident()
+    with _BELADY_LOCK:
+        if key not in _BELADY_ENCODERS:
+            threads = Counter()
+            stack = ExitStack()
+            stack.enter_context(_per_frame_stem(model, threads))
+            _BELADY_ENCODERS[key] = threads, stack
+        threads, stack = _BELADY_ENCODERS[key]
+        threads[thread] += 1
+    try:
+        yield
+    finally:
+        with _BELADY_LOCK:
+            threads[thread] -= 1
+            if not threads[thread]:
+                del threads[thread]
+            if not threads:
+                del _BELADY_ENCODERS[key]
+                stack.close()
 
 
 @contextmanager
 def belady_stem_cache(ev):
     """Upgrade new spread-v2 caches with the cap=inf parity contract."""
-    runner = ev._StreamingVideoRunner
-    ensure = runner._ensure_video_caches_for_adapter
-
     class Cache(_BeladyStem, ev._VideoRGBStemCache):
         pass
 
-    @wraps(ensure)
-    def create(video, ad):
-        new = video._stem_cache is None
-        ensure(video, ad)
+    registered = set()
+
+    def upgrade(video, ad):
         cache = video._stem_cache
-        if (new and cache is not None and ad.cfg.mem_policy == "spread"
+        if (cache is not None and ad.cfg.mem_policy == "spread"
                 and ad.cfg.stream_spread_v2 and video.replay_mem_map is None):
-            encode = getattr(getattr(ad, "model", None), "encode_rgb_stem_2d", None)
-            if encode is not None and not getattr(encode, "_g63a_per_frame", False):
-                stack.enter_context(_per_frame_stem(ad.model))
+            model = getattr(ad, "model", None)
+            if id(model) not in registered and getattr(model, "encode_rgb_stem_2d", None) is not None:
+                stack.enter_context(_belady_encoder(model))
+                registered.add(id(model))
             # Pinned indices are a set, but several objects can share a prompt.
             prompts = video.prompt_idx_by_oid.values() if hasattr(video, "prompt_idx_by_oid") else cache.pinned
             uses = _spread_uses(ev._evenly_spread_indices, video.n_frames, prompts,
                                 ad.cfg.window_size, video.chunk_n)
             video._stem_cache = Cache(capacity=cache.capacity, pinned_indices=cache.pinned, uses=uses)
             with _INSTALL_LOCK:
-                for state in _LIVE_STATES:
-                    if state.model is getattr(ad, "model", None):
-                        state.belady_caches.add(video._stem_cache)
+                _BELADY_CACHES.add(video._stem_cache)
 
-    with ExitStack() as stack, patch.object(runner, "_ensure_video_caches_for_adapter", create):
+    with ExitStack() as stack, _video_registration(ev, belady=upgrade):
         yield
+
+
+def _safe_root_hooks(model):
+    from second_opt.vos.pre_mem_vis import vis_pre_model_output_hook
+
+    hooks = model._forward_hooks
+    return (not model._forward_pre_hooks and not model._backward_hooks and not model._backward_pre_hooks
+            and (not hooks or (len(hooks) == 1 and next(iter(hooks.values())) is vis_pre_model_output_hook)))
+
+
+def _shared_stem_rows(state, frames, view, caches, ids):
+    """Pinned evaluator lines 2796-2858. Preserve the ordered miss batch and every LRU touch."""
+    misses, protected, queries = {}, defaultdict(set), set()
+    for bi, (cache, fids) in enumerate(zip(caches, ids)):
+        queries.add((cache, fids[-1]))
+        for pos, fi in enumerate(fids):
+            protected[cache].add(fi)
+            if not cache.has_frame(view, fi) and (cache, fi) not in misses:
+                misses[cache, fi] = frames[bi, pos]
+    if misses:
+        batch = torch.stack(list(misses.values())).unsqueeze(1)
+        enc = state.model.encode_rgb_stem_2d(batch, include_f2=any(key in queries for key in misses))
+        for mi, (cache, fi) in enumerate(misses):
+            cache.put_triplet(view, fi, *(enc[k][mi, 0] for k in _TRIPLET), protected=protected[cache])
+            if enc.get("f2_rgb") is not None and (cache, fi) in queries:
+                cache.put_f2(view, fi, enc["f2_rgb"][mi, 0])
+
+    # Keep all referenced tensors alive. The memo is local to this view,
+    # generation and call. Copies into separate B rows never alias the LRU.
+    rows = {k: [] for k in (*_TRIPLET, "f2_rgb")}
+    seen, seen_f2 = {}, {}
+    for bi, (cache, fids) in enumerate(zip(caches, ids)):
+        trips = [cache.get_triplet(view, fi) for fi in fids]
+        src = seen.setdefault((cache, fids, tuple(map(id, trips))), bi)
+        for k, items in zip(_TRIPLET, zip(*trips)):
+            rows[k].append((src, items))
+        if "f2_rgb" in rows:
+            f2 = cache.get_f2(view, fids[-1])
+            if f2 is None:
+                del rows["f2_rgb"]
+            else:
+                i = seen_f2.setdefault((cache, fids[-1], id(f2)), bi)
+                rows["f2_rgb"].append((i, (f2,)))
+    with state.lock:
+        key = f"{view}/{frames.size(-1)}/{len(misses)}"
+        state.miss_batches[key] = state.miss_batches.get(key, 0) + 1
+    state._record(frames, stem_rows=len(ids), stem_misses=len(misses),
+                  stem_row_assembly_reuses=len(ids) - len(seen))
+    return rows
+
+
+def _pack_rows(rows, dest=None):
+    result = {}
+    for k, group in rows.items():
+        if dest is None:
+            packed = []
+            for i, (src, items) in enumerate(group):
+                packed.append(torch.stack(items) if i == src else packed[src])
+            result[k] = torch.stack(packed)
+        else:
+            for i, (src, items) in enumerate(group):
+                if i == src:
+                    torch.stack(items, out=dest[k][i])
+                else:
+                    dest[k][i].copy_(dest[k][src])
+            result[k] = dest[k]
+    return result
+
+
+def _stage_candidate(state, frames, prompt, rows):
+    """Validate all dense stack descriptors and storage before the first write."""
+    if ("f2_rgb" not in rows or not state.graphs or frames.size(1) != state.window
+            or state._signature(frames.device) != state.graph_signature
+            or not state.refs or not _safe_root_hooks(state.model)
+            or _has_hooks(state.model, children_only=True, check_training=True)):
+        return None
+    descriptors = dict(rgb=frames, prompt=prompt)
+    sources = {frames.untyped_storage().data_ptr(), prompt.untyped_storage().data_ptr()}
+    for name, group in rows.items():
+        sample = group[0][1][0]
+        for _, items in group:
+            for item in items:
+                if (type(item) is not torch.Tensor or item.shape != sample.shape
+                        or item.device != frames.device or item.dtype != sample.dtype
+                        or item.layout != torch.strided or item.dtype not in (torch.bfloat16, torch.float32)):
+                    return None
+                sources.add(item.untyped_storage().data_ptr())
+        descriptors[name] = torch.empty((len(group), len(group[0][1]), *sample.shape),
+                                        device="meta", dtype=sample.dtype)
+    call = _call_policy(state.model, 1)
+    key = _graph_key(call, True, descriptors)
+    plan = state.graphs.get(key)
+    if plan is None:
+        return None
+    try:
+        plan._check_inputs()
+    except _StaleGraphInputs:
+        state._retire_stale_inputs()
+        return None
+    if (_graph_key(call, True, plan.inputs) != key
+            or not state._strict_target(frames, 1, plan.inputs)):
+        return None
+    for dst in plan.inputs.values():
+        ptr = dst.untyped_storage().data_ptr()
+        if not ptr or ptr in sources or dst.device != frames.device:
+            return None
+        sources.add(ptr)
+    return SimpleNamespace(owner=state, generation=state.generation, plan=plan, key=key,
+                           rgb=frames, prompt=prompt, used=False, slot=None)
+
+
+def _shared_forward(state, frames, prompt, rows):
+    local = state._lifetime.local
+    candidate = _stage_candidate(state, frames, prompt, rows) if state.strict_graphs else None
+    try:
+        local.borrowing = candidate is not None
+        payload = _pack_rows(rows, candidate.plan.inputs if candidate else None)
+        if candidate:
+            candidate.payload = payload
+            local.ticket = candidate
+        return state.model(frames, prompt, return_aux=False, query_only_last_n=1, cached_rgb_stem=payload)
+    finally:
+        local.ticket = None
+        local.borrowing = False
+        if state.strict_graphs and not (candidate and candidate.used):
+            state._record(frames, direct_graph_stage_fallbacks=1)
+
+
+def _shared_eligible(ev, state, ad, frames, prompt, view, adapters, ids, opts):
+    from gb300_speedup_lab.walnut_h4k4_lab import g71c_teacher_g1_objbank_ic2_sm103 as g71c
+
+    if (not state.refs or state._lifetime.owner is not state or not state.share_video_stem
+            or state.model.forward is not state._lifetime.model_wrapper
+            or state.model._call_impl is not state._lifetime.call_wrapper
+            or getattr(state.model, "_compiled_call_impl", None) is not None
+            or ad.cfg.window_size != state.window or ad.device.type != frames.device.type
+            or not _cuda_eval(frames) or not _stateless(state.model) or not state.eligible()
+            or not _safe_root_hooks(state.model) or _has_hooks(state.model, children_only=True, check_training=True)
+            or frames.ndim != 5 or frames.dtype != torch.float32 or prompt.dtype != torch.float32
+            or prompt.device != frames.device or not frames.is_contiguous() or not prompt.is_contiguous()
+            or view not in ("512", "512_hflip", "640", "640_hflip")
+            or opts.get("diag_out") is not None or opts.get("slice_to_n_new") is not True
+            or type(opts.get("n_new", 1)) is not int or opts.get("n_new", 1) != 1
+            or set(opts) - {"view_key", "adapters", "n_new", "slice_to_n_new", "window_frame_ids_batch", "diag_out"}):
+        return False
+    b, t, c, h, w = frames.shape
+    return (b > 0 and 1 < t <= state.window and c == 3 and h == w
+            and w in (_STRICT_SIDES if state.strict_graphs else _STRICT_SIDES[1:])
+            and (not state.strict_sides or w in state.strict_sides) and prompt.shape == (b, 1, h, w)
+            and adapters is not None and ids is not None and len(adapters) == len(ids) == b
+            and adapters[0] is ad and len(set(map(id, adapters))) == b
+            and all(type(a) is ev.SlidingWindowStreamingAdapter and a.model is ad.model and a.cfg == ad.cfg
+                    and not a._alf_active and not a._objbank_persistent and a._supports_cached_rgb_stem
+                    and a._supports_query_only_last_n and a.cfg.use_query_only_last_n and a.cfg.use_rgb_stem_cache
+                    and not a.cfg.diag_occ_components and type(a._stem_cache) is ev._VideoRGBStemCache for a in adapters)
+            and all(len(row) == t and all(type(i) is int for i in row) for row in ids)
+            and g71c._query_suffix_eligible(state.model, t_frames=t, n_query=1)
+            and state._signature(frames.device) is not None)
+
+
+_VIDEO_DISPATCHERS = {}
+_ACTIVE_DISPATCH_CALLS = set()
+
+
+def _swapping_model_locked(model, span=None):
+    if not (active := [s for s in _LIVE_STATES if s._swap_intervals]):
+        return False
+    if any(s.model is model for s in active):
+        return True
+    span = _model_intervals(model) if span is None else span
+    return any(_intervals_overlap(s._swap_intervals, span) for s in active)
+
+
+class _VideoDispatcher:
+    """Share thread-local evaluator patches and exclude swaps globally while calls run."""
+
+    def __init__(self, ev):
+        self.registrations = {}
+        cls, runner = ev.SlidingWindowStreamingAdapter, ev._StreamingVideoRunner
+        native, ensure = cls._run_model_batch, runner._ensure_video_caches_for_adapter
+        native_tta = cls._forward_windows_tta_batch
+
+        def release_call(call_tok):
+            with _INSTALL_LOCK:
+                _ACTIVE_DISPATCH_CALLS.discard(call_tok)
+
+        def reserve_call(call):
+            # Both sides reserve under _INSTALL_LOCK. Nested calls keep independent
+            # tokens so a swap cannot enter between TTA views or during cache setup.
+            if any(s._swap_intervals for s in _LIVE_STATES):
+                raise RuntimeError("cannot run video evaluation during weight swap")
+            call_tok = object()
+            call.callback(release_call, call_tok)
+            _ACTIVE_DISPATCH_CALLS.add(call_tok)
+
+        @wraps(ensure)
+        def create(video, ad):
+            with ExitStack() as call:
+                with _INSTALL_LOCK:
+                    reserve_call(call)
+                    belady = None
+                    if video._stem_cache is None:
+                        thread = threading.get_ident()
+                        belady = next((upgrade for tid, _, upgrade, _ in reversed(self.registrations.values())
+                                       if tid == thread and upgrade is not None), None)
+                ensure(video, ad)
+                if belady is not None:
+                    belady(video, ad)
+
+        @wraps(native_tta)
+        def tta(ad, *args, **kwargs):
+            with ExitStack() as call:
+                with _INSTALL_LOCK:
+                    reserve_call(call)
+                return native_tta(ad, *args, **kwargs)
+
+        @wraps(native)
+        def run(ad, frames_btchw, prompt_b1hw, **opts):
+            thread = threading.get_ident()
+            with ExitStack() as call:
+                with _INSTALL_LOCK:
+                    reserve_call(call)
+                    state = next((s for tid, s, _, _ in reversed(self.registrations.values())
+                                  if tid == thread and s is not None and s.refs > 0 and ad.model is s.model), None)
+                    if state is not None:
+                        # Admit the entire call, including native fallbacks, before close can retire it.
+                        call.enter_context(state._lifetime.call(state))
+                if state is None:
+                    return native(ad, frames_btchw, prompt_b1hw, **opts)
+                return _video_run(ev, state, native, ad, frames_btchw, prompt_b1hw, opts)
+
+        self._targets = (
+            (cls, "_run_model_batch", native, run),
+            (cls, "_forward_windows_tta_batch", native_tta, tta),
+            (runner, "_ensure_video_caches_for_adapter", ensure, create),
+        )
+
+    def install(self):
+        for owner, name, _, replacement in self._targets:
+            setattr(owner, name, replacement)
+
+    def restore(self):
+        for owner, name, original, replacement in reversed(self._targets):
+            if getattr(owner, name, None) is replacement:
+                setattr(owner, name, original)
+
+
+@contextmanager
+def video_stem_scope(ev, state):
+    """Dispatch this thread's video evaluation while excluding weight swaps.
+
+    As in native PR-2K, the caller's runner owns its ev._VideoRGBStemCache.
+    Create fresh runners after swap_weights_inplace, as the --g63a-ckpt-list
+    loop in run_g63a_eval_vos_streaming.py does for each checkpoint.
+    Like CPython's RLock and ExitStack, scope teardown assumes synchronous
+    Python exception semantics rather than async SIGINT mid-cleanup.
+    """
+    if _sha(Path(ev.__file__)) != _EVAL:
+        raise RuntimeError("unexpected streaming evaluator for video stem sharing")
+    with _video_registration(ev, state=state):
+        yield
+
+
+@contextmanager
+def _video_registration(ev, *, state=None, belady=None):
+    token = object()
+    with _INSTALL_LOCK:
+        reg_span = _model_intervals(state.model) if state is not None else ()
+        if state is not None and _swapping_model_locked(state.model, reg_span):
+            raise RuntimeError("cannot enter video scope during weight swap")
+        dispatcher = _VIDEO_DISPATCHERS.get(ev)
+        created = dispatcher is None
+        if created:
+            dispatcher = _VideoDispatcher(ev)
+        try:
+            if created:
+                dispatcher.install()
+                _VIDEO_DISPATCHERS[ev] = dispatcher
+            dispatcher.registrations[token] = threading.get_ident(), state, belady, reg_span
+        except BaseException:
+            # Roll back before releasing _INSTALL_LOCK so no peer sees abandoned patches.
+            dispatcher.registrations.pop(token, None)
+            if not dispatcher.registrations:
+                dispatcher.restore()
+                if _VIDEO_DISPATCHERS.get(ev) is dispatcher:
+                    del _VIDEO_DISPATCHERS[ev]
+            raise
+    try:
+        yield
+    finally:
+        with _INSTALL_LOCK:
+            dispatcher.registrations.pop(token, None)
+            if not dispatcher.registrations:
+                dispatcher.restore()
+                if _VIDEO_DISPATCHERS.get(ev) is dispatcher:
+                    del _VIDEO_DISPATCHERS[ev]
+
+
+def _video_run(ev, state, native, ad, frames_btchw, prompt_b1hw, opts):
+    unhandled = object()
+    local = state._lifetime.local
+    if (torch.compiler.is_compiling() or getattr(local, "in_view", False)
+            or getattr(local, "diagnostics", None) is not None):
+        return native(ad, frames_btchw, prompt_b1hw, **opts)
+    view = opts.get("view_key", "512")
+    adapters, ids = opts.get("adapters"), opts.get("window_frame_ids_batch")
+    local.in_view, local.view = True, view
+    try:
+        if state.share_video_stem:
+            with state._dispatch_lock, torch.inference_mode(), torch.amp.autocast(
+                    device_type=ad.device.type, dtype=ad._amp_dtype, enabled=ad._use_amp):
+                if _shared_eligible(ev, state, ad, frames_btchw, prompt_b1hw, view, adapters, ids, opts):
+                    rows = _shared_stem_rows(state, frames_btchw, view, [a._stem_cache for a in adapters],
+                                             [tuple(row) for row in ids])
+                    out = _shared_forward(state, frames_btchw, prompt_b1hw, rows)
+                else:
+                    out = unhandled
+            if out is not unhandled:
+                # Same tail and optional fields as PR-2K lines 2878-2892.
+                ml = out["mask_logits"][:, -1:, 0].float()
+                occ = out.get("occ_logits")
+                iou = out.get("pred_iou")
+                if iou is None and isinstance(out.get("mem_quality"), Mapping):
+                    iou = out["mem_quality"].get("pred_iou")
+
+                def tail(x):
+                    return x[:, -1:, 0].float() if x.ndim == 3 else x[:, -1:].float()
+
+                ol = torch.full(ml.shape[:2], 6., device=ml.device, dtype=torch.float32) if occ is None else tail(occ)
+                return ml, ol, tail(iou) if isinstance(iou, torch.Tensor) else None
+        return native(ad, frames_btchw, prompt_b1hw, **opts)
+    finally:
+        local.in_view, local.view = False, "unknown"
 
 
 def _module_dispatch():
@@ -1555,7 +1990,7 @@ class _ModelLifetime:
         self.owner = None
         self.users = 0
         self.patches = ExitStack()
-        self.model_wrapper = self.stem_wrapper = None
+        self.call_wrapper = self.model_wrapper = self.stem_wrapper = None
         self.suffix_installed = False
         self._corrupt = _corrupt_flag(model)
 
@@ -1638,6 +2073,8 @@ class _ModelLifetime:
             if state is None:
                 state = self.owner
             if state is not None:
+                if state._swap_intervals:
+                    raise RuntimeError("cannot enter model during weight swap")
                 state._inflight_calls += 1
             self.inflight += 1
             if invocation:
@@ -1706,6 +2143,11 @@ class _ModelLifetime:
             if torch.compiler.is_compiling():
                 return call_impl(*args, **kwargs)
             with self.call(invocation=True):
+                ticket = getattr(self.local, "ticket", None)
+                if ticket is not None and ticket.slot is None:
+                    # Claim before any pre-hook. A nested module call gets its
+                    # own slot even when the caller passes identical tensors.
+                    ticket.slot = self.local.diagnostics
                 return call_impl(*args, **kwargs)
 
         @wraps(native)
@@ -1723,7 +2165,7 @@ class _ModelLifetime:
                 return active._evaluate(mod, frames_rgb, prompt_mask, kw)
 
         self.patches.callback(g71c._restore_attr, model, "_call_impl", vars(model).get("_call_impl"), call)
-        model._call_impl = call
+        self.call_wrapper = model._call_impl = call
         self.model_wrapper = MethodType(forward, model)
         self.patches.callback(g71c._restore_attr, model, "forward", None, self.model_wrapper)
         model.forward = self.model_wrapper
@@ -1789,7 +2231,7 @@ class _ModelLifetime:
     def _detach_if_idle(self):
         if not self.users and not self.inflight and self.owner is None:
             self.suffix_installed = False
-            self.model_wrapper = self.stem_wrapper = None
+            self.call_wrapper = self.model_wrapper = self.stem_wrapper = None
             self.patches.close()
             self.diag_modules.clear()
             self.diag_owner = None
@@ -1851,6 +2293,8 @@ def _expert_shadows(model):
 
 
 def _model_intervals(model):
+    if not issubclass(type(model), torch.nn.Module):
+        return ()
     return _weight_intervals((*model.parameters(), *model.buffers(), *_expert_shadows(model)))
 
 
@@ -1995,9 +2439,36 @@ def _swap_pairs(model, state_dict):
     return list(pairs.values())
 
 
+def _validate_strict_options(strict_graphs, share_video_stem, strict_sides):
+    if type(strict_graphs) is not bool or type(share_video_stem) is not bool:
+        raise TypeError("strict_graphs and share_video_stem must be bool")
+    if (type(strict_sides) is not tuple or any(type(s) is not int or s not in _STRICT_SIDES for s in strict_sides)
+            or len(set(strict_sides)) != len(strict_sides)):
+        raise ValueError("strict_sides must be a tuple of distinct supported square sides")
+
+
+def _graph_budget(limit, strict, max_graphs):
+    if limit is not _AUTO_VRAM:
+        return limit
+    if strict:
+        return 144.0 if max_graphs > _GRAPH_CAP else 80.0
+    return 48.0
+
+
 class _RGBWindows:
-    def __init__(self, model, mode="bf16_exact", *, max_graphs=_GRAPH_CAP, max_graph_vram_gib=48.0,
-                 max_graph_batch=2, allow_cuda_graphs="auto", window=24):
+    def __init__(self, model, mode="bf16_exact", *, max_graphs=_GRAPH_CAP, max_graph_vram_gib=_AUTO_VRAM,
+                 max_graph_batch=2, allow_cuda_graphs="auto", window=24,
+                 strict_graphs: bool = False, share_video_stem: bool = False, strict_sides=()):
+        _validate_strict_options(strict_graphs, share_video_stem, strict_sides)
+        self.strict_graphs = strict_graphs and mode == "bf16_exact"
+        self.share_video_stem = share_video_stem and mode == "bf16_exact"
+        self.strict_sides = strict_sides
+        self.admission_frozen = False
+        self.generation = 0
+        self.by_shape = {}
+        self.miss_batches = {}
+        self.graph_ledger = {}
+        self.pool_bytes = 0
         if type(max_graph_batch) is not int or max_graph_batch < 0:
             raise ValueError("max_graph_batch must be a nonnegative int")
         self.max_graph_batch = max_graph_batch
@@ -2012,7 +2483,7 @@ class _RGBWindows:
         self.mode = mode
         self.stages = _MODES[mode].copy()
         self.max_graphs = max_graphs
-        self.max_graph_vram_gib = max_graph_vram_gib
+        self.max_graph_vram_gib = _graph_budget(max_graph_vram_gib, self.strict_graphs, max_graphs)
         self.allow_cuda_graphs = allow_cuda_graphs
         self.window = window
         self.graph_bytes = self.graph_live_bytes = 0
@@ -2028,18 +2499,20 @@ class _RGBWindows:
         self.counters = defaultdict(int, objbank_suffix_calls=0, captures=0, replays=0, graph_hits=0, graph_cap_hits=0,
                                     eager_fallback_calls=0, prefix_skips=0, graph_invalidations=0,
                                     batch_cap_skips=0, graph_oom_fallbacks=0, graph_pressure_evictions=0)
+        if self.share_video_stem:
+            self.counters.update(stem_row_assembly_reuses=0, stem_rows=0, stem_misses=0,
+                                 direct_graph_stages=0, direct_graph_stage_fallbacks=0, direct_graph_bytes=0)
         self.model = model
         self.stem = model.stem
-        self.belady_caches = weakref.WeakSet()
         self.views = []
         self.slots = []
         self.signature = self.weights = None
         self._swap_intervals = ()
+        self.belady_caches = weakref.WeakSet()
         with _INSTALL_LOCK:
             # A swap releases the registry lock before any device work.
-            for other in _LIVE_STATES:
-                if other._swap_intervals and _intervals_overlap(other._swap_intervals, _model_intervals(model)):
-                    raise RuntimeError("another live G63A state is swapping shared weight storage")
+            if _swapping_model_locked(model):
+                raise RuntimeError("another live G63A state is swapping shared weight storage")
             _LIVE_STATES.add(self)
             self._lifetime = _MODEL_LIFETIMES.get(id(model))
             if self._lifetime is None:
@@ -2062,44 +2535,73 @@ class _RGBWindows:
         self.signature = self.weights = None
 
     def swap_weights_inplace(self, state_dict):
-        """Replace a frozen checkpoint between calls, retaining all graph addresses."""
+        """Replace weights between videos while retaining captured graph addresses.
+
+        PR-2K runners own their ev._VideoRGBStemCache objects. Use fresh runners
+        after a swap, as run_g63a_eval_vos_streaming.py --g63a-ckpt-list does.
+        Active video calls exclude swaps even across disjoint models. Only
+        after validation do we invalidate all registered Belady caches, since
+        an encoder can delegate to another model or change storage ownership.
+        """
         # Never wait for a dispatch that may itself be entering a lease API.
         if not self._dispatch_lock.acquire(blocking=False):
             raise RuntimeError("swap during active dispatch")
-        with ExitStack() as stack, torch.inference_mode(False), torch.no_grad():
-            stack.callback(self._dispatch_lock.release)
-            with _INSTALL_LOCK:
-                stack.enter_context(self.lock)
-                intervals = self._reserve_swap()
-            try:
-                self._swap_locked(state_dict, intervals)
-            finally:
-                self._swap_intervals = ()
+        try:
+            # swap_guard sits outside stack so self.lock releases before clear_swap takes _INSTALL_LOCK.
+            with ExitStack() as swap_guard, ExitStack() as stack, torch.inference_mode(False), torch.no_grad():
+                with _INSTALL_LOCK:
+                    stack.enter_context(self.lock)
+                    intervals = self._reserve_swap(swap_guard)
+                pairs, refresh = self._prepare_swap_locked(state_dict, intervals)
+                # Keep the reservation, but release self.lock to preserve registry-first lock order.
+                stack.close()
+                with _INSTALL_LOCK:
+                    stack.enter_context(self.lock)
+                    if self._restored:
+                        raise RuntimeError("cannot swap weights on a retired state")
+                    self.belady_caches = weakref.WeakSet(_BELADY_CACHES)
+                self._swap_locked(pairs, refresh)
+        finally:
+            self._dispatch_lock.release()
 
-    def _reserve_swap(self):
+    def _reserve_swap(self, swap_guard=None):
         if self._restored:
             raise RuntimeError("cannot swap weights on a retired state")
+        if self._swap_intervals:
+            raise RuntimeError("weight swap already in progress")
+        if _ACTIVE_DISPATCH_CALLS:
+            raise RuntimeError("cannot swap during active video evaluation")
         if self._inflight_calls or self._lifetime.inflight or self.capturing:
             raise RuntimeError("cannot swap with active inflight calls")
-        from second_opt.vos.pre_mem_vis import vis_pre_model_output_hook
-
         model = self.model
-        if (model.training or _has_hooks(model, children_only=True, check_training=True)
-                or model._forward_pre_hooks or model._backward_hooks or model._backward_pre_hooks
-                or tuple(model._forward_hooks.values()) not in ((), (vis_pre_model_output_hook,))):
+        if model.training or not _safe_root_hooks(model) or _has_hooks(model, children_only=True, check_training=True):
             raise RuntimeError("swap requires eval mode without user hooks")
         intervals = _validate_swap_destinations(model)
         shadows = _weight_intervals(_expert_shadows(model))
         if _intervals_overlap(intervals, shadows):
             raise RuntimeError("expert shadows overlap weight storage")
         intervals = tuple(sorted((*intervals, *shadows)))
+        # Scopes can outlive their lease and its entry in _LIVE_STATES.
+        for dispatcher in _VIDEO_DISPATCHERS.values():
+            for _, reg_state, _, reg_span in dispatcher.registrations.values():
+                if reg_state is not None and (reg_state.model is model or _intervals_overlap(intervals, reg_span)
+                                              or _intervals_overlap(intervals, _model_intervals(reg_state.model))):
+                    raise RuntimeError("cannot swap during active video evaluation")
         for other in _LIVE_STATES:
             if other is not self and _intervals_overlap(intervals, other._swap_intervals or _model_intervals(other.model)):
                 raise RuntimeError("another live G63A state shares weight storage")
+
+        def clear_swap():
+            with _INSTALL_LOCK:
+                self._swap_intervals = ()
+
+        if swap_guard is not None:
+            swap_guard.callback(clear_swap)
         self._swap_intervals = intervals
         return intervals
 
-    def _swap_locked(self, state_dict, intervals):
+    def _prepare_swap_locked(self, state_dict, intervals):
+        # Validate all weights and captured refresh buffers before the first write.
         model = self.model
         if self.graphs and self.graph_signature != self._signature(self.graph_device):
             raise RuntimeError("captured model signature changed before swap")
@@ -2107,17 +2609,6 @@ class _RGBWindows:
         sources = _weight_intervals(state_dict.values())
         if _intervals_overlap(intervals, sources):
             raise ValueError("source aliases destination weight storage")
-        devices = {dst.device for dst, _ in pairs if dst.is_cuda}
-        if self.graph_device is not None:
-            devices.add(self.graph_device)
-
-        def synchronize():
-            for device in devices:
-                torch.cuda.synchronize(device)
-            if self.capture_stream is not None:
-                self.capture_stream.synchronize()
-
-        synchronize()
         plans = [graph.refresh for graph in self.graphs.values()]
         buffers = {(dst.device, dst.data_ptr()): dst for dst, _ in pairs if dst.numel()}
         plan_dests = []
@@ -2159,10 +2650,24 @@ class _RGBWindows:
 
         if _intervals_overlap(_weight_intervals(buffers.values()), sources):
             raise ValueError("source aliases captured buffer storage")
+        return pairs, (plans, buffers, experts, refresh_experts)
+
+    def _swap_locked(self, pairs, refresh):
+        plans, buffers, experts, refresh_experts = refresh
+        devices = {dst.device for dst, _ in pairs if dst.is_cuda}
+        if self.graph_device is not None:
+            devices.add(self.graph_device)
+
+        def synchronize():
+            for device in devices:
+                torch.cuda.synchronize(device)
+            if self.capture_stream is not None:
+                self.capture_stream.synchronize()
 
         def stream():
             return torch.cuda.stream(self.capture_stream) if self.capture_stream is not None else nullcontext()
 
+        synchronize()
         with stream():
             backups = [(dst, dst.clone()) for dst in buffers.values()]
         flag = self._lifetime._corrupt
@@ -2170,6 +2675,7 @@ class _RGBWindows:
         # Write-ahead quarantine before the first mutation: any interrupt or
         # incomplete rollback stays fail-closed until a verified commit/restore.
         flag.corrupt = True
+        self.generation += 1  # Invalidate call-local staging even on rollback.
         try:
             with stream():
                 for dst, src in pairs:
@@ -2262,6 +2768,8 @@ class _RGBWindows:
             self.counters["graph_invalidations"] += 1
         with self.lock:
             graphs, self.graphs = self.graphs, {}
+            self.graph_ledger.clear()
+            self.pool_bytes = 0
             self.graph_signature = None
             self.capture_stream = self.graph_pool = self.graph_device = None
             self.graph_live_bytes = self.graph_bytes = self.max_captured_batch = 0
@@ -2276,12 +2784,12 @@ class _RGBWindows:
 
     def _clear_weight_caches(self):
         self.clear()
+        for cache in self.belady_caches:
+            _BeladyStem.clear(cache)
         self.eager_filters.clear()
         self.eager_signature = None
         if self.spatial_filters is not None:
             self.spatial_filters.clear()
-        for cache in self.belady_caches:
-            cache.clear()
         for module in self.model.modules():
             if hasattr(module, "_eval_filter_cache"):
                 module._eval_filter_cache.clear()
@@ -2318,11 +2826,19 @@ class _RGBWindows:
             with g29._LOCK:
                 g29._drain_dead_eval_kf_locked()
 
+    def _retire_stale_inputs(self):
+        # Every graph shares a pool. Drain before releasing any captured storage.
+        with self.lock:
+            self.counters["graph_invalidations"] += 1
+        self._reset_graphs()
+
     def _reset_graphs(self):
         if (self.graphs or self.capture_stream is not None) and self.graph_device is not None:
             torch.cuda.synchronize(self.graph_device)
         with self.lock:
             graphs, self.graphs = self.graphs, {}
+            self.graph_ledger.clear()
+            self.pool_bytes = 0
             self.graph_signature = None
             self.capture_stream = self.graph_pool = self.graph_device = None
             self.graph_live_bytes = self.graph_bytes = self.max_captured_batch = 0
@@ -2354,9 +2870,72 @@ class _RGBWindows:
             self.vram_cap_tripped = True
             self.counters[counter_key] += 1
 
+    def _trace(self, shape, **events):
+        if shape is not None:
+            with self.lock:
+                row = self.by_shape.setdefault(shape, {})
+                for key, value in events.items():
+                    row[key] = row.get(key, 0) + value
+
+    def _strict_refusal(self, inputs):
+        """Cold admission only. A speculative estimate never evicts a live plan."""
+        rgb = inputs["rgb"]
+        b, t, side = rgb.size(0), rgb.size(1), rgb.size(-1)
+        if self.allow_cuda_graphs is False:
+            return "disabled"
+        if self.counters["graph_invalidations"]:
+            return "invalidated"
+        if self.vram_cap_tripped:
+            return "pressure_latch"
+        if b > self.max_graph_batch:
+            self.counters["batch_cap_skips"] += 1
+            return "batch_cap"
+        if t != self.window:
+            self.counters["prefix_skips"] += int(t < self.window)
+            return "prefix" if t < self.window else "window"
+        if self.admission_frozen:
+            return "frozen"
+        if self.strict_sides and side not in self.strict_sides:
+            return "unconfigured_side"
+        # Give the first layout of each B1/B2 geometry priority across both
+        # scales before consuming the remaining slots with larger B or variants.
+        covered = {(v["side"], v["batch"]) for v in self.graph_ledger.values()}
+        primary = [(s, batch) for batch in range(1, min(2, self.max_graph_batch) + 1)
+                   for s in self.strict_sides if (s, batch) not in covered]
+        reserve = [] if (side, b) in primary else primary
+        if len(self.graphs) + len(reserve) >= self.max_graphs:
+            self.counters["graph_cap_hits"] += 1
+            return "graph_cap" if len(self.graphs) >= self.max_graphs else "reserved_slots"
+
+        # One serialized pool grows with the largest workload. Static buffers
+        # live alongside it for every layout. Scale *both* axes on a transition.
+        area = b * side**2
+        target = [area, *(s*s*batch for s, batch in reserve)]
+        largest = max((v["batch"] * v["side"]**2 for v in self.graph_ledger.values()), default=0)
+        payload = sum(t.nbytes for t in inputs.values())
+        static = math.ceil(1.25 * payload * sum(target) / area)
+        growth = (math.ceil(self.pool_bytes * max(0, max(target) - largest) / largest)
+                  if largest else max(target) * payload // area)
+        needed = static + growth
+        if self.max_graph_vram_gib is not None and self.graph_bytes + needed >= self.max_graph_vram_gib * 2**30:
+            self.counters["graph_cap_hits"] += 1
+            return "vram_budget"
+        if rgb.is_cuda:
+            free = torch.cuda.mem_get_info(rgb.device)[0]
+            # Keep private-pool idle out of default allocator headroom.
+            available = free + max(0, torch.cuda.memory_reserved(rgb.device)
+                                   - torch.cuda.memory_allocated(rgb.device) - self.pool_bytes)
+            if available < needed + max(2**30, 2 * payload):
+                return "device_headroom"
+        return None
+
     def _can_capture(self, inputs, *, update=False):
         """Called only on misses. A full cache remains replayable until close."""
-        if self.allow_cuda_graphs is False or self.counters["graph_invalidations"] or self.vram_cap_tripped:
+        if self.strict_graphs:
+            with self.lock:
+                return self._strict_refusal(inputs) is None
+        if (self.admission_frozen or self.allow_cuda_graphs is False
+                or self.counters["graph_invalidations"] or self.vram_cap_tripped):
             return False
         if self.max_graph_batch == 0 or inputs["rgb"].size(0) > self.max_graph_batch:
             with self.lock:
@@ -2425,7 +3004,13 @@ class _RGBWindows:
                 torch.cuda.memory_reserved(frames.device) - torch.cuda.memory_allocated(frames.device) - graph_idle,
             )
             eager_avail = free_b + default_idle
-            need_b = max(48 * 2**30, int(frames.size(0) * 28 * 2**30 * (frames.size(1) / 24.0) * (size / 1024.0) ** 2))
+            if self.strict_graphs:
+                # The legacy peak estimate can exceed total device capacity.
+                # Only preempt when even a single BF16 token grid cannot fit.
+                # _run_eager still handles real allocation failures and retries.
+                need_b = frames.size(0) * frames.size(1) * (size // 16)**2 * 2048 * 2
+            else:
+                need_b = max(48 * 2**30, int(frames.size(0) * 28 * 2**30 * (frames.size(1) / 24.0) * (size / 1024.0) ** 2))
             if eager_avail < need_b:
                 self._evict_for_vram(counter_key="graph_pressure_evictions", preserve_eager_sig=True)
 
@@ -2500,6 +3085,18 @@ class _RGBWindows:
         pool_total = sum(s["total_size"] for s in segments)
         idle = sum(s["total_size"] - s["allocated_size"] for s in segments)
         new_total = max(new_live + idle, pool_total)
+        if self.strict_graphs:
+            # Floor the measured delta with retained storage outside the pool.
+            # Warmup may have freed unrelated allocations during capture.
+            storage = {}
+            for resident in (*self.graphs.values(), plan):
+                for tensor in _leaves((resident.inputs, resident.outputs, resident.pins,
+                                       list(resident.refresh.destinations()))):
+                    buf = tensor.untyped_storage()
+                    ptr = buf.data_ptr()
+                    if not any(s["address"] <= ptr < s["address"] + s["total_size"] for s in segments):
+                        storage[ptr] = buf.nbytes()
+            new_total = max(new_total, pool_total + sum(storage.values()))
         with self.lock:
             self.peak_graph_bytes = max(self.peak_graph_bytes, new_total)
         if self.max_graph_vram_gib is not None and new_total > self.max_graph_vram_gib * 2**30:
@@ -2507,6 +3104,12 @@ class _RGBWindows:
             self._evict_for_vram(counter_key="graph_cap_hits")
             return None
         with self.lock:
+            if self.strict_graphs:
+                rgb = inputs["rgb"]
+                self.graph_ledger[id(plan)] = dict(side=rgb.size(-1), batch=rgb.size(0), length=rgb.size(1),
+                                                   input_bytes=sum(t.nbytes for t in inputs.values()),
+                                                   pool_bytes=pool_total, increment_bytes=new_total - self.graph_bytes)
+                self.pool_bytes = pool_total
             self.graph_live_bytes = new_live
             self.graph_bytes = new_total
             self.max_captured_batch = max(self.max_captured_batch, inputs["rgb"].size(0))
@@ -2531,9 +3134,19 @@ class _RGBWindows:
                 torch.cuda.current_stream(device).cuda_stream, torch.backends.cudnn.allow_tf32,
                 torch.backends.cudnn.deterministic, torch.get_float32_matmul_precision())
 
+    def _strict_target(self, frames, n, cached):
+        from gb300_speedup_lab.walnut_h4k4_lab import g71c_teacher_g1_objbank_ic2_sm103 as g71c
+
+        return (self.strict_graphs and type(n) is int and n == 1 and 2 <= self.window <= 24
+                and (frames.size(-1) != 640 or self.model.config.patch_size == 16)
+                and isinstance(cached, Mapping) and all(k in cached for k in _TRIPLET)
+                and all(isinstance(v, torch.Tensor) and v.device == frames.device
+                        and v.shape[:2] == frames.shape[:2] for k, v in cached.items() if k in _TRIPLET)
+                and _stateless(self.model) and not getattr(getattr(self.model, "alf", None), "active", False)
+                and g71c._query_suffix_eligible(self.model, t_frames=frames.size(1), n_query=1))
+
     def patch_model(self):
         from gb300_speedup_lab.walnut_h4k4_lab import g71c_teacher_g1_objbank_ic2_sm103 as g71c
-        from second_opt.vos import object_bank_v1 as bank
 
         model = self.model
         native = type(model).forward
@@ -2550,39 +3163,82 @@ class _RGBWindows:
                 raise RuntimeError("G63A weights are corrupted after an incomplete swap rollback")
             # PR-2K omits the suffix keyword when the entire window is requested.
             n = kw.get("query_only_last_n", frames_rgb.size(1) if frames_rgb.ndim == 5 else None)
+            shape = ticket = None
+            if (self.strict_graphs or self.share_video_stem) and frames_rgb.ndim == 5:
+                b, t, _, _, side = frames_rgb.shape
+                shape = f"{side}/{b}/{t}/{n if type(n) is int else 'invalid'}"
+                local = self._lifetime.local
+                self._trace(shape, requests=1, rows=b, prefix=int(t < self.window),
+                            over_batch=int(b > self.max_graph_batch),
+                            attached=int(kw.get("cached_rgb_stem") is not None),
+                            diagnostic=int(bool(kw.get("return_occ_diag"))),
+                            **{"view_" + getattr(local, "view", "unknown"): 1})
+                if getattr(local, "borrowing", False):
+                    ticket = getattr(local, "ticket", None)
+                    if (ticket is None or ticket.owner is not self or ticket.slot is not local.diagnostics
+                            or ticket.rgb is not frames_rgb
+                            or ticket.prompt is not prompt_mask or ticket.payload is not kw.get("cached_rgb_stem")):
+                        self._trace(shape, native=1, native_reentry=1)
+                        if ticket is not None and ticket.payload is kw.get("cached_rgb_stem"):
+                            kw["cached_rgb_stem"] = {k: v.clone() for k, v in ticket.payload.items()}
+                        return native(mod, frames_rgb, prompt_mask, **kw)
+                    local.ticket = None
             if (not self.refs or mod is not model or mod.training
                     or not torch.is_inference_mode_enabled() or not _cuda_eval(frames_rgb)
                     or (not self.enable_triton_objbank and not _stateless(mod))
                     or frames_rgb.dtype != torch.float32 or frames_rgb.ndim != 5
                     or frames_rgb.size(0) < 1 or not 1 <= frames_rgb.size(1) <= 24 or frames_rgb.size(2) != 3
-                    or frames_rgb.size(3) != frames_rgb.size(4) or frames_rgb.size(4) not in (768, 1024, 1152)
+                    or frames_rgb.size(3) != frames_rgb.size(4)
+                    or (frames_rgb.size(4) not in (768, 1024, 1152) and not (
+                        frames_rgb.size(4) == 640 and (not self.strict_sides or 640 in self.strict_sides)
+                        and self._strict_target(frames_rgb, n, kw.get("cached_rgb_stem"))))
                     or prompt_mask.shape != (frames_rgb.size(0), 1, *frames_rgb.shape[-2:])
                     or prompt_mask.dtype != torch.float32 or prompt_mask.device != frames_rgb.device
                     or type(n) is not int or not 1 <= n <= frames_rgb.size(1)
                     or kw.get("return_aux", False) or set(kw) - allowed):
+                if shape is not None:
+                    if mod.training or not self.refs:
+                        reason = "inactive"
+                    elif not torch.is_inference_mode_enabled() or not _cuda_eval(frames_rgb):
+                        reason = "execution"
+                    elif type(n) is not int or not 1 <= n <= t or kw.get("return_aux") or set(kw) - allowed:
+                        reason = "arguments"
+                    elif frames_rgb.dtype != torch.float32 or prompt_mask.dtype != torch.float32:
+                        reason = "dtype"
+                    else:
+                        reason = "geometry_or_policy"
+                    self._trace(shape, native=1, **{"native_" + reason: 1})
                 return native(mod, frames_rgb, prompt_mask, **kw)
             with torch.cuda.device(frames_rgb.device):
                 with self._dispatch_lock:
-                    result = dispatch(mod, frames_rgb, prompt_mask, n, kw)
+                    result = dispatch(mod, frames_rgb, prompt_mask, n, kw, shape, ticket)
+                    if ticket is not None and (result is fallback_eager or result is fallback_native):
+                        kw["cached_rgb_stem"] = {k: v.clone() for k, v in ticket.payload.items()}
                     if result is fallback_eager:
+                        self._trace(shape, eager=1)
                         return self._eager(frames_rgb, prompt_mask, kw)
                 # Native child hooks can reenter lease APIs. Run them after dispatch unlocks.
                 if result is fallback_native:
+                    self._trace(shape, native=1)
                     return native(mod, frames_rgb, prompt_mask, **kw)
                 return result
 
-        def dispatch(mod, frames_rgb, prompt_mask, n, kw):
+        def dispatch(mod, frames_rgb, prompt_mask, n, kw, shape, ticket):
             # Execution is serialized by _dispatch_lock. Even after _has_hooks
             # succeeds, arbitrary hooks can appear on the next child call.
             with self.lock:
                 active = bool(self.refs)
             if (not active or not self.eligible()
-                    or _has_hooks(mod, children_only=True, check_training=True)):
+                    or _has_hooks(mod, children_only=True, check_training=True)
+                    or (self.strict_graphs and not _safe_root_hooks(mod))):
+                self._trace(shape, native_arch_or_hooks=1)
                 return fallback_native
             signature = self._signature(frames_rgb.device)
             if signature is None:
+                self._trace(shape, native_signature=1)
                 return fallback_native
             if self.capture_stream is not None and signature != self.graph_signature:
+                self._trace(shape, signature_changes=1)
                 # Never alternate capture pools on changing streams or
                 # weights. A new lease is needed to capture again.
                 with self.lock:
@@ -2609,15 +3265,11 @@ class _RGBWindows:
             suffix = (self.enable_objbank_suffix and self.g1 is not None and self.g1._g1_available(mod)
                       and self.g1._suffix_eligible(mod, t_frames=t, n_query=n, update_objbank_state=update,
                                                    objbank_update_last_n=frontier))
-            call = _Call(n, kw.get("return_occ_diag", False), update, frontier, tuple(meta),
-                         objbank_suffix=suffix,
-                         # Replay freezes both the writer guard and IC2's prototype policy.
-                         carry_suppressed=bank.is_checkpoint_or_aux_replay_active(),
-                         ic2_causal_proto=getattr(getattr(mod.decoder, "iter_corr", None),
-                                                  "ic2_causal_proto", False))
+            call = _call_policy(mod, n, kw.get("return_occ_diag", False), update, frontier, meta, suffix)
             cached = kw.get("cached_rgb_stem")
             if cached is not None:
                 if set(cached) - {"f4_rgb", "x_rgb", "phi_in_n", "f2_rgb"}:
+                    self._trace(shape, native_payload=1)
                     return fallback_native
                 if "f2_rgb" not in cached and (suffix or (_stateless(mod) and (
                         n == t or g71c._query_suffix_eligible(mod, t_frames=t, n_query=n)))):
@@ -2637,6 +3289,7 @@ class _RGBWindows:
                         self._evict_for_vram(counter_key="graph_oom_fallbacks", preserve_eager_sig=True)
                         f2 = mod.stem.encode_s2_only(frames_rgb[:, -n:]).unflatten(
                             0, (frames_rgb.size(0), n))
+                    self._trace(shape, f2_syntheses=1)
                     cached = kw["cached_rgb_stem"] = dict(cached, f2_rgb=f2)
                 inputs.update(cached)
                 # Full-window bank decoding recomputes s2 when given only a
@@ -2647,11 +3300,26 @@ class _RGBWindows:
                     del inputs["f2_rgb"]
             # Decide before running an unattached stem. Eager dispatch
             # must never allocate static inputs or encode a window twice.
-            key = (call, cached is not None, tuple((k, t.shape, t.stride(), t.dtype)
-                                               for k, t in sorted(inputs.items())))
+            key = _graph_key(call, cached is not None, inputs)
             with self.lock:
                 plan = self.graphs.get(key)
-            if plan is None and not self._can_capture(inputs, update=call.update):
+            staged = (ticket is not None and plan is ticket.plan and ticket.key == key
+                      and ticket.generation == self.generation and signature == self.graph_signature
+                      and all(plan.inputs.get(k) is v for k, v in cached.items()))
+            if ticket is not None and not staged:
+                # A concurrent retirement or a changed contract cannot borrow.
+                kw["cached_rgb_stem"] = {k: v.clone() for k, v in cached.items()}
+                inputs.update(kw["cached_rgb_stem"])
+            reason = None
+            if plan is None:
+                if self.strict_graphs:
+                    with self.lock:
+                        reason = (self._strict_refusal(inputs) if self._strict_target(frames_rgb, n, cached)
+                                  and not update and incoming is None else "non_target")
+                elif not self._can_capture(inputs, update=call.update):
+                    reason = "legacy_policy"
+            if reason:
+                self._trace(shape, **{"eager_" + reason: 1})
                 inputs.clear()
                 self.eager_signature = signature
                 return fallback_eager
@@ -2664,6 +3332,7 @@ class _RGBWindows:
                         raise
                     stem_oom = True
                 if stem_oom:
+                    self._trace(shape, eager_stem_oom=1)
                     del plan
                     inputs.clear()
                     self._evict_for_vram(counter_key="graph_oom_fallbacks", preserve_eager_sig=True)
@@ -2671,20 +3340,40 @@ class _RGBWindows:
                     return fallback_eager
             was_hit = plan is not None
             if plan is None:
+                self._trace(shape, capture_attempts=1)
                 plan = self._capture(inputs, call, cached is not None, signature)
                 if plan is None:
+                    self._trace(shape, eager_capture_failed=1)
                     inputs.clear()
                     self.eager_signature = signature
                     return fallback_eager
                 with self.lock:
                     self.graphs[key] = plan
+                self._trace(shape, captures=1)
             replay_oom = False
             out = None
             try:
-                out = plan.replay(inputs)
+                if staged:
+                    out = plan.replay(inputs, staged=True)
+                    ticket.used = True
+                    self._record(frames_rgb, direct_graph_stages=1,
+                                 direct_graph_bytes=sum(v.nbytes for v in cached.values()))
+                else:
+                    out = plan.replay(inputs)
+            except _StaleGraphInputs:
+                if staged:
+                    kw["cached_rgb_stem"] = {k: v.clone() for k, v in cached.items()}
+                self._retire_stale_inputs()
+                self.eager_signature = signature
+                return fallback_eager
             except torch.cuda.OutOfMemoryError:
+                if staged:
+                    # The caller still borrows static inputs. Do not destroy
+                    # their owner or repeat an already committed LRU transaction.
+                    raise
                 replay_oom = True
             if replay_oom:
+                self._trace(shape, eager_replay_oom=1)
                 del plan, out
                 inputs.clear()
                 self._evict_for_vram(counter_key="graph_oom_fallbacks", preserve_eager_sig=True)
@@ -2695,6 +3384,7 @@ class _RGBWindows:
             # key. Direct forward leaves it in this invocation's field.
             if isinstance(out, dict) and "pre_occ_logits" in out and self._lifetime.diag_modules:
                 self._lifetime.local.diagnostics[self._lifetime.diag_modules[0]] = out.pop("pre_occ_logits")
+            self._trace(shape, replays=1, graph_hits=int(was_hit), first_replays=int(not was_hit))
             self._record(frames_rgb, replays=1, graph_hits=int(was_hit), **plan.calls)
             return out
 
@@ -2904,7 +3594,15 @@ class _Lease:
 
     @staticmethod
     def _snapshot(s):
-        return dict(mode=s.mode, revision=_REVISION, enable_g1_streaming=s.g1 is not None,
+        extra = {}
+        if s.strict_graphs or s.share_video_stem:
+            extra = dict(strict_graphs=s.strict_graphs, share_video_stem=s.share_video_stem,
+                         by_shape=deepcopy(s.by_shape), miss_batches=s.miss_batches.copy(),
+                         activation_generation=s.generation,
+                         admission_frozen=s.admission_frozen, vram_cap_tripped=s.vram_cap_tripped,
+                         graph_ledger=deepcopy(list(s.graph_ledger.values())),
+                         resident_keys=[hashlib.sha256(repr(key).encode()).hexdigest() for key in s.graphs])
+        return dict(**extra, mode=s.mode, revision=_REVISION, enable_g1_streaming=s.g1 is not None,
                     enable_triton_objbank=s.enable_triton_objbank, enable_objbank_suffix=s.enable_objbank_suffix,
                     **s.counters, by_resolution={k: v.copy() for k, v in s.by_resolution.items()},
                     **_Lease._retained(s), encoded=s.encoded_frames,
@@ -2927,8 +3625,26 @@ class _Lease:
                 return deepcopy(self._closed_stats)
             return self._snapshot(state)
 
+    def freeze_admission(self):
+        with self._close_lock:
+            if self.closed:
+                raise RuntimeError("cannot freeze a closed lease")
+            state = self.state
+            if not state._dispatch_lock.acquire(blocking=False):
+                raise RuntimeError("cannot freeze during active dispatch")
+            try:
+                with state.lock:
+                    state.admission_frozen = True
+            finally:
+                state._dispatch_lock.release()
+
     def swap_weights_inplace(self, state_dict):
-        """Pass independent tensors for every named parameter and buffer, including nonpersistent buffers."""
+        """Pass independent tensors for all named parameters and buffers, including nonpersistent buffers.
+
+        Swap between videos, with no patched video calls active on any model.
+        A validated swap clears all Belady caches. Native caches stay with their
+        callers, so create fresh runners as --g63a-ckpt-list does.
+        """
         with self._close_lock:
             if self.closed:
                 raise RuntimeError("cannot swap weights on a closed lease")
@@ -2978,11 +3694,13 @@ def _resolve_objbank_suffix(value, mode, enable_triton_objbank, enable_g1_stream
 
 
 def install_pr2i_w24_streaming_eval_accel(model=None, *, adapter=None, mode="bf16_exact", allow_live_repo=True,
-                                         max_graphs: int = _GRAPH_CAP, max_graph_vram_gib: float | None = 48.0,
+                                         max_graphs: int = _GRAPH_CAP, max_graph_vram_gib=_AUTO_VRAM,
                                          max_graph_batch: int = 2, allow_cuda_graphs: bool | str = "auto",
                                          window: int | None = None, enable_g1_streaming: bool = True,
                                          enable_triton_objbank: bool = False,
-                                         enable_objbank_suffix: bool | str = "auto"):
+                                         enable_objbank_suffix: bool | str = "auto",
+                                         strict_graphs: bool = False, share_video_stem: bool = False,
+                                         strict_sides: tuple[int, ...] = ()):
     """Install on a PR-2K model or adapter until the returned lease is closed.
 
     G1 streaming is enabled by default. Persistent object banks
@@ -2992,12 +3710,16 @@ def install_pr2i_w24_streaming_eval_accel(model=None, *, adapter=None, mode="bf1
     and fp8_fast. Explicit opt-in under bf16_exact relaxes bitwise parity.
     bf16_exact uses G26 and CUDA graphs. bf16_hyena adds the approximate
     G28c/G29 Hyena kernels at 1152/1024. fp8_fast also uses cuDNN FP8 SDPA.
+    strict_graphs limits new captures to attached one-query full windows
+    on exact stateless teachers. share_video_stem enables video_stem_scope
+    in the runner. Both are opt-in and use the pinned evaluator's LRU.
     Auto skips prefixes shorter than window, which defaults to the adapter's
     window size or 24 for a bare model. With a VRAM cap, auto also skips
     batched bank initialization to reserve space for steady-state carry.
     False or max_graphs=0 or max_graph_batch=0 runs the kernels eagerly.
-    Default caps (max_graphs=4, max_graph_batch=2, max_graph_vram_gib=48.0)
-    bound CUDA-graph private pools on multi-object W=24 runs: batches above
+    Defaults are four graphs and batch two. An omitted VRAM cap selects
+    48 GiB, or 80 GiB for strict graphs (144 GiB above four graphs).
+    Pass max_graph_vram_gib=None to disable the cap. Batches above
     max_graph_batch skip capture, overshooting captures reset and latch eager
     fallback, and high-batch eager calls release graphs under VRAM pressure/OOM.
     """
@@ -3007,8 +3729,9 @@ def install_pr2i_w24_streaming_eval_accel(model=None, *, adapter=None, mode="bf1
         raise ValueError("max_graphs must be a nonnegative integer")
     if type(max_graph_batch) is not int or max_graph_batch < 0:
         raise ValueError("max_graph_batch must be a nonnegative integer")
-    if max_graph_vram_gib is not None and (type(max_graph_vram_gib) not in (int, float)
-            or not math.isfinite(max_graph_vram_gib) or max_graph_vram_gib < 0):
+    if (max_graph_vram_gib is not _AUTO_VRAM and max_graph_vram_gib is not None
+            and (type(max_graph_vram_gib) not in (int, float)
+                 or not math.isfinite(max_graph_vram_gib) or max_graph_vram_gib < 0)):
         raise ValueError("max_graph_vram_gib must be finite and nonnegative")
     if type(allow_cuda_graphs) is not bool and allow_cuda_graphs != "auto":
         raise ValueError("allow_cuda_graphs must be True, False or 'auto'")
@@ -3018,6 +3741,9 @@ def install_pr2i_w24_streaming_eval_accel(model=None, *, adapter=None, mode="bf1
         raise TypeError("enable_g1_streaming and enable_triton_objbank must be bool")
     enable_objbank_suffix = _resolve_objbank_suffix(
         enable_objbank_suffix, mode, enable_triton_objbank, enable_g1_streaming)
+    _validate_strict_options(strict_graphs, share_video_stem, strict_sides)
+    if (strict_graphs or share_video_stem) and mode == "bf16_exact" and enable_objbank_suffix:
+        raise ValueError("strict exact evaluation cannot enable relaxed object bank suffix")
     verify_pr2i_hashes(allow_live_repo=allow_live_repo)
     from second_opt.vos.models import CorrHyena4DV3, HighResBoundaryStem, ConvNeXtBlock2D
     from second_opt.vos.pre_mem_vis import PreMemVisHead
@@ -3034,6 +3760,10 @@ def install_pr2i_w24_streaming_eval_accel(model=None, *, adapter=None, mode="bf1
         if (not enable_triton_objbank or model.id_bank is not None
                 or g71c.bank.normalize_objbank_mode(model.config.objbank_mode) not in g71c.WRITER_MODES):
             raise ValueError("G63A requires a stateless model or an enabled Triton object bank")
+    if (strict_graphs or share_video_stem) and (
+            mode != "bf16_exact" or not _stateless(model) or getattr(getattr(model, "alf", None), "active", False)):
+        strict_graphs = share_video_stem = False
+    max_graph_vram_gib = _graph_budget(max_graph_vram_gib, strict_graphs, max_graphs)
     if enable_g1_streaming:
         g71c._streaming_trunk(objbank_suffix=enable_objbank_suffix)
     blocks = [mod for mod in model.modules() if type(mod) is ConvNeXtBlock2D]
@@ -3051,6 +3781,8 @@ def install_pr2i_w24_streaming_eval_accel(model=None, *, adapter=None, mode="bf1
                     raise ValueError("conflicting accelerator mode on model")
                 if ((owner.max_graphs, owner.max_graph_vram_gib, owner.max_graph_batch, owner.allow_cuda_graphs) !=
                         (max_graphs, max_graph_vram_gib, max_graph_batch, allow_cuda_graphs)
+                        or (owner.strict_graphs, owner.share_video_stem, owner.strict_sides) !=
+                        (strict_graphs, share_video_stem, strict_sides)
                         or (window is not None and window != owner.window)):
                     raise ValueError("conflicting graph policy on model")
                 return _Lease(owner)
@@ -3062,7 +3794,8 @@ def install_pr2i_w24_streaming_eval_accel(model=None, *, adapter=None, mode="bf1
             window = getattr(getattr(target, "cfg", None), "window_size", 24)
         state = _RGBWindows(model, mode, max_graphs=max_graphs, max_graph_vram_gib=max_graph_vram_gib,
                             max_graph_batch=max_graph_batch,
-                            allow_cuda_graphs=allow_cuda_graphs, window=window)
+                            allow_cuda_graphs=allow_cuda_graphs, window=window,
+                            strict_graphs=strict_graphs, share_video_stem=share_video_stem, strict_sides=strict_sides)
         try:
             state.extensions.enter_context(g71c.install_g71c_ic2_causal_guard(model))
             state.enable_objbank_suffix = enable_objbank_suffix

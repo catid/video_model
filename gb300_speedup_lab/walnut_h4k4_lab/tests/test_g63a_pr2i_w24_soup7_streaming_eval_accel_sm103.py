@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections import Counter
+from dataclasses import dataclass
 import gc
 import hashlib
 import importlib.util
@@ -283,7 +284,7 @@ def test_release_report_if_present(upstream):
         # Pin the entire pre-PR-2K report and check all unchanged inputs.
         assert hashlib.sha256(raw).hexdigest() == "8565f4f4901dd3c1464ac0994e54a47cd4ada5795687098759b3800f3462aa08"
         archived = report["files_sha256"]
-        assert archived.keys() == hashes.keys() - {"g71c"}
+        assert archived.keys() == hashes.keys() - {"g71c", "runner", "runner_tests"}
         # G79 changed the shared provider after this archived v4 run.
         assert hashes["g29"] == "37de1330953230b91106a544e6dcda15fb2b1737638cca0a60d0f8f100b8c54f"
         assert {k for k in archived if archived[k] != hashes[k]} == {
@@ -1489,7 +1490,7 @@ def test_g63a_v5_1_defaults_and_validation(upstream):
     import inspect
     sig = inspect.signature(g.install_pr2i_w24_streaming_eval_accel)
     assert sig.parameters["max_graphs"].default == 4
-    assert sig.parameters["max_graph_vram_gib"].default == 48.0
+    assert sig.parameters["max_graph_vram_gib"].default is g._AUTO_VRAM
     assert sig.parameters["max_graph_batch"].default == 2
 
     model = tiny(models)
@@ -3402,8 +3403,8 @@ def test_swap_guards_and_stem_reset(upstream):
             state.eager_filters[1] = state.spatial_filters[1] = object()
             lease.swap_weights_inplace(state_dict)
             assert not cache.has_frame("rgb", 0) and not cache.slabs
-            assert not state.views and not state.eager_filters and not state.spatial_filters
-            assert state.signature is state.weights is state.eager_signature is None
+        assert not state.views and not state.eager_filters and not state.spatial_filters
+        assert state.signature is state.weights is state.eager_signature is None
     with pytest.raises(RuntimeError, match="closed"):
         lease.swap_weights_inplace(state_dict)
     with pytest.raises(RuntimeError, match="retired"):
@@ -3430,6 +3431,7 @@ def test_swap_overlap_and_partial_copy_rollback(upstream, monkeypatch):
         monkeypatch.setattr(torch.Tensor, "copy_", fail)
         with pytest.raises(RuntimeError, match="partial"):
             lease.swap_weights_inplace(new)
+        assert not lease.state._swap_intervals
         assert all(torch.equal(before[k], v) for k, v in _weights(model).items())
 
 
@@ -4057,3 +4059,1805 @@ def test_signature_and_pins_track_expert_shadows(upstream, monkeypatch):
     assert state._signature(torch.device("cpu")) == sig0
     m._w1_bf16_shadow = s1.half()
     assert state._signature(torch.device("cpu")) != sig0
+
+
+def _strict_cpu_graphs(monkeypatch, state):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    class Plan(g._Replay):
+        def __init__(self, owner, inputs, call, attached):
+            assert attached and call.n == 1
+            self._capture_inputs(inputs)
+            self.refresh = g._RefreshPlan()
+            self.pins = []
+            self.calls = {"g26_qkv": 4}
+            self.outputs = {}
+            self.graph = SimpleNamespace(replay=self.compute)
+
+        def compute(self):
+            x = self.inputs
+            self.outputs["mask_logits"] = (x["f4_rgb"][:, -1:] + x["prompt"][:, None, :, :1, :1]
+                                           + x["rgb"][:, -1:, :1, :1, :1])
+
+    monkeypatch.setattr(g, "_Replay", Plan)
+    monkeypatch.setattr(g, "_cuda_eval", lambda x: True)
+    monkeypatch.setattr(g, "_engines", lambda *a, **k: nullcontext())
+    monkeypatch.setattr(torch.cuda, "device", lambda device: nullcontext())
+    monkeypatch.setattr(torch.cuda, "Stream", lambda device: SimpleNamespace(synchronize=lambda: None))
+    monkeypatch.setattr(torch.cuda, "graph_pool_handle", object)
+    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda device: 0)
+    monkeypatch.setattr(torch.cuda, "memory_snapshot", lambda **kw: [])
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda device: None)
+    monkeypatch.setattr(state, "eligible", lambda: True)
+    monkeypatch.setattr(state, "_signature", lambda device: ("stock",))
+    monkeypatch.setattr(state, "run_model", lambda *a, **kw: "eager")
+
+
+@pytest.mark.parametrize("w", [8, 16, 24])
+def test_g83_strict_dispatch_and_freeze(upstream, monkeypatch, w):
+    model = tiny(upstream[1])
+    with g.install_pr2i_w24_streaming_eval_accel(
+            model, strict_graphs=True, window=w, allow_cuda_graphs=True, max_graph_batch=3,
+            strict_sides=(1024, 1152), max_graphs=6, max_graph_vram_gib=128.) as lease, torch.inference_mode():
+        state = lease.state
+        _strict_cpu_graphs(monkeypatch, state)
+
+        def run(side=1024, b=1, t=w, n=1, transpose=False):
+            x = torch.empty((b, t, 3, side, side), device="meta")
+            mask = torch.empty(b, 1, side, side, device="meta")
+            stem = {k: torch.empty(b, t, 1, 1, 1, device="meta") for k in g._TRIPLET}
+            stem["f2_rgb"] = torch.empty(b, n, 1, 1, 1, device="meta")
+            return model(x.transpose(-1, -2) if transpose else x, mask,
+                         query_only_last_n=n, cached_rgb_stem=stem)
+
+        for t in range(2, w):
+            assert run(t=t) == "eager"
+        assert run(n=4) == "eager"
+        assert not state.graphs
+        for b in (1, 2, 3):
+            for s in (1024, 1152):
+                assert run(s, b)["mask_logits"].shape == (b, 1, 1, 1, 1)
+                assert run(s, b)
+        assert run(b=8) == run(b=8, t=2) == "eager"
+        before = lease.stats()
+        assert before["captures"] == before["graph_hits"] == 6
+        assert before["by_shape"][f"1024/8/{w}/1"]["eager_batch_cap"] == 1
+        assert before["by_shape"]["1024/8/2/1"]["prefix"] == 1
+        assert before["prefix_skips"] == w - 2 and not before["vram_cap_tripped"]
+        assert not before.get("g29_fft") and not before.get("fp8_sdpa") and not before.get("g28c_fft")
+        lease.freeze_admission()
+        assert run(transpose=True) == "eager" and run()
+        after = lease.stats()
+        assert before["resident_keys"] == after["resident_keys"]
+        assert after["by_shape"][f"1024/1/{w}/1"]["eager_frozen"] == 1
+        assert after["captures"] == 6 and after["graph_hits"] == 7
+        monkeypatch.setattr(state, "_signature", lambda device: ("changed",))
+        assert run() == "eager"
+        assert lease.stats()["graph_invalidations"] == 1 and not state.graphs
+    assert lease.stats()["retained_graphs"] == 0
+
+
+def test_g83_policy_exclusions_and_reservations(upstream, monkeypatch):
+    model = tiny(upstream[1])
+    for opts in (dict(strict_graphs=1), dict(share_video_stem="no"), dict(strict_sides=(512,)),
+                 dict(strict_sides=(640, 640)), dict(strict_graphs=True, enable_g1_streaming=True,
+                                                     enable_triton_objbank=True, enable_objbank_suffix=True)):
+        with pytest.raises((TypeError, ValueError)):
+            g.install_pr2i_w24_streaming_eval_accel(model, **opts)
+    with g.install_pr2i_w24_streaming_eval_accel(model) as lease:
+        assert "by_shape" not in lease.stats() and "strict_graphs" not in lease.stats()
+        with pytest.raises(ValueError, match="conflicting"):
+            g.install_pr2i_w24_streaming_eval_accel(model, strict_graphs=True)
+
+    def inputs(b):
+        return dict(rgb=torch.empty(b, 24, 3, 1024, 1024, device="meta"))
+
+    with g.install_pr2i_w24_streaming_eval_accel(model, strict_graphs=True, strict_sides=(1024, 1152),
+                                                 max_graph_batch=8, max_graphs=4) as lease:
+        s = lease.state
+        assert s._strict_refusal(inputs(4)) == "reserved_slots"
+        assert s._can_capture(inputs(2))
+        s.max_graph_vram_gib = .01
+        assert s._strict_refusal(inputs(1)) == "vram_budget"
+        assert not s.vram_cap_tripped
+        s.allow_cuda_graphs = False
+        assert not s._can_capture(inputs(1))
+    with g.install_pr2i_w24_streaming_eval_accel(model, strict_graphs=True, mode="fp8_fast") as lease:
+        assert not lease.state.strict_graphs
+
+
+def test_g83_640_private_refresh(upstream, monkeypatch):
+    from types import SimpleNamespace
+
+    mx = object()
+    model = SimpleNamespace(config=SimpleNamespace(patch_size=16), blocks=[SimpleNamespace(kind="H", mixer=mx)])
+    plan = g._RefreshPlan()
+    key = ("2d1d", 24, 40, 40, False, True, True, 64)
+    value = (torch.ones(2), torch.ones(2), None)
+    for spec in (None, ("nvsubq_kf", 64, (torch.ones(1),)), ("toep_w10", 64, torch.ones(1), torch.ones(1))):
+        plan.filters = [(mx, key, (*value[:2], spec))]
+        g._validate_640_filters(plan, model, 24)
+    plan.filters = [(mx, key, (*value[:2], ("unknown",)))]
+    with pytest.raises(RuntimeError, match="spectrum"):
+        g._validate_640_filters(plan, model, 24)
+    plan.filters = [(mx, key, value)]
+    monkeypatch.setattr(g, "_build_filter", lambda *args: (torch.zeros(2), torch.zeros(2), None))
+    ptr = value[0].data_ptr()
+    g._refresh_graphs([plan])
+    assert value[0].data_ptr() == ptr and not value[0].any()
+    plan.exact[torch.ones(1)] = torch.ones(1)
+    with pytest.raises(RuntimeError, match="640"):
+        g._validate_640_filters(plan, model, 24)
+
+
+def test_g83_640_stage_poison_and_restore(upstream, monkeypatch):
+    ev, models = upstream
+    model = tiny(models)
+    klass = ev.SlidingWindowStreamingAdapter
+    native = klass._run_model_batch
+    seen = []
+
+    def encode(x, *, include_f2):
+        seen.append((x[:, 0, 0, 0, 0].tolist(), include_f2))
+        return {k: x[:, :, :1, :1, :1].clone() + i for i, k in enumerate((*g._TRIPLET, "f2_rgb"))}
+
+    monkeypatch.setattr(model, "encode_rgb_stem_2d", encode)
+    cfg = ev.SlidingWindowConfig(img_size=640, window_size=2)
+    adapters = [klass(model, cfg) for _ in range(2)]
+    cache = ev._VideoRGBStemCache(pinned_indices=(0,))
+    for ad in adapters:
+        ad.attach_video_caches(stem_cache=cache)
+    frames = torch.zeros(2, 2, 3, 640, 640)
+    prompt = torch.zeros(2, 1, 640, 640)
+    prompt[1].fill_(1)
+    with g.install_pr2i_w24_streaming_eval_accel(
+            model, strict_graphs=True, share_video_stem=True, window=2, strict_sides=(640,)) as lease:
+        state = lease.state
+        _strict_cpu_graphs(monkeypatch, state)
+
+        def run(i):
+            frames[:, 1].fill_(i)
+            return adapters[0]._run_model_batch(frames, prompt, adapters=adapters, slice_to_n_new=True,
+                                                window_frame_ids_batch=[[0, i], [0, i]])
+
+        with pytest.raises(RuntimeError, match="test failure"), g.video_stem_scope(ev, state), torch.inference_mode():
+            ml, ol, piou = run(1)
+            assert ml.flatten().tolist() == [2., 3.] and ol.eq(6).all() and piou is None
+            graph, = state.graphs.values()
+            for data in graph.inputs.values():
+                data.fill_(float("nan"))
+            ml.fill_(-10)
+            cache.clear_step_f2()
+            result = run(2)[0]
+            assert result.flatten().tolist() == [4., 5.]
+            assert all(x.isfinite().all() for x in graph.inputs.values())
+            assert all(graph.inputs[k].is_contiguous() for k in g._TRIPLET)
+            assert ml.eq(-10).all() and cache.get_triplet("512", 0)[0].eq(0).all()
+            assert seen == [([0., 1.], True), ([2.], True)]
+            assert lease.stats()["direct_graph_stages"] == 1
+            assert lease.stats()["stem_row_assembly_reuses"] == 2
+            assert not state._lifetime.local.borrowing and state._lifetime.local.ticket is None
+            with pytest.raises(RuntimeError, match="active video"):
+                lease.swap_weights_inplace({})
+            replay = graph.graph.replay
+            monkeypatch.setattr(graph.graph, "replay", lambda: (_ for _ in ()).throw(ValueError("failed")))
+            with pytest.raises(ValueError, match="failed"):
+                run(3)
+            assert state._lifetime.local.ticket is None and not state._lifetime.local.borrowing
+            monkeypatch.setattr(graph.graph, "replay", replay)
+            assert run(4)[0].flatten().tolist() == [8., 9.]
+            assert result.flatten().tolist() == [4., 5.]
+            raise RuntimeError("test failure")
+        assert cache.has_frame("512", 4) and cache.has_f2("512", 4)
+        assert not g._VIDEO_DISPATCHERS
+        assert klass._run_model_batch is native
+
+
+def test_g83_shared_native_multiview_parity(upstream, monkeypatch):
+    ev, models = upstream
+    torch.manual_seed(83)
+    model = tiny(models)
+    cfg = ev.SlidingWindowConfig(img_size=64, ms_img_size=80, window_size=4, tta="hflip_ms640",
+                                 tta_fusion="hellinger", stream_native_640=True, dtype="float32")
+    rgb, hi = [torch.randint(256, (2, 4, 3, s, s), dtype=torch.uint8) for s in (64, 80)]
+    masks, masks_hi = [list(torch.rand(3, 1, s, s)) for s in (64, 80)]
+    ids = [[0, 1, 2, 3]] * 3
+
+    def run():
+        ads = [ev.SlidingWindowStreamingAdapter(model, cfg) for _ in ids]
+        caches = [ev._VideoRGBStemCache() for _ in range(2)]
+        for i, ad in enumerate(ads):
+            ad.attach_video_caches(stem_cache=caches[i // 2])
+        out = ads[0]._forward_windows_tta_batch(
+            [list(rgb[i]) for i in (0, 0, 1)], masks, adapters=ads, n_new=1, slice_to_n_new=True,
+            windows_640_u8=[list(hi[i]) for i in (0, 0, 1)], prompts_640_f32=masks_hi,
+            window_frame_ids_batch=ids)
+        assert set(caches[0]._entries) == {"512", "512_hflip", "640", "640_hflip"}
+        return out, [(c.hits, c.misses, {k: list(v) for k, v in c._lru.items()}) for c in caches]
+
+    ref, lru = run()
+    with g.install_pr2i_w24_streaming_eval_accel(model, share_video_stem=True, window=4) as lease:
+        state = lease.state
+        monkeypatch.setattr(g, "_STRICT_SIDES", (640, 64, 80))
+        monkeypatch.setattr(g, "_cuda_eval", lambda frames: True)
+        monkeypatch.setattr(state, "eligible", lambda: True)
+        monkeypatch.setattr(state, "_signature", lambda device: ())
+        with g.video_stem_scope(ev, state):
+            got, actual_lru = run()
+        assert actual_lru == lru and lease.stats()["stem_row_assembly_reuses"] == 4
+        assert all(torch.equal(x.contiguous().view(torch.uint8), y.contiguous().view(torch.uint8))
+                   if x is not None else y is None for x, y in zip(ref, got))
+
+
+def test_g83_shared_overflow_and_missing_f2(upstream):
+    ev, models = upstream
+    model = tiny(models)
+    cache = ev._VideoRGBStemCache(capacity=64, pinned_indices=(0, 1))
+    ids = [tuple(range(i, i + 24)) for i in (0, 22, 44)]
+    with g.install_pr2i_w24_streaming_eval_accel(model, share_video_stem=True) as lease, torch.inference_mode():
+        rgb = torch.zeros(3, 24, 3, 32, 32)
+        rows = g._shared_stem_rows(lease.state, rgb, "512", [cache] * 3, ids)
+        assert len(cache._entries["512"]) == 68 and cache.misses == 68 and cache.hits == 72
+        assert "f2_rgb" in rows and lease.stats()["stem_row_assembly_reuses"] == 0
+        cache.clear_step_f2()
+        rows = g._shared_stem_rows(lease.state, rgb[:1], "512", [cache], [tuple(range(23)) + (68,)])
+        assert len(cache._entries["512"]) == 64 and 23 not in cache._entries["512"]
+        cache.clear_step_f2()
+        assert "f2_rgb" not in g._shared_stem_rows(lease.state, rgb[:1], "512", [cache], [tuple(range(23)) + (68,)])
+
+
+def test_g83_overflow_pressure_and_real_oom(upstream, monkeypatch):
+    from contextlib import nullcontext
+
+    class Frames:
+        is_cuda = True
+        device = "cuda:0"
+
+        def size(self, dim):
+            return (8, 24, 3, 1152, 1152)[dim]
+
+    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda device: 0)
+    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda device: 0)
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+    monkeypatch.setattr(g, "_engines", lambda *a, **kw: nullcontext())
+    with g.install_pr2i_w24_streaming_eval_accel(tiny(upstream[1]), strict_graphs=True) as lease:
+        s = lease.state
+        s.graphs["resident"] = object()
+        monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device: (100 << 30, 256 << 30))
+        s._prepare_eager(Frames())
+        assert s.graphs and not s.vram_cap_tripped
+        calls = []
+
+        def oom_once(*args, **kw):
+            calls.append(1)
+            if len(calls) == 1:
+                raise torch.cuda.OutOfMemoryError("real allocation failure")
+            return "retry"
+
+        monkeypatch.setattr(s, "run_model", oom_once)
+        assert s._eager(Frames(), None, {}) == "retry"
+        assert not s.graphs and s.vram_cap_tripped and s.counters["graph_oom_fallbacks"] == 1
+    with g.install_pr2i_w24_streaming_eval_accel(tiny(upstream[1]), strict_graphs=True) as lease:
+        s = lease.state
+        s.graphs["resident"] = object()
+        monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device: (1, 256 << 30))
+        s._prepare_eager(Frames())
+        assert not s.graphs and s.vram_cap_tripped and s.counters["graph_pressure_evictions"] == 1
+
+
+def test_g83_640_exclusions_and_swap(upstream, monkeypatch):
+    model = tiny(upstream[1])
+    monkeypatch.setattr(type(model), "forward", lambda *a, **kw: "native")
+    monkeypatch.setattr(torch.cuda, "stream", lambda stream: g.nullcontext())
+    with g.install_pr2i_w24_streaming_eval_accel(model, strict_graphs=True, window=8) as lease:
+        state = lease.state
+        _strict_cpu_graphs(monkeypatch, state)
+        before = _weights(model)
+        changed = {k: v + .125 if v.is_floating_point() else v.clone() for k, v in before.items()}
+        frames = torch.empty((1, 8, 3, 640, 640), device="meta")
+        pm = torch.empty((1, 1, 640, 640), device="meta")
+        cached = {k: torch.empty(1, 8, 1, 1, 1, device="meta") for k in g._TRIPLET}
+        cached["f2_rgb"] = torch.empty(1, 1, 1, 1, 1, device="meta")
+
+        def run(**kwargs):
+            with torch.inference_mode():
+                return model(frames, pm, **kwargs)
+
+        assert run() == run(query_only_last_n=1) == run(cached_rgb_stem=cached, query_only_last_n=4) == "native"
+        assert run(query_only_last_n=True, cached_rgb_stem=cached) == "native"
+        with model.register_forward_pre_hook(lambda *a: None):
+            assert run(query_only_last_n=1, cached_rgb_stem=cached) == "native"
+        assert run(query_only_last_n=1, cached_rgb_stem=cached)
+        graph, = state.graphs.values()
+        lease.freeze_admission()
+        for weights in (changed, before):
+            lease.swap_weights_inplace(weights)
+            assert run(query_only_last_n=1, cached_rgb_stem=cached)
+            assert list(state.graphs.values()) == [graph]
+        stats = lease.stats()
+        assert stats["captures"] == 1 and stats["graph_hits"] == 2 and not stats["graph_invalidations"]
+        assert stats["activation_generation"] == 2
+
+
+@pytest.mark.parametrize("tta", ["none", "hflip_ms640"])
+def test_g83_strict_history_parity(upstream, monkeypatch, tta):
+    from types import SimpleNamespace
+
+    ev, models = upstream
+    torch.manual_seed(831)
+    model = tiny(models)
+    cfg = ev.SlidingWindowConfig(img_size=32, ms_img_size=48, window_size=4, tta=tta,
+                                 tta_fusion="hellinger", stream_native_640=True, dtype="float32")
+    rgb, hi = [torch.randint(256, (7, 3, side, side), dtype=torch.uint8) for side in (32, 48)]
+    masks, masks_hi = [torch.rand(2, 1, side, side) for side in (32, 48)]
+
+    def trajectory():
+        video = SimpleNamespace(_stem_cache=None, _use_rgb_stem_cache=True, _use_device_frame_ring=False,
+                                _stem_cache_capacity=64, _pinned_prompt_indices={0})
+        ads = [ev.SlidingWindowStreamingAdapter(model, cfg) for _ in range(2)]
+        for i, ad in enumerate(ads):
+            ev._StreamingVideoRunner._ensure_video_caches_for_adapter(video, ad)
+            ad.attach_video_caches(stem_cache=video._stem_cache)
+            ad.reset(rgb[0], masks[i], frame_p_640_u8=hi[0], prompt_mask_p_640_f32=masks_hi[i])
+        result = []
+        for f in range(1, len(rgb)):
+            rows = ads[0].step_chunk_group([(a, [rgb[f]], [f], [hi[f]]) for a in ads])
+            for a, (ml, ol, infos) in zip(ads, rows):
+                hist = a._history[-1]
+                result.append((ml.contiguous().numpy().tobytes(), ol.contiguous().numpy().tobytes(),
+                               json.dumps(infos, sort_keys=True), hist.frame_idx, hist.fed_pos,
+                               hist.q_score.hex(), hist.occ_prob.hex(), hist.pred_area_in))
+            video._stem_cache.clear_step_f2()
+        return result, video._stem_cache.hits, video._stem_cache.misses
+
+    expected = trajectory()
+    with g.install_pr2i_w24_streaming_eval_accel(model, share_video_stem=True, window=4) as lease:
+        monkeypatch.setattr(g, "_STRICT_SIDES", (640, 32, 48))
+        monkeypatch.setattr(g, "_cuda_eval", lambda frames: True)
+        monkeypatch.setattr(lease.state, "eligible", lambda: True)
+        monkeypatch.setattr(lease.state, "_signature", lambda device: ())
+        with g.video_stem_scope(ev, lease.state):
+            assert trajectory() == expected
+        assert lease.stats()["stem_row_assembly_reuses"] >= (3 if tta == "none" else 12)
+        assert not g._VIDEO_DISPATCHERS
+
+
+def test_g83_certifies_runner_and_tests():
+    hashes = g.files_sha256()
+    runner = g._MODULE.with_name("run_g63a_eval_vos_streaming.py")
+    for key, path in (("runner", runner), ("runner_tests", Path(__file__).with_name("test_" + runner.name))):
+        assert hashes[key] == hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+@pytest.mark.parametrize("strict,count,limit,expected", [
+    (False, 4, g._AUTO_VRAM, 48.), (False, 8, g._AUTO_VRAM, 48.), (False, 8, 72., 72.),
+    (True, 4, g._AUTO_VRAM, 80.), (True, 5, g._AUTO_VRAM, 144.), (True, 8, g._AUTO_VRAM, 144.),
+    (False, 4, None, None), (True, 4, None, None), (True, 8, None, None),
+    (True, 8, 0., 0.), (True, 4, 64., 64.), (True, 8, 48., 48.),
+])
+def test_g83_direct_graph_budget(upstream, strict, count, limit, expected):
+    model = tiny(upstream[1])
+    kwargs = dict(strict_graphs=strict, max_graphs=count)
+    if limit is not g._AUTO_VRAM:
+        kwargs["max_graph_vram_gib"] = limit
+    assert g._RGBWindows(model, **kwargs).max_graph_vram_gib == expected
+    with g.install_pr2i_w24_streaming_eval_accel(model, **kwargs) as lease:
+        assert lease.stats()["max_graph_vram_gib"] == expected
+        with g.install_pr2i_w24_streaming_eval_accel(model, **dict(kwargs, max_graph_vram_gib=expected)) as other:
+            assert other.state is lease.state
+
+
+@pytest.mark.parametrize("stage", [True, False])
+@pytest.mark.parametrize("mutation", ["clone", "negative_view", "offset", "neg_flag"])
+def test_g83_stale_graph_inputs_retire_before_any_write(upstream, monkeypatch, stage, mutation):
+    model = tiny(upstream[1])
+    with g.install_pr2i_w24_streaming_eval_accel(
+            model, strict_graphs=True, window=2, strict_sides=(640,)) as lease, torch.inference_mode():
+        state = lease.state
+        _strict_cpu_graphs(monkeypatch, state)
+        x = torch.zeros(1, 2, 3, 640, 640)
+        prompt = torch.zeros(1, 1, 640, 640)
+        stem = {k: torch.zeros(1, 2, 1, 1, 1) for k in g._TRIPLET}
+        stem["f2_rgb"] = torch.zeros(1, 1, 1, 1, 1)
+        rows = {k: [(0, tuple(t[0]))] for k, t in stem.items()}
+        kwargs = dict(query_only_last_n=1, cached_rgb_stem=stem)
+        assert model(x, prompt, **kwargs)["mask_logits"].eq(0).all()
+        plan, = state.graphs.values()
+        assert g._stage_candidate(state, x, prompt, rows).plan is plan
+        original = plan.inputs["f4_rgb"]
+        if mutation == "clone":
+            plan.inputs["f4_rgb"] = original.clone()
+        elif mutation == "negative_view":
+            plan.inputs["f4_rgb"] = original._neg_view()
+        elif mutation == "offset":
+            original.set_(torch.ones(3).untyped_storage(), 1, original.shape, original.stride())
+        else:
+            torch._C._set_neg(original, True)
+        plan.graph.replay = lambda: pytest.fail("stale graph replay")
+        x.fill_(1.)
+        if stage:
+            assert g._stage_candidate(state, x, prompt, rows) is None
+        else:
+            assert model(x, prompt, **kwargs) == "eager"
+        assert not state.graphs and not state.graph_ledger and not state.graph_bytes
+        assert lease.stats()["graph_invalidations"] == 1
+        assert plan.inputs["rgb"].eq(0).all()
+
+
+def test_g83_video_stem_scopes_exit_out_of_order(upstream, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    import threading
+    from types import SimpleNamespace
+
+    ev, models = upstream
+    cls, runner = ev.SlidingWindowStreamingAdapter, ev._StreamingVideoRunner
+    native, ensure = cls._run_model_batch, runner._ensure_video_caches_for_adapter
+    entered_a, entered_b, exited_a = (threading.Event() for _ in range(3))
+    history = []
+    models_ab = [tiny(models), tiny(models)]
+    monkeypatch.setattr(g, "_video_run", lambda ev, state, *a: state)
+
+    def exercise(i):
+        with g.install_pr2i_w24_streaming_eval_accel(models_ab[i], share_video_stem=True) as lease:
+            if i:
+                assert entered_a.wait(10)
+            with g.video_stem_scope(ev, lease.state):
+                history.append(("enter", i))
+                ad = SimpleNamespace(model=models_ab[i])
+                assert cls._run_model_batch(ad, None, None) is lease.state
+                if i == 0:
+                    entered_a.set()
+                    assert entered_b.wait(10)
+                else:
+                    entered_b.set()
+                    assert exited_a.wait(10)
+                    assert cls._run_model_batch(ad, None, None) is lease.state
+                    assert runner._ensure_video_caches_for_adapter is not ensure
+            history.append(("exit", i))
+            if i == 0:
+                exited_a.set()
+            return weakref.ref(lease.state)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        refs = list(pool.map(exercise, range(2)))
+    assert history == [("enter", 0), ("enter", 1), ("exit", 0), ("exit", 1)]
+    assert cls._run_model_batch is native and runner._ensure_video_caches_for_adapter is ensure
+    gc.collect()
+    assert not g._VIDEO_DISPATCHERS and all(ref() is None for ref in refs)
+
+
+def _g83_cpu_video(ev, model, prompts=(0,), **config):
+    cfg = ev.SlidingWindowConfig(window_size=4, img_size=32, dtype="float32", **config)
+    paths = tuple(Path(f"{i}.png") for i in range(4))
+    mask = torch.ones(32, 32, dtype=torch.bool).numpy()
+    video = ev.VideoInferenceInput(
+        dataset="test", video_id="test", recording_key="test", frame_paths=paths,
+        frame_stems=tuple(p.stem for p in paths), orig_hw=mask.shape, eval_frame_indices=(),
+        fps=30., objects=tuple(ev.ObjectInferencePrompt(i + 1, i, mask) for i in prompts),
+        allow_multi_object_merge=False)
+    return video, lambda: ev.SlidingWindowStreamingAdapter(model, cfg, device="cpu")
+
+
+def _g83_cpu_frames(paths, *args, **kwargs):
+    return [torch.zeros(3, 32, 32, dtype=torch.uint8) for _ in paths]
+
+
+def _g83_cpu_runner(ev, model, **config):
+    video, factory = _g83_cpu_video(ev, model, (0, 1), **config)
+    return ev._StreamingVideoRunner(video, factory, img_size=32, use_device_frame_ring=False,
+                                    preloaded_frames=(_g83_cpu_frames(video.frame_paths), None))
+
+
+def _g83_cpu_batch(ad):
+    return ad._run_model_batch(torch.zeros(1, 3, 3, 32, 32), torch.ones(1, 1, 32, 32),
+                               adapters=[ad], slice_to_n_new=True, window_frame_ids_batch=[[0, 1, 2]])
+
+
+def _g83_step(runner, frame):
+    ad = runner.adapters[1]
+    (logits, _, _), = ad.step_chunk_group([(ad, [runner.all_frames_u8[frame]], [frame])])
+    runner._stem_cache.clear_step_f2()
+    return logits
+
+
+def _g83_cache_snapshot(cache):
+    # Preserve identities and order without touching the LRU via get_triplet.
+    return (cache.hits, cache.misses,
+            tuple((i, id(row)) for i, row in cache._entries["512"].items()),
+            tuple(cache._lru["512"]),
+            tuple((i, id(row)) for i, row in cache._step_f2["512"].items()))
+
+
+def _g83_hflip_runner(ev, model, *, frames=None):
+    runner = _g83_cpu_runner(ev, model, mem_policy="spread", stream_spread_v2=True,
+                             tta="hflip", tta_fusion="hellinger")
+    if frames is not None:
+        runner.all_frames_u8 = list(frames)
+    runner.prepare_next_step()
+    return runner
+
+
+class _G83Encoder:
+    __slots__ = ()
+    training = False
+
+    def __call__(self, *args, **kwargs):
+        return self.forward(*args, **kwargs)
+
+
+class _G83Namespace(_G83Encoder, g.SimpleNamespace):
+    pass
+
+
+@dataclass(slots=True)
+class _G83Slots(_G83Encoder):
+    forward: object
+    encode_rgb_stem_2d: object
+    training: bool = False
+
+
+class _G83Indirect(_G83Encoder):
+    def __init__(self, native):
+        self._inner = native
+
+    @property
+    def forward(self):
+        return self._inner.forward
+
+    def encode_rgb_stem_2d(self, *args, **kwargs):
+        return self._inner.encode_rgb_stem_2d(*args, **kwargs)
+
+
+class _G83SlottedInner(_G83Indirect):
+    __slots__ = ("_inner",)
+
+
+class _G83ShadowedDict(_G83Indirect):
+    @property
+    def __dict__(self):
+        return {}  # The inherited _inner still lives in the real instance dictionary.
+
+
+class _G83DictState(_G83Encoder):
+    def __init__(self, native):
+        self._state = {"model": native}
+
+    @property
+    def forward(self):
+        return self._state["model"].forward
+
+    def encode_rgb_stem_2d(self, *args, **kwargs):
+        return self._state["model"].encode_rgb_stem_2d(*args, **kwargs)
+
+
+class _G83ModelEncoder(_G83Encoder):
+    @property
+    def forward(self):
+        return self.model.forward
+
+    def encode_rgb_stem_2d(self, *args, **kwargs):
+        return self.model.encode_rgb_stem_2d(*args, **kwargs)
+
+
+def _g83_class_model(native, *, inherited=False):
+    class Base(_G83ModelEncoder):
+        model = native
+
+    class Sub(Base):
+        pass
+
+    return Sub() if inherited else Base()
+
+
+def _g83_class_state(native):
+    class Encoder(_G83ModelEncoder):
+        _state = {"m": native}
+
+        @property
+        def model(self):
+            return self._state["m"]
+
+    return Encoder()
+
+
+def _g83_dict_closure(native):
+    state = {"model": native}
+
+    class Encoder(_G83Encoder):
+        @property
+        def forward(self):
+            return state["model"].forward
+
+        def encode_rgb_stem_2d(self, *args, **kwargs):
+            return state["model"].encode_rgb_stem_2d(*args, **kwargs)
+
+    return Encoder()
+
+
+def _g83_shadowed_descriptor(native):
+    class GuardMeta(type):
+        def __getattribute__(cls, name):
+            pytest.fail(f"invoked descriptor metaclass lookup for {name}")
+
+        def __eq__(cls, other):
+            pytest.fail("invoked descriptor metaclass equality")
+
+    class Descriptor(metaclass=GuardMeta):
+        def __get__(self, instance, owner):
+            pytest.fail("bound a shadowed non-data descriptor")
+
+    class Encoder(_G83Encoder):
+        forward = Descriptor()
+
+    encoder = Encoder()
+    encoder.forward = native.forward
+    encoder.encode_rgb_stem_2d = native.encode_rgb_stem_2d
+    return encoder
+
+
+def _g83_foreign_slot(native):
+    class Context:
+        __slots__ = ("teacher",)
+
+    encoder = _G83Indirect(native)
+    encoder.module = Context.teacher  # Stored for use on a separate Context instance.
+    return encoder
+
+
+def _g83_closure(native):
+    from inspect import signature
+
+    def forward(*args, **kwargs):
+        return native.forward(*args, **kwargs)
+
+    # PR-2K checks the signature. Avoid @wraps, which would expose the owner via __wrapped__.
+    forward.__signature__ = signature(native.forward)
+    return _G83Namespace(forward=forward, encode_rgb_stem_2d=lambda *a, **kw: native.encode_rgb_stem_2d(*a, **kw))
+
+
+def _g83_super(native):
+    class Base(_G83ModelEncoder):
+        model = native
+
+    class Sub(Base):
+        model = None
+
+        @property
+        def forward(self):
+            return super().model.forward
+
+        def encode_rgb_stem_2d(self, *args, **kwargs):
+            return super().model.encode_rgb_stem_2d(*args, **kwargs)
+
+    return Sub()
+
+
+def _g83_wrapped(native):
+    class Encoder(_G83ModelEncoder):
+        __wrapped__ = native
+
+        @property
+        def model(self):
+            return self.__wrapped__
+
+    return Encoder()
+
+
+def _g83_module(native, *, dummy=False):
+    class Encoder(torch.nn.Module):
+        model = native
+
+        @property
+        def forward(self):
+            return self.model.forward
+
+        def encode_rgb_stem_2d(self, *args, **kwargs):
+            return self.model.encode_rgb_stem_2d(*args, **kwargs)
+
+    encoder = Encoder().eval()
+    if dummy:
+        encoder.dummy = torch.nn.Parameter(torch.zeros(1))
+    return encoder
+
+
+def _g83_property(native):
+    class Encoder(_G83ModelEncoder):
+        @property
+        def model(self):
+            return self.__dict__["model"]
+
+    encoder = Encoder()
+    encoder.__dict__["model"] = native
+    return encoder
+
+
+def _g83_hidden_default(native):
+    class Encoder(_G83ModelEncoder):
+        model = None
+
+        @property
+        def __dict__(self):
+            return {}
+
+    encoder = Encoder()
+    encoder.model = native
+    return encoder
+
+
+@pytest.fixture(params=[
+    pytest.param(lambda m: m, id="direct"),
+    pytest.param(lambda m: _G83Namespace(forward=m.forward, encode_rgb_stem_2d=m.encode_rgb_stem_2d), id="namespace"),
+    pytest.param(lambda m: _G83Slots(m.forward, m.encode_rgb_stem_2d), id="slots"),
+    pytest.param(_G83Indirect, id="dict-inner"),
+    pytest.param(_G83SlottedInner, id="slot-inner"),
+    pytest.param(_g83_closure, id="closure"),
+    pytest.param(_G83DictState, id="dict-state"),
+    pytest.param(_g83_dict_closure, id="dict-closure"),
+    pytest.param(_g83_class_model, id="class-model"),
+    pytest.param(lambda m: _g83_class_model(m, inherited=True), id="inherited-model"),
+    pytest.param(_g83_class_state, id="class-state"),
+    pytest.param(_G83ShadowedDict, id="shadowed-dict"),
+    pytest.param(_g83_shadowed_descriptor, id="shadowed-descriptor"),
+    pytest.param(_g83_foreign_slot, id="foreign-slot"),
+    pytest.param(_g83_super, id="super"),
+    pytest.param(_g83_wrapped, id="class-wrapped"),
+    pytest.param(_g83_module, id="module"),
+    pytest.param(lambda m: _g83_module(m, dummy=True), id="module-parameter"),
+    pytest.param(_g83_property, id="property-model"),
+    pytest.param(_g83_hidden_default, id="hidden-dict-default"),
+])
+def g83_encoder(request):
+    return request.param
+
+
+@pytest.mark.parametrize("guard_adapter", [False, True], ids=["encoder", "adapter"])
+def test_g83_dispatch_and_swap_skip_model_lookup(upstream, monkeypatch, guard_adapter):
+    ev, models = upstream
+
+    class GuardMeta(type):
+        def __getattribute__(cls, name):
+            pytest.fail(f"invoked metaclass lookup for {name}")
+
+        def __eq__(cls, other):
+            pytest.fail("compared a foreign class")
+
+    class RaisingDescriptor:
+        def __get__(self, instance, owner):
+            pytest.fail("invoked a descriptor")
+
+    class Encoder(metaclass=GuardMeta):
+        __slots__ = ()
+        __module__ = "second_opt.vos.models"
+        forward = encode_rgb_stem_2d = __dict__ = RaisingDescriptor()
+
+        def __getattribute__(self, name):
+            pytest.fail(f"invoked __getattribute__ for {name}")
+
+        def __getattr__(self, name):
+            pytest.fail(f"invoked __getattr__ for {name}")
+
+    # Stub the native evaluator so only the dispatcher and swap can touch the
+    # adapter. A Belady-only registration needs no model lookup for routing.
+    ad = Encoder() if guard_adapter else g.SimpleNamespace(model=Encoder())
+    video = g.SimpleNamespace(_stem_cache=None)
+    cls = ev.SlidingWindowStreamingAdapter
+    runner = ev._StreamingVideoRunner
+    weights = _weights(tiny(models))
+    calls = []
+
+    def native(*args):
+        token, = g._ACTIVE_DISPATCH_CALLS
+        assert type(token) is object
+        with pytest.raises(RuntimeError, match="cannot swap during active video evaluation"):
+            lease.swap_weights_inplace(weights)
+        calls.append(args)
+
+    monkeypatch.setattr(runner, "_ensure_video_caches_for_adapter", native)
+    monkeypatch.setattr(cls, "_run_model_batch", native)
+    monkeypatch.setattr(cls, "_forward_windows_tta_batch", native)
+    with g.install_pr2i_w24_streaming_eval_accel(tiny(models)) as lease, g.belady_stem_cache(ev):
+        runner._ensure_video_caches_for_adapter(video, ad)
+        cls._run_model_batch(ad, None, None)
+        cls._forward_windows_tta_batch(ad, [], [])
+        assert calls == [(video, ad), (ad, None, None), (ad, [], [])]
+        assert not g._ACTIVE_DISPATCH_CALLS
+        lease.swap_weights_inplace(weights)
+        assert lease.state.generation == 1
+
+
+def _g83_swap_target(models, model, alias):
+    if not alias:
+        return model
+    other = tiny(models)
+    other.load_state_dict(model.state_dict(), assign=True)
+    assert other.stem.s2_in.conv.weight.data_ptr() == model.stem.s2_in.conv.weight.data_ptr()
+    return other
+
+
+@pytest.mark.parametrize("alias", [False, True], ids=["same-model", "shared-storage"])
+def test_g83_belady_swap_matches_cold_checkpoint(upstream, alias, g83_encoder):
+    ev, models = upstream
+    torch.manual_seed(837)
+    model, cold = tiny(models), tiny(models)
+    target = _g83_swap_target(models, model, alias)
+    w2 = _weights(cold)
+    with g.belady_stem_cache(ev):
+        runner = _g83_hflip_runner(ev, g83_encoder(model))
+        control = _g83_hflip_runner(ev, cold)
+        # Record the warm-cache result before any swap can clear the reference.
+        warm = _g83_hflip_runner(ev, cold)
+        first = _g83_step(control, 1)
+        assert torch.equal(_g83_step(warm, 1), first)
+        assert not torch.equal(_g83_step(runner, 1), first)
+        expected = _g83_step(warm, 2)
+        caches = runner._stem_cache, control._stem_cache
+        for cache in caches:
+            assert isinstance(cache, g._BeladyStem) and cache in g._BELADY_CACHES
+            assert set(cache.slabs) == {"512", "512_hflip"}
+        snapshots = [_g83_cache_snapshot(cache) for cache in caches]
+        slabs = [cache.slabs.copy() for cache in caches]
+        with g.install_pr2i_w24_streaming_eval_accel(target) as lease:
+            with pytest.raises(ValueError, match="keys differ"):
+                lease.swap_weights_inplace({})
+            for cache, snapshot, saved in zip(caches, snapshots, slabs, strict=True):
+                assert _g83_cache_snapshot(cache) == snapshot
+                assert all(cache.slabs[k] is rows for k, rows in saved.items())
+            lease.swap_weights_inplace(w2)
+            for cache in caches:
+                assert not cache.slabs and not cache._entries
+            assert expected.numel() == 1024
+            assert torch.equal(_g83_step(control, 2), expected)
+            assert torch.equal(_g83_step(runner, 2), expected)
+
+
+@pytest.mark.parametrize("alias", [False, True], ids=["same-model", "shared-storage"])
+def test_g83_swap_after_final_close_between_hflip_views(upstream, monkeypatch, alias):
+    from concurrent.futures import ThreadPoolExecutor
+    import threading
+
+    ev, models = upstream
+    torch.manual_seed(837)
+    model, cold = tiny(models), tiny(models)
+    target = _g83_swap_target(models, model, alias)
+    w2 = _weights(cold)
+    expected = _g83_step(_g83_hflip_runner(ev, model), 1)
+    after = _g83_step(_g83_hflip_runner(ev, cold), 1)
+    assert not torch.equal(expected, after)
+    paused, resume = threading.Event(), threading.Event()
+    install = g.install_pr2i_w24_streaming_eval_accel
+
+    def evaluate():
+        with g.video_stem_scope(ev, state):
+            runner = _g83_hflip_runner(ev, model)
+            ad = runner.adapters[1]
+            run = ad._run_model_batch
+
+            def view(*args, **opts):
+                if opts["view_key"] == "512_hflip":
+                    paused.set()
+                    assert resume.wait(10)
+                return run(*args, **opts)
+
+            monkeypatch.setattr(ad, "_run_model_batch", view)
+            return _g83_step(runner, 1)
+
+    with install(model, strict_graphs=True, share_video_stem=True, window=4) as first, ThreadPoolExecutor(1) as pool:
+        state = first.state
+        pending = pool.submit(evaluate)
+        assert paused.wait(10) and not state._inflight_calls
+        first.close()
+        assert state not in g._LIVE_STATES
+        with install(target) as replacement:
+            try:
+                with pytest.raises(RuntimeError, match="cannot swap during active video evaluation"):
+                    replacement.swap_weights_inplace(w2)
+            finally:
+                resume.set()
+            actual = pending.result(timeout=10)
+            assert actual.numel() == 1024 and torch.equal(actual, expected)
+            replacement.swap_weights_inplace(w2)
+            assert torch.equal(_g83_step(_g83_hflip_runner(ev, model), 1), after)
+
+
+@pytest.mark.parametrize("alias", [False, True], ids=["same-model", "shared-storage"])
+def test_g83_retired_video_dispatch_during_swap_copy(upstream, monkeypatch, alias, g83_encoder):
+    from concurrent.futures import ThreadPoolExecutor
+    import threading
+
+    ev, models = upstream
+    model, unrelated, cold = tiny(models), tiny(models), tiny(models)
+    target = _g83_swap_target(models, model, alias)
+    w2 = _weights(cold)
+    with g.install_pr2i_w24_streaming_eval_accel(model) as first:
+        old = first.state
+    caller = g83_encoder(model)
+    videos = [_g83_cpu_runner(ev, m, tta="hflip") for m in (caller, target, unrelated, g83_encoder(unrelated))]
+    for video in videos:
+        video.prepare_next_step()
+        assert video._stem_cache.misses == 0
+    copied, resume = threading.Event(), threading.Event()
+    copy = torch.Tensor.copy_
+
+    def pause(dst, *args, **kwargs):
+        result = copy(dst, *args, **kwargs)
+        if dst is target.stem.s2_in.conv.weight:
+            copied.set()
+            assert resume.wait(10)
+        return result
+
+    monkeypatch.setattr(torch.Tensor, "copy_", pause)
+    with (g.install_pr2i_w24_streaming_eval_accel(target) as lease, ThreadPoolExecutor(1) as pool,
+          g.belady_stem_cache(ev)):
+        after = _g83_step(_g83_hflip_runner(ev, cold), 1)
+        swapping = pool.submit(lease.swap_weights_inplace, w2)
+        try:
+            assert copied.wait(10) and lease.state._swap_intervals and lease.state._corrupt_weights
+            with pytest.raises(RuntimeError, match="cannot enter video scope during weight swap"):
+                with g.video_stem_scope(ev, old):
+                    pytest.fail("admitted a retired scope mid-copy")
+            for video in videos:
+                ad = video.adapters[1]
+                with pytest.raises(RuntimeError, match="cannot run video evaluation during weight swap"):
+                    _g83_cpu_runner(ev, ad.model).prepare_next_step()
+                with pytest.raises(RuntimeError, match="cannot run video evaluation during weight swap"):
+                    _g83_cpu_batch(ad)
+                # TTA itself must reject entry before the inner batch can run.
+                with monkeypatch.context() as guard:
+                    guard.setattr(ad, "_run_model_batch", lambda *a, **kw: pytest.fail("TTA entered a view"))
+                    with pytest.raises(RuntimeError, match="cannot run video evaluation during weight swap"):
+                        _g83_step(video, 1)
+                assert video._stem_cache.misses == 0
+            assert not g._ACTIVE_DISPATCH_CALLS
+        finally:
+            resume.set()
+        swapping.result(timeout=10)
+        assert not lease.state._swap_intervals
+        actual = _g83_step(_g83_hflip_runner(ev, caller), 1)
+        assert actual.numel() == 1024 and torch.equal(actual, after)
+
+
+def _g83_swap_at_lookup(cache, view, swap, evaluate, *, hit_frame=None):
+    from concurrent.futures import ThreadPoolExecutor
+    from unittest.mock import patch
+
+    has_frame = cache.has_frame
+    attempted = False
+
+    def lookup(view_key, frame):
+        nonlocal attempted
+        present = has_frame(view_key, frame)
+        if view_key == view and not attempted:
+            if hit_frame is not None:
+                assert present and frame == hit_frame
+            attempted = True
+            # Keep evaluation on the Belady thread until the other thread finishes its swap attempt.
+            pool.submit(swap).result(timeout=10)
+        return present
+
+    with ThreadPoolExecutor(1) as pool, patch.object(cache, "has_frame", lookup):
+        result = evaluate()
+    assert attempted
+    return result
+
+
+def _g83_swap_between_views(runner, swap):
+    from concurrent.futures import ThreadPoolExecutor
+    from unittest.mock import patch
+
+    ad = runner.adapters[1]
+    run = ad._run_model_batch
+    views = []
+
+    def view(*args, **opts):
+        result = run(*args, **opts)
+        views.append(opts["view_key"])
+        if opts["view_key"] == "512":
+            # The inner batch reservation has ended, but TTA still needs the flipped view.
+            pool.submit(swap).result(timeout=10)
+        return result
+
+    with ThreadPoolExecutor(1) as pool, patch.object(ad, "_run_model_batch", view):
+        result = _g83_step(runner, 1)
+    assert views == ["512", "512_hflip"]
+    return result
+
+
+@pytest.mark.parametrize("alias", [False, True], ids=["same-model", "shared-storage"])
+@pytest.mark.parametrize("installed", [True, False], ids=["before-dispatch", "during-dispatch"])
+@pytest.mark.parametrize("between_views", [False, True], ids=["second-view", "between-views"])
+def test_g83_belady_dispatch_excludes_replacement_swap(upstream, alias, installed, between_views, g83_encoder):
+    from contextlib import ExitStack
+
+    ev, models = upstream
+    torch.manual_seed(837)
+    model, cold = tiny(models), tiny(models)
+    target = _g83_swap_target(models, model, alias)
+    w1, w2 = _weights(model), _weights(cold)
+    expected = _g83_step(_g83_hflip_runner(ev, model), 1)
+    control = _g83_hflip_runner(ev, cold)
+    assert not torch.equal(expected, _g83_step(control, 1))
+    after = _g83_step(control, 2)
+    install = g.install_pr2i_w24_streaming_eval_accel
+    first = install(model)
+    first.close()
+
+    with ExitStack() as leases, g.belady_stem_cache(ev):
+        replacement = leases.enter_context(install(target)) if installed else None
+        runner = _g83_hflip_runner(ev, g83_encoder(model))
+        cache = runner._stem_cache
+        assert isinstance(cache, g._BeladyStem)
+
+        def rejected():
+            nonlocal replacement
+            if replacement is None:
+                replacement = leases.enter_context(install(target))
+            # The first view has already published its W1 triplets.
+            assert cache.slabs
+            snapshot = _g83_cache_snapshot(cache)
+            with pytest.raises(RuntimeError, match="cannot swap during active video evaluation"):
+                replacement.swap_weights_inplace(w2)
+            assert replacement.state.generation == 0 and not replacement.state._swap_intervals
+            assert all(torch.equal(w1[k], v) for k, v in _weights(target).items())
+            assert cache.slabs and _g83_cache_snapshot(cache) == snapshot
+
+        if between_views:
+            actual = _g83_swap_between_views(runner, rejected)
+        else:
+            actual = _g83_swap_at_lookup(cache, "512_hflip", rejected, lambda: _g83_step(runner, 1))
+        assert not g._ACTIVE_DISPATCH_CALLS
+        assert actual.numel() == 1024 and torch.equal(actual, expected)
+        replacement.swap_weights_inplace(w2)
+        assert not cache.slabs and not cache._entries
+        actual = _g83_step(runner, 2)
+        assert actual.numel() == 1024 and torch.equal(actual, after)
+
+
+@pytest.mark.parametrize("installed", [True, False], ids=["before-dispatch", "during-dispatch"])
+def test_g83_unrelated_belady_dispatch_excludes_swap(upstream, installed, g83_encoder):
+    from contextlib import ExitStack
+
+    ev, models = upstream
+    torch.manual_seed(837)
+    unrelated, target, w2 = tiny(models), tiny(models), _weights(tiny(models))
+    encoder = g83_encoder(unrelated)
+    with ExitStack() as leases, g.belady_stem_cache(ev):
+        def install():
+            return leases.enter_context(g.install_pr2i_w24_streaming_eval_accel(target))
+
+        lease = install() if installed else None
+        control = _g83_hflip_runner(ev, unrelated)
+        expected = _g83_step(control, 1)
+        after = _g83_step(control, 2)
+        runner = _g83_hflip_runner(ev, encoder)
+        cache = runner._stem_cache
+
+        def swap():
+            nonlocal lease
+            if lease is None:
+                lease = install()
+            slabs = cache.slabs.copy()
+            snapshot = _g83_cache_snapshot(cache)
+            with pytest.raises(RuntimeError, match="cannot swap during active video evaluation"):
+                lease.swap_weights_inplace(w2)
+            assert lease.state.generation == 0 and not lease.state._swap_intervals
+            assert slabs and all(cache.slabs[k] is rows for k, rows in slabs.items())
+            assert _g83_cache_snapshot(cache) == snapshot
+
+        actual = _g83_swap_between_views(runner, swap)
+        assert actual.numel() == 1024 and torch.equal(actual, expected)
+        assert set(cache.slabs) == {"512", "512_hflip"}
+        lease.swap_weights_inplace(w2)
+        assert not cache.slabs and not cache._entries
+        assert not control._stem_cache.slabs and not control._stem_cache._entries
+        actual = _g83_step(runner, 2)
+        assert actual.numel() == 1024 and torch.equal(actual, after)
+
+
+def test_g83_rebound_assign_belady_excludes_swap(upstream):
+    ev, models = upstream
+    torch.manual_seed(837)
+    a = tiny(models)
+    b = _g83_swap_target(models, a, alias=True)
+    w2 = _weights(tiny(models))
+    with g.install_pr2i_w24_streaming_eval_accel(b) as lease_b, g.belady_stem_cache(ev):
+        runner = _g83_hflip_runner(ev, a)
+        cache = runner._stem_cache
+        assert cache in g._BELADY_CACHES
+        assert g._intervals_overlap(g._model_intervals(a), g._model_intervals(b))
+        first = _g83_step(runner, 1)
+        assert cache.has_frame("512", 0)
+
+        # Keep identical values so the cached frame is valid, but rebind every
+        # parameter to storage disjoint from the original swap target.
+        disjoint_weights = {k: v.clone() for k, v in a.state_dict().items()}
+        a.load_state_dict(disjoint_weights, assign=True)
+        assert not g._intervals_overlap(g._model_intervals(a), g._model_intervals(b))
+        control = _g83_hflip_runner(ev, a)
+        assert torch.equal(_g83_step(control, 1), first)
+        expected = _g83_step(control, 2)
+
+        def rejected():
+            # has_frame already returned a hit. Clearing here would make
+            # get_triplet fail on the pinned prompt.
+            with pytest.raises(RuntimeError, match="cannot swap during active video evaluation"):
+                lease_b.swap_weights_inplace(w2)
+            assert lease_b.state.generation == 0 and cache.slabs
+
+        actual = _g83_swap_at_lookup(cache, "512", rejected, lambda: _g83_step(runner, 2), hit_frame=0)
+        assert actual.numel() == 1024 and torch.equal(actual, expected)
+        assert not g._ACTIVE_DISPATCH_CALLS
+        lease_b.swap_weights_inplace(w2)
+        assert lease_b.state.generation == 1 and not cache.slabs and not cache._entries
+        assert all(torch.equal(w2[k], v) for k, v in _weights(b).items())
+
+
+def test_g83_class_method_delegation_excludes_swap(upstream, monkeypatch):
+    ev, models = upstream
+    torch.manual_seed(837)
+    a, b = tiny(models), tiny(models)
+    assert not g._intervals_overlap(g._model_intervals(a), g._model_intervals(b))
+    w2 = _weights(tiny(models))
+    stem_type = type(a.stem)
+    encode = stem_type.encode_rgb_2d
+
+    def delegate(stem, frames):
+        return encode(b.stem if stem is a.stem else stem, frames)
+
+    monkeypatch.setattr(stem_type, "encode_rgb_2d", delegate)
+    # Nonzero, asymmetric frames make both the delegated weights and HFlip observable.
+    frames = torch.randint(256, (4, 3, 32, 32), dtype=torch.uint8)
+    with g.install_pr2i_w24_streaming_eval_accel(b) as lease_b, g.belady_stem_cache(ev):
+        control = _g83_hflip_runner(ev, a, frames=frames)
+        expected = _g83_step(control, 1)
+        before = _g83_step(control, 2)
+        runner = _g83_hflip_runner(ev, a, frames=frames)
+        cache = runner._stem_cache
+
+        def rejected():
+            assert set(cache.slabs) == {"512"}
+            with pytest.raises(RuntimeError, match="cannot swap during active video evaluation"):
+                lease_b.swap_weights_inplace(w2)
+            assert lease_b.state.generation == 0
+
+        actual = _g83_swap_between_views(runner, rejected)
+        assert actual.numel() == 1024 and torch.equal(actual, expected)
+        assert set(cache.slabs) == {"512", "512_hflip"}
+        lease_b.swap_weights_inplace(w2)
+        assert not cache.slabs and not cache._entries
+        cold = _g83_hflip_runner(ev, a, frames=frames)
+        assert not torch.equal(_g83_step(cold, 1), expected)
+        after = _g83_step(cold, 2)
+        assert not torch.equal(after, before)
+        actual = _g83_step(runner, 2)
+        assert actual.numel() == 1024 and torch.equal(actual, after)
+
+
+def test_g83_create_cache_excludes_swap(upstream, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    ev, models = upstream
+    model, target = tiny(models), tiny(models)
+    w2 = _weights(tiny(models))
+    ensure = ev._StreamingVideoRunner._ensure_video_caches_for_adapter
+    spread = g._spread_uses
+    attempts = []
+
+    def rejected(stage):
+        with pytest.raises(RuntimeError, match="cannot swap during active video evaluation"):
+            lease.swap_weights_inplace(w2)
+        attempts.append(stage)
+
+    def pause(video, ad):
+        ensure(video, ad)
+        assert type(video._stem_cache) is ev._VideoRGBStemCache
+        pool.submit(rejected, "before upgrade").result(timeout=10)
+
+    def schedule(*args):
+        pool.submit(rejected, "during upgrade").result(timeout=10)
+        return spread(*args)
+
+    monkeypatch.setattr(ev._StreamingVideoRunner, "_ensure_video_caches_for_adapter", pause)
+    monkeypatch.setattr(g, "_spread_uses", schedule)
+    with (g.install_pr2i_w24_streaming_eval_accel(target) as lease, ThreadPoolExecutor(1) as pool,
+          g.belady_stem_cache(ev)):
+        runner = _g83_hflip_runner(ev, model)
+        assert attempts == ["before upgrade", "during upgrade"]
+        assert lease.state.generation == 0 and not g._ACTIVE_DISPATCH_CALLS
+        cache = runner._stem_cache
+        assert isinstance(cache, g._BeladyStem) and cache in g._BELADY_CACHES
+        lease.swap_weights_inplace(w2)
+        assert lease.state.generation == 1 and cache in lease.state.belady_caches
+
+
+@pytest.mark.parametrize("change", ["assign", "forward"])
+def test_g83_belady_late_alias_and_monkeypatch_cleared_on_swap(upstream, change):
+    ev, models = upstream
+    model, unrelated, cold = tiny(models), tiny(models), tiny(models)
+    with g.belady_stem_cache(ev):
+        runner = _g83_hflip_runner(ev, unrelated)
+        cache = runner._stem_cache
+        assert cache in g._BELADY_CACHES
+        assert not g._intervals_overlap(g._model_intervals(unrelated), g._model_intervals(model))
+        _g83_step(runner, 1)
+        assert cache.slabs
+        if change == "assign":
+            unrelated.load_state_dict(model.state_dict(), assign=True)
+            assert g._intervals_overlap(g._model_intervals(unrelated), g._model_intervals(model))
+        else:
+            unrelated.forward = model.forward
+        with g.install_pr2i_w24_streaming_eval_accel(model) as lease:
+            lease.swap_weights_inplace(_weights(cold))
+        assert not cache.slabs and not cache._entries
+
+
+def test_g83_belady_non_module_dispatch(upstream, monkeypatch, g83_encoder):
+    ev, models = upstream
+    model = tiny(models)
+    encoder = g83_encoder(model)
+
+    def evaluate():
+        runner = _g83_hflip_runner(ev, encoder)
+        assert isinstance(runner._stem_cache, g._BeladyStem)
+        assert _g83_cpu_batch(runner.adapters[1])[0].numel() == 1024
+        return _g83_step(runner, 1)
+
+    with g.belady_stem_cache(ev):
+        expected = evaluate()
+        with g.install_pr2i_w24_streaming_eval_accel(tiny(models)) as lease:
+            swap = lease.state._swap_locked
+
+            def during_swap(*args):
+                assert lease.state._swap_intervals
+                with pytest.raises(RuntimeError, match="cannot run video evaluation during weight swap"):
+                    evaluate()
+                return swap(*args)
+
+            monkeypatch.setattr(lease.state, "_swap_locked", during_swap)
+            lease.swap_weights_inplace(_weights(tiny(models)))
+            assert lease.state.generation == 1
+            assert torch.equal(evaluate(), expected)
+    assert not g._ACTIVE_DISPATCH_CALLS
+
+
+@pytest.mark.parametrize("belady", [False, True], ids=["video", "belady"])
+def test_g83_dispatch_skips_model_intervals_without_swap(upstream, g83_encoder, belady):
+    from unittest.mock import patch
+
+    ev, models = upstream
+    model = tiny(models)
+    with (g.install_pr2i_w24_streaming_eval_accel(model, share_video_stem=True, window=4) as lease,
+          g.belady_stem_cache(ev) if belady else g.video_stem_scope(ev, lease.state)):
+        with patch.object(g, "_model_intervals", wraps=g._model_intervals) as intervals:
+            for target in (g83_encoder(model), g83_encoder(tiny(models))):
+                runner = _g83_hflip_runner(ev, target)
+                assert isinstance(runner._stem_cache, g._BeladyStem) is belady
+                assert _g83_cpu_batch(runner.adapters[1])[0].numel() == 1024
+                assert _g83_step(runner, 1).numel() == 1024
+            intervals.assert_not_called()
+    assert not g._ACTIVE_DISPATCH_CALLS
+
+
+def test_g83_unrelated_native_dispatch_excludes_swap(upstream):
+    ev, models = upstream
+    model, unrelated = tiny(models), tiny(models)
+    w2 = _weights(tiny(models))
+    runner = _g83_cpu_runner(ev, unrelated)
+    runner.prepare_next_step()
+    ad, cache = runner.adapters[1], runner._stem_cache
+    expected = _g83_cpu_batch(ad)[0]
+    misses = cache.misses
+    with g.install_pr2i_w24_streaming_eval_accel(model) as lease, g.belady_stem_cache(ev):
+        def rejected():
+            with pytest.raises(RuntimeError, match="cannot swap during active video evaluation"):
+                lease.swap_weights_inplace(w2)
+
+        actual = _g83_swap_at_lookup(cache, "512", rejected, lambda: _g83_cpu_batch(ad)[0])
+        assert actual.numel() == 1024 and torch.equal(actual, expected)
+        assert not g._ACTIVE_DISPATCH_CALLS
+        lease.swap_weights_inplace(w2)
+        assert lease.state.generation == 1
+        assert type(cache) is ev._VideoRGBStemCache and cache.misses == misses
+        assert torch.equal(_g83_cpu_batch(ad)[0], expected) and cache.misses == misses
+
+
+@pytest.mark.parametrize("worker", [False, True], ids=["same-thread", "unregistered-thread"])
+@pytest.mark.parametrize("batched", [False, True], ids=["step-chunk-group", "iter-infer-videos-batched"])
+def test_g83_unrelated_native_lru(upstream, monkeypatch, batched, worker):
+    from concurrent.futures import ThreadPoolExecutor
+
+    ev, models = upstream
+    torch.manual_seed(837)
+    model, other = tiny(models), tiny(models)
+    cls = ev.SlidingWindowStreamingAdapter
+    step = cls.step_chunk_group
+    monkeypatch.setattr(ev, "preload_video_frames_u8", _g83_cpu_frames)
+    outputs = []
+
+    def observe(items):
+        result = step(items)
+        cache = items[0][0]._stem_cache
+        outputs.append((result[0][0].clone(), cache.misses, cache.hits, tuple(cache._lru["512"])))
+        return result
+
+    monkeypatch.setattr(cls, "step_chunk_group", staticmethod(observe))
+
+    def run():
+        outputs.clear()
+        if batched:
+            video, factory = _g83_cpu_video(ev, model)
+            (_, result), = ev.iter_infer_videos_batched(
+                [video], factory, img_size=32, use_device_frame_ring=False, async_preload=False)
+            assert result.n_forwards == 3
+        else:
+            runner = _g83_cpu_runner(ev, model)
+            runner.prepare_next_step()
+            for frame in range(1, 4):
+                _g83_step(runner, frame)
+        assert len(outputs) == 3
+        return outputs.copy()
+
+    with ThreadPoolExecutor(1) as pool:
+        def evaluate():
+            return pool.submit(run).result(timeout=10) if worker else run()
+
+        expected = evaluate()
+        with (g.install_pr2i_w24_streaming_eval_accel(other, share_video_stem=True) as lease,
+              g.video_stem_scope(ev, lease.state)):
+            actual = evaluate()
+            assert lease.stats()["stem_rows"] == 0
+        assert [row[1] for row in actual] == [2, 3, 4]
+        for (row, *lru), (ref, *control) in zip(actual, expected, strict=True):
+            assert lru == control
+            assert row.numel() == 1024 and torch.equal(row, ref)
+
+
+def test_g83_video_dispatch_selects_latest_live_match(upstream, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    ev, models = upstream
+    cls = ev.SlidingWindowStreamingAdapter
+    tta = cls._forward_windows_tta_batch
+    model = tiny(models)
+    ad = g.SimpleNamespace(model=model)
+
+    def native(adapter, frames, prompt, **opts):
+        assert (adapter, frames, prompt, opts) == (ad, "frames", "prompt", {"adapters": None})
+        return "native"
+
+    def run():
+        return cls._run_model_batch(ad, "frames", "prompt", adapters=None)
+
+    monkeypatch.setattr(cls, "_run_model_batch", native)
+    monkeypatch.setattr(g, "_video_run", lambda ev, state, *args: state)
+    with (g._Lease(g._RGBWindows(model)) as first, g._Lease(g._RGBWindows(model)) as second,
+          ThreadPoolExecutor(1) as pool, g.belady_stem_cache(ev)):
+        assert run() == "native"
+        with g.video_stem_scope(ev, first.state):
+            assert run() is first.state
+            with g.video_stem_scope(ev, second.state):
+                assert cls._forward_windows_tta_batch is not tta
+                assert run() is second.state
+                assert pool.submit(run).result(timeout=10) == "native"
+                second.close()
+                assert run() is first.state
+            first.close()
+            assert run() == "native"
+    assert cls._forward_windows_tta_batch is tta
+    assert cls._run_model_batch is native and not g._VIDEO_DISPATCHERS
+
+
+@pytest.mark.parametrize("shared", [False, True], ids=["native", "shared"])
+def test_g83_nested_video_scopes_exclude_swap(upstream, monkeypatch, shared):
+    from concurrent.futures import ThreadPoolExecutor
+
+    ev, models = upstream
+    model = tiny(models)
+    before = _weights(model)
+    weights = _weights(model)
+    weights["stem.s2_in.conv.weight"].neg_()
+    runner = _g83_cpu_runner(ev, model)
+    monkeypatch.setattr(g, "_shared_eligible", lambda *args: shared)
+
+    with g.install_pr2i_w24_streaming_eval_accel(model, share_video_stem=True, window=4) as lease:
+        state = lease.state
+
+        def rejected():
+            with pytest.raises(RuntimeError, match="cannot swap during active video evaluation"):
+                lease.swap_weights_inplace(weights)
+            assert not state._swap_intervals and state.generation == 0
+
+        with g.video_stem_scope(ev, state):
+            rejected()  # No runner or cache has been initialized yet.
+            runner.prepare_next_step()
+            expected = _g83_cpu_batch(runner.adapters[1])[0]
+            cache = runner._stem_cache
+            snapshot = _g83_cache_snapshot(cache)
+            with g.video_stem_scope(ev, state):
+                assert len(g._VIDEO_DISPATCHERS[ev].registrations) == 2
+                rejected()
+            assert len(g._VIDEO_DISPATCHERS[ev].registrations) == 1
+            with ThreadPoolExecutor(1) as pool:
+                pool.submit(rejected).result(timeout=10)
+            assert all(torch.equal(before[k], v) for k, v in _weights(model).items())
+            assert _g83_cache_snapshot(cache) == snapshot
+            actual = _g83_cpu_batch(runner.adapters[1])[0]
+            assert cache.misses == 3 and lease.stats()["stem_rows"] == 2 * int(shared)
+            assert actual.numel() == 1024 and torch.equal(actual, expected)
+        assert not g._VIDEO_DISPATCHERS
+        lease.swap_weights_inplace(weights)
+        assert state.generation == 1
+
+
+def test_g83_video_scope_rejected_during_swap(upstream, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    import threading
+
+    ev, models = upstream
+    model = tiny(models)
+    cls, runner = ev.SlidingWindowStreamingAdapter, ev._StreamingVideoRunner
+    native, ensure = cls._run_model_batch, runner._ensure_video_caches_for_adapter
+    reserved, resume = threading.Event(), threading.Event()
+    swap_pairs = g._swap_pairs
+
+    def pause(model, weights):
+        reserved.set()
+        assert resume.wait(10)
+        return swap_pairs(model, weights)
+
+    monkeypatch.setattr(g, "_swap_pairs", pause)
+    with g.install_pr2i_w24_streaming_eval_accel(model) as lease, ThreadPoolExecutor(1) as pool:
+        state = lease.state
+        swapping = pool.submit(lease.swap_weights_inplace, _weights(model))
+        try:
+            assert reserved.wait(10) and state._swap_intervals
+            with pytest.raises(RuntimeError, match="cannot enter video scope during weight swap"):
+                with g.video_stem_scope(ev, state):
+                    pytest.fail("entered a video scope during a swap")
+            assert not g._VIDEO_DISPATCHERS
+            assert cls._run_model_batch is native and runner._ensure_video_caches_for_adapter is ensure
+        finally:
+            resume.set()
+        swapping.result(timeout=10)
+        assert not state._swap_intervals
+        with g.video_stem_scope(ev, state):
+            assert len(g._VIDEO_DISPATCHERS[ev].registrations) == 1
+
+
+@pytest.mark.parametrize("shared", [False, True], ids=["native", "shared"])
+def test_g83_fresh_runner_matches_cold_checkpoint(upstream, monkeypatch, shared):
+    ev, models = upstream
+    torch.manual_seed(837)
+    model, cold = tiny(models), tiny(models)
+    control = _g83_cpu_runner(ev, cold)
+    control.prepare_next_step()
+    expected = [_g83_step(control, i) for i in (1, 2)]
+    monkeypatch.setattr(g, "_shared_eligible", lambda *args: shared)
+
+    with g.install_pr2i_w24_streaming_eval_accel(model, share_video_stem=True, window=4) as lease:
+        with g.video_stem_scope(ev, lease.state):
+            old = _g83_cpu_runner(ev, model)
+            old.prepare_next_step()
+            cache = old._stem_cache
+            monkeypatch.setattr(cache, "clear", lambda: pytest.fail("cleared a caller-owned cache"))
+            assert not torch.equal(_g83_step(old, 1), expected[0])
+            snapshot = _g83_cache_snapshot(cache)
+        lease.swap_weights_inplace(_weights(cold))
+        with g.video_stem_scope(ev, lease.state):
+            fresh = _g83_cpu_runner(ev, model)
+            fresh.prepare_next_step()
+            assert fresh._stem_cache is not cache
+            for i, ref in enumerate(expected, 1):
+                actual = _g83_step(fresh, i)
+                assert actual.numel() == 1024 and torch.equal(actual, ref)
+            assert fresh._stem_cache.misses == 3 and lease.stats()["stem_rows"] == 3 * int(shared)
+    assert old._stem_cache is cache and _g83_cache_snapshot(cache) == snapshot
+
+
+@pytest.mark.parametrize("bad", ["missing", "extra", "shape", "dtype", "alias"])
+@pytest.mark.parametrize("shared", [False, True], ids=["native", "shared"])
+def test_g83_invalid_checkpoint_preserves_video_hits(upstream, monkeypatch, bad, shared):
+    ev, models = upstream
+    model = tiny(models)
+    before, weights = _weights(model), _weights(model)
+    key = "stem.s2_in.conv.weight"
+    if bad == "missing":
+        del weights[key]
+    elif bad == "extra":
+        weights["extra"] = weights[key]
+    elif bad == "shape":
+        weights[key] = weights[key].flatten()
+    elif bad == "dtype":
+        weights[key] = weights[key].long()
+    else:
+        weights[key] = model.stem.s2_in.conv.weight.detach()
+
+    monkeypatch.setattr(g, "_shared_eligible", lambda *args: shared)
+    runner = _g83_cpu_runner(ev, model)
+    with g.install_pr2i_w24_streaming_eval_accel(model, share_video_stem=True, window=4) as lease:
+        with g.video_stem_scope(ev, lease.state):
+            runner.prepare_next_step()
+            expected = _g83_cpu_batch(runner.adapters[1])[0]
+            cache = runner._stem_cache
+            snapshot = _g83_cache_snapshot(cache)
+        versions = [t._version for t in model.parameters()]
+        stats = lease.stats()
+        with pytest.raises(ValueError, match="keys differ|shape or dtype|source aliases"):
+            lease.swap_weights_inplace(weights)
+        assert not lease.state._swap_intervals and lease.stats() == stats
+        assert [t._version for t in model.parameters()] == versions
+        assert all(torch.equal(before[k], v) for k, v in _weights(model).items())
+        assert _g83_cache_snapshot(cache) == snapshot
+        with g.video_stem_scope(ev, lease.state):
+            actual = _g83_cpu_batch(runner.adapters[1])[0]
+            assert cache.misses == 3 and lease.stats()["stem_rows"] == 2 * int(shared)
+            assert actual.numel() == 1024 and torch.equal(actual, expected)
+
+
+@pytest.mark.parametrize("worker", [False, True], ids=["same-thread", "other-thread"])
+@pytest.mark.parametrize("path", ["early", "native", "shared"])
+@pytest.mark.parametrize("retain", [False, True], ids=["final", "another-lease"])
+def test_g83_close_during_video_hit(upstream, monkeypatch, worker, path, retain):
+    from concurrent.futures import ThreadPoolExecutor
+
+    ev, models = upstream
+    model = tiny(models)
+    cls, runner = ev.SlidingWindowStreamingAdapter, ev._StreamingVideoRunner
+    native, ensure = cls._run_model_batch, runner._ensure_video_caches_for_adapter
+    video = _g83_cpu_runner(ev, model)
+    video.prepare_next_step()
+    ad, cache = video.adapters[1], video._stem_cache
+    expected = _g83_cpu_batch(ad)[0]
+    get = cache.get_triplet
+    monkeypatch.setattr(g, "_shared_eligible", lambda *args: path == "shared")
+
+    def read(view, frame):
+        if not lease.closed:
+            # The evaluator has checked for hits but has not gathered its first row.
+            assert state._inflight_calls == 1
+            if worker:
+                pool.submit(lease.close).result(timeout=10)
+            else:
+                lease.close()
+            assert state._cleanup_pending == (not retain)
+            assert state._inflight_calls == 1 and state in g._LIVE_STATES
+        return get(view, frame)
+
+    monkeypatch.setattr(cache, "get_triplet", read)
+    install = g.install_pr2i_w24_streaming_eval_accel
+    with (ThreadPoolExecutor(1) as pool, install(model, share_video_stem=True, window=4) as lease,
+          install(model, share_video_stem=True, window=4) as other):
+        state = lease.state
+        if not retain:
+            other.close()
+        with g.video_stem_scope(ev, state):
+            if path == "early":
+                monkeypatch.setattr(state._lifetime.local, "in_view", True, raising=False)
+            actual = _g83_cpu_batch(ad)[0]
+            assert lease.closed and not state._inflight_calls and not state._cleanup_pending
+            assert (state in g._LIVE_STATES) == retain
+            assert state.counters["stem_rows"] == int(path == "shared")
+            assert actual.numel() == 1024 and torch.equal(actual, expected)
+            snapshot = _g83_cache_snapshot(cache)
+    assert cls._run_model_batch is native and runner._ensure_video_caches_for_adapter is ensure
+    assert not g._VIDEO_DISPATCHERS
+    assert cache.misses == 3 and _g83_cache_snapshot(cache) == snapshot
+
+
+@pytest.mark.parametrize("belady_first", [False, True])
+def test_g83_mixed_stem_scopes_exit_out_of_order(upstream, belady_first):
+    from contextlib import ExitStack
+
+    ev, models = upstream
+    cls, runner = ev.SlidingWindowStreamingAdapter, ev._StreamingVideoRunner
+    native, ensure = cls._run_model_batch, runner._ensure_video_caches_for_adapter
+    model = tiny(models)
+    cfg = ev.SlidingWindowConfig(window_size=24, img_size=64, mem_policy="spread", stream_spread_v2=True)
+    ad = cls(model, cfg, device="cpu")
+
+    def new_cache():
+        video = g.SimpleNamespace(_use_device_frame_ring=False, _use_rgb_stem_cache=True,
+                                  _stem_cache=None, _stem_cache_capacity=64, _pinned_prompt_indices=(0,),
+                                  n_frames=30, chunk_n=1, replay_mem_map=None)
+        runner._ensure_video_caches_for_adapter(video, ad)
+        return video._stem_cache
+
+    with g.install_pr2i_w24_streaming_eval_accel(model, share_video_stem=True) as lease:
+        scopes = [g.video_stem_scope(ev, lease.state), g.belady_stem_cache(ev)]
+        if belady_first:
+            scopes.reverse()
+        with ExitStack() as first, ExitStack() as second:
+            first.enter_context(scopes[0])
+            shared = runner._ensure_video_caches_for_adapter
+            assert shared is not ensure
+            second.enter_context(scopes[1])
+            assert runner._ensure_video_caches_for_adapter is shared
+            assert isinstance(new_cache(), g._BeladyStem)
+            first.close()
+            assert runner._ensure_video_caches_for_adapter is shared
+            cache = new_cache()
+            if belady_first:
+                assert type(cache) is ev._VideoRGBStemCache
+            else:
+                assert isinstance(cache, g._BeladyStem)
+        assert cls._run_model_batch is native and runner._ensure_video_caches_for_adapter is ensure
+        assert not g._VIDEO_DISPATCHERS and "encode_rgb_stem_2d" not in vars(model)
+
+
+def test_g83_same_model_belady_preserves_video_stem_bits(upstream, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    ev, models = upstream
+    model = tiny(models)
+    native = model.encode_rgb_stem_2d
+    cfg = ev.SlidingWindowConfig(window_size=24, img_size=32, dtype="float32",
+                                 mem_policy="spread", stream_spread_v2=True)
+    frames = torch.randn(1, 4, 3, 32, 32)
+    prompt = torch.ones(1, 1, 32, 32)
+    batches = []
+    stem = model.stem.encode_rgb_2d
+
+    def observe(x):
+        batches.append(x.size(0))
+        return stem(x)
+
+    monkeypatch.setattr(model.stem, "encode_rgb_2d", observe)
+
+    def run(belady):
+        ad = ev.SlidingWindowStreamingAdapter(model, cfg, device="cpu")
+        video = g.SimpleNamespace(_use_device_frame_ring=False, _use_rgb_stem_cache=True,
+                                  _stem_cache=None, _stem_cache_capacity=64, _pinned_prompt_indices=(0,),
+                                  n_frames=78, chunk_n=1, replay_mem_map=None)
+        ev._StreamingVideoRunner._ensure_video_caches_for_adapter(video, ad)
+        assert isinstance(video._stem_cache, g._BeladyStem) == belady
+        ad.attach_video_caches(stem_cache=video._stem_cache)
+        batches.clear()
+        # Four simultaneous native LRU64 misses at frame 77.
+        out = ad._run_model_batch(frames, prompt, adapters=[ad], slice_to_n_new=True,
+                                  window_frame_ids_batch=[[12, 17, 22, 77]])
+        # PR-2K expands each individual CPU miss to a stride-zero pair.
+        assert batches == ([2] * 4 if belady else [4])
+        return out
+
+    def exact():
+        with g.video_stem_scope(ev, lease.state):
+            return run(False)
+
+    def second_belady():
+        with g.belady_stem_cache(ev):
+            run(True)
+
+    with g.install_pr2i_w24_streaming_eval_accel(model, mode="bf16_exact", share_video_stem=True) as lease:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            reference = pool.submit(exact).result()
+            with g.belady_stem_cache(ev):
+                run(True)
+                actual = pool.submit(exact).result()
+                for expected, got in zip(reference, actual, strict=True):
+                    assert torch.equal(expected.view(torch.int32), got.view(torch.int32))
+                pool.submit(second_belady).result()
+                run(True)
+            assert model.encode_rgb_stem_2d == native and "encode_rgb_stem_2d" not in vars(model)
+    assert not g._BELADY_ENCODERS and not g._VIDEO_DISPATCHERS
+
+
+def test_g83_interrupted_reservations_never_leak_barrier(upstream, monkeypatch):
+    from contextlib import ExitStack
+
+    ev, models = upstream
+    model, other = tiny(models), tiny(models)
+    w2 = _weights(tiny(models))
+    runner = _g83_hflip_runner(ev, model)
+
+    # 1. Interrupt during ExitStack.callback inside _VideoDispatcher.reserve_call.
+    orig_callback = ExitStack.callback
+    triggered = False
+
+    def interrupt_dispatch_cb(self, callback, *args, **kwargs):
+        nonlocal triggered
+        if not triggered and getattr(callback, "__name__", "") == "release_call":
+            triggered = True
+            raise KeyboardInterrupt("simulated dispatch interrupt")
+        return orig_callback(self, callback, *args, **kwargs)
+
+    with g.belady_stem_cache(ev), g.install_pr2i_w24_streaming_eval_accel(other) as lease:
+        monkeypatch.setattr(ExitStack, "callback", interrupt_dispatch_cb)
+        with pytest.raises(KeyboardInterrupt, match="simulated dispatch interrupt"):
+            _g83_step(runner, 1)
+        monkeypatch.setattr(ExitStack, "callback", orig_callback)
+        assert not g._ACTIVE_DISPATCH_CALLS
+        lease.swap_weights_inplace(w2)
+        assert lease.state.generation == 1
+
+    # 2. Interrupt right after _reserve_swap publishes _swap_intervals (on return).
+    with g.install_pr2i_w24_streaming_eval_accel(model) as lease:
+        orig_reserve = lease.state._reserve_swap
+
+        def interrupt_after_reserve(swap_guard=None):
+            orig_reserve(swap_guard)
+            assert lease.state._swap_intervals
+            raise KeyboardInterrupt("simulated swap reserve interrupt")
+
+        monkeypatch.setattr(lease.state, "_reserve_swap", interrupt_after_reserve)
+        with pytest.raises(KeyboardInterrupt, match="simulated swap reserve interrupt"):
+            lease.swap_weights_inplace(w2)
+        monkeypatch.setattr(lease.state, "_reserve_swap", orig_reserve)
+        assert not lease.state._swap_intervals
+        lease.swap_weights_inplace(w2)
+        assert lease.state.generation == 1
+    assert not g._ACTIVE_DISPATCH_CALLS and not g._VIDEO_DISPATCHERS
+
+
+def test_g83_same_model_video_scope_swap_reports_active_video_eval(upstream):
+    ev, models = upstream
+    torch.manual_seed(837)
+    model, cold = tiny(models), tiny(models)
+    w2 = _weights(cold)
+    expected = _g83_step(_g83_hflip_runner(ev, model), 1)
+    with g.install_pr2i_w24_streaming_eval_accel(model, share_video_stem=True, window=4) as lease:
+        with g.video_stem_scope(ev, lease.state):
+            runner = _g83_hflip_runner(ev, model)
+            cache = runner._stem_cache
+
+            def rejected():
+                assert g._ACTIVE_DISPATCH_CALLS and lease.state._inflight_calls
+                with pytest.raises(RuntimeError, match="cannot swap during active video evaluation"):
+                    lease.swap_weights_inplace(w2)
+                assert lease.state.generation == 0 and not lease.state._swap_intervals
+
+            actual = _g83_swap_at_lookup(cache, "512_hflip", rejected, lambda: _g83_step(runner, 1))
+            assert actual.numel() == 1024 and torch.equal(actual, expected)
+        assert not g._ACTIVE_DISPATCH_CALLS and not g._VIDEO_DISPATCHERS
+        lease.swap_weights_inplace(w2)
+        assert lease.state.generation == 1
+
+
+def test_g83_failed_dispatcher_install_rolls_back_under_lock(upstream, monkeypatch):
+    import threading
+
+    ev, models = upstream
+    cls, runner_cls = ev.SlidingWindowStreamingAdapter, ev._StreamingVideoRunner
+    orig_run, orig_tta, orig_ensure = (
+        cls._run_model_batch, cls._forward_windows_tta_batch, runner_cls._ensure_video_caches_for_adapter
+    )
+    orig_install = g._VideoDispatcher.install
+    peer_entered, peer_release = threading.Event(), threading.Event()
+    peer_errors = []
+
+    def peer_worker():
+        try:
+            with g.belady_stem_cache(ev):
+                peer_entered.set()
+                assert peer_release.wait(10)
+                assert ev in g._VIDEO_DISPATCHERS
+                assert cls._run_model_batch is not orig_run
+                assert cls._forward_windows_tta_batch is not orig_tta
+                assert runner_cls._ensure_video_caches_for_adapter is not orig_ensure
+        except BaseException as exc:
+            peer_errors.append(exc)
+
+    peer = threading.Thread(target=peer_worker, daemon=True)
+    failed_once = [False]
+
+    def fail_after_install(self):
+        orig_install(self)
+        if not failed_once[0]:
+            failed_once[0] = True
+            peer.start()
+            raise RuntimeError("simulated install failure")
+
+    monkeypatch.setattr(g._VideoDispatcher, "install", fail_after_install)
+    with pytest.raises(RuntimeError, match="simulated install failure"):
+        with g.belady_stem_cache(ev):
+            pytest.fail("should not enter scope")
+    assert peer_entered.wait(5)
+    assert cls._run_model_batch is not orig_run
+    assert cls._forward_windows_tta_batch is not orig_tta
+    assert runner_cls._ensure_video_caches_for_adapter is not orig_ensure
+    peer_release.set()
+    peer.join(5)
+    assert not peer_errors, peer_errors
+    assert not g._VIDEO_DISPATCHERS and not g._ACTIVE_DISPATCH_CALLS
+    assert cls._run_model_batch is orig_run
+    assert cls._forward_windows_tta_batch is orig_tta
+    assert runner_cls._ensure_video_caches_for_adapter is orig_ensure

@@ -1,9 +1,9 @@
 """G79-A1 CPU contract checks and live SM103 Soup7 certification."""
 from collections import Counter
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from copy import deepcopy
 from dataclasses import replace
-from functools import wraps
+from functools import partial, wraps
 import gc
 import hashlib
 from pathlib import Path
@@ -79,7 +79,13 @@ def test_sources():
     for forbidden in ("subquadratic_ops_torch", "tvm_ffi", "warp", "quack"):
         assert forbidden not in source
     hashes = g.files_sha256()
-    for name, path in (("module", module), ("tests", test)):
+    for name, path in (("module", module), ("tests", test),
+                       ("g62", module.with_name("g62_pr2i_stage3_realsoup_repin_sm103.py")),
+                       ("g28a", module.with_name("g28_flagship_v3_compat_fast_teacher_sm103.py")),
+                       ("g26c", module.with_name("g26_1024_gmoe_dau_swiglu_router_sm103.py")),
+                       ("g65", module.with_name("g65_pr2i_g62_stage3_train_accel_sm103.py")),
+                       ("g67", module.with_name("g67_pr2i_g65_async_prefetch_triton_aug_sm103.py")),
+                       ("grouped_mm", module.with_name("fp8_nvfp4_grouped_mm_sm103.py"))):
         assert hashes[name] == hashlib.sha256(path.read_bytes()).hexdigest()
     assert module.stat().st_mtime_ns < test.stat().st_mtime_ns
 
@@ -2101,3 +2107,665 @@ def test_parity_rejects_scale_and_outliers():
         outlier[0] += 1
         with pytest.raises(AssertionError):
             _parity(outlier, ref, mode)
+
+
+@pytest.mark.parametrize("factory", [install, g.WS3SelfKDTeacherAccel])
+def test_g83c_opt_in_guards(factory):
+    h = _handle()
+    with factory(h) as a:
+        assert (a._cap, a._limit, a._low_vram, a._resident_hw_t) == ("auto", 2, False, None)
+    for kwargs in (dict(low_vram=1), dict(low_vram=None), dict(low_vram=True),
+                   dict(low_vram=True, max_graphs=1), dict(low_vram=True, batch_cap=1),
+                   dict(resident_hw_t=(512, 1)), dict(low_vram=True, batch_cap=1, max_graphs=1,
+                                                      cuda_graph=False, resident_hw_t=(1024, 24))):
+        with pytest.raises((ValueError, TypeError)):
+            factory(h, **kwargs)
+        assert not set(g._METHODS).intersection(vars(h))
+    for bad in ([512, 24], (512,), (1024, 24, 1), (512., 1), (640, 8), (512, True),
+                (512, 8.), (512, 0), (512, -1), "1024:24", None):
+        with pytest.raises(ValueError, match="resident_hw_t"):
+            g.install_g83c_teacher(h, policy="resident", resident_hw_t=bad)
+    for policy in ("off", [], None, "invalid", "single", "caller"):
+        with pytest.raises(ValueError):
+            g.install_g83c_teacher(h, policy=policy, resident_hw_t=(512, 24))
+    assert not set(g._METHODS).intersection(vars(h))
+
+
+@pytest.mark.parametrize("mode", [None, "thread_local"])
+@pytest.mark.parametrize("enabled", [True, False])
+def test_g83c_capture_kwargs_and_gc(monkeypatch, mode, enabled):
+    seen = []
+    plan = g._Plan(capture_error_mode=mode)
+    plan.pool = SimpleNamespace(id=5)
+    monkeypatch.setattr(torch.cuda, "graph", lambda graph, **kw: seen.append(kw) or nullcontext())
+    previous = gc.isenabled()
+    try:
+        (gc.enable if enabled else gc.disable)()
+        with pytest.raises(RuntimeError), g._capture_graph(plan, 7):
+            assert plan.capturing and not gc.isenabled()
+            raise RuntimeError
+        assert not plan.capturing and gc.isenabled() == enabled
+        kwargs = dict(pool=5, stream=7)
+        if mode is not None:
+            kwargs["capture_error_mode"] = mode
+        assert seen == [kwargs]
+    finally:
+        (gc.enable if previous else gc.disable)()
+
+
+@pytest.fixture
+def low_device(monkeypatch):
+    with _fake_low_device(monkeypatch) as device:
+        yield device
+
+
+@contextmanager
+def _fake_low_device(monkeypatch):
+    """Run real pack ownership, engine scoping, warmup and chunking with fake CUDA handles."""
+    before = _tables()
+    events, pools, spectra = [], [], []
+    g29 = g.g63a._providers().g29
+    original_tls = getattr(g29._TLS, "active_g29_teacher_v2", None)
+    caller = SimpleNamespace(cuda_stream=1, wait_stream=lambda s: events.append("reverse"))
+    side = SimpleNamespace(cuda_stream=2, wait_stream=lambda s: events.append("wait"),
+                           synchronize=lambda: events.append("sync"))
+    state = SimpleNamespace(events=events, caller=caller, side=side, pools=pools, spectra=spectra,
+                            fail=None, chunks=[], eager=[], taps=[])
+
+    def inject(where):
+        if state.fail == where:
+            state.fail = None
+            raise torch.cuda.OutOfMemoryError(where)
+
+    class Pool:
+        id = 11
+
+        def __init__(self):
+            assert not any(ref() is not None for ref in pools), "two simultaneous pools"
+            events.append("pool")
+            pools.append(weakref.ref(self))
+            inject("allocation")
+
+    class Graph:
+        def replay(self):
+            inject("replay")
+            events.append("replay")
+
+    @contextmanager
+    def capture(graph, *, stream, pool, capture_error_mode):
+        assert stream is side and pool == 11 and capture_error_mode == "thread_local"
+        assert not gc.isenabled()
+        inject("begin")
+        events.append("capture")
+        yield
+        inject("end")
+
+    def pack(model, compile_vision, **kwargs):
+        if compile_vision:
+            assert kwargs == dict(disable_graphs=True)
+        inject("pack")
+        view = Teacher().eval()
+        view._coord_cache = {}
+        return view
+
+    @contextmanager
+    def engines(model, hw, stages, pins, counts, *, eager_cache):
+        eager = eager_cache is not None
+        state.eager.append(eager)
+        if not eager:
+            assert not model._coord_cache and all(id(s) not in g29._EVAL_KF_TC_SIDE for s in spectra)
+        filters = {} if not eager else eager_cache.setdefault(model.decoder, {})
+        if not filters:
+            src = torch.ones(1)
+            spectra.append(src)
+            filters[0] = [(src,)]
+            g29._register_eval_kf_side(src, torch.ones(1), torch.ones(1), 128)
+        pins.append(filters)
+        yield
+
+    original_forward = g._forward
+
+    def forward(model, inputs, tap, slot):
+        state.chunks.append((inputs[0].shape, inputs[2] is not None))
+        state.taps.append(tap is not None)
+        assert g29._TLS.active_g29_teacher_v2.model is model
+        model._coord_cache[inputs[0].shape] = 1
+        if state.fail == "invalid":
+            raise LookupError("invalid")
+        inject("warmup" if gc.isenabled() else "body")
+        return original_forward(model, inputs, tap, slot)
+
+    close = g._Plan.close
+
+    def traced_close(plan, provider):
+        assert not plan.capturing and events[-1] == "sync"
+        events.append("close")
+        close(plan, provider)
+
+    monkeypatch.setattr(g._Plan, "close", traced_close)
+    monkeypatch.setattr(g, "_forward", forward)
+    monkeypatch.setattr(g, "_pack", pack)
+    monkeypatch.setattr(g.g63a, "_engines", engines)
+    monkeypatch.setattr(g.g63a, "_pin_hyena_tables", lambda *args: None)
+    monkeypatch.setattr(torch.cuda, "MemPool", Pool)
+    monkeypatch.setattr(torch.cuda, "CUDAGraph", Graph)
+    monkeypatch.setattr(torch.cuda, "graph", capture)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda device: caller)
+    monkeypatch.setattr(torch.cuda, "Stream", lambda device: side)
+    monkeypatch.setattr(torch.cuda, "stream", lambda stream: nullcontext())
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda device: events.append("device_sync"))
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(torch.Tensor, "record_stream", lambda self, s: events.append(("record", s.cuda_stream)))
+    monkeypatch.setattr(torch, "autocast", lambda *a, **kw: nullcontext())
+    with torch.no_grad():
+        yield state
+    assert getattr(g29._TLS, "active_g29_teacher_v2", None) is original_tls
+    assert _tables() == before
+    assert all(ref() is None for ref in pools)
+
+
+def _low_call(accel, hw=1024, t=24, *, batch=1, tap=False, valid=False):
+    frames = torch.ones(batch, t, 3, 1, hw)
+    prompt = torch.ones(batch, 1, 1, hw)
+    mask = torch.ones(batch, 1, dtype=torch.bool) if valid else None
+    return accel._accelerate(frames, prompt, mask, tap, "signature")
+
+
+def test_g83c_single_pre_evict_and_owned(low_device, monkeypatch):
+    d = low_device
+    monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda x: x.ndim >= 2))
+    with g.install_g83c_teacher(_handle(), mode="bf16_exact", policy="single") as a:
+        out, feat = _low_call(a, tap=True, valid=True)
+        assert d.events.count(("record", 2)) == 3
+        assert d.events.count(("record", 1)) == 3
+        plan = next(iter(a._graphs.values()))
+        saved = out["mask_logits"].clone(), feat.clone()
+        plan.outputs[0]["mask_logits"].zero_()
+        plan.outputs[1].zero_()
+        for h, t in ((1024, 24), (512, 24), (1024, 24), (1024, 8), (1024, 24)):
+            _low_call(a, h, t, tap=True, valid=True)
+            assert a.graph_count == 1 and a._resources._pending_plan is None
+        assert (a.stats["captures"], a.stats["evictions"], a.stats["graph_hits"]) == (5, 4, 1)
+        assert a.stats["replays"] == 6 and a.stats["packs"] == 1
+        assert [x for x in d.events if x in ("pool", "close")] == ["pool", "close"] * 4 + ["pool"]
+        assert plan.pool is None and not plan.pins
+    assert torch.equal(out["mask_logits"], saved[0]) and torch.equal(feat, saved[1])
+
+
+def test_g83c_resident_first_complete_key_and_cache_isolation(low_device):
+    d = low_device
+    with g.install_g83c_teacher(_handle(), mode="bf16_exact", policy="resident", resident_hw_t=(1024, 24)) as a:
+        _low_call(a, 512, 24)
+        owner = a._owner
+        assert a.graph_count == 0 and owner.eager_pins and owner.eager_cache
+        _low_call(a, batch=2)
+        assert owner is a._owner and not owner.eager_pins and not owner.eager_cache
+        key, plan = next(iter(a._graphs.items()))
+        table, = plan.tables
+        snapshot = table.copy()
+        for kwargs in [dict(hw=512), dict(t=8), dict(tap=True), dict(valid=True)]:
+            result, feat = _low_call(a, **kwargs)
+            assert result["mask_logits"].shape[1] == kwargs.get("t", 24)
+            assert (feat is not None) == kwargs.get("tap", False)
+            assert a._graphs[key] is plan and plan.tables[0] is table and table == snapshot
+            _low_call(a)
+        assert a.stats["captures"] == 1 and a.stats["resident_hits"] == a.stats["graph_hits"] == 5
+        assert a.stats["accelerated_eager"] == a.stats["eager_bypasses"] == 5 and not a.stats["evictions"]
+        assert a.stats["packs"] == 1 and d.events.count("pool") == 1
+        assert not a.stats["eager_fallbacks"] and len(owner.eager_pins) == 1
+        a.evict_graphs()
+        assert owner._closed and not owner.eager_pins and not plan.tables and not a.graph_count
+        _low_call(a, valid=True)
+        assert a.stats["captures"] == 2 and key not in a._graphs
+
+
+def test_g83c_caller_stream_chunks(low_device):
+    d = low_device
+    with g.install_g83c_teacher(_handle(), mode="bf16_exact", policy="caller") as a:
+        out, feat = _low_call(a, batch=2, tap=True, valid=True)
+        assert feat.shape[0] == out["mask_logits"].shape[0] == 2
+        assert d.eager == [True, True] and a.stats["accelerated_eager"] == 2
+        d.caller.cuda_stream = 3
+        _low_call(a)
+        assert a._stream is None and not d.pools and d.events == ["device_sync"]
+        assert a._eager_stream_id == 3 and all(shape[0] == 1 for shape, _ in d.chunks)
+
+
+@pytest.mark.parametrize("phase", ["allocation", "warmup", "pack"])
+def test_g83c_retry_once_full_batch_and_sticky_demotion(low_device, phase):
+    d = low_device
+    d.fail = phase
+    with g.install_g83c_teacher(_handle(), mode="bf16_exact", policy="single") as a:
+        out, feat = _low_call(a, batch=2, tap=True, valid=True)
+        assert out["mask_logits"].shape[0] == feat.shape[0] == 2
+        assert a._demoted and a._graph and not a.graph_count and a._stream is None
+        assert a._resources._pending_plan is None
+        assert a.stats["failed_builds"] == a.stats["oom_recoveries"] == 1
+        assert a.stats["accelerated_eager"] == 2 and not a.stats["captures"]
+        assert "reverse" not in d.events and d.events.count("sync") == d.events.count("close") == 1
+        assert all(d.taps) and all(shape[0] == 1 and valid for shape, valid in d.chunks)
+        assert not any(ref() is not None for ref in d.pools)
+        a.evict_graphs()
+        _low_call(a, hw=512)
+        assert a.stats["accelerated_eager"] == 3 and not a.graph_count
+
+
+@pytest.mark.parametrize("phase", ["invalid", "begin", "body", "end", "replay"])
+def test_g83c_never_retry_unsafe_failures(low_device, phase):
+    low_device.fail = phase
+    with g.install_g83c_teacher(_handle(), mode="bf16_exact", policy="single") as a:
+        with pytest.raises(LookupError if phase == "invalid" else torch.cuda.OutOfMemoryError):
+            _low_call(a, tap=True)
+        assert gc.isenabled() and not a._demoted and a._resources._pending_plan is None
+        assert not a.graph_count and a._owner is a._stream is None
+        assert not a.stats["oom_recoveries"] and not a.stats["accelerated_eager"]
+
+
+def test_g83c_second_failure_propagates(low_device, monkeypatch):
+    def fail(*args, **kwargs):
+        raise torch.cuda.OutOfMemoryError("injected")
+
+    monkeypatch.setattr(g, "_forward", fail)
+    with g.install_g83c_teacher(_handle(), mode="bf16_exact", policy="single") as a:
+        with pytest.raises(torch.cuda.OutOfMemoryError, match="injected"):
+            _low_call(a)
+        assert a.stats["oom_recoveries"] == 1 and a.stats["failed_builds"] == 2
+        assert a._resources._pending_plan is None and a._owner is None
+
+
+def test_g83c_abandoned_resident_and_eager_pins(low_device):
+    h = _handle()
+    a = g.install_g83c_teacher(h, policy="resident", mode="bf16_exact", resident_hw_t=(1024, 24))
+    _low_call(a)
+    _low_call(a, hw=512)
+    refs = [weakref.ref(x) for x in (h, a, a._owner, a._owner.model)]
+    finalizer = a._finalizer
+    del h, a
+    gc.collect()
+    assert not finalizer.alive and all(ref() is None for ref in refs)
+
+
+def test_g83c_failed_stream_drain_prevents_retry(low_device):
+    def fail_sync():
+        low_device.events.append("sync")
+        raise RuntimeError("unhealthy stream")
+
+    sync = low_device.side.synchronize
+    low_device.side.synchronize = fail_sync
+    low_device.fail = "warmup"
+    h, votes = _handle(), []
+    with g.install_g83c_teacher(h, mode="bf16_exact", policy="single") as a:
+        a._retry_vote = lambda status: votes.append(status) or status
+        with pytest.raises(RuntimeError, match="unhealthy stream"):
+            _low_call(a)
+        assert votes == [g._FATAL] and not a.stats["oom_recoveries"]
+        plan, owner = a._resources._pending_plan, a._owner
+        assert plan.pool is not None and plan.pins and not owner._closed
+        assert a._resources._quarantined and "close" not in low_device.events
+        with pytest.raises(RuntimeError, match="quarantined"):
+            _low_call(a)
+        a._retry_vote = None
+        with pytest.raises(RuntimeError, match="quarantined"):
+            h.forward_teacher(*_inputs(1)[:2], amp_ctx_factory=nullcontext)
+        with pytest.raises(RuntimeError, match="unhealthy stream"):
+            a.close()
+        assert a.active and a._finalizer.alive and a._owner is owner
+        assert a._resources._pending_plan is plan and not owner._closed
+        low_device.side.synchronize = sync
+        a.evict_graphs()
+        assert owner._closed and a._owner is None and plan.pool is None and not plan.pins
+        assert a._resources._pending_plan is None and not a._resources._quarantined
+        _low_call(a)
+        assert a.graph_count == 1
+
+
+@pytest.mark.parametrize("local_failure", [False, True])
+def test_g83c_rank_vote_restarts_whole_call_once(low_device, local_failure):
+    import sys
+
+    votes = []
+
+    def vote(status):
+        assert sys.exception() is None and gc.isenabled()
+        votes.append(status)
+        return g._RETRY if len(votes) == 1 else status
+
+    if local_failure:
+        low_device.fail = "warmup"
+    with g.install_g83c_teacher(_handle(), mode="bf16_exact", policy="single") as a:
+        a._retry_vote = vote
+        out, _ = _low_call(a, batch=2)
+        assert votes == [g._RETRY if local_failure else g._OK, g._OK] and not a.graph_count
+        assert out["mask_logits"].shape[0] == 2 and a.stats["accelerated_eager"] == 2
+        assert a.stats["replays"] == (0 if local_failure else 2)
+        _low_call(a)
+        assert votes[2:] == [g._OK] and a.stats["oom_recoveries"] == 1
+
+
+def test_g83c_close_restores_two_native_steps_bitwise():
+    h = _handle()
+    _tap(h, True)
+    frames, prompt, valid = _inputs(1)
+    call = partial(h.forward_teacher, frames, prompt, valid_objects=valid, amp_ctx_factory=nullcontext)
+    expected = call()
+    for policy in ("caller", "single", "resident"):
+        shape = (1024, 24) if policy == "resident" else None
+        with g.install_g83c_teacher(h, policy=policy, resident_hw_t=shape) as lease:
+            actual = h.forward_teacher(frames, prompt, valid_objects=valid, amp_ctx_factory=nullcontext)
+            assert lease.stats == Counter(eager_fallbacks=1)
+            torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+        for _ in range(2):
+            actual = h.forward_teacher(frames, prompt, valid_objects=valid, amp_ctx_factory=nullcontext)
+            torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+    h.close()
+
+
+def test_g83c_public_retry_preserves_amp_tap_and_valid(low_device, monkeypatch):
+    h = _handle()
+    _tap(h, True)
+    frames, prompt, valid = _inputs(2)
+    expected = h.forward_teacher(frames, prompt, valid_objects=valid, amp_ctx_factory=nullcontext)
+    monkeypatch.setattr(g, "_eligible", lambda *args: True)
+    monkeypatch.setattr(torch.cuda, "device", lambda device: nullcontext())
+    monkeypatch.setattr(torch, "is_autocast_enabled", lambda *args: args == ("cuda",))
+    monkeypatch.setattr(torch, "get_autocast_dtype", lambda *args: torch.bfloat16)
+    low_device.fail = "warmup"
+    entries = []
+
+    @contextmanager
+    def amp():
+        entries.append("enter")
+        yield
+        entries.append("exit")
+
+    with g.install_g83c_teacher(h, mode="bf16_exact", policy="single") as lease:
+        actual = h.forward_teacher(frames, prompt, valid_objects=valid, amp_ctx_factory=amp)
+        assert entries == ["enter", "exit"]
+        assert lease.stats["oom_recoveries"] == 1 and not lease.stats["eager_fallbacks"]
+        assert h.teacher_tap_capture.holder == [None] and not h.teacher_tap_capture._active
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    h.close()
+
+
+@pytest.mark.parametrize("phase", ["stream", "wait", "conversion"])
+def test_g83c_pre_capture_setup_oom(low_device, monkeypatch, phase):
+    votes = []
+    h = _handle()
+    h.cfg.teacher_dtype = "bf16"
+
+    def fail_wait(stream):
+        low_device.events.append("wait" if stream is low_device.caller else "reverse")
+        raise torch.cuda.OutOfMemoryError("event allocation")
+
+    low_device.caller.wait_stream = fail_wait
+    if phase == "stream":
+        def fail(device):
+            raise torch.cuda.OutOfMemoryError("stream allocation")
+
+        monkeypatch.setattr(torch.cuda, "Stream", fail)
+    elif phase == "wait":
+        low_device.side.wait_stream = fail_wait
+    else:
+        convert = torch.Tensor.bfloat16
+        calls = []
+
+        def convert_input(tensor):
+            calls.append(tensor.shape)
+            if len(calls) == 2:
+                raise torch.cuda.OutOfMemoryError("prompt conversion")
+            return convert(tensor)
+
+        monkeypatch.setattr(torch.Tensor, "bfloat16", convert_input)
+    with g.install_g83c_teacher(h, mode="bf16_exact", policy="single") as lease:
+        lease._retry_vote = lambda status: votes.append(status) or status
+        out, _ = _low_call(lease, batch=2)
+        assert votes == [g._RETRY, g._OK]
+        assert lease._demoted and lease._stream is None and not lease.graph_count
+        assert lease.stats["oom_recoveries"] == 1 and lease.stats["accelerated_eager"] == 2
+        assert out["mask_logits"].size(0) == 2
+        assert low_device.events.count("wait") == low_device.events.count("sync") == int(phase != "stream")
+        assert "reverse" not in low_device.events
+
+
+@pytest.mark.parametrize("failed_sync", [False, True])
+def test_g83c_unsafe_stream_failure_is_fatal(low_device, failed_sync):
+    def fail(*args):
+        raise torch.cuda.OutOfMemoryError("unsafe stream")
+
+    votes = []
+    with g.install_g83c_teacher(_handle(), mode="bf16_exact", policy="single") as lease:
+        lease._retry_vote = lambda status: votes.append(status) or status
+        sync = low_device.side.synchronize
+        if failed_sync:
+            low_device.side.wait_stream = low_device.side.synchronize = fail
+        else:
+            low_device.caller.wait_stream = fail
+        with pytest.raises(torch.cuda.OutOfMemoryError, match="unsafe stream"):
+            _low_call(lease)
+        low_device.side.synchronize = sync
+        assert votes == [g._FATAL] and not lease._demoted
+        assert lease._resources._quarantined == failed_sync
+
+
+def test_g83c_close_quarantines_live_capture_and_retries(low_device, monkeypatch):
+    h = _handle()
+    lease = g.install_g83c_teacher(h, mode="bf16_exact", policy="single")
+    resources = lease._resources
+    resources.device, resources.stream = torch.device("cuda"), low_device.side
+    resources._pending_plan = plan = g._Plan()
+    capturing = True
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: capturing)
+    with pytest.raises(RuntimeError, match="still capturing"):
+        lease.close()
+    assert lease.active and lease._finalizer.alive and h.forward_teacher is lease._binding
+    assert resources._pending_plan is plan and not low_device.events
+    with pytest.raises(RuntimeError, match="quarantined"):
+        _low_call(lease)
+    with pytest.raises(RuntimeError, match="quarantined"):
+        h.forward_teacher(*_inputs(1)[:2], amp_ctx_factory=nullcontext)
+    capturing = False
+    lease.close()
+    assert not lease.active and not lease._finalizer.alive and resources._pending_plan is None
+    assert low_device.events == ["sync", "close"] and "forward_teacher" not in vars(h)
+
+
+@pytest.mark.parametrize("failure", ["capture", "sync"])
+def test_g83c_abandoned_quarantine_retries_on_later_close(low_device, monkeypatch, failure):
+    h = _handle()
+    lease = g.install_g83c_teacher(h, mode="bf16_exact", policy="single")
+    _low_call(lease)
+    resources = lease._resources
+    # Keep the simulated graph, pool and pins on the provisional plan at abandonment.
+    resources._pending_plan = plan = lease._graphs.popitem()[1]
+    resources.device = torch.device("cuda")
+    owner_id = id(lease._owner)
+    blocked = True
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: blocked and failure == "capture")
+
+    def sync():
+        if blocked and failure == "sync":
+            raise RuntimeError("unhealthy stream")
+        low_device.events.append("sync")
+
+    low_device.side.synchronize = sync
+    ref, finalizer = weakref.ref(resources), lease._finalizer
+    del h, lease, resources
+    gc.collect()
+    assert not finalizer.alive and ref() in g._QUARANTINED_RESOURCES
+    assert id(ref()._abandoned_owner) == owner_id and ref()._quarantined
+    # A second failed attempt must keep ownership, even across unrelated leases.
+    install(_handle()).close()
+    assert ref() in g._QUARANTINED_RESOURCES and ref()._pending_plan is plan
+    assert plan.pool is not None and plan.pins and "close" not in low_device.events
+    blocked = False
+    install(_handle()).close()
+    gc.collect()
+    assert ref() is None and not g._QUARANTINED_RESOURCES
+    assert plan.pool is None and not plan.pins and low_device.events[-2:] == ["sync", "close"]
+
+
+def test_g83c_interrupted_quarantine_retry_preserves_both_plans(monkeypatch):
+    abandoned = {g._Resources(), g._Resources()}
+    monkeypatch.setattr(g, "_QUARANTINED_RESOURCES", abandoned.copy())
+    attempts = []
+
+    def synchronize(resource):
+        attempts.append(resource)
+        if len(attempts) == 1:
+            raise KeyboardInterrupt
+
+    for resource in abandoned:
+        resource._quarantined = True
+        resource._pending_plan = g._Plan()
+        resource.stream = SimpleNamespace(synchronize=partial(synchronize, resource))
+
+    with pytest.raises(KeyboardInterrupt):
+        g._Resources().release()
+    assert len(attempts) == 1 and g._QUARANTINED_RESOURCES == abandoned
+    assert all(r._pending_plan is not None and r._quarantined for r in abandoned)
+    g._Resources().release()
+    assert set(attempts[1:]) == abandoned and not g._QUARANTINED_RESOURCES
+    assert all(r._pending_plan is None and not r._quarantined for r in abandoned)
+
+
+@pytest.mark.parametrize("cleanup", ["drain_g29_gc", "_drain_dead_eval_kf_locked"])
+def test_g83c_cleanup_failure_retires_owner_before_next_forward(low_device, monkeypatch, cleanup):
+    h = _handle()
+    frames, prompt, _ = _inputs(1)
+    monkeypatch.setattr(g, "_eligible", lambda *args: True)
+    monkeypatch.setattr(torch.cuda, "device", lambda device: nullcontext())
+    monkeypatch.setattr(torch, "is_autocast_enabled", lambda *args: args == ("cuda",))
+    monkeypatch.setattr(torch, "get_autocast_dtype", lambda *args: torch.bfloat16)
+
+    def fail():
+        raise RuntimeError("G29 cleanup failed")
+
+    with g.install_g83c_teacher(h, mode="bf16_exact", policy="single") as lease:
+        call = partial(h.forward_teacher, frames, prompt, amp_ctx_factory=nullcontext)
+        call()
+        owner, resources = lease._owner, lease._resources
+        plan, = lease._graphs.values()
+        owner.eager_cache[owner.model.decoder] = {0: torch.ones(1)}
+        with monkeypatch.context() as inject:
+            inject.setattr(owner.g29, cleanup, fail)
+            with pytest.raises(RuntimeError, match="G29 cleanup failed"):
+                lease.evict_graphs()
+            assert owner._closed and not owner.eager_cache
+            assert lease._owner is lease._signature is lease._eager_stream_id is None
+            assert resources.pins is resources.stream is resources.device is resources._pending_plan is None
+            assert not lease.graph_count and plan.pool is None and not plan.pins
+            assert resources._quarantined
+            with pytest.raises(RuntimeError, match="quarantined"):
+                call()
+            assert lease.stats["packs"] == lease.stats["captures"] == 1
+        lease.evict_graphs()
+        call()
+        assert lease._owner is not owner and not lease._owner._closed
+        assert lease.stats["packs"] == lease.stats["captures"] == 2
+
+
+def test_g83c_concurrent_forward_waits_for_healthy_build(low_device, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    h = _handle()
+    frames, prompt, _ = _inputs(1)
+
+    def call():
+        return h.forward_teacher(frames, prompt, amp_ctx_factory=nullcontext)
+
+    monkeypatch.setattr(g, "_eligible", lambda *args: True)
+    monkeypatch.setattr(torch.cuda, "device", lambda device: nullcontext())
+    monkeypatch.setattr(torch, "is_autocast_enabled", lambda *args: args == ("cuda",))
+    monkeypatch.setattr(torch, "get_autocast_dtype", lambda *args: torch.bfloat16)
+    building, waiting, resume = (threading.Event() for _ in range(3))
+    capture = g._Plan.capture
+
+    def pause(plan, *args):
+        assert lease._resources._pending_plan is plan
+        building.set()
+        assert resume.wait(20)
+        capture(plan, *args)
+
+    class ObservedLock:
+        def __enter__(self):
+            if not lock.acquire(blocking=False):
+                waiting.set()
+                lock.acquire()
+
+        def __exit__(self, *exc):
+            lock.release()
+
+    monkeypatch.setattr(g._Plan, "capture", pause)
+    with g.install_g83c_teacher(h, mode="bf16_exact", policy="single") as lease:
+        lock = lease._lock
+        lease._lock = ObservedLock()
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            first = pool.submit(call)
+            try:
+                assert building.wait(10)
+                second = pool.submit(call)
+                assert waiting.wait(10) and not second.done()
+            finally:
+                resume.set()
+            torch.testing.assert_close(first.result(), second.result())
+        assert lease.stats["captures"] == lease.stats["graph_hits"] == 1
+        assert lease.stats["replays"] == 2 and not lease._resources._quarantined
+
+
+@pytest.mark.parametrize("phase", ["invalid", "begin", "body", "end", "replay", "ineligible"])
+def test_g83c_fatal_vote_including_public_rejection(low_device, phase):
+    votes = []
+    h = _handle()
+    with g.install_g83c_teacher(h, mode="bf16_exact", policy="single") as lease:
+        lease._retry_vote = lambda status: votes.append(status) or status
+        low_device.fail = phase
+        if phase == "ineligible":
+            with pytest.raises(RuntimeError, match="ineligible"):
+                h.forward_teacher(*_inputs(1)[:2], amp_ctx_factory=nullcontext)
+        else:
+            with pytest.raises((LookupError, torch.cuda.OutOfMemoryError)):
+                _low_call(lease)
+        assert votes == [g._FATAL] and not lease._demoted
+
+
+def _g83c_gloo_worker(rank, url):
+    from datetime import timedelta
+    from gb300_speedup_lab.walnut_h4k4_lab import g83c_endpoint_preserving_t64_sampler as sampler
+
+    dist = torch.distributed
+    with ExitStack() as stack:
+        dist.init_process_group("gloo", init_method=url, rank=rank, world_size=2, timeout=timedelta(seconds=30))
+        stack.callback(dist.destroy_process_group)
+        # Exercise the production MAX collective and the full simulated graph path.
+        patcher = stack.enter_context(pytest.MonkeyPatch.context())
+        patcher.setattr(dist, "new_group", partial(dist.new_group, timeout=timedelta(seconds=30)))
+        device = stack.enter_context(_fake_low_device(patcher))
+        patcher.setattr(g, "_eligible", lambda *args: True)
+        patcher.setattr(torch.cuda, "device", lambda device: nullcontext())
+        patcher.setattr(torch, "is_autocast_enabled", lambda *args: args == ("cuda",))
+        patcher.setattr(torch, "get_autocast_dtype", lambda *args: torch.bfloat16)
+        h = _handle()
+        lease = stack.enter_context(g.install_g83c_teacher(h, policy="single", mode="bf16_exact"))
+        lease._retry_vote = sampler._retry_vote(stack)
+        frames, prompt, _ = _inputs(1)
+        call = partial(h.forward_teacher, frames, prompt, amp_ctx_factory=nullcontext)
+        call()
+        if rank == 0:
+            device.fail = "replay"
+        with pytest.raises(RuntimeError, match="replay" if rank == 0 else "another rank"):
+            call()
+        assert not lease._demoted and lease.stats["replays"] == 1 + rank
+        # A fatal vote also wins over a safe pre-capture OOM.
+        lease.evict_graphs()
+        device.fail = "warmup" if rank else "replay"
+        with pytest.raises(RuntimeError, match="replay" if rank == 0 else "another rank"):
+            call()
+        assert not lease._demoted and not lease.stats["oom_recoveries"]
+        if rank:
+            device.fail = "warmup"
+        call()
+        assert lease._demoted and lease.stats["oom_recoveries"] == 1
+
+
+def test_g83c_gloo_fatal_replay_on_one_rank(tmp_path):
+    torch.multiprocessing.spawn(_g83c_gloo_worker, args=((tmp_path / "init").as_uri(),), nprocs=2)

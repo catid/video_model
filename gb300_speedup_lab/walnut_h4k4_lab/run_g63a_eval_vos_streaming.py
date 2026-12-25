@@ -12,6 +12,12 @@ For persistent evaluation, pass --g63a-ckpt-list jobs.json with a list of
 name and stats_json fields identify each run. --g63a-frame-cache-gb sets
 the decoded frame budget in GiB (default 32, zero disables caching).
 
+Use --g63a-strict-graphs for full-window, attached one-query replay and
+--g63a-share-video-stem to pack matching rows once per view. Strict TTA
+still needs --g63a-tta-graphs or an explicit positive graph count.
+For --g63a-balance-shards use --max-videos 0 with --video-batch 1 or
+--max-batch-objs 1. Repeat the flag on merge to restore native order.
+
 Use distinct sidecars per rank. The default retains BF16 rounding. Both
 bf16_hyena and fp8_fast can change predictions. PR-2K owns all scoring,
 checkpoint loading, sharding, and official output files. With
@@ -39,17 +45,20 @@ import argparse
 from collections import OrderedDict
 from collections.abc import Mapping
 from contextlib import ExitStack, contextmanager
+from dataclasses import replace
 from functools import wraps
 import hashlib
 import importlib.util
 import json
 import math
 import os
+import shutil
 from pathlib import Path
 import sys
 import tempfile
-from threading import Lock
+from threading import Lock, get_ident
 import time
+from types import SimpleNamespace
 from unittest.mock import patch
 
 
@@ -74,6 +83,9 @@ def _parse_args(argv):
     parser.add_argument("--g63a-max-graph-batch", type=int, default=2)
     parser.add_argument("--g63a-max-graph-vram-gib", type=float)
     parser.add_argument("--g63a-tta-graphs", action="store_true")
+    parser.add_argument("--g63a-strict-graphs", action="store_true")
+    parser.add_argument("--g63a-share-video-stem", action="store_true")
+    parser.add_argument("--g63a-balance-shards", action="store_true")
     parser.add_argument("--g63a-no-graphs", action="store_true")
     parser.add_argument("--g63a-g1-streaming", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--g63a-objbank-suffix", action=argparse.BooleanOptionalAction, default=None)
@@ -81,6 +93,12 @@ def _parse_args(argv):
     parser.add_argument("--g63a-belady-stem-cache", "--g63a-belady-stem", dest="g63a_belady_stem",
                         action=argparse.BooleanOptionalAction, default=False)
     opts, forwarded = parser.parse_known_args(argv)
+    opts.features = {}
+    if opts.g63a_mode == "bf16_exact" and (opts.g63a_share_video_stem or opts.g63a_strict_graphs):
+        if opts.g63a_share_video_stem and opts.g63a_belady_stem:
+            parser.error("--g63a-share-video-stem conflicts with --g63a-belady-stem-cache")
+        if opts.g63a_objbank_suffix:
+            parser.error("strict exact evaluation cannot use --g63a-objbank-suffix")
     if "--" in forwarded:
         forwarded.remove("--")
     if not math.isfinite(opts.g63a_frame_cache_gb) or opts.g63a_frame_cache_gb < 0:
@@ -111,17 +129,22 @@ def _parse_args(argv):
     opts.window = evaluation.window
     tta = evaluation.tta != "none"
     tta_graphs = opts.g63a_tta_graphs and tta
+    strict_default = evaluation.mode == "strict" and tta and not tta_graphs and opts.g63a_max_graphs is None
+    if opts.g63a_max_graphs is None:
+        opts.g63a_max_graphs = 8 if tta_graphs else 4
     if opts.g63a_max_graph_vram_gib is None:
-        opts.g63a_max_graph_vram_gib = 128.0 if tta_graphs else 48.0
+        if opts.g63a_strict_graphs:
+            # A strict B=2 T=24 1024² graph alone measures about 50.4 GiB.
+            multi_view = tta and not strict_default and opts.g63a_max_graphs > 0
+            opts.g63a_max_graph_vram_gib = 144.0 if multi_view else 80.0
+        else:
+            opts.g63a_max_graph_vram_gib = 128.0 if tta_graphs else 48.0
     if not math.isfinite(opts.g63a_max_graph_vram_gib) or opts.g63a_max_graph_vram_gib < 0:
         parser.error("--g63a-max-graph-vram-gib must be finite and nonnegative")
-    strict_default = evaluation.mode == "strict" and tta and not tta_graphs and opts.g63a_max_graphs is None
     disabled = (opts.g63a_no_graphs or opts.g63a_max_graphs == 0
                 or opts.g63a_max_graph_batch == 0 or opts.g63a_max_graph_vram_gib <= 0.0
                 or strict_default)
     opts.allow_cuda_graphs = False if disabled else "auto"
-    if opts.g63a_max_graphs is None:
-        opts.g63a_max_graphs = 8 if tta_graphs else 4
     return opts, forwarded
 
 
@@ -175,6 +198,10 @@ def _evaluator(root):
                              "--[no-]g63a-g1-streaming (default on), --[no-]g63a-triton-objbank (default off), "
                              "--[no-]g63a-objbank-suffix (auto with G1 and Triton in bf16_hyena and fp8_fast), "
                              "--[no-]g63a-belady-stem-cache (spread-v2 only, default off), "
+                             "--g63a-strict-graphs (prioritize full strict windows), "
+                             "--g63a-share-video-stem (share LRU row assembly), "
+                             "--g63a-balance-shards (strict whole-video balance and exact-order merge, "
+                             "use --video-batch 1 or --max-batch-objs 1 and --max-videos 0), "
                              "--g63a-max-graphs N (default 4, zero disables capture), "
                              "--g63a-max-graph-batch B (default 2), and --g63a-max-graph-vram-gib G "
                              "(default 48.0). Strict TTA needs a positive N or --g63a-tta-graphs "
@@ -192,6 +219,38 @@ def _objbank_suffix(opts):
     return "auto" if opts.g63a_objbank_suffix is None else opts.g63a_objbank_suffix
 
 
+def _geometry(ev, args):
+    tta = "hflip_ms640" if args.tta == "hflip_ms1152" else args.tta
+    ms = ev.resolve_ms_img_size(args.img_size, 1152 if args.tta == "hflip_ms1152" else args.ms_img_size)
+    sides = [args.img_size]
+    if tta in ("ms640", "hflip_ms640"):
+        sides.append(ms)
+    return dict(sides=sides, views=len(sides) * (2 if "hflip" in tta else 1),
+                tta=tta, fusion=args.tta_fusion, weight=args.ms640_weight, native=args.stream_native_640,
+                window=args.window, dtype=args.dtype, suffix=args.use_query_only_last_n,
+                cache=args.use_rgb_stem_cache, ring=args.use_device_frame_ring,
+                max_batch_objs=max(1, args.max_batch_objs), video_batch=args.video_batch)
+
+
+def _configure_features(ev, opts, args, report):
+    if not (opts.g63a_strict_graphs or opts.g63a_share_video_stem) or args.merge_shards or args.self_test:
+        return
+    geometry = _geometry(ev, args)
+    report.update(strict_graphs=opts.g63a_strict_graphs, share_video_stem=opts.g63a_share_video_stem,
+                  geometry=geometry)
+    sides = tuple(dict.fromkeys(s for s in geometry["sides"] if s in (640, 768, 1024, 1152)))
+    for ok, why in ((opts.g63a_mode == "bf16_exact", "precision"), (args.mode == "strict", "mode"),
+                    (args.dtype == "bfloat16", "dtype"), (args.use_query_only_last_n, "suffix"),
+                    (args.use_rgb_stem_cache, "cache"), (2 <= args.window <= 24 and sides, "geometry")):
+        if not ok:
+            report["strict_inactive"] = why
+            return
+    if opts.g63a_strict_graphs:
+        opts.g63a_max_graph_batch = min(opts.g63a_max_graph_batch, geometry["max_batch_objs"])
+    opts.features = dict(strict_graphs=opts.g63a_strict_graphs, share_video_stem=opts.g63a_share_video_stem,
+                         strict_sides=sides)
+
+
 def _install(model, opts):
     # Merge, help and off never import the accelerator or query a CUDA device.
     from gb300_speedup_lab.walnut_h4k4_lab import g63a_pr2i_w24_soup7_streaming_eval_accel_sm103 as g63a
@@ -204,7 +263,7 @@ def _install(model, opts):
         max_graph_vram_gib=opts.g63a_max_graph_vram_gib,
         allow_cuda_graphs=opts.allow_cuda_graphs, window=opts.window,
         enable_g1_streaming=opts.g63a_g1_streaming, enable_triton_objbank=opts.g63a_triton_objbank,
-        enable_objbank_suffix=_objbank_suffix(opts))
+        enable_objbank_suffix=_objbank_suffix(opts), **opts.features)
 
 
 def _provenance(opts):
@@ -214,7 +273,9 @@ def _provenance(opts):
     contract = None
     if opts.g63a_mode == "bf16_exact" and opts.use_rgb_stem_cache:
         contract = g63a.stem_cache_parity_contract(belady=opts.belady_stem_active)
-    return dict(name="G63A", version=g63a._VERSION, revision=g63a._REVISION,
+    policy = (dict(strict_graphs=opts.g63a_strict_graphs, share_video_stem=opts.g63a_share_video_stem,
+                   strict_policy_version=1) if opts.features else {})
+    return dict(**policy, name="G63A", version=g63a._VERSION, revision=g63a._REVISION,
                 stem_cache_parity_contract=contract,
                 belady_parity_oracle=contract["bitwise_oracle"] if contract and opts.belady_stem_active else None,
                 enable_belady_stem=opts.g63a_belady_stem, use_rgb_stem_cache=opts.use_rgb_stem_cache,
@@ -235,16 +296,33 @@ _COUNTERS = ("captures", "replays", "graph_hits", "eager_fallback_calls", "graph
              "g28c_fft", "fp8_sdpa", "exact_fft72", "scaled_mm")
 
 
+_STEM_COUNTERS = ("stem_row_assembly_reuses", "stem_rows", "stem_misses", "direct_graph_stages",
+                  "direct_graph_stage_fallbacks", "direct_graph_bytes")
+
+
+def _add_counts(dest, src, sign=1):
+    for k, v in src.items():
+        if isinstance(v, dict):
+            _add_counts(dest.setdefault(k, {}), v, sign)
+        else:
+            dest[k] = dest.get(k, 0) + sign * v
+
+
 def _lease_delta(snapshot, before):
     if not before:
         return snapshot
     delta = dict(snapshot)
     for key, value in snapshot.items():
-        if type(value) is int and not key.startswith(("max_", "retained_", "current_", "peak_")):
+        if type(value) is int and not key.startswith(("max_", "retained_", "current_", "peak_", "activation_")):
             delta[key] = value - before.get(key, 0)
     delta["by_resolution"] = {
         size: {k: v - before.get("by_resolution", {}).get(size, {}).get(k, 0) for k, v in counts.items()}
         for size, counts in snapshot.get("by_resolution", {}).items()}
+    for name in ("by_shape", "miss_batches"):
+        if name in snapshot:
+            delta[name] = {}
+            _add_counts(delta[name], snapshot[name])
+            _add_counts(delta[name], before.get(name, {}), -1)
     return delta
 
 
@@ -281,7 +359,16 @@ def _hook_loader(ev, opts, report, sweep=None):
                 else:
                     sweep.cleanup.callback(lease.close)
                     sweep.lease = lease
-            leases.append((id(lease.state), lease, lease.stats() if swapped else None))
+                    if sweep.admission_frozen:
+                        lease.freeze_admission()
+            if opts.features and not any(key == id(lease.state) for key, *_ in leases):
+                from gb300_speedup_lab.walnut_h4k4_lab import g63a_pr2i_w24_soup7_streaming_eval_accel_sm103 as g63a
+                if getattr(lease.state, "strict_graphs", False) or getattr(lease.state, "share_video_stem", False):
+                    stack.enter_context(g63a.video_stem_scope(ev, lease.state))
+                else:
+                    report["strict_inactive"] = "architecture"
+            before = sweep.before_swap if swapped else None
+            leases.append((id(lease.state), lease, before))
             if opts.g63a_require_eligible and not lease.state.eligible():
                 raise RuntimeError("G63A ineligible model architecture")
             # The pinned _make_cfg_meta expands ckpt_meta before hashing
@@ -310,6 +397,12 @@ def _hook_loader(ev, opts, report, sweep=None):
         by_resolution = report["by_resolution"] = {}
         for lease_stats in by_state.values():
             _add_resolutions(by_resolution, lease_stats)
+            if "by_shape" in lease_stats:
+                for name in ("by_shape", "miss_batches"):
+                    _add_counts(report.setdefault(name, {}), lease_stats.get(name, {}))
+                for key in _STEM_COUNTERS:
+                    if key in lease_stats:
+                        report[key] = report.get(key, 0) + lease_stats[key]
         for key in _COUNTERS:
             report[key] = sum(row.get(key, 0) for row in by_state.values())
         report["max_graph_batch"] = opts.g63a_max_graph_batch
@@ -320,7 +413,7 @@ def _hook_loader(ev, opts, report, sweep=None):
             for row in report["leases"])
 
     # CPU or unsupported shapes can delegate every call to native kernels.
-    if opts.g63a_require_eligible and leases and not report["eligible"]:
+    if opts.g63a_require_eligible and leases and not report["eligible"] and report.get("shard_videos") != []:
         raise RuntimeError(f"G63A ineligible, expected accelerated dispatch, got {report['leases']}")
 
 
@@ -415,9 +508,18 @@ def _locations(path):
     return {path.resolve(), path.parent.resolve() / path.name}
 
 
-def _validate_outputs(ev, root, args, sidecar_path, protected):
+def _reject_link(path):
+    if path.is_symlink() or (path.is_file() and path.stat().st_nlink > 1):
+        raise ValueError(f"linked balanced output: {path}")
+
+
+def _validate_outputs(ev, root, args, sidecar_path, protected, *, balance=False):
     def check(path, sidecar=False, tree=False):
         dest = path.resolve()
+        if balance:
+            _reject_link(path)
+            if sidecar and ".g63a" in dest.parts:
+                raise ValueError("reserved .g63a sidecar directory")
         if sidecar and path.suffix.lower() != ".json":
             raise ValueError(f"Sweep stats sidecar must have a .json suffix: {path}")
         if sidecar and (dest.is_relative_to(root) or any(
@@ -449,7 +551,23 @@ def _validate_outputs(ev, root, args, sidecar_path, protected):
 
     if sidecar_path:
         check(sidecar_path, sidecar=True)
+    if balance and args.merge_shards is not None:
+        _reject_link(args.merge_shards)
+        _reject_link(args.merge_shards / ".g63a")
+        for name in ("summary.json", "per_frame.jsonl"):
+            check(args.merge_shards / name)
+        return
     if args.out is not None:
+        if balance:
+            rank, count = ev._parse_shard(args.shard)
+            if count > 1:
+                if args.max_videos != 0:
+                    raise ValueError("balanced shards require --max-videos 0, use --video-subset-manifest for a slice")
+                if args.mode != "strict":
+                    raise ValueError("balanced shards require --mode strict")
+                _reject_link(args.out)
+                _reject_link(args.out / ".g63a")
+                check(_plan_path(args.out, rank, count))
         for path in _native_outputs(ev, args):
             check(path)
         if args.save_png:
@@ -500,10 +618,398 @@ def _prepare_ckpt_list(ev, root, opts, args, forwarded):
 
     # Protect all inputs, including later checkpoints, before enabling any failure sidecars.
     for _, _, parsed, stats in jobs:
-        _validate_outputs(ev, root, parsed, stats, protected)
+        _validate_outputs(ev, root, parsed, stats, protected, balance=opts.g63a_balance_shards)
     if opts.g63a_stats_json:
-        _validate_outputs(ev, root, args, opts.g63a_stats_json, protected)
+        _validate_outputs(ev, root, args, opts.g63a_stats_json, protected, balance=opts.g63a_balance_shards)
     return jobs
+
+
+_BALANCE_VERSION = "strict-lpt-2"
+
+
+def _digest(data):
+    return hashlib.sha256(json.dumps(data, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()).hexdigest()
+
+
+def _video(t):
+    return t.dataset, t.video_id
+
+
+def _cost_vector(t, window, max_batch_objs, views):
+    f, o, u, s = t.n_frames, t.n_objects, t.estimated_work, t.expected_scored_object_frames
+    if (any(type(x) is not int for x in (window, f, o, u, s, *t.object_ids)) or
+            window < 2 or min(o, f, u) < 1 or s < 0 or len(set(t.object_ids)) != o or len(t.object_ids) != o):
+        raise ValueError(f"invalid video descriptor or window for {_video(t)}")
+    d, r = divmod(u, o)
+    m = max(1, max_batch_objs)
+
+    def slots(a):
+        k = min(a, window - 2)
+        return k * (k + 3) // 2 + (a - k) * window
+
+    length = (o - r) * slots(d) + r * slots(d + 1)
+    groups = d * ((o + m - 1) // m) + (r + m - 1) // m
+    return max(1, views * (length + window * groups + f) + s), u, f, groups
+
+
+def _balance_tasks(tasks, num_shards, *, window, max_batch_objs, views, rounds=12):
+    """Integer-only LPT followed by bounded, deterministic whole-video exchanges."""
+    if type(num_shards) is not int or num_shards < 1 or window < 2:
+        raise ValueError("invalid shard count or window")
+    costs = {_video(t): _cost_vector(t, window, max_batch_objs, views) for t in tasks}
+    if len(costs) != len(tasks) or len({t.recording_key for t in tasks}) != len(tasks):
+        raise ValueError("duplicate video or recording key")
+    bins = [[] for _ in range(num_shards)]
+    loads = [(0,) * 4 for _ in bins]
+    if num_shards == 1:
+        return [list(tasks)]
+    for t in sorted(tasks, key=lambda t: (-costs[_video(t)][0], -t.n_frames, -t.n_objects,
+                                          t.dataset, t.video_id, t.recording_key)):
+        rank = min(range(num_shards), key=lambda i: (loads[i][0], i))
+        bins[rank].append(t)
+        loads[rank] = tuple(map(sum, zip(loads[rank], costs[_video(t)])))
+
+    totals = tuple(map(sum, zip(*loads)))
+
+    def score(load):
+        return max(((1_000_000 * num_shards * x + d - 1) // d
+                    for x, d in zip(load, totals) if d), default=0)
+
+    for _ in range(min(12, rounds)):
+        scores = list(map(score, loads))
+        i = scores.index(max(scores))
+        best = sorted(scores, reverse=True)
+        swap = None
+        for j, other in enumerate(bins):
+            if j == i:
+                continue
+            for a, left in enumerate(bins[i]):
+                for b, right in enumerate(other):
+                    delta = tuple(y - x for x, y in zip(costs[_video(left)], costs[_video(right)]))
+                    new_i = tuple(x + dx for x, dx in zip(loads[i], delta))
+                    new_j = tuple(x - dx for x, dx in zip(loads[j], delta))
+                    trial = scores.copy()
+                    trial[i], trial[j] = score(new_i), score(new_j)
+                    trial.sort(reverse=True)
+                    if trial < best:
+                        best, swap = trial, (j, a, b, new_i, new_j)
+        if swap is None:
+            break
+        j, a, b, loads[i], loads[j] = swap
+        bins[i][a], bins[j][b] = bins[j][b], bins[i][a]
+    return [sorted(bucket, key=_video) for bucket in bins]
+
+
+def _completion_order(bucket, limit):
+    # Advance the rolling strict pool to the next completion, preserving slot
+    # order on ties and appending refills after all survivors.
+    active = []
+    pending = iter(bucket)
+    while True:
+        while len(active) < limit and (t := next(pending, None)) is not None:
+            active.append((t, t.n_frames))
+        if not active:
+            return
+        ticks = min(n for _, n in active)
+        for t, n in active:
+            if n == ticks:
+                yield list(_video(t))
+        active = [(t, n - ticks) for t, n in active if n > ticks]
+
+
+def _make_plan(ev, native, tasks, count, options):
+    if any(type(options[k]) is not int or options[k] < 1
+           for k in ("window", "max_batch_objs", "video_batch", "views")):
+        raise ValueError("invalid balanced evaluation options")
+    kwargs = {k: options[k] for k in ("window", "max_batch_objs", "views")}
+    mixed = options["video_batch"] > 1 and options["max_batch_objs"] > 1
+    bins = _balance_tasks(tasks, count, rounds=0 if mixed else 12, **kwargs)
+    legacy = [native(tasks, i, count) for i in range(count)]
+    if mixed:
+        # Moving individual videos could change convolution companions.
+        bins = legacy
+    cohort = ev.compute_expected_cohort_meta(tasks)
+    expected_objects = sorted((*_video(t), oid) for t in tasks for oid in t.object_ids)
+    for partition in (legacy, bins):
+        flat = [t for bucket in partition for t in bucket]
+        if (sorted(map(_video, flat)) != sorted(map(_video, tasks))
+                or sorted((*_video(t), oid) for t in flat for oid in t.object_ids) != expected_objects
+                or ev.compute_expected_cohort_meta(flat) != cohort):
+            raise RuntimeError("shard plan lost or duplicated cohort members")
+
+    descriptors = [dict(dataset=t.dataset, video_id=t.video_id, recording_key=t.recording_key,
+                        object_ids=sorted(t.object_ids), n_frames=t.n_frames, n_objects=t.n_objects,
+                        n_eval_frames=t.n_eval_frames, estimated_work=t.estimated_work,
+                        expected_scored_object_frames=t.expected_scored_object_frames)
+                   for t in sorted(tasks, key=_video)]
+    loads = [[sum(c) for c in zip(*(_cost_vector(t, **kwargs) for t in bucket))] or [0] * 4 for bucket in bins]
+    total = sum(row[0] for row in loads)
+    largest = max((_cost_vector(t, **kwargs)[0] for t in tasks), default=0)
+    order = sorted(range(count), key=lambda i: f"shard_{i}_of_{count}.objects.json")
+    plan = dict(version=_BALANCE_VERSION, count=count, options=options, tasks=descriptors, cohort=cohort,
+                balance_inactive="mixed_video_batches" if mixed else None,
+                buckets=[[list(_video(t)) for t in bucket] for bucket in bins],
+                record_order=[list(_video(t)) for i in order for t in legacy[i]],
+                row_order=[key for i in order for key in _completion_order(legacy[i], options["video_batch"])],
+                loads=loads, nonempty=sum(map(bool, bins)), lower_bound=count * largest / total if total else 0.)
+    return bins, plan
+
+
+def _plan_path(out, rank, count):
+    return out / ".g63a" / f"plan_{rank}_of_{count}.json"
+
+
+def _physical(out, rank, count):
+    stem = f"shard_{rank}_of_{count}"
+    return out / f"{stem}.objects.json", out / f"per_frame.{stem}.jsonl"
+
+
+def _binding(out, plan, rank, schedules):
+    obj, rows = _physical(out, rank, plan["count"])
+    payload = json.loads(obj.read_bytes())
+    cfg = payload["config"]
+    if (payload["shard_idx"] != rank or payload["num_shards"] != plan["count"]
+            or payload.get("expected_cohort") != plan["cohort"]
+            or cfg["config_hash"] != _digest({k: v for k, v in cfg.items() if k != "config_hash"})[:16]):
+        raise ValueError("shard rank, cohort or config hash mismatch")
+    return dict(rank=rank, plan=plan, plan_sha256=_digest(plan), schedules=schedules,
+                ckpt_sha256=payload["ckpt_sha256"],
+                config_hash=cfg["config_hash"], objects_sha256=_sha(obj), rows_sha256=_sha(rows))
+
+
+@contextmanager
+def _partition_scope(ev, opts, args, report, sweep=None):
+    if not opts.g63a_balance_shards or args.self_test or args.merge_shards or args.out is None:
+        yield
+        return
+    rank, count = ev._parse_shard(args.shard)
+    if count == 1:
+        yield
+        return
+    native = ev.partition_tasks_lpt
+    owner = get_ident()
+    path = _plan_path(args.out, rank, count)
+    plan = None
+    schedules = {}
+
+    def observe(task):
+        # Record only the assigned videos, at the evaluator's own lazy read.
+        # No second read of prompt masks or access to the GT loader.
+        def build_inputs():
+            video, gt = task.build_inputs()
+            if _video(video) != _video(task) or video.recording_key != task.recording_key:
+                raise ValueError("balanced recording key mismatch")
+            schedules[task.recording_key] = dict(
+                eval_frame_indices=list(video.eval_frame_indices),
+                object_prompts={str(obj.object_id): obj.prompt_frame_idx for obj in video.objects})
+            return video, gt
+
+        return replace(task, build_inputs=build_inputs)
+
+    @wraps(native)
+    def partition(tasks, shard_idx, num_shards):
+        nonlocal plan
+        if get_ident() != owner:
+            return native(tasks, shard_idx, num_shards)
+        if (shard_idx, num_shards) != (rank, count) or plan is not None:
+            raise RuntimeError("unexpected balanced partition request")
+        options = dict(_geometry(ev, args), protocol=args.protocol, sav_fps=args.sav_fps,
+                       mem_policy=args.mem_policy, spread_v2=args.stream_spread_v2)
+        if options["video_batch"] <= 0:
+            cuda = (ev.torch.cuda.is_available() if args.device == "auto" else args.device.startswith("cuda"))
+            options["video_batch"] = 4 if cuda else 1
+        bins, plan = _make_plan(ev, native, tasks, count, options)
+        digest = _digest(plan)
+        if sweep is not None:
+            if sweep.plan_digest not in (None, digest):
+                raise RuntimeError("balanced cohort changed during checkpoint list")
+            sweep.plan_digest = digest
+        report.update(plan_sha256=digest, shard_load=plan["loads"][rank], shard_videos=plan["buckets"][rank],
+                      balance_inactive=plan["balance_inactive"], nonempty_ranks=plan["nonempty"],
+                      indivisible_lower_bound=plan["lower_bound"])
+        return [observe(task) for task in bins[rank]]
+
+    # Invalidate an earlier success before any physical shard can be replaced.
+    _write_stats(path, {"pending": True})
+    with patch.object(ev, "partition_tasks_lpt", partition):
+        yield
+    if plan is None:
+        raise RuntimeError("missing balanced partition")
+    binding = _binding(args.out, plan, rank, schedules)
+    videos = {(t["dataset"], t["video_id"]): t for t in plan["tasks"]}
+    _attach_schedules(videos, plan["buckets"][rank], schedules)
+    _validate_rank(args.out, rank, plan, videos)
+    _write_stats(path, dict(binding, binding_sha256=_digest(binding)))
+
+
+def _record_key(row):
+    if type(row["object_id"]) is not int:
+        raise ValueError("invalid object ID in balanced output")
+    return row["dataset"], row["video_id"], row["object_id"]
+
+
+def _attach_schedules(videos, bucket, schedules):
+    if not isinstance(schedules, dict) or set(schedules) != {videos[tuple(v)]["recording_key"] for v in bucket}:
+        raise ValueError("missing or unexpected balanced recording schedules")
+    for v in bucket:
+        video = videos[tuple(v)]
+        schedule = schedules[video["recording_key"]]
+        indices, prompts = schedule["eval_frame_indices"], schedule["object_prompts"]
+        if (len(indices) != video["n_eval_frames"]
+                or any(type(i) is not int or not 0 <= i < video["n_frames"] for i in indices)
+                or indices != sorted(set(indices))
+                or set(prompts) != set(map(str, video["object_ids"]))
+                or any(type(i) is not int or not 0 <= i < video["n_frames"] for i in prompts.values())):
+            raise ValueError("invalid balanced evaluation schedule")
+        videos[tuple(v)] = dict(video, eval_frame_indices=indices, object_prompts=prompts)
+
+
+def _check_rows(path, records, videos):
+    """Check the same strictly post-prompt evaluation indices as score_video."""
+    remaining, prompts, expected = {}, {}, {}
+    for record in records:
+        key = _record_key(record)
+        video = videos[key[:2]]
+        if record.get("recording_key") != video["recording_key"]:
+            raise ValueError("balanced recording key mismatch")
+        prompt = record.get("prompt_frame_idx")
+        if (type(prompt) is not int or not 0 <= prompt < video["n_frames"]
+                or ("object_prompts" in video and prompt != video["object_prompts"][str(key[2])])):
+            raise ValueError("invalid balanced prompt frame")
+        prompts[key] = prompt
+        count = remaining[key] = record["independent"]["n_scored"]
+        if type(count) is not int or count < 0:
+            raise ValueError("invalid scored frame count")
+        indices = video.get("eval_frame_indices")
+        if indices is None and video.get("n_eval_frames") == video["n_frames"]:
+            indices = range(video["n_frames"])
+        if indices is not None:
+            expected[key] = [i for i in indices if i > prompt]
+            if count != len(expected[key]):
+                raise ValueError("object scored frame count mismatch")
+    blocks = {}
+    last_key = last_frame = None
+    with path.open("rb") as stream:
+        for raw in stream:
+            row = json.loads(raw)
+            key, frame = _record_key(row), row["frame_idx"]
+            video = key[:2]
+            if (not raw.endswith(b"\n") or remaining.get(key, 0) <= 0 or type(frame) is not int
+                    or not prompts[key] < frame < videos[video]["n_frames"]
+                    or row.get("recording_key", videos[video]["recording_key"]) != videos[video]["recording_key"]):
+                raise ValueError("invalid or extra per-frame row")
+            if last_key is None or last_key[:2] != video:
+                if video in blocks:
+                    raise ValueError("noncontiguous video rows")
+                blocks[video] = [stream.tell() - len(raw), 0]
+            elif key < last_key or (key == last_key and frame <= last_frame):
+                raise ValueError("duplicate or out-of-order per-frame row")
+            if key in expected and frame != expected[key][-remaining[key]]:
+                raise ValueError("per-frame row outside expected scored schedule")
+            remaining[key] -= 1
+            last_key, last_frame = key, frame
+            blocks[video][1] += len(raw)
+    if any(remaining.values()):
+        raise ValueError("missing per-frame rows")
+    return blocks
+
+
+def _validate_rank(out, rank, plan, videos):
+    obj, rows = _physical(out, rank, plan["count"])
+    records = json.loads(obj.read_bytes())["object_records"]
+    expected = [(ds, name, oid) for ds, name in plan["buckets"][rank]
+                for oid in videos[ds, name]["object_ids"]]
+    if list(map(_record_key, records)) != expected:
+        raise ValueError(f"shard {rank} membership mismatch")
+    counts = {tuple(v): 0 for v in plan["buckets"][rank]}
+    for r in records:
+        counts[_record_key(r)[:2]] += r["independent"]["n_scored"]
+    if any(n != videos[v]["expected_scored_object_frames"] for v, n in counts.items()):
+        raise ValueError("video frame count mismatch")
+    _check_rows(rows, records, videos)
+
+
+def _merge_balanced(ev, out):
+    """Run native validation/reduction in isolation, restoring its original summation order."""
+    _reject_link(out)
+    _reject_link(out / ".g63a")
+    paths = sorted((out / ".g63a").glob("plan_*.json"))
+    if not paths:
+        raise ValueError("missing balanced plans")
+    for p in paths:
+        _reject_link(p)
+    first = json.loads(paths[0].read_bytes())
+    plan = first.get("plan", {})
+    count = len(paths)
+    if (plan.get("version") != _BALANCE_VERSION or plan.get("count") != count or count < 2
+            or set(paths) != {_plan_path(out, i, count) for i in range(count)}):
+        raise ValueError("missing or inconsistent balanced plans")
+    expected = {p for i in range(count) for p in _physical(out, i, count)}
+    if expected != set(out.glob("shard_*_of_*.objects.json")) | set(out.glob("per_frame.shard_*_of_*.jsonl")):
+        raise ValueError("unexpected or missing physical shards")
+    tasks = [SimpleNamespace(**t) for t in plan["tasks"]]
+    _, regenerated = _make_plan(ev, ev.partition_tasks_lpt, tasks, count, plan["options"])
+    if _digest(regenerated) != _digest(plan):
+        raise ValueError("stale balanced plan")
+    videos = {_video(t): vars(t) for t in tasks}
+    order = [(ds, vid, oid) for ds, vid in plan["record_order"] for oid in videos[ds, vid]["object_ids"]]
+    aggregate = ev.aggregate_streaming_metrics
+    owner = get_ident()
+    records = []
+
+    @wraps(aggregate)
+    def ordered(physical, *, config_meta):
+        if get_ident() != owner:
+            return aggregate(physical, config_meta=config_meta)
+        by_key = {_record_key(r): r for r in physical}
+        if len(by_key) != len(physical) or set(by_key) != set(order):
+            raise ValueError("incomplete or overlapping object records")
+        records.extend(by_key[key] for key in order)
+        return aggregate(records, config_meta=config_meta)
+
+    with tempfile.TemporaryDirectory(dir=out, prefix=".g63a-merge-") as tmp:
+        work = Path(tmp)
+        for i in range(count):
+            for path in _physical(out, i, count):
+                _reject_link(path)
+                shutil.copyfile(path, work / path.name)
+            saved = json.loads(_plan_path(out, i, count).read_bytes())
+            schedules = saved.get("schedules")
+            binding = _binding(work, plan, i, schedules)
+            if _digest(saved) != _digest(dict(binding, binding_sha256=_digest(binding))):
+                raise ValueError(f"stale or corrupt balanced binding for rank {i}")
+            _attach_schedules(videos, plan["buckets"][i], schedules)
+            _validate_rank(work, i, plan, videos)
+        with patch.object(ev, "aggregate_streaming_metrics", ordered):
+            summary = ev.merge_shard_outputs(work)
+        combined = work / "per_frame.jsonl"
+        blocks = _check_rows(combined, records, videos)
+        ordered_rows = work / "ordered.jsonl"
+        with combined.open("rb") as src, ordered_rows.open("wb") as dst:
+            for video in plan["row_order"]:
+                block = blocks.pop(tuple(video), None)
+                if block is not None:
+                    offset, size = block
+                    src.seek(offset)
+                    dst.write(src.read(size))
+        if blocks or ordered_rows.stat().st_size != combined.stat().st_size:
+            raise ValueError("incomplete legacy JSONL order")
+        # Publish the native summary last. Roll back the first replacement
+        # if the second fails, leaving no partially successful merge.
+        target = out / "per_frame.jsonl"
+        backup = work / "previous.jsonl"
+        if target.exists():
+            shutil.copyfile(target, backup)
+        ordered_rows.replace(target)
+        try:
+            (work / "summary.json").replace(out / "summary.json")
+        except BaseException:
+            if backup.exists():
+                backup.replace(target)
+            else:
+                target.unlink()
+            raise
+    return summary
 
 
 def _file_identity(path):
@@ -688,6 +1194,9 @@ class _Sweep:
         self.report = report
         self.cleanup = stack.enter_context(ExitStack())
         self.model = self.meta = self.lease = self.signature = None
+        self.plan_digest = None
+        self.admission_frozen = False
+        self.before_swap = None
 
     def compatibility(self, payload, state, kwargs):
         fields = _checkpoint_fields(payload)
@@ -723,6 +1232,7 @@ class _Sweep:
             rev = meta["ckpt_router_rev"]
             meta["router_rev"] = "g5_bitexact_v2" if rev == "unstamped" else rev
         start = time.perf_counter()
+        self.before_swap = self.lease.stats()
         self.lease.swap_weights_inplace(state)
         entry.update(swapped=True, swap_wall_s=time.perf_counter() - start)
         self.report["swap_wall_s"] += entry["swap_wall_s"]
@@ -776,14 +1286,24 @@ def _run_ckpt_list(ev, jobs, opts, report):
             report["entries"].append(entry)
             start = time.perf_counter()
             try:
-                with _hook_loader(ev, opts, entry, sweep):
+                with _partition_scope(ev, opts, args, entry, sweep), _hook_loader(ev, opts, entry, sweep):
                     ev.main(argv)
+                    if not sweep.admission_frozen and opts.features.get("strict_graphs"):
+                        sweep.admission_frozen = True
+                        if sweep.lease is not None:
+                            sweep.lease.freeze_admission()
                 entry["success"] = True
             finally:
                 entry["wall_s"] = time.perf_counter() - start
                 for key in (*_COUNTERS, "models_loaded"):
                     report[key] = report.get(key, 0) + entry.get(key, 0)
                 _add_resolutions(report["by_resolution"], entry)
+                if "by_shape" in entry:
+                    for hist in ("by_shape", "miss_batches"):
+                        _add_counts(report.setdefault(hist, {}), entry.get(hist, {}))
+                    for key in _STEM_COUNTERS:
+                        if key in entry:
+                            report[key] = report.get(key, 0) + entry[key]
                 for key in ("hits", "misses", "evictions", "peak_bytes"):
                     report["frame_cache_" + key] = report["frame_cache"][key]
                 if stats:
@@ -794,7 +1314,7 @@ def _run_ckpt_list(ev, jobs, opts, report):
 def main(argv=None):
     opts, forwarded = _parse_args(argv)
     root = _discover_root(opts.pr2i_root)
-    sidecar = None if opts.g63a_ckpt_list else opts.g63a_stats_json
+    sidecar = None if opts.g63a_ckpt_list or opts.g63a_balance_shards else opts.g63a_stats_json
     if sidecar is not None:
         _check_sidecar(sidecar, root)
     report = dict(wave=_WAVE, version=_VERSION, commit=_COMMIT, pr2i_root=str(root),
@@ -804,12 +1324,31 @@ def main(argv=None):
     start = time.perf_counter()
     try:
         with patch.object(sys, "dont_write_bytecode", True), _evaluator(root) as ev:
-            if opts.g63a_ckpt_list:
+            args = None
+            if opts.g63a_ckpt_list or opts.g63a_balance_shards or opts.g63a_strict_graphs or opts.g63a_share_video_stem:
                 args = ev.build_arg_parser().parse_args(forwarded)
+                _configure_features(ev, opts, args, report)
+            if opts.g63a_ckpt_list:
                 jobs = _prepare_ckpt_list(ev, root, opts, args, forwarded)
                 sidecar = opts.g63a_stats_json
                 return _run_ckpt_list(ev, jobs, opts, report)
-            with _hook_loader(ev, opts, report):
+            if opts.g63a_balance_shards:
+                protected = set()
+                controls = [] if args.merge_shards else _discovery_inputs(
+                    args.datasets.split(","), args.data_root, args.val_manifest, args.val_blocklist,
+                    args.video_subset_manifest)
+                for path in (args.ckpt, args.replay_mem_jsonl, *controls):
+                    if path is not None:
+                        protected.update(_locations(path))
+                _validate_outputs(ev, root, args, opts.g63a_stats_json, protected, balance=True)
+                sidecar = opts.g63a_stats_json
+                report["balance_shards"] = True
+                if args.merge_shards is not None and not args.self_test:
+                    summary = _merge_balanced(ev, args.merge_shards)
+                    print(json.dumps(summary["macro"], indent=2))
+                    report["success"] = True
+                    return
+            with _partition_scope(ev, opts, args, report), _hook_loader(ev, opts, report):
                 result = ev.main(forwarded)
         report["success"] = True
         return result

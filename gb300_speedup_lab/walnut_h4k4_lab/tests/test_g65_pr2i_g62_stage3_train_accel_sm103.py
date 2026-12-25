@@ -19951,3 +19951,738 @@ def test_g82_round33_capture_graph_thread_local_default_and_bg_event_sync():
         graph.replay()
         torch.cuda.synchronize()
         assert torch.allclose(y, torch.full_like(y, 6.0))
+
+
+@pytest.mark.parametrize("engine", [None, 1, True, "", "G83A", "g83a ", "fast"])
+def test_g83a_strict_engine(engine):
+    for fn in (g.Stage3TrainAccelBridge, g.install_g65_stage3_train_accel, g.build_g65_stage3_train_accel_bridge):
+        assert inspect.signature(fn).parameters["teacher_rollout_engine"].default == "legacy"
+        with pytest.raises(ValueError, match="teacher_rollout_engine"):
+            fn(ProbeTeacher(), tiny(), teacher_rollout_engine=engine)
+
+
+def test_g83a_bridge_selection_signature_and_pin():
+    from gb300_speedup_lab.walnut_h4k4_lab import g67_pr2i_g65_async_prefetch_triton_aug_sm103 as g67
+
+    parser = g.argparse.ArgumentParser()
+    parser.set_defaults(bench=True)
+    g._rollout_arguments(parser)
+    assert g._rollout_options(parser, parser.parse_args([])) == {}
+    opts = g._rollout_options(parser, parser.parse_args(["--teacher-rollout-engine", "g83a"]))
+    assert opts == {"teacher_rollout_engine": "g83a"}
+    assert g67._bridge_options(opts)["teacher_rollout_engine"] == "g83a" and not opts
+    assert g67._G65_SHA256 == g._sha(g._MODULE)
+    teacher, student = ProbeTeacher(), tiny()
+    batch = _g79_batch(64, 3)
+    previous = None
+    for settings in ({}, {"teacher_rollout_engine": "legacy"}, {"teacher_rollout_engine": "g83a"}):
+        with (g.install_g65_stage3_train_accel(teacher, student, teacher_mode="fp8_fast",
+                                              teacher_hflip_tta=True, rollout_chunks=3, **settings) as b,
+              patch.object(torch.cuda, "current_stream"),
+              patch.object(g, "_G83ATeacherResource", side_effect=AssertionError("CPU must fall back"))):
+            assert b.teacher_rollout_engine == settings.get("teacher_rollout_engine", "legacy")
+            with pytest.raises(AttributeError, match="teacher_rollout_engine"):
+                b.teacher_rollout_engine = "legacy"
+            key = b._training_signature(batch)
+            assert key[-1] == b._module_signature()
+            with patch.object(b, "_teacher_rollout_engine", "legacy" if settings.get(
+                    "teacher_rollout_engine") == "g83a" else "g83a"):
+                assert key != b._training_signature(batch)
+            rows = b._cached_rollout_targets(batch.frames, batch.prompt, None, None)
+            actual = rows, dict(b.stats)
+            if previous is not None:
+                torch.testing.assert_close(actual, previous, atol=0, rtol=0)
+            previous = actual
+
+
+@pytest.mark.parametrize("k", [2, 3])
+def test_g83a_spread_schedule(k):
+    schedule = g._g83a_schedule(64, 24, "spread_v2")
+    assert [len(w.new_frames) for w in schedule] == [8, 8, 8, 8, 8, 8, 7, 7]
+    assert [len(w.new_edges) for w in schedule] == [8, 8, 8, 15, 18, 21, 19, 21]
+    assert [len(w.live_frames) for w in schedule] == [8, 16, 21, 25, 26, 25, 17, 0]
+    assert [len(w.live_edges) for w in schedule] == [8, 16, 9, 6, 3, 5, 3, 0]
+    assert sum(len(w.new_frames) for w in schedule) == 62
+    assert sum(len(w.new_edges) for w in schedule) == 118
+    assert sum(g._G83AIndices(w, k, "cpu").prev.numel() for w in schedule) == 113 + 5*k
+    for length, window, policy in ((64, 24, "spread_v2"), (48, 24, "recent"), (64, 16, "spread_v2")):
+        plan = g._g83a_schedule(length, window, policy)
+        for name in ("frames", "edges"):
+            seen, live = set(), {}
+            for i, step in enumerate(plan):
+                assert step.frames == g.teacher_window_indices(8*(i+1), window, policy)
+                assert all(0 <= f < step.end for f in step.frames)
+                keys = getattr(step, name)
+                fresh = getattr(step, "new_" + name)
+                assert tuple(key for key in keys if key not in seen) == fresh
+                seen.update(fresh)
+                slots = getattr(step, name[:-1] + "_slots")
+                for key, slot in zip(keys, slots, strict=True):
+                    assert live.get(key, slot) == slot
+                    live[key] = slot
+                assert len(live) == len(set(live.values()))
+                future = set().union(*(getattr(other, name) for other in plan[i+1:]))
+                keep = getattr(step, "live_" + name)
+                assert keep == seen & future
+                live = {key: slot for key, slot in live.items() if key in keep}
+            assert not live
+
+
+def _g83a_tiny():
+    from second_opt.vos import models
+
+    config = replace(tiny(False).config, use_fast_2tap_v2=True, use_dual_path_s4=True, two_tap_decoder=True)
+    model = models.CorrHyena4DV3(config).eval().requires_grad_(False)
+    # The stock initial zero projection would hide a broken prototype path.
+    model.decoder.s4_prompt_skip.aff_fuse[1].weight.normal_(0., .2)
+    model.gamma_in.fill_(.3)
+    return model
+
+
+def _g83a_cpu_resource(source, length=64, k=2):
+    resource = object.__new__(g._G83ATeacherResource)
+    resource.model = copy.deepcopy(source)
+    resource.schedule = g._g83a_schedule(length, 24, "spread_v2")
+    resource.indices = tuple(g._G83AIndices(w, k, "cpu") for w in resource.schedule)
+    resource.skip = g._g83a_adapt(resource.model, ())
+    return resource
+
+
+@torch.no_grad()
+def test_g83a_directed_edges(g79_cpu_convolutions):
+    adj = _g83a_tiny().adj_corr_in
+    step = g._g83a_schedule(8, 24, "spread_v2")[0]
+    indices = g._G83AIndices(step, 3, "cpu")
+    tile = torch.zeros(3, 8, 4, 4, 32)
+    tile[:, 0, 1, 1, 0] = torch.tensor([1., -1., .25])
+    tile[:, 1, 1, 2, 0] = 1
+    tile[:, 2, 2, 2, 0] = 1
+    view = g._G83AView([step], 3, (None, None))
+    with patch.object(adj, "_corr_pair", wraps=adj._corr_pair) as pair:
+        motion, aux = view.adjacent(indices, adj, tile, pre_normalized=True)
+        previous, current = pair.call_args.args
+        assert previous.size(1) == 6 + 2 * 3
+        assert torch.equal(previous[0, 1], tile[0, 0]) and torch.equal(current[0, 1], tile[0, 1])
+    assert aux[0, 1, 1, 1, 1] > .9 and aux[0, 2, 1, 2, 0] > .9
+    assert not torch.equal(aux[0, 1], aux[1, 1])
+    torch.testing.assert_close((motion, aux), adj(tile, pre_normalized=True), rtol=0, atol=0)
+
+
+@torch.no_grad()
+def test_g83a_private_fields_and_suffix(g79_cpu_convolutions):
+    native = _g83a_tiny()
+    resource = _g83a_cpu_resource(native)
+    private = resource.model
+    view = g._G83AView(resource.schedule, 2, resource.skip)
+    frames = torch.randn(1, 64, 3, 64, 64).transpose(-1, -2)
+    pm = (torch.rand(2, 1, 64, 64) > .6).float()
+    cache = native.encode_rgb_stem_2d(frames)
+    expected = []
+    for step, indices in zip(resource.schedule, resource.indices, strict=True):
+        rgb = frames.index_select(1, indices.window).expand(2, -1, -1, -1, -1)
+        cached = {key: g._expand(x.index_select(1, indices.window), 2) for key, x in cache.items()}
+        kwargs = dict(cached_rgb_stem=cached, f2_only_last_n=1)
+        ref = native._forward_pre_trunk(rgb, pm, **kwargs)
+        actual = view.pre_trunk(private, indices, rgb, pm, **kwargs)
+        enriched = native.decoder.s4_prompt_skip(ref["f_s4"], pm, 2, len(step.frames))
+        ref["f_s4"] = native.decoder.fuse_s4[0].conv_skip(enriched)
+        torch.testing.assert_close(actual, ref, rtol=0, atol=0)
+        out = native(rgb, pm, query_only_last_n=1, cached_rgb_stem=cached)
+        expected.append((out["mask_logits"][:, -1].reshape(1, 2, 64, 64), out["occ_logits"][:, -1].reshape(1, 2)))
+    stats = g.Counter()
+    rows = resource._view(frames, pm.view(1, 2, 64, 64), stats, [])
+    torch.testing.assert_close(rows, expected, rtol=0, atol=0)
+    assert stats == dict(stem_calls=4, prefix_calls=8)
+    assert private._last_mid_tap is None and native._last_mid_tap is not None
+    assert "forward" not in vars(private.anchor_cv_in) and "_forward_pre_trunk" not in vars(private)
+    view.close()
+    assert not view.buffers and view.prototypes is None
+
+
+@torch.no_grad()
+def test_g83a_causal_per_view_isolation_and_failure(g79_cpu_convolutions):
+    resource = _g83a_cpu_resource(_g83a_tiny())
+    frames = torch.randn(1, 64, 3, 64, 64)
+    pm = (torch.rand(1, 2, 64, 64) > .6).float()
+    stats = g.Counter()
+    rows = resource._view(frames, pm, stats, [])
+    for i in range(7):
+        perturbed = frames.clone()
+        perturbed[:, (i+1)*8:] += 3.
+        other = resource._view(perturbed, pm, stats, [])
+        torch.testing.assert_close(rows[:i+1], other[:i+1], rtol=0, atol=0)
+        assert not torch.equal(rows[i+1][0], other[i+1][0])
+    flipped = resource._view(frames.flip(-1), pm.flip(-1), stats, [])
+    assert not torch.equal(rows[0][0], flipped[0][0].flip(-1))
+    torch.testing.assert_close(rows, resource._view(frames, pm, stats, []), rtol=0, atol=0)
+    resource.g29 = g.g63a._providers().g29
+    from gb300_speedup_lab.walnut_h4k4_lab import g79a_ws3_selfkd_teacher_accel_sm103 as provider
+
+    resource.stages = {"fft"}
+    resource.owner = provider._Owner(resource.model, resource.stages, resource.g29)
+    tls = resource.g29._TLS
+    before = getattr(tls, "active_g29_teacher_v2", None)
+    seen = []
+    original = resource._endpoint
+
+    def fail(view, *args):
+        assert tls.active_g29_teacher_v2 is resource.owner and not resource.owner.enable_hyena_tc_fft_eval
+        if not seen or seen[-1] is not view:
+            assert not view.buffers and view.prototypes is None
+            seen.append(view)
+        result = original(view, *args)
+        if len(seen) == 2:
+            raise RuntimeError("second view")
+        return result
+
+    with (patch.object(g.g63a, "_engines", return_value=g.nullcontext()),
+          patch.object(torch, "autocast", return_value=g.nullcontext()),
+          patch.object(resource, "_endpoint", fail), pytest.raises(RuntimeError, match="second view")):
+        resource.targets(frames, pm, True, None, stats)
+    assert len(seen) == 2 and all(not v.buffers and v.prototypes is None for v in seen)
+    assert getattr(tls, "active_g29_teacher_v2", None) is before
+    assert resource.model._last_mid_tap is None and "_forward_pre_trunk" not in vars(resource.model)
+    assert resource.owner.enable_hyena_tc_fft_eval
+    with (patch.object(g.g63a, "_engines", return_value=g.nullcontext()),
+          patch.object(torch, "autocast", return_value=g.nullcontext())):
+        stats.clear()
+        actual = resource.targets(frames, pm, True, None, stats)
+    torch.testing.assert_close([row for chunk in actual for row in chunk],
+                               _g81_average(rows, flipped), rtol=0, atol=0)
+    assert stats == dict(stem_calls=8, prefix_calls=16, cached_rollout_steps=1, teacher_hflip_tta_calls=1,
+                         g83a_rollout_steps=1)
+    resource.owner.pins.close(resource.g29)
+
+
+
+@torch.no_grad()
+def test_g83a_vision_static_lengths_no_recompiles(g79_cpu_convolutions):
+    resource = _g83a_cpu_resource(_g83a_tiny())
+    model = resource.model
+    counts = g.Counter()
+
+    def backend(graph, inputs):
+        counts["compiled"] += 1
+
+        def execute(*args):
+            counts["executed"] += 1
+            return graph(*args)
+        return execute
+
+    model.mid_corr_block = g._G83AVision(model.mid_corr_block, (8, 16, 24), backend=backend)
+    model.decoder = g._G83AVision(model.decoder, (8, 16, 24), decoder=True, backend=backend)
+    frames = torch.randn(1, 64, 3, 64, 64)
+    prompt = (torch.rand(1, 2, 64, 64) > .6).float()
+    with torch._dynamo.config.patch(error_on_recompile=True):
+        eager = resource._view(frames, prompt, g.Counter(), [])
+        assert counts == dict(compiled=6, executed=16)
+        with g._CaptureDispatch():
+            recorded = resource._view(frames, prompt, g.Counter(), [])
+        assert counts == dict(compiled=6, executed=32)
+        torch.testing.assert_close(recorded, eager, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("k", [2, 3])
+def test_g83a_split_k_and_alignment(k):
+    a = torch.randn(k, 2, 32768)
+    # The prompt row precedes the reduction in the real phi buffer.
+    b = torch.randn(k, 32768+64, 64)[:, 64:]
+    ref = torch.bmm(a, b)
+    result = g._g83a_split_k(a, b)
+    torch.testing.assert_close(result, ref, atol=.001, rtol=1e-5)
+    assert torch.equal(result, g._g83a_split_k(a, b))
+    assert torch.equal(g._g83a_ic2_bmm(a, b), ref)
+    for width, aligned in ((463, 480), (441, 448)):
+        # Dyadic integer fixtures expose any change of bias or misplaced padding.
+        original = torch.nn.Linear(width, 8, bias=k == 2, dtype=torch.bfloat16)
+        original.requires_grad_(False)
+        original.weight.random_(-1, 2)
+        if original.bias is not None:
+            original.bias.fill_(.5)
+        packed = g._G83APaddedLinear(original, aligned)
+        assert not list(packed.parameters()) and packed.weight.size(1) == aligned
+        assert packed.weight.dtype == torch.bfloat16 and not packed.weight[:, width:].any()
+        x = torch.randint(-1, 2, (k, width, 16)).transpose(1, 2).bfloat16()
+        torch.testing.assert_close(packed(x), original(x), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("flips,n,passes", [(0, 0, False), (0, 48, True), (1, 100, False), (1, 101, True)])
+def test_g83a_exact_point_threshold(flips, n, passes):
+    ref = torch.zeros(n, dtype=torch.bool)
+    fast = torch.arange(n) < flips
+    table = g._gate_confusion(ref, fast, ~ref)
+    assert table["flips"] == flips and table["N"] == n and table["passes"] is passes
+    assert not table["coverage"]
+    assert table["false_rejection_rate"] is None
+    assert (table["flip_rate"] is None) == (n == 0)
+
+
+def _g83a_gate_inputs(b=1, k=1, pixels=20):
+    s = torch.zeros(b, 16, k, 1, pixels)
+    occ = torch.zeros(b, 16, k)
+    tm = torch.full_like(s[:, 7::8], -100.)
+    to = torch.zeros_like(occ[:, 7::8])
+    return s, occ, tm, to, torch.ones_like(s)
+
+
+def test_g83a_audit_exact_boundaries_and_swapped_rows():
+    s, o, tm, to, y = _g83a_gate_inputs()
+    tm[:, 0, ..., :7] = 100.
+    tm[:, 1, ..., :14] = 100.
+    rows = g.compute_kd_gate_decisions(s, o, tm, to, y)
+    assert rows["iou"].dtype == torch.float64 and rows["iou"].flatten().tolist() == [.35, .70]
+    assert rows["ramp"].dtype == rows["prob"].dtype == torch.float32
+    assert rows["ramp"].flatten().tolist() == [0., 1.]
+    assert rows["iou_ge_035"].all() and rows["occ_ge_050"].all() and (rows["prob"] == .5).all()
+    for name in ("iou_ge_070", "ramp_pos", "ramp_sat", "mg_L", "mg"):
+        assert rows[name].flatten().tolist() == [False, True]
+    result = g.audit_fp8_fast_kd_gate_parity(s, o, tm, to, tm.flip(1), to, y)
+    table = result["bits"]["iou_ge_070"]
+    assert [table[n] for n in ("n00", "n01", "n10", "n11")] == [0, 1, 1, 0]
+    assert table["delta"] == 0 and table["flips"] == 2
+    assert table["false_admission_rate"] == table["false_rejection_rate"] == 1.
+    assert result["any_requested"] == 2 and result["row_flip_rate"] == 1.
+    assert result["worst_requested_flip_pct"] == 100 and not result["passes"]
+    assert result["deltas"]["iou"]["absolute"][-1] == .35
+    assert result["worst_rows"]["prob"]["candidate"]["prob"] == .5
+    assert len(result["flips"]) == 2
+    json.dumps(result, allow_nan=False)
+
+
+def test_g83a_audit_empty_ignored_and_nonfinite():
+    s, o, tm, to, y = _g83a_gate_inputs(3, 1, 1000)
+    y.zero_()
+    # FP32 sigmoid can straddle 0.12 without producing it on this CPU.
+    # Inject the representable equality at the probability boundary itself.
+    original = torch.Tensor.sigmoid
+    def sigmoid(t):
+        return torch.full_like(t, .12) if t.shape == to.shape else original(t)
+
+    with patch.object(torch.Tensor, "sigmoid", sigmoid):
+        exact = g.compute_kd_gate_decisions(s, o, tm, to, y, absent_mask_kl_weight=.25)
+    assert exact["occ_le_012"].all() and exact["clean_empty"].all() and not exact["iou"].any()
+    to.fill_(-4.)
+    o.fill_(-5.)
+    ignore = torch.zeros_like(y, dtype=torch.bool)
+    ignore[1, 7, :, :, 0] = True
+    s[1, 15, 0, 0, 1] = float("nan")
+    o[2, 7, 0] = float("inf")
+    fast = tm.clone()
+    fast[0, 0, 0, 0, 0] = 1e-12  # sigmoid rounds to .5 but pred uses the logit
+    fast[0, 1, 0, 0, :2] = 1.
+    fast[1, 0, 0, 0, 0] = float("nan")
+    fast[2, 0, 0, 0, 0] = float("inf")
+    fast_to = to.clone()
+    fast_to[2, 1] = float("nan")
+    opts = dict(ignore_pixel_mask=ignore, absent_mask_kl_weight=.25)
+    rows = g.compute_kd_gate_decisions(s, o, fast, fast_to, y, **opts)
+    assert rows["E"].sum() == 5 and rows["abs_L"].sum() == 2
+    assert rows["abs_L"][0, 0] and not rows["clean_empty"].any()
+    assert rows["abs_L"][1, 1] and rows["bad"][1, 0] == 0
+    assert not rows["og"].any()
+    result = g.audit_fp8_fast_kd_gate_parity(s, o, tm, to, fast, fast_to, y, **opts)
+    assert result["nonfinite"] == 2 and result["bits"]["clean_empty"]["N"] == 5
+    assert result["bits"]["clean_empty"]["n10"] == 4 and not result["passes"]
+    json.dumps(result, allow_nan=False)
+    off = g.compute_kd_gate_decisions(s, o, tm, to, y)
+    assert not off["clean_empty"].any() and not off["mg"].any()
+
+
+def test_g83a_audit_sparse_siblings_veto_and_committed_membership():
+    s, o, tm, to, y = _g83a_gate_inputs(7, 2, 1000)
+    labels = torch.zeros(7, 16, dtype=torch.bool)
+    labels[0, 7] = True
+    supervise = torch.ones_like(labels)
+    supervise[0, 7] = False
+    tm[:, 0, :, :, :1] = 2.
+    to[:, 0] = 4.
+    to[:, 1] = -4.
+    y[:, 15] = float("nan")
+    active = torch.ones(7, 2, dtype=torch.bool)
+    active[1, 1] = False
+    ignore = torch.zeros_like(y, dtype=torch.bool)
+    ignore[1:3, :, 1, 0, 0] = True
+    context = torch.ones_like(labels)
+    context[3, 6] = False
+    vanished, void = torch.zeros_like(labels).float(), torch.zeros_like(labels).float()
+    vanished[4, 7] = float("nan")
+    void[4, 15] = .51
+    weights = torch.tensor([1., .25, 1., 1., 1., 0., float("nan")])
+    opts = dict(valid_objects=active, valid_frame_mask=labels, supervise_frame_mask=supervise,
+                context_frame_mask=context, sample_weights=weights, target_vanished=vanished,
+                unknown_void_frames=void, ignore_pixel_mask=ignore, unlabeled_kd_gate=True, absent_mask_kl_weight=.25)
+    rows = g.compute_kd_gate_decisions(s, o, tm, to, y, **opts)
+    assert not rows["L"].any() and not rows["U"][0, 0].any() and not rows["U"][2:].any()
+    assert rows["pos_U"].sum() == 1 and rows["neg_U"].sum() == 3
+    assert rows["mg"].sum() == 1 and rows["og"].sum() == 4 and not rows["clean_empty"].any()
+    assert rows["mask_weight"].sum() == .25
+    counts = torch.zeros(4, dtype=torch.int64)
+    kd = g._endpoint_kd(s, o, tm, to, y, **opts, gate_counts_out=counts)
+    assert torch.equal(kd.mask_gate, rows["mg"]) and torch.equal(kd.occ_gate, rows["og"])
+    assert counts.tolist() == [int(rows[key].sum()) for key in ("mg0", "clean_empty", "occ_visible", "occ_absent")]
+    assert not g.compute_kd_gate_decisions(s, o, tm, to, y, unlabeled_kd_gate=True)["U"].any()
+    assert not g.compute_kd_gate_decisions(s, o, tm, to, y, **dict(opts, label_valid_mask=~labels))["U"][1:].any()
+
+
+
+def test_g83a_real_soup7_admission_and_private_owner(g79_cpu_convolutions):
+    from gb300_speedup_lab.walnut_h4k4_lab import g79a_ws3_selfkd_teacher_accel_sm103 as provider
+
+    source = g.g62.load_pr2i_frozen_soup_teacher(g.SOUP7, "cpu")
+    frames = torch.empty(1).expand(1, 64, 3, 1024, 1024)
+    assert g._g83a_stock(source, frames, provider)
+    for target, name, value in ((source, "_forward_pre_trunk", source._forward_pre_trunk),
+                                (source, "_pre_trunk_wait_fn", lambda: None),
+                                (source.config, "corr_bidir_adj", True),
+                                (source.config, "objbank_mode", "pos_drm_presence"),
+                                (source.blocks[2], "causal_temporal", True),
+                                (source.adj_corr_in, "bidir", True),
+                                (source.decoder, "devos_skip", torch.nn.Identity())):
+        with patch.object(target, name, value, create=True):
+            assert not g._g83a_stock(source, frames, provider)
+    with source.decoder.register_forward_hook(lambda *args: None):
+        assert not g._g83a_stock(source, frames, provider)
+    source.register_buffer("extra", torch.ones(1))
+    assert not g._g83a_stock(source, frames, provider)
+    del source.extra
+    before = tuple((id(m), tuple(m._forward_hooks)) for m in source.modules())
+    weights = [(p.data_ptr(), p.stride()) for p in source.parameters()]
+    source._last_mid_tap = sentinel = torch.ones(1)
+    precision = [source.blocks[i].mixer.allow_reduced_precision for i in (0, 1, 4, 5)]
+    with (patch.object(torch.cuda, "is_current_stream_capturing", return_value=False),
+          patch.object(torch.cuda, "synchronize"), patch.object(torch, "compile", side_effect=lambda fn, **kw: fn)):
+        r = g._G83ATeacherResource(source, frames, 3, 24, "spread_v2", provider)
+        try:
+            assert r.model is not source and r.model._last_mid_tap is None
+            assert len(r.owner.dense) == 22 and len(r.owner.experts) == 4
+            assert all(m not in r.owner.dense for m in r.model.blocks[0].modules())
+            assert [r.model.blocks[i].mixer.allow_reduced_precision for i in (0, 1, 4, 5)] == precision
+            assert [source.blocks[i].mixer.allow_reduced_precision for i in (0, 1, 4, 5)] == precision
+            assert r.fused_mlps == tuple(block.mlp for block in r.model.blocks[1:4])
+            assert r.owner.experts == [block.mlp for block in r.model.blocks[4:]]
+            assert r.model.corr_to_trunk.weight.shape[1] == 480
+            assert r.model.adj_corr_in.mlp[0].weight.shape[1] == 448
+            assert r.model.mid_corr_block._orig_mod.adj_corr_mid.mlp[0].weight.shape[1] == 448
+        finally:
+            r.close()
+    assert source._last_mid_tap is sentinel
+    assert before == tuple((id(m), tuple(m._forward_hooks)) for m in source.modules())
+    assert weights == [(p.data_ptr(), p.stride()) for p in source.parameters()]
+    assert source.decoder.s4_prompt_skip is not None and source.corr_to_trunk.in_features == 463
+
+
+@pytest.mark.parametrize("fault", ["adapt", "capture", "capture_drain", "evict", "sync", "close"])
+def test_g83a_resource_rollback_and_reinstall(fault, g79_cpu_convolutions):
+    from gb300_speedup_lab.walnut_h4k4_lab import g79a_ws3_selfkd_teacher_accel_sm103 as provider
+
+    g29 = g.g63a._providers().g29
+    teacher, student = _g83a_tiny(), tiny()
+    batch = _g79_batch(64, 3)
+    original = g._hook_snapshot((teacher,))
+    g._collect_rollout_filters(drain=True)
+    baseline = set(g29._EVAL_KF_TC_SIDE)
+    owners = dict(g29._G29_TEACHER_GMOE_OWNERS)
+    held = []
+    keep = torch.ones(3)
+    g29._register_eval_kf_side(keep, torch.ones(1), torch.ones(1), 128)
+
+    class Owner(provider._Owner):
+        def __init__(self, *args):
+            super().__init__(*args)
+            held.append(self.pins)
+            spectrum = torch.ones(7)
+            g29._register_eval_kf_side(spectrum, torch.ones(1), torch.ones(1), 128)
+            self.eager_pins.append({7: spectrum})
+
+    def capture(*args, pins, **kwargs):
+        spectrum = torch.ones(11)
+        g29._register_eval_kf_side(spectrum, torch.ones(1), torch.ones(1), 128)
+        pins.append({11: spectrum})
+        if fault in ("capture", "capture_drain"):
+            raise RuntimeError("capture interrupted")
+        return torch.zeros(5)
+
+    options = dict(rollout_chunks=3, teacher_rollout_engine="g83a", teacher_mode="fp8_fast", max_graph_shapes=1)
+    try:
+        with (g.install_g65_stage3_train_accel(teacher, student, **options) as bridge,
+              patch.object(provider, "_Owner", Owner),
+              patch.object(torch.cuda, "is_current_stream_capturing", return_value=False),
+              patch.object(torch.cuda, "synchronize") as sync, patch.object(torch.cuda, "current_stream"),
+              patch.object(torch.cuda, "CUDAGraph"), patch.object(g, "_capture_training_graph"),
+              patch.object(bridge, "_shared_pool"), patch.object(bridge, "_rollout", capture),
+              patch.object(torch, "compile", side_effect=lambda fn, **kw: fn),
+              patch.object(torch, "autocast", return_value=g.nullcontext())):
+
+            def create():
+                return g._G83ATeacherResource(teacher, batch.frames, 2, 24, "spread_v2", provider)
+
+            bridge._select_graph("original")
+            if fault == "adapt":
+                with (patch.object(g, "_g83a_adapt", side_effect=RuntimeError("adapt interrupted")),
+                      pytest.raises(RuntimeError, match="adapt interrupted")):
+                    create()
+            else:
+                resource = bridge._current.g83a = create()
+                if fault in ("capture", "capture_drain"):
+                    with ExitStack() as inject:
+                        message = "capture interrupted"
+                        if fault == "capture_drain":
+                            # Registration succeeds, then the owner's pin drain fails during rollback.
+                            message = "G29 drain interrupted"
+                            inject.enter_context(patch.object(g29, "_drain_dead_eval_kf_locked",
+                                                              side_effect=[None, RuntimeError(message)]))
+                        inject.enter_context(pytest.raises(RuntimeError, match=message))
+                        g._StaticRollout(bridge, batch)
+                    assert bridge._current.g83a is None
+                else:
+                    bridge._current.training = plan = g._StaticRollout(bridge, batch)
+                    if fault == "evict":
+                        bridge._select_graph("next")
+                    else:
+                        if fault == "sync":
+                            bridge._graph_pool = pool = object()
+                            with (patch.object(torch.cuda, "synchronize", side_effect=RuntimeError("sync interrupted")),
+                                  pytest.raises(RuntimeError, match="sync interrupted")):
+                                bridge.close()
+                            assert bridge._graph_pool is pool and bridge._current.training is plan
+                            assert bridge._current.g83a is resource and resource.model is not None
+                            assert not held[0].closed and plan.pins
+                        bridge.close()
+                    assert not plan.pins
+                assert resource.owner is resource.model is None and not resource.tables and not resource.indices
+            assert held[0].closed and not held[0].eager_pins and held[0].moe_cache.num_entries == 0
+            assert sync.called
+        assert set(g29._EVAL_KF_TC_SIDE) == baseline | {id(keep)}
+        assert not g29._DEAD_EVAL_KF_IDS and owners == dict(g29._G29_TEACHER_GMOE_OWNERS)
+        assert original == g._hook_snapshot((teacher,))
+        with g.install_g65_stage3_train_accel(teacher, student, **options) as again:
+            assert again._current.g83a is None
+        assert original == g._hook_snapshot((teacher,))
+    finally:
+        with g29._LOCK:
+            g29._EVAL_KF_TC_SIDE.pop(id(keep), None)
+
+
+@pytest.mark.parametrize("fail_at", [1, 3], ids=["first_owner", "final_drain"])
+def test_g83a_close_retries_g29_drain_after_retiring_both_plans(fail_at, g79_cpu_convolutions):
+    from unittest.mock import Mock
+    from gb300_speedup_lab.walnut_h4k4_lab import g79a_ws3_selfkd_teacher_accel_sm103 as provider
+
+    g29 = g.g63a._providers().g29
+    baseline = _g79_side()
+    teacher, student = _g83a_tiny(), tiny()
+    frames = _g79_batch(64, 3).frames
+    options = dict(rollout_chunks=3, teacher_rollout_engine="g83a", teacher_mode="fp8_fast", max_graph_shapes=2)
+    with (patch.object(torch.cuda, "synchronize") as sync, patch.object(torch.cuda, "empty_cache"),
+          patch.object(torch.cuda, "is_current_stream_capturing", return_value=False),
+          patch.object(torch, "compile", new=lambda fn, **kw: fn),
+          g.install_g65_stage3_train_accel(teacher, student, **options) as bridge):
+        bridge._graph_pool = Mock()
+        handles = [weakref.ref(bridge._graph_pool)]
+        plans, spectra = [], []
+        for key in ("first", "second"):
+            bridge._select_graph(key)
+            pair = bridge._current
+            resource = pair.g83a = g._G83ATeacherResource(teacher, frames, 2, 24, "spread_v2", provider)
+            eager, captured = torch.ones(7), torch.ones(11)
+            spectra.extend((eager, captured))  # Keep weakref eviction from masking leaked pins.
+            for spectrum in (eager, captured):
+                g29._register_eval_kf_side(spectrum, torch.ones(1), torch.ones(1), 128)
+            pins = resource.owner.pins
+            pins.eager_pins.append({7: eager})
+            pair.training = g.types.SimpleNamespace(graph=Mock(), pins=[{11: captured}])
+            handles.extend((weakref.ref(resource.model), weakref.ref(pair.training.graph)))
+            module, name = resource.owner.caches[0]
+            table = getattr(module, name)
+            table["live"] = torch.ones(1)
+            resource.tables.append({"captured": torch.ones(1)})
+            plans.append((pair, resource, pins, pair.training.pins, table, resource.tables[0]))
+
+        deferred = torch.ones(3)
+        g29._register_eval_kf_side(deferred, torch.ones(1), torch.ones(1), 128)
+        drain = g29._drain_dead_eval_kf_locked
+        attempts = 0
+
+        def fail_once():
+            nonlocal attempts
+            attempts += 1
+            if attempts == fail_at:
+                raise RuntimeError("late G29 drain failure")
+            drain()
+
+        with patch.object(g29, "_drain_dead_eval_kf_locked", fail_once):
+            with pytest.raises(RuntimeError, match="late G29 drain failure"):
+                bridge.close()
+            sync.assert_called_once()
+            assert not bridge.active and not bridge._training_plans and bridge._graph_pool is None
+            assert bridge._training_key is None and bridge._current == g._GraphPlans()
+            for pair, resource, pins, captured_pins, table, captured_table in plans:
+                assert pair == g._GraphPlans()
+                assert resource.model is resource.owner is resource.skip is None
+                assert not resource.fused_mlps and not resource.indices and not resource.tables
+                assert pins.closed and not pins.eager_pins and not captured_pins
+                assert not table and not captured_table
+            gc.collect()
+            assert all(ref() is None for ref in handles)
+            assert set(g29._EVAL_KF_TC_SIDE) == baseline | {id(deferred)}
+
+            # The second owner may already have drained the queue. Require a real drain on retry.
+            del deferred
+            assert g29._DEAD_EVAL_KF_IDS
+            bridge.close()
+            assert not g29._DEAD_EVAL_KF_IDS and set(g29._EVAL_KF_TC_SIDE) == baseline
+            assert not bridge.active and bridge._stack is None and id(student) not in g._POLICY_LEASES
+            sync.assert_called_once()
+
+
+def test_g83a_kd_gate_clean_empty_independent_normalization():
+    s, o, tm, to, y = _g83a_gate_inputs(2)
+    y.zero_()
+    tm.fill_(-5.)
+    to.fill_(-5.)
+    options = dict(absent_mask_kl_weight=.1, sample_weights=torch.tensor([.25, .5]))
+    for mixed in (False, True):
+        if mixed:
+            y[1].fill_(1.)
+            tm[1].fill_(4.)
+            to[1].fill_(4.)
+        rows = g.compute_kd_gate_decisions(s, o, tm, to, y, **options)
+        expected = g._endpoint_kd(s, o, tm, to, y, **options).mask_kl
+
+        def normalized(head):
+            den = rows[head + "_weight"].sum((0, 2))
+            return rows[head + "_numerator"].sum((0, 2)) / torch.where(den > 0, den, 1.)
+
+        assert rows["clean_empty"][0].all() and (expected > 0).all()
+        torch.testing.assert_close(normalized("mask") + .1 * normalized("clean"), expected,
+                                   rtol=1e-5, atol=1e-6)
+
+
+@pytest.mark.parametrize("capture", [False, True])
+def test_g83a_h0_exact_and_three_tc_fft_mixers(monkeypatch, capture):
+    from types import SimpleNamespace
+    from second_opt.vos import hyena_nd
+    from gb300_speedup_lab.walnut_h4k4_lab import g79a_ws3_selfkd_teacher_accel_sm103 as provider
+
+    resource = object.__new__(g._G83ATeacherResource)
+    g29 = resource.g29 = g.g63a._providers().g29
+    resource.stages = {"fft"}
+    resource.model = model = torch.nn.Module()
+    model.blocks = []
+    builds, calls = [], []
+
+    def from_qkv(i):
+        builds.append((i, g29._hyena_caller_in_scope()))
+        # Even an existing side entry must not override the H0 exclusion.
+        return hyena_nd.nvsubq_eval_fftconv2d_btchw(i, (None, None))
+
+    for i in range(6):
+        mx = torch.nn.Module()
+        mx._eval_filter_cache = {}
+        mx._forward_from_qkv = from_qkv
+        model.blocks.append(SimpleNamespace(kind="H" if i in (0, 1, 4, 5) else "A", mixer=mx))
+    resource.owner = provider._Owner(model, resource.stages, g29)
+    monkeypatch.setattr(g29, "patch_g29_hyena_tc_fft_btchw", lambda **kw: None)
+    monkeypatch.setattr(g29, "unpatch_g29_hyena_tc_fft_btchw", lambda **kw: None)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda: SimpleNamespace(cuda_stream=1))
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: capture)
+    monkeypatch.setattr(g29, "_lookup_eval_kf_side", lambda k: (None, None, 128, 1))
+    monkeypatch.setattr(g29, "g29_hyena_tc_fft_eval_fwd_op", lambda i, *a: calls.append((i, "tc")))
+    monkeypatch.setattr(hyena_nd, "nvsubq_eval_fftconv2d_btchw", lambda i, bundle: calls.append((i, "native")))
+    stats = g.Counter()
+    with resource._engines(torch.empty(1024), [] if capture else None, stats):
+        for i in (0, 1, 4, 5):
+            model.blocks[i].mixer._forward_from_qkv(i)
+    assert builds == [(0, False), (1, True), (4, True), (5, True)]
+    assert calls == [(0, "native"), (1, "tc"), (4, "tc"), (5, "tc")]
+    assert stats["g29_fft"] == 3 and model.blocks[0].mixer._forward_from_qkv is from_qkv
+    resource.owner.pins.close(g29)
+
+
+def _mock_g83a_rollout_benchmark(monkeypatch, distributed):
+    from types import SimpleNamespace
+
+    run = SimpleNamespace(seen=[], accelerated_steps=1, fallback_rank=None)
+
+    @contextmanager
+    def make(model, size, mode, ddp, **options):
+        assert mode == "fp8_fast" and ddp == distributed
+        stats = dict(stair_fallback=int(g.dist.get_rank() == run.fallback_rank), g83a_rollout_steps=0)
+
+        def train(x, prompt, **kw):
+            run.seen.append((size, x.size(0), x.size(1), prompt.size(1)))
+            assert x.size(1) == 16 * options["rollout_chunks"]
+            if stats["g83a_rollout_steps"] < run.accelerated_steps:
+                stats["g83a_rollout_steps"] += 1
+
+        yield SimpleNamespace(make_optimizer=lambda: None, train_step=train, distractor_compete_weight=0,
+                              stats=stats, trainable=None)
+
+    def batch(b, size, k, **kw):
+        x = torch.zeros(b, 16, k)
+        return x, x[:, 0], x
+
+    monkeypatch.setattr(g, "_make", make)
+    monkeypatch.setattr(g.g62, "procedural_batch", batch)
+    monkeypatch.setattr(g, "_loaded_student", lambda bridge: {})
+    monkeypatch.setattr(g, "_rollout_metrics", lambda result: {})
+    monkeypatch.setattr(g, "_gather", lambda value: [value, value])
+    monkeypatch.setattr(g, "_grad_sync_max_abs", lambda model: 0.)
+    monkeypatch.setattr(g, "_sync_max_abs", lambda bridge: 0.)
+    monkeypatch.setattr(g.gc, "collect", lambda: None)
+    for name in ("empty_cache", "reset_peak_memory_stats", "synchronize", "max_memory_allocated", "get_device_name"):
+        monkeypatch.setattr(torch.cuda, name, lambda *args: 0)
+    for name in ("barrier", "get_rank", "get_world_size", "get_backend"):
+        monkeypatch.setattr(g.dist, name, lambda: 0)
+    return run
+
+
+@pytest.mark.parametrize("distributed", [False, True])
+def test_g83a_rollout_benchmark_geometries_and_fallback(monkeypatch, distributed):
+    run = _mock_g83a_rollout_benchmark(monkeypatch, distributed)
+    teacher = torch.nn.Linear(1, 1)
+    options = dict(teacher_rollout_engine="g83a", rollout_chunks=4)
+    args = (teacher, 0, 1, None, False, distributed, options)
+    cases = g._rollout_benchmark(*args)
+    assert len(cases) == 4 and options["rollout_chunks"] == 4
+    assert sorted(run.seen) == [(512, 1, 48, 2), (512, 1, 48, 3), (1024, 1, 64, 2), (1024, 1, 64, 3)]
+    run.accelerated_steps = 0
+    with pytest.raises(RuntimeError, match="g83a_rollout_steps"):
+        g._rollout_benchmark(*args)
+
+    args = (teacher, 1, 2, None, False, distributed, options)
+    for steps in (1, 2):  # Warmup only, or just one of the two timed steps.
+        run.accelerated_steps = steps
+        with pytest.raises(RuntimeError, match="timed g83a_rollout_steps"):
+            g._rollout_benchmark(*args)
+    run.accelerated_steps = 3
+    assert len(g._rollout_benchmark(*args)) == 4
+    if distributed:
+        monkeypatch.setattr(g, "_gather", lambda value: [value, (None, 1)])
+        with pytest.raises(RuntimeError, match="timed g83a_rollout_steps"):
+            g._rollout_benchmark(*args)
+
+
+def test_g83a_rollout_benchmark_gathers_staircase_failure_on_both_ranks(monkeypatch):
+    run = _mock_g83a_rollout_benchmark(monkeypatch, distributed=True)
+    run.fallback_rank = 1
+    teacher = torch.nn.Linear(1, 1)
+    local = threading.local()
+    barrier = threading.Barrier(2, timeout=5)
+    checks = [None, None]
+
+    def gather(value):
+        checks[local.rank] = value
+        barrier.wait()
+        return checks
+
+    def benchmark(rank):
+        local.rank = rank
+        with pytest.raises(RuntimeError, match="rank 1: .*staircase fallback"):
+            g._rollout_benchmark(teacher, 0, 1, None, False, True, dict(teacher_rollout_engine="g83a"))
+
+    monkeypatch.setattr(g.dist, "get_rank", lambda: local.rank)
+    monkeypatch.setattr(g, "_gather", gather)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        list(pool.map(benchmark, range(2)))
+    assert checks == [(None, 1), ("missing or unexpected staircase fallback counter", 1)]
